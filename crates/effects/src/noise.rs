@@ -144,6 +144,17 @@ impl GrainLook {
         self.channel_balance.map(|cb| (self.tones[0] * cb[0]) * s + (self.tones[1] * cb[1]) * (1.0 - s - hi) + (self.tones[2] * cb[2]) * hi)
     }
 
+    /// The blending matte depends on the original pixels and the look, never on
+    /// the synthesized grain. Compute the mask before overwriting the input.
+    pub(crate) fn blending_matte(&self, ctx: &EffectCtx, b: &mut Buf) {
+        let back = crate::grain_shared::original_weight(ctx, b, &b.img);
+        b.img.data.par_iter_mut().enumerate().for_each(|(i, px)| {
+            let keep = 1.0 - back.as_ref().and_then(|k| k.data.get(i)).copied().unwrap_or(0.0);
+            let v = self.weights(unpremul(*px).0).map(|w| w.clamp(0.0, 1.0) * keep);
+            *px = [v[0], v[1], v[2], 1.0];
+        });
+    }
+
     /// Per-channel grain from the raw plane values `g` (Saturation, Tint).
     pub(crate) fn color(&self, mut g: [f32; 3]) -> [f32; 3] {
         if !self.mono {
@@ -333,7 +344,11 @@ fn add_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let look = GrainLook::from_params(ctx);
     // Viewing Mode (Final Output for projects saved before it existed).
     let view = ctx.params.get("viewingMode").map(|v| v.as_enum()).unwrap_or(2);
-    if look.intensity <= 0.0 && view != 1 {
+    if view == 1 {
+        look.blending_matte(ctx, &mut b);
+        return b;
+    }
+    if look.intensity <= 0.0 {
         return b;
     }
     let orig = b.img.clone();
@@ -345,13 +360,6 @@ fn add_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b.img.data.par_iter_mut().enumerate().for_each(|(i, px)| {
         let (c, a) = unpremul(*px);
         let weight = look.weights(c);
-        if view == 1 {
-            // Blending Matte: where (and how strongly, per channel) the grain applies.
-            let keep = 1.0 - back.as_ref().and_then(|k| k.data.get(i)).copied().unwrap_or(0.0);
-            let v = weight.map(|w| w.clamp(0.0, 1.0) * keep);
-            *px = [v[0], v[1], v[2], 1.0];
-            return;
-        }
         if a <= 0.0 {
             return;
         }
@@ -361,9 +369,7 @@ fn add_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
         let o = [0, 1, 2].map(|k| look.blend(c[k], g[k] * amp * look.channel_intensity[k] * weight[k]));
         *px = premul(o, a);
     });
-    if view != 1 {
-        crate::grain_shared::blend_back(&mut b, &orig, back.as_ref());
-    }
+    crate::grain_shared::blend_back(&mut b, &orig, back.as_ref());
     if view == 0 {
         preview_compose(ctx, &mut b, &orig);
     }
@@ -1055,6 +1061,23 @@ mod tests {
                 assert!(out.data.iter().flatten().all(|v| v.is_finite() && (0.0..=1.0).contains(v)), "{id}");
             }
         }
+    }
+
+    #[test]
+    fn add_grain_matte_applies_original_weight_even_at_zero_intensity() {
+        let vals = [
+            ("viewingMode", Value::Enum(1)),
+            ("tweaking/intensity", num(0.0)),
+            ("preset", Value::Enum(3)),
+            ("application/shadows", num(0.25)),
+            ("application/highlights", num(2.0)),
+            ("blendWithOriginal/amount", num(50.0)),
+        ];
+        let mut img = Image::new(2, 1);
+        img.set(1, 0, [1.0; 4]);
+        let out = run("ec.noise.addgrain", &vals, img, 0.0).img;
+        assert_eq!(out.get(0, 0), [0.125, 0.125, 0.125, 1.0]);
+        assert_eq!(out.get(1, 0), [0.5, 0.5, 0.5, 1.0]);
     }
 
     #[test]
