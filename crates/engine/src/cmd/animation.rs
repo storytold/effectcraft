@@ -249,13 +249,13 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
                 .map(|(path, _, _)| {
                     let l = l?;
                     let pr = l.props.prop(&resolve_effect_path(l, path))?;
-                    cineon_gamma_version(&s.project, l, pr.uid, Some(s.time()), NESTING).and_then(|(v, direct)| (!direct).then_some(v))
+                    cineon_gamma_version(&s.project, l, pr.uid, Some(s.time_of(cid)), NESTING).and_then(|(v, direct)| (!direct).then_some(v))
                 })
                 .collect()
         })
         .collect();
     let saved_3d = props.iter().any(|(path, src, _)| path == "text/perChar3d" && src.value.as_bool());
-    let t = s.time();
+    let t = s.time_of(cid);
     // Effect bounds per layer size the point defaults of parameters added since the preset was saved.
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let sizes: BTreeMap<LayerId, [f64; 2]> =

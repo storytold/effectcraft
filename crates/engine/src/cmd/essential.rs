@@ -606,7 +606,7 @@ fn instance_json(s: &mut Session, p: &Value) -> Result<Value> {
     let l = s.project.comp(cid).and_then(|c| c.layer(lid)).ok_or(EngineError::NoComp)?;
     let over = essential::overridden(l);
     let eg = s.project.comp(src).and_then(|c| c.essential.clone()).unwrap_or_default();
-    let t = s.time();
+    let t = s.time_of(cid);
     let g = essential::group(l).cloned();
     let mut out = vec![];
     for c in eg.flat() {

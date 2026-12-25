@@ -127,7 +127,7 @@ fn dashes_remove(s: &mut Session, p: &Value) -> Result<Value> {
 /// Set `fields` (`param name → (match id, kind)`) of the stroke's `group`, creating the group.
 fn set_group(s: &mut Session, p: &Value, c: &str, group: &str, fields: &[(&str, &str, bool)]) -> Result<Value> {
     let (cid, lid, uid) = stroke_ref(s, p, c)?;
-    let t = s.time();
+    let t = s.time_of(cid);
     let label = if group == "taper" { "Stroke Taper" } else { "Stroke Wave" };
     s.edit(label, merge_p(p), |proj, _| {
         let mut next = proj.next_id;
@@ -461,7 +461,7 @@ fn fill_stroke(s: &mut Session, p: &Value) -> Result<Value> {
     let add_stroke = stroke_kind != Some(PaintKind::None) && width.map_or(stroke.is_some(), |w| w > 0.0);
     let e = PaintEdit { fill, stroke, width, add_stroke, fill_kind, stroke_kind };
     if fill.is_some() || stroke.is_some() || width.is_some() || fill_kind.is_some() || stroke_kind.is_some() {
-        let t = s.time();
+        let t = s.time_of(cid);
         s.edit("Fill and Stroke", merge_p(p), |proj, _| {
             let mut next = proj.next_id;
             for lid in &shapes {
@@ -476,7 +476,7 @@ fn fill_stroke(s: &mut Session, p: &Value) -> Result<Value> {
         })?;
     }
     let l = shapes.first().and_then(|id| s.project.comp(cid)?.layer(*id)).ok_or(EngineError::NoComp)?;
-    let lt = l.layer_time(s.time());
+    let lt = l.layer_time(s.time_of(cid));
     let (fill, stroke, width) = first_paint(l, lt);
     let (fill_kind, stroke_kind) = first_paint_kinds(l, lt);
     Ok(json!({"fill": fill, "stroke": stroke, "strokeWidth": width, "fillType": fill_kind.id(), "strokeType": stroke_kind.id()}))

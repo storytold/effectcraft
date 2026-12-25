@@ -114,7 +114,7 @@ fn find_puppet(s: &Session, cid: ItemId, lid: LayerId) -> Option<Uid> {
 
 fn snapped(s: &Session, cid: ItemId, p: &Value) -> Result<Tick> {
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
-    Ok(comp.frame_rate.snap_nearest(super::time_p(s, p, Some(comp))?))
+    Ok(comp.frame_rate.snap_nearest(super::time_p(s, p, cid)?))
 }
 
 fn layer_time(s: &Session, cid: ItemId, lid: LayerId, t: Tick) -> Result<Tick> {

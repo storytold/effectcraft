@@ -342,7 +342,7 @@ fn warning(s: &mut Session, p: &Value) -> Result<Value> {
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let layer = comp.layer(lid).ok_or(EngineError::NoComp)?;
     let g = layer.effects().and_then(|fx| fx.groups().find(|g| g.uid == uid)).ok_or_else(|| bad(cmd, "no such effect"))?;
-    let t = super::time_p(s, p, Some(comp))?;
+    let t = super::time_p(s, p, cid)?;
     let ctx = effectcraft_render::EvalCtx {
         project: &s.project,
         comp_id: cid,
@@ -376,7 +376,7 @@ fn pick_color(s: &mut Session, p: &Value) -> Result<Value> {
     }
     .filter(|pr| pr.ui == effectcraft_project::ParamUi::Color)
     .ok_or_else(|| bad(cmd, "not a colour parameter of this effect"))?;
-    let t = super::time_p(s, p, Some(comp))?;
+    let t = super::time_p(s, p, cid)?;
     let ctx = effectcraft_render::EvalCtx {
         project: &s.project,
         comp_id: cid,
@@ -592,7 +592,7 @@ fn probe_key<'a>(s: &'a Session, p: &Value, cmd: &str) -> Result<(ProbeKey, Tick
     let pos = fx.groups().position(|g| g.uid == fx_uid).ok_or_else(|| bad(cmd, "no such effect"))?;
     let g = fx.groups().nth(pos).ok_or_else(|| bad(cmd, "no such effect"))?;
     let prop = g.prop("selection").filter(|_| g.match_id == "ec.3d.cryptomatte").ok_or_else(|| bad(cmd, "not a Cryptomatte effect"))?;
-    let time = super::time_p(s, p, Some(comp))?;
+    let time = super::time_p(s, p, cid)?;
     let ctx = effectcraft_render::EvalCtx {
         project: &s.project,
         comp_id: cid,
@@ -1192,7 +1192,7 @@ fn reset(s: &mut Session, p: &Value) -> Result<Value> {
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let layer = comp.layer(lid).ok_or(EngineError::NoComp)?;
     let size = effectcraft_render::effect_bounds(&s.project, comp, layer).0;
-    let lt = layer.layer_time(s.time());
+    let lt = layer.layer_time(s.time_of(cid));
     let g = layer.effects().and_then(|fx| fx.groups().find(|g| g.uid == uid)).ok_or_else(|| bad("effect.reset", "gone"))?;
     let spec = match &g.kind {
         GroupKind::Effect { effect } => effectcraft_effects::find(effect),
@@ -1295,18 +1295,23 @@ impl Session {
     /// from the file's headers ([`effectcraft_render::FootageSource::aux_names`]): the planes
     /// may be empty, so this is for lists and popups only. `None` for other layers.
     pub fn layer_channels(&self, lid: LayerId) -> Option<std::sync::Arc<effectcraft_raster::AuxChannels>> {
-        let layer = self.active_comp()?.layer(lid)?;
+        self.layer_channels_in(self.active_comp_id()?, lid)
+    }
+
+    /// [`Self::layer_channels`] for a layer of comp `cid`, at that comp's current time.
+    fn layer_channels_in(&self, cid: effectcraft_project::ItemId, lid: LayerId) -> Option<std::sync::Arc<effectcraft_raster::AuxChannels>> {
+        let layer = self.project.comp(cid)?.layer(lid)?;
         let effectcraft_project::LayerSource::Footage { item } = layer.source else { return None };
         let effectcraft_project::ItemKind::Footage(f) = &self.project.item(item)?.kind else { return None };
-        self.footage.aux_names(item, f, layer.layer_time(self.time()))
+        self.footage.aux_names(item, f, layer.layer_time(self.time_of(cid)))
     }
 }
 
 /// `layer.channels`: the layers and channels of a layer's multi-layer OpenEXR footage, and
 /// what each layer shows in red, green, blue and alpha (EXtractoR's popups).
 fn channels(s: &mut Session, p: &Value) -> Result<Value> {
-    let (_, lid) = super::layer_p(s, p, "layer.channels")?;
-    let Some(aux) = s.layer_channels(lid) else { return Ok(json!({"channels": [], "layers": []})) };
+    let (cid, lid) = super::layer_p(s, p, "layer.channels")?;
+    let Some(aux) = s.layer_channels_in(cid, lid) else { return Ok(json!({"channels": [], "layers": []})) };
     let layers: Vec<Value> = aux.layers().into_iter().map(|l| json!({"name": l, "rgba": aux.layer_rgba(l)})).collect();
     Ok(json!({"channels": aux.names(), "layers": layers}))
 }
