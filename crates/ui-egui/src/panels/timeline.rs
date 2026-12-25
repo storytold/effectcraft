@@ -3037,14 +3037,13 @@ fn header_timecode(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Tl) {
     }
     if let Some(mut buf) = ctx.data(|d| d.get_temp::<String>(egui::Id::unique("tl-tc-edit"))) {
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(tc_rect));
-        let r = child.add(egui::TextEdit::singleline(&mut buf).font(Tokens::semibold(16.0)).desired_width(150.0));
-        if r.lost_focus() {
-            if !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        let edit = crate::controls::Input::new(&mut buf).desired_width(150.0).id(egui::Id::unique("tl-tc-field")).render(&mut child, true);
+        if edit.finished {
+            if !edit.escaped {
                 let _ = app.session.execute("time.set", json!({"timecode": buf}));
             }
             ctx.data_mut(|d| d.remove::<String>(egui::Id::unique("tl-tc-edit")));
         } else {
-            widgets::keep_focus(&ctx, &r, &buf);
             ctx.data_mut(|d| d.insert_temp(egui::Id::unique("tl-tc-edit"), buf));
         }
     }
@@ -4032,15 +4031,14 @@ fn layer_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowC
     let renaming: Option<(u64, String)> = ctx.data(|d| d.get_temp(rename_id));
     if let Some((rl, mut buf)) = renaming.filter(|(rl, _)| *rl == layer.id.0) {
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(name_rect.shrink2(vec2(0.0, 2.0))));
-        let er = child.add(egui::TextEdit::singleline(&mut buf).font(Tokens::ui(12.0)).desired_width(name_rect.width()));
-        app.auto.add(&format!("timeline.layer.{rl}.nameEdit"), er.rect, &buf);
-        if ctx.data_mut(|d| d.remove_temp::<bool>(rename_focus_id())).unwrap_or(false) {
-            // Just started: focus the field with the whole name selected.
-            er.request_focus();
-            widgets::select_all(&ctx, er.id, &buf);
-        }
-        if er.lost_focus() {
-            if !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        let edit = crate::controls::Input::new(&mut buf)
+            .desired_width(name_rect.width())
+            .id(rename_id.with(rl))
+            .render(&mut child, ctx.data_mut(|d| d.remove_temp::<bool>(rename_focus_id())).unwrap_or(false));
+        app.auto.add(&format!("timeline.layer.{rl}.nameEdit"), edit.response.rect, &buf);
+
+        if edit.finished {
+            if !edit.escaped {
                 actions.push(("layer.rename".into(), json!({"layer": rl, "name": buf})));
             }
             ctx.data_mut(|d| d.remove::<(u64, String)>(rename_id));
@@ -4659,14 +4657,14 @@ fn group_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowC
     if let Some((_, _, mut buf)) = group_edit.filter(|(rl, ru, _)| *rl == layer.id.0 && ru == uid) {
         let field = Rect::from_min_max(pos2(indent + 8.0, r.min.y + 2.0), pos2((name_right - 4.0).max(indent + 42.0), r.max.y - 2.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(field));
-        let er = child.add(egui::TextEdit::singleline(&mut buf).font(Tokens::ui(12.0)).desired_width(field.width()));
-        app.auto.add(&format!("timeline.group.{uid}.nameEdit"), er.rect, &buf);
-        if ctx.data_mut(|d| d.remove_temp::<bool>(rename_focus_id())).unwrap_or(false) {
-            er.request_focus();
-            widgets::select_all(&ctx, er.id, &buf);
-        }
-        if er.lost_focus() {
-            if !ui.input(|i| i.key_pressed(egui::Key::Escape)) && !buf.trim().is_empty() && buf != *name {
+        let edit = crate::controls::Input::new(&mut buf)
+            .desired_width(field.width())
+            .id(group_rename_id().with(uid))
+            .render(&mut child, ctx.data_mut(|d| d.remove_temp::<bool>(rename_focus_id())).unwrap_or(false));
+        app.auto.add(&format!("timeline.group.{uid}.nameEdit"), edit.response.rect, &buf);
+
+        if edit.finished {
+            if !edit.escaped && !buf.trim().is_empty() && buf != *name {
                 actions.push(("prop.renameGroup".into(), json!({"layer": layer.id.0, "prop": uid, "name": buf})));
             }
             ctx.data_mut(|d| d.remove::<(u64, u64, String)>(group_rename_id()));
@@ -6441,14 +6439,13 @@ fn layer_cells(
         app.auto.add(&format!("timeline.layer.{lid}.comment"), cr, &layer.comment);
         if let Some((el, mut buf)) = editing.filter(|(el, _)| *el == lid) {
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(cr));
-            let er = child.add(egui::TextEdit::singleline(&mut buf).font(Tokens::ui(11.5)).desired_width(cr.width()));
-            if er.lost_focus() {
-                if !ui.input(|i| i.key_pressed(egui::Key::Escape)) && buf != layer.comment {
+            let edit = crate::controls::Input::new(&mut buf).desired_width(cr.width()).id(edit_id.with(el)).render(&mut child, true);
+            if edit.finished {
+                if !edit.escaped && buf != layer.comment {
                     actions.push(("layer.setComment".into(), json!({"layers": [el], "comment": buf})));
                 }
                 ctx.data_mut(|d| d.remove::<(u64, String)>(edit_id));
             } else {
-                widgets::keep_focus(&ctx, &er, &buf);
                 ctx.data_mut(|d| d.insert_temp(edit_id, (el, buf)));
             }
         } else {

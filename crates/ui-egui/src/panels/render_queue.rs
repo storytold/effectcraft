@@ -794,15 +794,14 @@ fn output_to(
     if editing.as_ref().is_some_and(|(id, _)| *id == it.id) {
         let mut buf = editing.as_ref().map(|(_, b)| b.clone()).unwrap_or_default();
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(path_rect));
-        let resp = child.add(egui::TextEdit::singleline(&mut buf).desired_width(path_rect.width()).font(Tokens::ui(11.5)));
-        a11y::text_input(&resp, tr("Output file name template"), &buf);
-        if resp.lost_focus() {
-            if ui.input(|i| i.key_pressed(egui::Key::Enter)) && !buf.trim().is_empty() {
-                actions.push(("renderQueue.setOutput", json!({"item": it.id, "path": buf.trim()})));
+        let edit = crate::controls::Input::new(&mut buf).desired_width(path_rect.width()).render(&mut child, true);
+        a11y::text_input(&edit.response, tr("Output file name template"), &buf);
+        if edit.finished {
+            if edit.submitted && !buf.trim().is_empty() {
+                actions.push(("renderQueue.setOutput", json!({"item":it.id,"path":buf.trim()})));
             }
             *editing = None;
         } else {
-            widgets::keep_focus(ui.ctx(), &resp, &buf);
             *editing = Some((it.id, buf));
         }
     } else {

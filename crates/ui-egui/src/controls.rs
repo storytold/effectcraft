@@ -11,7 +11,7 @@ use craft_ui::fonts::FontRef;
 use craft_ui::menu::MenuItem;
 use craft_ui::primitives::DocRun;
 use egui::{Color32, Response, TextStyle, TextWrapMode, Ui, Vec2, Widget, WidgetText};
-pub use number::Number;
+pub use number::{Number, slider};
 pub(super) use palette::environment;
 
 /// The editor registers the entire labelled choice as an automation target.
@@ -442,17 +442,55 @@ impl Picker {
     }
 }
 
-/// Single-line form fields that don't require a custom selection or shortcut handling.
+/// Text stop events matter separately from the enclosing control's response.
+/// For instance, a field can lose focus when a panel is hidden or be dismissed
+/// with Escape while the window still owns keyboard focus.
+pub struct Editor {
+    pub response: Response,
+    pub submitted: bool,
+    pub escaped: bool,
+    pub finished: bool,
+    pub focused: bool,
+    pub tab: Option<bool>,
+}
+
 pub struct Input<'a> {
     field: craft_ui::text::TextField<'a>,
     width: Option<f32>,
+    multiline: bool,
+    id: Option<egui::Id>,
 }
 impl<'a> Input<'a> {
     pub fn new(value: &'a mut String) -> Self {
-        Self { field: craft_ui::text::TextField::new("", Bind::bound(value)).limit(None).keeps_on_escape().submits(), width: None }
+        Self { field: craft_ui::text::TextField::new("", Bind::bound(value)).limit(None).keeps_on_escape().submits(), width: None, multiline: false, id: None }
     }
     pub fn desired_width(mut self, width: f32) -> Self {
         self.width = Some(width);
+        self
+    }
+    pub fn id(mut self, id: egui::Id) -> Self {
+        self.id = Some(id);
+        self
+    }
+    pub fn multiline(mut self, rows: usize) -> Self {
+        self.multiline = true;
+        self.field = self.field.lines(rows).wraps();
+        self
+    }
+    pub fn read_only(mut self, on: bool) -> Self {
+        self.field = self.field.read_only(on);
+        self
+    }
+    pub fn inline(mut self) -> Self {
+        self.field = self.field.look(craft_ui::text::FieldLook::Inline);
+        self
+    }
+    pub fn mono(mut self) -> Self {
+        self.field = self.field.mono();
+        self
+    }
+    pub fn hex(mut self) -> Self {
+        self.field = self.field.mono().limit(7).select_on_focus();
         self
     }
     pub fn hint_text(mut self, hint: impl Into<WidgetText>) -> Self {
@@ -460,28 +498,29 @@ impl<'a> Input<'a> {
         self.field = self.field.label(text.clone()).placeholder(text);
         self
     }
-    /// Select the initial name just once when opening the dialog. Keep the
-    /// user's caret and selection after a return to the field by mouse or Tab.
     pub fn name(self, ui: &mut Ui) -> (Response, bool, bool) {
-        self.show(ui, true)
+        let e = self.render(ui, true);
+        (e.response, e.submitted, e.escaped)
     }
     pub fn edit(self, ui: &mut Ui) -> (Response, bool) {
-        let (r, submitted, _) = self.show(ui, false);
-        (r, submitted)
+        let e = self.render(ui, false);
+        (e.response, e.submitted)
     }
-    fn show(self, ui: &mut Ui, name: bool) -> (Response, bool, bool) {
-        use craft_ui::runtime::focus;
+    pub fn render(mut self, ui: &mut Ui, initial: bool) -> Editor {
         let width = self.width.unwrap_or(ui.spacing().text_edit_width).min(ui.available_width()).max(ui.spacing().interact_size.x);
-        let (id, rect) = ui.allocate_space(egui::vec2(width, ui.spacing().interact_size.y));
-        let first = name && ui.is_visible() && !craft_ui::runtime::measure::active(ui.ctx()) && {
-            let key = id.with("last-drawn");
-            let pass = ui.ctx().cumulative_pass_nr();
-            ui.data_mut(|d| {
-                let previous = d.get_temp::<u64>(key);
-                d.insert_temp(key, pass);
-                previous.is_none_or(|p| p.saturating_add(1) < pass)
-            })
-        };
+        // Metadata and list rows scroll with their parent. Include every wrapped line in its extent.
+        let height = if self.multiline { self.field.measure_in(ui, craft_behavior::Proposal::Width(width)).y } else { ui.spacing().interact_size.y };
+        let (auto, rect) = ui.allocate_space(egui::vec2(width, height));
+        let id = self.id.unwrap_or(auto);
+        let first = initial && first_pass(ui, id);
+        let single_line = !self.multiline;
+        let mut e = self.at(ui, id, rect, first);
+        // The dialog's first Enter may predate the text stop's registration.
+        e.submitted |= single_line && first && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        e
+    }
+    pub fn at(self, ui: &mut Ui, id: egui::Id, rect: egui::Rect, first: bool) -> Editor {
+        use craft_ui::runtime::focus;
         let edit = self.field.select_all(first).id(id).show_at(ui, rect);
         if first {
             focus::request(ui.ctx(), focus::FocusTarget::Id(id));
@@ -497,14 +536,24 @@ impl<'a> Input<'a> {
                 }
             });
         }
-        // An Enter delivered on the first visible pass belongs to the dialog.
-        // Its text stop was not registered yet when the runtime routed the key.
-        let submit = edit.submitted || first && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        (response, submit, edit.escaped)
+        let finished = edit.submitted || edit.escaped || edit.text_lost_focus || edit.left_by_tab.is_some();
+        Editor { response, submitted: edit.submitted, escaped: edit.escaped, finished, focused: focus::is_focused(ui.ctx(), id), tab: edit.left_by_tab }
     }
 }
 impl Widget for Input<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
-        self.show(ui, false).0
+        self.render(ui, false).response
+    }
+}
+
+fn first_pass(ui: &Ui, id: egui::Id) -> bool {
+    ui.is_visible() && !craft_ui::runtime::measure::active(ui.ctx()) && {
+        let key = id.with("last-drawn");
+        let pass = ui.ctx().cumulative_pass_nr();
+        ui.data_mut(|d| {
+            let previous = d.get_temp::<u64>(key);
+            d.insert_temp(key, pass);
+            previous.is_none_or(|p| p.saturating_add(1) < pass)
+        })
     }
 }

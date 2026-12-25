@@ -318,7 +318,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             });
             foot.add_space(6.0);
             if d.typed_name().is_none() && !d.note.is_empty() && d.sequence() {
-                foot.label(egui::RichText::new(&d.note).color(t.text_dim));
+                foot.caption(egui::RichText::new(&d.note).color(t.text_dim));
             }
             foot.horizontal(|ui| {
                 let mut on = collapse;
@@ -350,7 +350,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 let fps = ui.add(rate).labelled_by(label.id);
                 regs.push(("importDialog.frameRate".into(), fps.rect, format!("{}", d.frame_rate)));
             });
-            foot.label(egui::RichText::new(tr("Sequence Options")).font(Tokens::semibold(12.0)).color(t.text));
+            foot.caption(egui::RichText::new(tr("Sequence Options")).font(Tokens::semibold(12.0)).color(t.text));
             foot.add_space(6.0);
             foot.horizontal(|ui| {
                 let label = ui.caption(tr("File name:"));

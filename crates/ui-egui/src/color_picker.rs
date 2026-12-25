@@ -14,7 +14,7 @@ use craft_ui::{
 use egui::{Color32, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
 use crate::i18n::tr;
-use crate::widgets::{open_popup, popup_is_open, pressed_outside, select_all};
+use crate::widgets::{open_popup, popup_is_open, pressed_outside};
 
 /// A colour button for egui-laid-out rows and dialogs: a swatch that opens [`color_popup`]. Don't
 /// use egui's `color_edit_button_rgb(a)` for project colours: they read linear values, so the
@@ -67,7 +67,8 @@ pub fn color_popup(ui: &mut Ui, id: egui::Id, pos: egui::Pos2, c: &mut [f32; 3])
     });
     // Escape is the picker's: consume it, so nothing later this pass takes it too. While the
     // eyedropper is armed, Escape cancels it and the picker stays open.
-    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+    // With the hex editor focused, Craft routes Escape to that field before drawing the popup.
+    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) || craft_ui::runtime::keys::escape_mods(ui.ctx()).is_some() {
         if armed {
             disarm(ui.ctx(), id);
         } else {
@@ -616,12 +617,8 @@ fn hex_field(ui: &mut Ui, id: egui::Id, c: &mut [f32; 3]) -> bool {
     let mut text = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_else(|| srgb_hex(*c).trim_start_matches('#').to_string());
     let mut changed = false;
     let label = ui.caption("#");
-    let resp = ui
-        .add(egui::TextEdit::singleline(&mut text).id(id.with("edit")).desired_width(62.0).char_limit(7).font(egui::TextStyle::Monospace))
-        .labelled_by(label.id);
-    if resp.gained_focus() {
-        select_all(ui.ctx(), resp.id, &text);
-    }
+    let edit = crate::controls::Input::new(&mut text).id(id.with("edit")).desired_width(62.0).hex().render(ui, false);
+    let resp = edit.response.labelled_by(label.id);
     if resp.changed()
         && let Some(rgb) = hex_rgb(&text)
     {
@@ -631,7 +628,7 @@ fn hex_field(ui: &mut Ui, id: egui::Id, c: &mut [f32; 3]) -> bool {
             changed = true;
         }
     }
-    if resp.has_focus() {
+    if edit.focused {
         ui.data_mut(|d| d.insert_temp(id, text.clone()));
     } else {
         ui.data_mut(|d| d.remove::<String>(id));

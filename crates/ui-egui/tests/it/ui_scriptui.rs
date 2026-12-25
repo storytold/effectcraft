@@ -39,6 +39,29 @@ fn layer_names(h: &Harness<'_, EffectcraftApp>) -> Vec<String> {
     h.state().session.active_comp().map(|c| c.layers.iter().map(|l| l.name.clone()).collect()).unwrap_or_default()
 }
 
+/// A live ScriptUI preview follows the drag, but onChange runs only once, on release.
+#[test]
+fn slider_previews_during_a_drag_and_commits_once() {
+    let mut h = harness();
+    let code = r#"
+        var w = new Window("palette", "Preview");
+        var sl = w.add("slider", undefined, 0, 0, 100);
+        var log = w.add("statictext", undefined, "");
+        sl.onChanging = function () { log.text += "p"; };
+        sl.onChange = function () { log.text += "c"; };
+        w.show();
+    "#;
+    let result = h.state_mut().session.execute("script.run", json!({"code":code, "name":"preview.jsx"})).unwrap();
+    assert_eq!(result["ok"], true, "{result}");
+    h.run_steps(3);
+    let win = h.state().session.script_ui.windows[0].id;
+    let track = rect(&h, &format!("scriptui.{win}.1"));
+    crate::ui_tail::drag(&mut h, track.left_center() + vec2(5., 0.), track.center());
+    let children = &h.state().session.script_ui.windows[0].root.children;
+    let log = &children[1].text;
+    assert!(children[0].value > 0. && log.starts_with("pp") && log.ends_with('c') && log.matches('c').count() == 1, "{log}");
+}
+
 #[test]
 fn script_windows_are_drawn_and_clickable() {
     let mut h = harness();

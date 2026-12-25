@@ -46,10 +46,11 @@ pub struct Number<'a, T> {
     unit: &'a str,
     places: Option<usize>,
     commit: bool,
+    signed: bool,
 }
 impl<'a, T: Scalar> Number<'a, T> {
     pub fn new(value: &'a mut T) -> Self {
-        Self { value, step: 1., range: None, unit: "", places: None, commit: false }
+        Self { value, step: 1., range: None, unit: "", places: None, commit: false, signed: false }
     }
     pub fn step(mut self, step: impl Into<f64>) -> Self {
         self.step = step.into();
@@ -71,9 +72,11 @@ impl<'a, T: Scalar> Number<'a, T> {
         self.commit = true;
         self
     }
-}
-impl<T: Scalar> egui::Widget for Number<'_, T> {
-    fn ui(self, ui: &mut egui::Ui) -> egui::Response {
+    pub fn signed(mut self) -> Self {
+        self.signed = true;
+        self
+    }
+    pub fn render(self, ui: &mut egui::Ui, initial: bool) -> (egui::Response, bool, bool) {
         let current = *self.value;
         // NumberField owns the draft. Only write a real edit back to the
         // project, preserving whole values even when a field is only measured.
@@ -82,6 +85,7 @@ impl<T: Scalar> egui::Widget for Number<'_, T> {
         let codec = NumberCodec::new(Reader::new(), digits)
             .at_least(craft_behavior::decimals_for_step(self.step).min(digits))
             .parse_with(|s| crate::num_math::calc(s, None));
+        let codec = if self.signed { codec.at_least(digits).explicit_plus() } else { codec };
         let mut field = NumberField::new(self.unit.to_owned(), Bind::bound(&mut shown))
             .codec(codec)
             .sizing(Sizing::Content)
@@ -102,10 +106,15 @@ impl<T: Scalar> egui::Widget for Number<'_, T> {
         // rectangle in the layout pass so adjacent labels stay in place.
         let size = field.measure_in(ui, craft_behavior::Proposal::Ideal).max(ui.spacing().interact_size);
         if craft_ui::runtime::measure::active(ui.ctx()) || !ui.is_visible() {
-            return ui.allocate_response(size, egui::Sense::hover());
+            return (ui.allocate_response(size, egui::Sense::hover()), false, false);
         }
         let (id, rect) = ui.allocate_space(size);
-        let mut response = field.id(id).show_at(ui, rect).edit.response;
+        let edit = field.id(id).show_at(ui, rect).edit;
+        if initial && super::first_pass(ui, id) {
+            use craft_ui::runtime::focus;
+            focus::request(ui.ctx(), focus::FocusTarget::Id(id));
+        }
+        let mut response = edit.response;
         if let Some(n) = shown
             && n.is_finite()
             && n != current.number()
@@ -116,7 +125,39 @@ impl<T: Scalar> egui::Widget for Number<'_, T> {
             }
         }
         crate::pointer_wrap::track(&response);
-        crate::pointer_wrap::track_typing(&response);
-        response
+        crate::pointer_wrap::track_number(&response, edit.submitted || edit.text_lost_focus || edit.escaped);
+        (response, edit.submitted, edit.escaped)
     }
+}
+
+impl<T: Scalar> egui::Widget for Number<'_, T> {
+    fn ui(self, ui: &mut egui::Ui) -> egui::Response {
+        self.render(ui, false).0
+    }
+}
+
+/// Keep the track and editable value separate. Layer style bounds apply only
+/// to the track, so typed values outside the track can round-trip unchanged.
+pub fn slider(ui: &mut egui::Ui, value: &mut f64, range: RangeInclusive<f64>, places: usize, unit: &str, label: &str, bounded: bool) -> egui::Response {
+    let mut thumb = value.clamp(*range.start(), *range.end());
+    let size = egui::vec2(ui.spacing().slider_width, ui.spacing().interact_size.y);
+    ui.horizontal(|ui| {
+        let (id, rect) = ui.allocate_space(size);
+        let mut track = craft_ui::value_drag::Slider::new(Bind::bound(&mut thumb), range.clone())
+            .track_press(craft_ui::value_drag::TrackPress::OnPress)
+            .label(label.to_owned())
+            .id(id)
+            .show_at(ui, rect);
+        if track.events.landed().is_some() {
+            track.response.mark_changed();
+            *value = thumb;
+        }
+        let mut number = Number::new(value).precision(places).unit(unit);
+        if bounded {
+            number = number.range(range);
+        }
+        let field = ui.add(number);
+        track.response.union(field)
+    })
+    .inner
 }

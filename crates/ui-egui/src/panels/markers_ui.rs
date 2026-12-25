@@ -132,7 +132,7 @@ pub fn dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     // Cmd+Backspace (Ctrl elsewhere) is Delete, in a text field too.
     let delete_key = super::dialogs::ui_command_key(ctx, egui::Key::Backspace);
     // Cmd+Enter (Ctrl elsewhere) is OK, also in Comment, where Enter types a new line.
-    let ok_key = super::dialogs::ui_command_key(ctx, egui::Key::Enter);
+    let ok_key = super::dialogs::ui_command_key(ctx, egui::Key::Enter) || super::dialogs::ui_enter(ctx);
     let title = d.title.clone();
     super::dialogs::modal(ctx, &title, vec2(520.0, 560.0), t, |ui| {
         egui::Grid::new("marker-grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
@@ -145,8 +145,11 @@ pub fn dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             app.auto.add("dialog.marker.duration", r.rect, "Duration");
             ui.end_row();
             ui.caption(tr("Comment:"));
-            let r = ui.add(egui::TextEdit::multiline(&mut d.comment).id_salt("marker-comment").desired_rows(3).desired_width(320.0));
-            crate::widgets::focus_on_open(ui.ctx(), &r, &d.comment);
+            let edit =
+                crate::controls::Input::new(&mut d.comment).multiline(3).id(ui.make_persistent_id("marker-comment")).desired_width(320.).render(ui, true);
+            cancel |= edit.escaped;
+            ok |= edit.submitted;
+            let r = edit.response;
             app.auto.add("dialog.marker.comment", r.rect, "Comment");
             ui.end_row();
             ui.caption(tr("Chapter:"));
@@ -223,17 +226,17 @@ pub fn dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let r = ui.add(crate::controls::Action::new(egui::RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(app.tokens.accent));
                 app.auto.add("dialog.marker.ok", r.rect, "OK");
-                ok = r.clicked();
+                ok |= r.clicked();
                 let r = ui.action(tr("Cancel"));
                 app.auto.add("dialog.marker.cancel", r.rect, "Cancel");
-                cancel = r.clicked();
+                cancel |= r.clicked();
             });
         });
     });
     app.dialog_state.marker = d.clone();
     delete |= delete_key && !ok && !cancel;
     // Enter is OK, unless a text field has it.
-    if ok || (!cancel && !delete && (ok_key || super::dialogs::ui_enter(ctx))) {
+    if ok || (!cancel && !delete && ok_key) {
         if let Err(e) = app.session.execute("markers.set", draft_params(&d)) {
             app.ui.status = e.to_string();
         }
