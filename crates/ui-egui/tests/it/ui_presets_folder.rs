@@ -45,6 +45,7 @@ fn presets_menu_copies_the_configured_folder_without_editing_the_project() {
             .with_context_setup(effectcraft_ui_egui::framework::install_headless)
             .build_eframe(|_| {
                 let mut app = EffectcraftApp::new(Session::default());
+                app.use_manual_clock();
                 app.session.prefs.general.language = language.into();
                 app.ui.start_screen = false;
                 app.show_panel(PanelKind::EffectsPresets);
@@ -62,6 +63,20 @@ fn presets_menu_copies_the_configured_folder_without_editing_the_project() {
         assert_eq!(click(&mut h, "effects.copyPresetsFolderPath"), [expected.as_str()]);
         h.run_steps(2);
         assert!(h.state().auto.find("effects.copyPresetsFolderPath").is_none());
+        // Copying again just before expiry should give the same message five more seconds.
+        let message = h.state().ui.status.clone();
+        assert!(!message.is_empty());
+        h.state_mut().clock_mut().advance(4.0);
+        click(&mut h, "effects.menu");
+        h.run_steps(3);
+        assert_eq!(click(&mut h, "effects.copyPresetsFolderPath"), [expected.as_str()]);
+        h.step();
+        h.state_mut().clock_mut().advance(2.0);
+        h.step();
+        assert_eq!(h.state().ui.status, message);
+        h.state_mut().clock_mut().advance(4.0);
+        h.step();
+        assert!(h.state().ui.status.is_empty());
         assert_eq!(serde_json::to_value(&h.state().session.project).unwrap(), before);
         assert_eq!(h.state().session.revision, revision);
     }
@@ -73,6 +88,7 @@ fn presets_folder_control_command_returns_the_path_or_a_configuration_error() {
     let ctx = egui::Context::default();
     effectcraft_ui_egui::framework::install_headless(&ctx);
     let expected = expected_folder();
+    let missing = !expected.is_empty() && matches!(std::path::Path::new(&expected).try_exists(), Ok(false));
     let mut reply = None;
     let mut output = ctx.run_ui(Default::default(), |ui| {
         let (request, _rx) = ControlRequest::new("ui.menu.invoke", json!({"id": "effects.copyPresetsFolderPath"}));
@@ -99,6 +115,12 @@ fn presets_folder_control_command_returns_the_path_or_a_configuration_error() {
     } else {
         assert_eq!(reply, Some(json!({"ok": true, "result": {"path": expected}})));
         assert_eq!(copied, [expected.as_str()]);
+        if missing {
+            assert!(!std::path::Path::new(&expected).exists(), "copying a path should not create the folder");
+            assert_eq!(app.ui.status, effectcraft_ui_egui::i18n::tr("Path copied. Use Animation ▸ Save Animation Preset to create the missing folder."));
+        } else {
+            assert_eq!(app.ui.status, effectcraft_ui_egui::i18n::tr("Presets folder path copied."));
+        }
     }
 }
 
