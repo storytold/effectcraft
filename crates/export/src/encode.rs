@@ -5,7 +5,7 @@
 use std::io::Write;
 
 use craft_media::isobmff::{Brand, CodecConfig, ColorInfo, FieldInfo, FourCc, Mp4Writer, PcmConfig, SampleEntry, TrackConfig, WriteSample, WriterOptions};
-use effectcraft_project::render_queue::{AudioFormat, Channels, FieldRender, OutputFormat, ProResProfile, ResizeQuality};
+use effectcraft_project::render_queue::{AudioFormat, Channels, FieldRender, OutputFormat, OutputModule, ProResProfile, ResizeQuality};
 use effectcraft_project::{Comp, ProjectSettings};
 use effectcraft_time::{FrameRate, Tick};
 use rayon::prelude::*;
@@ -128,12 +128,12 @@ struct H264 {
 }
 
 impl H264 {
-    fn new(w: u32, h: u32, rate: FrameRate, kbps: u32, codes: Codes) -> Result<H264> {
+    fn new(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes) -> Result<H264> {
         let mut cfg = craft_video::h264::EncoderConfig::new(w, h, rate.num as u32, rate.den as u32);
         cfg.format = craft_video::h264::PacketFormat::LengthPrefixed;
         cfg.aud = false;
-        cfg.keyint = (rate.as_f64() * 2.0).round().max(1.0) as u32;
-        let kbps = kbps.max(100);
+        cfg.keyint = om.keyint(rate.as_f64());
+        let kbps = om.bitrate_kbps.max(100);
         cfg.rate = craft_video::h264::RateControl::Vbr { target_kbps: kbps, max_kbps: kbps * 3 / 2 };
         cfg.color = craft_video::h264::ColorConfig { primaries: codes.primaries, transfer: codes.transfer, matrix: codes.matrix, full_range: false };
         let enc = craft_video::h264::Encoder::new(cfg).map_err(enc)?;
@@ -375,7 +375,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     };
     let codes = output_codes(&job.project.settings, channels);
     let mut venc: Box<dyn VideoEncoder> = match fmt {
-        OutputFormat::H264 => Box::new(H264::new(w, h, rate, job.output.bitrate_kbps, codes)?),
+        OutputFormat::H264 => Box::new(H264::new(w, h, rate, job.output, codes)?),
         OutputFormat::Hevc => Box::new(crate::hevc_av1::Hevc::new(w, h, rate, job.output, codes)?),
         OutputFormat::Av1 => Box::new(crate::hevc_av1::Av1::new(w, h, rate, job.output, codes)?),
         OutputFormat::Uncompressed => Box::new(crate::uncompressed::Raw::new(w, h, channels == Channels::Rgba)?),
