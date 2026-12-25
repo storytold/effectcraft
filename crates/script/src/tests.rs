@@ -21,6 +21,7 @@ mod panels;
 mod paragraph_justification;
 #[cfg(not(target_arch = "wasm32"))]
 mod render_wait;
+mod resolution_factor;
 #[cfg(not(windows))]
 mod services;
 mod startup;
