@@ -734,7 +734,12 @@ fn source_rect(s: &Session, a: &J) -> R {
         LayerSource::Shape => match l.props.sub("contents") {
             Some(contents) => {
                 let buf = effectcraft_render::shapes::render(&ctx, l, contents, 1.0);
-                if buf.img.width <= 4 { [0.0; 4] } else { [2.0 - buf.offset[1], 2.0 - buf.offset[0], buf.img.width as f64 - 4.0, buf.img.height as f64 - 4.0] }
+                if buf.img.width <= 4 {
+                    [0.0; 4]
+                } else {
+                    // Very large content is drawn at a lower scale.
+                    [2.0 - buf.offset[1], 2.0 - buf.offset[0], buf.img.width as f64 - 4.0, buf.img.height as f64 - 4.0].map(|v| v / buf.scale)
+                }
             }
             None => [0.0; 4],
         },
