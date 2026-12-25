@@ -1915,11 +1915,17 @@ fn queue_follows_both_mattes_with_a_duplicate_id_through_a_cycle() {
     link.id = LayerId(u64::MAX);
     link.switches.video = false;
     comp.layer_mut(LayerId(user)).unwrap().track_matte = matte(link.id.0);
-    link.track_matte = matte(wrapper);
     comp.layers.push(link.clone());
-    link.track_matte = matte(0);
     comp.layers.push(link);
-    assert_eq!(s.queued_missing_effects(), ["vendor.helper.gone"]);
+    // Only one of the two layers with that ID leads back to the wrapper, each in turn, so
+    // following just the first or just the last of them misses the effect.
+    for mattes in [[wrapper, 0], [0, wrapper]] {
+        let comp = std::sync::Arc::make_mut(&mut s.project).comp_mut(outer).unwrap();
+        for (layer, target) in comp.layers.iter_mut().rev().zip(mattes) {
+            layer.track_matte = matte(target);
+        }
+        assert_eq!(s.queued_missing_effects(), ["vendor.helper.gone"], "duplicate mattes {mattes:?}");
+    }
 }
 
 /// The render draws only the layers its filter lets through: Video off, Solo (also the item's
