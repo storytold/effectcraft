@@ -23,6 +23,16 @@ pub enum Key {
     Name(String),
 }
 
+impl Req {
+    /// This request at time 0: the same for every time a property is read at.
+    pub fn any_time(&self) -> Req {
+        match self {
+            Req::Value { comp, layer, path, pre, .. } => Req::Value { comp: *comp, layer: *layer, path: path.clone(), t: secs(0.0), pre: *pre },
+            r => r.clone(),
+        }
+    }
+}
+
 /// Seconds as hashable bits.
 pub type Secs = u64;
 
@@ -232,6 +242,24 @@ pub struct Own<'a> {
     pub path: String,
 }
 
+/// A property whose value needs no expression, kept with the evaluation that reads it: a script
+/// that samples it at many times (a loop looking back frame by frame) gets each value at once
+/// instead of running again from the top for it.
+pub struct Plain {
+    prop: Property,
+    start: Tick,
+    stretch: f64,
+    dims: usize,
+}
+
+impl Plain {
+    /// The answer to a [`Req::Value`] of this property at `t` seconds.
+    pub fn at(&self, t: Secs) -> Resp {
+        let lt = Layer::layer_time_at(self.start, self.stretch, Tick::from_seconds_f64(f64::from_bits(t)));
+        value_resp(&self.prop.value_at(lt), self.dims)
+    }
+}
+
 pub struct Resolver<'a> {
     pub ctx: EvalCtx<'a>,
     pub own: Own<'a>,
@@ -361,6 +389,19 @@ impl<'a> Resolver<'a> {
             return Some((layer, self.own.prop));
         }
         Some((layer, layer.props.prop(path)?))
+    }
+
+    /// The property a [`Req::Value`] reads, when its keyframes alone give the value.
+    pub fn plain(&self, req: &Req) -> Option<Plain> {
+        let Req::Value { comp, layer, path, pre, .. } = req else { return None };
+        let (l, p) = self.prop(*comp, *layer, path)?;
+        // Separated Position reads as the combination of X/Y/Z Position (see `EvalCtx::value`).
+        let separated = || p.match_id == "position" && l.transform().is_some_and(|t| t.get("positionX").is_some());
+        if !pre && (p.has_expression() || separated()) {
+            return None;
+        }
+        let prop = self.ctx_at(*comp, 0.0)?.effective_property(l, p).into_owned();
+        Some(Plain { prop, start: l.start_time, stretch: l.effective_stretch(), dims: prop_dims(l, p) })
     }
 
     pub fn resolve(&self, req: &Req) -> Resp {
