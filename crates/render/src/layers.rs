@@ -17,6 +17,73 @@ std::thread_local! {
 /// Bounded path probes shared by ordinary placement and paired effect-domain travel.
 const SHUTTER_PROBES: usize = 8;
 
+/// The most pixels of motion-blur samples [`Renderer::blurred_source`] keeps at once (512 MiB of
+/// floats); a longer shutter draws each sample again when it is added instead.
+const MAX_KEPT_SAMPLE_PIXELS: u64 = 1 << 25;
+
+/// Where a motion-blur sample's buffer lands.
+struct SampleShape {
+    offset: [f64; 2],
+    size: [u32; 2],
+    scale: f64,
+}
+
+/// Sample buffers kept for the average while they fit a pixel budget.
+struct KeptSamples {
+    bufs: Vec<Buf>,
+    pixels: u64,
+    limit: u64,
+    over: bool,
+}
+
+impl KeptSamples {
+    fn new(limit: u64) -> Self {
+        Self { bufs: vec![], pixels: 0, limit, over: false }
+    }
+
+    /// Keep `b`, or once the budget is passed drop it and everything kept.
+    fn push(&mut self, b: Buf) {
+        if self.over {
+            return;
+        }
+        self.pixels = self.pixels.saturating_add(u64::from(b.img.width) * u64::from(b.img.height));
+        if self.pixels > self.limit {
+            self.over = true;
+            self.bufs = vec![];
+        } else {
+            self.bufs.push(b);
+        }
+    }
+
+    /// Whether every sample is kept.
+    fn complete(&self) -> bool {
+        !self.over
+    }
+}
+
+#[cfg(test)]
+mod kept_samples_tests {
+    use super::*;
+
+    fn buf(w: u32, h: u32) -> Buf {
+        Buf { img: Image::new(w, h), offset: [0.0; 2], scale: 1.0 }
+    }
+
+    #[test]
+    fn samples_past_the_budget_are_not_kept_together() {
+        let mut kept = KeptSamples::new(100);
+        for _ in 0..4 {
+            kept.push(buf(5, 5));
+        }
+        assert!(kept.complete() && kept.bufs.len() == 4);
+        kept.push(buf(5, 5));
+        assert!(!kept.complete(), "the fifth passes the budget");
+        assert!(kept.bufs.is_empty(), "and nothing stays in memory");
+        kept.push(buf(5, 5));
+        assert!(kept.bufs.is_empty());
+    }
+}
+
 /// Source raster geometry, kept separate from its pixels so cache lookup does not draw it.
 #[derive(Clone, Copy)]
 struct SourceWindow {
@@ -414,21 +481,39 @@ impl<'a> Renderer<'a> {
     /// their bounds. Content that also changes its raster scale within the shutter, or would need
     /// an outsized buffer, is drawn once.
     pub(crate) fn blurred_source(&self, ctx: &EvalCtx, layer: &Layer, times: &[Tick]) -> Option<Buf> {
-        let bufs: Vec<Buf> = times.iter().filter_map(|t| self.source(&ctx.at(*t), layer)).collect();
-        let scale = bufs.first()?.scale;
+        // Every sample's pixels are kept for the average only up to a budget; past it a sample
+        // is measured and dropped, and drawn again when it is added, so the samples never sit in
+        // memory together (64 samples of a large layer would, even when their union is allowed).
+        let mut kept = KeptSamples::new(MAX_KEPT_SAMPLE_PIXELS);
+        let mut shape: Vec<SampleShape> = vec![];
+        for t in times {
+            let Some(b) = self.source(&ctx.at(*t), layer) else { continue };
+            shape.push(SampleShape { offset: b.offset, size: [b.img.width, b.img.height], scale: b.scale });
+            kept.push(b);
+        }
+        let scale = shape.first()?.scale;
         // Pixel = layer point × scale + offset: with the largest offset every buffer lands at
         // x + (off - its offset) ≥ 0.
-        let off = [0, 1].map(|i| bufs.iter().map(|b| b.offset[i]).fold(f64::MIN, f64::max));
-        let w = bufs.iter().map(|b| off[0] - b.offset[0] + b.img.width as f64).fold(0.0, f64::max).ceil();
-        let h = bufs.iter().map(|b| off[1] - b.offset[1] + b.img.height as f64).fold(0.0, f64::max).ceil();
-        if bufs.iter().any(|b| (b.scale - scale).abs() > 1e-9) || !(w * h).is_finite() || w * h > (1u64 << 26) as f64 {
+        let off = [0, 1].map(|i| shape.iter().map(|b| b.offset[i]).fold(f64::MIN, f64::max));
+        let w = shape.iter().map(|b| off[0] - b.offset[0] + b.size[0] as f64).fold(0.0, f64::max).ceil();
+        let h = shape.iter().map(|b| off[1] - b.offset[1] + b.size[1] as f64).fold(0.0, f64::max).ceil();
+        if shape.iter().any(|b| (b.scale - scale).abs() > 1e-9) || !(w * h).is_finite() || w * h > (1u64 << 26) as f64 {
             return self.source(ctx, layer);
         }
         let mut acc = Image::new(w as u32, h as u32);
-        let k = 1.0 / bufs.len() as f32;
-        for b in &bufs {
+        let k = 1.0 / shape.len() as f32;
+        let mut add = |b: &Buf| {
             let m = Mat3::translate(vec2(off[0] - b.offset[0], off[1] - b.offset[1]));
             effectcraft_raster::accumulate_warp(&mut acc, &b.img, &m, effectcraft_raster::Sampling::Bilinear, k);
+        };
+        if kept.complete() {
+            kept.bufs.iter().for_each(&mut add);
+        } else {
+            for t in times {
+                if let Some(b) = self.source(&ctx.at(*t), layer) {
+                    add(&b);
+                }
+            }
         }
         Some(Buf { img: acc, offset: off, scale })
     }
