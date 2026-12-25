@@ -721,10 +721,6 @@ mod tests {
     #[rustfmt::skip]
     const KNOWN_NARROWER: &[(&str, &str, u32)] = &[
         ("ec.blur.fastbox", "radius", 3461),
-        ("ec.blur.channel", "redBlurriness", 3462),
-        ("ec.blur.channel", "greenBlurriness", 3462),
-        ("ec.blur.channel", "blueBlurriness", 3462),
-        ("ec.blur.channel", "alphaBlurriness", 3462),
         ("ec.obsolete.gaussianlegacy", "blurriness", 3463),
         ("ec.blur.compound", "maximumBlur", 3465),
         ("ec.blur.ccradial", "amount", 3468),
