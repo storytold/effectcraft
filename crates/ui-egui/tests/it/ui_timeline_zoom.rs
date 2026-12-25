@@ -336,6 +336,45 @@ fn a_press_in_the_ruler_moves_the_current_time() {
     h.step();
 }
 
+fn assert_scrub_below_navigator(outline_width: f32, header_height: f32) {
+    let (mut h, _) = harness();
+    h.state_mut().ui.timeline.outline_width = Some(outline_width);
+    h.state_mut().ui.timeline.pps = Some(200.0);
+    h.state_mut().ui.timeline.start = 10.0;
+    h.run_steps(2);
+
+    let ruler = rect(&h, "timeline.ruler");
+    let navigator = rect(&h, "timeline.navigator");
+    assert_eq!(ruler.max.y - navigator.min.y, header_height - 6.0);
+    let (start, _) = visible(&h);
+    // The point is above the old scrub area and below the navigator's hit targets.
+    let from = pos2(ruler.min.x + 6.0 + 400.0, navigator.max.y + 6.0);
+    let to = from + vec2(100.0, 0.0);
+    h.event(Event::PointerMoved(from));
+    h.step();
+    h.event(Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.step();
+    let time = h.state().session.time().seconds();
+    assert!((time - (start + 2.0)).abs() < 0.05, "press below the navigator should move the CTI: {time}");
+
+    h.event(Event::PointerMoved(to));
+    h.step();
+    let time = h.state().session.time().seconds();
+    assert!((time - (start + 2.5)).abs() < 0.05, "held drag should scrub to the pointer: {time}");
+    h.event(Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.step();
+}
+
+#[test]
+fn ruler_scrubs_below_navigator_in_normal_header() {
+    assert_scrub_below_navigator(500.0, 48.0);
+}
+
+#[test]
+fn ruler_scrubs_below_navigator_in_compact_header() {
+    assert_scrub_below_navigator(420.0, 72.0);
+}
+
 #[test]
 fn dragging_out_of_the_marker_bin_adds_a_comp_marker() {
     let (mut h, _) = harness();

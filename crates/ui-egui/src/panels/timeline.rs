@@ -2569,12 +2569,12 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     header_timecode(app, ui, g);
     header_search_and_switches(app, ui, g);
-    time_navigator(app, ui, g);
+    let navigator_bottom = time_navigator(app, ui, g);
     ruler_background(app, g);
     work_area_bar(app, ui, g);
     cache_bars(app, g);
     ruler_ticks(app, g);
-    ruler_scrub(app, ui, g);
+    ruler_scrub(app, ui, g, navigator_bottom);
     column_header_icons(app, g);
     column_header_interact(app, ui, g);
     // One display context for the rows' values and the Source Name column: with the
@@ -3198,8 +3198,8 @@ fn header_search_and_switches(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &T
     }
 }
 
-/// The time navigator: the visible span as a bar with end handles.
-fn time_navigator(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Tl) {
+/// The time navigator: the visible span as a bar with end handles. Returns the bottom of their hit area.
+fn time_navigator(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Tl) -> f32 {
     let t = g.t;
     let graph_x0 = g.graph_x0;
     let graph_x1 = g.graph_x1;
@@ -3235,8 +3235,9 @@ fn time_navigator(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Tl) {
     }
     let span_px = (graph_x1 - tm.x0) as f64;
     let (t0, t1) = (tm.start, tm.t(graph_x1));
+    let handle_hit_height = nav.height() + 6.0;
     for (end, x) in [("start", nav_vis.min.x), ("end", nav_vis.max.x)] {
-        let hr = Rect::from_center_size(pos2(x, nav.center().y), vec2(10.0, nav.height() + 6.0));
+        let hr = Rect::from_center_size(pos2(x, nav.center().y), vec2(10.0, handle_hit_height));
         let hresp = ui.interact(hr, egui::Id::unique(("tl-nav", end)), Sense::drag());
         app.auto.add(&format!("timeline.navigator.{end}"), hr, if end == "start" { "Time navigator start" } else { "Time navigator end" });
         if hresp.hovered() || hresp.dragged() {
@@ -3250,6 +3251,7 @@ fn time_navigator(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Tl) {
             set_zoom(&mut app.ui.timeline, &comp, span_px / span.max(min_span), fit_pps, keep_t, keep_px);
         }
     }
+    nav.center().y + handle_hit_height * 0.5
 }
 
 fn ruler_background(app: &mut EffectcraftApp, g: &Tl) {
@@ -3440,7 +3442,7 @@ fn ruler_ticks(app: &mut EffectcraftApp, g: &Tl) {
 }
 
 /// Scrubbing in the ruler: the current time follows the pointer.
-fn ruler_scrub(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Tl) {
+fn ruler_scrub(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Tl, navigator_bottom: f32) {
     let graph_x0 = g.graph_x0;
     let graph_x1 = g.graph_x1;
     let pps = g.pps;
@@ -3450,11 +3452,9 @@ fn ruler_scrub(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Tl) {
     let comp = g.comp.clone();
     // Scrub in the ruler: the current time jumps to the pointer as soon as the button goes down
     // (After Effects), then follows it.
-    let rresp = ui.interact(
-        Rect::from_min_max(pos2(graph_x0, ruler.min.y + 12.0), pos2(bin.min.x, ruler.max.y)),
-        egui::Id::unique("tl-ruler"),
-        Sense::click_and_drag(),
-    );
+    // Leave the shared edge to the navigator handles.
+    let scrub = Rect::from_min_max(pos2(graph_x0, navigator_bottom.next_up()), pos2(bin.min.x, ruler.max.y));
+    let rresp = ui.interact(scrub, egui::Id::unique("tl-ruler"), Sense::click_and_drag());
     if ((rresp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down())) || rresp.clicked())
         && let Some(pt) = rresp.interact_pointer_pos()
     {
