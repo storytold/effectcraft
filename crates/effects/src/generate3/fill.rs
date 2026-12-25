@@ -265,7 +265,7 @@ pub fn eyedropper_color(ctx: &EffectCtx, b: &Buf) -> Px {
     EyedropperSample::new(ctx, b).color(&b.img, [0, 0])
 }
 
-/// The centre is rounded once in full buffer coordinates, before cropping.
+/// The centre is floored once in full buffer coordinates, before cropping.
 pub struct EyedropperSample {
     center: [i64; 2],
     radius: f64,
