@@ -734,3 +734,31 @@ fn strict_preflight_keeps_each_job_even_when_picture_sound_and_queue_ids_repeat(
     assert_eq!(refused[0].reason.matches("decode refused").count(), 1);
     assert_eq!(pool.0.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn preflight_checks_actual_segments_and_missing_sources_without_dispatching() {
+    let mut f = Fixture::new("dry-run");
+    let clip = f.footage("missing.mov");
+    queue(&mut f, "Main", clip, "main.mp4");
+    f.s.execute("render.addOutputModule", json!({"format":"png","output":f.text("extra.png")})).unwrap();
+    f.s.prefs.export.segment_sequences = true;
+    f.s.prefs.export.segment_sequence_files = 2;
+    std::fs::remove_file(f.path("missing.mov")).unwrap();
+    let before = f.s.project.render_queue.clone();
+    let strict = f.s.execute("renderQueue.preflight", json!({})).unwrap();
+    assert_eq!(strict["ready"], false);
+    assert!(strict["problems"][0]["status"]["Failed"].as_str().unwrap().contains("missing.mov"));
+    let allowed = f.s.execute("renderQueue.preflight", json!({"allowMissing":true})).unwrap();
+    assert_eq!(allowed["ready"], true);
+    let last = allowed["outputs"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["module"], 2);
+    assert_eq!(last["segment"], 3);
+    assert_eq!(last["frames"], 1);
+    assert_eq!(f.s.project.render_queue, before);
+    assert!(!f.path("main.mp4").exists());
+    f.s.execute("render.addOutputModule", json!({"format":"h264","output":f.text("main.mp4")})).unwrap();
+    for cmd in ["renderQueue.preflight", "renderQueue.render"] {
+        assert!(f.s.execute(cmd, json!({"allowMissing":true})).is_err());
+    }
+    assert!(!f.path("main.mp4").exists());
+}

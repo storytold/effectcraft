@@ -79,7 +79,10 @@ fn protocol_round_trips() {
     s.execute("renderQueue.add", serde_json::json!({})).unwrap();
     let item = s.project.render_queue[0].clone();
     let reqs = [
-        WorkerJob::Render { strict_footage: true, items: vec![vec![(item.clone(), "/out.gif".into())]] },
+        WorkerJob::Render {
+            strict_footage: true,
+            items: vec![vec![crate::render_queue::PlannedOutput { item: item.clone(), path: "/out.gif".into(), module: 1, segment: 1 }]],
+        },
         WorkerJob::Warp { comp, layer: LayerId(3), effect: 9 },
         WorkerJob::WarpPlan { comp, layer: LayerId(3), effect: 9, time: Tick::from_seconds_f64(0.5) },
         WorkerJob::RotoFreeze { comp, layer: LayerId(3), effect: 9 },

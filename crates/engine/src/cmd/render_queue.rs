@@ -873,6 +873,23 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"item": id, "index": i + 2}))
 }
 
+fn preflight(s: &mut Session, p: &Value) -> Result<Value> {
+    not_rendering(s).map_err(EngineError::Other)?;
+    let allow_missing = match p.get("allowMissing") {
+        None => false,
+        Some(Value::Bool(allow)) => *allow,
+        Some(_) => return Err(bad("renderQueue.preflight", "allowMissing must be a boolean")),
+    };
+    let exporter = s.exporter.as_ref().ok_or_else(|| EngineError::Other("export is not available in this build".into()))?;
+    let plan = s.render_plan(&exporter.formats(), allow_missing).map_err(EngineError::Other)?;
+    let outputs: Vec<_> = plan.items.iter().flatten().map(|o| {
+        let frames = s.project.comp(o.item.comp).map(|c| o.item.settings.frame_count(c));
+        json!({"item": o.item.id, "module": o.module, "segment": o.segment, "path": o.path, "frames":frames, "sequence": o.item.output.format.is_sequence()})
+    }).collect();
+    let problems: Vec<_> = plan.problems.iter().map(|(id, status)| json!({"item": id, "status": status, "statusLabel": status.label()})).collect();
+    Ok(json!({"ready": !outputs.is_empty() && problems.is_empty(), "allowMissing": allow_missing, "outputs": outputs, "problems": problems}))
+}
+
 fn render(s: &mut Session, p: &Value) -> Result<Value> {
     let wait = b_p(p, "wait").unwrap_or(true);
     // Absent: the engine renders anyway. A value that is not true or false is refused: it must
@@ -1353,6 +1370,7 @@ pub fn specs() -> Vec<CommandSpec> {
             render
         ),
         cmd!("renderQueue.stop", "Stop Rendering", [], None, "{}", rendering, stop),
+        query!("renderQueue.preflight", "Check Render Queue", "{allowMissing?: bool (default false)}", preflight),
         query!("renderQueue.list", "Render Queue Items", "{}", list),
         query!("renderQueue.progress", "Render Queue Progress", "{}", progress),
         query!("renderQueue.templates", "Render Templates", "{}", templates),

@@ -21,6 +21,7 @@ use effectcraft_render::{EvalCtx, RenderOpts, RenderRead};
 use super::availability;
 use crate::Session;
 use crate::output_guard::Refused;
+use crate::render_queue::PlannedOutput;
 
 /// Two layers of the same vector item can require different decodes.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -246,11 +247,11 @@ impl Session {
     /// A draw at an unknown scale can try a private destination even if its
     /// fallback failed. It cannot claim another item's destination on the
     /// assumption that the draw will succeed. Check only competing items.
-    pub(crate) fn deferred_conflicts(&self, items: &[Vec<(RenderQueueItem, String)>], duplicates: &[crate::output_guard::DuplicateOutput]) -> Vec<Refused> {
+    pub(crate) fn deferred_conflicts(&self, items: &[Vec<PlannedOutput>], duplicates: &[crate::output_guard::DuplicateOutput]) -> Vec<Refused> {
         let competing: BTreeSet<_> = duplicates.iter().filter(|d| d.item != d.with).flat_map(|d| [d.item, d.with]).collect();
         let mut expressions = None;
         let mut refused = Vec::new();
-        for (queued, _) in items.iter().filter_map(|m| m.first()).filter(|(q, _)| competing.contains(&q.id)) {
+        for queued in items.iter().filter_map(|m| m.first().map(|o| &o.item)).filter(|q| competing.contains(&q.id)) {
             for (key, f) in self.footage_read_by(queued, &mut expressions) {
                 if key.draw == Draw::Continuous(None)
                     && let Some(why) = self.footage.render_problem(f, RenderRead::Ordinary)
@@ -272,16 +273,16 @@ impl Session {
 
     /// The queued items of `items` (their [`Session::outputs_of`]) that use footage that cannot be
     /// read, each with why. Items in `skip` are already refused and are not looked at.
-    pub(crate) fn unreadable_footage(&self, items: &[Vec<(RenderQueueItem, String)>], skip: &[Refused]) -> Vec<Refused> {
+    pub(crate) fn unreadable_footage(&self, items: &[Vec<PlannedOutput>], skip: &[Refused]) -> Vec<Refused> {
         // Check each distinct use once across the queue.
         let mut files: BTreeMap<Read, (Option<String>, usize)> = BTreeMap::new();
         let mut reads: Vec<(u64, Vec<Read>)> = Vec::new();
         let mut expressions = None;
         for (ordinal, modules) in items.iter().enumerate() {
-            let Some((queued, _)) = modules.first().filter(|(q, _)| !skip.iter().any(|r| r.item == q.id)) else { continue };
+            let Some(queued) = modules.first().map(|o| &o.item).filter(|q| !skip.iter().any(|r| r.item == q.id)) else { continue };
             let mut read = self.footage_read_by(queued, &mut expressions);
             // Sound is mixed from the originals, whatever proxy the picture is drawn from.
-            if modules.iter().any(|(module, _)| self.writes_audio(module)) {
+            if modules.iter().any(|o| self.writes_audio(&o.item)) {
                 read.extend(self.sound_read_by(queued.comp).into_iter().map(|(id, f)| (Read { id, proxy: false, draw: Draw::Ordinary }, f)));
             }
             let mut keys = Vec::new();
