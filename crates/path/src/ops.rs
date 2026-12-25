@@ -729,18 +729,7 @@ pub fn merge(paths: &[BezPath], mode: MergeMode) -> BezPath {
         }
         return out;
     }
-    let inputs: Vec<(BezPath, FillRule)> = paths.iter().filter(|p| !p.elements().is_empty()).map(|p| (p.clone(), FillRule::NonZero)).collect();
-    if inputs.is_empty() {
-        return BezPath::new();
-    }
-    match mode {
-        MergeMode::Add => crate::boolean::boolean_n(&inputs, |m| m.iter().any(|&b| b)),
-        MergeMode::Subtract => crate::boolean::boolean_n(&inputs, |m| m[0] && !m[1..].iter().any(|&b| b)),
-        MergeMode::Intersect => crate::boolean::boolean_n(&inputs, |m| m.iter().all(|&b| b)),
-        MergeMode::Exclude => crate::boolean::boolean_n(&inputs, |m| m.iter().filter(|&&b| b).count() % 2 == 1),
-        // Handled above (no boolean operation).
-        MergeMode::Merge => crate::boolean::boolean_n(&inputs, |m| m.iter().any(|&b| b)),
-    }
+    crate::boolean::merge_nonzero(paths, mode)
 }
 
 /// Signed area helper used by tests and callers: unsigned non-zero filled area of a path list.

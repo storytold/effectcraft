@@ -520,3 +520,38 @@ fn open_subpaths_reserve_one_element_of_overhead() {
     let lines = vec![line; 349_525];
     assert_eq!(pieces_within_budget(&lines, 3), 2);
 }
+
+#[test]
+fn sparse_merge_matches_dense_nonzero_flags() {
+    let mut ring = sq(0.0, 0.0, 12.0);
+    ring.extend(reverse(&[sq(3.0, 3.0, 6.0)])[0].elements().iter().copied());
+    let mut doubled = sq(1.0, 1.0, 8.0);
+    doubled.extend(sq(1.0, 1.0, 8.0).elements().iter().copied());
+    let mut bow = BezPath::new();
+    bow.move_to((0.0, 0.0));
+    bow.line_to((12.0, 12.0));
+    bow.line_to((0.0, 12.0));
+    bow.line_to((12.0, 0.0));
+    bow.close_path();
+    let mut paths = vec![BezPath::new(), ring, doubled, bow];
+    let mut seed = 7_u32;
+    let mut coord = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        f64::from(seed >> 28)
+    };
+    for _ in 0..8 {
+        paths.push(sq(coord(), coord(), 5.0));
+    }
+    for n in [2, 3, 4, paths.len()] {
+        let inputs: Vec<_> = paths[1..n].iter().map(|p| (p.clone(), FillRule::NonZero)).collect();
+        for mode in [MergeMode::Add, MergeMode::Subtract, MergeMode::Intersect, MergeMode::Exclude] {
+            let dense = crate::boolean::boolean_n(&inputs, |m| match mode {
+                MergeMode::Add | MergeMode::Merge => m.iter().any(|&b| b),
+                MergeMode::Subtract => m[0] && !m[1..].iter().any(|&b| b),
+                MergeMode::Intersect => m.iter().all(|&b| b),
+                MergeMode::Exclude => m.iter().filter(|&&b| b).count() % 2 == 1,
+            });
+            assert_eq!(merge(&paths[..n], mode), dense, "{mode:?}, {n} slots");
+        }
+    }
+}
