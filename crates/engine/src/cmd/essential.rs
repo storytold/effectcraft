@@ -644,6 +644,12 @@ fn set_override(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, lid, src) = instance(s, p, C)?;
     let control = control_p(s, src, p, C)?;
     let uid = master_uid(s, cid, lid, control).ok_or_else(|| bad(C, format!("no control {control} on this instance")))?;
+    let has_item = p.get("item").is_some_and(|i| !i.is_null());
+    let eg = s.project.comp(src).and_then(|c| c.essential.as_ref());
+    // Stored as a value, an item's id would replace a text or a colour with a number.
+    if has_item && !eg.and_then(|e| e.find(control)).is_some_and(|c| matches!(c.kind, EgKind::Media { .. })) {
+        return Err(bad(C, format!("control {control} is not a Media Replacement: give it a `value`, not an `item`")));
+    }
     if let Some(item) = item_p(s, p, "item")? {
         if !matches!(s.project.item(item).map(|i| &i.kind), Some(ItemKind::Footage(f)) if f.has_video) {
             return Err(bad(C, "replacement media must be footage with video"));
@@ -1266,7 +1272,15 @@ pub fn specs() -> Vec<CommandSpec> {
             super::always,
             import_template
         ),
-        cmd!("essential.set", "Set Essential Property", [], None, "{instance? | layer, control: id|name, value | item (media)}", has_instance, set_override),
+        cmd!(
+            "essential.set",
+            "Set Essential Property",
+            [],
+            None,
+            "{instance? | layer, control: id|name, value | item (only a Media Replacement: footage with a picture, id or name)}",
+            has_instance,
+            set_override
+        ),
         cmd!(
             "essential.pushToComp",
             "Push Override Values to Source",
