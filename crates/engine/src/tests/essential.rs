@@ -250,6 +250,9 @@ fn template_export_import_round_trip_with_overrides() {
     let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
     assert!(names.contains(&"manifest.json") && names.contains(&"project.ecproj") && names.contains(&"poster.png"), "{names:?}");
 
+    let project = &entries.iter().find(|(n, _)| n == "project.ecproj").unwrap().1;
+    assert!(project.len() < serde_json::to_vec_pretty(&serde_json::from_slice::<serde_json::Value>(project).unwrap()).unwrap().len());
+
     // A fresh project imports it and gets an instance in its active comp.
     let mut t = Session::default();
     t.execute("comp.new", json!({"name": "Show", "width": 64, "height": 64, "frameRate": 30, "duration": 2})).unwrap();

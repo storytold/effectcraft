@@ -117,7 +117,7 @@ pub fn schedule_flush() {
         let mut failed: Vec<String> = vec![];
         let mut error = None;
         loop {
-            let pending: Vec<_> = STORE.lock().take_pending().into_iter().filter(|p| !failed.contains(&p.key)).collect();
+            let pending = STORE.lock().take_unfailed(&failed);
             if pending.is_empty() {
                 break;
             }
@@ -293,7 +293,7 @@ pub fn restore(s: &mut Session) -> bool {
     };
     s.replace_project(p, meta.path.clone());
     if let Some(st) = meta.state.and_then(|v| serde_json::from_value(v).ok()) {
-        s.state = st;
+        s.restore_editor_state(st);
     }
     if meta.dirty {
         // Unsaved changes stay unsaved.

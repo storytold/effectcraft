@@ -74,11 +74,13 @@ pub use pipeline::{Collapsed, FootagePicture, MediaOverride, PropertyOverride};
 pub const MAX_COLLAPSE_DEPTH: usize = 12;
 
 pub struct Renderer<'a> {
+    frame_lookup: Option<&'a eval::FrameLookup<'a>>,
     /// First failed vector draw with no usable fallback, or required movie (footage, movie
     /// proxy or composition proxy) that gave no frame, shared by the frames and nested
     /// renderers of a strict export. Preview leaves this unset.
     pub vector_failure: Option<&'a std::sync::OnceLock<String>>,
     pub project: &'a Project,
+    cycle_checks: Option<&'a pipeline::CycleChecks>,
     pub footage: &'a dyn FootageSource,
     pub expr: Option<&'a dyn ExprHost>,
     pub opts: RenderOpts,
@@ -88,6 +90,8 @@ pub struct Renderer<'a> {
     /// from the footage source and from the buffers the layer cache serves. `None` records
     /// nothing for the frame (buffers kept in the layer cache still record theirs).
     pub reads: Option<&'a reads::ReadLog>,
+    /// Warn once about a stale Object Matte in this frame or across one export job.
+    pub object_matte_warning: Option<&'a std::sync::Once>,
     /// Optional per-layer timing sink (`frame --bench` / perf readouts).
     pub profile: Option<&'a std::sync::Mutex<Vec<LayerTiming>>>,
     /// GPU backend used when [`RenderOpts::backend`] asks for it.

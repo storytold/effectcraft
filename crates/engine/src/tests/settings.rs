@@ -1476,6 +1476,33 @@ fn atomic_write_survives_a_crash_mid_write() {
 }
 
 #[test]
+fn autosave_filtered_listing_keeps_recovery_and_stale_slots() {
+    use crate::config::{FileOps, StdFiles};
+    let d = tmp("filtered-slots");
+    let (mut s, host) = background_autosave_session(&d);
+    let dir = d.join("saves");
+    assert!(autosave::existing(&dir, "Intro").is_empty());
+    std::fs::create_dir_all(dir.join("Intro auto-save 3.ecproj")).unwrap();
+    for name in ["Intro auto-save 2.ecproj", "Intro auto-save 5.ecproj", "Other auto-save 4.ecproj", "Intro auto-save 2.ecproj.tmp"] {
+        let file = std::fs::File::create(dir.join(name)).unwrap();
+        file.set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000)).unwrap();
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir.join("absent"), dir.join("Intro auto-save 6.ecproj")).unwrap();
+    let have = autosave::existing(&dir, "Intro");
+    assert_eq!(have, autosave::existing_in(host.as_ref(), &dir, "Intro"));
+    assert_eq!(have.iter().map(|e| e.0).collect::<Vec<_>>(), [2, 5]);
+    assert!(StdFiles.list(&dir).len() > have.len());
+    s.prefs.auto_save.max_versions = 2;
+    let project = Some("Intro.ecproj");
+    assert_eq!(autosave::latest_in(host.as_ref(), &s.prefs, project, None), Some(have[1].1.clone()));
+    let plan = autosave::plan_in(&StdFiles, &s.prefs, project, None, Some(2)).unwrap();
+    assert_eq!(plan.slot, 1);
+    assert_eq!(plan.stale, [have[1].1.clone()]);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
 fn autosave_rotates_through_max_versions() {
     let d = tmp("rotate");
     let proj = d.join("Intro.ecproj");
@@ -1686,6 +1713,23 @@ fn interface_language_is_validated_persisted_and_backward_compatible() {
     assert_eq!(Prefs::from_json(r#"{"general":{"undoLevels":17}}"#).general.language, "system");
     assert_eq!(Prefs::from_json(r#"{"general":{"language":"unknown"}}"#).general.language, "system");
     assert_eq!(Prefs::from_json(r#"{"general":{"language":"en"}}"#).general.language, "en", "a chosen language stays");
+}
+
+/// Hindi is stored as `hi` rather than a locale tag, and persists like every other catalog.
+#[test]
+fn hindi_interface_language_is_validated_and_persisted() {
+    let store = Arc::new(MemoryConfig::default());
+    let mut s = Session { config: Some(store.clone()), ..Default::default() };
+    assert!(crate::prefs::LANGUAGES.contains(&("हिन्दी", "hi")));
+    for value in ["hi-IN", "hi_IN", "HI"] {
+        assert!(s.execute("prefs.set", json!({"key": "general.language", "value": value})).is_err(), "{value}");
+    }
+    s.execute("prefs.set", json!({"key": "general.language", "value": "hi"})).unwrap();
+    assert_eq!(s.execute("prefs.get", json!({"key": "general.language"})).unwrap(), json!("hi"));
+    let mut hi = Session { config: Some(store), ..Default::default() };
+    hi.load_settings();
+    assert_eq!(hi.prefs.general.language, "hi");
+    assert_eq!(Prefs::from_json(r#"{"general":{"language":"hi"}}"#).general.language, "hi");
 }
 
 #[test]

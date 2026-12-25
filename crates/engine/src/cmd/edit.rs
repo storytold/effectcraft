@@ -2,7 +2,7 @@
 
 use effectcraft_color::Label;
 use effectcraft_keyframe::Value as KV;
-use effectcraft_project::{Comp, Expression, ItemId, ItemKind, Layer, LayerId, LayerSource, TrackMatte, Uid};
+use effectcraft_project::{Comp, Expression, ItemId, ItemKind, Layer, LayerId, LayerSource, Node, PropGroup, TrackMatte, Uid};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
@@ -292,6 +292,13 @@ fn loose_vertices_selected(s: &Session) -> bool {
     })
 }
 
+fn references_removed(group: &PropGroup, dead: &impl Fn(&KV) -> bool) -> bool {
+    group.children.iter().any(|node| match node {
+        Node::Group(g) => references_removed(g, dead),
+        Node::Prop(p) => dead(&p.value) || p.keys.iter().any(|k| dead(&k.value)),
+    })
+}
+
 /// Compute compensation while all parents still exist. Apply before cloning any split tails.
 fn prepare_removal<'a>(s: &Session, cid: ItemId, comp: &Comp, ids: &'a [LayerId]) -> impl FnOnce(&mut Comp) + use<'a> {
     let orphans: Vec<LayerId> = comp.layers.iter().filter(|l| !ids.contains(&l.id) && l.parent.is_some_and(|p| ids.contains(&p))).map(|l| l.id).collect();
@@ -301,7 +308,11 @@ fn prepare_removal<'a>(s: &Session, cid: ItemId, comp: &Comp, ids: &'a [LayerId]
             return;
         }
         comp.layers.retain(|l| !ids.contains(&l.id));
-        for l in &mut comp.layers {
+        // Check references before mutable access so undo still shares unaffected layers.
+        let dead = |v: &KV| matches!(v, KV::Layer(Some(id)) if ids.contains(&LayerId(*id)));
+        for l in comp.layers.iter_mut_where(|l| {
+            l.parent.is_some_and(|p| ids.contains(&p)) || l.track_matte.is_some_and(|m| ids.contains(&m.layer)) || references_removed(&l.props, &dead)
+        }) {
             if l.parent.is_some_and(|p| ids.contains(&p)) {
                 l.parent = None;
                 if let Some(f) = fixes.iter().find(|f| f.layer == l.id) {
@@ -316,7 +327,6 @@ fn prepare_removal<'a>(s: &Session, cid: ItemId, comp: &Comp, ids: &'a [LayerId]
             // dead id renders as nothing while the UI shows "None", which means "fall back to the
             // comp's Environment Layer" (#2153). Keys carry the same value kind as the property.
             l.props.walk_mut(&mut |p| {
-                let dead = |v: &KV| matches!(v, KV::Layer(Some(id)) if ids.contains(&LayerId(*id)));
                 if dead(&p.value) {
                     p.value = KV::Layer(None);
                 }
@@ -1083,6 +1093,8 @@ fn edit_original(s: &mut Session, _: &Value) -> Result<Value> {
 
 fn purge(s: &mut Session, _: &Value) -> Result<Value> {
     s.history.clear();
+    let current = s.project.clone();
+    s.state.release_views3d(&s.history, &current);
     s.toast("Purged undo history");
     Ok(Value::Null)
 }

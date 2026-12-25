@@ -11,7 +11,7 @@ use effectcraft_project::render_queue::Channels;
 use effectcraft_time::Tick;
 
 use crate::encode::VideoEncoder;
-use crate::pipeline::Stage;
+use crate::pipeline::{Beside, Stage};
 use crate::webm::{CLUSTER, OpusTrack, el, el_uint, finish_segment, frame_ms, video_track, vint, webm_head};
 use crate::{Cx, Report, Result, State, batch_size, io, wants_audio};
 
@@ -66,7 +66,6 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
         |until: Tick, blocks: &mut Vec<Block>, finish: bool| audio.until(job, until, finish, |ms, data| blocks.push(Block { ms, track: 2, key: true, data }));
 
     let batch = batch_size();
-    let mut i = 0;
     let flush_blocks = |blocks: &mut Vec<Block>, file: &mut crate::out::Out, seg_len: &mut u64| -> Result<()> {
         if !blocks.is_empty() {
             let c = cluster(blocks);
@@ -77,22 +76,34 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
         Ok(())
     };
     let mut blocks = vec![];
+    // RGB, or the alpha matte alone (Channels: Alpha); AV1 in WebM carries no alpha track.
+    let channels = if job.output.channels == Channels::Alpha { Channels::Alpha } else { Channels::Rgb };
+    let render = |ks| job.frames(comp, ks, |_, img| job.pixels(&img, comp, channels, w, h));
+    let beside = Beside::shared();
+    let mut i = 0;
+    let mut end = batch.min(total);
+    let mut pixels = render((i..end).collect()).await;
     while i < total {
-        let end = (i + batch).min(total);
-        // RGB, or the alpha matte alone (Channels: Alpha); AV1 in WebM carries no alpha track.
-        let channels = if job.output.channels == Channels::Alpha { Channels::Alpha } else { Channels::Rgb };
-        let frames: Vec<Vec<u8>> = job.frames(comp, (i..end).collect(), |_, img| job.pixels(&img, comp, channels, w, h)).await;
-        for (j, px) in frames.iter().enumerate() {
-            let k = i + j as u64;
-            for p in job.timed(Stage::Encode, || venc.encode(px, k))? {
-                blocks.push(Block { ms: frame_ms(k), track: 1, key: p.key, data: p.data });
+        // Keep the inter-frame encoder in order while rendering one batch ahead.
+        let next_end = end.saturating_add(batch).min(total);
+        let encode = || -> Result<()> {
+            for (j, px) in pixels.into_iter().enumerate() {
+                let k = i + j as u64;
+                for p in job.timed(Stage::Encode, || venc.encode(&px, k))? {
+                    blocks.push(Block { ms: frame_ms(k), track: 1, key: p.key, data: p.data });
+                }
             }
-        }
+            Ok(())
+        };
+        let (encoded, next) = job.beside(beside, render((end..next_end).collect()), encode).await?;
+        encoded?;
         let t_end = if end >= total { span_end } else { job.settings.frame_time(comp, end) };
         job.timed_if(with_audio, Stage::Audio, || audio_until(t_end, &mut blocks, end >= total))?;
         job.timed(Stage::Write, || flush_blocks(&mut blocks, &mut file, &mut seg_len))?;
         st.advance(end - i)?;
+        pixels = next;
         i = end;
+        end = next_end;
     }
     if total == 0 {
         job.timed_if(with_audio, Stage::Audio, || audio_until(span_end, &mut blocks, true))?;

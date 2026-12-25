@@ -258,6 +258,7 @@ pub(crate) struct Cx<'a> {
     pub vector_failure: std::sync::OnceLock<String>,
     pub job: &'a Job<'a>,
     pub project: Project,
+    object_matte_warning: std::sync::Once,
     /// Processed layer buffers shared by the job's frames, as the viewer's layer cache: static
     /// and transform-only layers render once per job (the GPU compositor then uploads them
     /// once). One per compositor; the job's own (dropped with it) or a Render Queue run's.
@@ -406,6 +407,7 @@ impl<'a> Cx<'a> {
             vector_failure: Default::default(),
             job,
             project,
+            object_matte_warning: std::sync::Once::new(),
             caches,
             choice: Mutex::new(None),
             gpu_frames: Mutex::new(None),
@@ -586,6 +588,7 @@ impl<'a> Cx<'a> {
         r.expr = self.job.expr;
         r.accel = self.job.accel;
         r.cache = Some(self.caches.of(on));
+        r.object_matte_warning = self.job.options.object_matte_warning.or(Some(&self.object_matte_warning));
         r
     }
 
@@ -870,7 +873,7 @@ impl<'a> Cx<'a> {
                     (a, lost)
                 } else {
                     let (b, lost_b) = self.render_at(second, on).await;
-                    (interleave(&a, &b, upper_first), lost || lost_b)
+                    (interleave(a, &b, upper_first), lost || lost_b)
                 }
             }
         };
@@ -1218,8 +1221,8 @@ pub(crate) fn describe_choice(c: &Choice) -> String {
 }
 
 /// Weave two fields: the dominant field's lines (even lines when `upper_first`) from `first`.
-pub(crate) fn interleave(first: &Image, second: &Image, upper_first: bool) -> Image {
-    let mut out = first.clone();
+pub(crate) fn interleave(first: Image, second: &Image, upper_first: bool) -> Image {
+    let mut out = first;
     let w = out.width as usize;
     for y in 0..out.height as usize {
         let from_first = (y % 2 == 0) == upper_first;
@@ -1258,20 +1261,7 @@ fn bicubic(src: &Image, w: u32, h: u32) -> Image {
         let mid = effectcraft_raster::warp::resample(src, w * 2, h * 2);
         return bicubic(&mid, w, h);
     }
-    let mut out = Image::new(w, h);
-    let (sx, sy) = (src.width as f64 / w as f64, src.height as f64 / h as f64);
-    for y in 0..h {
-        for x in 0..w {
-            let o = out.idx(x, y);
-            // Clamp to the edge so borders stay opaque.
-            let fx = ((x as f64 + 0.5) * sx).clamp(0.5, src.width as f64 - 0.5);
-            let fy = ((y as f64 + 0.5) * sy).clamp(0.5, src.height as f64 - 0.5);
-            let mut p = src.sample_bicubic(fx, fy);
-            p[3] = p[3].min(1.0);
-            out.data[o] = p;
-        }
-    }
-    out
+    src.resize_bicubic(w, h)
 }
 
 /// Premultiplied 8-bit RGBA (colour matted with black), the colour dithered when `dither`.
@@ -1297,6 +1287,27 @@ mod tests {
     use super::*;
     use rayon::prelude::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn weave_reuses_the_first_field_and_keeps_rows_the_second_cannot_supply() {
+        for upper_first in [true, false] {
+            for (w, h) in [(2, 5), (2, 3), (1, 5)] {
+                let first = Image::filled(2, 5, [1.0; 4]);
+                let storage = first.data.as_ptr();
+                let mut second = Image::new(w, h);
+                for (i, p) in second.data.iter_mut().enumerate() {
+                    *p = [i as f32 + 2.0; 4];
+                }
+                let out = interleave(first, &second, upper_first);
+                assert_eq!(out.data.as_ptr(), storage);
+                for (i, p) in out.data.iter().enumerate() {
+                    let y = i / 2;
+                    let replace = (y % 2 == 1) == upper_first && w == 2 && y < h as usize;
+                    assert_eq!(*p, if replace { second.data[i] } else { [1.0; 4] });
+                }
+            }
+        }
+    }
 
     fn overridden(vars: &[&str]) -> bool {
         let Some(var) = vars.iter().find(|v| std::env::var_os(v).is_some()) else { return false };
@@ -2232,6 +2243,37 @@ mod tests {
             options: Default::default(),
         };
         Cx::new(&job).crop_resize(img)
+    }
+
+    #[test]
+    fn high_quality_resize_matches_individual_samples_bit_for_bit() {
+        // Include an odd border, hard coverage edges, negative and HDR colour,
+        // and reductions on either side of the two-axis prefilter threshold.
+        for (sw, sh, w, h) in [(1, 1, 3, 5), (9, 7, 17, 11), (16, 12, 8, 6), (17, 12, 8, 6), (17, 13, 8, 6)] {
+            let mut src = Image::new(sw, sh);
+            for (i, p) in src.data.iter_mut().enumerate() {
+                *p = [i as f32 / 23.0 - 0.4, (i % 7) as f32 / 3.0, 0.123, if i % 5 < 2 { 0.0 } else { 1.0 }];
+            }
+            let actual = bicubic(&src, w, h);
+            let filtered;
+            let input = if sw > w * 2 && sh > h * 2 {
+                filtered = effectcraft_raster::warp::resample(&src, w * 2, h * 2);
+                &filtered
+            } else {
+                &src
+            };
+            let sx = input.width as f64 / w as f64;
+            let sy = input.height as f64 / h as f64;
+            for y in 0..h {
+                for x in 0..w {
+                    let fx = ((x as f64 + 0.5) * sx).clamp(0.5, input.width as f64 - 0.5);
+                    let fy = ((y as f64 + 0.5) * sy).clamp(0.5, input.height as f64 - 0.5);
+                    let mut expected = input.sample_bicubic(fx, fy);
+                    expected[3] = expected[3].min(1.0);
+                    assert_eq!(actual.data[actual.idx(x, y)].map(f32::to_bits), expected.map(f32::to_bits));
+                }
+            }
+        }
     }
 
     /// Match predicted dimensions across crop, padding, ROI scale, aspect locks and resize qualities.

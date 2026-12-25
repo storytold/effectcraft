@@ -60,6 +60,13 @@ pub trait ConfigStore: Send + Sync {
 pub trait FileOps: Send + Sync {
     /// Files directly in `dir`: (file name, modified time).
     fn list(&self, dir: &Path) -> Vec<(String, std::time::SystemTime)>;
+    /// Filter names before metadata lookups where possible. The default respects the
+    /// host's own directory visibility and ordering.
+    fn list_matching(&self, dir: &Path, matches: &dyn Fn(&str) -> bool) -> Vec<(String, std::time::SystemTime)> {
+        let mut entries = self.list(dir);
+        entries.retain(|(name, _)| matches(name));
+        entries
+    }
     /// Write `data` to `path` atomically, creating its folder.
     fn write(&self, path: &Path, data: &[u8]) -> std::io::Result<()>;
     fn remove(&self, path: &Path) -> std::io::Result<()>;
@@ -71,11 +78,19 @@ pub struct StdFiles;
 
 impl FileOps for StdFiles {
     fn list(&self, dir: &Path) -> Vec<(String, std::time::SystemTime)> {
+        self.list_matching(dir, &|_| true)
+    }
+    fn list_matching(&self, dir: &Path, matches: &dyn Fn(&str) -> bool) -> Vec<(String, std::time::SystemTime)> {
         let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
         rd.flatten()
             .filter_map(|e| {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                if !matches(&name) {
+                    return None;
+                }
                 let m = e.metadata().ok().filter(|m| m.is_file())?.modified().ok()?;
-                Some((e.file_name().to_string_lossy().to_string(), m))
+                Some((name.into_owned(), m))
             })
             .collect()
     }

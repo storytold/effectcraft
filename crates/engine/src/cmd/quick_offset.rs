@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use effectcraft_project::LayerId;
+use effectcraft_project::{Comp, LayerId};
 use effectcraft_time::{TICKS_PER_SECOND, Tick};
 use serde_json::{Value, json};
 
@@ -45,12 +45,28 @@ fn shifted(t: Tick, d: Tick, name: &str, what: &str) -> Result<Tick> {
 }
 
 /// The layers to stagger, in order: unlocked, each once. At least two.
-fn order(name: &str, layers: impl IntoIterator<Item = LayerId>, unlocked: impl Fn(LayerId) -> bool) -> Result<Vec<LayerId>> {
-    let mut out: Vec<LayerId> = vec![];
-    for l in layers {
-        if unlocked(l) && !out.contains(&l) {
-            out.push(l);
+fn order(name: &str, comp: &Comp, layers: impl IntoIterator<Item = LayerId>) -> Result<Vec<LayerId>> {
+    let mut layers = layers.into_iter().peekable();
+    let mut out = vec![];
+    // A drag can have thousands of keys on just a few layers. Look each one up once,
+    // including locked or stale IDs, without indexing the whole stack for a small selection.
+    for id in layers.by_ref() {
+        if !out.contains(&id) {
+            out.push(id);
+            if out.len() == 16 {
+                break;
+            }
         }
+    }
+    if layers.peek().is_some() {
+        let mut unlocked = HashMap::with_capacity(comp.layers.len());
+        for l in &comp.layers {
+            unlocked.entry(l.id).or_insert(!l.switches.locked);
+        }
+        out.retain(|id| unlocked.remove(id) == Some(true));
+        out.extend(layers.filter(|id| unlocked.remove(id) == Some(true)));
+    } else {
+        out.retain(|&id| comp.layer(id).is_some_and(|l| !l.switches.locked));
     }
     if out.len() < 2 {
         return Err(bad(name, "select at least two unlocked layers (or keys on two layers), in the order to offset them"));
@@ -70,7 +86,7 @@ fn layers(s: &mut Session, p: &Value) -> Result<Value> {
     let base = s.history.undo.last().filter(|_| gesture).map(|(_, b)| b.clone());
     let start = base.clone().unwrap_or_else(|| s.project.clone());
     let comp = start.comp(cid).ok_or(EngineError::NoComp)?;
-    let order = order(NAME, ids, |id| comp.layer(id).is_some_and(|l| !l.switches.locked))?;
+    let order = order(NAME, comp, ids)?;
     let moves: Vec<(LayerId, Tick)> = order.iter().copied().zip(shares(d, order.len())).collect();
     s.edit("Quick Offset", merge, |proj, _| {
         if let Some(b) = &base {
@@ -99,7 +115,7 @@ fn keys(s: &mut Session, p: &Value) -> Result<Value> {
     let (from, total, base) = key_gesture(s, merge, d, b_p(p, "fromStart").unwrap_or(false));
     let start = base.clone().unwrap_or_else(|| s.project.clone());
     let comp = start.comp(cid).ok_or(EngineError::NoComp)?;
-    let order = order(NAME, from.iter().map(|k| k.layer), |id| comp.layer(id).is_some_and(|l| !l.switches.locked))?;
+    let order = order(NAME, comp, from.iter().map(|k| k.layer))?;
     let by_layer: HashMap<LayerId, Tick> = order.iter().copied().zip(shares(total, order.len())).collect();
     let next = merge.map(|m| crate::KeyMove { merge: m.to_string(), from: from.clone(), total });
     let moved = s.edit("Quick Offset Keyframes", merge, |proj, st| {
@@ -141,4 +157,26 @@ pub fn specs() -> Vec<CommandSpec> {
             keys
         ),
     ]
+}
+
+#[test]
+fn quick_offset_order_keeps_first_lock_and_first_request_across_large_selections() {
+    use effectcraft_project::{ItemId, LayerSource, Project, build};
+    use effectcraft_time::FrameRate;
+
+    let mut project = Project::default();
+    let mut comp = Comp::new(64, 36, FrameRate::FPS_30, Tick::from_seconds_f64(1.0));
+    for i in 1..=64 {
+        let mut layer = build::layer(&mut project, &comp, "test", LayerSource::Solid { item: ItemId(1) }, (16, 16), None);
+        layer.id = LayerId(i);
+        comp.layers.push(layer);
+    }
+    // Two layers share an ID, but only the first one's lock counts, just as in Comp::layer.
+    comp.layers[0].switches.locked = true;
+    comp.layers[1].id = LayerId(1);
+    let mut requested: Vec<_> = (3..=64).rev().map(LayerId).collect();
+    let expected = requested.clone();
+    requested.splice(40..40, [LayerId(64), LayerId(1), LayerId(99), LayerId(51)]);
+    assert_eq!(order("test", &comp, requested).unwrap(), expected);
+    assert!(order("test", &comp, [LayerId(1), LayerId(3), LayerId(99)].repeat(100)).is_err());
 }

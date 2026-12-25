@@ -15,14 +15,13 @@ on:
 permissions:
   contents: read
 
-# Main runs queue in one group: the running analysis always finishes and publishes coverage, and of
-# the pushes that land meanwhile only the newest waits (GitHub cancels an older waiting run), so a
-# burst of merges is analysed once at its tip instead of once per commit. PR pushes cancel. A PR run
+# Each push to main has its own group, so every main commit is analysed and none is superseded
+# (the nightly signer needs an analysis of its exact commit). PR pushes cancel. A PR run
 # that analyses nothing (no `sonar` label, or another label added) gets a group of its own, so it
 # never cancels a labelled PR's analysis in progress.
 concurrency:
   group: >-
-    sonarcloud-${{ github.ref }}${{ github.event_name == 'pull_request'
+    sonarcloud-${{ github.ref == 'refs/heads/main' && format('main-{0}', github.sha) || github.ref }}${{ github.event_name == 'pull_request'
     && (!contains(github.event.pull_request.labels.*.name, 'sonar')
     || (github.event.action == 'labeled' && github.event.label.name != 'sonar'))
     && format('-skip-{0}', github.run_id) || '' }}

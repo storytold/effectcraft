@@ -43,6 +43,7 @@ impl Session {
             let levels = self.prefs.general.undo_levels.max(1) as usize;
             let current = self.project.clone();
             self.history.trim(levels, &current);
+            self.state.release_views3d(&self.history, &current);
         }
         // Settings ▸ Roto Brush / Face Tracking: load (or drop) the chosen trained models.
         self.apply_models();
@@ -308,7 +309,7 @@ impl Session {
     /// entries included.
     pub fn shortcuts(&self) -> &ShortcutTable {
         self.shortcut_table.get_or_init(|| {
-            let scripts: Vec<String> = crate::commands::scripts::scripts(self).into_iter().filter(|e| !e.panel).map(|e| e.name).collect();
+            let scripts: Vec<String> = crate::commands::scripts::discover(self, Some(false)).into_iter().map(|e| e.name).collect();
             ShortcutTable::build_with_scripts(&self.keymaps, &self.ui_commands, &scripts)
         })
     }

@@ -418,6 +418,10 @@ fn keyboard_nav(app: &mut EffectcraftApp, ctx: &egui::Context) -> Option<ItemId>
 /// Match names and dependency status, retain folder ancestors, and expand them while filtering.
 /// Iterative traversal bounds cyclic document trees and builds each folder's child list once.
 pub(crate) fn visible_rows(app: &EffectcraftApp) -> Vec<(ItemId, usize)> {
+    visible_rows_by(app, |kids| sort_items(kids, &app.ui.project_sort, app.ui.project_sort_desc))
+}
+
+fn visible_rows_by(app: &EffectcraftApp, mut sort: impl FnMut(&mut [&Item])) -> Vec<(ItemId, usize)> {
     let project = &app.session.project;
     let q = app.ui.project_search.to_lowercase();
     let filtered = !q.is_empty() || app.ui.project_status != crate::state::ProjectStatus::All;
@@ -437,10 +441,13 @@ pub(crate) fn visible_rows(app: &EffectcraftApp) -> Vec<(ItemId, usize)> {
     for item in project.items.values() {
         children.entry(item.parent).or_default().push(item);
     }
-    for kids in children.values_mut() {
-        sort_items(kids, &app.ui.project_sort, app.ui.project_sort_desc);
-    }
-    let mut pending: Vec<_> = children.get(&None).into_iter().flatten().rev().map(|i| (*i, 0usize)).collect();
+    // Size sorting reads the filesystem. Only visit sibling lists we will display.
+    let mut siblings = |parent| {
+        let mut kids = children.remove(&parent).unwrap_or_default();
+        sort(&mut kids);
+        kids.into_iter().rev()
+    };
+    let mut pending: Vec<_> = siblings(None).map(|i| (i, 0usize)).collect();
     let mut seen = std::collections::BTreeSet::new();
     let mut rows = Vec::new();
     while let Some((item, depth)) = pending.pop() {
@@ -449,7 +456,7 @@ pub(crate) fn visible_rows(app: &EffectcraftApp) -> Vec<(ItemId, usize)> {
         }
         rows.push((item.id, depth));
         if item.is_folder() && (filtered || app.ui.project_open_folders.contains(&item.id.0)) {
-            pending.extend(children.get(&Some(item.id)).into_iter().flatten().rev().map(|i| (*i, depth.saturating_add(1))));
+            pending.extend(siblings(Some(item.id)).map(|i| (i, depth.saturating_add(1))));
         }
     }
     rows
@@ -2160,6 +2167,39 @@ mod availability_filter_tests {
     use super::*;
     use crate::state::ProjectStatus;
     use effectcraft_engine::project::{Footage, Proxy};
+
+    #[test]
+    fn size_sort_reads_only_reached_folders() {
+        let mut s = effectcraft_engine::Session::default();
+        let p = Arc::make_mut(&mut s.project);
+        let folder = p.add_item("Shots", Label::None, None, ItemKind::Folder);
+        let cycle = p.add_item("Cycle", Label::None, None, ItemKind::Folder);
+        p.item_mut(cycle).unwrap().parent = Some(cycle);
+        let mut plate = |parent| p.add_item("Plate", Label::None, Some(parent), ItemKind::Footage(Footage::default()));
+        let (a, b) = (plate(folder), plate(folder));
+        plate(cycle);
+        let mut app = EffectcraftApp::new(s);
+        let rows = |app: &EffectcraftApp, size| {
+            let mut reads = Vec::new();
+            let rows = visible_rows_by(app, |kids| {
+                sort_by_size(kids, false, |item| {
+                    if item.is_folder() {
+                        return None;
+                    }
+                    reads.push(item.id);
+                    if item.id == a { size } else { Some(10) }
+                });
+            });
+            reads.sort();
+            (rows, reads)
+        };
+        assert_eq!(rows(&app, None), (vec![(folder, 0)], vec![]));
+        app.ui.project_open_folders.insert(folder.0);
+        assert_eq!(rows(&app, Some(20)), (vec![(folder, 0), (b, 1), (a, 1)], vec![a, b]));
+        app.ui.project_open_folders.clear();
+        app.ui.project_search = "plate".into();
+        assert_eq!(rows(&app, Some(10)), (vec![(folder, 0), (a, 1), (b, 1)], vec![a, b]));
+    }
 
     #[test]
     fn status_and_search_keep_only_matching_items_and_their_folder_ancestors() {

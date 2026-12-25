@@ -60,6 +60,8 @@ pub struct ExportJob<'a> {
     /// The compositor the queue item's output modules render on (#3335): the first module
     /// chooses (measuring a GPU project's first frames) and stores it here, the others follow.
     pub renderer: Option<&'a Mutex<Option<effectcraft_render::Backend>>>,
+    /// The saved-matte warning shared by the output modules of one item.
+    pub object_matte_warning: Option<&'a std::sync::Once>,
     /// Settings ▸ Memory & CPU ▸ GPU Frames Rendered at Once: 1 to 3, `None` for Auto.
     pub gpu_frames: Option<usize>,
     /// What each of a one-off export's own two layer caches may hold
@@ -520,6 +522,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
         // first module's file is the item's output.
         let mut r: Result<ExportResult, String> = Err("no output module".into());
         let renderer = Mutex::new(None);
+        let object_matte_warning = std::sync::Once::new();
         let mut completed_output_frames = 0u64;
         for (mi, (mitem, path)) in modules.iter().enumerate() {
             let output_start = web_time::Instant::now();
@@ -554,6 +557,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                 nested_switches: w.nested_switches,
                 caches: Some(&caches),
                 renderer: Some(&renderer),
+                object_matte_warning: Some(&object_matte_warning),
                 gpu_frames: w.gpu_frames,
                 cache_budget: Some(w.cache_budget),
             };
@@ -684,13 +688,17 @@ impl Session {
     /// the project's folder (an unsaved project's against ~/Movies or home). `None` when the comp is gone or the
     /// output is empty ("Needs Output").
     pub fn resolve_output(&self, item: &RenderQueueItem) -> Option<String> {
+        self.resolve_module_output(item, &item.output)
+    }
+
+    pub(crate) fn resolve_module_output(&self, item: &RenderQueueItem, module: &OutputModule) -> Option<String> {
         let comp = self.project.comp(item.comp)?;
         let name = self.project.item(item.comp).map(|i| i.name.clone()).unwrap_or_default();
-        let tpl = item.output.output.trim();
+        let tpl = module.output.trim();
         if tpl.is_empty() {
             return None;
         }
-        let (w, h) = item.output.output_size(comp, &item.settings);
+        let (w, h) = module.output_size(comp, &item.settings);
         let rate = item.settings.rate(comp);
         let n = item.settings.frame_count(comp) as i64;
         let f0 = item.settings.first_frame(comp);
@@ -698,7 +706,7 @@ impl Session {
         let vars =
             TemplateVars { comp_name: &name, project_name: &pname, width: w, height: h, frame_rate: rate.as_f64(), start_frame: f0, end_frame: f0 + n - 1 };
         // The format's extension exactly once, whatever the name or a save dialog added (#293).
-        let p = item.output.format.with_extension(&expand_template(tpl, item.output.format, &vars));
+        let p = module.format.with_extension(&expand_template(tpl, module.format, &vars));
         let path = std::path::Path::new(&p);
         if path.is_absolute() {
             return Some(p);
@@ -845,15 +853,31 @@ impl Session {
                 Some((item.comp, rules, Some(QueuedSamples::new(&item.settings, comp))))
             })
             .collect();
-        let mut seen_nested = Vec::new();
+        // Most queues visit only a few nested comps. Index large traversals once,
+        // keeping every rule that can change which layers or proxies are drawn.
+        const LINEAR_LIMIT: usize = 32;
+        let mut small = Vec::new();
+        let mut indexed = std::collections::HashSet::new();
+        let mut first_visit = |id, QueuedRules { effects, solo_off, guides, proxy }| {
+            let key = (id, effects as u8, solo_off, guides, proxy);
+            if small.len() < LINEAR_LIMIT {
+                if small.contains(&key) {
+                    return false;
+                }
+                small.push(key);
+                if small.len() == LINEAR_LIMIT {
+                    indexed.extend(small.iter().copied());
+                }
+                true
+            } else {
+                indexed.insert(key)
+            }
+        };
         let mut missing = std::collections::BTreeSet::new();
         while let Some((id, rules, samples)) = stack.pop() {
             // Items of the same top-level comp can have different frame rates or field times.
-            if samples.is_none() {
-                if seen_nested.contains(&(id, rules)) {
-                    continue;
-                }
-                seen_nested.push((id, rules));
+            if samples.is_none() && !first_visit(id, rules) {
+                continue;
             }
             let Some(comp) = self.project.comp(id) else { continue };
             // Nested comps may be stretched or time-remapped. Keep their full duration
@@ -991,7 +1015,7 @@ impl Session {
             let modes: Vec<_> = items.iter().flatten().map(|(item, _)| item.settings.proxy_use).collect();
             let req = crate::offload::WorkerRequest {
                 id,
-                project: self.project.to_json(),
+                project: self.project.to_json_compact(),
                 files: crate::offload::files_with_proxies(&self.project, &modes),
                 job: crate::offload::WorkerJob::Render { items, strict_footage: !allow_missing },
             };
@@ -1064,11 +1088,21 @@ impl Session {
                     self.drain_remote_render();
                     let Some(j) = self.render_job.as_ref() else { return true };
                     let Some(r) = j.remote.as_ref() else { return true };
-                    let finished: Vec<u64> =
+                    let pending: Vec<u64> =
                         lock(&j.shared.updates).iter().filter_map(|u| if let ItemUpdate::Finished { id, .. } = u { Some(*id) } else { None }).collect();
+                    // Index the snapshot outside the updates lock for bulk stops. A small
+                    // job can finish near the front of a long queue and needs no index.
+                    let queue = &self.project.render_queue;
+                    let terminal = |item: &RenderQueueItem| matches!(item.status, RenderStatus::Done | RenderStatus::Failed(_));
+                    let finished = (r.ids.len() > 32).then(|| {
+                        let done = queue.iter().filter(|item| terminal(item)).map(|item| item.id);
+                        pending.iter().copied().chain(done).collect::<std::collections::HashSet<_>>()
+                    });
                     for id in &r.ids {
-                        let done = finished.contains(id)
-                            || self.project.render_queue.iter().any(|i| i.id == *id && matches!(i.status, RenderStatus::Done | RenderStatus::Failed(_)));
+                        let done = match &finished {
+                            Some(ids) => ids.contains(id),
+                            None => pending.contains(id) || queue.iter().any(|item| item.id == *id && terminal(item)),
+                        };
                         if !done {
                             lock(&j.shared.updates).push(ItemUpdate::Finished {
                                 id: *id,

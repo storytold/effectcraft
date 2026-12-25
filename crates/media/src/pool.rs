@@ -1133,7 +1133,8 @@ impl MediaPool {
     }
 
     /// Enable or disable reading one frame ahead during sequential playback (on by default on
-    /// native builds; ignored on wasm32).
+    /// native builds; ignored on wasm32). It also lets a decoder decode ahead on the outgoing
+    /// GOP, within the pool's budget, when a source alternates between two GOPs.
     pub fn set_read_ahead(&self, on: bool) {
         self.inner.read_ahead.store(on && cfg!(not(target_arch = "wasm32")), Ordering::Relaxed);
     }
@@ -1387,15 +1388,35 @@ impl MediaPool {
         use std::io::Write;
         let opened = opened.ok_or_else(|| std::io::Error::other("the file can't be opened"))?;
         let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+        const BLOCK: usize = 1 << 16;
+        // At most 512 KiB per writer. Keep the buffered scalar path under memory pressure.
+        let mut scratch = Vec::new();
+        if scratch.try_reserve_exact(frames.min(BLOCK) * 8).is_ok() {
+            scratch.resize(frames.min(BLOCK) * 8, 0);
+        }
         let mut at = 0usize;
         while at < frames {
-            let n = (frames - at).min(1 << 16);
-            for v in Self::read_audio(opened.clone(), sample_time(at, rate), n, rate).map_err(std::io::Error::other)? {
-                out.write_all(&v.to_le_bytes())?;
-            }
+            let n = (frames - at).min(BLOCK);
+            let samples = Self::read_audio(opened.clone(), sample_time(at, rate), n, rate).map_err(std::io::Error::other)?;
+            Self::write_samples(&mut out, &samples, &mut scratch)?;
             at += n;
         }
         out.flush()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn write_samples(out: &mut impl std::io::Write, samples: &[f32], scratch: &mut [u8]) -> std::io::Result<()> {
+        if let Some(bytes) = scratch.get_mut(..std::mem::size_of_val(samples)) {
+            for (dst, sample) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(samples) {
+                *dst = sample.to_le_bytes();
+            }
+            out.write_all(bytes)
+        } else {
+            for sample in samples {
+                out.write_all(&sample.to_le_bytes())?;
+            }
+            Ok(())
+        }
     }
 
     /// `frames` stereo sample frames of `footage`'s audio starting at source time `start`, at
@@ -2293,8 +2314,9 @@ impl Inner {
                 } else {
                     1.0
                 };
-                let vf =
-                    src.video_frame(mt, scale).inspect_err(|e| self.note_problem(path, &slot, Work::Decode, footage.mpeg_picture_clock, &footage.codec, e))?;
+                let budget = if loc.key.q8 && w == 0 && self.read_ahead.load(Ordering::Relaxed) { self.budget() } else { 0 };
+                let vf = crate::craft_source::with_read_ahead(budget, || src.video_frame(mt, scale))
+                    .inspect_err(|e| self.note_problem(path, &slot, Work::Decode, footage.mpeg_picture_clock, &footage.codec, e))?;
                 if w > 0 && (vf.width(), vf.height()) == side((footage.width, footage.height)) {
                     // (8-bit levels of the float frame at that size, to the bit, #4782)
                     if loc.key.q8
@@ -2670,6 +2692,42 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn conform_blocks_preserve_bits_and_propagate_short_write_failures() {
+        use std::io::{ErrorKind, Write};
+        #[derive(Default)]
+        struct Sink {
+            bytes: Vec<u8>,
+            calls: usize,
+            full: bool,
+        }
+        impl Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if self.full && self.calls != 0 {
+                    return Err(ErrorKind::StorageFull.into());
+                }
+                self.calls += 1;
+                let n = bytes.len().min(4093);
+                self.bytes.extend_from_slice(&bytes[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let samples = [-0.0, f32::from_bits(0x7fc00001), f32::NEG_INFINITY, 0.125].repeat(1025);
+        let mut reference = Vec::new();
+        MediaPool::write_samples(&mut reference, &samples, &mut []).unwrap();
+        let mut scratch = vec![0; reference.len() + 80];
+        let mut sink = Sink::default();
+        MediaPool::write_samples(&mut sink, &samples, &mut scratch).unwrap();
+        assert_eq!(sink.bytes, reference);
+        assert!(sink.calls < samples.len());
+        let mut full = Sink { full: true, ..Default::default() };
+        assert_eq!(MediaPool::write_samples(&mut full, &samples, &mut scratch).unwrap_err().kind(), ErrorKind::StorageFull);
+    }
 
     #[test]
     fn picture_clock_preflight_retries_a_transient_open_without_reload() {

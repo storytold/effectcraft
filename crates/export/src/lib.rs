@@ -122,7 +122,8 @@ pub struct JobOptions<'a> {
     /// required movie (footage or proxy) could not be opened or decoded.
     pub strict_footage: bool,
     /// Render Queue stop requests can arrive after the last progress callback,
-    /// while a strict export is replacing existing files.
+    /// while a strict export is replacing existing files. HEVC also checks it between
+    /// progress callbacks, while it re-encodes a reused group's frames.
     pub stop: Option<&'a std::sync::atomic::AtomicBool>,
     /// The render log written next to the output.
     pub log: RenderLog,
@@ -146,6 +147,9 @@ pub struct JobOptions<'a> {
     /// the compositor it chose there, so the item's other output modules encode the same
     /// frames. `None`: the job decides alone.
     pub renderer: Option<&'a std::sync::Mutex<Option<effectcraft_render::Backend>>>,
+    /// The saved-matte warning shared by the output modules of one item. One-off jobs keep
+    /// their own warning.
+    pub object_matte_warning: Option<&'a std::sync::Once>,
     /// Settings ▸ Memory & CPU ▸ GPU Frames Rendered at Once: 1 to 3, or `None` for Auto (from
     /// the device memory a frame measured, #3335). `EFFECTCRAFT_GPU_INFLIGHT` overrides it.
     pub gpu_frames: Option<usize>,
