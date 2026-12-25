@@ -297,12 +297,15 @@ fn select_all(s: &mut Session, p: &Value) -> Result<Value> {
 fn select_related(s: &mut Session, which: &str) -> Result<Value> {
     let comp = s.active_comp().ok_or(EngineError::NoComp)?;
     let mut sel = s.state.selected_keys.clone();
+    // Keep the original selection (including duplicates) in order. Index only membership.
+    let mut selected: std::collections::HashSet<_> = sel.iter().copied().collect();
     let mut props: Vec<(LayerId, Uid)> = sel.iter().map(|k| (k.layer, k.prop)).collect();
     props.sort();
     props.dedup();
     for (lid, uid) in props {
         let Some(pr) = comp.layer(lid).and_then(|l| l.props.find(uid)) else { continue };
-        let picked: Vec<&Keyframe> = pr.keys.iter().filter(|k| sel.iter().any(|r| r.layer == lid && r.prop == uid && r.time == k.time)).collect();
+        let key_ref = |k: &Keyframe| KeyRef { layer: lid, prop: uid, time: k.time };
+        let picked: Vec<&Keyframe> = pr.keys.iter().filter(|k| selected.contains(&key_ref(k))).collect();
         let (Some(first), Some(last)) = (picked.iter().map(|k| k.time).min(), picked.iter().map(|k| k.time).max()) else { continue };
         for k in &pr.keys {
             let hit = match which {
@@ -310,8 +313,8 @@ fn select_related(s: &mut Session, which: &str) -> Result<Value> {
                 "previous" => k.time < first,
                 _ => k.time > last,
             };
-            let r = KeyRef { layer: lid, prop: uid, time: k.time };
-            if hit && !sel.contains(&r) {
+            let r = key_ref(k);
+            if hit && selected.insert(r) {
                 sel.push(r);
             }
         }
