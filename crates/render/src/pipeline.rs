@@ -1824,7 +1824,7 @@ impl<'a> Renderer<'a> {
             return x;
         }
         let mut nb = (*b).clone();
-        color::convert(&mut nb.img, &c);
+        self.pipe.convert_for_blend(&mut nb.img, &c);
         self.keep(key, Arc::new(nb), files).0
     }
 

@@ -243,32 +243,51 @@ impl Pipe {
     /// the canvas has already been quantised after each layer. For an opaque pixel
     /// and independent channel curves there are only 256 possible channel inputs.
     pub(crate) fn convert_and_quantize(&self, img: &mut Image, c: &Conversion) {
-        if self.levels != Some(255.0) || c.matrix.is_some() || c.hlg_ootf.is_some() || img.data.len() < 4096 {
+        if !self.convert_8bit::<true>(img, c) {
             convert(img, c);
             self.quantize(img);
-            return;
         }
+    }
+
+    /// Enter the blending space at full precision. Only the input is quantised.
+    pub(crate) fn convert_for_blend(&self, img: &mut Image, c: &Conversion) {
+        if !self.convert_8bit::<false>(img, c) {
+            convert(img, c);
+        }
+    }
+
+    fn convert_8bit<const QUANTIZE: bool>(&self, img: &mut Image, c: &Conversion) -> bool {
+        if self.levels != Some(255.0) || c.matrix.is_some() || c.hlg_ootf.is_some() || img.data.len() < 4096 {
+            return false;
+        }
+        let apply = |p| {
+            let out = convert_px(p, c);
+            if QUANTIZE { self.quantize_px(out) } else { out }
+        };
         let lut: [f32; 256] = std::array::from_fn(|i| {
             let v = i as f32 * (1.0 / 255.0);
-            self.quantize_px(convert_px([v, v, v, 1.0], c))[0]
+            apply([v, v, v, 1.0])[0]
         });
         img.data.par_iter_mut().for_each(|p| {
             // Quantisation clamps all channels to the rounded alpha.
             if p[3] == 0.0 {
-                *p = [0.0; 4];
+                if QUANTIZE {
+                    *p = [0.0; 4];
+                }
                 return;
             }
             if p[3] == 1.0 {
                 let codes = [p[0], p[1], p[2]].map(|v| (v * 255.0 + 0.5) as u8);
                 // Only substitute exact expanded codes. A noncanonical float can
                 // cross a rounding boundary if quantised before conversion.
-                if (0..3).all(|k| p[k] == codes[k] as f32 * (1.0 / 255.0)) {
+                if (0..3).all(|k| p[k].to_bits() == (codes[k] as f32 * (1.0 / 255.0)).to_bits()) {
                     *p = [lut[codes[0] as usize], lut[codes[1] as usize], lut[codes[2] as usize], 1.0];
                     return;
                 }
             }
-            *p = self.quantize_px(convert_px(*p, c));
+            *p = apply(*p);
         });
+        true
     }
 
     /// Clamp and quantise the pixels of `region` (no-op in 32 bpc). Pixels outside it must
@@ -498,6 +517,26 @@ mod tests {
                     assert_eq!(p.map(f32::to_bits), q.map(f32::to_bits), "{depth:?}, {c:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn entering_linear_blend_keeps_unrounded_values_and_signed_zero() {
+        let pipe = Pipe::of(&ProjectSettings { bit_depth: effectcraft_project::BitDepth::Bpc8, blend_linear: true, ..Default::default() });
+        let c = pipe.to_blend().unwrap();
+        let mut got = Image::new(256, 32);
+        for (i, p) in got.data.iter_mut().enumerate() {
+            *p = effectcraft_raster::expand_u8([i as u8, 15, 29, 255]);
+        }
+        got.data[0] = [-0.0, 0.0, 0.0, 1.0];
+        got.data[1] = [0.31, 0.19, 0.42, 0.5];
+        got.data[2] = [0.13, 0.04, 0.16, 1.0];
+        got.data[3] = [1.0, 0.0, 0.0, 0.0];
+        let mut want = got.clone();
+        convert(&mut want, &c);
+        pipe.convert_for_blend(&mut got, &c);
+        for (p, q) in got.data.iter().zip(&want.data) {
+            assert_eq!(p.map(f32::to_bits), q.map(f32::to_bits));
         }
     }
 
