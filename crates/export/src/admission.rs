@@ -37,12 +37,15 @@ impl Drop for Window<'_> {
     }
 }
 
-fn reserve(reserved: &Mutex<u128>, limit: u64, frame: u64, requested: u64) -> Window<'_> {
+fn reserve(reserved: &Mutex<u128>, limit: u64, frame: u64, requested: u64, movie: bool) -> Window<'_> {
     let mut used = reserved.lock().unwrap_or_else(PoisonError::into_inner);
     let room = u128::from(limit).saturating_sub(*used);
     // One frame must make progress even if it alone exceeds the estimate.
     // Charge that frame too until the job ends.
     let frames = (room / u128::from(frame.max(1))).min(u128::from(requested)).max(1) as u64;
+    // A movie must stop at every mux boundary. Use the smallest reservation
+    // that still gets there in the same number of batches (e.g. 2+2, not 3+1).
+    let frames = if movie && frames < requested { requested.div_ceil(requested.div_ceil(frames)) } else { frames };
     let bytes = u128::from(frames) * u128::from(frame);
     *used += bytes;
     Window { reserved, bytes, frames, group: requested }
@@ -82,7 +85,7 @@ pub(crate) fn admit(job: &crate::Cx<'_>, comp: &Comp, total: u64) -> Window<'sta
     // and unmeasured allocations. Respect a smaller session budget too.
     let budget = effectcraft_render::memory::Accountant::global().budget() as u64;
     let limit = free.map_or(crate::CACHE_BUDGET as u64, |n| n / 2).min(budget);
-    let window = reserve(&RESERVED, limit, frame, requested);
+    let window = reserve(&RESERVED, limit, frame, requested, job.output.format.is_movie());
     if window.frames < requested {
         log::info!(target: "effectcraft_export", "{}: {} of {requested} frames per batch ({frame} estimated bytes/frame, {limit} shared bytes)", job.options.label, window.frames);
     }
@@ -97,25 +100,33 @@ mod tests {
     #[test]
     fn simultaneous_jobs_share_bytes_and_return_them_on_drop() {
         let used = Mutex::new(0);
-        let first = reserve(&used, 100, 30, 2);
-        let second = reserve(&used, 100, 20, 8);
+        let first = reserve(&used, 100, 30, 2, false);
+        let second = reserve(&used, 100, 20, 8, false);
         assert_eq!(first.bytes + second.bytes, 100);
-        let oversized = reserve(&used, 100, u64::MAX, 8);
+        let oversized = reserve(&used, 100, u64::MAX, 8, false);
         assert_eq!(oversized.frames, 1);
         drop(first);
-        assert_eq!(reserve(&used, 100, 20, 8).frames, 1);
+        assert_eq!(reserve(&used, 100, 20, 8, false).frames, 1);
         drop(oversized);
-        assert_eq!(reserve(&used, 100, 20, 8).frames, 3);
+        assert_eq!(reserve(&used, 100, 20, 8, false).frames, 3);
         drop(second);
-        assert_eq!(reserve(&used, 100, 20, 8).frames, 5);
-        assert_eq!(reserve(&used, 0, u64::MAX, 8).frames, 1);
+        assert_eq!(reserve(&used, 100, 20, 8, false).frames, 5);
+        assert_eq!(reserve(&used, 0, u64::MAX, 8, false).frames, 1);
         assert_eq!(used.into_inner().unwrap(), 0);
+    }
+
+    #[test]
+    fn even_movie_batches_leave_room_for_another_export() {
+        let used = Mutex::new(0);
+        let window = reserve(&used, 30, 10, 4, true);
+        assert_eq!(window.frames * 2, window.group, "split the group evenly");
+        assert_eq!(reserve(&used, 30, 5, 4, false).frames, 2, "another job gets the spare slot's bytes");
     }
 
     #[test]
     fn partial_batches_keep_mux_boundaries_and_flush_the_tail() {
         let used = Mutex::new(0);
-        let window = reserve(&used, 30, 10, 4);
+        let window = reserve(&used, 30, 10, 5, true);
         let mut i = 0;
         let mut groups = vec![];
         while i < 11 {
@@ -126,7 +137,7 @@ mod tests {
             }
             i = end;
         }
-        assert_eq!(groups, [4, 8, 11]);
+        assert_eq!(groups, [5, 10, 11]);
     }
 
     #[test]
