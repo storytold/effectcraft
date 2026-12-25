@@ -22,7 +22,7 @@
 //!
 //! This module is plain Rust (no browser APIs) so it is unit-tested natively.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -162,6 +162,53 @@ pub enum PriorCollapse {
     Superseded,
 }
 
+/// Optional accelerator for a single batch. Bound both bucket count and copied
+/// key bytes. Any allocation failure leaves the ordered vector authoritative.
+#[derive(Default)]
+enum DirtyIndex {
+    #[default]
+    Small,
+    Indexed {
+        keys: HashSet<String>,
+        bytes: usize,
+    },
+    Scan,
+}
+
+impl DirtyIndex {
+    const MAX_BYTES: usize = 2 << 20;
+
+    fn insert(keys: &mut HashSet<String>, bytes: &mut usize, key: &str) -> bool {
+        if keys.len() >= 65536 || key.len() > Self::MAX_BYTES - *bytes || keys.try_reserve(1).is_err() {
+            return false;
+        }
+        let mut owned = String::new();
+        if owned.try_reserve_exact(key.len()).is_err() {
+            return false;
+        }
+        owned.push_str(key);
+        *bytes += key.len();
+        keys.insert(owned)
+    }
+
+    fn contains_or_insert(&mut self, dirty: &[String], key: &str) -> bool {
+        if matches!(self, Self::Small) && dirty.len() >= 128 {
+            let (mut keys, mut bytes) = (HashSet::new(), 0);
+            *self = if dirty.iter().all(|k| Self::insert(&mut keys, &mut bytes, k)) { Self::Indexed { keys, bytes } } else { Self::Scan };
+        }
+        if let Self::Indexed { keys, bytes } = self {
+            if keys.contains(key) {
+                return true;
+            }
+            if !Self::insert(keys, bytes, key) {
+                *self = Self::Scan;
+            }
+            return false;
+        }
+        dirty.iter().any(|k| k == key)
+    }
+}
+
 /// The in-memory copy of the store plus the writes not yet flushed.
 #[derive(Default)]
 pub struct Mirror {
@@ -169,6 +216,7 @@ pub struct Mirror {
     /// Keys changed since the last [`Mirror::take_pending`], in first-change order. A key a
     /// prior gate holds back stays here until the gate lets it flush.
     dirty: Vec<String>,
+    dirty_index: DirtyIndex,
     /// Replacements held back until their kept prior revision is confirmed stored, by
     /// canonical path ([`PriorGate`]).
     prior_gates: BTreeMap<String, PriorGate>,
@@ -389,7 +437,7 @@ impl Mirror {
     }
 
     fn touch(&mut self, key: &str) {
-        if !self.dirty.iter().any(|k| k == key) {
+        if !self.dirty_index.contains_or_insert(&self.dirty, key) {
             self.dirty.push(key.to_string());
         }
     }
@@ -414,6 +462,7 @@ impl Mirror {
     pub fn take_pending(&mut self) -> Vec<Pending> {
         let (ready, held): (Vec<String>, Vec<String>) = std::mem::take(&mut self.dirty).into_iter().partition(|key| !self.held(key));
         self.dirty = held;
+        self.dirty_index = DirtyIndex::Small;
         ready
             .into_iter()
             .map(|key| match self.entries.get(&key) {
@@ -1043,6 +1092,35 @@ impl SnapshotMeta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_batches_coalesce_in_order_across_holds_and_fallback() {
+        for oversized in [false, true] {
+            let mut m = Mirror::default();
+            let mut keys: Vec<_> = (0..256).map(|i| format!("files/{i}")).collect();
+            if oversized {
+                keys[200].push_str(&"x".repeat(DirtyIndex::MAX_BYTES));
+            }
+            for key in &keys {
+                m.put(key, Arc::from([1]), 1.0, true);
+            }
+            m.gate_prior("/1", 1, 2, PriorStage::Prior);
+            for key in keys.iter().rev() {
+                m.remove(key);
+                m.retry(key);
+            }
+            m.put(&keys[0], Arc::from([2]), 2.0, true);
+            let pending = m.take_pending();
+            assert_eq!(pending.iter().map(|p| &p.key).collect::<Vec<_>>(), keys.iter().filter(|k| *k != &keys[1]).collect::<Vec<_>>());
+            assert_eq!(pending[0].version, m.get(&keys[0]).unwrap().version);
+            assert!(pending[1..].iter().all(|p| p.data.is_none()));
+            m.retry(&keys[1]);
+            assert!(m.take_pending().is_empty());
+            m.remove("prior/1");
+            m.retry(&keys[0]);
+            assert_eq!(m.take_pending().into_iter().map(|p| p.key).collect::<Vec<_>>(), [keys[1].clone(), keys[0].clone()]);
+        }
+    }
 
     #[test]
     fn typed_save_names() {
