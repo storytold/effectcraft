@@ -2534,3 +2534,27 @@ fn app_purge_throws_instead_of_continuing_after_failed_disk_cleanup() {
         assert!(job.result["left"].as_u64().is_some_and(|n| n > 0));
     }
 }
+
+#[test]
+fn script_key_summaries_preserve_comp_times_selection_and_coercion() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("Keys", 100, 100, 1, 10, 25);
+        var l = c.layers.addNull(), p = l.transform.rotation;
+        var empty = false;
+        try { p.nearestKeyIndex(0); } catch (e) { empty = e.message.includes("has no keyframes"); }
+        p.setValuesAtTimes([0.25, 0.75], [1, 2]);
+        l.stretch = -100;
+        p.setSelectedAtKey(2, true);
+        var t = [p.keyTime(1), p.keyTime(2)], calls = 0;
+        var mid = { valueOf: function () { calls++; return (t[0] + t[1]) / 2; } };
+        [empty, p.__keys("count"), p.__keys("times"), t, p.selectedKeys,
+         p.nearestKeyIndex(mid), calls, p.nearestKeyIndex(String(t[1])), p.nearestKeyIndex(NaN)]
+        "#,
+    );
+    assert_eq!(o.result[2], o.result[3]);
+    let times = &o.result[3];
+    assert_eq!(o.result, json!([true, 2, times, times, [2], 1, 2, 2, 0]));
+}

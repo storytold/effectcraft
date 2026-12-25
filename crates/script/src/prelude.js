@@ -921,11 +921,7 @@ Property.prototype.property = function () { return null; };
   def("isSeparationLeader", function () { return this.__info().matchId === "position" && this.__info().depth === 2; });
   def("separationDimension", function () { var m = this.__info().matchId; return m === "positionY" ? 1 : m === "positionZ" ? 2 : 0; });
   def("separationLeader", function () { return this.isSeparationFollower ? this.parentProperty.property("ADBE Position") : null; });
-  def("selectedKeys", function () {
-    var k = this.__keys(), out = [];
-    for (var i = 0; i < k.length; i++) if (k[i].selected) out.push(i + 1);
-    return out;
-  });
+  def("selectedKeys", function () { return this.__keys("selected"); });
   def("isDropdownEffect", function () { return false; });
 
   // Essential Graphics: expose this property in `comp` (its own composition).
@@ -944,7 +940,7 @@ Property.prototype.property = function () { return null; };
   P.getSeparationFollower = function (dim) {
     return this.parentProperty.property(["ADBE Position_0", "ADBE Position_1", "ADBE Position_2"][dim]);
   };
-  P.__keys = function () { return __get("keys", { comp: this.__layer.__comp, layer: this.__layer.__id, uid: this.__uid }); };
+  P.__keys = function (field) { return __get("keys", { field: field, comp: this.__layer.__comp, layer: this.__layer.__id, uid: this.__uid }); };
   P.__key = function (i) {
     i = __num(i, "keyIndex");
     // Only the key asked for: fetching the whole list made every key call linear (#814).
@@ -1036,10 +1032,10 @@ Property.prototype.property = function () { return null; };
     return __call("prop.addKey", this.__ref({ time: t, timeBase: "comp", snapToFrame: false })).index + 1;
   };
   P.nearestKeyIndex = function (t) {
-    var k = this.__keys(), best = 0, d = Infinity;
+    var k = this.__keys("times"), best = 0, d = Infinity;
     if (!k.length) throw __err("\"" + this.name + "\" has no keyframes");
     for (var i = 0; i < k.length; i++) {
-      var e = Math.abs(k[i].time - t);
+      var e = Math.abs(k[i] - t);
       if (e < d) { d = e; best = i + 1; }
     }
     return best;
@@ -1059,10 +1055,10 @@ Property.prototype.property = function () { return null; };
   // EffectCraft extension: remove an inclusive range with one engine edit instead of
   // cloning the project for every removed key. Indices are one-based as in removeKey.
   P.removeKeys = function (first, last) {
-    var keys = this.__keys();
+    var count = this.__keys("count");
     first = __num(first, "first key");
     last = __num(last, "last key");
-    if (!Number.isInteger(first) || !Number.isInteger(last) || first < 1 || last < first || last > keys.length)
+    if (!Number.isInteger(first) || !Number.isInteger(last) || first < 1 || last < first || last > count)
       throw __err("removeKeys: key range is out of bounds");
     var targets = [];
     for (var i = first; i <= last; i++)

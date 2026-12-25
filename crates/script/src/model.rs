@@ -569,11 +569,19 @@ fn interp(i: Interp) -> &'static str {
 }
 
 fn keys(s: &Session, a: &J) -> R {
-    let (cid, c, l) = layer_of(s, a)?;
+    let (_, c, l) = layer_of(s, a)?;
     let uid = u(a, "uid").ok_or("missing uid")?;
     let p = l.props.find(uid).ok_or("the property no longer exists (it was deleted)")?;
+    let field = a.get("field").and_then(J::as_str);
+    match field {
+        Some("count") => return Ok(json!(p.keys.len())),
+        Some("times") => return Ok(J::Array(p.keys.iter().map(|k| json!(key_comp_time(l, k.time).seconds())).collect())),
+        _ => {}
+    }
     let sel: Vec<Tick> = s.state.selected_keys.iter().filter(|k| k.layer == l.id && k.prop == uid).map(|k| k.time).collect();
-    let _ = cid;
+    if field == Some("selected") {
+        return Ok(J::Array(p.keys.iter().enumerate().filter(|(_, k)| sel.contains(&k.time)).map(|(i, _)| json!(i + 1)).collect()));
+    }
     let dims = if p.spatial { 1 } else { p.value.dims().max(1) };
     // Each side's ease as it plays (After Effects reports linear and auto-Bezier sides this way
     // too), else as stored; influence is stored as a fraction, scripts see percent.
