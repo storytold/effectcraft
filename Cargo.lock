@@ -3253,6 +3253,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "unicode-segmentation",
 ]
 
 [[package]]

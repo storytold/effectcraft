@@ -1245,14 +1245,80 @@ pub fn para_style_json(p: &ParaStyle) -> J {
     })
 }
 
+/// For each character of `text`, the index of the first character of its grapheme cluster: a
+/// Thai vowel or tone mark, a combining accent or an emoji modifier points at its base.
+fn cluster_bases(text: &str) -> Vec<usize> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut out = Vec::with_capacity(text.len());
+    for g in text.graphemes(true) {
+        let base = out.len();
+        out.extend(std::iter::repeat_n(base, g.chars().count()));
+    }
+    out
+}
+
+/// The character range of the grapheme cluster holding `ci` (the one starting at `ci` when it is
+/// a boundary), or `len..len` at the end. Stops at the cluster, so a caret near the start of a long
+/// text doesn't segment the rest of it.
+fn cluster_around(text: &str, ci: usize) -> Range<usize> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut pos = 0;
+    for g in text.graphemes(true) {
+        let end = pos + g.chars().count();
+        if ci < end {
+            return pos..end;
+        }
+        pos = end;
+    }
+    pos..pos
+}
+
+/// The character index after the grapheme cluster at `ci`: where Right and Delete go, so a
+/// letter with its vowel and tone mark (กี่) is one step.
+pub fn next_cluster(text: &str, ci: usize) -> usize {
+    cluster_around(text, ci).end
+}
+
+/// The character index where the grapheme cluster holding `ci` starts: the start of a Delete from a
+/// caret that sits inside a cluster, so the whole cluster goes.
+pub fn cluster_start(text: &str, ci: usize) -> usize {
+    cluster_around(text, ci).start
+}
+
+/// The character index where the grapheme cluster before `ci` starts: where Left goes.
+pub fn prev_cluster(text: &str, ci: usize) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
+    let (mut pos, mut start) = (0, 0);
+    for g in text.graphemes(true) {
+        if pos >= ci {
+            break;
+        }
+        start = pos;
+        pos += g.chars().count();
+    }
+    start
+}
+
+/// For each character, whether it belongs to a word: a letter or digit, or a mark on one (Thai
+/// vowels and tone marks aren't alphanumeric themselves). A cluster counts as a word's when any of
+/// its characters is a letter or digit, so a prepended sign (U+0600) doesn't hide the digit after it.
+fn word_chars(text: &str) -> Vec<bool> {
+    let bases = cluster_bases(text);
+    let mut word = vec![false; bases.len()];
+    for (c, &b) in text.chars().zip(&bases) {
+        word[b] |= c.is_alphanumeric();
+    }
+    bases.into_iter().map(|b| word[b]).collect()
+}
+
 /// Word boundaries for caret movement: the start of the word left of `ci`.
 pub fn word_left(text: &str, ci: usize) -> usize {
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = ci.min(chars.len());
-    while i > 0 && !chars[i - 1].is_alphanumeric() {
+    let word = word_chars(text);
+    let mut i = ci.min(word.len());
+    while i > 0 && !word[i - 1] {
         i -= 1;
     }
-    while i > 0 && chars[i - 1].is_alphanumeric() {
+    while i > 0 && word[i - 1] {
         i -= 1;
     }
     i
@@ -1260,12 +1326,12 @@ pub fn word_left(text: &str, ci: usize) -> usize {
 
 /// The end of the word right of `ci`.
 pub fn word_right(text: &str, ci: usize) -> usize {
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = ci.min(chars.len());
-    while i < chars.len() && !chars[i].is_alphanumeric() {
+    let word = word_chars(text);
+    let mut i = ci.min(word.len());
+    while i < word.len() && !word[i] {
         i += 1;
     }
-    while i < chars.len() && chars[i].is_alphanumeric() {
+    while i < word.len() && word[i] {
         i += 1;
     }
     i
@@ -1277,9 +1343,11 @@ pub fn word_at(text: &str, ci: usize) -> Range<usize> {
     if chars.is_empty() {
         return 0..0;
     }
+    let word = word_chars(text);
     let i = ci.min(chars.len() - 1);
-    let class = |c: char| {
-        if c.is_alphanumeric() {
+    let class = |j: usize| {
+        let c = chars[j];
+        if word[j] {
             0
         } else if matches!(c, '\r' | '\n') {
             2
@@ -1289,12 +1357,12 @@ pub fn word_at(text: &str, ci: usize) -> Range<usize> {
             3
         }
     };
-    let k = class(chars[i]);
+    let k = class(i);
     let (mut a, mut b) = (i, i + 1);
-    while a > 0 && class(chars[a - 1]) == k && k != 2 {
+    while a > 0 && class(a - 1) == k && k != 2 {
         a -= 1;
     }
-    while b < chars.len() && class(chars[b]) == k && k != 2 {
+    while b < chars.len() && class(b) == k && k != 2 {
         b += 1;
     }
     a..b
@@ -1303,6 +1371,39 @@ pub fn word_at(text: &str, ci: usize) -> Range<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Thai letter with its vowel and tone mark is one step for the caret and Delete, and its
+    /// marks belong to its word.
+    #[test]
+    fn thai_marks_stay_with_their_letter() {
+        let t = "กี่ปี น้ำ";
+        assert_eq!(next_cluster(t, 0), 3, "after ก ี ่");
+        assert_eq!(next_cluster(t, 3), 5);
+        assert_eq!(prev_cluster(t, 5), 3);
+        assert_eq!(prev_cluster(t, 3), 0);
+        assert_eq!(prev_cluster(t, 2), 0, "from inside a cluster, back to its start");
+        let n = t.chars().count();
+        assert_eq!(next_cluster(t, n), n);
+        assert_eq!(next_cluster(t, 1), 3, "from inside a cluster, to its end");
+        assert_eq!(cluster_start(t, 1), 0, "and its start");
+        assert_eq!(cluster_start(t, 3), 3);
+        assert_eq!(cluster_start(t, n), n);
+        assert_eq!(word_right(t, 0), 5, "the tone mark doesn't end the word");
+        assert_eq!(word_left(t, n), 6);
+        assert_eq!(word_at(t, 1), 0..5);
+        assert_eq!(word_at(t, 7), 6..n);
+        // Latin is unchanged.
+        assert_eq!(word_right("ab cd", 0), 2);
+        assert_eq!(next_cluster("ab", 0), 1);
+    }
+
+    /// A cluster that starts with a prepended sign (U+0600) and holds a digit is part of the word.
+    #[test]
+    fn a_prepended_sign_does_not_hide_the_digit_after_it() {
+        let t = "\u{0600}12";
+        assert_eq!(word_at(t, 1), 0..3);
+        assert_eq!(word_left(t, 3), 0);
+    }
 
     #[test]
     fn variations_merge_by_tag_and_reject_too_many_axes() {
