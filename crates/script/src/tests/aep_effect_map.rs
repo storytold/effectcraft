@@ -5,23 +5,7 @@ use crate::matchnames::EFFECTS;
 
 /// Effects the AEP importer converts whose After Effects match name scripts do not know yet
 /// (`effect()` gives our id for them). Adding one to `EFFECTS` removes it from here.
-const ONLY_IN_AEP_MAP: &[&str] = &[
-    "ec.3d.cryptomatte",
-    "ec.3d.extractor",
-    "ec.3d.identifier",
-    "ec.blur.ccradial",
-    "ec.blur.ccradialfast",
-    "ec.channel.removecolormatting",
-    "ec.color.cccolorneutralizer",
-    "ec.color.cctoner",
-    "ec.color.colorstabilizer",
-    "ec.distort.ccbendit",
-    "ec.distort.ccpowerpin",
-    "ec.generate.cclightsweep",
-    "ec.noise.noisehls",
-    "ec.obsolete.gaussianlegacy",
-    "ec.utility.hdrcompression",
-];
+const ONLY_IN_AEP_MAP: &[&str] = &[];
 
 /// How many `EFFECTS` entries the AEP importer does not convert (it reports them as unmapped).
 const ONLY_IN_SCRIPT_NAMES: usize = 85;

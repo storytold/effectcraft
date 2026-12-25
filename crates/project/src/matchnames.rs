@@ -33,6 +33,7 @@ const LAYER_GROUPS: &[(&str, &str)] = &[
     ("layerStyles", "ADBE Layer Styles"),
     ("motionTrackers", "ADBE MTrackers"),
     ("timeRemap", "ADBE Time Remapping"),
+    ("essential", "ADBE Layer Overrides"),
 ];
 
 const TRANSFORM: &[(&str, &str)] = &[
@@ -120,7 +121,8 @@ pub const TEXT_ANIMATOR_PROPERTIES: &[(&str, &str)] = &[
 
 /// Companion properties that exist below an animator but are not kinds `addProperty` accepts:
 /// they come with Tracking (Track Type), Skew (Skew Axis) and per-character 3D Rotation
-/// (X and Y Rotation). Lookup and `.matchName` know them; `addProperty` does not.
+/// (X and Y Rotation). Lookup and `.matchName` know them, and
+/// `addProperty` takes them by match name.
 pub const TEXT_ANIMATOR_COMPANIONS: &[(&str, &str)] = &[
     ("trackingType", "ADBE Text Track Type"),
     ("skewAxis", "ADBE Text Skew Axis"),
@@ -131,7 +133,20 @@ pub const TEXT_ANIMATOR_COMPANIONS: &[(&str, &str)] = &[
 const TEXT_SELECTORS: &[(&str, &str)] =
     &[("rangeSelector", "ADBE Text Selector"), ("wigglySelector", "ADBE Text Wiggly Selector"), ("expressionSelector", "ADBE Text Expressible Selector")];
 
-const TEXT_RANGE_SELECTOR: &[(&str, &str)] = &[("start", "ADBE Text Percent Start"), ("end", "ADBE Text Percent End"), ("offset", "ADBE Text Percent Offset")];
+const TEXT_RANGE_SELECTOR: &[(&str, &str)] =
+    &[("start", "ADBE Text Percent Start"), ("end", "ADBE Text Percent End"), ("offset", "ADBE Text Percent Offset"), ("advanced", "ADBE Text Range Advanced")];
+const TEXT_RANGE_ADVANCED: &[(&str, &str)] = &[
+    ("units", "ADBE Text Range Units"),
+    ("basedOn", "ADBE Text Range Type2"),
+    ("mode", "ADBE Text Selector Mode"),
+    ("amount", "ADBE Text Selector Max Amount"),
+    ("shape", "ADBE Text Range Shape"),
+    ("smoothness", "ADBE Text Selector Smoothness"),
+    ("easeHigh", "ADBE Text Levels Max Ease"),
+    ("easeLow", "ADBE Text Levels Min Ease"),
+    ("randomize", "ADBE Text Randomize Order"),
+    ("randomSeed", "ADBE Text Random Seed"),
+];
 
 const CAMERA: &[(&str, &str)] = &[
     ("zoom", "ADBE Camera Zoom"),
@@ -235,6 +250,32 @@ const SHAPE_PROPS: &[(&str, &str, &str)] = &[
     ("stroke", "dashes", "ADBE Vector Stroke Dashes"),
     ("stroke", "taper", "ADBE Vector Stroke Taper"),
     ("stroke", "wave", "ADBE Vector Stroke Wave"),
+    ("gfill", "blend", "ADBE Vector Blend Mode"),
+    ("gfill", "composite", "ADBE Vector Composite Order"),
+    ("gfill", "rule", "ADBE Vector Fill Rule"),
+    ("gfill", "type", "ADBE Vector Grad Type"),
+    ("gfill", "start", "ADBE Vector Grad Start Pt"),
+    ("gfill", "end", "ADBE Vector Grad End Pt"),
+    ("gfill", "highlightLength", "ADBE Vector Grad HiLite Length"),
+    ("gfill", "highlightAngle", "ADBE Vector Grad HiLite Angle"),
+    ("gfill", "colors", "ADBE Vector Grad Colors"),
+    ("gfill", "opacity", "ADBE Vector Fill Opacity"),
+    ("gstroke", "blend", "ADBE Vector Blend Mode"),
+    ("gstroke", "composite", "ADBE Vector Composite Order"),
+    ("gstroke", "type", "ADBE Vector Grad Type"),
+    ("gstroke", "start", "ADBE Vector Grad Start Pt"),
+    ("gstroke", "end", "ADBE Vector Grad End Pt"),
+    ("gstroke", "highlightLength", "ADBE Vector Grad HiLite Length"),
+    ("gstroke", "highlightAngle", "ADBE Vector Grad HiLite Angle"),
+    ("gstroke", "colors", "ADBE Vector Grad Colors"),
+    ("gstroke", "opacity", "ADBE Vector Stroke Opacity"),
+    ("gstroke", "width", "ADBE Vector Stroke Width"),
+    ("gstroke", "cap", "ADBE Vector Stroke Line Cap"),
+    ("gstroke", "join", "ADBE Vector Stroke Line Join"),
+    ("gstroke", "miter", "ADBE Vector Stroke Miter Limit"),
+    ("gstroke", "dashes", "ADBE Vector Stroke Dashes"),
+    ("gstroke", "taper", "ADBE Vector Stroke Taper"),
+    ("gstroke", "wave", "ADBE Vector Stroke Wave"),
     ("trim", "start", "ADBE Vector Trim Start"),
     ("trim", "end", "ADBE Vector Trim End"),
     ("trim", "offset", "ADBE Vector Trim Offset"),
@@ -243,6 +284,28 @@ const SHAPE_PROPS: &[(&str, &str, &str)] = &[
     ("repeater", "offset", "ADBE Vector Repeater Offset"),
     ("repeater", "composite", "ADBE Vector Repeater Order"),
     ("repeater", "transform", "ADBE Vector Repeater Transform"),
+    ("repeaterTransform", "anchor", "ADBE Vector Repeater Anchor"),
+    ("repeaterTransform", "position", "ADBE Vector Repeater Position"),
+    ("repeaterTransform", "scale", "ADBE Vector Repeater Scale"),
+    ("repeaterTransform", "rotation", "ADBE Vector Repeater Rotation"),
+    ("repeaterTransform", "startOpacity", "ADBE Vector Repeater Opacity 1"),
+    ("repeaterTransform", "endOpacity", "ADBE Vector Repeater Opacity 2"),
+    ("wigglerTransform", "anchor", "ADBE Vector Wiggler Anchor"),
+    ("wigglerTransform", "position", "ADBE Vector Wiggler Position"),
+    ("wigglerTransform", "scale", "ADBE Vector Wiggler Scale"),
+    ("wigglerTransform", "rotation", "ADBE Vector Wiggler Rotation"),
+    ("taper", "units", "ADBE Vector Taper Length Units"),
+    ("taper", "startLength", "ADBE Vector Taper Start Length"),
+    ("taper", "endLength", "ADBE Vector Taper End Length"),
+    ("taper", "startWidth", "ADBE Vector Taper Start Width"),
+    ("taper", "endWidth", "ADBE Vector Taper End Width"),
+    ("taper", "startEase", "ADBE Vector Taper Start Ease"),
+    ("taper", "endEase", "ADBE Vector Taper End Ease"),
+    ("wave", "amount", "ADBE Vector Taper Wave Amount"),
+    ("wave", "units", "ADBE Vector Taper Wave Units"),
+    ("wave", "wavelength", "ADBE Vector Taper Wavelength"),
+    ("wave", "cycles", "ADBE Vector Taper Wave Cycles"),
+    ("wave", "phase", "ADBE Vector Taper Wave Phase"),
     ("round", "radius", "ADBE Vector RoundCorner Radius"),
     ("pucker", "amount", "ADBE Vector PuckerBloat Amount"),
     ("twist", "angle", "ADBE Vector Twist Angle"),
@@ -414,6 +477,21 @@ pub const EFFECTS: &[(&str, &str)] = &[
     ("ec.utility.applylut", "ADBE Apply Color LUT2"),
     ("ec.utility.cineon", "ADBE Cineon Converter2"),
     ("ec.utility.growbounds", "ADBE GROW BOUNDS"),
+    ("ec.3d.cryptomatte", "Cryptomatte"),
+    ("ec.3d.extractor", "EXtractoR"),
+    ("ec.3d.identifier", "IDentifier"),
+    ("ec.blur.ccradial", "CC Radial Blur"),
+    ("ec.blur.ccradialfast", "CC Radial Fast Blur"),
+    ("ec.channel.removecolormatting", "ADBE Remove Color Matting"),
+    ("ec.color.cccolorneutralizer", "CS Color Neutralizer"),
+    ("ec.color.cctoner", "CC Toner"),
+    ("ec.color.colorstabilizer", "ADBE Deflicker"),
+    ("ec.distort.ccbendit", "CC Bend It"),
+    ("ec.distort.ccpowerpin", "CC Power Pin"),
+    ("ec.generate.cclightsweep", "CC Light Sweep"),
+    ("ec.noise.noisehls", "ADBE Noise HLS2"),
+    ("ec.obsolete.gaussianlegacy", "ADBE Gaussian Blur"),
+    ("ec.utility.hdrcompression", "ADBE HDR ToneMap"),
 ];
 
 fn find<'a>(t: &'a [(&str, &'a str)], k: &str) -> Option<&'a str> {
@@ -442,6 +520,15 @@ const LEGACY_EFFECTS: &[(&str, &str)] = &[
 /// AE match name of an effect id (falls back to the id).
 pub fn effect(id: &str) -> String {
     find(EFFECTS, id).map(str::to_string).unwrap_or_else(|| id.to_string())
+}
+
+/// A placed effect's match name. A control set imported from After Effects keeps its own name in
+/// the group's kind (`Pseudo/0.25`); its match id has the slash and dots replaced.
+fn placed_effect(n: &Node) -> String {
+    match n.as_group().map(|g| &g.kind) {
+        Some(crate::GroupKind::Effect { effect: e }) if e.starts_with("Pseudo/") => e.clone(),
+        _ => effect(n.match_id()),
+    }
 }
 
 /// Our effect id for an AE effect match name (or a legacy one, see `LEGACY_EFFECTS`).
@@ -603,7 +690,7 @@ pub fn node(chain: &[&Node]) -> String {
         "transform" if chain.len() == 2 => find(TRANSFORM, id).map(str::to_string).unwrap_or_else(own),
         "masks" if chain.len() == 2 => "ADBE Mask Atom".into(),
         "masks" if chain.len() == 3 => find(MASK, id).map(str::to_string).unwrap_or_else(own),
-        "effects" if chain.len() == 2 => effect(id),
+        "effects" if chain.len() == 2 => placed_effect(last),
         "effects" if chain.len() == 3 => {
             let fx = parent.and_then(Node::as_group);
             match fx {
@@ -611,7 +698,7 @@ pub fn node(chain: &[&Node]) -> String {
                     let params = numbered(g);
                     let pos = params.iter().position(|c| c.uid() == last.uid()).unwrap_or(0);
                     let i = param_number(&g.match_id, &params, id, pos);
-                    format!("{}-{i:04}", effect(&g.match_id))
+                    format!("{}-{i:04}", parent.map(placed_effect).unwrap_or_default())
                 }
                 None => own(),
             }
@@ -621,6 +708,7 @@ pub fn node(chain: &[&Node]) -> String {
         "text" if pid == "animators" => "ADBE Text Animator".into(),
         "text" if pid == "selectors" => find(TEXT_SELECTORS, id).map(str::to_string).unwrap_or_else(own),
         "text" if pid == "rangeSelector" => find(TEXT_RANGE_SELECTOR, id).map(str::to_string).unwrap_or_else(own),
+        "text" if pid == "advanced" => find(TEXT_RANGE_ADVANCED, id).map(str::to_string).unwrap_or_else(own),
         "text" if pid == "properties" && chain.len() == 5 && chain.get(1).is_some_and(|n| n.match_id() == "animators") => {
             find(TEXT_ANIMATOR_PROPERTIES, id).or_else(|| find(TEXT_ANIMATOR_COMPANIONS, id)).map(str::to_string).unwrap_or_else(own)
         }
@@ -637,7 +725,13 @@ pub fn node(chain: &[&Node]) -> String {
                 }
                 return find(SHAPE_ITEMS, id).map(str::to_string).unwrap_or_else(own);
             }
-            if let Some((_, _, m)) = SHAPE_PROPS.iter().find(|(item, prop, _)| *item == pid && *prop == id) {
+            // The Transform of a Repeater or Wiggle Transform has names of its own.
+            let item_id = match (grand.map(|g| g.match_id()), pid) {
+                (Some("repeater"), "transform") => "repeaterTransform",
+                (Some("wiggler"), "transform") => "wigglerTransform",
+                _ => pid,
+            };
+            if let Some((_, _, m)) = SHAPE_PROPS.iter().find(|(item, prop, _)| *item == item_id && *prop == id) {
                 return m.to_string();
             }
             if pid == "dashes" {
@@ -660,15 +754,30 @@ mod tests {
         AE_EFFECTS.lines().filter(|l| !l.starts_with('#') && !l.is_empty()).map(|l| l.split_once('\t').unwrap_or((l, ""))).collect()
     }
 
+    /// A control set of After Effects keeps the name scripts look it up by, and so do its controls.
+    #[test]
+    fn a_control_set_keeps_its_match_name() {
+        let mut next = 1;
+        let mut ids = crate::build::Ids(&mut next);
+        let mut fx = ids.group("Pseudo_Rig pin02", "Pin");
+        fx.kind = crate::GroupKind::Effect { effect: "Pseudo/Rig pin02".into() };
+        fx.children.push(ids.prop("param1", "Size", effectcraft_keyframe::Value::Scalar(3.0)).into());
+        let size = fx.children[0].clone();
+        let (all, fx) = (Node::Group(ids.group("effects", "Effects")), Node::Group(fx));
+        assert_eq!(node(&[&all, &fx]), "Pseudo/Rig pin02");
+        assert!(node(&[&all, &fx, &size]).starts_with("Pseudo/Rig pin02-0"));
+    }
+
     /// #3113: every effect match name we emit is one After Effects lists (case matters: its
     /// `addProperty("ADBE Ellipse")` fails), and the current version, not a hidden obsolete one,
-    /// unless After Effects only has that one.
+    /// unless After Effects only has that one. The list holds first-party names only, so the
+    /// others are checked against the .aep map instead (`effect_names_agree_with_the_aep_effect_map`).
     #[test]
     fn effect_names_are_after_effects_names() {
         let ae = ae_effects();
         // Obsolete in After Effects without a current replacement (Puppet is added by its tool).
-        let only_obsolete = ["ADBE Color Key", "ADBE Luma Key", "ADBE FreePin3"];
-        for (id, m) in EFFECTS {
+        let only_obsolete = ["ADBE Color Key", "ADBE Gaussian Blur", "ADBE Luma Key", "ADBE FreePin3"];
+        for (id, m) in EFFECTS.iter().filter(|(_, m)| ["ADBE", "APC", "VISINF"].iter().any(|p| m.starts_with(p))) {
             let Some((_, cat)) = ae.iter().find(|(n, _)| n == m) else { panic!("{id}: After Effects has no effect {m:?}") };
             assert!(!cat.contains("Obsolete") || only_obsolete.contains(m), "{id}: {m:?} is After Effects' obsolete version");
         }
@@ -693,6 +802,19 @@ mod tests {
         assert_eq!(current_name("ADBE Noise2-0001"), None);
         assert_eq!(current_name("ADBE Noise-01"), None);
         assert_eq!(current_name("ADBE Gaussian Blur 2"), None);
+    }
+
+    #[test]
+    fn gradient_settings_have_after_effects_names() {
+        let n = |m: &str| Node::from(crate::PropGroup::new(1, m, m));
+        let contents = n("contents");
+        for (item, id, name) in [
+            ("gfill", "start", "ADBE Vector Grad Start Pt"),
+            ("gfill", "opacity", "ADBE Vector Fill Opacity"),
+            ("gstroke", "width", "ADBE Vector Stroke Width"),
+        ] {
+            assert_eq!(node(&[&contents, &n(item), &n(id)]), name);
+        }
     }
 
     #[test]
@@ -736,7 +858,7 @@ mod tests {
     }
 
     /// #1063: the companions an animator property brings (Track Type, Skew Axis, X / Y Rotation)
-    /// have their After Effects names too, though `addProperty` does not accept them.
+    /// have their After Effects names too, though they are no kinds of their own.
     #[test]
     fn text_animator_companions_have_after_effects_names() {
         let n = |m: &str| Node::from(crate::PropGroup::new(1, m, m));
@@ -746,6 +868,17 @@ mod tests {
             assert_eq!(node(&[&text, &animators, &animator, &properties, &prop]), *name);
             assert!(!TEXT_ANIMATOR_PROPERTIES.iter().any(|(k, m)| k == id || m == name), "{id} is not an addProperty kind");
         }
+    }
+
+    #[test]
+    fn settings_nested_in_shape_items_have_after_effects_names() {
+        let n = |m: &str| Node::from(crate::PropGroup::new(1, m, m));
+        let (contents, transform, rotation) = (n("contents"), n("transform"), n("rotation"));
+        assert_eq!(node(&[&contents, &n("repeater"), &transform, &rotation]), "ADBE Vector Repeater Rotation");
+        assert_eq!(node(&[&contents, &n("wiggler"), &transform, &rotation]), "ADBE Vector Wiggler Rotation");
+        assert_eq!(node(&[&contents, &n("group"), &transform, &rotation]), "ADBE Vector Rotation");
+        assert_eq!(node(&[&contents, &n("stroke"), &n("taper"), &n("startWidth")]), "ADBE Vector Taper Start Width");
+        assert_eq!(node(&[&contents, &n("stroke"), &n("wave"), &n("amount")]), "ADBE Vector Taper Wave Amount");
     }
 
     #[test]

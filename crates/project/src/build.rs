@@ -305,6 +305,11 @@ pub fn text_anim_props(ids: &mut Ids, kind: &str, three_d: bool) -> Vec<Property
                 vec![ids.prop("rotation", "Rotation", Value::Scalar(0.0)).with_ui(ParamUi::Angle)]
             }
         }
+        // Companions on their own, as a script adds them.
+        "skewAxis" => vec![ids.prop("skewAxis", "Skew Axis", Value::Scalar(0.0)).with_ui(ParamUi::Angle)],
+        "trackingType" => vec![tracking_type(ids)],
+        "rotationX" => vec![ids.prop("rotationX", "X Rotation", Value::Scalar(0.0)).with_ui(ParamUi::Angle)],
+        "rotationY" => vec![ids.prop("rotationY", "Y Rotation", Value::Scalar(0.0)).with_ui(ParamUi::Angle)],
         "opacity" => vec![pct_slider(ids, "opacity", "Opacity", 100.0, 0.0)],
         "transformAll" => ["anchor", "position", "scale", "skew", "rotation", "opacity"].iter().flat_map(|k| text_anim_props(ids, k, three_d)).collect(),
         "lineAnchor" => vec![ids.prop("lineAnchor", "Line Anchor", Value::Scalar(0.0)).with_ui(ParamUi::Percent)],
@@ -329,11 +334,14 @@ pub fn text_anim_props(ids: &mut Ids, kind: &str, three_d: bool) -> Vec<Property
         "sideColor" => vec![ids.prop("sideColor", "Side Color", Value::Color([1.0, 0.0, 0.0, 1.0])).with_ui(ParamUi::Color)],
         "backColor" => vec![ids.prop("backColor", "Back Color", Value::Color([1.0, 0.0, 0.0, 1.0])).with_ui(ParamUi::Color)],
         "tracking" => {
-            let tt = fixed(ids.prop("trackingType", "Tracking Type", Value::Enum(0)).with_ui(popup(&["Before & After", "Before", "After"])));
-            vec![tt, ids.prop("tracking", "Tracking Amount", Value::Scalar(0.0))]
+            vec![tracking_type(ids), ids.prop("tracking", "Tracking Amount", Value::Scalar(0.0))]
         }
         _ => vec![],
     }
+}
+
+fn tracking_type(ids: &mut Ids) -> Property {
+    fixed(ids.prop("trackingType", "Tracking Type", Value::Enum(0)).with_ui(popup(&["Before & After", "Before", "After"])))
 }
 
 fn char_alignment(ids: &mut Ids) -> Property {

@@ -2292,12 +2292,54 @@ fn text_animator_companion_properties_resolve_by_name() {
         props.addProperty("ADBE Text Skew");
         var type = props.property("ADBE Text Track Type");
         var axis = props.property("ADBE Text Skew Axis");
-        var added = "";
+        var added = "", count = props.numProperties, again = props.addProperty("ADBE Text Skew Axis").matchName;
         try { props.addProperty("ADBE Text Track Type"); added = "added"; } catch (e) { added = "refused"; }
-        [type ? type.matchName : null, axis ? axis.matchName : null, added]
+        [type ? type.matchName : null, axis ? axis.matchName : null, added, again, props.numProperties - count]
         "#,
     );
-    assert_eq!(o.result, json!(["ADBE Text Track Type", "ADBE Text Skew Axis", "refused"]));
+    assert_eq!(o.result, json!(["ADBE Text Track Type", "ADBE Text Skew Axis", "refused", "ADBE Text Skew Axis", 0]));
+}
+
+/// A script adds and removes X and Y Rotation of a text animator one by one, and the letters turn in 3D.
+#[test]
+fn text_animator_x_and_y_rotation_are_added_on_their_own() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var t = app.project.items.addComp("Turn", 640, 360, 1, 5, 30).layers.addText("Abc");
+        var g = t.property("ADBE Text Properties").property("ADBE Text Animators").addProperty("ADBE Text Animator").property("ADBE Text Animator Properties");
+        var x = g.addProperty("ADBE Text Rotation X"), y = g.addProperty("ADBE Text Rotation Y");
+        var flat = t.threeDLayer;
+        x.setValue(30);
+        var both = [x.matchName, y.matchName, g.numProperties, x.value];
+        g.property("ADBE Text Rotation X").remove();
+        var k = g.addProperty("ADBE Text Track Type"), n = g.numProperties; g.addProperty("ADBE Text Tracking Amount");
+        [both, n, g.property(1).matchName, k.matchName, g.numProperties, flat, t.threeDLayer]
+        "#,
+    );
+    assert_eq!(o.result, json!([["ADBE Text Rotation X", "ADBE Text Rotation Y", 2, 30], 2, "ADBE Text Rotation Y", "ADBE Text Track Type", 3, false, true]));
+}
+
+/// A one-number property takes a one-number array, by value and by key; a longer array stays an error.
+#[test]
+fn a_one_number_property_takes_a_one_number_array() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("One", 640, 360, 1, 5, 30);
+        var r = c.layers.addSolid([1, 0, 0], "s", 640, 360, 1).property("Rotation");
+        r.setValue([15]);
+        var plain = r.value;
+        r.setValueAtTime(0, [10]);
+        r.setValueAtTime(3, [40]);
+        var refused = "no error";
+        try { r.setValueAtTime(4, [1, 2]); } catch (e) { refused = e.message; }
+        [plain, r.numKeys, r.keyValue(2), refused]
+        "#,
+    );
+    assert_eq!(o.result, json!([15, 2, 40, "value must be a number, not an array"]));
 }
 
 /// #1936: an array whose length doesn't match the property's dimension is an error in After
@@ -2593,4 +2635,206 @@ fn script_collection_queries_follow_mutations_and_report_bounds() {
             0
         ])
     );
+}
+
+#[test]
+fn effect_settings_use_after_effects_units() {
+    // Drop Shadow's Opacity is 0..255 and Fill's 0..1 in scripts; both are a percent here.
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"var c = app.project.items.addComp("F", 100, 100, 1, 2, 12); var l = c.layers.addSolid([1,1,1], "S", 100, 100, 1);
+           var P = l.property("ADBE Effect Parade");
+           var d = P.addProperty("ADBE Drop Shadow").property("ADBE Drop Shadow-0002"), was = d.value; d.setValue(255);
+           var f = P.addProperty("ADBE Fill").property("ADBE Fill-0005"); f.setValueAtTime(0, 0); f.setValueAtTime(1, 0.5);
+           [was, d.value, f.keyValue(2), f.valueAtTime(0.5, false)]"#,
+    );
+    assert_eq!(o.result, json!([127.5, 255, 0.5, 0.25]));
+    let comp = s.project.items.values().find_map(|i| i.as_comp()).unwrap();
+    let fx = |n: usize, id: &str| comp.layers[0].props.group("effects").unwrap().children[n].as_group().unwrap().get(id).unwrap().clone();
+    assert_eq!(fx(0, "opacity").value.as_f64(), 100.0);
+    assert_eq!(fx(1, "opacity").keys[1].value.as_f64(), 50.0);
+}
+
+/// A Repeater added by a script starts as one copy in place, not as the three side by side of the menu.
+#[test]
+fn a_script_adds_a_repeater_of_one_copy_in_place() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("R", 200, 200, 1, 2, 30);
+        var r = c.layers.addShape().property("ADBE Root Vectors Group").addProperty("ADBE Vector Filter - Repeater");
+        [r.matchName, r.property("ADBE Vector Repeater Copies").value, r.property("ADBE Vector Repeater Transform").property("ADBE Vector Repeater Position").value]
+        "#,
+    );
+    assert_eq!(o.result, json!(["ADBE Vector Filter - Repeater", 1, [0, 0]]));
+}
+
+/// A shape copies its lists in and out: a script that reuses one array gets a different shape in every key.
+#[test]
+fn shapes_do_not_share_their_points() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        "var v = [[0, 0], [1, 1], [2, 0]], a = new Shape(), b = new Shape(); a.vertices = v; v[0] = [9, 9]; v[1][0] = 7; b.vertices = v; a.vertices[2] = [5, 5]; JSON.stringify([a.vertices, b.vertices, JSON.parse(JSON.stringify(b)).vertices.length])",
+    );
+    assert_eq!(o.result, json!("[[[0,0],[1,1],[2,0]],[[9,9],[7,1],[2,0]],3]"));
+}
+
+#[test]
+fn selected_properties_come_layer_by_layer_and_top_to_bottom() {
+    // Expected values measured in After Effects 2027.
+    let mut s = session();
+    let out = ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("Order", 64, 64, 1, 1, 10);
+        c.openInViewer();
+        var a = c.layers.addSolid([1, 0, 0], "A", 8, 8, 1), b = c.layers.addSolid([0, 0, 1], "C", 8, 8, 1);
+        function pick(first) {
+            app.run("edit.deselectAll", {});
+            for (var i = 0; i < first.length; i++) first[i].selected = true;
+            a.transform.opacity.selected = true; b.transform.position.selected = true; a.transform.position.selected = true;
+            var p = c.selectedProperties.map(function (p) { return p.propertyGroup(p.propertyDepth).name + ":" + p.name; });
+            return p.join() + " / " + c.selectedLayers.map(function (l) { return l.name; }).join();
+        }
+        [pick([]), pick([b, a])];
+        "#,
+    );
+    assert_eq!(out.result, json!(["A:Position,A:Opacity,C:Position / A,C", "C:Position,A:Position,A:Opacity / C,A"]));
+}
+
+#[test]
+fn a_camera_has_a_hidden_opacity_of_100() {
+    // Expected values measured in After Effects 2027.
+    let mut s = session();
+    let out = ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("Cam", 64, 64, 1, 1, 10);
+        var o = c.layers.addCamera("cam", [32, 32]).transform.opacity, l = c.layers.addLight("light", [32, 32]).transform.opacity, no;
+        try { o.setValue(50); no = false; } catch (e) { no = true; }
+        [o.matchName, o.value, o.expression, o.numKeys, o.canSetExpression, no, l.value];
+        "#,
+    );
+    assert_eq!(out.result, json!(["ADBE Opacity", 100, "", 0, false, true, 100]));
+}
+
+/// Measured in After Effects 2027: two numbers leave the depth of Scale at 100, so the layer keeps it when it turns 3D.
+#[test]
+fn a_two_number_scale_keeps_full_depth() {
+    let mut s = session();
+    let out = ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("Depth", 64, 64, 1, 1, 10), a = c.layers.addSolid([1, 0, 0], "A", 8, 8, 1), t = a.transform;
+        t.scale.setValue([34, 35]);
+        t.position.setValue([10, 20]);
+        var out = [t.scale.value, t.position.value];
+        t.scale.setValueAtTime(0, [10, 20]);
+        a.threeDLayer = true;
+        out.push(t.scale.keyValue(1));
+        out;
+        "#,
+    );
+    assert_eq!(out.result, json!([[34, 35, 100], [10, 20, 0], [10, 20, 100]]));
+}
+
+#[test]
+fn a_layers_own_position_comes_before_one_in_its_shapes() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("C", 100, 100, 1, 1, 25), l = c.layers.addShape();
+        l.property("ADBE Root Vectors Group").addProperty("ADBE Vector Group").property("ADBE Vectors Group").addProperty("ADBE Vector Shape - Rect");
+        l.property("Position").setValue([12, 34]);
+        [l.property("ADBE Transform Group").property("ADBE Position").value[0], l.property("Opacity").matchName];
+        "#,
+    );
+    assert_eq!(o.result, json!([12, "ADBE Opacity"]));
+}
+
+/// After Effects numbers a Range Selector's index Start, End and Offset 4 to 6 and Advanced 7.
+#[test]
+fn range_selector_has_index_start_and_end() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("Sel", 960, 300, 1, 3, 30), t = c.layers.addText("Hello Person");
+        var a = t.property("ADBE Text Properties").property("ADBE Text Animators").addProperty("ADBE Text Animator");
+        var sel = a.property("ADBE Text Selectors").addProperty("ADBE Text Selector"), adv = sel.property("ADBE Text Range Advanced");
+        adv.property("ADBE Text Range Units").setValue(2);
+        sel.property(4).setValue(6);
+        sel.property(5).setValue(12);
+        [sel.numProperties, sel.property(7).matchName, adv.propertyIndex, sel.property("ADBE Text Index Start").value, sel.property("ADBE Text Index End").value]
+        "#,
+    );
+    assert_eq!(o.result, json!([7, "ADBE Text Range Advanced", 7, 6, 12]));
+}
+
+#[test]
+fn marker_value_at_time() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("M", 100, 100, 1, 5, 30), m = c.layers.addNull().marker;
+        var empty = m.valueAtTime(1, false);
+        m.setValueAtTime(1, new MarkerValue("one"));
+        m.setValueAtTime(3, new MarkerValue("three"));
+        [empty instanceof MarkerValue, empty.comment, m.valueAtTime(0, false).comment, m.valueAtTime(2, false).comment, m.valueAtTime(4, false).comment,
+         typeof m.valueAtTime(2, false).getParameters]
+        "#,
+    );
+    assert_eq!(o.result, json!([true, "", "one", "one", "three", "function"]));
+}
+
+#[test]
+fn scripts_set_path_direction() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"var c = app.project.items.addComp("D", 100, 100, 1, 1, 30), l = c.layers.addShape();
+        var g = l.property("ADBE Root Vectors Group").addProperty("ADBE Vector Group").property(2).addProperty("ADBE Vector Shape - Group");
+        g.property("ADBE Vector Shape Direction").setValue(2); g.property("ADBE Vector Shape Direction").value"#,
+    );
+    assert_eq!(o.result, json!(2));
+}
+
+/// Going through every property of a layer reads the expression of its Marker too: empty text.
+#[test]
+fn a_marker_property_has_an_empty_expression() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var m = app.project.items.addComp("M", 64, 64, 1, 5, 30).layers.addNull().property("Marker"), refused = false;
+        try { m.expression = "1"; } catch (e) { refused = true; }
+        [m.expression, m.expressionEnabled, m.expressionError, m.canSetExpression, refused]
+        "#,
+    );
+    assert_eq!(o.result, json!(["", false, "", false, true]));
+}
+
+/// Scripts written for After Effects add the legacy Gaussian Blur by name and copy an effect's
+/// Compositing Options: no masks and 100 % here, and anything else is an error.
+#[test]
+fn a_legacy_blur_and_an_effects_compositing_options_are_readable() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var fx = app.project.items.addComp("B", 64, 64, 1, 5, 30).layers.addSolid([1, 0, 0], "s", 64, 64, 1).property("ADBE Effect Parade");
+        var b = fx.addProperty("ADBE Gaussian Blur"), o = b.property("ADBE Effect Built In Params"), refused = 0;
+        b.property("ADBE Gaussian Blur-0001").setValue(12);
+        o.property("ADBE Effect Mask Opacity").setValue(100);
+        try { o.property("ADBE Effect Mask Opacity").setValue(50); } catch (e) { refused++; }
+        try { o.property("ADBE Effect Mask Parade").addProperty("ADBE Effect Mask"); } catch (e) { refused++; }
+        [b.matchName, b.property(1).value, o.property("ADBE Effect Mask Parade").numProperties, o.property("ADBE Effect Mask Opacity").value, refused]
+        "#,
+    );
+    assert_eq!(o.result, json!(["ADBE Gaussian Blur", 12, 0, 100, 2]));
 }

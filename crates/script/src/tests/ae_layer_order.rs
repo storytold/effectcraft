@@ -104,3 +104,23 @@ fn an_unused_slot_is_the_same_by_number_and_match_name_and_callable() {
     );
     assert_eq!(o.result, json!(["ADBE Layer Styles", 0, 7, null, "Data"]));
 }
+
+/// Subtitle scripts set a drop shadow by After Effects' names for the style and its settings.
+#[test]
+fn layer_styles_answer_to_their_after_effects_names() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("M", 200, 200, 1, 2, 30);
+        var l = c.layers.addSolid([1, 1, 1], "S", 200, 200, 1);
+        app.run("layer.style.dropShadow");
+        var d = l.property("ADBE Layer Styles").property("dropShadow/enabled");
+        d.property("dropShadow/localLightingAngle").setValue(30);
+        d.property("dropShadow/chokeMatte").setValue(4);
+        d.property("dropShadow/blur").setValue(45);
+        [d.name, d.property("Angle").value, d.property("Spread").value, d.property("Size").value, d.property("dropShadow/nothing")]
+        "#,
+    );
+    assert_eq!(o.result, json!(["Drop Shadow", 30, 4, 45, null]));
+}

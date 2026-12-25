@@ -7,7 +7,7 @@ use effectcraft_engine::color::Label;
 use effectcraft_engine::commands::key_comp_time;
 use effectcraft_keyframe::{Interp, Kerning, TextDoc, Value as KV};
 use effectcraft_project::ae_order::{self, AeChild};
-use effectcraft_project::{Comp, GroupKind, ItemId, ItemKind, Layer, LayerId, LayerSource, Node, ParamUi, PropGroup};
+use effectcraft_project::{Comp, GroupKind, ItemId, ItemKind, Layer, LayerId, LayerSource, Node, ParamUi, PropGroup, Property};
 use effectcraft_render::EvalCtx;
 use effectcraft_time::Tick;
 use serde_json::{Value as J, json};
@@ -52,6 +52,7 @@ pub fn query(s: &mut Session, kind: &str, a: &J) -> R {
         "item" => item(s, a),
         "layer" => layer(s, a),
         "node" => node(s, a),
+        "essentialSource" => essential_source(s, a),
         "child" => child(s, a),
         "value" => value(s, a),
         "keys" => keys(s, a),
@@ -131,8 +132,9 @@ fn layer_selected(s: &Session, comp: effectcraft_project::ItemId, layer: effectc
 
 /// A comp's selected properties as `[layer, uid]`: the selected ones, then those with selected
 /// keyframes (selecting a keyframe selects its property in After Effects, so scripts find
-/// selected keys through `selectedProperties`).
-fn selected_props(s: &Session, c: &effectcraft_project::Comp) -> Vec<J> {
+/// selected keys through `selectedProperties`). As in After Effects they come layer by layer in the
+/// order the layers were selected, and within a layer from top to bottom, whatever was clicked first.
+fn selected_props(s: &Session, cid: ItemId, c: &effectcraft_project::Comp) -> Vec<J> {
     let mut v: Vec<(u64, u64)> = vec![];
     let keyed = s.state.selected_keys.iter().map(|k| (k.layer, k.prop));
     for (l, p) in s.state.selected_props.iter().copied().chain(keyed) {
@@ -140,7 +142,27 @@ fn selected_props(s: &Session, c: &effectcraft_project::Comp) -> Vec<J> {
             v.push((l.0, p));
         }
     }
+    if v.len() > 1 {
+        let layers = selected_layer_ids(s, cid);
+        v.sort_by_cached_key(|&(l, p)| {
+            let mut uids = vec![];
+            if let Some(l) = c.layer(LayerId(l)) {
+                tree_order(&l.props, &mut uids);
+            }
+            (layers.iter().position(|id| *id == l).unwrap_or(usize::MAX), uids.iter().position(|u| *u == p).unwrap_or(usize::MAX))
+        });
+    }
     v.into_iter().map(|(l, p)| json!([l, p])).collect()
+}
+
+/// The uids of everything in `g`, from top to bottom.
+fn tree_order(g: &PropGroup, out: &mut Vec<u64>) {
+    for n in &g.children {
+        out.push(n.uid());
+        if let Some(g) = n.as_group() {
+            tree_order(g, out);
+        }
+    }
 }
 
 fn item(s: &Session, a: &J) -> R {
@@ -179,7 +201,7 @@ fn item(s: &Session, a: &J) -> R {
                         "duration": c.duration.seconds(), "frameRate": fps, "frameDuration": c.frame_duration().seconds(),
                         "layers": c.layers.iter().map(|l| l.id.0).collect::<Vec<_>>(),
                         "selectedLayers": sel,
-                        "selectedProperties": selected_props(s, c),
+                        "selectedProperties": selected_props(s, cid, c),
                         "time": s.time_of(cid).seconds(),
                         "workAreaStart": c.work_area.0.seconds(), "workAreaDuration": (c.work_area.1 - c.work_area.0).seconds(),
                         "bgColor": c.background, "displayStartTime": c.display_start.seconds(),
@@ -188,7 +210,7 @@ fn item(s: &Session, a: &J) -> R {
                         "motionBlurSamplesPerFrame": c.motion_blur_samples,
                         "motionBlurAdaptiveSampleLimit": c.motion_blur_adaptive_limit,
                         "preserveNestedFrameRate": c.preserve_frame_rate, "preserveNestedResolution": c.preserve_resolution,
-                        "renderer": match c.renderer { effectcraft_project::Renderer::Classic3D => "ADBE Classic 3D", effectcraft_project::Renderer::Advanced3D => "ADBE Advanced 3d" },
+                        "renderer": match c.renderer { effectcraft_project::Renderer::Classic3D => "ADBE Advanced 3d", effectcraft_project::Renderer::Advanced3D => "ADBE Calder" },
                         "open": s.state.open_comps.contains(&cid), "active": s.active_comp_id() == Some(cid),
                         "hasVideo": true, "hasAudio": c.layers.iter().any(|l| l.switches.audio && matches!(l.source, LayerSource::Footage { .. } | LayerSource::Comp { .. })),
                         "posterTime": c.poster_time.seconds(),
@@ -296,9 +318,13 @@ fn chain(l: &Layer, uid: u64) -> Option<Vec<&Node>> {
 }
 
 /// PropertyValueType of a property.
-fn value_type(p: &effectcraft_project::Property) -> &'static str {
+fn value_type(p: &Property) -> &'static str {
     if matches!(p.ui, ParamUi::Mask) {
         return "MASK_INDEX";
+    }
+    // The unseen place of an effect's twirl-down group (its start or end) or button: no value.
+    if matches!(p.ui, ParamUi::Hidden) && p.static_only && matches!(p.value, KV::Scalar(_)) {
+        return "NO_VALUE";
     }
     match &p.value {
         KV::Scalar(_) | KV::Bool(_) | KV::Enum(_) => "OneD",
@@ -329,6 +355,15 @@ fn indexed_parade(g: &PropGroup) -> bool {
     matches!(g.match_id.as_str(), "effects" | "masks" | "contents" | "animators" | "selectors" | "layerStyles" | "motionTrackers")
 }
 
+/// What a script's number for an effect setting is multiplied by to give the value here, when After
+/// Effects counts it differently (Drop Shadow's Opacity 0..255, Fill's 0..1): the .aep map's units.
+fn effect_scale(chain: &[&Node]) -> Option<f64> {
+    let GroupKind::Effect { effect } = &chain.get(1)?.as_group()?.kind else { return None };
+    let map = effectcraft_aep::container::effect_map::by_effect(effect)?;
+    let param = chain[2..].iter().map(|n| n.match_id()).collect::<Vec<_>>().join("/");
+    map.params.iter().find(|m| m.target == param)?.conv.number_scale().filter(|s| *s != 1.0)
+}
+
 fn node_json(c: &Comp, l: &Layer, uid: u64) -> R {
     if uid == 0 || uid == l.props.uid {
         // After Effects' count (every slot, used or not); 3D model layers count their own groups.
@@ -344,9 +379,12 @@ fn node_json(c: &Comp, l: &Layer, uid: u64) -> R {
     let node = *ch.last().ok_or("bad property")?;
     let parent_group: &PropGroup = if ch.len() >= 2 { ch[ch.len() - 2].as_group().ok_or("bad tree")? } else { &l.props };
     let top = if ch.len() == 1 { ae_order::ae_index(l, node.match_id()) } else { None };
-    let index = top.unwrap_or_else(|| matchnames::number_of(parent_group, uid).unwrap_or(0));
+    let mut index = top.unwrap_or_else(|| ae_children(parent_group).position(|x| x.uid() == uid).map(|i| i + 1).unwrap_or(0));
     let parent_uid = if ch.len() >= 2 { ch[ch.len() - 2].uid() } else { l.props.uid };
-    let match_name = matchnames::node(&ch);
+    if let Some(i) = range_selector_children(parent_group).and_then(|k| k.iter().position(|&k| k == uid)) {
+        index = i + 1;
+    }
+    let match_name = match_name(&ch);
     let instance_parent = indexed_parade(parent_group) && ch.len() >= 2 || (ch.len() == 2 && ch[0].match_id() == "contents");
     let mut o = json!({
         "uid": uid, "name": node.name(), "matchName": match_name, "matchId": node.match_id(), "index": index,
@@ -358,8 +396,9 @@ fn node_json(c: &Comp, l: &Layer, uid: u64) -> R {
         Node::Group(g) => {
             let instance = matches!(g.kind, GroupKind::Indexed | GroupKind::Effect { .. } | GroupKind::Mask { .. } | GroupKind::Tracker { .. });
             o["kind"] = json!("group");
-            o["numProperties"] = json!(g.children.len());
-            o["children"] = json!(matchnames::numbered(g).into_iter().map(Node::uid).collect::<Vec<_>>());
+            let kids = range_selector_children(g).unwrap_or_else(|| ae_children(g).map(Node::uid).collect());
+            o["numProperties"] = json!(kids.len());
+            o["children"] = json!(kids);
             o["propertyType"] = json!(if indexed_parade(g) { "INDEXED_GROUP" } else { "NAMED_GROUP" });
             o["enabled"] = json!(g.enabled);
             o["canSetEnabled"] = json!(instance);
@@ -396,8 +435,17 @@ fn node_json(c: &Comp, l: &Layer, uid: u64) -> R {
                 o["min"] = json!(min);
                 o["max"] = json!(max);
             }
+            if let Some(scale) = effect_scale(&ch) {
+                o["scale"] = json!(scale);
+                for k in ["min", "max"] {
+                    if let Some(v) = o[k].as_f64() {
+                        o[k] = json!(v / scale);
+                    }
+                }
+            }
             if let ParamUi::Popup { options } = &p.ui {
                 o["options"] = json!(options);
+                o["fromZero"] = json!(counts_from_zero(p));
             }
             o["ui"] = json!(match &p.ui {
                 ParamUi::Percent => "%",
@@ -416,6 +464,24 @@ fn node_json(c: &Comp, l: &Layer, uid: u64) -> R {
 fn node(s: &Session, a: &J) -> R {
     let (_, c, l) = layer_of(s, a)?;
     node_json(c, l, u(a, "uid").unwrap_or(0))
+}
+
+/// What an Essential Property of a precomp layer was made from: the property inside the precomp, or
+/// the footage layer of a Media Replacement. Null for every other property.
+fn essential_source(s: &Session, a: &J) -> R {
+    let (_, _, l) = layer_of(s, a)?;
+    let found = (|| {
+        let LayerSource::Comp { item: inner } = l.source else { return None };
+        let id = effectcraft_project::essential::control_of(&l.props.find(u(a, "uid")?)?.match_id)?;
+        let comp = s.project.comp(inner)?;
+        let control = comp.essential.as_ref()?.resolve(id)?;
+        Some(match control.kind {
+            effectcraft_project::essential::EgKind::Media { layer } => (inner, comp, comp.layer(layer)?, None),
+            _ => effectcraft_project::essential::source_prop(&s.project, inner, control).map(|(l, p)| (inner, comp, l, Some(p.uid)))?,
+        })
+    })();
+    let Some((inner, comp, layer, prop)) = found else { return Ok(J::Null) };
+    Ok(json!({"comp": inner.0, "layer": layer.id.0, "prop": prop.map(|uid| node_json(comp, layer, uid)).transpose()?}))
 }
 
 /// Normalized name for loose lookups: `Anchor Point`, `anchorPoint`, `anchor_point` → `anchorpoint`.
@@ -445,6 +511,7 @@ fn alias(k: &str) -> Option<&'static str> {
         "maskexpansion" | "maskoffset" => "expansion",
         "sourcetext" => "sourceText",
         "timeremap" => "timeRemap",
+        "essentialproperty" | "essentialproperties" => "essential",
         "audiolevels" => "levels",
         _ => return None,
     })
@@ -454,13 +521,39 @@ fn alias(k: &str) -> Option<&'static str> {
 /// controls sit one group down, under Alpha).
 const NESTED_CHILD_DEPTH: u8 = 3;
 
+/// The After Effects match name of the node at the end of `ch`. Layer styles are named here: only
+/// this crate sees the importer's table of them.
+fn match_name(ch: &[&Node]) -> String {
+    let style = match ch {
+        [top, .., parent, n] if top.match_id() == "layerStyles" => layer_style(parent.match_id(), n.match_id()),
+        [top, n] if top.match_id() == "layerStyles" => layer_style("layerStyles", n.match_id()),
+        _ => None,
+    };
+    style.unwrap_or_else(|| matchnames::node(ch))
+}
+
+/// Layer Styles: a style (`dropShadow/enabled`), its settings (`dropShadow/localLightingAngle`)
+/// and the Blending Options.
+fn layer_style(parent: &str, id: &str) -> Option<String> {
+    use effectcraft_aep::container::style_map as sm;
+    let style = |ec: &str| sm::STYLES.iter().find(|s| s.ec == ec);
+    match (parent, id) {
+        ("layerStyles", "blendingOptions") => Some(sm::BLEND_OPTIONS.into()),
+        ("layerStyles", _) => style(id).map(|s| format!("{}/enabled", s.ae)),
+        ("blendingOptions", "globalLightAngle") => Some(sm::GLOBAL_ANGLE.into()),
+        ("blendingOptions", "globalLightAltitude") => Some(sm::GLOBAL_ALTITUDE.into()),
+        ("blendingOptions", "advancedBlending") => Some(sm::ADV_BLEND.into()),
+        _ => style(parent).and_then(|s| s.params.iter().find(|p| p.ec == id).map(|p| s.param_name(p))),
+    }
+}
+
 /// The child of `g` that a string key names. The direct children are searched first, then the
 /// groups nested below them, up to `depth` levels.
 fn find_child<'a>(l: &'a Layer, g: &'a PropGroup, k: &str, depth: u8) -> Option<&'a Node> {
     let chain_of = |n: &Node| -> String {
         let mut ch = if g.uid == l.props.uid { vec![] } else { chain(l, g.uid).unwrap_or_default() };
         ch.push(n);
-        matchnames::node(&ch)
+        match_name(&ch)
     };
     let lk = loose(k);
     g.children
@@ -478,23 +571,66 @@ fn find_child<'a>(l: &'a Layer, g: &'a PropGroup, k: &str, depth: u8) -> Option<
             if depth == 0 {
                 return None;
             }
-            g.children.iter().find_map(|n| match n {
+            // A layer's `Position` or `Opacity` is its own, not one inside a mask, effect or shape.
+            let own = |n: &&Node| g.uid == l.props.uid && n.match_id() == "transform";
+            g.children.iter().filter(own).chain(g.children.iter().filter(|n| !own(n))).find_map(|n| match n {
                 Node::Group(sub) => find_child(l, sub, k, depth - 1),
                 Node::Prop(_) => None,
             })
         })
 }
 
+/// A group's children as AE numbers them: the text group's Per-character 3D switch is a layer
+/// attribute in AE (`threeDPerChar`), not a property, so it takes no slot.
+fn ae_children(g: &PropGroup) -> impl Iterator<Item = &Node> {
+    matchnames::numbered(g).into_iter().filter(|n| n.match_id() != "perChar3d")
+}
+
+/// A text Range Selector's children as After Effects numbers them: Start, End and Offset twice (in
+/// percent, then as an index), then Advanced. Here one Start serves both units.
+/// shortcut: 4 to 6 report the percent match names, until a script tells them apart by those.
+fn range_selector_children(g: &PropGroup) -> Option<Vec<u64>> {
+    if g.match_id != "rangeSelector" {
+        return None;
+    }
+    let kids: Vec<u64> = ae_children(g).map(Node::uid).collect();
+    let (values, rest) = kids.split_at_checked(3)?;
+    Some([values, values, rest].concat())
+}
+
 fn child(s: &Session, a: &J) -> R {
     let (_, c, l) = layer_of(s, a)?;
     let uid = u(a, "uid").unwrap_or(0);
-    let g: &PropGroup = if uid == 0 || uid == l.props.uid { &l.props } else { l.props.find_group(uid).ok_or("not a property group")? };
     let key = a.get("key").cloned().unwrap_or(J::Null);
+    // A Range Selector's children as After Effects numbers them.
+    let child_of = |kids: Vec<u64>| -> R {
+        let found = match &key {
+            J::Number(n) => n.as_u64().and_then(|i| kids.get(usize::try_from(i).ok()?.checked_sub(1)?).copied()),
+            J::String(k) => kids
+                .into_iter()
+                .find(|&k2| node_json(c, l, k2).is_ok_and(|j| j["matchName"] == *k || j["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(k)))),
+            _ => None,
+        };
+        found.map_or(Ok(J::Null), |k| node_json(c, l, k))
+    };
+    if let Some(g) = l.props.find_group(uid)
+        && let Some(kids) = range_selector_children(g)
+    {
+        let index = ["ADBE Text Index Start", "ADBE Text Index End", "ADBE Text Index Offset"].iter().position(|n| key.as_str() == Some(n));
+        if let Some(i) = index {
+            return node_json(c, l, kids[i]);
+        }
+        if key.is_number() {
+            return child_of(kids);
+        }
+    }
+    let g: &PropGroup = if uid == 0 || uid == l.props.uid { &l.props } else { l.props.find_group(uid).ok_or("not a property group")? };
     // A layer's numbers and match names are After Effects' (Marker is 1, unused groups keep their
     // slot and resolve to the same empty group by number or by match name).
     let slot = match &key {
         J::Number(n) => Some(n.as_u64().and_then(|i| usize::try_from(i).ok())),
-        J::String(name) => ae_order::ae_index_of_match_name(l, name).map(Some),
+        // ...or by attribute name (`essentialProperty` on a layer without template properties).
+        J::String(name) => ae_order::ae_index_of_match_name(l, name).or_else(|| alias(&loose(name)).and_then(|id| ae_order::ae_index(l, id))).map(Some),
         _ => None,
     };
     if std::ptr::eq(g, &l.props)
@@ -510,7 +646,10 @@ fn child(s: &Session, a: &J) -> R {
         };
     }
     let found = match &key {
-        J::Number(n) => n.as_u64().and_then(|i| matchnames::nth(g, usize::try_from(i).ok()?)),
+        // AE's range selector has Index Start/End/Offset at 4-6 and Advanced at 7.
+        // shortcut: EffectCraft keeps no Index values, so 4-6 find nothing; add them if a script reads them.
+        J::Number(n) if g.match_id == "rangeSelector" && n.as_u64() == Some(7) => g.children.iter().find(|c| c.match_id() == "advanced"),
+        J::Number(n) => n.as_u64().and_then(|i| ae_children(g).nth((i as usize).checked_sub(1)?)),
         J::String(k) => find_child(l, g, k, NESTED_CHILD_DEPTH),
         _ => None,
     };
@@ -520,12 +659,18 @@ fn child(s: &Session, a: &J) -> R {
     }
 }
 
-/// A value as the object model shows it: popups 1-based, checkboxes 0/1, layer references as
+/// Casts Shadows and Accepts Shadows (Off, On, Only) count from 0 in After Effects, every other
+/// popup from 1.
+fn counts_from_zero(p: &Property) -> bool {
+    matches!(p.value, KV::Enum(_)) && matches!(p.match_id.as_str(), "castsShadows" | "acceptsShadows")
+}
+
+/// A value of `p` as the object model shows it: popups 1-based ([`counts_from_zero`] aside), checkboxes 0/1, layer references as
 /// layer indices, paths as `{vertices, inTangents, outTangents, closed}`, text as the document.
-fn js_value(c: &Comp, v: &KV) -> J {
+fn js_value(c: &Comp, p: &Property, v: &KV) -> J {
     match v {
         KV::Bool(b) => json!(if *b { 1 } else { 0 }),
-        KV::Enum(i) => json!(*i + 1),
+        KV::Enum(i) => json!(*i + u32::from(!counts_from_zero(p))),
         KV::Layer(l) => json!(l.and_then(|id| c.index_of(LayerId(id))).unwrap_or(0)),
         KV::Path(p) => json!({"vertices": p.vertices, "inTangents": p.in_tangents, "outTangents": p.out_tangents, "closed": p.closed}),
         KV::Text(d) => text_json(d),
@@ -558,7 +703,7 @@ fn value(s: &Session, a: &J) -> R {
         // it footage layers sample as transparent (#1000).
         effectcraft_engine::commands::expr_tools::eval_ctx(s, cid, c, t).value(l, p)
     };
-    Ok(js_value(c, &v))
+    Ok(js_value(c, p, &v))
 }
 
 /// `Property.expressionError`: why the property's expression fails at the comp's current time
@@ -619,7 +764,7 @@ fn keys(s: &Session, a: &J) -> R {
         json!({
             "time": key_comp_time(l, k.time).seconds(),
             "layerTime": k.time.seconds(),
-            "value": js_value(c, &k.value),
+            "value": js_value(c, p, &k.value),
             "inInterp": interp(k.in_interp), "outInterp": interp(k.out_interp),
             "inEase": ease(i, false), "outEase": ease(i, true),
             "continuous": k.continuous, "autoBezier": k.auto_bezier, "roving": k.roving,
@@ -788,6 +933,7 @@ fn resolve_add(s: &Session, a: &J) -> R {
         "properties" if l.props.group("text/animators").is_some_and(|a| a.find_group(g.uid).is_some()) => {
             let animator = l.props.group("text/animators").and_then(|a| a.groups().find(|x| x.find_group(g.uid).is_some()).map(|x| x.uid));
             match text_animator_property(name) {
+                Some("trackingType") if g.prop("trackingType").is_some() => json!({"error": "Track Type is already there (it comes with Tracking)"}),
                 Some(k) => json!({"kind": "animatorProperty", "property": k, "animator": animator}),
                 None => json!({"error": format!("Can not add \"{name}\" to an animator's Properties")}),
             }
@@ -811,7 +957,8 @@ fn resolve_add(s: &Session, a: &J) -> R {
 /// name or a display name.
 fn text_animator_property(name: &str) -> Option<&'static str> {
     let table = matchnames::TEXT_ANIMATOR_PROPERTIES;
-    if let Some((k, _)) = table.iter().find(|(_, m)| m.eq_ignore_ascii_case(name)) {
+    // Companions come with their property, but a script may add and remove each on its own.
+    if let Some((k, _)) = table.iter().chain(matchnames::TEXT_ANIMATOR_COMPANIONS).find(|(_, m)| m.eq_ignore_ascii_case(name)) {
         return Some(k);
     }
     let n = loose(name);
@@ -830,4 +977,18 @@ fn menu_command_id(name: &str) -> J {
         .or_else(|| specs.iter().position(|c| norm(c.label) == n))
         .or_else(|| specs.iter().position(|c| c.id == name));
     json!(pick.map(|i| i + 1).unwrap_or(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{KV, ParamUi, Property, value_type};
+
+    /// A rig's script walks an effect's settings and skips its groups by their type (`NO_VALUE`).
+    #[test]
+    fn the_place_of_an_effects_group_has_no_value() {
+        let mut p = Property::new(1, "param2", "Data", KV::Scalar(0.0)).with_ui(ParamUi::Hidden);
+        assert_eq!(value_type(&p), "OneD");
+        p.static_only = true;
+        assert_eq!(value_type(&p), "NO_VALUE");
+    }
 }
