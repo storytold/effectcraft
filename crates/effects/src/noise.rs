@@ -504,9 +504,14 @@ pub(crate) const REMOVE_GRAIN_VIEWS: [&str; 4] = ["Preview", "Noise Samples", "B
 
 /// The grain level (0.5..2) measured in the sample boxes of `img`.
 fn grain_level(img: &Image, boxes: &[(usize, usize, usize)]) -> f32 {
+    // The statistics helper falls back to measuring the entire image, but Remove
+    // Grain uses a neutral level when no clean sample was found.
+    if boxes.is_empty() {
+        return 1.0;
+    }
     let st = crate::noise2::grain_stats_boxes(img, boxes);
     let s = (st.std[0] + st.std[1] + st.std[2]) / 3.0;
-    if boxes.is_empty() { 1.0 } else { (s / 0.02).clamp(0.5, 2.0) }
+    (s / 0.02).clamp(0.5, 2.0)
 }
 
 /// Remove Grain's measured grain level for buffer `b` without Temporal Filtering (the GPU
@@ -1058,6 +1063,23 @@ mod tests {
         let mean: f32 = out.img.data.iter().map(|p| p[0]).sum::<f32>() / out.img.data.len() as f32;
         assert!((mean - 0.5).abs() < 0.05, "{mean}");
         assert!(out.img.data.iter().any(|p| (p[0] - 0.5).abs() > 0.01));
+    }
+
+    #[test]
+    fn remove_grain_uses_neutral_level_only_without_clean_samples() {
+        let spec = crate::find("ec.noise.removegrain").unwrap();
+        for process in [0, 1] {
+            let mut params = Params { values: spec.params.iter().map(|p| (p.id.to_string(), p.default.clone())).collect() };
+            params.values.insert("sampling/samplingProcess".into(), Value::Enum(process));
+            let ctx = EffectCtx { params: &params, time: 0.0, layer_size: [32.0; 2], seed: 0, adjustment: false, env: Default::default() };
+            let level = |img| remove_grain_level(&ctx, &Buf { img, offset: [0.0; 2], scale: 1.0 });
+            let mut sparse = Image::new(32, 32);
+            assert_eq!(level(sparse.clone()), 1.0);
+            sparse.set(16, 16, [1.0; 4]);
+            assert_eq!(level(sparse), 1.0);
+            assert_eq!(level(gray(2, 2, 0.5)), 1.0);
+            assert!(level(gray(32, 32, 0.5)) < 1.0);
+        }
     }
 
     #[test]
