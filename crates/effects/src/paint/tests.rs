@@ -185,6 +185,12 @@ fn eraser_modes() {
     // Paint Only: all paint goes, the source shows.
     let out = run(&fx_with(&[green.clone(), blue.clone(), eraser(&[at], 1)], |_| {}), red.clone(), 0.0);
     assert_eq!(out.img.get(24, 20), [1.0, 0.0, 0.0, 1.0]);
+    // An explicit target can skip a later stroke, even at the clipped image edge.
+    let edge = brush(&[[0.5, 0.5]]);
+    let targeted = StrokeSpec { target: Some(stroke_of(&edge).uid), ..eraser(&[[0.5, 0.5]], 2) };
+    let out = run(&fx_with(&[edge, blue.clone(), targeted], |_| {}), red.clone(), 0.0);
+    assert_eq!(out.img.get(0, 0), red.get(0, 0));
+    assert_eq!(out.img.get(24, 20), [0.0, 0.0, 1.0, 1.0]);
     // Last Stroke Only: only the blue stroke goes, green shows through.
     let out = run(&fx_with(&[green, blue, eraser(&[at], 2)], |_| {}), red.clone(), 0.0);
     assert_eq!(out.img.get(24, 20), [0.0, 1.0, 0.0, 1.0]);
@@ -240,4 +246,19 @@ fn stroke_groups_round_trip_serde() {
     let back: PropGroup = serde_json::from_str(&j).unwrap();
     assert_eq!(back, g);
     assert_eq!(strokes(&back).count(), 2);
+}
+
+#[test]
+fn eraser_spans_match_full_coverage() {
+    let mut stroke = Coverage { x0: 2, y0: 1, w: 5, h: 4, data: vec![0.87; 20] };
+    let mut reference = stroke.clone();
+    stroke.erase_by(&Coverage::default());
+    for (x0, y0) in [(0, 0), (4, 2), (6, 4), (7, 1), (2, 5), (i64::from(u32::MAX) - 4, 0)] {
+        let eraser = Coverage { x0, y0, w: 4, h: 3, data: (0..12).map(|i| i as f32 / 13.0).collect() };
+        stroke.erase_by(&eraser);
+        for (i, c) in reference.data.iter_mut().enumerate() {
+            *c *= 1.0 - eraser.at(reference.x0 + (i % reference.w) as i64, reference.y0 + (i / reference.w) as i64);
+        }
+        assert!(stroke.data.iter().zip(&reference.data).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
 }
