@@ -1790,6 +1790,7 @@ impl<'a> Renderer<'a> {
         let Some((width, height, offset)) = text::raster_window(bounds, scale, None) else { return empty() };
         let mut img = Image::new(width, height);
         let weight = 1.0 / transforms.len() as f32;
+        let mut warp = effectcraft_raster::warp::WarpSource::new(&source.img);
         for matrix in transforms {
             let m = effectcraft_geom::Mat3::translate(vec2(offset[0], offset[1]))
                 * effectcraft_geom::Mat3::scale(vec2(scale, scale))
@@ -1798,7 +1799,7 @@ impl<'a> Renderer<'a> {
                 * effectcraft_geom::Mat3::translate(vec2(-source.offset[0], -source.offset[1]));
             match to.perspective {
                 Some((depth, _)) => accumulate_in_front(&mut img, source, &m, depth, self.sampling(layer), weight),
-                None => effectcraft_raster::accumulate_warp(&mut img, &source.img, &m, self.sampling(layer), weight),
+                None => warp.accumulate(&mut img, &m, self.sampling(layer), weight),
             }
         }
         self.pipe.quantize(&mut img);

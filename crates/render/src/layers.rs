@@ -614,8 +614,9 @@ impl<'a> Renderer<'a> {
         // Sub-samples sum straight into one buffer (each warp is row-parallel).
         let mut acc = Image::new(target.width, target.height);
         let k = 1.0 / pl.matrices.len() as f32;
+        let mut source = effectcraft_raster::warp::WarpSource::new(&buf.img);
         for m in &pl.matrices {
-            effectcraft_raster::accumulate_warp(&mut acc, &buf.img, m, opts.sampling, k);
+            source.accumulate(&mut acc, m, opts.sampling, k);
         }
         target.blend_from(&acc, mode, opacity, pl.seed);
         None
