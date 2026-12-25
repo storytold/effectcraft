@@ -654,7 +654,7 @@ fn replay_cmd(args: &Args, json_out: bool) -> Result<(), Failure> {
             let what = st.command.as_deref().unwrap_or(st.kind);
             match (&st.error, st.ok) {
                 (None, _) => say!("line {:>4}  ok    {what}", st.line),
-                (Some(e), true) => say!("line {:>4}  ok    {what} (tolerated error: {e})", st.line),
+                (Some(e), true) => say!("line {:>4}  ok    {what} (error: {e})", st.line),
                 (Some(e), false) => say!("line {:>4}  FAIL  {what}: {e}", st.line),
             }
         }

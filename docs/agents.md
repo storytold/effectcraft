@@ -1078,7 +1078,9 @@ something an agent can replay and a regression test becomes a data file.
   script. Other header keys (`version`, `app`, `os`, `crash`, `note`) are for people.
 - `command`: run like the app runs it. It must succeed, unless it has `expect_error` (`true`, or a
   text the error must contain) or the header says `allow_errors` (errors are reported but
-  tolerated). A panic always fails the replay.
+  tolerated). The report of such a step has `ok: true` and the `error`, so read `ok`, not `error`,
+  to see whether a step failed. `expect_error: true` takes any error, also that of a misspelled
+  command: prefer a text. A panic always fails the replay.
 - `expect`: run a command, normally a query (`prop.get`, `comp.info`, `layer.tree`, `project.summary`),
   and compare the value at the JSON `pointer` of its result with `equals` (numbers within 1e-6).
   Without `equals` it only checks that the query succeeds.
