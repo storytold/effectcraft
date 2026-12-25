@@ -77,7 +77,7 @@ fn extra_module_descriptions_match_each_module_as_primary() {
             .map(|module| {
                 let mut primary = item.clone();
                 primary.output = module.clone();
-                json!({"summary": module.summary(), "outputPath": s.resolve_output(&primary)})
+                json!({"summary": module.summary(), "outputPath": s.render_output_path(&primary, module), "outputBits": module.output_bits()})
             })
             .collect();
         assert_eq!(reply["items"][i]["extraOutputs"], Value::Array(expected));
