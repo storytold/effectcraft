@@ -1105,3 +1105,46 @@ fn dotlottie_export_rejects_an_unrepresentable_entry_name() {
     assert!(matches!(err, LottieError::Invalid(message) if message.contains("dotLottie ZIP")));
     assert_eq!(crate::try_to_dotlottie(&res, "Main").unwrap(), crate::to_dotlottie(&res, "Main"));
 }
+
+/// Any layer can be an adjustment layer, and none of them shows its own picture: a shape or text
+/// one is exported as a hidden null and named, as a solid one is, not as artwork over the others.
+#[test]
+fn an_adjustment_layer_of_any_source_exports_no_picture() {
+    let (mut p, cid) = setup();
+    let c = comp(&p, cid);
+    let layers = [
+        solid_layer(&mut p, cid, [1.0, 0.0, 0.0], 200, 120),
+        shape_layer(&mut p, cid, |_| vec![]),
+        build::layer(&mut p, &c, "Text", LayerSource::Text, (0, 0), None),
+    ];
+    for mut l in layers {
+        l.switches.adjustment = true;
+        push(&mut p, cid, l);
+    }
+    for text_as_shapes in [false, true] {
+        let res = export_comp(&p, cid, &ExportOptions { text_as_shapes, ..Default::default() }, &no_read).unwrap();
+        for l in res.json["layers"].as_array().unwrap() {
+            assert_eq!((&l["ty"], &l["hd"]), (&json!(3), &json!(true)), "{l}");
+        }
+        assert_eq!(res.warnings.iter().filter(|w| w.contains("adjustment")).count(), 3, "{:?}", res.warnings);
+    }
+}
+
+/// As a track matte, an adjustment layer keeps its pixels: they cut out the layer that uses it.
+#[test]
+fn an_adjustment_layer_used_as_a_matte_keeps_its_pixels() {
+    let (mut p, cid) = setup();
+    let layers = [solid_layer(&mut p, cid, [1.0, 0.0, 0.0], 200, 120), shape_layer(&mut p, cid, |_| vec![])];
+    for mut matte in layers {
+        matte.switches.adjustment = true;
+        matte.switches.video = false;
+        let layer = push(&mut p, cid, matte);
+        let mut cut = solid_layer(&mut p, cid, [0.0, 0.0, 1.0], 200, 120);
+        cut.track_matte = Some(TrackMatte { layer, kind: MatteKind::Luma });
+        push(&mut p, cid, cut);
+    }
+    let res = export_comp(&p, cid, &ExportOptions::default(), &no_read).unwrap();
+    let mattes: Vec<&Json> = res.json["layers"].as_array().unwrap().iter().filter(|l| l["td"] == json!(1)).collect();
+    assert_eq!(mattes.iter().map(|l| &l["ty"]).collect::<Vec<_>>(), [&json!(1), &json!(4)], "{mattes:?}");
+    assert_eq!(mattes[0]["sc"].as_str().map(str::to_lowercase).as_deref(), Some("#ffffff"), "an adjustment solid is white");
+}
