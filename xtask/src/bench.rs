@@ -994,7 +994,7 @@ fn latest_per_key(rows: &[Value]) -> BTreeMap<String, Value> {
 /// `(new - old) / old` in percent; `None` without both values or with a zero baseline.
 fn pct(old: Option<f64>, new: Option<f64>) -> Option<f64> {
     let (o, n) = (old?, new?);
-    (o != 0.0).then(|| (n - o) / o * 100.0)
+    (o != 0.0).then_some((n - o) / o * 100.0)
 }
 
 fn fmt_pct(p: Option<f64>) -> String {

@@ -85,10 +85,12 @@ fn label(p: &egui::Painter, pos: Pos2, s: &str, t: &Tokens) {
 /// A button that can be disabled (drawn dim and inert).
 fn button(app: &mut EffectcraftApp, ui: &mut egui::Ui, r: Rect, text: &str, enabled: bool, id: &str) -> bool {
     let t = app.tokens;
+    // The automation label stays the English caption; only the drawn text is translated.
     app.auto.add(id, r, text);
+    let text = crate::i18n::tr(text);
     if !enabled {
         ui.painter().rect_filled(r, r.height() / 2.0, Color32::from_rgb(0x2a, 0x2a, 0x2a));
-        ui.painter().text(r.center(), Align2::CENTER_CENTER, text, Tokens::medium(12.0), t.text_faint);
+        widgets::text_fit(ui.painter(), r.center(), Align2::CENTER_CENTER, text, Tokens::medium(12.0), r.width(), t.text_faint);
         return false;
     }
     widgets::text_button(ui, r, text, false, &t, egui::Id::unique(id)).clicked()
@@ -141,7 +143,7 @@ fn top_buttons(app: &mut EffectcraftApp, ui: &mut egui::Ui, ctx: &egui::Context,
 /// four Analyze buttons (the one whose direction is running offers Stop), Reset and Apply, and the
 /// analysis progress. With a mask selected it switches to its mask-tracking mode. Every change runs a
 /// `track.*` command; while an analysis is running it polls the job and asks for repaints.
-pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
+pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 {
     let t = app.tokens;
     let ctx = ui.ctx().clone();
     if app.session.track_job.is_some() {
@@ -160,12 +162,11 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     y += 62.0;
     let Some(comp) = app.session.active_comp_arc() else {
         p.text(pos2(x0, y + 8.0), Align2::LEFT_CENTER, crate::i18n::tr("Open a composition to track motion."), Tokens::ui(12.0), t.text_faint);
-        return;
+        return y + 16.0;
     };
     // A selected mask switches the panel to mask tracking.
     if let Some((ml, mu)) = effectcraft_engine::commands::mask_interp::selected_mask(&app.session) {
-        mask_mode(app, ui, &ctx, &p, rect, y, ml, mu);
-        return;
+        return mask_mode(app, ui, &ctx, &p, rect, y, ml, mu);
     }
     let field_x = x0 + 100.0;
     let field_w = (w - 100.0).max(80.0);
@@ -354,11 +355,12 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             t.text_dim,
         );
     }
+    y + 24.0
 }
 
 /// The Tracker panel in mask mode: Method and the four track buttons (◀| ◀ ▶ |▶).
 #[allow(clippy::too_many_arguments)]
-fn mask_mode(app: &mut EffectcraftApp, ui: &mut egui::Ui, ctx: &egui::Context, p: &egui::Painter, rect: Rect, mut y: f32, layer: LayerId, mask: Uid) {
+fn mask_mode(app: &mut EffectcraftApp, ui: &mut egui::Ui, ctx: &egui::Context, p: &egui::Painter, rect: Rect, mut y: f32, layer: LayerId, mask: Uid) -> f32 {
     use effectcraft_engine::mask_track::MaskMethod;
     let t = app.tokens;
     let x0 = rect.min.x + 10.0;
@@ -458,6 +460,7 @@ fn mask_mode(app: &mut EffectcraftApp, ui: &mut egui::Ui, ctx: &egui::Context, p
         };
         p.text(pos2(x0, y + 8.0), Align2::LEFT_CENTER, hint, Tokens::ui(11.0), t.text_faint);
     }
+    y + 24.0
 }
 
 // dialogs

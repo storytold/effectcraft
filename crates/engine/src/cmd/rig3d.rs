@@ -14,7 +14,7 @@ use effectcraft_render::three_d::camera::{self, layer_frame};
 use serde_json::{Value, json};
 
 use super::layer::insert_layer;
-use super::{CommandSpec, b_p, bad, comp_id, f_p, has_comp, resolve_layer, resolve_layers_skipping};
+use super::{CommandSpec, b_p, bad, comp_id, f_p, has_comp, resolve_layer, resolve_layers_skipping, uint_fit};
 use crate::{EngineError, Result, Session, cmd};
 
 fn arr(v: Vec3) -> [f64; 3] {
@@ -206,7 +206,7 @@ fn stereo_rig(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "camera.stereoRig";
     let cid = comp_id(s, p)?;
     let sp = stereo_p(p, cmd)?;
-    let view3d = p.get("view3d").and_then(Value::as_u64).unwrap_or(5) as u32;
+    let view3d = uint_fit::<u32>(p, "view3d")?.unwrap_or(5);
     let src = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
     let src_name = s.project.item(cid).map(|i| i.name.clone()).unwrap_or_default();
     let t = s.time_of(cid);
@@ -353,7 +353,7 @@ fn orbit_null(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
-        st.selected_layers = vec![nid];
+        super::layer::set_layers(st, vec![nid]);
         Ok(json!({"null": nid.0, "camera": cam_id.0, "position": arr(target)}))
     })?;
     Ok(r)
@@ -557,7 +557,7 @@ fn environment_background(s: &mut Session, p: &Value) -> Result<Value> {
         let c = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
         let id = l.id;
         c.layers.push(l);
-        st.selected_layers = vec![id];
+        super::layer::set_layers(st, vec![id]);
         Ok(id)
     })?;
     Ok(json!({"layer": id.0, "light": light_id.0, "source": src_layer.id.0}))

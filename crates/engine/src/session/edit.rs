@@ -64,6 +64,9 @@ impl Session {
         effectcraft_project::essential::sync_project(&before, &mut p);
         // Every template instance has an identity, so a caller can tell when its instance is gone.
         effectcraft_project::essential::assign_instance_ids(&mut p);
+        // A comp this edit made is a new comp, also when undo rewound the ids and it got the id of
+        // a comp that is gone.
+        effectcraft_project::assign_comp_ids(Some(&before), &mut p);
         // Warp Stabilizer analyses made from other frames are cleared (and queued again).
         for w in warp::invalidate(&before, &mut p) {
             if !self.warp_pending.contains(&w) {
@@ -99,6 +102,10 @@ impl Session {
             self.history.renew_current();
         }
         self.history.merge_key = merge.map(str::to_string);
+        // A new comp starts at the default 3D views; the views of the comp that had its id are
+        // set aside for when the history brings that comp back.
+        st.bind_views3d(&p);
+        st.release_views3d(&self.history, &p);
         self.project = Arc::new(p);
         self.state = st;
         self.bump();
@@ -123,7 +130,7 @@ impl Session {
         // A Cryptomatte probe is keyed by the revision: an older one never answers again.
         self.drop_crypto_probe();
         // Back at the saved state (undo, redo, a history jump or a rolled-back batch).
-        if Arc::ptr_eq(&self.project, &self.saved_project) {
+        if self.history.same_state(&self.project, &self.saved_project) {
             self.saved_revision = self.revision;
         }
         self.refresh_aux_footage();
@@ -140,7 +147,10 @@ impl Session {
         if self.project.comp(comp).ok_or(EngineError::NoComp)?.resolution == r {
             return Ok(());
         }
-        Arc::make_mut(&mut self.project).comp_mut(comp).ok_or(EngineError::NoComp)?.resolution = r;
+        self.edit_without_undo(|p| -> Result<()> {
+            p.comp_mut(comp).ok_or(EngineError::NoComp)?.resolution = r;
+            Ok(())
+        })?;
         self.bump();
         Ok(())
     }
@@ -153,12 +163,23 @@ impl Session {
         if keep.is_empty() {
             return;
         }
-        let p = Arc::make_mut(&mut self.project);
-        for (id, r) in keep {
-            if let Some(c) = p.comp_mut(id) {
-                c.resolution = r;
+        self.edit_without_undo(|p| {
+            for (id, r) in keep {
+                if let Some(c) = p.comp_mut(id) {
+                    c.resolution = r;
+                }
             }
+        });
+    }
+
+    /// Keep a fork attached across copy-on-write without equating the edit to a saved snapshot.
+    pub(crate) fn edit_without_undo<T>(&mut self, edit: impl FnOnce(&mut Project) -> T) -> T {
+        let fork = self.history.branches.iter().find(|b| Arc::ptr_eq(&b.parent, &self.project)).map(|b| b.parent.clone());
+        let result = edit(Arc::make_mut(&mut self.project));
+        if let Some(before) = fork {
+            self.history.retarget_branches(&before, &self.project);
         }
+        result
     }
 
     /// The state `left` was the current one and the state with id `id` is now: the history holds
@@ -188,6 +209,7 @@ impl Session {
         self.bump();
         commands::keep_crypto_probe(self, probe, &cur);
         self.history.redo.push((label, cur));
+        self.plugin_instances_stale();
         true
     }
 
@@ -211,7 +233,36 @@ impl Session {
         self.bump();
         commands::keep_crypto_probe(self, probe, &cur);
         self.history.undo.push((label, cur));
+        self.plugin_instances_stale();
         true
+    }
+
+    /// Bring the open project's instances of plug-in effects up to date with their plug-ins when
+    /// effects were registered since the last time ([`upgrade_plugin_effects`]). A project opened
+    /// before its helper or plug-in loaded keeps the shape it was saved in, so a parameter the
+    /// plug-in gained since is missing from it. As when the project opened, this is no undo step
+    /// and leaves a saved project saved.
+    pub(crate) fn upgrade_new_plugin_effects(&mut self) {
+        let n = crate::effects::plugin::plugin_count();
+        if n == self.plugins_seen || self.script_ui.render_host.is_some() {
+            return;
+        }
+        self.plugins_seen = n;
+        let Some(p) = upgrade_plugin_effects(&self.project) else { return };
+        let was_saved = !self.is_dirty();
+        let old = std::mem::replace(&mut self.project, Arc::new(p));
+        self.history.preserve_upgraded_state(&old, &self.project);
+        if was_saved {
+            self.saved_project = self.project.clone();
+        }
+        self.bump();
+    }
+
+    /// The project was replaced by an older state (undo, redo, a history jump, a rolled-back
+    /// batch): it may hold plug-in instances in the shape they had before the last upgrade, so the
+    /// next command upgrades them again.
+    pub(crate) fn plugin_instances_stale(&mut self) {
+        self.plugins_seen = usize::MAX;
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -222,12 +273,14 @@ impl Session {
     pub fn mark_saved(&mut self) {
         self.saved_project = self.project.clone();
         self.saved_revision = self.revision;
+        self.saved_baseline_generation = self.saved_baseline_generation.wrapping_add(1);
     }
 
     /// The project has changes its file doesn't (a session restored with unsaved changes): it
     /// stays modified until it is saved, whatever is undone.
     pub fn mark_unsaved(&mut self) {
         self.saved_project = Arc::new(Project::default());
+        self.saved_baseline_generation = self.saved_baseline_generation.wrapping_add(1);
         self.bump();
     }
 
@@ -236,6 +289,7 @@ impl Session {
         // Work still running for the closed project stops reading it (see `project_closed`).
         self.project_closed.store(true, std::sync::atomic::Ordering::SeqCst);
         self.project_closed = Arc::default();
+        self.mask_target = Default::default();
         if self.stop_render()
             && let Some(mut job) = self.render_job.take()
         {
@@ -258,7 +312,7 @@ impl Session {
         self.stop_roto();
         self.roto_job = None;
         self.roto_pending.clear();
-        self.drop_tasks();
+        self.drop_project_tasks();
         self.script_ui.project_epoch = self.script_ui.project_epoch.wrapping_add(1);
         p.fix_next_id();
         let lost = upgrade_effects(&mut p);
@@ -267,6 +321,7 @@ impl Session {
         // none outlives the replacement.
         p.instance_ids = Default::default();
         effectcraft_project::essential::assign_instance_ids(&mut p);
+        effectcraft_project::assign_comp_ids(None, &mut p);
         // Let go of what the closed project's footage and proxies decoded (frames, decoders,
         // models), and of what the new project's files decoded under an earlier project: the
         // media layer keys them by path, and the files may have changed since (#1070).
@@ -283,11 +338,15 @@ impl Session {
         match (self.agent_footage.clone(), own) {
             (Some(wrap), own) => {
                 let own = own.unwrap_or_else(|| self.footage.clone());
-                self.footage = wrap(own.clone());
+                self.footage = (wrap.source)(own.clone());
+                self.project_recovery = Some(wrap.recovery);
                 self.unconfined_footage = Some(own);
             }
             (None, Some(own)) if agents_project_again => self.unconfined_footage = Some(own),
-            (None, Some(own)) => self.footage = own,
+            (None, Some(own)) => {
+                self.footage = own;
+                self.project_recovery = None;
+            }
             (None, None) => {}
         }
         self.project = Arc::new(p);
@@ -312,11 +371,14 @@ impl Session {
             effect_clipboard_cleared_layer_references: self.state.effect_clipboard_cleared_layer_references,
             ..Default::default()
         };
+        self.state.bind_views3d(&self.project);
         self.path = path;
         // The stamp is installed by the caller that actually read the file (file.open), from
         // the stamp observed with those bytes. New/demo projects have no file stamp.
         self.project_stamp = None;
         self.project_stamp_unverified = false;
+        // (file.open records the file it read, as with the stamp)
+        self.project_document = None;
         self.bump();
         self.mark_saved();
         // (channel selection can't be animated, as in After Effects: a document that animated it
@@ -391,4 +453,72 @@ pub fn upgrade_effects(p: &mut Project) -> Vec<String> {
     p.next_id = next;
     p.schema = effectcraft_project::SCHEMA_VERSION;
     lost
+}
+
+/// Whether `g` is an instance of a registered plug-in effect (an id that doesn't start with `ec.`).
+fn is_plugin_effect(g: &effectcraft_project::PropGroup) -> bool {
+    matches!(&g.kind, effectcraft_project::GroupKind::Effect { effect } if !effect.starts_with("ec.") && effectcraft_effects::find(effect).is_some())
+}
+
+/// Whether upgrading `g` would change it: it is an instance of a registered plug-in effect that
+/// is not up to date with its plug-in. Works on a copy of the one instance, so a project that needs
+/// no upgrade is not copied.
+fn plugin_instance_outdated(g: &effectcraft_project::PropGroup) -> bool {
+    let effectcraft_project::GroupKind::Effect { effect } = &g.kind else { return false };
+    if effect.starts_with("ec.") {
+        return false;
+    }
+    let Some(spec) = effectcraft_effects::find(effect) else { return false };
+    // The size only gives the value of a point that is added, never whether anything is added.
+    let mut next = 0;
+    effectcraft_effects::migrate::upgrade_instance(spec, &mut g.clone(), &mut effectcraft_project::build::Ids(&mut next), [100.0, 100.0])
+}
+
+/// [`upgrade_effects`] for the instances of plug-in effects only (ids that don't start with
+/// `ec.`): parameters their plug-in gained since the project was saved are added with their
+/// defaults, and ones it dropped are hidden ([`effectcraft_effects::migrate::upgrade_instance`]).
+/// Returns the upgraded project, or `None` when nothing changed.
+pub fn upgrade_plugin_effects(project: &Project) -> Option<Project> {
+    let p = project;
+    // Nothing to upgrade (the usual case after Undo or Redo): leave the comps shared with the
+    // history instead of copying them.
+    if !p.comps().any(|(_, c)| c.layers.iter().any(|l| l.effects().is_some_and(|fx| fx.groups().any(plugin_instance_outdated)))) {
+        return None;
+    }
+    // Effect bounds of the layers that have such an instance: they size the added point defaults.
+    let mut bounds = std::collections::HashMap::new();
+    for (cid, c) in p.comps() {
+        for l in &c.layers {
+            if l.effects().is_some_and(|fx| fx.groups().any(is_plugin_effect)) {
+                bounds.insert((*cid, l.id), effectcraft_render::effect_bounds(p, c, l).0);
+            }
+        }
+    }
+    if bounds.is_empty() {
+        return None;
+    }
+    let mut p = p.clone();
+    let mut changed = false;
+    let mut next = p.next_id;
+    for (cid, it) in p.items.iter_mut() {
+        let effectcraft_project::ItemKind::Comp(c) = &mut it.kind else { continue };
+        if !c.layers.iter().any(|l| bounds.contains_key(&(*cid, l.id))) {
+            continue;
+        }
+        for l in &mut std::sync::Arc::make_mut(c).layers {
+            let Some(size) = bounds.get(&(*cid, l.id)).copied() else { continue };
+            let Some(fx) = l.props.sub_mut("effects") else { continue };
+            for n in &mut fx.children {
+                let effectcraft_project::Node::Group(g) = n else { continue };
+                let effectcraft_project::GroupKind::Effect { effect } = &g.kind else { continue };
+                if !effect.starts_with("ec.")
+                    && let Some(spec) = effectcraft_effects::find(effect)
+                {
+                    changed |= effectcraft_effects::migrate::upgrade_instance(spec, g, &mut effectcraft_project::build::Ids(&mut next), size);
+                }
+            }
+        }
+    }
+    p.next_id = next;
+    changed.then_some(p)
 }

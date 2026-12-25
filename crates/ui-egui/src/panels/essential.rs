@@ -402,13 +402,7 @@ fn value_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, auto: &str, ty: Opt
             for (d, &old) in comps.iter().enumerate() {
                 let mut x = old;
                 let unit = if d + 1 == comps.len() { "%" } else { "" };
-                let r = ui.add(
-                    egui::DragValue::new(&mut x)
-                        .speed(0.5)
-                        .suffix(unit)
-                        .max_decimals(1)
-                        .custom_parser(|text| crate::num_math::calc(crate::num_math::without_unit(text, unit), None)),
-                );
+                let r = ui.add(widgets::drag_value_unit(egui::DragValue::new(&mut x).speed(0.5).max_decimals(1), unit));
                 app.auto.add(&format!("{auto}.{d}"), r.rect, &p.name);
                 rect = rect.union(r.rect);
                 if r.changed() {
