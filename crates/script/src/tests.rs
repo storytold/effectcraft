@@ -17,6 +17,7 @@ mod callable;
 mod ease_presets;
 mod evalfile;
 mod include;
+mod is_valid;
 mod panels;
 mod paragraph_justification;
 #[cfg(not(target_arch = "wasm32"))]
