@@ -5,7 +5,7 @@
 //! | H.264 | MP4 | `craft_video::h264` High, 8-bit 4:2:0 BT.709 limited, VBR | no | AAC-LC (`craft_audio::aac`), mono/stereo |
 //! | ProRes | QuickTime MOV | FilmCraft ProRes 422 Proxy/LT/422/HQ, 10-bit; 4444/4444 XQ 4:4:4 | 4444 (16-bit alpha coding) | PCM 16/24-bit or 32-bit float, mono/stereo |
 //! | Uncompressed | QuickTime MOV (`raw `) | 8-bit RGB (depth 24, rows padded to even bytes) or ARGB (depth 32) | RGB + Alpha (straight or premultiplied) | PCM 16/24-bit or 32-bit float, mono/stereo |
-//! | PNG / JPEG / TIFF sequence | one file per frame | 8-bit | PNG, TIFF | — |
+//! | PNG / JPEG / TIFF sequence | one file per frame | 8-bit, optionally 16-bit for PNG and TIFF | PNG, TIFF | — |
 //! | OpenEXR sequence | one file per frame, scan lines | 32-bit float (default) or half float, linear light, premultiplied; compression None, RLE, ZIPS, ZIP (default), PIZ, PXR24, B44, B44A, DWAA, DWAB | yes | — |
 //! | Targa sequence | one file per frame | uncompressed 8-bit: 24-bit RGB, 32-bit RGB + Alpha (8 alpha bits), 8-bit grey for Alpha; top-left origin | yes (straight or premultiplied) | — |
 //! | Animated GIF | GIF89a | 256-colour palette per frame (NeuQuant) | 1-bit | — |
@@ -538,11 +538,16 @@ fn write_still<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, img: &I
                 .map_err(|e| ExportError::Encode(e.to_string()))
         }
         OutputFormat::PngSequence | OutputFormat::TiffSequence | OutputFormat::TargaSequence => {
-            let px = cx.pixels(img, comp, channels, w, h);
-            let (data, ct) = match channels {
-                Channels::Rgba => (px, ExtendedColorType::Rgba8),
-                Channels::Alpha => (px.as_chunks::<4>().0.iter().map(|p| p[0]).collect(), ExtendedColorType::L8),
-                Channels::Rgb => (px.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect(), ExtendedColorType::Rgb8),
+            let (data, ct) = if cx.output.output_bits() == 16 {
+                let source = deep::Source { img, channels, mode: cx.output.alpha_mode, bg: comp.background };
+                source.still(w, h)
+            } else {
+                let px = cx.pixels(img, comp, channels, w, h);
+                match channels {
+                    Channels::Rgba => (px, ExtendedColorType::Rgba8),
+                    Channels::Alpha => (px.as_chunks::<4>().0.iter().map(|p| p[0]).collect(), ExtendedColorType::L8),
+                    Channels::Rgb => (px.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect(), ExtendedColorType::Rgb8),
+                }
             };
             match fmt {
                 OutputFormat::PngSequence => image::codecs::png::PngEncoder::new(file).write_image(&data, w, h, ct),

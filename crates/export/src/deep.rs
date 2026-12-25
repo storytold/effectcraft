@@ -1,4 +1,4 @@
-//! Pack a deep, premultiplied render directly into limited-range BT.709 video planes.
+//! Pack premultiplied renders directly into 16-bit stills or limited-range BT.709 video planes.
 //! No intermediate integer RGB or dither. The codec's sample grid determines the average.
 
 use effectcraft_project::render_queue::{AlphaMode, Channels};
@@ -33,6 +33,27 @@ impl Source<'_> {
         };
         let [r, g, b] = rgb.map(|v| v.clamp(0.0, 1.0));
         [r, g, b, a]
+    }
+
+    /// The image encoders expect native-endian sample bytes. Write only the requested
+    /// channels so even RGB needs no extra copy to strip alpha.
+    pub fn still(&self, w: u32, h: u32) -> (Vec<u8>, image::ExtendedColorType) {
+        use image::ExtendedColorType;
+        let (components, ty) = match self.channels {
+            Channels::Alpha => (1, ExtendedColorType::L16),
+            Channels::Rgb => (3, ExtendedColorType::Rgb16),
+            Channels::Rgba => (4, ExtendedColorType::Rgba16),
+        };
+        let stride = w as usize * components * 2;
+        let mut bytes = vec![0; stride * h as usize];
+        bytes.par_chunks_mut(stride).enumerate().for_each(|(y, row)| {
+            for (x, dest) in row.chunks_exact_mut(components * 2).enumerate() {
+                for (sample, value) in dest.as_chunks_mut::<2>().0.iter_mut().zip(self.pixel(x, y)) {
+                    *sample = ((value * 65535.0).round() as u16).to_ne_bytes();
+                }
+            }
+        });
+        (bytes, ty)
     }
 
     #[inline]

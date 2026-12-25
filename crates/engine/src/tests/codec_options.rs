@@ -268,3 +268,17 @@ fn format_depths_and_selected_depth_distinguish_main10_from_vp9() {
     let b = s.execute("renderQueue.setOutputModule", json!({"item": a["item"],"webmCodec":"vp9"})).unwrap();
     assert_eq!(b["outputBits"], 8);
 }
+
+#[test]
+fn sixteen_bit_sequences_are_opt_in_and_independent_of_render_depth() {
+    let mut s = session();
+    let a = s.execute("renderQueue.add", json!({"format":"png","colorDepth":"32"})).unwrap();
+    assert_eq!((&a["renderBits"], &a["outputBits"]), (&json!(32), &json!(8)));
+    let b = s.execute("renderQueue.setOutputModule", json!({"item":a["item"],"stillBitDepth":16})).unwrap();
+    assert_eq!(b["outputBits"], 16);
+    let c = s.execute("render.addOutputModule", json!({"item":a["item"],"format":"tiff","stillBitDepth":16})).unwrap();
+    assert_eq!(c["extraOutputs"][0]["outputBits"], 16);
+    for (format, depth) in [("png", 32), ("jpeg", 16), ("tga", 16)] {
+        assert!(s.execute("renderQueue.setOutputModule", json!({"item":a["item"],"format":format,"stillBitDepth":depth})).is_err());
+    }
+}

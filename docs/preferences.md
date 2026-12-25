@@ -208,6 +208,9 @@ Commands (CLI, MCP, control channel):
   depth or, for audio-only files, its sample width. The render depth can differ.
   `renderQueue.formats` lists `bitDepths` across codecs (10-bit WebM requires AV1). Queue items
   report `renderBits` and `outputBits`, with a separate `outputBits` for each extra output.
+  PNG and TIFF default to 8 bits. Set `stillBitDepth` to `16` in `renderQueue.add`,
+  `renderQueue.setOutputModule` or `render.addOutputModule` for 16-bit integer samples.
+  Use a 16 or 32 bpc render to retain fine gradients.
 - `audio.previewSampleRate`: the rate previews are mixed at (and the device is opened at, when
   it supports it)
 - `disk.diskCacheEnabled`, `disk.diskCacheMaxGb`, `disk.diskCacheFolder`: the persistent disk

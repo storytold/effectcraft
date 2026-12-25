@@ -618,10 +618,11 @@ impl OutputFormat {
         use OutputFormat::*;
         match self {
             Hevc | Av1 | WebM => &[8, 10],
+            PngSequence | TiffSequence => &[8, 16],
             ProRes => &[10],
             ExrSequence => &[16, 32],
             Wav | Aiff => &[16, 24, 32],
-            H264 | Uncompressed | PngSequence | JpegSequence | TiffSequence | TargaSequence | Gif => &[8],
+            H264 | Uncompressed | JpegSequence | TargaSequence | Gif => &[8],
         }
     }
 
@@ -1269,6 +1270,15 @@ impl OpusApplication {
     }
 }
 
+/// Integer sample width in PNG and TIFF sequences. Existing modules keep their
+/// dithered 8-bit output even when the render depth is higher.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StillBitDepth {
+    #[default]
+    Bpc8,
+    Bpc16,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OutputModule {
@@ -1294,6 +1304,7 @@ pub struct OutputModule {
     pub exr_compression: ExrCompression,
     /// OpenEXR sequence: half or 32-bit float samples.
     pub exr_bit_depth: ExrBitDepth,
+    pub still_bit_depth: StillBitDepth,
     pub crop: Crop,
     pub resize: Resize,
     pub audio: AudioOutput,
@@ -1330,6 +1341,7 @@ impl Default for OutputModule {
             prores_profile: ProResProfile::Hq,
             exr_compression: ExrCompression::Zip,
             exr_bit_depth: ExrBitDepth::Float,
+            still_bit_depth: StillBitDepth::default(),
             crop: Crop::default(),
             resize: Resize::default(),
             audio: AudioOutput::Auto,
@@ -1350,6 +1362,10 @@ impl OutputModule {
     /// Bits per colour channel (or per audio-only sample) written by this specific module.
     pub fn output_bits(&self) -> u32 {
         match self.format {
+            OutputFormat::PngSequence | OutputFormat::TiffSequence => match self.still_bit_depth {
+                StillBitDepth::Bpc8 => 8,
+                StillBitDepth::Bpc16 => 16,
+            },
             OutputFormat::ExrSequence => self.exr_bit_depth.bits(),
             OutputFormat::Wav | OutputFormat::Aiff => match self.audio_format {
                 AudioFormat::S16 => 16,
@@ -1511,6 +1527,9 @@ impl OutputModule {
                 if self.channels == Channels::Rgba && !self.prores_profile.is_4444() { "Apple ProRes 4444" } else { self.prores_profile.label() }
             ),
             OutputFormat::Hevc | OutputFormat::Av1 => format!("{} · {}", self.format.label(), self.codec_summary()),
+            OutputFormat::PngSequence | OutputFormat::TiffSequence if self.still_bit_depth == StillBitDepth::Bpc16 => {
+                format!("{} · 16 bpc · {ch}", self.format.label())
+            }
             OutputFormat::ExrSequence => format!("{} · {} · {} · {ch}", self.format.label(), self.exr_compression_label(), self.exr_bit_depth.label()),
             OutputFormat::WebM if self.webm_codec == WebmVideoCodec::Av1 => {
                 format!("WebM (AV1 + Opus {} kbps) · {}", self.opus_bitrate_kbps, self.codec_summary())
