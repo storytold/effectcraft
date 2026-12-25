@@ -1861,6 +1861,11 @@ impl Frames {
             .unwrap_or(false)
     }
 
+    /// Work for `key` is queued or rendering, a background job for it included.
+    pub fn pending(&self, key: &FrameKey) -> bool {
+        self.inflight.lock().map(|s| s.contains(key)).unwrap_or(false)
+    }
+
     /// Give exports the workers used by automatic preview caching. Already running frames
     /// finish normally; cached frames and explicit viewer requests remain available.
     pub fn suspend_background(&self, suspended: bool) {

@@ -233,6 +233,9 @@ struct Vw<'a> {
     track_hits: Vec<super::tracker::Hit>,
     pin_hits: Vec<super::puppet_tool::PinHit>,
     puppet_layers: Vec<(&'a Layer, super::puppet_tool::Overlay)>,
+    /// A frame the viewer asked for is still rendering: the chip is painted at the end of the
+    /// pass, above the frame and guides.
+    chip: bool,
 }
 
 /// Draws the viewer panel in `rect` for the active comp and handles its input.
@@ -296,6 +299,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         track_hits: vec![],
         pin_hits: vec![],
         puppet_layers: vec![],
+        chip: false,
     };
     phase_nav(app, ui, rect, &mut v);
     phase_layout(app, ui, rect, &mut v);
@@ -543,6 +547,13 @@ fn phase_frame(app: &mut EffectcraftApp, v: &mut Vw<'_>) {
         // current region: the region is part of the key's view.
         app.ui.viewer.shown_for = Some((cid.0, multiview::active_pos(app, cid)));
         app.ui.viewer.shown_region = Some((k, app.viewer_region(cid)));
+        v.chip = false;
+    } else {
+        // A frame's first render can take seconds (a large still, a heavy comp): say it is
+        // coming instead of leaving the viewer black with no sign of work (#1823). This is the
+        // same lookup as above (the frame shown is not re-read), and it counts a background job
+        // already rendering the key. Painted in `phase_tail`.
+        v.chip = app.frames.pending(&key);
     }
     if app.ui.viewer.transparency_grid {
         checker(&painter, comp_rect);
@@ -2524,6 +2535,18 @@ fn phase_tail(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
     let ctx = v.ctx.clone();
     let painter = v.painter.clone();
     let comp = v.comp;
+    // The rendering chip goes last, above the frame and every overlay, and inside the visible
+    // viewer even when the composition is zoomed past it (#1823 review).
+    if v.chip {
+        let label = crate::i18n::tr("Rendering…").to_string();
+        let galley = painter.layout_no_wrap(label.clone(), Tokens::ui(10.5), t.text_dim);
+        let r = Rect::from_min_size(area.left_top() + vec2(8.0, 8.0), vec2(galley.size().x + 16.0, 18.0)).intersect(area);
+        painter.rect_filled(r, 9.0, Color32::from_black_alpha(140));
+        painter.galley(pos2(r.min.x + 8.0, r.center().y - galley.size().y / 2.0), galley, t.text_dim);
+        app.auto.add("viewer.rendering", r, &label);
+        // In the accessibility tree too, as a live region: announced once when it appears.
+        crate::a11y::live_status(ui, egui::Id::unique("viewer-rendering-status"), r, &label);
+    }
     // The viewer's own controls, which overlays on top leave to it (#2839).
     let roi = app.session.state.region_of_interest.map(|[rx, ry, rw, rh]| {
         let r = Rect::from_min_size(v.comp_rect.min + vec2(rx as f32 * zoom, ry as f32 * zoom), vec2(rw as f32 * zoom, rh as f32 * zoom));
