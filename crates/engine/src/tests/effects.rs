@@ -1017,6 +1017,37 @@ fn preset_before_cineon_version_2(preset: &serde_json::Value) -> serde_json::Val
     old
 }
 
+/// A helper's preset cannot know the layer it lands on: `u64::MAX` in a layer setting is that layer.
+#[test]
+fn a_presets_own_layer_marker_becomes_the_layer_it_is_applied_to() {
+    let (mut s, a, b) = comp_with_two_solids();
+    let spec = effectcraft_effects::find("ec.channel.calculations").unwrap();
+    let mut next = 1;
+    let mut g = effectcraft_effects::instantiate(spec, &mut effectcraft_project::build::Ids(&mut next), "Calculations", [100.0; 2]);
+    g.prop_mut("secondLayer").unwrap().value = KV::Layer(Some(u64::MAX));
+    let preset = json!({"effectcraftAnimationPreset": 4, "properties": [], "effects": [g]});
+    s.execute("anim.applyPreset", json!({"preset": preset, "layers": [a, b]})).unwrap();
+    for l in [a, b] {
+        assert_eq!(layer(&s, l).effects().unwrap().groups().next().unwrap().get("secondLayer").unwrap().value, KV::Layer(Some(l)));
+    }
+}
+
+/// An entry with an expression and no value leaves the property its value; X Rotation makes the layer 3D.
+#[test]
+fn a_preset_can_set_an_expression_alone() {
+    let (mut s, a, b) = comp_with_two_solids();
+    let before = layer(&s, a).props.prop("transform/position").unwrap().value.clone();
+    let preset = json!({"effectcraftAnimationPreset": 4, "effects": [], "properties": [
+        {"path": "transform/position", "expression": {"text": "value + [1, 0]", "enabled": true}},
+        {"path": "transform/rotationX", "value": KV::Scalar(-90.0), "keys": [], "expression": null},
+    ]});
+    s.execute("anim.applyPreset", json!({"preset": preset, "layers": [a]})).unwrap();
+    let pr = layer(&s, a).props.prop("transform/position").unwrap().clone();
+    assert_eq!((&pr.value, pr.expr.as_ref().unwrap().text.as_str()), (&before, "value + [1, 0]"));
+    assert_eq!(layer(&s, a).props.prop("transform/rotationX").unwrap().value, KV::Scalar(-90.0));
+    assert!(layer(&s, a).is_3d() && !layer(&s, b).is_3d());
+}
+
 /// A Cineon Converter's Gamma saved alone in an animation preset records its instance's
 /// version, and applying it sets the Version of the instance it lands on. A preset saved before
 /// format 4 records none, and its Gamma lands on the instance as a version 1 value.

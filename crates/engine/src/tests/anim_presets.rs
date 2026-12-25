@@ -157,3 +157,26 @@ fn every_behavior_preset_applies_and_undoes() {
         s.execute("edit.undo", json!({})).unwrap();
     }
 }
+
+/// A preset saved from an empty text layer brings its expression; the layer keeps its words.
+#[test]
+fn a_preset_without_words_keeps_the_layers_text() {
+    let (mut s, _) = session();
+    s.execute("layer.newText", json!({"text": "Hello"})).unwrap();
+    let l = s.active_comp().unwrap().layers.iter().find(|l| l.props.prop("text/sourceText").is_some()).unwrap();
+    let id = l.id;
+    let effectcraft_keyframe::Value::Text(mut doc) = l.props.prop("text/sourceText").unwrap().value.clone() else { panic!() };
+    let words = |s: &Session| match &s.active_comp().unwrap().layer(id).unwrap().props.prop("text/sourceText").unwrap().value {
+        effectcraft_keyframe::Value::Text(d) => (d.text.clone(), d.base_style().size),
+        _ => (String::new(), 0.0),
+    };
+    // Its style comes along: presets that draw with a font of their own rely on it.
+    doc.size = 321.0;
+    for (saved, shown) in [("", "Hello"), ("preset", "preset")] {
+        doc.set_text(saved);
+        let value = effectcraft_keyframe::Value::Text(doc.clone());
+        let preset = json!({"effectcraftAnimationPreset": 4, "effects": [], "properties": [{"path": "text/sourceText", "value": value, "keys": [], "expression": null}]});
+        s.execute("anim.applyPreset", json!({"preset": preset, "layers": [id]})).unwrap();
+        assert_eq!(words(&s), (shown.to_string(), 321.0));
+    }
+}

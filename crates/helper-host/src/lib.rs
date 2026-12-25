@@ -276,15 +276,16 @@ pub fn read_preset(path: &str, pick: Option<&str>, layer_size: [f64; 2]) -> Opti
     let mut last = None;
     for h in takers {
         match h.read_preset(path, pick, layer_size) {
-            Ok((effects, skipped)) => return Some(Ok((effects.into_iter().map(|e| (e.effect, e.values)).collect(), skipped))),
+            Ok((effects, skipped, preset)) => return Some(Ok((effects.into_iter().map(|e| (e.effect, e.values)).collect(), skipped, preset))),
             Err(e) => last = Some(e),
         }
     }
     last.map(Err)
 }
 
-/// What [`read_preset`] gives: effects with their values, and the values no parameter took.
-pub type PresetValues = (Vec<(String, Vec<(String, effectcraft_keyframe::Value)>)>, Vec<String>);
+/// What [`read_preset`] gives: effects with their values, the values no parameter took, and a
+/// whole EffectCraft preset when the helper answered with one.
+pub type PresetValues = (Vec<(String, Vec<(String, effectcraft_keyframe::Value)>)>, Vec<String>, Option<serde_json::Value>);
 
 /// The helpers and their state: `{helpers: [{program, name, version, loads, running, effects,
 /// restarts, error}], blocked}`.

@@ -240,6 +240,9 @@ pub enum Reply {
         effects: Vec<PresetEffect>,
         #[serde(default)]
         skipped: Vec<String>,
+        /// A whole EffectCraft preset (the `.ecpreset` JSON), in place of `effects`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preset: Option<serde_json::Value>,
     },
     /// The request failed (the helper keeps running).
     Error {

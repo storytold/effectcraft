@@ -57,6 +57,11 @@ pub trait Provider {
     ) -> Result<(Vec<PresetEffect>, Vec<String>), String> {
         Err("this helper reads no presets".into())
     }
+    /// Preset `path` as a whole EffectCraft preset (the `.ecpreset` JSON), for files that hold more
+    /// than plug-in values; `None` leaves the file to [`Provider::read_preset`].
+    fn read_whole_preset(&mut self, _path: &str, _layer_size: [f64; 2]) -> Option<Result<serde_json::Value, String>> {
+        None
+    }
     /// Whether EffectCraft should ask for padding before each render of `effect`.
     fn wants_padding(&self, _effect: &dyn EffectPlugin) -> bool {
         true
@@ -223,9 +228,15 @@ impl Server<'_> {
                 self.send(&Reply::PresetTargets { targets })
             }
             Request::ReadPreset { path, pick, layer_size } => {
+                if let Some(whole) = self.provider.read_whole_preset(&path, layer_size) {
+                    return match whole {
+                        Ok(preset) => self.send(&Reply::Preset { effects: vec![], skipped: vec![], preset: Some(preset) }),
+                        Err(message) => self.send(&Reply::Error { message }),
+                    };
+                }
                 let effects: Vec<&PluginManifest> = self.order.iter().filter_map(|id| self.effects.get(id)).map(|e| e.manifest()).collect();
                 match self.provider.read_preset(&path, pick.as_deref(), layer_size, &effects) {
-                    Ok((effects, skipped)) => self.send(&Reply::Preset { effects, skipped }),
+                    Ok((effects, skipped)) => self.send(&Reply::Preset { effects, skipped, preset: None }),
                     Err(message) => self.send(&Reply::Error { message }),
                 }
             }

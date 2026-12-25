@@ -10,8 +10,9 @@ use effectcraft_keyframe::Value as V;
 use effectcraft_project::build::Ids;
 use effectcraft_project::{Node, PropGroup, Property};
 
-/// Effects with their values by parameter id, and the values no parameter took.
-pub type Values = (Vec<(String, Vec<(String, V)>)>, Vec<String>);
+/// Effects with their values by parameter id, the values no parameter took, and a whole
+/// EffectCraft preset when the helper answered with one.
+pub type Values = (Vec<(String, Vec<(String, V)>)>, Vec<String>, Option<serde_json::Value>);
 
 /// How the host reaches its effect helpers' preset readers.
 #[derive(Clone, Copy)]
@@ -44,16 +45,18 @@ pub(crate) fn reader() -> Option<&'static PresetReader> {
 pub(crate) struct Found {
     pub effects: Vec<PropGroup>,
     pub skipped: Vec<String>,
+    /// A whole preset, in place of `effects`.
+    pub preset: Option<serde_json::Value>,
 }
 
 /// `Some` when a helper reads `path`'s kind of file.
 pub(crate) fn read(path: &str, pick: Option<&str>, size: [f64; 2]) -> Option<Result<Found, String>> {
-    let (effects, mut skipped) = match (reader()?.read)(path, pick, size)? {
+    let (effects, mut skipped, preset) = match (reader()?.read)(path, pick, size)? {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
     let built: Result<Vec<PropGroup>, String> = effects.into_iter().map(|(id, vals)| build(&id, vals, size, &mut skipped)).collect();
-    Some(built.map(|effects| Found { effects, skipped }))
+    Some(built.map(|effects| Found { effects, skipped, preset }))
 }
 
 /// Build effect `id` with `vals` set; the ids of values its parameters refused join `skipped`.
@@ -105,7 +108,7 @@ pub(crate) mod tests {
             read: |path, _, [w, h]| {
                 let t = std::fs::read_to_string(path).ok()?;
                 let id = t.strip_prefix("at:")?;
-                Some(Ok((vec![(id.into(), vec![("origin".into(), V::Vec2([w * 0.25, h * 0.5]))])], vec![])))
+                Some(Ok((vec![(id.into(), vec![("origin".into(), V::Vec2([w * 0.25, h * 0.5]))])], vec![], None)))
             },
         });
     }

@@ -315,11 +315,16 @@ impl Helper {
     }
 
     /// The effects preset `path` holds, with their values ([`Request::ReadPreset`]).
-    pub fn read_preset(&self, path: &str, pick: Option<&str>, layer_size: [f64; 2]) -> Result<(Vec<PresetEffect>, Vec<String>), String> {
+    pub fn read_preset(
+        &self,
+        path: &str,
+        pick: Option<&str>,
+        layer_size: [f64; 2],
+    ) -> Result<(Vec<PresetEffect>, Vec<String>, Option<serde_json::Value>), String> {
         let _turn = self.take_turn()?;
         let req = Request::ReadPreset { path: path.to_string(), pick: pick.map(str::to_string), layer_size };
         match self.with_conn(|c| c.call(&req, load_timeout())) {
-            Ok(Reply::Preset { effects, skipped }) => Ok((effects, skipped)),
+            Ok(Reply::Preset { effects, skipped, preset }) => Ok((effects, skipped, preset)),
             Ok(Reply::Error { message }) => Err(message),
             Ok(other) => Err(format!("unexpected reply to read_preset: {other:?}")),
             Err(Failure::Refused(e) | Failure::Broken(e)) => Err(e),

@@ -179,10 +179,10 @@ fn a_preset_adds_to_the_animators_a_layer_has() {
     s.execute("edit.redo", json!({})).unwrap();
     assert_eq!(names(&s, target), ["Mine", "One", "Two"]);
 
-    // The layer it was saved from gets another copy, as it does of a saved effect.
+    // The layer it was saved from gets another copy with a number, as it does of a saved effect: formulas find both by name.
     apply(&mut s, &path, source, 3.0);
     let _ = std::fs::remove_file(&path);
-    assert_eq!(names(&s, source), ["One", "Two", "One", "Two"]);
+    assert_eq!(names(&s, source), ["One", "Two", "One 2", "Two 2"]);
     assert_uids_are_unique(&s);
 }
 
@@ -432,4 +432,43 @@ fn a_bad_preset_changes_nothing() {
     assert!(s.execute("anim.applyPreset", json!({"preset": preset, "layers": [early, late]})).is_err());
     assert_eq!((animators(&s, early), animators(&s, late)), (vec![], vec![]));
     assert_eq!(s.history.undo.len(), steps);
+}
+
+/// A preset's mask is stored from the centre of a layer with a source, and from the
+/// origin of a text layer.
+#[test]
+fn a_presets_mask_lands_on_the_layer() {
+    let mut s = session();
+    let solid = s.execute("layer.newSolid", json!({"color": "#ff0000", "width": 200, "height": 100})).unwrap()["layer"].as_u64().unwrap();
+    let text = new_text(&mut s, "Title");
+    let mut next = 1;
+    let square = effectcraft_keyframe::ShapePath::polygon(&[[-100.0, -50.0], [100.0, 50.0]], true);
+    let mask = effectcraft_project::build::mask(&mut effectcraft_project::build::Ids(&mut next), "M", square, effectcraft_project::MaskMode::Add, [0; 3]);
+    let preset = json!({"effectcraftAnimationPreset": 4, "masks": [mask]});
+    s.execute("anim.applyPreset", json!({"preset": preset, "layers": [solid, text]})).unwrap();
+    let first = |id: u64| match &s.active_comp().unwrap().layer(LayerId(id)).unwrap().props.prop("masks/#1/path").unwrap().value {
+        KV::Path(p) => p.vertices.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(first(solid), [[0.0, 0.0], [200.0, 100.0]]);
+    assert_eq!(first(text), [[-100.0, -50.0], [100.0, 50.0]]);
+}
+
+/// Presets find their own controls by name, so a second effect or animator of the same name gets
+/// a number.
+#[test]
+fn a_preset_applied_twice_numbers_its_effects_and_animators() {
+    let mut s = session();
+    let source = new_text(&mut s, "Source");
+    let animator = fade_on(&mut s, source, "Glyph");
+    s.execute("effect.apply", json!({"layer": source, "effect": "Slider Control"})).unwrap();
+    let effect = s.active_comp().unwrap().layer(LayerId(source)).unwrap().effects().unwrap().groups().next().unwrap().uid;
+    let path = save(&mut s, "twice", source, &[animator, effect]);
+    let target = new_text(&mut s, "Target");
+    apply(&mut s, &path, target, 0.0);
+    apply(&mut s, &path, target, 0.0);
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(animators(&s, target).iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Glyph", "Glyph 2"]);
+    let l = s.active_comp().unwrap().layer(LayerId(target)).unwrap();
+    assert_eq!(l.effects().unwrap().groups().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Slider Control", "Slider Control 2"]);
 }
