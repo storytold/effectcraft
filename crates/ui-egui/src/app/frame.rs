@@ -305,10 +305,17 @@ impl EffectcraftApp {
         let reloads = self.session.footage_reloads.load(std::sync::atomic::Ordering::Relaxed);
         self.waveforms.observe(&self.session.project, ctx, self.session.script_ui.project_epoch, reloads);
         // Preview workers share the export's GPU, but are outside its in-flight limit.
-        self.frames.suspend_background(self.session.is_rendering());
+        let exporting = self.session.is_rendering();
+        self.frames.suspend_background(exporting);
+        if exporting && let Some(gpu) = &self.gpu {
+            gpu.context().release_preview_budget();
+        }
         // The compositor exists before the first paint and while hidden (device-loss handling
         // must run there too).
         self.init_gpu(ctx, frame);
+        if let Some(gpu) = &self.gpu {
+            crate::frames::poll_spill(gpu, ctx);
+        }
         self.apply_gpu_failure(ctx);
         if self.gpu_failure_applied == Some(true) {
             self.close_after_device_loss(ctx);

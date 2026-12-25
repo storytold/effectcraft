@@ -880,6 +880,7 @@ fn channel_order(src: &MediaSource, header: Option<&[u8]>, file: Option<&dyn cra
 type GifSlot = Arc<OnceLock<(std::result::Result<Arc<Anim>, String>, ReadFile)>>;
 
 struct Inner {
+    opener: Option<Arc<dyn crate::SourceOpener>>,
     /// Opened movie/audio sources by path, at most [`MAX_OPEN_SOURCES`], and what work on them
     /// found.
     sources: Mutex<Sources>,
@@ -1064,15 +1065,31 @@ impl MediaPool {
     /// A pool whose frame cache holds at most `bytes` of decoded frames, in the common memory
     /// budget ([`effectcraft_render::memory::Accountant`]).
     pub fn with_budget(bytes: usize) -> Self {
-        let pool = Self::unregistered(bytes);
+        Self::registered(bytes, None)
+    }
+
+    /// Stream media through the host's file capability. Image sequences
+    /// resolve only the frame selected by the decoder, including holds.
+    pub fn with_opener(opener: Arc<dyn crate::SourceOpener>) -> Self {
+        Self::registered(DEFAULT_BUDGET, Some(opener))
+    }
+
+    fn registered(bytes: usize, opener: Option<Arc<dyn crate::SourceOpener>>) -> Self {
+        let pool = Self::create(bytes, opener);
         let holder: Arc<dyn effectcraft_render::memory::MemoryHolder> = pool.inner.clone();
         effectcraft_render::memory::Accountant::global().register(&holder);
         pool
     }
 
+    #[cfg(test)]
     fn unregistered(bytes: usize) -> Self {
+        Self::create(bytes, None)
+    }
+
+    fn create(bytes: usize, opener: Option<Arc<dyn crate::SourceOpener>>) -> Self {
         Self {
             inner: Arc::new(Inner {
+                opener,
                 sources: Mutex::default(),
                 files: Mutex::default(),
                 models: Mutex::default(),
@@ -1276,6 +1293,9 @@ impl MediaPool {
     /// named apart, so the two clocks' conformed files never stand for each other.
     fn conform_file(&self, version: u32, path: &str, rate: u32, mpeg_picture_clock: bool) -> Option<(std::path::PathBuf, FileStamp)> {
         use std::hash::{Hash, Hasher};
+        if self.inner.opener.is_some() {
+            return None;
+        }
         let folder = lock(&self.inner.conform).clone()?;
         let meta = std::fs::metadata(path).ok()?;
         let stamp = FileStamp::of_metadata(&meta);
@@ -1578,6 +1598,9 @@ impl Inner {
             return ExrSource::Bytes(b.clone());
         }
         let file = std::path::PathBuf::from(path);
+        if let Some(opener) = &self.opener {
+            return ExrSource::Scoped { path: file, opener: opener.clone() };
+        }
         // A network file: copied in the background when the localizer is on, and read from its
         // copy once that is complete and the file unchanged (#3271).
         if crate::localize::is_network(&file) && crate::localize::status().is_some() {
@@ -1599,7 +1622,12 @@ impl Inner {
         if let Some(b) = in_memory {
             return (Ok(b), ReadFile::new(path, FileStamp::Virtual));
         }
-        match crate::read_regular_file_stamped(std::path::Path::new(path)) {
+        let name = std::path::Path::new(path);
+        let bytes = match &self.opener {
+            Some(opener) => opener.open(name).and_then(|file| crate::read_open_regular_file(name, file)),
+            None => crate::read_regular_file_stamped(name),
+        };
+        match bytes {
             Ok((bytes, stamp)) => (Ok(bytes.into()), ReadFile::new(path, stamp)),
             Err(e) => (Err(MediaError::Io(format!("{path}: {e}"))), ReadFile::new(path, FileStamp::Missing)),
         }
@@ -1648,11 +1676,34 @@ impl Inner {
         let in_memory = lock(&self.files).contains_key(&**path);
         let file = std::path::Path::new(&**path);
         let mut timing = crate::craft_source::MpegClock::new(mpeg_picture_clock);
-        let in_place = if in_memory { None } else { crate::stream::open_source_with_origin(file, &mut timing) };
-        let in_place = in_place.map(|(src, stamp)| {
-            let (header, reader) = (crate::stream::movie_header(file), crate::stream::file_reader(file));
-            (src.map(|src| Opened::new(src, header.as_deref(), reader.as_deref())), ReadFile::new(path.clone(), stamp))
-        });
+        let in_place = if in_memory {
+            None
+        } else if let Some(opener) = &self.opener {
+            // Header, stream and audio layout all read the same opened file. A refused or
+            // failed open is not retried through the path: it is an I/O failure, retried by
+            // the next request on this clock.
+            #[cfg(any(unix, windows))]
+            {
+                let Ok(handle) = opener.open(file) else { return (None, ReadFile::new(path.clone(), FileStamp::Missing), true) };
+                let header = crate::stream::movie_header_file(&handle);
+                let Ok(reader) = crate::stream::FileReader::from_file(file, handle) else {
+                    return (None, ReadFile::new(path.clone(), FileStamp::Missing), true);
+                };
+                let reader = Arc::new(reader);
+                let (src, stamp) = crate::stream::open_reader(file, reader.clone(), &mut timing);
+                Some((src.map(|src| Opened::new(src, header.as_deref(), Some(reader.as_ref()))), ReadFile::new(path.clone(), stamp)))
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                let _ = opener;
+                None
+            }
+        } else {
+            crate::stream::open_source_with_origin(file, &mut timing).map(|(src, stamp)| {
+                let (header, reader) = (crate::stream::movie_header(file), crate::stream::file_reader(file));
+                (src.map(|src| Opened::new(src, header.as_deref(), reader.as_deref())), ReadFile::new(path.clone(), stamp))
+            })
+        };
         let (opened, read) = in_place.unwrap_or_else(|| {
             let (bytes, read) = self.read_file(path);
             let opened = bytes.and_then(|bytes| {
@@ -2728,6 +2779,48 @@ mod tests {
     }
 
     #[test]
+    fn scoped_decode_opens_only_the_held_frame_and_never_reopens_a_denied_path() {
+        use std::path::{Path, PathBuf};
+        #[derive(Debug)]
+        struct Source {
+            image: PathBuf,
+            reads: Mutex<Vec<PathBuf>>,
+        }
+        impl crate::SourceOpener for Source {
+            fn open(&self, path: &Path) -> std::io::Result<std::fs::File> {
+                lock(&self.reads).push(path.to_owned());
+                if path == Path::new("frame0001.png") { std::fs::File::open(&self.image) } else { Err(std::io::ErrorKind::PermissionDenied.into()) }
+            }
+        }
+        // Generated here. The logical name has no file, and the real file
+        // exists but is deliberately unavailable under its ambient name.
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("actual.png");
+        image::RgbaImage::new(2, 2).save(&image).unwrap();
+        let source = Arc::new(Source { image: image.clone(), reads: Mutex::default() });
+        let pool = MediaPool::with_opener(source.clone());
+        let mut f = Footage {
+            path: "frame0001.png".into(),
+            kind: FootageKind::Sequence,
+            width: 2,
+            height: 2,
+            has_video: true,
+            sequence: vec!["frame0001.png".into(), "frame0003.png".into()],
+            ..Default::default()
+        };
+        f.sync_sequence_duration();
+        assert!(pool.frame_at(&f, f.frame_rate.tick_of(1)).is_ok());
+        assert_eq!(*lock(&source.reads), [Path::new("frame0001.png")]);
+        let path = image.to_str().unwrap();
+        assert!(pool.inner.read_file(path).0.is_err());
+        assert!(pool.inner.exr_source(path).open().is_err());
+        let (source, stamp, transient) = pool.inner.opened(&Arc::from(path), false);
+        assert!(source.is_none());
+        assert_eq!(stamp, FileStamp::Missing);
+        assert!(transient);
+    }
+
+    #[test]
     fn picture_clock_preflight_retries_a_transient_open_without_reload() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("returning.y4m");
@@ -3290,6 +3383,7 @@ mod tests {
             comment: String::new(),
             parent: None,
             kind: effectcraft_project::ItemKind::Footage(footage.clone()),
+            linked_input: false,
             proxy: None,
         };
         assert_eq!(FootageSource::problem(&pool, &footage), None, "the old movie's refusal was kept");

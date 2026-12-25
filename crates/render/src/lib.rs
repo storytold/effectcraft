@@ -81,6 +81,9 @@ pub struct Renderer<'a> {
     pub project: &'a Project,
     pub footage: &'a dyn FootageSource,
     pub expr: Option<&'a dyn ExprHost>,
+    /// Strict renderers can retain the first plug-in failure across nested
+    /// compositions and parallel layer workers.
+    pub plugin_error: Option<&'a std::sync::OnceLock<String>>,
     pub opts: RenderOpts,
     /// Processed-layer cache shared across frames (see [`cache`]). `None` renders everything.
     pub cache: Option<&'a LayerCache>,

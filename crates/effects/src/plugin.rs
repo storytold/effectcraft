@@ -408,6 +408,11 @@ pub trait EffectPlugin: Send + Sync {
     fn padding(&self, _params: &PluginParams, _time: f64, _scale: f64, _layer_size: [f64; 2], _instance_key: u64) -> u32 {
         0
     }
+    /// Strict renderers must distinguish a failed helper call from an effect
+    /// that legitimately needs no extra pixels.
+    fn try_padding(&self, params: &PluginParams, time: f64, scale: f64, layer_size: [f64; 2], instance_key: u64) -> Result<u32, String> {
+        Ok(self.padding(params, time, scale, layer_size, instance_key))
+    }
     /// API 2: [`EffectPlugin::render`] with host services. The default calls `render`. May be
     /// called from several threads at once.
     fn render_v2(&self, frame: &mut PluginFrame, params: &PluginParams, time: f64, _host: &dyn PluginHost) -> Result<(), String> {
@@ -723,7 +728,16 @@ fn run_slot(slot: usize, ctx: &EffectCtx, mut buf: Buf) -> Buf {
     let texts = flatten_texts(m, ctx.params);
     let flat = flatten(m, ctx, &buf);
     let key = ctx_instance_key(ctx);
-    let pad = plugin.padding(&PluginParams { manifest: m, flat: &flat, texts: &texts }, ctx.time, buf.scale, ctx.layer_size, key).min(MAX_PADDING);
+    let pad = match plugin.try_padding(&PluginParams { manifest: m, flat: &flat, texts: &texts }, ctx.time, buf.scale, ctx.layer_size, key) {
+        Ok(pad) => pad.min(MAX_PADDING),
+        Err(e) => {
+            if let Some(host) = ctx.env.host {
+                host.plugin_failed(&m.id, &e);
+            }
+            log::warn!("plug-in `{}`: padding: {e}", m.id);
+            0
+        }
+    };
     let before = buf.clone();
     // Padding moves the layer origin, which points are measured from.
     let flat = if pad > 0 {
@@ -737,6 +751,9 @@ fn run_slot(slot: usize, ctx: &EffectCtx, mut buf: Buf) -> Buf {
     let host = RenderHost { ctx, manifest: m, width, height, offset, scale };
     let mut frame = PluginFrame { width, height, pixels: &mut buf.img.data, scale, origin: offset, layer_size: ctx.layer_size };
     if let Err(e) = plugin.render_v2(&mut frame, &params, ctx.time, &host) {
+        if let Some(host) = ctx.env.host {
+            host.plugin_failed(&m.id, &e);
+        }
         log::warn!("plug-in `{}`: {e}", m.id);
         set_plugin_error(&m.id, Some(e));
         return before;

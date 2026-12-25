@@ -172,7 +172,7 @@ impl FileReader {
         Self::from_file(path, std::fs::File::open(path)?)
     }
 
-    fn from_file(path: &Path, file: std::fs::File) -> std::io::Result<Self> {
+    pub(crate) fn from_file(path: &Path, file: std::fs::File) -> std::io::Result<Self> {
         let m = file.metadata()?;
         if !m.is_file() {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} is not a file", path.display())));
@@ -266,6 +266,13 @@ pub(crate) fn open_source(path: &Path) -> Option<(Result<MediaSource>, FileStamp
 #[cfg(any(unix, windows))]
 pub(crate) fn open_source_with_origin(path: &Path, timing: &mut MpegClock) -> Option<(Result<MediaSource>, FileStamp)> {
     let reader = Arc::new(FileReader::open(path).ok()?);
+    Some(open_reader(path, reader, timing))
+}
+
+/// [`open_source_with_origin`] on a file the caller already opened. The path names it and is
+/// never reopened.
+#[cfg(any(unix, windows))]
+pub(crate) fn open_reader(path: &Path, reader: Arc<FileReader>, timing: &mut MpegClock) -> (Result<MediaSource>, FileStamp) {
     let stamp = reader.stamp;
     let name = name_of(path);
     let craft_reader: craft_media_source::SharedBytes = reader.clone();
@@ -273,15 +280,15 @@ pub(crate) fn open_source_with_origin(path: &Path, timing: &mut MpegClock) -> Op
     let mut note = None;
     let film = || filmcraft_media::reader::open_reader(&name, fc_reader.clone(), &filmcraft_codecs::reader_openers(), &filmcraft_codecs::openers());
     match checked_head(craft_media_source::read_range(&*craft_reader, 0, crate::craft_source::NATIVE_SNIFF_HEAD_LEN), &name, timing) {
-        Some(Err(e)) => return Some((Err(e), stamp)),
+        Some(Err(e)) => return (Err(e), stamp),
         Some(Ok(head)) => {
             if let Some(res) = crate::craft_source::open_reader(&name, &head, &craft_reader, timing, &mut note) {
-                return Some((res.map(|craft| preferring_film_for_vorbis(craft, || film().ok())).map_err(MediaError::from), stamp));
+                return (res.map(|craft| preferring_film_for_vorbis(craft, || film().ok())).map_err(MediaError::from), stamp);
             }
         }
         None => {}
     }
-    Some((film().map_err(MediaError::from).and_then(|source| film_fallback(source, note)), stamp))
+    (film().map_err(MediaError::from).and_then(|source| film_fallback(source, note)), stamp)
 }
 
 /// Without a native file system there is no in-place source: always `None`.
@@ -306,11 +313,11 @@ pub(crate) fn file_reader(_path: &Path) -> Option<Box<dyn craft_media::ByteSourc
 /// reads. `None` when the file isn't ISO-BMFF or its `moov` is missing or implausibly large.
 #[cfg(any(unix, windows))]
 pub(crate) fn movie_header(path: &Path) -> Option<Vec<u8>> {
-    movie_header_file(std::fs::File::open(path).ok()?)
+    movie_header_file(&std::fs::File::open(path).ok()?)
 }
 
 #[cfg(any(unix, windows))]
-pub(crate) fn movie_header_file(mut f: std::fs::File) -> Option<Vec<u8>> {
+pub(crate) fn movie_header_file(mut f: &std::fs::File) -> Option<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
     const MAX_MOOV: u64 = 64 << 20;
     let len = f.metadata().ok()?.len();

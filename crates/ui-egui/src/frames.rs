@@ -25,7 +25,8 @@
 //! With Mercury GPU Acceleration (a [`Gpu`] on egui-wgpu's device and the project's renderer set
 //! to the GPU) frames stay on the GPU: the compositor writes an RGBA8 texture that the viewer
 //! registers with egui-wgpu and draws directly; pixels are read back only when something needs
-//! them (Info panel, eyedroppers, histograms).
+//! them (Info panel, eyedroppers, histograms), to extend an idle fill into RAM when the
+//! texture cache fills up or to salvage a costly evicted preview.
 //!
 //! 32 bpc projects keep half-float frames ([`F16Frame`], rendered without the HDR step): twice
 //! the bytes of an 8-bit frame, so the RAM preview holds half as many. The disk cache keeps them
@@ -33,7 +34,7 @@
 //! `EffectcraftApp::f16_viewer_frames`).
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use effectcraft_engine::project::{Comp, Heard, ItemId, ItemKind, Node, Project, PropGroup};
@@ -41,67 +42,195 @@ use effectcraft_engine::render::disk_cache::{self, DiskCache};
 use effectcraft_engine::render::reads::{ReadFiles, ReadLog};
 use effectcraft_engine::render::{AutoTicket, CancellableFootage, ExprHost, FootageSource, LayerCache, RenderOpts, Renderer};
 use effectcraft_engine::time::Tick;
-use effectcraft_gpu::{DisplayFrame, FrameError, Gpu};
+use effectcraft_gpu::{ChainCaller, DisplayFrame, FrameError, Gpu};
 use rayon::prelude::*;
+
+mod spill;
+pub(crate) use spill::poll as poll_spill;
 
 /// Comp identities (and the project snapshots behind them) the RAM preview keeps frames of.
 const MAX_KEEPERS: usize = 64;
 
-/// GPU frames kept for RAM preview (bytes of video memory) at first. wgpu can't tell how much
-/// video memory there is: allocation pressure halves the budget (to [`MIN_GPU_BUDGET`])
-/// and the frame renders on the CPU (#106). One burst is counted once; successful GPU
-/// renders gradually restore the budget after pressure subsides.
+/// Initial viewer texture budget, also used without device samples. Measured
+/// headroom can grow it. Allocation pressure still halves it once per burst
+/// and the failed frame falls back to CPU rendering (#106).
 const GPU_BUDGET: usize = 1 << 30;
 const MIN_GPU_BUDGET: usize = 64 << 20;
 const GPU_PRESSURE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(5);
 const GPU_RECOVERY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
-/// GPU frames that render at once, however many frame threads there are. Each one holds its own
+/// Fallback for devices without allocator reports. Each render holds its own
 /// working textures, so 16 at once ran an RTX 3090 out of video memory (#3028).
 const MAX_GPU_RENDERS: usize = 2;
+/// As in export, allow one more frame only when measured headroom permits it.
+const MEASURED_GPU_RENDERS: usize = 3;
+
+fn preview_frame_bytes(memory: effectcraft_render::FrameMemory, size: [usize; 2]) -> u64 {
+    let pixels = (size[0] as u64).saturating_mul(size[1] as u64).max(1);
+    memory.frame.max(pixels.saturating_mul(16))
+}
+
+/// The sample already contains one working frame. Keep the same estimate
+/// for additional renders when assigning the rest to cached pictures.
+fn preview_extra_bytes(memory: effectcraft_render::FrameMemory, size: [usize; 2], capacity: usize) -> u64 {
+    preview_frame_bytes(memory, size).saturating_mul(capacity.saturating_sub(1) as u64)
+}
+
+/// Plan cache growth with the *extension* returned to the allocator. Otherwise
+/// filling the cache can starve a render lane and turn the space it needed
+/// into yet more cache. Admission below still uses the real, unmodified peak
+/// until the allocator confirms that any evicted textures have retired.
+fn preview_working_reserve(sample: effectcraft_render::FrameMemory, size: [usize; 2], ram: usize, resident: usize, lanes: usize) -> u64 {
+    let extra = resident.saturating_sub(GPU_BUDGET) as u64;
+    let reclaimed = effectcraft_render::FrameMemory { peak: sample.peak.saturating_sub(extra), ..sample };
+    let desired = preview_capacity(Some(reclaimed), size, ram, usize::MAX).min(lanes);
+    preview_extra_bytes(sample, size, desired)
+}
+
+/// One full float canvas per worker at minimum, plus room for its packed
+/// picture in the preview cache. The allocator peak already includes one
+/// render and resident pictures. Reserve the upload cache's remaining growth.
+fn preview_capacity(memory: Option<effectcraft_render::FrameMemory>, size: [usize; 2], ram: usize, vram: usize) -> usize {
+    let pixels = size[0].saturating_mul(size[1]).max(1);
+    let canvas = pixels.saturating_mul(16);
+    let cache = (ram / canvas).min(vram / pixels.saturating_mul(4));
+    let renders = memory.map_or(MAX_GPU_RENDERS, |m| {
+        let spare = m.budget.saturating_sub(m.peak).saturating_sub(m.reserve);
+        let extra = spare / preview_frame_bytes(m, size);
+        1 + extra.min((MEASURED_GPU_RENDERS - 1) as u64) as usize
+    });
+    renders.min(cache).max(1)
+}
+
+/// One full float canvas per active job, including jobs from the viewer pool.
+/// The count limit still covers the rest of the measured working set. Retained
+/// pictures can be evicted and are already in the device sample.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RenderRequest {
+    slots: usize,
+    canvas: u64,
+    capacity: u64,
+}
+
+impl RenderRequest {
+    fn new(slots: usize, size: (u32, u32), ram: usize, packed: usize, device: Option<u64>) -> Self {
+        let canvas = u64::from(size.0).saturating_mul(u64::from(size.1)).saturating_mul(16);
+        // A packed display picture occupies a quarter of its float canvas.
+        let capacity = (ram as u64).min((packed as u64).saturating_mul(4)).min(device.unwrap_or(u64::MAX));
+        Self { slots, canvas, capacity }
+    }
+
+    fn fits(self, active: &[Self]) -> bool {
+        // A single large composition must always be able to make progress.
+        if active.is_empty() || cfg!(target_arch = "wasm32") {
+            return true;
+        }
+        if active.len() >= self.slots {
+            return false;
+        }
+        let mut remaining = self.capacity;
+        let mut used = self.canvas;
+        for other in active {
+            // A render can hold its working set for seconds. A cheaper
+            // request from another viewer cannot lift that render's cap.
+            if active.len() >= other.slots {
+                return false;
+            }
+            remaining = remaining.min(other.capacity);
+            let Some(sum) = used.checked_add(other.canvas) else { return false };
+            used = sum;
+        }
+        used <= remaining
+    }
+}
+
+#[cfg(test)]
+impl From<usize> for RenderRequest {
+    fn from(slots: usize) -> Self {
+        Self { slots, canvas: 0, capacity: u64::MAX }
+    }
+}
 
 /// Counts the GPU renders in flight; the rest of the frame threads wait their turn.
 struct GpuRenderSlots {
     #[cfg(test)]
     entered: std::sync::atomic::AtomicUsize,
-    busy: Mutex<usize>,
+    peak: std::sync::atomic::AtomicUsize,
+    budget_epoch: AtomicU64,
+    busy: Mutex<Vec<RenderRequest>>,
     freed: Condvar,
 }
 
+// Counted per thread, so parallel tests only see the budgets they publish.
+#[cfg(test)]
+thread_local! {
+    static BUDGETS_PUBLISHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// One GPU render slot, given back on drop.
-struct GpuRenderSlot<'a>(&'a GpuRenderSlots);
+struct GpuRenderSlot<'a>(&'a GpuRenderSlots, RenderRequest);
 
 static GPU_RENDER_SLOTS: GpuRenderSlots = GpuRenderSlots::new();
+// Cumulative host waits for native Auto display submissions. Packed reads
+// already synchronize and are tracked by the readback counters.
+static AUTO_DISPLAY_WAITS: AtomicU64 = AtomicU64::new(0);
+static AUTO_DISPLAY_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide preview permits, including the viewer pool. These count
+/// concurrent host render attempts, not hardware execution overlap.
+pub(crate) fn gpu_render_counts() -> (Option<usize>, usize) {
+    let active = GPU_RENDER_SLOTS.busy.try_lock().ok().map(|jobs| jobs.len());
+    (active, GPU_RENDER_SLOTS.peak.load(Ordering::Relaxed))
+}
 
 impl GpuRenderSlots {
     const fn new() -> Self {
         Self {
             #[cfg(test)]
             entered: std::sync::atomic::AtomicUsize::new(0),
-            busy: Mutex::new(0),
+            peak: std::sync::atomic::AtomicUsize::new(0),
+            budget_epoch: AtomicU64::new(0),
+            busy: Mutex::new(Vec::new()),
             freed: Condvar::new(),
         }
     }
 
+    /// The caller holds the queue. Publish the new limits under the same lock
+    /// as reservation, so a lane either entered before the change or must resample.
+    fn publish_budget<T>(&self, update: impl FnOnce() -> T) -> T {
+        let _busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
+        let result = update();
+        self.budget_epoch.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        BUDGETS_PUBLISHED.set(BUDGETS_PUBLISHED.get() + 1);
+        result
+    }
+
+    fn reduce_budget(&self, queue: &mut Queue, sampled: Option<web_time::Instant>) {
+        self.publish_budget(|| {
+            queue.gpu_sampled = sampled;
+            queue.set_gpu_capacity(1);
+        });
+    }
+
     /// The UI-thread display path must hand a frame to the remote worker instead of waiting
     /// behind preview lanes. Never block the window to enforce the native memory cap.
-    fn try_acquire(&self, max: usize) -> Option<GpuRenderSlot<'_>> {
+    fn try_render(&self, request: impl FnOnce() -> Option<RenderRequest>) -> Option<GpuRenderSlot<'_>> {
+        let epoch = self.budget_epoch.load(Ordering::Relaxed);
+        let request = request()?;
         let mut busy = match self.busy.try_lock() {
             Ok(busy) => busy,
             Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return None,
         };
-        if !cfg!(target_arch = "wasm32") && *busy >= max {
+        if self.budget_epoch.load(Ordering::Relaxed) != epoch || !request.fits(&busy) {
             return None;
         }
-        *busy += 1;
-        #[cfg(test)]
-        self.entered.fetch_add(1, Ordering::SeqCst);
-        Some(GpuRenderSlot(self))
+        Some(self.reserve(&mut busy, request))
     }
 
     /// A Rayon helper may be executing a nested frame while an admitted render waits for
     /// its work. Blocking that helper on a permit would deadlock the render (#3028).
-    fn for_render(&self, max: usize) -> Option<GpuRenderSlot<'_>> {
+    fn for_render(&self, request: impl Fn() -> Option<RenderRequest>, cancelled: impl Fn() -> bool) -> Option<GpuRenderSlot<'_>> {
         // Only a lane's drain thread waits: it renders one frame at a time, protected from
         // nested drains, and a lane runs one drain at a time (it is idle again, and can be
         // started anew, only once its drain found no job, so no frame of the lane is still
@@ -110,30 +239,59 @@ impl GpuRenderSlots {
         // an admitted frame waits for it, and waiting keeps the GPU preview's throughput.
         #[cfg(not(target_arch = "wasm32"))]
         if DRAINING_LANE.get() {
-            return Some(self.acquire(max));
+            return self.wait_for_slot(request, cancelled);
         }
-        if rayon::current_thread_index().is_some() { self.try_acquire(max) } else { Some(self.acquire(max)) }
+        if rayon::current_thread_index().is_some() { self.try_render(request) } else { self.wait_for_slot(request, cancelled) }
     }
 
-    /// Wait until fewer than `max` renders are in flight, then take a slot. The browser has no
-    /// threads to wait on: it never blocks.
-    fn acquire(&self, max: usize) -> GpuRenderSlot<'_> {
-        let mut busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
-        while !cfg!(target_arch = "wasm32") && *busy >= max {
-            busy = self.freed.wait(busy).unwrap_or_else(PoisonError::into_inner);
+    /// A superseded lane can pick up its next job even if a large frame
+    /// keeps the only available slot for seconds. Never time out live work.
+    fn wait_for_slot(&self, request: impl Fn() -> Option<RenderRequest>, cancelled: impl Fn() -> bool) -> Option<GpuRenderSlot<'_>> {
+        loop {
+            // A budget cut can invalidate both limits while this lane sleeps.
+            // Sample outside the permit mutex: cancellation takes queue then busy.
+            let epoch = self.budget_epoch.load(Ordering::Relaxed);
+            let request = request()?;
+            let mut busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
+            if cancelled() {
+                return None;
+            }
+            if self.budget_epoch.load(Ordering::Relaxed) != epoch {
+                continue;
+            }
+            if request.fits(&busy) {
+                return Some(self.reserve(&mut busy, request));
+            }
+            drop(self.freed.wait(busy).unwrap_or_else(PoisonError::into_inner));
         }
-        *busy += 1;
+    }
+
+    fn cancel(&self, flag: &AtomicBool) {
+        if !flag.swap(true, Ordering::Relaxed) {
+            // Synchronize with the check-to-wait transition so the wake can't
+            // be lost. This mutex covers permit bookkeeping only, never rendering.
+            drop(self.busy.lock().unwrap_or_else(PoisonError::into_inner));
+            self.freed.notify_all();
+        }
+    }
+
+    fn reserve(&self, busy: &mut Vec<RenderRequest>, request: RenderRequest) -> GpuRenderSlot<'_> {
+        busy.push(request);
+        self.peak.fetch_max(busy.len(), Ordering::Relaxed);
         #[cfg(test)]
         self.entered.fetch_add(1, Ordering::SeqCst);
-        GpuRenderSlot(self)
+        GpuRenderSlot(self, request)
     }
 }
 
 impl Drop for GpuRenderSlot<'_> {
     fn drop(&mut self) {
         let mut busy = self.0.busy.lock().unwrap_or_else(PoisonError::into_inner);
-        *busy = busy.saturating_sub(1);
-        self.0.freed.notify_one();
+        if let Some(i) = busy.iter().position(|request| *request == self.1) {
+            busy.swap_remove(i);
+        }
+        // A smaller waiting frame can fit even when a larger one cannot.
+        self.0.freed.notify_all();
     }
 }
 
@@ -272,11 +430,35 @@ impl Playhead {
     }
 }
 
+/// The cache keeps exactly the CPU image it can persist. On a shared desktop
+/// device it may also keep the display texture those RGBA8 pixels came from.
+/// This second reference is expendable, never required for a later disk write.
+struct Rendered {
+    img: FrameImage,
+    display: Option<Arc<DisplayFrame>>,
+}
+
+impl From<FrameImage> for Rendered {
+    fn from(img: FrameImage) -> Self {
+        Self { img, display: None }
+    }
+}
+
+impl Rendered {
+    fn is_gpu(&self) -> bool {
+        self.display.is_some() || self.img.is_gpu()
+    }
+}
+
 /// A frame in the RAM preview and the source files it was made of (`None`: unknown, a frame
 /// rendered elsewhere or kept on the GPU), so it can be written to the disk cache later
 /// ([`Frames::persist_missing`]).
 struct Cached {
+    /// Originating device, only for costly native display-only frames.
+    #[cfg(not(target_arch = "wasm32"))]
+    spill_gpu: Option<Box<Gpu>>,
     img: FrameImage,
+    display: Option<Arc<DisplayFrame>>,
     /// A side pane's frame (a view of a 2- or 4-view layout; see [`Frames::request_pane`]).
     pane: bool,
     /// (the browser's frames are stored by its frame workers, not from here)
@@ -292,6 +474,12 @@ struct Cached {
     /// What rendering it took, in microseconds (a typical cost when not timed).
     cost_us: u64,
     render_us: Option<u64>,
+}
+
+impl Cached {
+    fn for_viewer(&self) -> FrameImage {
+        self.display.as_ref().map_or_else(|| self.img.clone(), |t| FrameImage::Gpu(t.clone()))
+    }
 }
 
 /// A disk cache and its drop generation ([`DiskCache::drop_generation`]) when a render started.
@@ -313,15 +501,27 @@ impl DiskSince {
 }
 
 struct Cache {
+    spill: spill::Slot,
+    /// Successful worker results over the lifetime of this cache, including disk hits.
+    completed: u64,
     series: craft_preview_policy::snapshot::Snapshot<FrameKey, i64>,
     map: HashMap<FrameKey, Cached>,
     order: VecDeque<FrameKey>,
     bytes: usize,
     /// Bytes of GPU frames (also counted in `bytes`).
     gpu_bytes: usize,
+    /// Optional copies of RAM frames count only against the GPU budget.
+    display_bytes: usize,
     budget: usize,
-    /// Bytes of GPU frames to keep at most ([`GPU_BUDGET`]).
+    /// Effective limit and last safe target for final textures, including optional copies.
     gpu_budget: usize,
+    gpu_target: usize,
+    gpu_sample: Option<effectcraft_render::FrameMemory>,
+    /// Headroom for packed pictures beyond the texture budget, sampled by a worker.
+    idle_ram_budget: usize,
+    /// A GPU-only frame lost to the VRAM limit during this preview. A late render alone
+    /// is never evidence that Cache Before Playback has filled the cache.
+    gpu_evicted: Option<(FrameKey, usize)>,
     gpu_pressure: Option<web_time::Instant>,
     gpu_adjusted: Option<web_time::Instant>,
     /// The playing preview, if any: evictions spare the frames it shows next.
@@ -353,7 +553,7 @@ impl Cache {
     fn insert_frame(
         &mut self,
         k: FrameKey,
-        img: FrameImage,
+        rendered: impl Into<spill::Completed>,
         files: Option<Arc<ReadFiles>>,
         since: Option<DiskSince>,
         took: Option<std::time::Duration>,
@@ -371,13 +571,34 @@ impl Cache {
                 *landed = Some(k);
             }
         }
+        let completed = rendered.into();
+        let Rendered { img, display } = completed.rendered;
+        self.spill.invalidate(|old| old == k);
+        if self.gpu_evicted.is_some_and(|(key, _)| key == k) {
+            self.gpu_evicted = None;
+        }
         let (sz, gpu) = (img.bytes(), img.is_gpu());
+        if display.is_some() {
+            self.display_bytes += sz;
+        }
         let render_us = took.map(|t| u64::try_from(t.as_micros()).unwrap_or(u64::MAX).max(1));
         let cost_us =
             render_us.unwrap_or_else(|| effectcraft_engine::render::memory::default_cost(sz, effectcraft_engine::render::memory::DEFAULT_PREVIEW_US_PER_MB));
         let used = effectcraft_engine::render::memory::tick();
-        if let Some(old) = self.map.insert(k, Cached { img, pane, files, since, used, cost_us, render_us }) {
-            self.forget(&old.img);
+        let entry = Cached {
+            #[cfg(not(target_arch = "wasm32"))]
+            spill_gpu: completed.source,
+            img,
+            display,
+            pane,
+            files,
+            since,
+            used,
+            cost_us,
+            render_us,
+        };
+        if let Some(old) = self.map.insert(k, entry) {
+            self.forget(&old);
         } else {
             self.series.clear();
             self.order.push_back(k);
@@ -424,10 +645,10 @@ impl Cache {
     /// first, then frames of another scale than the one on screen (a zoom or resolution change).
     /// The frames the side panes wait for never go (`None` when only they are left).
     fn victim(&self) -> Option<usize> {
-        self.victim_of(|_| true)
+        self.victim_of(self.playhead, |_| true)
     }
     /// [`Cache::victim`] among the frames `eligible` accepts (in the same order).
-    fn victim_of(&self, eligible: impl Fn(&FrameKey) -> bool) -> Option<usize> {
+    fn victim_of(&self, playhead: Option<Playhead>, eligible: impl Fn(&FrameKey) -> bool) -> Option<usize> {
         if let Some(i) = self.order.iter().position(|k| self.spare_pane_frame(k) && eligible(k)) {
             return Some(i);
         }
@@ -437,7 +658,7 @@ impl Cache {
         {
             return Some(i);
         }
-        let Some(p) = &self.playhead else { return self.order.iter().position(free) };
+        let Some(p) = playhead else { return self.order.iter().position(free) };
         let mut farthest: Option<(i64, usize)> = None;
         for (i, k) in self.order.iter().enumerate().filter(|(_, k)| free(k)) {
             match p.ahead(k) {
@@ -451,24 +672,69 @@ impl Cache {
     /// [`Cache::victim`] among the frames in RAM (a GPU frame's bytes are video memory) nobody
     /// else holds: what the memory accountant may drop to free RAM now.
     fn free_victim(&self) -> Option<usize> {
-        self.victim_of(|k| self.map.get(k).is_some_and(|c| !c.img.is_gpu() && !c.img.held_elsewhere()))
+        self.victim_of(self.playhead, |k| self.map.get(k).is_some_and(|c| !c.img.is_gpu() && !c.img.held_elsewhere()))
     }
-    /// Video memory: drop the oldest GPU frames past their own budget, side panes' frames first
-    /// (never the ones they wait for), then frames of another scale than the one on screen (a
-    /// zoom or resolution change).
+    /// Parallel renders can finish in any order. Keep the textures a playing preview reaches
+    /// next, just as for RAM frames. Release redundant textures before losing a whole frame.
     fn evict_gpu(&mut self) {
+        // Releasing optional textures leaves ordinary RAM eviction, file
+        // checks, pending writes and the preview memory accountant untouched.
+        let room = self.gpu_budget.saturating_sub(self.gpu_bytes.saturating_sub(self.waited_bytes(true)));
+        if self.playhead.is_some() && room > 0 {
+            while self.display_bytes > room {
+                let Some(i) = self.victim_of(self.playhead, |k| self.map.get(k).is_some_and(|c| c.display.is_some())) else { break };
+                let Some(c) = self.map.get_mut(&self.order[i]) else { break };
+                c.display = None;
+                self.display_bytes = self.display_bytes.saturating_sub(c.img.bytes());
+            }
+        }
+        // Stopped, out of room, or only panes are waiting. Their RAM pixels stay pinned.
+        if self.display_bytes > room {
+            for k in &self.order {
+                if let Some(c) = self.map.get_mut(k)
+                    && c.display.take().is_some()
+                {
+                    self.display_bytes = self.display_bytes.saturating_sub(c.img.bytes());
+                    if self.display_bytes <= room {
+                        break;
+                    }
+                }
+            }
+        }
         while self.gpu_bytes.saturating_sub(self.waited_bytes(true)) > self.gpu_budget {
-            let is_gpu = |k: &FrameKey| self.map.get(k).is_some_and(|c| c.img.is_gpu()) && !self.waited_for(k);
-            let pane = self.order.iter().position(|k| is_gpu(k) && self.spare_pane_frame(k));
-            let other_scale = || self.order.iter().position(|k| Some(k.scale) != self.scale && is_gpu(k));
-            let Some(i) = pane.or_else(other_scale).or_else(|| self.order.iter().position(is_gpu)) else { break };
+            // With space for only one picture, always protecting the current frame would
+            // discard its successor on every completion and paced playback could never advance.
+            let playhead = self.playhead.filter(|p| {
+                let current = FrameKey { frame: p.cur, ..p.series };
+                self.map.get(&current).is_none_or(|c| !c.img.is_gpu() || c.img.bytes() <= self.gpu_budget / 2)
+            });
+            let Some(i) = self.victim_of(playhead, |k| self.map.get(k).is_some_and(|c| c.img.is_gpu())) else { break };
             if let Some(old) = self.order.remove(i) {
+                if self.playhead.is_some_and(|p| p.ahead(&old).is_some()) {
+                    self.gpu_evicted = self.map.get(&old).map(|c| (old, c.img.bytes()));
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                self.stage_spill(old);
                 self.remove(&old);
             }
         }
     }
+    /// Return borrowed space immediately. Increase at most once per sample,
+    /// never bypassing the slower recovery from a real allocation failure.
+    fn apply_gpu_budget(&mut self, target: usize) {
+        self.gpu_target = target;
+        if target < self.gpu_budget {
+            self.spill.invalidate(|_| true);
+            self.gpu_budget = target;
+            self.evict_gpu();
+        } else if self.gpu_pressure.is_none() {
+            self.gpu_budget = self.gpu_budget.saturating_mul(2).min(target);
+        }
+    }
+
     /// Several workers failing in one burst must not halve the shared budget repeatedly.
     fn gpu_out_of_memory(&mut self) {
+        self.spill.invalidate(|_| true);
         let now = web_time::Instant::now();
         if self.gpu_pressure.is_none_or(|last| now.duration_since(last) >= GPU_PRESSURE_COOLDOWN) {
             self.gpu_budget = (self.gpu_budget / 2).max(MIN_GPU_BUDGET);
@@ -482,14 +748,21 @@ impl Cache {
         if self.gpu_pressure.is_some_and(|last| now.duration_since(last) >= GPU_RECOVERY_INTERVAL)
             && self.gpu_adjusted.is_some_and(|last| now.duration_since(last) >= GPU_RECOVERY_INTERVAL)
         {
-            self.gpu_budget = self.gpu_budget.saturating_add(MIN_GPU_BUDGET).min(GPU_BUDGET);
+            self.gpu_budget = self.gpu_budget.saturating_add(MIN_GPU_BUDGET).min(self.gpu_target);
+            if self.gpu_budget == self.gpu_target {
+                self.gpu_pressure = None;
+            }
             self.gpu_adjusted = Some(now);
         }
     }
     fn gpu_ready(&self) -> bool {
         self.gpu_pressure.is_none_or(|last| last.elapsed() >= GPU_PRESSURE_COOLDOWN)
     }
-    fn forget(&mut self, img: &FrameImage) {
+    fn forget(&mut self, entry: &Cached) {
+        let img = &entry.img;
+        if entry.display.is_some() {
+            self.display_bytes = self.display_bytes.saturating_sub(img.bytes());
+        }
         self.bytes = self.bytes.saturating_sub(img.bytes());
         if img.is_gpu() {
             self.gpu_bytes = self.gpu_bytes.saturating_sub(img.bytes());
@@ -499,7 +772,7 @@ impl Cache {
     fn remove(&mut self, k: &FrameKey) {
         if let Some(i) = self.map.remove(k) {
             self.series.clear();
-            self.forget(&i.img);
+            self.forget(&i);
         }
     }
     /// Shown again: last in line for eviction.
@@ -515,6 +788,7 @@ impl Cache {
     }
     /// Drop every frame of the identities in `gone`.
     fn drop_contents(&mut self, gone: &HashSet<u64>) {
+        self.spill.invalidate(|k| gone.contains(&k.content));
         let keys: Vec<FrameKey> = self.map.keys().filter(|k| gone.contains(&k.content)).copied().collect();
         for k in &keys {
             self.remove(k);
@@ -531,6 +805,7 @@ impl Cache {
             {
                 self.series.clear();
                 self.map.insert(moved, img);
+                self.spill.invalidate(|key| key == moved);
                 *k = moved;
             }
         }
@@ -591,8 +866,8 @@ pub struct RenderSource {
     pub layer_cache: Arc<LayerCache>,
     /// GPU compositor on the viewer's device (Mercury GPU Acceleration), if available.
     pub gpu: Option<Gpu>,
-    /// Keep eligible viewer frames in native egui-wgpu textures. Such frames
-    /// count against the GPU budget and are not written to the disk cache.
+    /// Keep eligible viewer frames in native egui-wgpu textures. These count
+    /// against the GPU budget. See EffectcraftApp::gpu_display_blocker for policy.
     pub gpu_display: bool,
     /// The persistent disk cache, when enabled.
     pub disk: Option<Arc<DiskCache>>,
@@ -972,13 +1247,20 @@ impl Frames {
         #[cfg(target_arch = "wasm32")]
         let queue = Queue::default();
         let cache = Arc::new(Mutex::new(Cache {
+            spill: Default::default(),
+            completed: 0,
             series: Default::default(),
             map: HashMap::new(),
             order: VecDeque::new(),
             bytes: 0,
             gpu_bytes: 0,
+            display_bytes: 0,
             budget: 3 << 30,
             gpu_budget: GPU_BUDGET,
+            gpu_target: GPU_BUDGET,
+            gpu_sample: None,
+            idle_ram_budget: 0,
+            gpu_evicted: None,
             gpu_pressure: None,
             gpu_adjusted: None,
             playhead: None,
@@ -1168,10 +1450,16 @@ impl Frames {
     pub fn retire_gpu(&self) {
         self.gpu_retired.store(true, Ordering::Release);
         if let Ok(mut cache) = self.cache.lock() {
+            cache.spill.invalidate(|_| true);
             let keys: Vec<_> = cache.map.iter().filter_map(|(key, c)| c.img.is_gpu().then_some(*key)).collect();
             for key in keys {
                 cache.remove(&key);
             }
+            for entry in cache.map.values_mut() {
+                entry.display = None;
+            }
+            cache.display_bytes = 0;
+            cache.gpu_evicted = None;
             let Cache { map, order, .. } = &mut *cache;
             order.retain(|key| map.contains_key(key));
         }
@@ -1193,7 +1481,7 @@ impl Frames {
             q.jobs.clear();
             q.requeue.clear();
             for r in &q.running_cancels {
-                r.cancel.store(true, Ordering::Relaxed);
+                GPU_RENDER_SLOTS.cancel(&r.cancel);
             }
         }
         let end = std::time::Instant::now() + limit;
@@ -1204,6 +1492,52 @@ impl Frames {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         true
+    }
+
+    /// Assigned GPU lanes can still be checking disk or waiting for a render
+    /// permit. Preserve their high-water mark across playback stops.
+    pub fn preview_admission(&self) -> serde_json::Value {
+        let Ok(q) = self.queue.try_lock() else { return serde_json::Value::Null };
+        let reserved = GPU_RENDER_SLOTS.busy.try_lock().ok().map(|active| active.iter().fold(0u64, |sum, r| sum.saturating_add(r.canvas)));
+        let memory = self.cache.try_lock().ok().map(|c| {
+            let device = c.gpu_sample.map(|m| {
+                serde_json::json!({
+                    "budgetBytes": m.budget,
+                    "peakBytes": m.peak,
+                    "workingBytes": m.frame,
+                    "uploadReserveBytes": m.reserve,
+                })
+            });
+            serde_json::json!({
+                "device": device,
+                "previewBudgetBytes": c.budget,
+                "ramBytes": c.bytes.saturating_sub(c.gpu_bytes),
+                "gpuBudgetBytes": c.gpu_budget,
+                "gpuTargetBytes": c.gpu_target,
+                "idleRamBudgetBytes": c.idle_ram_budget,
+                "gpuOnlyBytes": c.gpu_bytes,
+                "displayCopyBytes": c.display_bytes,
+                "completed": c.completed,
+                "retained": c.map.len(),
+                "recovering": c.gpu_pressure.is_some(),
+            })
+        });
+        serde_json::json!({
+            "memory": memory,
+            "spill": spill::stats(),
+            "export": q.background_suspended,
+            "idleLimit": q.idle_limit(),
+            "capacity": q.gpu_capacity,
+            "limit": q.lane_limit().min(q.lanes),
+            "idleOverlap": q.idle_headroom().is_some(),
+            "activeLanes": q.gpu_lanes,
+            "peakLanes": q.gpu_peak_lanes,
+            "peakProcessPermits": GPU_RENDER_SLOTS.peak.load(Ordering::Relaxed),
+            "activeCanvasBytes": reserved,
+            "deviceCanvasBudgetBytes": q.device_canvas_budget,
+            "autoDisplayWaits": AUTO_DISPLAY_WAITS.load(Ordering::Relaxed),
+            "autoDisplayWaitNs": AUTO_DISPLAY_WAIT_NS.load(Ordering::Relaxed),
+        })
     }
 
     /// Actual native frame-worker capacity, including the OS fallback pool.
@@ -1232,6 +1566,15 @@ impl Frames {
         let img = c.map.get(k).map(|c| c.img.clone())?;
         c.touch(k);
         Some(img)
+    }
+
+    /// Reuse a disk writer's pixels for sampling only if the cache still
+    /// holds this exact texture. A replacement can have the same frame key.
+    pub(crate) fn display_pixels(&self, key: &FrameKey, shown: &Arc<DisplayFrame>) -> Option<Arc<egui::ColorImage>> {
+        let cache = self.cache.lock().ok()?;
+        let entry = cache.map.get(key)?;
+        let FrameImage::Cpu(img) = &entry.img else { return None };
+        Arc::ptr_eq(entry.display.as_ref()?, shown).then(|| img.clone())
     }
 
     /// Prefer the exact requested frame. While an edit renders, advance to the newest completed
@@ -1270,7 +1613,7 @@ impl Frames {
                 .copied()?
         };
         let cached = c.map.get(&key)?;
-        let frame = ViewerFrame { key, image: cached.img.clone(), render_time: cached.render_us.map(std::time::Duration::from_micros) };
+        let frame = ViewerFrame { key, image: cached.for_viewer(), render_time: cached.render_us.map(std::time::Duration::from_micros) };
         c.touch(&key);
         Some(frame)
     }
@@ -1302,6 +1645,9 @@ impl Frames {
                     // recently asked for go too, with their frames (a long drag leaves many).
                     let cached: HashSet<u64> = c.map.keys().map(|f| f.content).collect();
                     k.retain(|i, _| *i == id || cached.contains(i) || inflight.contains(i));
+                    // A texture in transit has already left the map. A late
+                    // copy cannot recreate a frame whose snapshot went away.
+                    c.spill.invalidate(|key| !k.contains_key(&key.content));
                     if k.len() > MAX_KEEPERS {
                         let mut ages: Vec<(u64, u64)> = k.iter().filter(|(i, _)| **i != id && !inflight.contains(i)).map(|(i, (t, _))| (*t, *i)).collect();
                         ages.sort_unstable();
@@ -1382,8 +1728,41 @@ impl Frames {
         self.cache.lock().map(|c| c.map.contains_key(k)).unwrap_or(false)
     }
 
+    /// Limit preloading only when the requested GPU-only pictures cannot coexist. The
+    /// compositor can mix RAM and GPU frames, even in one series. Count actual textures
+    /// in playback order, excluding expendable copies and unrelated cache contents.
+    pub(crate) fn gpu_cache_prefix(&self, series: &FrameKey, order: &[i64]) -> usize {
+        let Ok(cache) = self.cache.lock() else { return order.len() };
+        let Some((lost, bytes)) = cache.gpu_evicted else { return order.len() };
+        if !lost.same_series(series) || !order.contains(&lost.frame) {
+            return order.len();
+        }
+        let mut room = cache.gpu_budget;
+        for (i, &frame) in order.iter().enumerate() {
+            let key = FrameKey { frame, ..*series };
+            let size = if key == lost {
+                bytes
+            } else if let Some(entry) = cache.map.get(&key).filter(|c| c.img.is_gpu() && !cache.waited_for(&key)) {
+                entry.img.bytes()
+            } else {
+                continue;
+            };
+            // If the budget shrank during rendering, give the worker a chance to
+            // return the first picture in RAM before starting the clock.
+            let Some(left) = room.checked_sub(size) else { return i.max(1) };
+            room = left;
+        }
+        order.len()
+    }
+
     pub fn inflight(&self) -> usize {
         self.inflight.lock().map(|s| s.len()).unwrap_or(0)
+    }
+
+    /// Finished frame jobs across all series, including images evicted since completion.
+    /// Snapshot before and after an isolated run to measure throughput independently of retention.
+    pub fn completed_frames(&self) -> u64 {
+        self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).completed
     }
 
     /// Cached frame numbers of the series of `base` (its comp content, scale, view and render
@@ -1646,14 +2025,33 @@ impl Frames {
     /// Change the RAM preview cache budget (Settings ▸ Memory & CPU), evicting the oldest
     /// frames when it shrinks.
     pub fn set_budget(&self, bytes: usize) {
-        if let Ok(mut c) = self.cache.lock() {
+        let reduced = {
+            let Ok(mut c) = self.cache.lock() else { return };
+            let reduced = bytes < c.budget;
+            if reduced {
+                c.spill.invalidate(|_| true);
+            }
             c.budget = bytes;
             c.evict_to_budget();
+            reduced
+        };
+        // Never hold the cache lock while waiting for the queue. Invalidate
+        // any sampler that took its RAM snapshot before the new limit.
+        if reduced && let Ok(mut q) = self.queue.lock() {
+            GPU_RENDER_SLOTS.reduce_budget(&mut q, None);
         }
     }
 
     pub fn budget(&self) -> usize {
         self.cache.lock().map(|c| c.budget).unwrap_or(0)
+    }
+
+    /// Only idle fills can target the combined window. Playback and scrub
+    /// lookahead still use the texture budget, even with ample system RAM.
+    pub(crate) fn idle_preview_budget(&self) -> usize {
+        let Ok(c) = self.cache.lock() else { return 0 };
+        let extra = if c.gpu_pressure.is_none() { c.idle_ram_budget } else { 0 };
+        c.budget.min(c.gpu_budget.saturating_add(extra))
     }
 
     /// Native frames are evicted at either limit. The GPU limit can shrink
@@ -1679,11 +2077,17 @@ impl Frames {
         if let Ok(mut c) = self.cache.lock() {
             c.series.clear();
             c.map.clear();
+            c.spill.invalidate(|_| true);
             c.order.clear();
             (c.panes, c.landed) = ([None; 4], [None; 4]);
             c.bytes = 0;
             c.gpu_bytes = 0;
+            c.display_bytes = 0;
             c.gpu_budget = GPU_BUDGET;
+            c.gpu_target = GPU_BUDGET;
+            c.gpu_sample = None;
+            c.idle_ram_budget = 0;
+            c.gpu_evicted = None;
             c.gpu_pressure = None;
             c.gpu_adjusted = None;
         }
@@ -1699,6 +2103,9 @@ impl Frames {
     /// queued prefetch frames of its series it no longer reaches are dropped (#595).
     pub fn set_playhead(&self, playhead: Option<Playhead>) {
         if let Ok(mut c) = self.cache.lock() {
+            if playhead.is_none() {
+                c.gpu_evicted = None;
+            }
             c.playhead = playhead;
         }
         let Ok(mut q) = self.queue.lock() else { return };
@@ -1706,6 +2113,18 @@ impl Frames {
         // the pool (see [`Queue::idle_lanes`]).
         #[cfg(not(target_arch = "wasm32"))]
         let moved = q.playhead.is_some() != playhead.is_some();
+        // A small preview's headroom is not evidence that a different comp
+        // or a higher resolution can afford the extra worker.
+        if q.gpu_capacity.is_some_and(|n| n > MAX_GPU_RENDERS)
+            && (q.playhead.is_some() || playhead.is_some())
+            && q.playhead.zip(playhead).is_none_or(|(a, b)| !a.series.same_series(&b.series))
+        {
+            // Only this cut publishes: the window calls this every frame.
+            GPU_RENDER_SLOTS.publish_budget(|| q.set_gpu_capacity(MAX_GPU_RENDERS));
+        }
+        if playhead.is_some() {
+            q.idle_series = None;
+        }
         q.playhead = playhead;
         // (called once per frame of the window while a preview plays)
         let more_gpu = q.ui_frame(playhead.map(|_| web_time::Instant::now()));
@@ -1865,13 +2284,33 @@ impl Frames {
     /// finish normally; cached frames and explicit viewer requests remain available.
     pub fn suspend_background(&self, suspended: bool) {
         let Ok(mut q) = self.queue.lock() else { return };
+        let changed = q.background_suspended != suspended;
         q.background_suspended = suspended;
+        if changed {
+            // Invalidate a sample taken before this handover, even if an export
+            // starts and finishes while the allocator is being queried.
+            q.gpu_sampled = None;
+            q.device_canvas_budget = None;
+            if suspended {
+                // A lane that sampled the preview limits before the handover must resample.
+                GPU_RENDER_SLOTS.reduce_budget(&mut q, None);
+                if let Ok(mut c) = self.cache.lock() {
+                    c.gpu_sample = None;
+                    c.idle_ram_budget = 0;
+                    c.spill.invalidate(|_| true);
+                    let limit = c.gpu_budget.min(GPU_BUDGET);
+                    c.apply_gpu_budget(limit);
+                }
+            }
+        }
         if suspended && let Ok(mut inf) = self.inflight.lock() {
             drop_jobs(&mut q, &mut inf, |j| !j.urgent, |_| false);
         }
     }
 
-    fn request_with(&self, src: &RenderSource, key: FrameKey, comp: ItemId, t: Tick, opts: RenderOpts, want: Want) {
+    /// True only when this request added a key to the in-flight set. A
+    /// promotion or a queued replacement still occupies the original slot.
+    pub(crate) fn request_with(&self, src: &RenderSource, key: FrameKey, comp: ItemId, t: Tick, opts: RenderOpts, want: Want) -> bool {
         let urgent = want == Want::Viewer;
         let pane = match want {
             Want::Pane(p) => Some(p),
@@ -1880,7 +2319,7 @@ impl Frames {
         // The queue is locked first and held through the cache check, as a finishing job holds
         // it while it stores its frame (`finish_key`): a frame rendering for a side pane that
         // this request claims either lands claimed or is found here.
-        let Ok(mut q) = self.queue.lock() else { return };
+        let Ok(mut q) = self.queue.lock() else { return false };
         // The frame on screen sets the scale evictions keep: a prefetch or a passive viewer at
         // another zoom must not evict the active viewer's frames.
         let cached = self
@@ -1915,12 +2354,12 @@ impl Frames {
             })
             .unwrap_or(false);
         if cached {
-            return;
+            return false;
         }
         if q.background_suspended && !urgent {
-            return;
+            return false;
         }
-        let Ok(mut inf) = self.inflight.lock() else { return };
+        let Ok(mut inf) = self.inflight.lock() else { return false };
         // Jobs for an older project revision can never be shown: drop them.
         let before = q.jobs.len() + q.requeue.len();
         q.jobs.retain(|j| j.key.revision >= key.revision);
@@ -1991,7 +2430,7 @@ impl Frames {
                         r.background = false;
                     }
                 } else if r.urgent && r.key.comp == key.comp && r.key.frame != key.frame {
-                    r.cancel.store(true, Ordering::Relaxed);
+                    GPU_RENDER_SLOTS.cancel(&r.cancel);
                 }
             }
             // Pending replacements follow the same rule: only the newest viewer frame is urgent.
@@ -2015,7 +2454,7 @@ impl Frames {
                 }
                 drop(inf);
                 drop(q);
-                return;
+                return false;
             }
             // A queued or running idle-cache frame asked for as prefetch leaves the background
             // (and moves to the pool when paused).
@@ -2042,7 +2481,7 @@ impl Frames {
             if wake_pool {
                 self.start_pool();
             }
-            return;
+            return false;
         }
         q.seq += 1;
         let seq = q.seq;
@@ -2067,6 +2506,7 @@ impl Frames {
             // rendered by `pump` after this UI frame
             ctx.request_repaint();
         }
+        true
     }
 
     /// A render worker sharing this cache's queue, cache and in-flight set.
@@ -2154,8 +2594,11 @@ impl Frames {
             // CPU (this thread can't wait for readbacks): frames with effects go to workers
             // that render them on their own GPU. A side pane's frame always goes to the workers:
             // here it would render on the interface thread again.
-            let gpu_here =
-                job.pane.is_none() && job.src.gpu.is_some() && job.src.gpu_display && !(remote.gpu() && comp_has_effects(&job.src.project, job.comp));
+            let gpu_here = job.pane.is_none()
+                && (cfg!(target_arch = "wasm32") || job.src.disk.is_none())
+                && job.src.gpu.is_some()
+                && job.src.gpu_display
+                && !(remote.gpu() && comp_has_effects(&job.src.project, job.comp));
             if gpu_here {
                 let t0 = web_time::Instant::now();
                 // (A frame kept on the GPU is not written to the disk cache: its files are not
@@ -2358,6 +2801,7 @@ impl Worker {
             let job = q.jobs.swap_remove(i);
             let slot = (gpu && q.gpu_job(&job)).then(|| {
                 q.gpu_lanes += 1;
+                q.gpu_peak_lanes = q.gpu_peak_lanes.max(q.gpu_lanes);
                 GpuSlot(queue)
             });
             q.running.insert(job.key);
@@ -2379,8 +2823,8 @@ impl Worker {
             slot = None;
         }
         // `files`: the source files the frame was made of (see `render::reads`).
-        let (ci, files) = match from_disk {
-            Some(hit) => hit,
+        let (rendered, files) = match from_disk {
+            Some((image, files)) => (Rendered::from(image), files),
             None => match self.render_guarded(&job).filter(|_| !job.cancel.load(Ordering::Relaxed)) {
                 Some(rendered) => rendered,
                 // Called off (frames it read may be missing) or failed: not cached, and not
@@ -2403,10 +2847,18 @@ impl Worker {
         // Publish the shared frame and wake the viewer before optional RGBA conversion
         // and compression. Persistence still runs on this worker, using the same snapshot.
         let since = disk.as_ref().map(|(dc, _, since)| DiskSince::of(dc, *since));
-        self.finish(&job, ci.clone(), Some(files.clone()), since, t0);
+        let ci = rendered.img.clone();
+        self.finish(&job, rendered, Some(files.clone()), since, t0);
         let took_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
         // The GPU's part is done; storing it on disk is the CPU's.
+        let sampled_lane = slot.is_some();
         drop(slot);
+        if sampled_lane
+            && !disk_hit
+            && let Some(g) = &job.src.gpu
+        {
+            self.sample_preview_memory(g, &job, ci.size());
+        }
         if !disk_hit
             && let Some((dc, k, since)) = &disk
             // (only a frame that costs more to render again than to read back, #3301)
@@ -2439,7 +2891,11 @@ impl Worker {
 
     /// Store a finished frame (with the source files it was made of, when known) and release its
     /// job.
-    fn finish(&self, job: &Job, img: FrameImage, files: Option<Arc<ReadFiles>>, since: Option<DiskSince>, t0: web_time::Instant) {
+    fn finish(&self, job: &Job, img: impl Into<Rendered>, files: Option<Arc<ReadFiles>>, since: Option<DiskSince>, t0: web_time::Instant) {
+        let rendered: Rendered = img.into();
+        let img = spill::Completed::from(rendered);
+        #[cfg(not(target_arch = "wasm32"))]
+        let img = img.with_source(job, t0);
         self.finish_key(job.key, job.urgent, job.pane.is_some(), img, files, since, t0);
     }
 
@@ -2451,7 +2907,7 @@ impl Worker {
         key: FrameKey,
         urgent: bool,
         pane: bool,
-        img: FrameImage,
+        img: impl Into<spill::Completed>,
         files: Option<Arc<ReadFiles>>,
         since: Option<DiskSince>,
         t0: web_time::Instant,
@@ -2459,24 +2915,48 @@ impl Worker {
         if urgent && let Ok(mut l) = self.last.lock() {
             *l = t0.elapsed().as_secs_f64() * 1000.0;
         }
-        let ram = if img.is_gpu() { 0 } else { img.bytes() };
+        let mut completed = img.into();
+        let rendered = &mut completed.rendered;
+        let ram = if rendered.img.is_gpu() { 0 } else { rendered.img.bytes() };
         let mut published = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut spill = None;
         {
             // A side pane's job someone else asked for while it rendered lands as theirs. The
             // queue stays locked until the frame is stored: `request_with` holds it from its cache
             // check to its claim, so a request either claims the frame first or finds it stored.
             let q = self.queue.lock().ok();
             let pane = pane && !q.as_ref().is_some_and(|q| q.claimed.contains(&key));
-            if let Ok(mut c) = self.cache.lock()
-                && (!img.is_gpu() || !self.gpu_retired.load(Ordering::Acquire))
-            {
-                c.insert_frame(key, img, files, since, Some(t0.elapsed()), pane);
-                published = true;
+            if let Ok(mut c) = self.cache.lock() {
+                let retired = rendered.is_gpu() && self.gpu_retired.load(Ordering::Acquire);
+                if retired {
+                    rendered.display = None;
+                }
+                if !retired || !rendered.img.is_gpu() {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        c.spill.lanes = q.as_ref().filter(|q| rendered.img.is_gpu() && !pane && !q.background_suspended).map(|q| q.render_slots());
+                    }
+                    c.insert_frame(key, completed, files, since, Some(t0.elapsed()), pane);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        c.spill.lanes = None;
+                        spill = c.spill.next.take();
+                    }
+                    c.completed = c.completed.saturating_add(1);
+                    // Insertion enforces both budgets immediately. A frame
+                    // evicted there cannot satisfy a queued replacement.
+                    published = c.map.contains_key(&key);
+                }
             }
         }
         // (with the locks released: the accountant asks every cache for its bytes)
         effectcraft_engine::render::memory::Accountant::global().note_growth(ram);
         self.release(key, urgent, published);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(spill) = spill {
+            spill.submit(self);
+        }
     }
 
     /// The job of `key` is no longer queued or running (rendered or dropped). `published`: the
@@ -2536,11 +3016,11 @@ impl Worker {
 
     /// [`Worker::render_job`], again on the CPU if it panicked (the panic hook has logged it);
     /// `None` if that panicked too. With the source files the frame was made of.
-    fn render_guarded(&self, job: &Job) -> Option<(FrameImage, ReadFiles)> {
+    fn render_guarded(&self, job: &Job) -> Option<(Rendered, ReadFiles)> {
         let attempt = |gpu: bool| {
             let files = ReadLog::new();
             let img = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.render_job(job, gpu, &files))).ok()?;
-            Some((img, files.into_files()))
+            Some(img.map(|img| (img, files.into_files())))
         };
         let img = attempt(true).or_else(|| {
             log::error!("a frame render panicked (frame {})", job.key.frame);
@@ -2550,7 +3030,65 @@ impl Worker {
         if let Some(g) = &job.src.gpu {
             effectcraft_engine::render::Accelerator::frame_end(g);
         }
-        img
+        img.flatten()
+    }
+
+    /// Sample only between lane renders. Allocator reports list every allocation:
+    /// keep them off the UI thread and outside the queue and cache locks.
+    fn sample_preview_memory(&self, gpu: &Gpu, job: &Job, size: [usize; 2]) {
+        let now = web_time::Instant::now();
+        {
+            let Ok(mut q) = self.queue.lock() else { return };
+            if q.background_suspended || q.gpu_sampled.is_some_and(|last| now.saturating_duration_since(last) < GPU_LANE_STEP) {
+                return;
+            }
+            q.gpu_sampled = Some(now);
+            q.idle_series = None;
+        }
+        let sample = gpu.context().preview_frame_memory();
+        let spare = if job.src.gpu_display && job.src.disk.is_none() && sample.is_some() {
+            let memory = effectcraft_engine::render::memory::Accountant::global();
+            memory.budget().saturating_sub(memory.total())
+        } else {
+            0
+        };
+        if let Ok(mut q) = self.queue.lock()
+            && q.gpu_sampled == Some(now)
+            && !q.background_suspended
+            && !self.gpu_retired.load(Ordering::Acquire)
+        {
+            // The allocator query ran outside both locks. Recheck the epoch and
+            // size the texture cache after reserving the other render lanes.
+            let Ok(mut c) = self.cache.lock() else { return };
+            let target = if let Some(m) = sample {
+                let resident = c.gpu_bytes.saturating_add(c.display_bytes);
+                let working = preview_working_reserve(m, size, c.budget, resident, q.lanes);
+                gpu.context().preview_cache_budget(m, resident, working)
+            } else {
+                gpu.context().release_preview_budget();
+                GPU_BUDGET
+            };
+            c.gpu_sample = sample;
+            // Keep half the remaining shared room for staging and other caches.
+            c.idle_ram_budget = c.bytes.saturating_sub(c.gpu_bytes).saturating_add(spare / 2).min(c.budget);
+            c.apply_gpu_budget(target);
+            let capacity = preview_capacity(sample, size, c.budget, c.gpu_budget);
+            drop(c);
+            // The allocator peak already includes the sampled frame. Charge
+            // active canvases against that one canvas plus spare device bytes.
+            let device_budget = sample.map(|m| {
+                let canvas = (size[0] as u64).saturating_mul(size[1] as u64).saturating_mul(16);
+                m.budget.saturating_sub(m.peak).saturating_sub(m.reserve).saturating_add(canvas)
+            });
+            let _wake = GPU_RENDER_SLOTS.publish_budget(|| {
+                q.device_canvas_budget = device_budget;
+                q.apply_preview_capacity(job, capacity, sample.is_some())
+            });
+            #[cfg(not(target_arch = "wasm32"))]
+            if _wake {
+                self.start_lanes(&mut q, 1);
+            }
+        }
     }
 
     /// A failed scoped attempt retries on CPU. Retired contexts cannot recover by reducing
@@ -2568,6 +3106,9 @@ impl Worker {
         log::warn!("the GPU ran out of memory ({e}); the frame renders on the CPU and fewer GPU frames are kept");
         if let Ok(mut c) = self.cache.lock() {
             c.gpu_out_of_memory();
+        }
+        if let Ok(mut q) = self.queue.lock() {
+            GPU_RENDER_SLOTS.reduce_budget(&mut q, Some(web_time::Instant::now()));
         }
     }
 
@@ -2596,10 +3137,14 @@ impl Worker {
         r.expr = job.src.expr.as_deref();
         r.cache = Some(&job.src.layer_cache);
         r.reads = Some(&files);
-        r.accel = Some(g as &dyn effectcraft_engine::render::Accelerator);
+        let display = g.with_chain_caller(ChainCaller::DisplayGpu);
+        r.accel = Some(&display);
         r.active_accel()?;
         let f = {
-            let _slot = GPU_RENDER_SLOTS.try_acquire(MAX_GPU_RENDERS)?;
+            let _slot = GPU_RENDER_SLOTS.try_render(|| {
+                let (limit, device) = self.queue.try_lock().ok().map(|q| (q.render_slots_for(job), q.device_canvas_budget))?;
+                self.cache.try_lock().ok().map(|c| job.render_request(limit, device, &c))
+            })?;
             g.within_memory(|| g.render_display(&r, job.comp, job.t))
         };
         effectcraft_engine::render::Accelerator::frame_end(g);
@@ -2617,9 +3162,59 @@ impl Worker {
         }
     }
 
+    /// Idle fills walk a range from its start. Once the texture cache fills,
+    /// replacing its first picture with the next one would restart the same
+    /// work on every idle tick. Pack subsequent pictures directly into RAM
+    /// while there is space, keeping the start immediately displayable.
+    fn idle_ram_preview(&self, job: &Job) -> bool {
+        if !job.background || job.urgent || job.pane.is_some() || job.src.disk.is_some() || job.opts.backend != effectcraft_render::Backend::Gpu {
+            return false;
+        }
+        let Some(comp) = job.src.project.comp(job.comp) else { return false };
+        let (w, h) = effectcraft_render::frame_size(comp.width, comp.height, job.opts.scale);
+        let bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        let needed = {
+            let Ok(q) = self.queue.lock() else { return false };
+            if q.background_suspended || q.playhead.is_some() || q.running_cancels.iter().any(|r| !r.background) || q.jobs.iter().any(|j| j.urgent) {
+                return false;
+            }
+            let Ok(c) = self.cache.lock() else { return false };
+            // Include other active lanes. Their pictures can land in any order.
+            let batch = bytes.saturating_mul(q.gpu_lanes.max(1));
+            let needed = batch.saturating_mul(2);
+            if c.playhead.is_some()
+                || c.gpu_pressure.is_some()
+                || c.gpu_budget.saturating_sub(c.gpu_bytes) >= batch
+                || c.budget.saturating_sub(c.bytes) < needed
+            {
+                return false;
+            }
+            // Let a new composition displace old textures as usual.
+            let victim = c.victim_of(None, |k| c.map.get(k).is_some_and(|entry| entry.img.is_gpu()));
+            if !victim.is_some_and(|i| c.order[i].same_series(&job.key)) {
+                return false;
+            }
+            needed
+        };
+        // The global accountant also queries this cache. Hold neither lock.
+        let memory = effectcraft_engine::render::memory::Accountant::global();
+        if memory.budget().saturating_sub(memory.total()) < needed {
+            if let Ok(mut c) = self.cache.lock() {
+                c.idle_ram_budget = 0;
+            }
+            return false;
+        }
+        true
+    }
+
     /// Render a frame; `gpu: false` keeps it off the GPU compositor. The source files it reads
     /// are noted in `files` (a GPU attempt that falls back to the CPU notes both renders').
-    fn render_job(&self, job: &Job, gpu: bool, files: &ReadLog) -> FrameImage {
+    fn render_job(&self, job: &Job, gpu: bool, files: &ReadLog) -> Option<Rendered> {
+        // A newer viewer request can supersede this one during disk I/O or
+        // a rejected GPU attempt. Do not warm up Auto or start a CPU retry.
+        if job.cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         let footage = job.footage();
         let mut r = Renderer::new(&job.src.project, &footage, job.opts);
         r.expr = job.src.expr.as_deref();
@@ -2630,33 +3225,76 @@ impl Worker {
         r.cache = gpu_allowed.then_some(job.src.layer_cache.as_ref());
         let gpu = job.src.gpu.as_ref().filter(|_| gpu_allowed);
         r.accel = gpu.map(|g| g as &dyn effectcraft_engine::render::Accelerator);
+        let settings = &job.src.project.settings;
+        let packable = !job.opts.skip_hdr_step
+            && job.opts.roi.is_none()
+            && settings.bit_depth == effectcraft_engine::project::BitDepth::Bpc8
+            && settings.hdr == effectcraft_engine::project::HdrMode::Clip
+            && gpu.is_some_and(|g| g.context().can_wait());
+        let display = job.src.gpu_display && !(packable && self.idle_ram_preview(job));
         // The GPU leaves the frame in a texture for the viewer; otherwise (Software Only, no
         // adapter, or a frame the GPU cannot finish here) the CPU renders it.
         // Auto (Mercury GPU Acceleration) shows each comp on whichever compositor measured
         // faster for it (light comps composite faster on the CPU).
         if let (Some(g), Some(a)) = (gpu, r.active_accel())
-            && job.src.gpu_display
+            && display
+            && !job.opts.skip_hdr_step
+            && job.opts.roi.is_none()
         {
             // The browser cannot wait for the GPU to time it (and its CPU path is slow): always
             // the GPU there.
             // Every exit that doesn't record ends the frame unmeasured: the ticket is dropped
             // before a retry (`take`), or on return.
-            let mut ticket = if cfg!(target_arch = "wasm32") { None } else { r.frame_auto(a, job.comp, true).map(|(p, key)| p.ticket(key)) };
-            if ticket.as_ref().is_none_or(AutoTicket::gpu) {
+            let auto = if cfg!(target_arch = "wasm32") { None } else { r.frame_auto(a, job.comp, true) };
+            let mut ticket = auto.map(|(p, key)| p.ticket(key));
+            let try_display = ticket.as_ref().is_none_or(AutoTicket::gpu);
+            if try_display {
                 let t0 = web_time::Instant::now();
-                match gpu_attempt(g, || g.render_display(&r, job.comp, job.t)) {
-                    Ok(Some(f)) => {
+                match self.gpu_attempt(g, job, || {
+                    let tagged = g.with_chain_caller(ChainCaller::DisplayGpu);
+                    let (frame, wait) = g.render_display_with_wait(&r.with_accel(Some(&tagged)), job.comp, job.t)?;
+                    let display = Arc::new(frame);
+                    if job.cancel.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    // Even with the disk cache off, keep the pixels in RAM if a single
+                    // texture would be evicted immediately under the current GPU budget.
+                    let size = [display.width as usize, display.height as usize];
+                    let packed = size[0].checked_mul(size[1])?.checked_mul(4)?;
+                    if cfg!(target_arch = "wasm32") || (job.src.disk.is_none() && self.cache.lock().is_ok_and(|c| packed <= c.gpu_budget)) {
+                        // Keep the reservation through the Auto timing fence.
+                        // Packed display reads below already wait for completion.
+                        if ticket.is_some() && !job.cancel.load(Ordering::Relaxed) {
+                            let started = web_time::Instant::now();
+                            wait();
+                            AUTO_DISPLAY_WAIT_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                            AUTO_DISPLAY_WAITS.fetch_add(1, Ordering::Relaxed);
+                        }
+                        return Some(Rendered::from(FrameImage::Gpu(display)));
+                    }
+                    // The disk writer (if enabled) and RAM preview share one packed read.
+                    let bytes = g.read_display(&display)?;
+                    if bytes.len() != packed {
+                        return None;
+                    }
+                    let pixels = egui::ColorImage::from_rgba_premultiplied(size, &bytes);
+                    Some(Rendered { img: FrameImage::Cpu(Arc::new(pixels)), display: Some(display) })
+                }) {
+                    // Drop the Auto ticket unmeasured, including cancellation during a wait.
+                    Ok(_) if job.cancel.load(Ordering::Relaxed) => return None,
+                    Ok(Some(rendered)) => {
                         self.gpu_succeeded();
                         if let Some(t) = ticket.take() {
-                            // Time the GPU's work, not just its recording.
-                            g.wait();
                             if g.context().check_health().is_err() {
                                 drop(t);
                                 return self.render_job(job, false, files);
                             }
+                            if job.cancel.load(Ordering::Relaxed) {
+                                return None;
+                            }
                             t.record(t0.elapsed().as_secs_f64() * 1000.0);
                         }
-                        return FrameImage::Gpu(Arc::new(f));
+                        return Some(rendered);
                     }
                     Ok(None) => {
                         if let Some(t) = &mut ticket {
@@ -2673,34 +3311,94 @@ impl Worker {
             let t0 = web_time::Instant::now();
             // CPU compositing in Auto can still run GPU layer effects. Keep those inside the
             // same admission and error scope as a GPU-composited frame (#3028).
-            let img = match gpu_attempt(g, || r.comp_frame_cpu(job.comp, job.t)) {
-                Ok(img) => cpu_frame(&img, &job.src.project, &job.opts),
+            let img = match self.gpu_attempt(g, job, || {
+                let tagged = match (try_display, auto, job.src.project.comp(job.comp)) {
+                    (false, Some((_, key)), Some(comp)) => {
+                        let (w, h) = effectcraft_render::frame_size(comp.width, comp.height, job.opts.scale);
+                        g.with_display_probe(key, (w as usize).saturating_mul(h as usize))
+                    }
+                    _ => g.with_chain_caller(ChainCaller::DisplayFallback),
+                };
+                r.with_accel(Some(&tagged)).comp_frame_cpu_cancellable(job.comp, job.t, || job.cancel.load(Ordering::Relaxed))
+            }) {
+                Ok(None) => return None,
+                Ok(Some(img)) => cpu_frame(&img, &job.src.project, &job.opts),
                 Err(e) => {
                     drop(ticket.take());
                     self.gpu_attempt_rejected(g, &e);
                     return self.render_job(job, false, files);
                 }
             };
+            // Conversion can outlive the request too. Drop the ticket unmeasured.
+            if job.cancel.load(Ordering::Relaxed) {
+                return None;
+            }
             if let Some(t) = ticket {
                 t.record(t0.elapsed().as_secs_f64() * 1000.0);
             }
-            return img;
+            return Some(img.into());
         }
         if let Some(g) = gpu {
-            // The GPU composites and the frame is read back.
-            return match r.comp_frame_scoped(job.comp, job.t, |a| gpu_attempt(g, || a.comp_frame(&r, job.comp, job.t))) {
-                Ok(img) => {
-                    self.gpu_succeeded();
-                    cpu_frame(&img, &job.src.project, &job.opts)
-                }
+            // Only the ordinary SDR RAM cache wants RGBA8 here. Float frames, crops and
+            // deferred browser renders keep the regular image and its precision.
+            let frame = if !display && packable {
+                let cancelled = || job.cancel.load(Ordering::Relaxed);
+                r.comp_frame_scoped_output(
+                    job.comp,
+                    |_| {
+                        let packed = self.gpu_attempt(g, job, || g.render_preview::<egui::Color32>(&r, job.comp, job.t))?;
+                        if cancelled() {
+                            return Err(GpuAttemptError::Cancelled);
+                        }
+                        Ok(packed.map(|(size, pixels)| {
+                            self.gpu_succeeded();
+                            FrameImage::Cpu(Arc::new(egui::ColorImage::new(size, pixels)))
+                        }))
+                    },
+                    |cpu| {
+                        let img = cpu.comp_frame_cpu_cancellable(job.comp, job.t, cancelled).ok_or(GpuAttemptError::Cancelled)?;
+                        let frame = cpu_frame(&img, &job.src.project, &job.opts);
+                        if cancelled() { Err(GpuAttemptError::Cancelled) } else { Ok(frame) }
+                    },
+                )
+            } else {
+                r.comp_frame_scoped(job.comp, job.t, |a| {
+                    let img = self.gpu_attempt(g, job, || a.comp_frame(&r, job.comp, job.t))?;
+                    if img.is_some() {
+                        self.gpu_succeeded();
+                    }
+                    Ok(img)
+                })
+                .map(|img| cpu_frame(&img, &job.src.project, &job.opts))
+            };
+            return match frame {
+                Err(GpuAttemptError::Cancelled) => None,
+                Ok(img) => Some(img.into()),
                 Err(e) => {
                     self.gpu_attempt_rejected(g, &e);
                     self.render_job(job, false, files)
                 }
             };
         }
-        cpu_frame(&r.comp_frame(job.comp, job.t), &job.src.project, &job.opts)
+        Some(cpu_frame(&r.comp_frame(job.comp, job.t), &job.src.project, &job.opts).into())
     }
+    /// Bound all preview GPU attempts, including effects in an Auto CPU composite.
+    /// Release the permit before retrying on the CPU. Only smooth playback
+    /// or a measured idle fill of the same series may use the additional slot.
+    fn gpu_attempt<T>(&self, gpu: &Gpu, job: &Job, render: impl FnOnce() -> T) -> Result<T, GpuAttemptError> {
+        let request = || {
+            let (limit, device) = self.queue.lock().map_or((1, None), |q| (q.render_slots_for(job), q.device_canvas_budget));
+            self.cache.lock().ok().map(|c| job.render_request(limit, device, &c))
+        };
+        let slot = GPU_RENDER_SLOTS.for_render(request, || job.cancel.load(Ordering::Relaxed));
+        // The wait may outlive the request. Never cancel on elapsed time.
+        if job.cancel.load(Ordering::Relaxed) {
+            return Err(GpuAttemptError::Cancelled);
+        }
+        let _slot = slot.ok_or(GpuAttemptError::Busy)?;
+        gpu.within_memory(render).map_err(GpuAttemptError::Failed)
+    }
+
     /// Busy shared-pool workers retry on the CPU without treating contention as a GPU fault.
     fn gpu_attempt_rejected(&self, gpu: &Gpu, error: &GpuAttemptError) {
         if let GpuAttemptError::Failed(error) = error {
@@ -2711,19 +3409,13 @@ impl Worker {
 
 enum GpuAttemptError {
     Busy,
+    Cancelled,
     Failed(FrameError),
-}
-
-/// Bound all preview GPU attempts, including effects in an Auto CPU composite. The permit
-/// ends before the caller retries on the CPU, so failed frames cannot block GPU admissions.
-fn gpu_attempt<T>(gpu: &Gpu, render: impl FnOnce() -> T) -> Result<T, GpuAttemptError> {
-    let _slot = GPU_RENDER_SLOTS.for_render(MAX_GPU_RENDERS).ok_or(GpuAttemptError::Busy)?;
-    gpu.within_memory(render).map_err(GpuAttemptError::Failed)
 }
 
 /// Who asked for a frame (see [`Frames::request_with`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Want {
+pub(crate) enum Want {
     Viewer,
     Prefetch,
     Background,
@@ -2748,6 +3440,11 @@ struct Job {
 }
 
 impl Job {
+    fn render_request(&self, slots: usize, device: Option<u64>, cache: &Cache) -> RenderRequest {
+        let size = self.src.project.comp(self.comp).map_or((1, 1), |c| effectcraft_render::frame_size(c.width, c.height, self.opts.scale));
+        RenderRequest::new(slots, size, cache.budget, cache.gpu_budget, device)
+    }
+
     /// The footage this job's render reads, called off with the job.
     fn footage(&self) -> CancellableFootage<'_> {
         CancellableFootage { inner: self.src.footage.as_ref(), cancel: self.cancel.clone(), pictured: None }
@@ -2798,7 +3495,7 @@ struct Queue {
     /// caching left the same gaps, and held up the viewer's frame when it shared a piece.
     lanes: usize,
     idle_lanes: Vec<usize>,
-    /// Lanes compositing a frame on the GPU, at most [`Queue::gpu_limit`]. The GPU is the
+    /// Lanes compositing a frame on the GPU, limited by playback or idle headroom. The GPU is the
     /// viewer's device: each lane records, submits and reads back a whole frame on it, and the
     /// window can't draw until that work is done. With a lane per core on a GPU that can't keep
     /// up, the window froze for hundreds of milliseconds at a time while a preview played, and
@@ -2806,10 +3503,21 @@ struct Queue {
     /// that don't need the GPU (the disk cache's, or all of them while the GPU is out of memory
     /// or retired); the pool and the viewer's frame are not counted.
     gpu_lanes: usize,
+    gpu_peak_lanes: usize,
     /// How many lanes may composite on the GPU at a time (at least 1, see [`Queue::ui_frame`]).
     gpu_limit: usize,
+    /// Last worker-side RAM and VRAM estimate, separate from UI backoff.
+    gpu_capacity: Option<usize>,
+    device_canvas_budget: Option<u64>,
+    gpu_sampled: Option<web_time::Instant>,
+    /// Only a measured idle fill of the same composition and resolution may
+    /// overlap frames without waiting for playback's UI cadence.
+    idle_series: Option<FrameKey>,
     /// The limit that last stalled the window: tried again only after [`GPU_LANE_RETRY`].
     gpu_stalled_at: usize,
+    /// The playback limit above is remembered indefinitely. Idle caching
+    /// can recover independently, but needs a sample taken after backoff.
+    idle_retry_after: Option<web_time::Instant>,
     /// While a preview plays: the window's last frame, and since when it has been smooth.
     ui_last: Option<web_time::Instant>,
     ui_smooth_since: Option<web_time::Instant>,
@@ -2835,8 +3543,14 @@ impl Default for Queue {
             lanes: 0,
             idle_lanes: Vec::new(),
             gpu_lanes: 0,
+            gpu_peak_lanes: 0,
             gpu_limit: 0,
+            gpu_capacity: None,
+            device_canvas_budget: None,
+            gpu_sampled: None,
+            idle_series: None,
             gpu_stalled_at: 0,
+            idle_retry_after: None,
             ui_last: None,
             ui_smooth_since: None,
             #[cfg(test)]
@@ -2905,29 +3619,115 @@ fn drop_jobs(q: &mut Queue, inflight: &mut HashSet<FrameKey>, gone: impl Fn(&Job
     });
     for r in &q.running_cancels {
         if cancel(r) {
-            r.cancel.store(true, Ordering::Relaxed);
+            GPU_RENDER_SLOTS.cancel(&r.cancel);
         }
     }
 }
 
 impl Queue {
+    fn set_gpu_capacity(&mut self, n: usize) {
+        if n <= 1 {
+            self.idle_series = None;
+        }
+        self.gpu_capacity = Some(n);
+        // Existing frames finish, however long they take. Grow back only
+        // through the smooth-window policy when pressure subsides.
+        self.gpu_limit = self.gpu_limit.min(n);
+    }
+
+    /// The sampling lane has just released its slot and can take another
+    /// job. Grant at most one more than the concurrency observed on this
+    /// sample, and only for an uninterrupted idle fill of the same series.
+    fn apply_preview_capacity(&mut self, job: &Job, capacity: usize, measured: bool) -> bool {
+        if self.background_suspended {
+            self.set_gpu_capacity(1);
+            return false;
+        }
+        let current = self.playhead.is_some_and(|p| p.series.same_series(&job.key));
+        let idle = measured && job.background && self.playhead.is_none() && !job.cancel.load(Ordering::Relaxed);
+        self.idle_series = idle.then_some(job.key);
+        let limit = if current {
+            capacity
+        } else if idle {
+            capacity.min(self.gpu_lanes.saturating_add(2))
+        } else {
+            capacity.min(MAX_GPU_RENDERS)
+        };
+        self.set_gpu_capacity(limit);
+        self.jobs.len() > 1 && self.gpu_lanes.saturating_add(1) < self.idle_limit()
+    }
+
+    fn render_slots(&self) -> usize {
+        if self.background_suspended { 1 } else { self.gpu_capacity.unwrap_or(MAX_GPU_RENDERS) }
+    }
+
+    fn render_slots_for(&self, job: &Job) -> usize {
+        let permitted = if self.playhead.is_some_and(|p| p.series.same_series(&job.key)) {
+            self.gpu_limit
+        } else if job.background && self.idle_headroom().is_some_and(|s| s.same_series(&job.key)) {
+            self.render_slots()
+        } else {
+            MAX_GPU_RENDERS
+        };
+        self.render_slots().min(permitted.max(MAX_GPU_RENDERS))
+    }
+
     /// Whether `j` renders on a lane (else on the pool).
     fn on_lane(&self, j: &Job) -> bool {
         self.lanes > 0 && !j.urgent && (j.background || self.playhead.is_some())
     }
 
-    /// The job a lane (`lane`) or the pool renders next: the [`Queue::best`] of its own. `gpu`:
-    /// the GPU composites (a lane's frames), so a lane takes no GPU frame while
-    /// [`Queue::gpu_limit`] lanes are compositing.
+    // A previous playback's smooth UI says nothing about a new idle fill.
+    fn lane_limit(&self) -> usize {
+        if self.playhead.is_none() { 1 } else { self.gpu_limit.max(1).min(self.gpu_capacity.unwrap_or(MAX_GPU_RENDERS)) }
+    }
+
+    fn idle_headroom(&self) -> Option<FrameKey> {
+        self.idle_series.filter(|s| {
+            self.playhead.is_none()
+                && !self.background_suspended
+                && self.gpu_capacity.is_some_and(|n| n > 1)
+                && self.gpu_sampled.is_some_and(|at| self.idle_retry_after.is_none_or(|retry| at >= retry) && at.elapsed() < GPU_LANE_RETRY)
+                && !self.jobs.iter().any(|j| j.urgent)
+                && !self.requeue.values().any(|j| j.urgent)
+                && self.running_cancels.iter().all(|r| r.background && r.key.same_series(s))
+        })
+    }
+
+    fn idle_limit(&self) -> usize {
+        if self.background_suspended {
+            0
+        } else if self.idle_headroom().is_some() {
+            self.render_slots().min(self.lanes).max(1)
+        } else {
+            1
+        }
+    }
+
+    /// Only a matching background job can use spare capacity outside playback.
     fn next(&self, lane: bool, gpu: bool) -> Option<usize> {
-        let gpu_full = gpu && self.gpu_lanes >= self.gpu_limit.max(1);
-        self.best_of(|j| self.on_lane(j) == lane && !(gpu_full && self.gpu_job(j)))
+        let gpu_full = gpu && self.gpu_lanes >= self.lane_limit();
+        let idle = if gpu_full && self.gpu_lanes < self.idle_limit() { self.idle_series } else { None };
+        self.best_of(|j| {
+            if self.on_lane(j) != lane {
+                return false;
+            }
+            if !gpu || !self.gpu_job(j) {
+                return true;
+            }
+            if gpu_full {
+                return j.background && idle.is_some_and(|s| s.same_series(&j.key));
+            }
+            // Extra headroom belongs to the measured preview, never a side
+            // pane or a different composition being cached in the background.
+            self.gpu_lanes < MAX_GPU_RENDERS || self.playhead.is_some_and(|p| p.series.same_series(&j.key))
+        })
     }
 
     /// The window drew a frame at `now` (`None`: no preview plays). A window that stalls with
     /// lanes compositing gets fewer of them: the GPU can't keep up with them and the window. One
-    /// that stays smooth while every allowed lane composites gets one more, up to all of them: a
-    /// GPU that keeps up renders the preview on every lane. A limit that stalled is tried again
+    /// that stays smooth while every allowed lane composites gets one more, up to the number
+    /// of available lanes and the last memory estimate. A limit that stalled is tried again
     /// only after a longer smooth spell, so the window doesn't stall over and over. `true` when
     /// one more lane may composite.
     fn ui_frame(&mut self, now: Option<web_time::Instant>) -> bool {
@@ -2944,6 +3744,7 @@ impl Queue {
         };
         if gap > UI_STALL && self.gpu_lanes > 0 {
             self.gpu_stalled_at = limit;
+            self.idle_retry_after = Some(now + GPU_LANE_RETRY);
             self.gpu_limit = (limit / 2).max(1);
             self.ui_smooth_since = Some(now);
         } else if gap > UI_SMOOTH {
@@ -2951,7 +3752,7 @@ impl Queue {
         } else {
             let since = *self.ui_smooth_since.get_or_insert(now);
             let wait = if limit + 1 >= self.gpu_stalled_at && self.gpu_stalled_at > 0 { GPU_LANE_RETRY } else { GPU_LANE_STEP };
-            if self.gpu_lanes >= limit && limit < self.lanes && now.saturating_duration_since(since) >= wait {
+            if self.gpu_lanes >= limit && limit < self.lanes.min(self.gpu_capacity.unwrap_or(self.lanes)) && now.saturating_duration_since(since) >= wait {
                 self.gpu_limit = limit + 1;
                 self.ui_smooth_since = Some(now);
                 return true;

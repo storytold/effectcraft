@@ -310,18 +310,18 @@ impl EffectcraftApp {
 
     /// Request a prefetch frame render (no-op if cached/in flight).
     pub fn request_frame(&self, comp: ItemId, frame: i64, scale: f64) {
-        self.request_frame_with(comp, frame, scale, frames::Frames::request);
+        self.request_frame_with(comp, frame, scale, frames::Want::Prefetch);
     }
 
     /// Request the frame on screen: rendered before any queued prefetch.
     pub fn request_frame_urgent(&self, comp: ItemId, frame: i64, scale: f64) {
-        self.request_frame_with(comp, frame, scale, frames::Frames::request_urgent);
+        self.request_frame_with(comp, frame, scale, frames::Want::Viewer);
     }
 
     /// Request a frame nobody waits for (Cache Frames When Idle): rendered on one thread
     /// (`Frames::request_background`).
     pub fn request_frame_background(&self, comp: ItemId, frame: i64, scale: f64) {
-        self.request_frame_with(comp, frame, scale, frames::Frames::request_background);
+        self.request_frame_with(comp, frame, scale, frames::Want::Background);
     }
 
     /// Whether viewer frames are half floats now (32 bpc, see [`frames::f16_frames`]). Not while
@@ -370,14 +370,8 @@ impl EffectcraftApp {
         }
     }
 
-    fn request_frame_with(
-        &self,
-        comp: ItemId,
-        frame: i64,
-        scale: f64,
-        request: fn(&frames::Frames, &frames::RenderSource, FrameKey, ItemId, Tick, RenderOpts),
-    ) {
-        let Some(c) = self.session.project.comp(comp) else { return };
+    pub(super) fn request_frame_with(&self, comp: ItemId, frame: i64, scale: f64, want: frames::Want) -> bool {
+        let Some(c) = self.session.project.comp(comp) else { return false };
         let t = c.frame_rate.tick_of(frame);
         let opts = self.frame_opts(comp, scale);
         // A worker can finish an Auto measurement between calls. Hash the exact
@@ -387,7 +381,7 @@ impl EffectcraftApp {
         if cfg!(not(target_arch = "wasm32")) {
             source.gpu_display = opts.backend == effectcraft_engine::render::Backend::Gpu;
         }
-        request(&self.frames, &source, key, comp, t, opts);
+        self.frames.request_with(&source, key, comp, t, opts, want)
     }
 }
 

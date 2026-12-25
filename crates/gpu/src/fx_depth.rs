@@ -139,8 +139,11 @@ fn depth_plane(e: &mut Enc, b: &GBuf, a: &Arc<AuxChannels>) -> Option<GpuImage> 
         _ => {
             let n = (a.width as usize).checked_mul(a.height as usize)?;
             let z = a.depth()?.get(..n)?;
+            let started = web_time::Instant::now();
             let tex = upload_texture(e, a.width, a.height, wgpu::TextureFormat::R32Float, z, "Z plane")?;
-            e.g.transfers.count(true, std::mem::size_of_val(z));
+            let bytes = std::mem::size_of_val(z);
+            e.g.note_upload(bytes, started.elapsed());
+            crate::readback_stats::OTHER_UPLOAD.add(bytes);
             e.depth_source = Some((Arc::downgrade(a), tex.clone()));
             tex
         }
@@ -294,7 +297,9 @@ fn upload_plane(e: &Enc, p: &CryptoPlane) -> Option<GpuImage> {
     if p.data.len() != n {
         return None;
     }
+    let started = web_time::Instant::now();
     let tex = upload_texture(e, p.width, p.height, format, &p.data, "Cryptomatte plane")?;
+    e.g.note_matte_upload(p.bytes(), started.elapsed());
     #[cfg(test)]
     PLANE_UPLOADS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((p.output, p.width, p.height, p.bytes()));
     Some(tex)

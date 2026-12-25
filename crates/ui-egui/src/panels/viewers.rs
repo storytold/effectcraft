@@ -22,7 +22,7 @@ use crate::theme::Tokens;
 pub enum PassiveTexture {
     Cpu(egui::TextureHandle),
     Gpu(egui::TextureId, Arc<effectcraft_gpu::DisplayFrame>),
-    /// A half-float frame (32 bpc) through the display pass on egui-wgpu's device.
+    /// A half-float or resident frame through the display pass on egui-wgpu's device.
     Baked(Box<crate::display_gpu::Bake>),
 }
 
@@ -169,12 +169,17 @@ pub(crate) fn set_texture(
         k.revision = key.revision;
         return;
     }
-    ctx.data_mut(|d| d.insert_temp(dc_id, dkey));
     let smooth = app.session.prefs.viewer_zoom_smooth();
     let opts = super::viewer::zoom_texture_options(smooth);
     let pass = |encoding| passive_pass(encoding, dc.as_ref());
-    // (only half-float frames use the GPU pass: the browser makes its pipelines only for them)
-    let gpu = if matches!(img, FrameImage::CpuF16(_)) { app.display_gpu() } else { None };
+    // The browser builds this pass only for half-float frames. A native
+    // resident texture also needs it when applying the monitor conversion.
+    let gpu = match &img {
+        FrameImage::CpuF16(_) => app.display_gpu(),
+        #[cfg(not(target_arch = "wasm32"))]
+        FrameImage::Gpu(_) if dc.is_some() => app.display_gpu(),
+        _ => None,
+    };
     let img = match img {
         // Frames past the display texture limit take the CPU pass (display conversion first, then
         // the averaging down), which the GPU bake leaves out.
@@ -183,8 +188,22 @@ pub(crate) fn set_texture(
         {
             FrameImage::CpuF16(f)
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        FrameImage::Gpu(f) if dc.is_some() && gpu.is_none() => {
+            // If the display shader was rejected, apply the monitor conversion
+            // through the existing CPU fallback, as in the active viewer.
+            let pixels = match app.frames.display_pixels(&key, &f) {
+                Some(pixels) => pixels,
+                None => {
+                    let Some(bytes) = app.gpu.as_ref().and_then(|g| g.read_display(&f)) else { return };
+                    Arc::new(egui::ColorImage::from_rgba_premultiplied([f.width as usize, f.height as usize], &bytes))
+                }
+            };
+            cpu_passive_image(app, FrameImage::Cpu(pixels), dc.as_ref())
+        }
         img => cpu_passive_image(app, img, dc.as_ref()),
     };
+    let started = web_time::Instant::now();
     let tex = match (img, app.passive_tex.remove(&id)) {
         (FrameImage::Cpu(img), Some((_, PassiveTexture::Cpu(mut h))))
             if h.size() == crate::frames::fitted_size(img.size, crate::frames::max_texture_side(ctx)) =>
@@ -209,22 +228,50 @@ pub(crate) fn set_texture(
             bake.show(rs, &gpu, &crate::display_gpu::Source::F16(f.clone()), &pass(f.encoding), smooth);
             PassiveTexture::Baked(bake)
         }
+        (FrameImage::Gpu(f), old) if dc.is_some() && gpu.is_some() => {
+            let Some(gpu) = gpu else { return };
+            let mut bake = match old {
+                Some((_, PassiveTexture::Baked(b))) => b,
+                old => {
+                    free(app, old.map(|(_, t)| t));
+                    Box::default()
+                }
+            };
+            let Some(rs) = &app.wgpu else { return };
+            bake.show_resident(rs, &gpu, &f, &pass(super::viewer_tools::rgba8_encoding(app)), smooth);
+            PassiveTexture::Baked(bake)
+        }
         (FrameImage::Gpu(f), old) => {
+            // A baked monitor conversion owns a separate registration.
+            // Free it before taking the renderer lock used by Bake::free.
+            let native = match old {
+                Some((_, PassiveTexture::Gpu(tid, _))) => Some(tid),
+                other => {
+                    free(app, other.map(|(_, t)| t));
+                    None
+                }
+            };
             let Some(rs) = &app.wgpu else { return };
             let view = f.texture.create_view(&Default::default());
             let sampler = || super::viewer::zoom_sampler(smooth);
             let mut ren = rs.renderer.write();
-            let tid = match old {
-                Some((_, PassiveTexture::Gpu(tid, _))) => {
+            let tid = match native {
+                Some(tid) => {
                     ren.update_egui_texture_from_wgpu_texture_with_sampler_options(&rs.device, &view, sampler(), tid);
                     tid
                 }
-                _ => ren.register_native_texture_with_sampler_options(&rs.device, &view, sampler()),
+                None => ren.register_native_texture_with_sampler_options(&rs.device, &view, sampler()),
             };
             PassiveTexture::Gpu(tid, f)
         }
     };
+    if let PassiveTexture::Cpu(handle) = &tex {
+        crate::display_gpu::note_egui_update(handle.size(), started);
+    }
     app.passive_tex.insert(id, (key, tex));
+    // A failed readback leaves the previous texture in place. Keep its display
+    // key too, so the same frame can retry the new monitor conversion.
+    ctx.data_mut(|d| d.insert_temp(dc_id, dkey));
 }
 
 /// A passive viewer's display pass: the monitor conversion the active viewer applies (Use

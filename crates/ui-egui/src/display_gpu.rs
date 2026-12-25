@@ -10,7 +10,64 @@
 //! operation; the tests below hold it to them.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering, Ordering::Relaxed};
+
+/// Host submissions. The clock stops as the API returns, without waiting for
+/// GPU completion. egui may merge or discard its queued texture updates.
+#[derive(Default)]
+struct Uploads {
+    count: AtomicU64,
+    bytes: AtomicU64,
+    ns: AtomicU64,
+}
+
+impl Uploads {
+    fn record(&self, bytes: u64, started: web_time::Instant) {
+        self.ns.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+        self.bytes.fetch_add(bytes, Relaxed);
+        self.count.fetch_add(1, Relaxed);
+    }
+
+    fn snapshot(&self) -> serde_json::Value {
+        serde_json::json!({"uploads": self.count.load(Relaxed), "uploadedBytes": self.bytes.load(Relaxed), "submitNs": self.ns.load(Relaxed)})
+    }
+}
+
+static EGUI_UPDATES: std::sync::LazyLock<Uploads> = std::sync::LazyLock::new(Uploads::default);
+
+/// The viewer submitted fitted CPU pixels to egui's texture manager.
+pub(crate) fn note_egui_update(size: [usize; 2], started: web_time::Instant) {
+    EGUI_UPDATES.record((size[0] as u64) * (size[1] as u64) * 4, started);
+}
+
+pub(crate) fn viewer_transfers(app: &crate::EffectcraftApp) -> serde_json::Value {
+    let mut snapshot = viewer_counts();
+    snapshot["preview"] = app.frames.preview_admission();
+    snapshot["nativeBlocker"] = serde_json::json!(app.gpu_display_blocker());
+    snapshot["nativeShown"] = serde_json::json!(app.viewer_on_gpu());
+    snapshot
+}
+
+pub(crate) fn viewer_counts() -> serde_json::Value {
+    let (active, peak) = crate::frames::gpu_render_counts();
+    serde_json::json!({
+        "activeGpuRenders": active,
+        "peakGpuRenders": peak,
+        "image": IMAGE_WRITES.snapshot(), "lut": LUT_WRITES.snapshot(),
+        "eguiQueued": EGUI_UPDATES.snapshot(),
+        "residentPasses": RESIDENT_PASSES.load(Relaxed),
+        "nativeFrames": NATIVE_FRAMES.load(Relaxed),
+    })
+}
+
+static IMAGE_WRITES: std::sync::LazyLock<Uploads> = std::sync::LazyLock::new(Uploads::default);
+static LUT_WRITES: std::sync::LazyLock<Uploads> = std::sync::LazyLock::new(Uploads::default);
+static RESIDENT_PASSES: AtomicU64 = AtomicU64::new(0);
+static NATIVE_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn note_native_frame() {
+    NATIVE_FRAMES.fetch_add(1, Relaxed);
+}
 
 use effectcraft_engine::viewer::{Channel, DisplayPass, PassColor, PassConv, PassCurve};
 use eframe::egui_wgpu;
@@ -284,12 +341,14 @@ impl DisplayGpu {
             });
             let px = if format == wgpu::TextureFormat::Rgba16Float { 8 } else { 4 };
             if bytes.len() as u64 >= w as u64 * h as u64 * px as u64 {
+                let started = web_time::Instant::now();
                 queue.write_texture(
                     wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
                     bytes,
                     wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * px), rows_per_image: Some(h) },
                     wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
                 );
+                IMAGE_WRITES.record(u64::from(w) * u64::from(h) * u64::from(px), started);
             }
             tex
         };
@@ -326,12 +385,14 @@ impl DisplayGpu {
             let v = lut.data.get(i).copied().unwrap_or_default();
             texels.extend([v[0], v[1], v[2], 1.0]);
         }
+        let started = web_time::Instant::now();
         queue.write_texture(
             wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
             bytemuck::cast_slice(&texels),
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(n * 16), rows_per_image: Some(n) },
             wgpu::Extent3d { width: n, height: n, depth_or_array_layers: n },
         );
+        LUT_WRITES.record(std::mem::size_of_val(texels.as_slice()) as u64, started);
         tex
     }
 
@@ -412,6 +473,8 @@ impl DisplayGpu {
 #[derive(Default)]
 pub struct Bake {
     source: Option<Source>,
+    // A weak identity keeps the frame cache free to evict a displayed frame.
+    resident: std::sync::Weak<effectcraft_gpu::DisplayFrame>,
     /// Averaged down by this for the texture limit (1: not).
     factor: usize,
     input: Option<wgpu::Texture>,
@@ -432,13 +495,46 @@ impl Bake {
             return None;
         }
         let (device, queue) = (&rs.device, &rs.queue);
-        let params = uniform(pass);
+        self.resident = std::sync::Weak::new();
         let new_source = !self.source.as_ref().is_some_and(|s| s.same(src));
         if new_source {
             self.factor = crate::frames::fit_factor(src.size(), gpu.max_side(), 1);
             self.input = Some(gpu.upload(device, queue, src, self.factor, self.input.take()));
             self.source = Some(src.clone());
         }
+        let input = self.input.clone()?;
+        self.bake(rs, gpu, &input, pass, smooth, new_source)
+    }
+
+    /// The compositor already produced premultiplied RGBA8 on the window device.
+    /// Bind it read-only. Never put it in the pool used for writable CPU inputs.
+    pub(crate) fn show_resident(
+        &mut self,
+        rs: &egui_wgpu::RenderState,
+        gpu: &DisplayGpu,
+        frame: &Arc<effectcraft_gpu::DisplayFrame>,
+        pass: &DisplayPass,
+        smooth: bool,
+    ) -> Option<egui::TextureId> {
+        let new_source = !self.resident.ptr_eq(&Arc::downgrade(frame));
+        self.source = None;
+        self.input = None;
+        self.factor = 1;
+        self.resident = Arc::downgrade(frame);
+        self.bake(rs, gpu, &frame.texture, pass, smooth, new_source)
+    }
+
+    fn bake(
+        &mut self,
+        rs: &egui_wgpu::RenderState,
+        gpu: &DisplayGpu,
+        input: &wgpu::Texture,
+        pass: &DisplayPass,
+        smooth: bool,
+        new_source: bool,
+    ) -> Option<egui::TextureId> {
+        let (device, queue) = (&rs.device, &rs.queue);
+        let params = uniform(pass);
         let lut = match &pass.color {
             Some(PassColor::Lut(l)) => Some(l.clone()),
             _ => None,
@@ -457,7 +553,6 @@ impl Bake {
                 changed
             }
         };
-        let input = self.input.as_ref()?;
         let (w, h) = (input.width(), input.height());
         let resized = self.output.as_ref().is_none_or(|o| o.width() != w || o.height() != h);
         if resized {
@@ -468,12 +563,20 @@ impl Bake {
             gpu.run(device, queue, input, output, &params, self.lut.as_ref().map(|(_, t)| t));
             self.params = Some(params);
             self.runs += 1;
+            if self.source.is_none() {
+                RESIDENT_PASSES.fetch_add(1, Relaxed);
+            }
+        }
+        if let Some(id) = self.id
+            && !resized
+            && self.smooth == Some(smooth)
+        {
+            return Some(id);
         }
         let view = output.create_view(&Default::default());
         let sampler = || crate::panels::viewer::zoom_sampler(smooth);
         let mut ren = rs.renderer.write();
         let id = match self.id {
-            Some(id) if !resized && self.smooth == Some(smooth) => id,
             Some(id) => {
                 ren.update_egui_texture_from_wgpu_texture_with_sampler_options(device, &view, sampler(), id);
                 id

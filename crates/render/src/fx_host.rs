@@ -180,6 +180,12 @@ pub(crate) fn comp_scene(ctx: &EvalCtx, layer: &Layer) -> Option<effectcraft_eff
 pub(crate) const MAX_FX_DEPTH: usize = 8;
 
 impl EffectHost for FxHost<'_, '_, '_> {
+    fn plugin_failed(&self, id: &str, error: &str) {
+        if let Some(slot) = self.r.plugin_error {
+            slot.get_or_init(|| format!("EffectCraft plug-in {id}: {error}"));
+        }
+    }
+
     fn note_object_matte_mismatch(&self) {
         self.r.note_object_matte_mismatch();
     }

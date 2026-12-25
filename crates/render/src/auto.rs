@@ -8,8 +8,9 @@
 //! scale and path (readback / viewer display), it keeps an exponentially weighted average of
 //! the CPU and GPU frame times and renders on the faster one. Each side is warmed up first
 //! (its first frame, with layer cache misses and texture uploads, is not counted; the fastest of
-//! the next ones starts the average), and the slower side is re-measured every
-//! [`AutoPick::REPROBE`] frames so the choice follows the comp as it changes.
+//! the next ones starts the average). Normally the slower side is re-measured every
+//! [`AutoPick::REPROBE`] frames. Once both sides have enough samples, a clear GPU
+//! win can space expensive CPU display downloads up to four intervals apart.
 //!
 //! Frames render several at a time (a preview's lanes), and a frame is only measured once it
 //! is done: so at most one GPU warm-up frame, or re-probe frame on either side, runs at once,
@@ -66,6 +67,9 @@ pub struct AutoPick {
 #[derive(Default)]
 struct Entry {
     stats: AutoStats,
+    /// A CPU display attempt pulled at least one full-size effect result
+    /// from the device, even if a later seek superseded it before timing.
+    display_transfer: bool,
     measuring: [Option<web_time::Instant>; 2],
     // Lowered by `record`, `declined` and `abandoned`: every frame asked for ends in one (an
     // [`AutoTicket`] makes sure of it).
@@ -96,7 +100,7 @@ impl AutoPick {
     /// Weight of a new sample in the running average (slower / faster than the average).
     pub const ALPHA: f64 = 0.3;
     pub const ALPHA_DOWN: f64 = 0.5;
-    /// Re-measure the side not chosen after this many frames.
+    /// Base interval for re-measuring the side not chosen, in frames.
     pub const REPROBE: u32 = 48;
     /// The CPU wins only when clearly faster (ties and noise stay on the GPU).
     pub const MARGIN: f64 = 0.85;
@@ -129,22 +133,54 @@ impl AutoPick {
         gpu
     }
 
+    /// A real synchronous readback during CPU preview. This is a scheduling
+    /// hint only. A cancelled frame still contributes no timing sample.
+    pub fn note_display_transfer(&self, key: AutoKey) {
+        if key.display
+            && let Ok(mut m) = self.stats.lock()
+            && let Some(e) = m.get_mut(&key)
+        {
+            e.display_transfer = true;
+        }
+    }
+
     fn pick(e: &mut Entry) -> bool {
         let s = e.stats;
         // Warm up both sides, alternating, CPU first: the first frames asked for are the
         // ones on screen, and the CPU is the side that is never slow to start (no pipelines
         // to build; an integrated GPU took 2 s for the frame at the playhead).
         let gpu_warm = s.declined || s.gpu_frames >= Self::WARMUP;
-        if !gpu_warm && s.gpu_frames < s.cpu_frames {
+        // A superseded CPU frame with a full-canvas download is expensive
+        // even though it has no usable timing. Give the GPU one probe at a
+        // time rather than restarting CPU calibration on every seek.
+        let transferred = e.display_transfer && !s.declined;
+        if !gpu_warm && (s.gpu_frames < s.cpu_frames || (transferred && s.gpu_ms.is_none())) {
             return e.measure(true);
         }
-        // (CPU frames already render side by side, on lanes of their own.)
-        if s.cpu_frames < Self::WARMUP {
+        // Once the display path has a valid sample, avoid overlapping CPU
+        // calibration downloads unless the CPU has shown a benefit.
+        if transferred && s.cpu_frames < Self::WARMUP && e.running[0] > 0 && s.gpu_ms.is_some_and(|g| s.cpu_ms.is_none_or(|c| g < c)) {
+            return gpu_warm || e.measure(true);
+        }
+        // Both sides must have completed a warm-up and a measured frame.
+        // With a clear GPU win, skip the last transfer-heavy CPU sample.
+        // The regular periodic re-probe below can still reverse the choice.
+        let clear_win = transferred && matches!((s.cpu_ms, s.gpu_ms), (Some(c), Some(g)) if g * 2.0 < c);
+        if s.cpu_frames < Self::WARMUP && !clear_win {
             return false;
         }
         let gpu_faster = Self::gpu_faster(s);
         // Periodically re-measure the slower side (one frame at a time).
-        if s.since_probe >= Self::REPROBE && !e.measuring(!gpu_faster) {
+        // Preserve the first follow-up when calibration skipped a CPU sample.
+        // Re-evaluate the advantage on every frame so a slowdown or a declined
+        // GPU immediately restores the normal interval, even during backoff.
+        let interval = if clear_win && s.cpu_frames >= Self::WARMUP && gpu_warm {
+            let large_gap = matches!((s.cpu_ms, s.gpu_ms), (Some(c), Some(g)) if g * 4.0 < c);
+            Self::REPROBE * if large_gap { 4 } else { 2 }
+        } else {
+            Self::REPROBE
+        };
+        if s.since_probe >= interval && !e.measuring(!gpu_faster) {
             e.stats.since_probe = 0;
             return e.measure(!gpu_faster);
         }

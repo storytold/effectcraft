@@ -77,6 +77,52 @@ pub(crate) fn resolve_gpu_frames(env: Option<&str>, pref: Option<usize>, measure
     ))
 }
 
+/// A preview can still own the expanded texture allowance when the export's
+/// first frame completes. The accelerator reports the entire budget as one
+/// frame until the UI hands it back, just as it does under real pressure.
+/// Stay serial on that sample. Recheck at the next two batch boundaries at
+/// most so persistent pressure cannot cause an allocator walk on every batch.
+struct GpuLimit {
+    count: usize,
+    why: String,
+    rechecks: u8,
+}
+
+impl GpuLimit {
+    fn for_batch(
+        slot: &Mutex<Option<Self>>,
+        label: &str,
+        pref: Option<usize>,
+        sample: impl FnOnce() -> Option<Option<effectcraft_render::FrameMemory>>,
+    ) -> usize {
+        let lock = || slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let remaining = match lock().as_ref() {
+            Some(limit) if limit.rechecks == 0 => return limit.count,
+            Some(limit) => limit.rechecks,
+            None => 2,
+        };
+        // Measuring walks every allocation. Never hold the lock or measure a
+        // job with an explicit setting. No GPU frame yet means no decision.
+        let fixed = resolve_gpu_frames(std::env::var(GPU_INFLIGHT_ENV).ok().as_deref(), pref, None);
+        let measured = if fixed.is_none() { sample() } else { None };
+        let Some((count, why)) = fixed.or_else(|| resolve_gpu_frames(None, None, measured)) else {
+            return GPU_INFLIGHT_DEFAULT;
+        };
+        let pressure = measured.flatten().is_some_and(|m| m.budget > 0 && m.frame >= m.budget);
+        let mut slot = lock();
+        if let Some(limit) = slot.as_ref()
+            && limit.rechecks != remaining
+        {
+            return limit.count; // Another caller already applied this sample round.
+        }
+        if slot.as_ref().is_none_or(|limit| limit.count != count) {
+            log::info!(target: "effectcraft_export", "{label}: {count} GPU frame(s) at once ({why})");
+        }
+        *slot = Some(Self { count, why, rechecks: if pressure { remaining - 1 } else { 0 } });
+        count
+    }
+}
+
 /// Overrides the Render Queue's measured choice of compositor for GPU projects with an
 /// accelerator (#3335): `gpu` (no measurement, the GPU), `cpu` (Software Rendering) or
 /// `auto` (measure, the default).
@@ -265,8 +311,8 @@ pub(crate) struct Cx<'a> {
     caches: Caches<'a>,
     /// The compositor the job renders on, once chosen ([`Cx::backend`]).
     choice: Mutex<Option<Choice>>,
-    /// GPU frames rendered at once and why, once settled ([`Cx::gpu_inflight`]).
-    gpu_frames: Mutex<Option<(usize, String)>>,
+    /// Current GPU batch limit and why it was chosen ([`Cx::gpu_inflight`]).
+    gpu_frames: Mutex<Option<GpuLimit>>,
     /// A frame has rendered on the GPU compositor: its memory can be measured.
     gpu_rendered: std::sync::atomic::AtomicBool,
     /// Frames asked of the GPU compositor that ended with the GPU unavailable: they fell back
@@ -781,23 +827,11 @@ impl<'a> Cx<'a> {
         (self.job.accel.is_some() && self.backend() == crate::JobRenderer::Gpu).then(|| self.gpu_inflight())
     }
 
-    /// GPU frames in flight ([`resolve_gpu_frames`]): [`GPU_INFLIGHT_DEFAULT`] until settled,
-    /// which Auto is after the job's first GPU frame.
+    /// Auto settles after the first GPU frame unless the sample indicates pressure.
     fn gpu_inflight(&self) -> usize {
-        if let Some((n, _)) = &*self.gpu_frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
-            return *n;
-        }
-        // Measured outside the lock (the allocator report walks every allocation).
-        let measured = self.gpu_rendered.load(std::sync::atomic::Ordering::Relaxed).then(|| self.job.accel.and_then(|a| a.frame_memory()));
-        let Some((n, why)) = resolve_gpu_frames(std::env::var(GPU_INFLIGHT_ENV).ok().as_deref(), self.job.options.gpu_frames, measured) else {
-            return GPU_INFLIGHT_DEFAULT;
-        };
-        let mut slot = self.gpu_frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        slot.get_or_insert_with(|| {
-            log::info!(target: "effectcraft_export", "{}: {n} GPU frame(s) at once ({why})", self.job.options.label);
-            (n, why)
+        GpuLimit::for_batch(&self.gpu_frames, &self.job.options.label, self.job.options.gpu_frames, || {
+            self.gpu_rendered.load(std::sync::atomic::Ordering::Relaxed).then(|| self.job.accel.and_then(|a| a.frame_memory()))
         })
-        .0
     }
 
     /// The GPU and CPU frames-in-flight caps every frame loop shares (#1615).
@@ -1127,7 +1161,7 @@ impl<'a> Cx<'a> {
             ));
         }
         if self.backend() == crate::JobRenderer::Gpu
-            && let Some((n, why)) = &*self.gpu_frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            && let Some(GpuLimit { count: n, why, .. }) = &*self.gpu_frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
         {
             s.push_str(&format!("GPU frames rendered at once: {n} ({why})\n"));
         }
@@ -2067,6 +2101,34 @@ mod tests {
         assert_eq!(n(Some("zero"), Some(1), None), Some(1));
         let (_, why) = resolve_gpu_frames(None, None, ample).unwrap();
         assert_eq!(why, "Auto: 256 MiB per frame, 512 MiB peak and 256 MiB cache reserve in a 3072 MiB budget");
+    }
+
+    #[test]
+    fn auto_gpu_limit_recovers_after_preview_handover_but_stays_serial_under_pressure() {
+        use effectcraft_render::FrameMemory;
+        if overridden(&[GPU_INFLIGHT_ENV]) {
+            return;
+        }
+        let ample = FrameMemory { budget: 3 << 30, peak: 1 << 29, frame: 1 << 28, reserve: 0 };
+        let busy = FrameMemory { frame: ample.budget, ..ample };
+        let slot = Mutex::new(None);
+        let batch = |m| GpuLimit::for_batch(&slot, "preview", None, || Some(Some(m)));
+        assert_eq!(batch(busy), 1);
+        assert!(batch(ample) > 1, "released preview memory enables concurrent frames");
+        let settled = GpuLimit::for_batch(&slot, "preview", None, || panic!("an ample sample settles the job"));
+        assert!(settled > 1);
+
+        let slot = Mutex::new(None);
+        let reads = AtomicUsize::new(0);
+        for _ in 0..12 {
+            let count = GpuLimit::for_batch(&slot, "pressure", None, || {
+                reads.fetch_add(1, Ordering::Relaxed);
+                Some(Some(busy))
+            });
+            assert_eq!(count, 1);
+        }
+        assert!((1..12).contains(&reads.load(Ordering::Relaxed)), "persistent pressure settles without repeated allocator scans");
+        assert_eq!(GpuLimit::for_batch(&Mutex::new(None), "fixed", Some(1), || panic!("explicit limit needs no measurement")), 1);
     }
 
     /// An accelerator reporting `memory` once asked (renders nothing itself).

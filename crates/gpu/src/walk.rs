@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use effectcraft_color::BlendMode;
+use effectcraft_color::{BlendMode, ColorSpace, Conversion};
 use effectcraft_effects::Buf;
 use effectcraft_project::{ItemId, Layer, LayerSource, Quality};
 use effectcraft_raster::Image;
@@ -17,7 +17,7 @@ use effectcraft_time::Tick;
 use crate::context::{Enc, GpuImage};
 use crate::ops;
 
-/// Full output dimensions for the YUV encoder, which only accepts whole frames.
+/// Full output dimensions for whole-frame consumers.
 pub(crate) fn frame_size(r: &Renderer, comp_id: ItemId, t: Tick) -> Option<(u32, u32)> {
     let ctx = r.eval_ctx(comp_id, t)?;
     Some(effectcraft_render::frame_size(ctx.comp.width, ctx.comp.height, r.opts.scale))
@@ -82,22 +82,80 @@ pub(crate) fn render<'g>(e: &mut Enc<'g>, r: &Renderer, comp_id: ItemId, t: Tick
     if let Some(l) = pipe.levels {
         canvas = ops::quantize(e, &canvas, l);
     }
-    let out = r.output_pipe();
-    if r.depth() == 0
-        && let Some(c) = out.output()
-    {
-        canvas = ops::convert(e, &canvas, &c);
-        if let Some(l) = pipe.levels {
-            canvas = ops::quantize(e, &canvas, l);
+    if r.depth() == 0 {
+        let out = r.output_pipe();
+        if let Some((linear, mode, encode)) = out.output_hdr() {
+            // output_hdr returns a conversion to linear output primaries and an
+            // encode-only conversion. The shader applies the curve between them.
+            let mut c = linear.unwrap_or(encode);
+            c.encode = encode.encode;
+            canvas = ops::convert_output(e, &canvas, &c, mode, pipe.levels);
+        } else if let Some(c) = out.output() {
+            canvas = ops::convert_output(e, &canvas, &c, effectcraft_project::HdrMode::Clip, pipe.levels);
         }
     }
-    if r.depth() == 0
-        && let Some((lin, mode, enc)) = out.output_hdr()
-    {
-        on_cpu(e, &mut canvas, |img| {
-            effectcraft_render::color::output_hdr(img, lin, mode, enc);
-            pipe.quantize(img);
-        })?;
+    Some(canvas)
+}
+
+// The linked walk can dispatch effect kernels on its existing GpuFx target.
+// A CPU-prepared source must never create a second encoder or trigger a
+// standalone accelerator readback. Expose only the resident kernel catalogue.
+struct EncodedEffects;
+
+impl effectcraft_render::Accelerator for EncodedEffects {
+    fn name(&self) -> String {
+        "Linked composition".into()
+    }
+
+    fn supports_effect(&self, id: &str) -> bool {
+        crate::effects::supports(id)
+    }
+
+    fn comp_frame(&self, _: &Renderer, _: ItemId, _: Tick) -> Option<Image> {
+        None
+    }
+
+    fn effects(&self, _: &[effectcraft_render::FxStep], _: &Buf, _: Option<f32>) -> Option<Buf> {
+        None
+    }
+}
+
+/// The same top-level image as `render`, decoded to linear sRGB on this queue.
+/// The GPU walk owns the only encoder. CPU source preparation may upload a
+/// raster, but must not start a separate accelerated pass with its own readback
+/// outside the caller's `without_downloads` guard.
+pub(crate) fn finished(e: &mut Enc, r: &Renderer, comp: ItemId, t: Tick) -> Option<GpuImage> {
+    let source = r.with_accel(Some(&EncodedEffects));
+    let frame = render(e, &source, comp, t)?;
+    let output = r.output_pipe().output_linear_space();
+    Some(match Conversion::new(output, false, ColorSpace::Srgb, true) {
+        Some(conversion) => ops::convert(e, &frame, &conversion),
+        None => frame,
+    })
+}
+
+/// Strictly resident subset of the walk. Stop in working space, before the
+/// output transfer function. A declined layer must never reach styled_layer
+/// (CPU rasterization) or the picture upload path.
+pub(crate) fn linear_solids(e: &mut Enc, r: &Renderer, comp: ItemId, t: Tick, size: (u32, u32)) -> Option<GpuImage> {
+    let ctx = r.eval_ctx(comp, t)?;
+    let mut canvas = e.zeros(size.0, size.1);
+    for layer in r.visible_layers(&ctx) {
+        e.g.check_health().ok()?;
+        if layer.is_3d()
+            || layer.switches.adjustment
+            || layer.track_matte.is_some()
+            || r.quality(layer) == Quality::Wireframe
+            || layer.masks().is_some_and(|m| !m.children.is_empty())
+            || r.solid_source(layer).is_none()
+        {
+            return None;
+        }
+        let opacity = r.layer_opacity(&ctx, layer);
+        if opacity > 0.0 {
+            draw_picture(e, r, &ctx, layer, &mut canvas, opacity)??;
+            e.mem_gate();
+        }
     }
     Some(canvas)
 }
@@ -105,8 +163,9 @@ pub(crate) fn render<'g>(e: &mut Enc<'g>, r: &Renderer, comp_id: ItemId, t: Tick
 /// Run a CPU drawing step on the canvas (read back, draw, upload).
 fn on_cpu(e: &mut Enc, canvas: &mut GpuImage, f: impl FnOnce(&mut Image)) -> Option<()> {
     let mut img = e.download(canvas)?;
+    crate::readback_stats::CPU_CANVAS.add(std::mem::size_of_val(img.data.as_slice()));
     f(&mut img);
-    *canvas = e.g.upload_image(&img)?;
+    *canvas = e.g.upload_from(&img, &crate::readback_stats::CANVAS_UPLOAD)?;
     Some(())
 }
 
@@ -354,18 +413,18 @@ fn draw_layer_on(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas
 /// upload → kernels → readback, then uploads the result again to place it. `None`: not this
 /// kind of layer (draw it the usual way); `Some(None)`: the GPU failed.
 fn draw_resident_fx(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas: &mut GpuImage, opacity: f32) -> Option<Option<()>> {
-    if !layer.switches.effects
-        || layer.effects().is_none_or(|f| f.children.is_empty())
-        || styles::active(ctx, layer)
-        // Unchanged since the last frame: the cached result uploads once (the usual path).
-        || r.layer_is_static(ctx, layer)
-    {
+    if !layer.switches.effects || layer.effects().is_none_or(|f| f.children.is_empty()) || styles::active(ctx, layer) {
+        return None;
+    }
+    let unchanged = r.layer_is_static(ctx, layer);
+    if unchanged && e.g.static_fx.is_none() && !e.requires_residency() {
         return None;
     }
     // Keep animated effects on the device through isolation, matte / Preserve Transparency
     // and blend. Leave CPU stacks, profiling and unavailable accelerators on the old path.
     let isolated = layer.preserve_transparency || r.track_matte(ctx, layer).is_some();
-    if isolated {
+    let require_resident = isolated || unchanged;
+    if require_resident {
         if r.profile.is_some() {
             return None;
         }
@@ -375,39 +434,59 @@ fn draw_resident_fx(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, can
         for group in enabled {
             let effectcraft_project::GroupKind::Effect { effect } = &group.kind else { return None };
             let spec = effectcraft_effects::find(effect)?;
+            // A hit bypasses run_effect_stack, which records external LUT
+            // dependencies. Leave those layers on the file-aware cache path.
+            if unchanged && !effectcraft_effects::lut_params(spec.id).is_empty() {
+                return None;
+            }
             if !spec.gpu || !accel.supports_effect(spec.id) || spec.id == "ec.channel.cccomposite" {
                 return None;
             }
         }
     }
+    let candidate = if unchanged && e.g.static_fx.is_some() {
+        let candidate = crate::static_fx::Candidate::new(e.g, r, ctx, layer)?;
+        if let Some(out) = candidate.lookup(e.g) {
+            e.g.note_static_fx(Some(out.bytes()));
+            return Some(place_effect(e, r, ctx, layer, canvas, opacity, out));
+        }
+        e.g.note_static_fx(None);
+        Some(candidate)
+    } else {
+        None
+    };
     // Share the footage picture with all layers that use the same frame and colour conversion.
     // For other inputs use the cached layer buffer.
-    let (src, offset, scale) = match picture(r, ctx, layer) {
-        Some(p) => {
-            if p.img.is_empty() {
-                return Some(Some(()));
+    let (src, offset, scale) = if let Some(c) = &candidate {
+        c.source(e, r, ctx, layer)?
+    } else {
+        match picture(r, ctx, layer) {
+            Some(p) => {
+                if p.img.is_empty() {
+                    return Some(Some(()));
+                }
+                let Some(src) = e.g.upload_picture(&p.img, p.conversion) else { return Some(None) };
+                (src, p.effect_offset, p.scale)
             }
-            let Some(src) = e.g.upload_picture(&p.img, p.conversion) else { return Some(None) };
-            (src, p.effect_offset, p.scale)
-        }
-        None => {
-            let input = r.layer_input(ctx, layer, 0)?;
-            if input.img.is_empty() {
-                return Some(Some(()));
+            None => {
+                let input = r.layer_input(ctx, layer, 0)?;
+                if input.img.is_empty() {
+                    return Some(Some(()));
+                }
+                let Some(src) = e.g.upload_layer_buf(&input, crate::readback_stats::layer(&layer.source)) else { return Some(None) };
+                (src, input.offset, input.scale)
             }
-            let Some(src) = e.g.upload_buf(&input) else { return Some(None) };
-            (src, input.offset, input.scale)
         }
     };
     let pipe = r.pipe();
     // `layer_input` is in effect space: run the stack there, then back to layer space.
     let mut fx = crate::effects::GpuFx::new(e, src, offset, scale, pipe.levels);
-    if isolated {
+    if require_resident {
         fx.require_resident();
     }
     let origin = r.run_layer_effects_on(ctx, layer, &mut fx);
     let Some((mut img, mut offset, scale)) = fx.finish() else {
-        return if isolated && e.g.check_health().is_ok() { None } else { Some(None) };
+        return if require_resident && !e.requires_residency() && e.g.check_health().is_ok() { None } else { Some(None) };
     };
     offset = [offset[0] - origin[0] * scale, offset[1] - origin[1] * scale];
     if img.width == 0 || img.height == 0 {
@@ -416,13 +495,22 @@ fn draw_resident_fx(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, can
     if let Some(c) = pipe.to_blend() {
         img = ops::convert(e, &img, &c);
     }
-    // The placement only reads the buffer's size, offset and scale.
-    let shape = Buf { img: Image { width: img.width, height: img.height, data: Vec::new() }, offset, scale };
+    let out = crate::static_fx::Output { img, offset, scale };
+    if let Some(c) = candidate {
+        c.publish(e, &out);
+    }
     #[cfg(test)]
     if isolated {
         ISOLATED_DRAWS.with(|count| count.set(count.get() + 1));
     }
-    Some(composite_src(e, r, ctx, layer, &shape, img, canvas, opacity))
+    Some(place_effect(e, r, ctx, layer, canvas, opacity, out))
+}
+
+fn place_effect(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas: &mut GpuImage, opacity: f32, out: crate::static_fx::Output) -> Option<()> {
+    let crate::static_fx::Output { img, offset, scale } = out;
+    // Placement depends on the current transform and opacity, not the cached frame's.
+    let shape = Buf { img: Image { width: img.width, height: img.height, data: Vec::new() }, offset, scale };
+    composite_src(e, r, ctx, layer, &shape, img, canvas, opacity)
 }
 
 #[cfg(test)]
@@ -442,21 +530,62 @@ fn picture(r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> Option<effectcraft_ren
     r.footage_picture(ctx, layer)
 }
 
-/// A plain footage layer with a shareable picture (`Renderer::footage_picture`) and no
-/// conversion to the blending space. Place it using the texture shared by all layers with
-/// the same input frame and working-space conversion. `None` lets other paths handle the
-/// layer. `Some(None)` reports a GPU failure.
+/// Plain solids, plus shared footage when it needs no conversion to the blending space.
+/// `None` lets other paths handle the layer. `Some(None)` reports a GPU failure.
 fn draw_picture(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas: &mut GpuImage, opacity: f32) -> Option<Option<()>> {
-    if (layer.switches.effects && layer.effects().is_some_and(|f| !f.children.is_empty())) || styles::active(ctx, layer) || r.pipe().to_blend().is_some() {
+    if (layer.switches.effects && layer.effects().is_some_and(|f| !f.children.is_empty())) || styles::active(ctx, layer) {
         return None;
     }
-    let p = picture(r, ctx, layer)?;
-    if p.img.is_empty() {
-        return Some(Some(()));
-    }
-    let Some(src) = e.g.upload_picture(&p.img, p.conversion) else { return Some(None) };
+    let (src, scale) = if let Some((scale, w, h, pixel)) = r.solid_source(layer) {
+        if r.profile.is_some() || !e.g.fits(w, h) {
+            return None;
+        }
+        if layer.masks().is_some_and(|m| !m.children.is_empty()) {
+            // Static masked buffers already benefit from the layer cache.
+            if r.layer_is_static(ctx, layer) || !e.g.has_kernel("masked_fill") {
+                return None;
+            }
+            let coverage = r.solid_mask(ctx, layer)?;
+            let mask = e.g.upload_coverage(w, h, &coverage)?;
+            let mut params = crate::context::Params::default();
+            params.f[0] = pixel;
+            // Match Renderer::masked_source: coverage can move the quantized
+            // solid off the project grid. Round again before blend conversion.
+            let levels = r.pipe().levels;
+            params.f[1] = [levels.unwrap_or(0.0), levels.map_or(0.0, |v| 1.0 / v), 0.0, 0.0];
+            let mut src = e.scratch(w, h);
+            e.pixels("masked_fill", &params, &mask, None, &src, None);
+            src.levels = levels;
+            if let Some(conversion) = r.pipe().to_blend() {
+                src = ops::convert(e, &src, &conversion);
+            }
+            let shape = Buf { img: Image { width: w, height: h, data: Vec::new() }, offset: [0.0; 2], scale };
+            return Some(composite_src(e, r, ctx, layer, &shape, src, canvas, opacity));
+        }
+        // A solid is opaque until placement. Match the CPU's source quantization
+        // then blend-space conversion once, before filling the whole texture.
+        let pixel = if let Some(conversion) = r.pipe().to_blend() {
+            let [red, green, blue] = conversion.apply([pixel[0], pixel[1], pixel[2]]);
+            [red, green, blue, pixel[3]]
+        } else {
+            pixel
+        };
+        let src = e.scratch(w, h);
+        e.fill(&src, pixel);
+        (src, scale)
+    } else {
+        if r.pipe().to_blend().is_some() {
+            return None;
+        }
+        let p = picture(r, ctx, layer)?;
+        if p.img.is_empty() {
+            return Some(Some(()));
+        }
+        let Some(src) = e.g.upload_picture(&p.img, p.conversion) else { return Some(None) };
+        (src, p.scale)
+    };
     // The placement only reads the buffer's size, offset and scale.
-    let shape = Buf { img: Image { width: p.img.width, height: p.img.height, data: Vec::new() }, offset: [0.0; 2], scale: p.scale };
+    let shape = Buf { img: Image { width: src.width, height: src.height, data: Vec::new() }, offset: [0.0; 2], scale };
     Some(composite_src(e, r, ctx, layer, &shape, src, canvas, opacity))
 }
 
@@ -707,7 +836,7 @@ fn place(
     if buf.img.is_empty() || opacity <= 0.0 {
         return Some(target.clone());
     }
-    let src = e.g.upload_buf(buf)?;
+    let src = e.g.upload_layer_buf(buf, crate::readback_stats::layer(&layer.source))?;
     place_src(e, r, ctx, layer, buf, src, target, mode, opacity, levels)
 }
 

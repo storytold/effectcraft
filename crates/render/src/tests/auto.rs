@@ -255,6 +255,105 @@ fn healthy_gpu_decline_renders_cpu_once_outside_scope() {
     assert_eq!(a.effect_calls.load(Ordering::SeqCst), 0, "CPU effects must not use the GPU outside its scope");
 }
 
+#[test]
+fn superseded_cpu_display_stops_between_layers_and_discards_the_canvas() {
+    let (mut p, cid) = scoped_project();
+    let comp = p.comp(cid).unwrap().clone();
+    let layer = build::layer(&mut p, &comp, "Second", comp.layers[0].source.clone(), (50, 50), None);
+    p.comp_mut(cid).unwrap().layers.push(layer);
+    let source = ScopedFootage { in_scope: false.into(), reads: 0.into() };
+    let r = Renderer::new(&p, &source, RenderOpts::default());
+    let result = r.comp_frame_cpu_cancellable(cid, Tick::ZERO, || source.reads.load(Ordering::SeqCst) != 0);
+    assert!(result.is_none());
+    let partial = source.reads.swap(0, Ordering::SeqCst);
+    let complete = r.comp_frame_cpu_cancellable(cid, Tick::ZERO, || false).unwrap();
+    assert!(partial > 0 && partial < source.reads.load(Ordering::SeqCst));
+    assert_eq!(complete.data, r.comp_frame_cpu(cid, Tick::ZERO).data);
+}
+
+#[test]
+fn superseded_3d_region_stops_the_full_canvas_before_the_next_layer() {
+    let (mut p, cid) = scoped_project();
+    let comp = p.comp(cid).unwrap().clone();
+    let mut layer = build::layer(&mut p, &comp, "3D", comp.layers[0].source.clone(), (50, 50), None);
+    layer.switches.three_d = true;
+    p.comp_mut(cid).unwrap().layers.push(layer);
+    let source = ScopedFootage { in_scope: false.into(), reads: 0.into() };
+    let opts = RenderOpts { roi: Some([80., 30., 40., 40.]), ..Default::default() };
+    let r = Renderer::new(&p, &source, opts);
+    let result = r.comp_frame_cpu_cancellable(cid, Tick::ZERO, || source.reads.load(Ordering::SeqCst) != 0);
+    assert!(result.is_none());
+    let partial = source.reads.swap(0, Ordering::SeqCst);
+    let crop = r.comp_frame_cpu_cancellable(cid, Tick::ZERO, || false).unwrap();
+    assert!(partial > 0 && partial < source.reads.load(Ordering::SeqCst));
+    let full = Renderer::new(&p, &source, RenderOpts::default()).comp_frame_cpu(cid, Tick::ZERO);
+    assert_eq!((crop.width, crop.height), (40, 40));
+    assert_eq!(crop.get(20, 20), full.get(100, 50));
+}
+
+#[test]
+fn a_cancelled_display_download_triggers_one_probe_without_faking_a_time() {
+    let pick = AutoPick::default();
+    let key = AutoKey::new(ItemId(3), 1.0, true);
+    let cancelled = pick.ticket(key);
+    assert!(!cancelled.gpu());
+    pick.note_display_transfer(key);
+    drop(cancelled);
+    assert_eq!(pick.stats(key).unwrap().cpu_frames, 0);
+    let gpu = pick.ticket(key);
+    assert!(gpu.gpu());
+    assert!(!pick.ticket(key).gpu(), "one GPU warm-up at a time");
+    gpu.record(10.);
+    pick.ticket(key).record(10.);
+    let cpu = pick.ticket(key);
+    assert!(!cpu.gpu(), "the CPU still gets a real sample");
+    assert!(pick.ticket(key).gpu(), "another lane should not duplicate the CPU probe");
+    cpu.record(20.);
+    assert!(!pick.ticket(AutoKey::new(key.comp, 0.5, true)).gpu(), "another scale starts independently");
+}
+
+#[test]
+fn costly_display_probes_back_off_but_resume_when_gpu_slows() {
+    let pick = AutoPick::default();
+    let display = AutoKey::new(ItemId(3), 1.0, true);
+    let ordinary = AutoKey::new(ItemId(4), 1.0, true);
+    let interval = AutoPick::REPROBE as usize + 1;
+    for key in [display, ordinary] {
+        let first = pick.ticket(key);
+        if key == display {
+            pick.note_display_transfer(key);
+        }
+        first.record(50.);
+        measured_frames(&pick, key, 50., 5., interval + 10);
+    }
+    let n = 5 * interval;
+    let downloads = n - measured_frames(&pick, display, 50., 5., n);
+    let ordinary_probes = n - measured_frames(&pick, ordinary, 50., 5., n);
+    assert!(downloads > 0 && downloads < ordinary_probes);
+    let gpu = measured_frames(&pick, display, 50., 200., interval);
+    assert!(gpu < interval, "a slower GPU must release the extended interval");
+    assert!(!pick.ticket(display).gpu());
+}
+
+#[test]
+fn display_downloads_only_shorten_calibration_after_a_clear_gpu_win() {
+    let key = AutoKey::new(ItemId(3), 1.0, true);
+    for (cpu, gpu, favor_gpu) in [(50., 5., true), (5., 50., false)] {
+        let pick = AutoPick::default();
+        let first = pick.ticket(key);
+        pick.note_display_transfer(key);
+        first.record(cpu);
+        let chosen = measured_frames(&pick, key, cpu, gpu, 12);
+        let stats = pick.stats(key).unwrap();
+        assert!(stats.cpu_ms.is_some() && stats.gpu_ms.is_some());
+        assert_eq!(chosen > 6, favor_gpu);
+        assert_eq!(stats.cpu_frames < AutoPick::WARMUP, favor_gpu);
+        measured_frames(&pick, key, cpu, gpu, AutoPick::REPROBE as usize + 1);
+        let later = pick.stats(key).unwrap();
+        assert!(later.cpu_frames > stats.cpu_frames && later.gpu_frames > stats.gpu_frames, "periodic probes continue");
+    }
+}
+
 /// A preview starts with every lane asking at once, before any frame is measured: the first
 /// frames (the ones on screen) render on the CPU; once one is measured, one lane takes a GPU
 /// warm-up frame, and the next waits for its time. (Every lane took a GPU warm-up frame on an

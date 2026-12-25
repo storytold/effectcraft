@@ -58,6 +58,12 @@ pub fn gop_stats() -> GopStats {
 }
 
 pub use pool::{DEFAULT_BUDGET, MediaPool, PoolStats};
+
+/// Opens the actual source selected by the decoder. A pool with a custom
+/// opener never falls back to opening an input path with ambient authority.
+pub trait SourceOpener: std::fmt::Debug + Send + Sync {
+    fn open(&self, path: &std::path::Path) -> std::io::Result<std::fs::File>;
+}
 pub use probe::{
     DEFAULT_SEQUENCE_RATE, probe, probe_bytes, probe_bytes_noting, probe_bytes_noting_with_origin, probe_model, probe_noting, probe_noting_with_origin,
     probe_picture_clock_bytes, probe_picture_clock_bytes_outcome, probe_with_origin,

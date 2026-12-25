@@ -461,7 +461,10 @@ fn draw_through_pass(
                 crate::display_gpu::Source::Rgba8(c) => transformed(c, pass),
             };
             let img = crate::frames::fit_texture_by(img, crate::frames::max_texture_side(ctx), minify);
+            let size = img.size;
+            let started = web_time::Instant::now();
             let tex = ctx.load_texture(if snapshot { "viewer-snapshot" } else { "viewer-display" }, img, super::viewer::zoom_texture_options(smooth));
+            crate::display_gpu::note_egui_update(size, started);
             ctx.data_mut(|d| d.insert_temp(id, (key, tex.clone())));
             tex
         }
@@ -554,11 +557,21 @@ pub(crate) fn draw_frame(app: &mut EffectcraftApp, ctx: &egui::Context, painter:
     }
     let pass = display_pass(app, rgba8_encoding(app), dc.as_ref());
     let plain = pass.is_identity();
-    // A GPU frame (the web viewer): drawn straight from its texture; Show Channel / exposure
-    // read it back first (asynchronously in the browser: from the next frame on).
+    // The shared device can run the display pass directly on the native
+    // frame. Without it, retain the readback fallback (async on the web).
     let gpu = matches!((&app.viewer_shown, &app.viewer_native), (Some(s), Some(n)) if s.0 == Some(n.0) && s.1 == n.1 && n.1.comp == cid.0);
     let rect = if gpu {
         let Some(id) = app.viewer_shown.and_then(|s| s.0) else { return };
+        if !plain
+            && let Some(display) = app.display_gpu()
+            && let Some(rs) = &app.wgpu
+            && let Some((_, key, frame)) = &app.viewer_native
+            && let Some(shown) = app.viewer_bake.show_resident(rs, &display, frame, &pass, app.session.prefs.viewer_zoom_smooth())
+        {
+            painter.image(shown, comp_rect, uv, Color32::WHITE);
+            note_sample_source(ctx, SampleSource::Gpu(*key), region, Some(pass));
+            return;
+        }
         if plain || app.viewer_pixels().is_none() {
             if !plain {
                 ctx.request_repaint();

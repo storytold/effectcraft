@@ -171,7 +171,7 @@ impl StoredPaths {
 /// Resolve the footage paths stored in `p`, the project saved at `project`: followed paths are
 /// replaced by the file they resolve to, and an item with a path that is not followed is marked
 /// missing. Returns those items with the refused path and why.
-pub(crate) fn resolve_footage(p: &mut Project, project: Option<&str>) -> Vec<(ItemId, String, NotFollowed)> {
+pub fn resolve_footage(p: &mut Project, project: Option<&str>) -> Vec<(ItemId, String, NotFollowed)> {
     resolve_footage_of(p, |_| true, project)
 }
 

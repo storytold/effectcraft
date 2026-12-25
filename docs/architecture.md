@@ -46,11 +46,25 @@ cpal or muda. Everything in L0 to L4, the egui UI and the web app also build for
 | L4 | `host` | A fully wired `Session` (media, expressions, scripting, WebAssembly plug-ins, exporter) for the frontends |
 | L5 | `ui-egui` | The desktop interface: docking, panels, viewer, timeline, graph editor, dialogs, control channel |
 | L5 | `automation` | The MCP server, headless or bridged to the running app |
+| L6 | `linked-render` | Native composition provider. The default opens saved projects with confined media. A trusted desktop host can open an approved snapshot with installed effects, expressions, external media and audio. The host owns transport and device selection. |
 | L6 | apps `effectcraft`, `effectcraft-cli`, `effectcraft-web` | Desktop app; command-line tool (render, exec, get/set, MCP); the browser app (wasm32, [web.md](web.md)) |
 
 Allowed same-layer edges: `path → keyframe, raster`, `text → path`, `pdf → svg, text`, `effects → project, text, path, track`, `track → project` (the tracker options),
 `media / expr / export / gpu → render`, `export → media`, `lottie → format`, `host → engine, script`,
 `script → engine`.
+
+The desktop host binds approval to the chosen local path and the bytes returned by
+`catalog_snapshot` (up to 128 MiB). Only an explicit user decision can grant that access.
+The host verifies the same snapshot at selection and again when opening CPU and GPU sources.
+The renderer loads installed effects from EffectCraft’s profile once. Native [helpers](external-helpers.md)
+require the existing environment opt-in or an explicit local scan. The application stops them
+after its render workers exit. Opening a project never installs code or runs editor startup scripts.
+
+Use the shared GPU device first. Finished premultiplied linear frames stay in the caller’s
+storage buffer. The upload counters cover CPU-rendered inputs and mask coverage. If a
+device or pass is unavailable or fails, the host can use the same snapshot’s CPU renderer.
+It returns linear floats in host memory for a CPU consumer or a subsequent upload.
+Both paths report failed effect calls. The desktop audio source uses EffectCraft’s stereo mix.
 
 The frontend uses `craft-ui::docking` for atomic layout transactions and pointer drop targets,
 and `craft-ui::layout` for bounded split geometry and resize interactions. A small adapter
@@ -248,6 +262,72 @@ are dropped; running jobs finish into the cache. The frames share one memory bud
 the other big caches (Settings ▸ Memory & CPU); when it is full the memory accountant frees the
 least valuable data first, by cost to make again per byte and time since last use. The timeline's green bar counts cached frames
 of the current content and viewer settings.
+
+When a native worker needs a full-frame 8 bpc RAM preview with HDR set to Clip,
+`Gpu::render_preview` runs the viewer's premultiplied RGBA8 conversion on the GPU.
+It builds only the base texture level and copies the mapped rows into the cached pixels,
+skipping staging padding. This transfers four bytes per output pixel. Direct display
+keeps its texture and mip chain. Crops, higher bit depths, other HDR settings and
+deferred readbacks keep their existing paths. The desktop shares a device but keeps
+Auto timings for these previews separate from the session accelerator used for exports.
+
+The GPU trace counts this output under `readbackByReason.ramPreviewRgba8`, a subset
+of total image readback bytes. The `cache_bench` example reports both. To verify the
+result, run it with `--gpu --backend gpu --scale 1 --project <file> --verify-gpu-cache`.
+After timing, it requires one packed output per frame and compares every RAM image
+with the float GPU render converted on the CPU.
+
+Native preview workers sample the allocator between frames. The sample includes
+resident textures and one render. They reserve the unfilled upload allowance and
+additional render slots before growing the final texture cache. Its initial limit is
+1 GiB. With a known large discrete adapter, a default device cap and measured room,
+the viewer may use up to one eighth of device memory for base-level images. The
+allocator also sees mip levels, temporary textures and outstanding submissions.
+The preview extension never raises the default cap past three quarters of device
+memory. Explicit device caps still apply. Allocation failures reduce the cache
+and slow its recovery. Export suspension revokes the extension and stops new
+background preview work. Already running jobs can finish. If Auto sees the
+entire export budget in use during that handover, it keeps one GPU render
+active and checks again at up to two subsequent batch boundaries. Explicit
+export limits do not trigger probes.
+
+An idle fill can admit a third GPU worker after overlapping renders of the same
+series confirm headroom. Multiple viewers share process-wide render permits.
+On eviction, a native premultiplied RGBA8 viewer texture that took at least
+100 ms to produce may be saved asynchronously in RAM when disk caching is off.
+The copy requires measured spare device and host memory, with one outstanding
+copy per process and at most 64 MiB of staging. The original content key and
+file dependencies travel with the pixels. A late copy cannot replace a newer
+frame or restore a purged entry. A completed copy retires duplicate queued
+requests and signals local renders of the same picture to cancel.
+
+When idle caching would evict a texture in the same series, a native 8 bpc
+SDR GPU job can instead write a packed RAM preview. This costs one readback
+for that picture and keeps earlier textures available. Both the local and
+shared RAM budgets must have room for the active batch and its staging.
+Playback, urgent requests, side panes and exports never opt into that policy.
+The preview queue counts each admitted picture once, including promotions.
+Dragging the time ruler backwards hints at the preceding frames for the
+next paused prefetch pass. Normal playback keeps its forward order.
+
+In `cache_bench`, `GPU scheduling` reports byte budgets, device samples, active
+and peak render counts and asynchronous copy counters. `retained series` counts
+GPU-only and RAM entries for the final viewer series after playback. Completion
+counts include worker results subsequently evicted from the cache. Use
+`--gpu --play 8 --direct-gpu --res 1 --uncapped` for an unpaced viewer run.
+The headless playhead counter measures timeline position changes. A retained
+image, a new render and a visible monitor refresh are separate events.
+
+Use `--gpu --backend gpu --revisit --scale 1 --frames 24` to fill the cache
+and request the same range forwards, then backwards, without a clock or disk
+cache. Add `--direct-gpu` to exercise native textures. Each pass counts exact
+viewer hits by storage tier, first-lookup misses, completed worker results
+and image transfers. The reverse pass starts from the cache left by the loop.
+A pending copy can satisfy a miss without another render. This measures reuse
+at the viewer lookup, excluding display uploads and monitor refreshes.
+Use `--gpu --idle 8 --direct-gpu --res 1 --uncapped` to check the editor's
+own idle scheduler with the project work area and application memory caps.
+
 Resolution Auto renders the pixels the magnification needs, as in After Effects (Full above
 50 %, Half down to 33.3 %, Third down to 25 %, then Quarter). The Resolution is the comp's
 (`Comp::resolution`, saved with the project): setting it is no undo step (undo, redo and history

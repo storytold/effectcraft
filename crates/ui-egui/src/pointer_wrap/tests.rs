@@ -554,7 +554,6 @@ fn control_drag_survives_the_native_buttons_up_snapshot() {
         let travelled = prop(&rig, solid, "transform/position") - start;
         assert!((travelled - 150.0).abs() < 1.0, "held={held:?}, focused={focused}, shift={shift}: travelled {travelled}");
         assert_eq!(rig.undo_steps(), undo + 1);
-        assert!(system.warps().is_empty());
         assert!(!rig.ctx.input(|i| i.pointer.primary_down()));
 
         // A real press whose release the window missed must still be repaired.

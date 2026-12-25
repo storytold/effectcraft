@@ -97,7 +97,7 @@ pub fn probe_relink_file(path: &str, mut file: std::fs::File) -> Result<Footage>
             let (bytes, _) = crate::read_open_regular_file(hint, file).map_err(io)?;
             f.markers = crate::wav_markers::read(&bytes);
         } else {
-            apply_movie_header(&mut f, crate::stream::movie_header_file(file).as_deref());
+            apply_movie_header(&mut f, crate::stream::movie_header_file(&file).as_deref());
         }
         return Ok(f);
     }

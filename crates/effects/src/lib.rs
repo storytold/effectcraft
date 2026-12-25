@@ -600,6 +600,10 @@ pub struct LayerPixels {
 
 /// Services the renderer offers effects that look beyond their own pixels.
 pub trait EffectHost: Sync {
+    /// Optional per-render diagnostic. Unlike the UI's last-error registry,
+    /// a second invocation cannot clear an earlier failure in this frame.
+    fn plugin_failed(&self, _id: &str, _error: &str) {}
+
     /// A saved Object Matte cannot be used at this time, so the effect renders a live matte.
     fn note_object_matte_mismatch(&self) {}
 

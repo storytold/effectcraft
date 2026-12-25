@@ -149,6 +149,7 @@ pub(crate) fn run_chain(e: &mut Enc, chain: &[FxStep], buf: &Buf, levels: Option
         };
     }
     let img = e.download(&b.img)?;
+    crate::readback_stats::chain(chain.last().map(|step| step.spec.id), std::mem::size_of_val(img.data.as_slice()));
     Some(Buf { img, offset: b.offset, scale: b.scale })
 }
 
@@ -160,18 +161,24 @@ fn readback_buf(r: crate::deferred::Readback) -> Option<Buf> {
     Some(Buf { img, offset: r.offset, scale: r.scale })
 }
 
-/// An effect stack running on a GPU-resident image (adjustment layers): GPU chains stay on
-/// the device; CPU effects read the image back, run, and upload the result.
+/// Only one copy of the current result is needed between steps. Keep consecutive
+/// CPU effects together, including the fallback when a device kernel declines.
+enum FxImage {
+    Device(GBuf),
+    Host(Buf),
+}
+
+/// An effect stack starting and finishing on the device.
 pub(crate) struct GpuFx<'e, 'g> {
     e: &'e mut Enc<'g>,
-    b: Option<GBuf>,
+    b: Option<FxImage>,
     levels: Option<f32>,
     require_resident: bool,
 }
 
 impl<'e, 'g> GpuFx<'e, 'g> {
     pub fn new(e: &'e mut Enc<'g>, img: GpuImage, offset: [f64; 2], scale: f64, levels: Option<f32>) -> Self {
-        GpuFx { e, b: Some(GBuf { img, offset, scale }), levels, require_resident: false }
+        GpuFx { e, b: Some(FxImage::Device(GBuf { img, offset, scale })), levels, require_resident: false }
     }
 
     /// The caller can restart on its original CPU buffer if any step declines. Avoid
@@ -180,16 +187,24 @@ impl<'e, 'g> GpuFx<'e, 'g> {
         self.require_resident = true;
     }
 
+    /// Leave the last valid input intact until the whole device run succeeds.
+    /// A failed kernel can then fall back without downloading a speculative result.
+    fn device_input(&self) -> Option<GBuf> {
+        Some(match self.b.as_ref()? {
+            FxImage::Device(b) => GBuf { img: b.img.clone(), offset: b.offset, scale: b.scale },
+            FxImage::Host(b) => GBuf { img: self.e.g.upload_image(&b.img)?, offset: b.offset, scale: b.scale },
+        })
+    }
+
     /// The result: (image, offset, scale); `None` when a step failed.
     pub fn finish(self) -> Option<(GpuImage, [f64; 2], f64)> {
-        self.b.map(|b| (b.img, b.offset, b.scale))
+        self.device_input().map(|b| (b.img, b.offset, b.scale))
     }
 }
 
 impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
     fn gpu(&mut self, steps: &[FxStep]) -> bool {
-        let Some(b) = &self.b else { return false };
-        let mut cur = GBuf { img: b.img.clone(), offset: b.offset, scale: b.scale };
+        let Some(mut cur) = self.device_input() else { return false };
         self.e.take_missing();
         for step in steps {
             let run = |e: &mut Enc| apply(e, step.spec.id, &step.ctx, cur);
@@ -205,7 +220,7 @@ impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
                 cur.img = ops::quantize(self.e, &cur.img, l);
             }
         }
-        self.b = Some(cur);
+        self.b = Some(FxImage::Device(cur));
         true
     }
 
@@ -215,24 +230,56 @@ impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
             // Leave b empty so finish() declines the whole speculative stack.
             return;
         }
-        let Some(img) = self.e.download(&b.img) else { return };
-        let out = f(Buf { img, offset: b.offset, scale: b.scale });
-        self.b = self.e.g.upload_image(&out.img).map(|img| GBuf { img, offset: out.offset, scale: out.scale });
+        let input = match b {
+            FxImage::Host(buf) => buf,
+            FxImage::Device(b) => {
+                let Some(img) = self.e.download(&b.img) else { return };
+                crate::readback_stats::CPU_STEP.add(std::mem::size_of_val(img.data.as_slice()));
+                Buf { img, offset: b.offset, scale: b.scale }
+            }
+        };
+        let out = f(input);
+        if self.e.g.fits(out.img.width, out.img.height) {
+            self.b = Some(FxImage::Host(out));
+        }
     }
 
     /// GBuf::cover, like `pad`: a bigger texture with the old one copied into place, no
     /// readback. Decline the stack if the device cannot cover all required pixels.
     fn cover(&mut self, size: [f64; 2]) {
-        let Some(mut b) = self.b.take() else { return };
-        if b.cover(self.e, size).is_some() {
-            self.b = Some(b);
+        match &mut self.b {
+            Some(FxImage::Host(b)) => {
+                if let Some((_, _, w, h)) = effectcraft_effects::cover_plan(b.offset, b.scale, size, b.img.width, b.img.height)
+                    && !self.e.g.fits(w, h)
+                {
+                    self.b = None;
+                    return;
+                }
+                b.cover(size);
+            }
+            Some(FxImage::Device(b)) => {
+                if b.cover(self.e, size).is_none() {
+                    self.b = None;
+                }
+            }
+            None => {}
         }
     }
 
     /// [`effectcraft_effects::Buf::align`] on the device: a texture grown left/top, the old one
     /// copied in. Decline when the device cannot maintain the required phase.
     fn align(&mut self, size: [f64; 2]) {
-        let Some(b) = self.b.take() else { return };
+        if let Some(FxImage::Host(b)) = &mut self.b {
+            if let Some((l, t)) = effectcraft_effects::align_plan(b.offset, b.scale, size, b.img.width, b.img.height) {
+                if !self.e.g.fits(b.img.width + l, b.img.height + t) {
+                    self.b = None;
+                    return;
+                }
+                b.grow_left_top(l, t);
+            }
+            return;
+        }
+        let Some(FxImage::Device(b)) = self.b.take() else { return };
         let out = match effectcraft_effects::align_plan(b.offset, b.scale, size, b.img.width, b.img.height) {
             Some((l, t)) if self.e.g.fits(b.img.width + l, b.img.height + t) => {
                 let img = self.e.image(b.img.width + l, b.img.height + t);
@@ -242,7 +289,7 @@ impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
             Some(_) => return,
             None => b,
         };
-        self.b = Some(out);
+        self.b = Some(FxImage::Device(out));
     }
 }
 
@@ -568,6 +615,21 @@ pub(crate) fn op(code: u32) -> Params {
     p
 }
 
+pub(crate) fn brightness_contrast(brightness: f32, contrast: f32, legacy: bool) -> (u32, [f32; 4]) {
+    let br = brightness / 100.0;
+    let ct = contrast / 100.0;
+    let k = if ct >= 0.0 { 1.0 / (1.0 - ct * 0.99) } else { 1.0 + ct };
+    // Mode: 0 = identity, 1 = legacy linear, 2 = tone curves (see `bc_modern`).
+    let mode = if br == 0.0 && ct == 0.0 {
+        0
+    } else if legacy {
+        1
+    } else {
+        2
+    };
+    (mode, [br, k, ct, 0.0])
+}
+
 fn pointwise(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let f = |k: &str| ctx.params.f(k);
     let mut p = Params::default();
@@ -579,20 +641,9 @@ fn pointwise(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
             p.f[2][0] = f("amount") as f32 / 100.0;
         }
         "ec.color.brightnesscontrast" => {
-            let br = f("brightness") as f32 / 100.0;
-            let ct = f("contrast") as f32 / 100.0;
-            let k = if ct >= 0.0 { 1.0 / (1.0 - ct * 0.99) } else { 1.0 + ct };
-            let legacy = ctx.params.b("useLegacy");
-            // Mode: 0 = identity, 1 = legacy linear, 2 = tone curves (see `bc_modern`).
-            let mode = if br == 0.0 && ct == 0.0 {
-                0
-            } else if legacy {
-                1
-            } else {
-                2
-            };
+            let (mode, settings) = brightness_contrast(f("brightness") as f32, f("contrast") as f32, ctx.params.b("useLegacy"));
             p.u[0] = [2, mode, 0, 0];
-            p.f[0] = [br, k, ct, 0.0];
+            p.f[0] = settings;
         }
         "ec.color.huesaturation" => {
             // Colour ranges (Channel Control) render on the CPU.

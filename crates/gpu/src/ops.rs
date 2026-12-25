@@ -3,7 +3,7 @@
 
 use effectcraft_color::{BlendMode, Conversion};
 use effectcraft_geom::{Mat3, Rect, vec2};
-use effectcraft_project::MatteKind;
+use effectcraft_project::{HdrMode, MatteKind};
 use effectcraft_raster::Sampling;
 
 use crate::context::{Enc, GpuImage, Params};
@@ -198,8 +198,22 @@ pub(crate) fn curve_id(s: Option<effectcraft_color::ColorSpace>) -> u32 {
 
 /// Colour conversion on straight colour (`render::color::convert`).
 pub fn convert(e: &mut Enc, img: &GpuImage, c: &Conversion) -> GpuImage {
+    convert_output(e, img, c, HdrMode::Clip, None)
+}
+
+/// Decode and change primaries before mapping highlights in linear light. Encode and
+/// quantise the result in the same pass, without a second full-frame intermediate.
+pub(crate) fn convert_output(e: &mut Enc, img: &GpuImage, c: &Conversion, hdr: HdrMode, levels: Option<f32>) -> GpuImage {
+    let mode = match hdr {
+        HdrMode::Clip => 0,
+        HdrMode::Compand => 1,
+        HdrMode::ToneMap => 2,
+    };
     let mut p = Params::default();
-    p.u[0] = [curve_id(c.decode), c.matrix.is_some() as u32, curve_id(c.encode), c.hlg_ootf.is_some() as u32];
+    p.u[0] = [curve_id(c.decode), c.matrix.is_some() as u32, curve_id(c.encode), mode];
+    if let Some(l) = levels {
+        p.f[3] = [l, 1.0 / l, 0.0, 0.0];
+    }
     if let Some(m) = c.matrix {
         for i in 0..3 {
             p.f[i] = [m[i][0], m[i][1], m[i][2], 0.0];
@@ -207,9 +221,11 @@ pub fn convert(e: &mut Enc, img: &GpuImage, c: &Conversion) -> GpuImage {
     }
     if let Some(ootf) = &c.hlg_ootf {
         let [r, g, b] = ootf.weights();
-        p.f[3] = [r, g, b, ootf.exponent()];
+        p.u[1][0] = 1;
+        p.f[4] = [r, g, b, ootf.exponent()];
     }
-    let out = e.scratch(img.width, img.height);
+    let mut out = e.scratch(img.width, img.height);
     e.pixels("convert", &p, img, None, &out, None);
+    out.levels = levels;
     out
 }

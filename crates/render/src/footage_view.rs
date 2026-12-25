@@ -40,6 +40,7 @@ impl FootageView {
             comment: String::new(),
             parent: None,
             kind: ItemKind::Footage(f.clone()),
+            linked_input: false,
             proxy: None,
         };
         project.items.insert(item, footage);

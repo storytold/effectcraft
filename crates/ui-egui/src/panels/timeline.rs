@@ -3339,6 +3339,14 @@ fn ruler_ticks(app: &mut EffectcraftApp, g: &Tl) {
     }
 }
 
+/// Only a drag that actually crossed a frame backwards changes paused prefetch.
+/// A seek, the initial click and a looping clock leave no hint for the next tick.
+pub(crate) fn scrubbing_backwards(ctx: &egui::Context, cid: ItemId, frame: i64) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<(ItemId, i64, u64)>(egui::Id::unique("tl-reverse-scrub")))
+        .is_some_and(|(comp, at, seen)| comp == cid && at == frame && pass.saturating_sub(seen) <= 1)
+}
+
 /// Scrubbing in the ruler: the current time follows the pointer.
 fn ruler_scrub(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Tl) {
     let graph_x0 = g.graph_x0;
@@ -3382,8 +3390,14 @@ fn ruler_scrub(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Tl) {
             secs = snap_time(&cands, secs, 8.0 / pps.max(1e-6));
         }
         let tt = Tick::from_seconds_f64(secs);
+        let previous = comp.frame_rate.frame_at(app.session.time());
         app.session.set_time(tt);
         app.stop();
+        let current = comp.frame_rate.frame_at(app.session.time());
+        if rresp.dragged() && !rresp.drag_started() && current < previous {
+            let pass = ui.ctx().cumulative_pass_nr();
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("tl-reverse-scrub"), (g.cid, current, pass)));
+        }
         // Dragged past either edge of the ruler (over the layer outline, say), the view scrolls so
         // the current time indicator stays in sight (After Effects).
         if app.ui.timeline.pps.is_some() {
