@@ -94,6 +94,45 @@ fn playback_follows_the_shortcut_options() {
     assert_eq!(h.state().playback.shortcut, PreviewShortcut::ShiftSpacebar);
 }
 
+/// What is drawn over each view's picture: the widths of the frames, as parts of the picture's outline, and the number of lines.
+fn drawn_over_the_views(h: &Harness<'_, EffectcraftApp>) -> [(Vec<f32>, usize); 2] {
+    [0, 3].map(|pane| {
+        let [x, y, w, height] = h.state().auto.find(&format!("viewer.pane.{pane}")).unwrap().rect;
+        let pane = egui::Rect::from_min_size(pos2(x, y), egui::vec2(w, height));
+        let shapes = h.output().shapes.iter().map(|s| &s.shape).filter(|s| pane.contains_rect(s.visual_bounding_rect()));
+        let (mut frames, mut lines) = (vec![], 0);
+        for shape in shapes {
+            match shape {
+                egui::Shape::Rect(r) if r.fill == egui::Color32::TRANSPARENT => frames.push(r.rect.width()),
+                egui::Shape::LineSegment { .. } => lines += 1,
+                _ => {}
+            }
+        }
+        let outline = frames.iter().copied().fold(0.0, f32::max);
+        (frames.iter().map(|w| (w / outline * 100.0).round()).collect(), lines)
+    })
+}
+
+#[test]
+fn a_preview_shows_the_overlays_in_every_view_or_in_none() {
+    let mut h = harness();
+    let app = h.state_mut();
+    app.session.execute("view.layout", json!({"views": 2})).unwrap();
+    app.session.state.share_view_options = true;
+    (app.session.prefs.grids.action_safe, app.session.prefs.grids.title_safe) = (6.0, 30.0);
+    (app.ui.viewer.safe_margins, app.ui.viewer.proportional_grid) = (true, true);
+    h.run_steps(3);
+    // Title/Action Safe as large as the settings say and its cross, in the active view the proportional grid too.
+    let safe = vec![100.0, 94.0, 70.0];
+    for (include, shown) in [(true, [(safe.clone(), 2), (safe, 8)]), (false, [(vec![100.0], 0), (vec![100.0], 0)])] {
+        set(&mut h, json!({"includeOverlays": include}));
+        invoke(&mut h, "playback.toggle", json!({}));
+        h.step();
+        assert_eq!(drawn_over_the_views(&h), shown, "overlays: {include}");
+        invoke(&mut h, "playback.stop", json!({}));
+    }
+}
+
 #[test]
 fn cache_before_playback_waits_then_plays_cached() {
     let mut h = harness();

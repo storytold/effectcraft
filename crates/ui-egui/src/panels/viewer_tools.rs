@@ -330,10 +330,27 @@ pub(crate) fn guide_at(app: &EffectcraftApp, comp: &Comp, map: &ViewerMap, pos: 
     })
 }
 
+/// Title/Action Safe (Grid and guide options): a frame for each, as large as Settings ▸ Grids & Guides
+/// says, and a cross in the centre of the picture at `comp_rect`.
+pub(crate) fn safe_zones(app: &EffectcraftApp, painter: &egui::Painter, comp_rect: Rect) {
+    if !app.ui.viewer.safe_margins || !app.overlays_visible() {
+        return;
+    }
+    let g = &app.session.prefs.grids;
+    let (act, title) = (1.0 - g.action_safe as f32 / 100.0, 1.0 - g.title_safe as f32 / 100.0);
+    for (k, a) in [(act, 120u8), (title, 160)] {
+        let r = Rect::from_center_size(comp_rect.center(), comp_rect.size() * k);
+        painter.rect_stroke(r, 0.0, Stroke::new(1.0, Color32::from_white_alpha(a)), StrokeKind::Middle);
+    }
+    let c = comp_rect.center();
+    painter.line_segment([c - vec2(10.0, 0.0), c + vec2(10.0, 0.0)], Stroke::new(1.0, Color32::from_white_alpha(140)));
+    painter.line_segment([c - vec2(0.0, 10.0), c + vec2(0.0, 10.0)], Stroke::new(1.0, Color32::from_white_alpha(140)));
+}
+
 /// Proportional grid (Grid and guide options ▸ Proportional Grid): Settings ▸ Grids & Guides
 /// horizontal × vertical cells over the comp.
 pub(crate) fn proportional_grid(app: &EffectcraftApp, painter: &egui::Painter, comp_rect: Rect) {
-    if !app.ui.viewer.proportional_grid {
+    if !app.ui.viewer.proportional_grid || !app.overlays_visible() {
         return;
     }
     let g = &app.session.prefs.grids;
