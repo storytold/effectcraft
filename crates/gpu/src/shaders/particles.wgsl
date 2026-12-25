@@ -9,7 +9,7 @@ struct PSim {
     u: vec4<u32>,
     // Animation, flat, seed, particles in `prev`.
     u2: vec4<u32>,
-    // Engine: f[0] = (life, speed, extra, cone), f[1] = radius, f[3] = gravity,
+    // Engine: f[0] = (life, speed, extra, cone), f[1] = (radius, inherit velocity), f[3] = gravity,
     // f[4] = axis, f[5] = (damp, dt).
     // Cannon: f[0] = (barrel angle, barrel radius, dir spread, vel), f[1] = (vel spread,
     // grav spread, dt), f[2] = (gravity.x, gravity.y), f[3] = bounds.
@@ -114,7 +114,12 @@ fn ps_spawn_engine(id: u32, birth: u32) -> Part {
         default: {}
     }
     let sp = S.f[0].y * (0.5 + 0.5 * ps_h(id, 9u));
-    var v = dir * sp;
+    // The producer's velocity over the step before the birth.
+    var before = producer;
+    if (birth > 0u) {
+        before = producers[birth - 1u].xyz;
+    }
+    var v = dir * sp + (producer - before) / S.f[5].y * S.f[1].w;
     if (flat) {
         v.z = 0.0;
     }
