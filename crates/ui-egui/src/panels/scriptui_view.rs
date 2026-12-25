@@ -24,6 +24,7 @@ enum Act {
     /// A live update (each keystroke / slider step): fires onChanging.
     Changing(u32, u32, Value),
     Close(u32),
+    Deactivate(u32),
     /// A mouse event (`scriptui.mouse` parameters without window and widget).
     Mouse(u32, u32, Value),
     /// A docked panel's new size (`scriptui.resize`).
@@ -151,8 +152,8 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
         WidgetKind::EditText => {
             // The text being typed lives here until the field loses focus (then onChange).
             let mut buf: String = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_else(|| w.text.clone());
-            let focused = ui.memory(|m| m.has_focus(id));
-            if !focused {
+            // Keep the edit buffer on the frame that commits it.
+            if !ui.memory(|m| m.has_focus(id) || m.had_focus_last_frame(id)) {
                 buf = w.text.clone();
             }
             let te = if w.multiline { egui::TextEdit::multiline(&mut buf) } else { egui::TextEdit::singleline(&mut buf) };
@@ -523,6 +524,7 @@ fn perform(app: &mut EffectcraftApp, ctx: &egui::Context, acts: Vec<Act>) {
             Act::Set(w, id, v) => ("scriptui.set", json!({"window": w, "widget": id, "value": v})),
             Act::Changing(w, id, v) => ("scriptui.set", json!({"window": w, "widget": id, "value": v, "changing": true})),
             Act::Close(w) => ("scriptui.close", json!({"window": w})),
+            Act::Deactivate(w) => ("scriptui.deactivate", json!({"window": w})),
             Act::Resize(w, [x, y]) => ("scriptui.resize", json!({"window": w, "size": [x, y]})),
             Act::Mouse(w, id, mut v) => {
                 if let Some(o) = v.as_object_mut() {
@@ -672,20 +674,24 @@ pub fn show_windows(app: &mut EffectcraftApp, ctx: &egui::Context) {
     let mut acts = vec![];
     let screen = ctx.content_rect();
     let blocked = windows.iter().any(|w| w.modal);
-    if blocked {
+    let backdrop_clicked = if blocked {
         // A modal dialog blocks the app behind it, as in After Effects.
         let r = egui::Area::new(egui::Id::unique("scriptui-modal-block")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
-            ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
+            let (_, backdrop) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
             ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(90));
+            backdrop.clicked()
         });
-        let _ = r;
-    }
+        r.inner
+    } else {
+        false
+    };
+    let window_id = |id| egui::Id::unique(("scriptui-window", id));
     for w in &windows {
         let size = vec2(w.root.bounds[2] as f32, w.root.bounds[3] as f32);
         let mut open = true;
         let order = if w.modal { egui::Order::Foreground } else { egui::Order::Middle };
         let resp = egui::Window::new(if w.title.is_empty() { &w.script } else { &w.title })
-            .id(egui::Id::unique(("scriptui-window", w.id)))
+            .id(window_id(w.id))
             .order(order)
             .collapsible(false)
             .resizable(false)
@@ -703,6 +709,21 @@ pub fn show_windows(app: &mut EffectcraftApp, ctx: &egui::Context) {
         }
         if !open {
             acts.push(Act::Close(w.id));
+        }
+    }
+    if backdrop_clicked {
+        // egui orders layers back to front. A raised dialog may be older than its siblings.
+        let front = ctx.memory(|m| {
+            m.layer_ids()
+                .filter(|layer| layer.order == egui::Order::Foreground)
+                .filter_map(|layer| windows.iter().find(|w| w.modal && window_id(w.id) == layer.id))
+                .last()
+        });
+        // Let field commits run before the handler reads the form or closes the window.
+        if let Some(dialog) = front
+            && dialog.root.handlers.iter().any(|h| h == "onDeactivate")
+        {
+            acts.push(Act::Deactivate(dialog.id));
         }
     }
     perform(app, ctx, acts);

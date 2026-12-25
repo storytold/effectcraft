@@ -105,7 +105,9 @@ ScriptUIGraphics. Mouse events (`addEventListener("mousedown" | "mouseup" | "mou
 "mouseover" | "mouseout" | "click", handler, capture?)`) reach the control under the pointer and
 its containers (capture, target, bubble; `stopPropagation()`), with a MouseEvent carrying
 `clientX`/`clientY` relative to the target, `button`, `detail` (click count) and the modifier
-keys. Agents use a panel like a user: `scriptui.list`, `scriptui.get` (its controls),
+keys. Clicking the dimmed area outside a modal dialog calls its `onDeactivate` handler
+(`scriptui.deactivate`). The dialog stays open unless the script closes it.
+Agents use a panel like a user: `scriptui.list`, `scriptui.get` (its controls),
 `scriptui.click`, `scriptui.set`, `scriptui.mouse` and `scriptui.close`; every control has the automation id
 `scriptui.<window>.<control id or name>`. The bundled sample `Layer Tools.jsx`
 (`crates/engine/scripts/ScriptUI Panels/`) and the Ease Presets extension below are longer

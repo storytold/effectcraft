@@ -908,6 +908,10 @@ function __uiDispatch(winId, id, kind, valueJson) {
   var w = __uiWin(winId);
   if (!w) return;
   var v = valueJson === undefined || valueJson === "" ? null : JSON.parse(valueJson);
+  if (kind === "deactivate") {
+    w.__fire("onDeactivate");
+    return;
+  }
   if (kind === "close") {
     w.close(v === null ? 2 : v);
     return;

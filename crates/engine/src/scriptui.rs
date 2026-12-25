@@ -425,7 +425,7 @@ pub struct ScriptWindow {
 pub struct ScriptUiEvent {
     pub window: u32,
     pub widget: u32,
-    /// `click`, `change`, `changing`, `close`, or a mouse event ([`MOUSE_EVENTS`]).
+    /// `click`, `change`, `changing`, `deactivate`, `close`, or a mouse event ([`MOUSE_EVENTS`]).
     pub kind: String,
     /// The new value: text, number, bool, or selected index(es); for `close`, the result; for
     /// mouse events (and a mouse `click`), the pointer: `{x, y, button, detail, screenX, screenY,
@@ -966,6 +966,12 @@ pub(crate) fn file_dialog(s: &mut Session, p: &Value) -> Result<Value> {
     // The scripting engine takes the dialog off the list when its script has the answer.
     let value = json!({"id": asked.id, "host": asked.host, "paths": paths});
     dispatch(s, ScriptUiEvent { window: 0, widget: 0, kind: FILE_DIALOG_EVENT.into(), value })
+}
+
+/// Notify a window without closing it. Only the script decides whether to call close().
+pub(crate) fn deactivate(s: &mut Session, p: &Value) -> Result<Value> {
+    let window = window_p(s, p, "scriptui.deactivate")?;
+    dispatch(s, ScriptUiEvent { window, widget: 0, kind: "deactivate".into(), value: Value::Null })
 }
 
 /// `scriptui.close`: close a window (a dialog's `show()` returns `result`, default 2 = Cancel).
