@@ -270,20 +270,6 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-// Workers report in order. A repeated index updates the same segment, including
-// when the frontend retained its reply after the first poll.
-fn update_output<T>(outputs: &mut Vec<T>, index: usize, value: T) {
-    // The first update can be NotRun (cancelled before Started).
-    if index == 0 {
-        outputs.clear();
-    }
-    if index == outputs.len() {
-        outputs.push(value);
-    } else if let Some(slot) = outputs.get_mut(index) {
-        *slot = value;
-    }
-}
-
 // A worker may be terminated or panic before it reports its active output.
 fn interrupted(status: &RenderStatus) -> Option<OutputState> {
     match status {
@@ -355,19 +341,18 @@ impl JobShared {
                     item.insert("started".into(), json!(unix));
                     item.insert("render_time".into(), Value::Null);
                     item.remove("last_timing");
-                    item.remove("last_outputs");
                 }
                 ItemUpdate::Output { index, outcome, .. } => {
-                    if let Some(outputs) = item.entry("last_outputs").or_insert_with(|| json!([])).as_array_mut() {
-                        update_output(outputs, *index, json!(outcome));
+                    if let Some(slot) = item.get_mut("last_outputs").and_then(|v| v.get_mut(*index)) {
+                        *slot = json!(outcome);
                     }
                 }
                 ItemUpdate::Finished { status, seconds, output, timing, .. } => {
-                    if let Some(last) = item.get_mut("last_outputs").and_then(Value::as_array_mut).and_then(|v| v.last_mut())
-                        && matches!(last["state"].as_str(), Some("Rendering" | "Paused"))
-                        && let Some(state) = interrupted(status)
+                    if let Some(state) = interrupted(status)
+                        && let Some(outputs) = item.get_mut("last_outputs").and_then(Value::as_array_mut)
+                        && let Some(active) = outputs.iter_mut().find(|o| matches!(o["state"].as_str(), Some("Rendering" | "Paused")))
                     {
-                        last["state"] = json!(state);
+                        active["state"] = json!(state);
                     }
                     // Each finish reports its own run: an item stopped before it started has no timing
                     match timing {
@@ -588,15 +573,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
     let _run_end = RunEnd(w.accel.as_deref());
     for (k, modules) in w.items.iter().enumerate() {
         let Some(PlannedOutput { item, path: output, .. }) = modules.first() else { continue };
-        let skipped = |start| {
-            lock(&shared.updates).extend(modules.iter().enumerate().skip(start).map(|(index, planned)| ItemUpdate::Output {
-                id: item.id,
-                index,
-                outcome: planned.outcome(&w.project, OutputState::NotRun),
-            }));
-        };
         if shared.cancel.load(Ordering::Relaxed) {
-            skipped(0);
             lock(&shared.updates).push(ItemUpdate::Finished { id: item.id, status: RenderStatus::UserStopped, seconds: 0.0, output: None, timing: None });
             continue;
         }
@@ -616,7 +593,6 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
             s.output_elapsed = 0.0;
             s.remaining = None;
         }
-        notify(shared);
         // Every output module encodes the same frames (Composition ▸ Add Output Module); the
         // first module's file is the item's output.
         let mut r: Result<ExportResult, String> = Err("no output module".into());
@@ -625,7 +601,6 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
         let mut completed_output_frames = 0u64;
         for (mi, planned) in modules.iter().enumerate() {
             if shared.cancel.load(Ordering::Relaxed) {
-                skipped(mi);
                 r = Err(CANCELLED.into());
                 break;
             }
@@ -637,19 +612,18 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
             let name = w.project.item(mitem.comp).map(|i| i.name.clone()).unwrap_or_default();
             let index = w.project.render_queue.iter().position(|i| i.id == mitem.id).map_or(0, |i| i + 1);
             if mi != 0 {
-                {
-                    let mut s = lock(&shared.state);
-                    s.output = Some(path.clone());
-                    s.completed_output_frames = completed_output_frames;
-                    s.done = 0;
-                    s.total = 0;
-                    s.elapsed = t0.elapsed().as_secs_f64();
-                    s.item_elapsed = t1.elapsed().as_secs_f64();
-                    s.output_elapsed = 0.0;
-                    s.remaining = None;
-                }
-                notify(shared);
+                let mut s = lock(&shared.state);
+                s.output = Some(path.clone());
+                s.completed_output_frames = completed_output_frames;
+                s.done = 0;
+                s.total = 0;
+                s.elapsed = t0.elapsed().as_secs_f64();
+                s.item_elapsed = t1.elapsed().as_secs_f64();
+                s.output_elapsed = 0.0;
+                s.remaining = None;
             }
+            // Send the active segment even if the exporter never calls progress.
+            notify(shared);
             let job = ExportJob {
                 strict_footage: w.strict_footage,
                 stop: Some(&shared.cancel),
@@ -711,7 +685,6 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                     }
                 }
                 Err(e) => {
-                    skipped(mi + 1);
                     r = Err(e);
                     break;
                 }
@@ -1140,6 +1113,9 @@ impl Session {
             });
         }
         let ids: Vec<u64> = items.iter().filter_map(|m| m.first().map(|o| o.item.id)).collect();
+        // Keep the complete plan in the owning session, including outputs a
+        // killed worker never gets to report. Install only after dispatch succeeds.
+        let planned = items.iter().map(|modules| modules.iter().map(|o| o.outcome(&self.project, OutputState::NotRun)).collect::<Vec<_>>()).collect::<Vec<_>>();
         if let Some(off) = offload {
             let id = crate::offload::next_id();
             let inbox = Arc::new(crate::offload::Inbox::default());
@@ -1154,7 +1130,7 @@ impl Session {
             let shared = Arc::new(JobShared::default());
             lock(&shared.state).items_total = ids.len();
             self.render_job = Some(RenderJob { shared, thread: None, remote: Some(crate::offload::RemoteRender { id, inbox, ids: ids.clone() }) });
-            self.poll_render();
+            self.install_output_plan(&ids, planned);
             return Ok(ids);
         }
         let work = Work {
@@ -1202,8 +1178,28 @@ impl Session {
                 .map_err(|e| e.to_string())?;
             self.render_job = Some(RenderJob { shared, thread: Some(thread), remote: None });
         }
-        self.poll_render();
+        self.install_output_plan(&ids, planned);
         Ok(ids)
+    }
+
+    fn install_output_plan(&mut self, ids: &[u64], planned: Vec<Vec<OutputOutcome>>) {
+        // Both lists are in queue order. Refused items have already left Queued.
+        self.edit_without_undo(|p| {
+            let mut plans = ids.iter().zip(planned).peekable();
+            for item in &mut p.render_queue {
+                if item.is_queued()
+                    && let Some((_, outputs)) = plans.next_if(|(id, _)| **id == item.id)
+                {
+                    item.last_outputs = outputs;
+                    item.started = None;
+                    item.render_time = None;
+                    item.last_timing = None;
+                }
+            }
+        });
+        if !self.poll_render() {
+            self.bump();
+        }
     }
 
     /// Stop the running render (the current item becomes "User Stopped").
@@ -1278,21 +1274,21 @@ impl Session {
                                 i.started = Some(*unix);
                                 i.render_time = None;
                                 i.last_timing = None;
-                                i.last_outputs.clear();
                             }
                         }
                         ItemUpdate::Output { id, index, outcome } => {
-                            if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == *id) {
-                                update_output(&mut i.last_outputs, *index, outcome.clone());
+                            if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == *id)
+                                && let Some(slot) = i.last_outputs.get_mut(*index)
+                            {
+                                *slot = outcome.clone();
                             }
                         }
                         ItemUpdate::Finished { id, status, seconds, output, timing } => {
                             if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == *id) {
-                                if let Some(last) = i.last_outputs.last_mut()
-                                    && matches!(last.state, OutputState::Rendering | OutputState::Paused)
-                                    && let Some(state) = interrupted(status)
+                                if let Some(state) = interrupted(status)
+                                    && let Some(active) = i.last_outputs.iter_mut().find(|o| matches!(o.state, OutputState::Rendering | OutputState::Paused))
                                 {
-                                    last.state = state;
+                                    active.state = state;
                                 }
                                 i.status = status.clone();
                                 // A rendered item is done: untick Render so the next Render does not take it again.
