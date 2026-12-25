@@ -4,12 +4,12 @@
 
 use effectcraft_engine::Session;
 use effectcraft_engine::color::Label;
-use effectcraft_engine::commands::key_comp_time;
+use effectcraft_engine::commands::{key_comp_time, time};
 use effectcraft_keyframe::{Interp, Kerning, TextDoc, Value as KV};
 use effectcraft_project::ae_order::{self, AeChild};
-use effectcraft_project::{Comp, GroupKind, ItemId, ItemKind, Layer, LayerId, LayerSource, Node, ParamUi, PropGroup};
+use effectcraft_project::{Comp, GroupKind, ItemId, ItemKind, Layer, LayerId, LayerSource, Node, ParamUi, PropGroup, TimeDisplayStyle};
 use effectcraft_render::EvalCtx;
-use effectcraft_time::Tick;
+use effectcraft_time::{FrameRate, Tick};
 use serde_json::{Value as J, json};
 
 use crate::matchnames;
@@ -55,6 +55,8 @@ pub fn query(s: &mut Session, kind: &str, a: &J) -> R {
             Ok(effectcraft_engine::command_specs().get(i.wrapping_sub(1)).map(|c| json!(c.id)).unwrap_or(J::Null))
         }
         "exprError" => expr_error(s, a),
+        "timeText" => time_text(s, a),
+        "timeFromText" => time_from_text(s, a),
         "labels" => Ok(json!(Label::ALL.iter().map(|l| l.name()).collect::<Vec<_>>())),
         "effects" => Ok(json!(
             effectcraft_engine::effects::all()
@@ -64,6 +66,43 @@ pub fn query(s: &mut Session, kind: &str, a: &J) -> R {
         )),
         _ => Err(format!("unknown query `{kind}`")),
     }
+}
+
+/// A comp with only a frame rate, for the engine's time display functions.
+fn comp_at_rate(a: &J) -> Result<Comp, String> {
+    let rate = f(a, "rate").filter(|r| (1.0..=999.0).contains(r)).ok_or("frameRate must be from 1 to 999")?;
+    Ok(Comp::new(1, 1, FrameRate::from_f64(rate), Tick::ZERO))
+}
+
+fn time_text(s: &Session, a: &J) -> R {
+    let comp = comp_at_rate(a)?;
+    let t = Tick::from_seconds_f64(f(a, "time").ok_or("time must be a number")?);
+    // Seconds are not exact for a very long time: it can arrive a few ticks before its own frame.
+    let near = comp.frame_rate.snap_nearest(t);
+    let t = if near.0.abs_diff(t.0) <= t.0.unsigned_abs() >> 51 && (Tick::MIN..=Tick::MAX).contains(&near) { near } else { t };
+    Ok(json!(if a["duration"] == true { time::display_duration(s, &comp, t) } else { time::display_time(s, &comp, t) }))
+}
+
+fn time_from_text(s: &Session, a: &J) -> R {
+    let comp = comp_at_rate(a)?;
+    let text = a["text"].as_str().unwrap_or_default().trim();
+    // Typed in the Timeline, a sign means a step from the current time. Here it belongs to the time.
+    let (sign, text) = text.strip_prefix('-').map_or((1, text.strip_prefix('+').unwrap_or(text)), |t| (-1, t));
+    if text.trim_start().starts_with(['+', '-']) {
+        return Err("a time has at most one sign".into());
+    }
+    let settings = &s.project.settings;
+    let start = if settings.time_display == TimeDisplayStyle::Timecode { 0 } else { settings.frame_start };
+    // A plain frame count can have more digits than the timecode parser takes.
+    let count = (settings.time_display == TimeDisplayStyle::Frames).then(|| text.trim().parse::<i64>().ok()).flatten();
+    let shown = sign * count.map_or_else(|| time::parse_display_time(s, &comp, text, 0).map(|n| n.saturating_add(start)), Ok)?;
+    // Start Numbering Frames At does not move a duration.
+    let frame = if a["duration"] == true { shown } else { shown.saturating_sub(start) };
+    let t = comp.frame_rate.tick_of(frame);
+    if !(Tick::MIN..=Tick::MAX).contains(&t) {
+        return Err("time too large".into());
+    }
+    Ok(json!(t.seconds()))
 }
 
 fn project(s: &Session) -> J {

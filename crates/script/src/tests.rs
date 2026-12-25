@@ -25,6 +25,7 @@ mod render_wait;
 mod services;
 mod startup;
 mod tasks;
+mod time_format;
 mod ui;
 mod ui_more;
 mod ui_mouse;

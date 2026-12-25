@@ -141,6 +141,15 @@ function confirm(s) { __print(__str(s)); return true; }
 function prompt(msg, def) { __print(__str(msg)); return def === undefined ? "" : def; }
 function clearOutput() {}
 
+// Times as the project shows them (Project Settings > Time Display Style). Assigned, not
+// declared, so a script can still have its own `const` of these names.
+__ecGlobal.timeToCurrentFormat = function (time, frameRate, isDuration) {
+  return __get("timeText", { time: __num(time, "time"), rate: __num(frameRate, "frameRate"), duration: !!isDuration });
+};
+__ecGlobal.currentFormatToTime = function (formattedTime, frameRate, isDuration) {
+  return __get("timeFromText", { text: String(formattedTime), rate: __num(frameRate, "frameRate"), duration: !!isDuration });
+};
+
 var $ = {
   writeln: function () { __print(Array.prototype.slice.call(arguments).map(__str).join("")); },
   write: function () { __print(Array.prototype.slice.call(arguments).map(__str).join("")); },
