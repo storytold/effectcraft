@@ -44,8 +44,7 @@ fn shadow_highlight(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let (bc, wc) = (pr.f("moreOptions/blackClip").clamp(0.0, 49.0) / 100.0, pr.f("moreOptions/whiteClip").clamp(0.0, 49.0) / 100.0);
     let clip = bc > 0.0 || wc > 0.0;
     let ((s_amt, h_amt), clip0) = if clip || pr.b("autoAmounts") {
-        let src = e.download(&b.img)?;
-        (effectcraft_effects::shadow_highlight_amounts(ctx, &src), clip.then(|| effectcraft_effects::luma_clip_points(&src, bc, wc)))
+        effectcraft_effects::shadow_highlight_analysis(ctx, &e.download(&b.img)?, bc, wc)
     } else {
         (effectcraft_effects::manual_shadow_highlight_amounts(ctx), None)
     };

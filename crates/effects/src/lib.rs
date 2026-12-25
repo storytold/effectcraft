@@ -88,7 +88,7 @@ pub use color_fx::{
 pub use color_fx::{COLORAMA_PRESETS, ColoramaPalette};
 pub use color2::{
     Curve, auto_correct_settings, color_link_mode, color_link_sample, equalize_tables, luma_clip_points, manual_shadow_highlight_amounts,
-    shadow_highlight_amounts,
+    shadow_highlight_amounts, shadow_highlight_analysis,
 };
 pub use color3::{OffsetCurve, parse_map, tint_offset};
 pub use distort::{transform_grow, transform_matrix_px, transform_shutter};

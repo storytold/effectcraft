@@ -381,8 +381,22 @@ fn luma_only_analysis_matches_full_histograms_through_scene_cuts() {
     for scene in [false, true] {
         let params = Params { values: [("temporalSmoothing".into(), num(0.2)), ("sceneDetect".into(), Value::Bool(scene))].into() };
         let ctx = EffectCtx { params: &params, time: 0.0, layer_size: [16.0, 8.0], seed: 1, adjustment: false, env };
-        let [luma] = smoothed_histograms::<1>(&ctx, &img);
-        assert_eq!(luma, smoothed_histograms::<4>(&ctx, &img)[3]);
+        let [luma] = smoothed_histograms(&ctx, histograms::<1>(&img));
+        assert_eq!(luma, smoothed_histograms(&ctx, histograms::<4>(&img))[3]);
         assert_eq!(luma == histograms::<1>(&img)[0], scene);
     }
+}
+
+#[test]
+fn shadow_clip_uses_current_frame_while_auto_amounts_use_neighbours() {
+    let host = ImgHost(Image::filled(16, 8, [0.0, 0.0, 0.0, 1.0]));
+    let img = ramp();
+    let params = Params { values: [("autoAmounts".into(), Value::Bool(true)), ("temporalSmoothing".into(), num(0.2))].into() };
+    let env = crate::EffectEnv { host: Some(&host), frame_rate: 10.0, ..Default::default() };
+    let ctx = EffectCtx { params: &params, time: 0.0, layer_size: [16.0, 8.0], seed: 1, adjustment: false, env };
+    let (amounts, points) = shadow_highlight_analysis(&ctx, &img, 0.05, 0.05);
+    assert_eq!(points, Some(luma_clip_points(&img, 0.05, 0.05)));
+    assert_eq!(amounts, shadow_highlight_amounts(&ctx, &img));
+    let alone = EffectCtx { env: Default::default(), ..ctx };
+    assert_ne!(amounts, shadow_highlight_amounts(&alone, &img));
 }

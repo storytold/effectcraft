@@ -356,8 +356,7 @@ fn hist_mean(h: &[f64]) -> f64 {
 /// The histograms the automatic corrections analyse: the current frame's, or with Temporal
 /// Smoothing (seconds) the sum over the frames within that range on either side. Scene Detect
 /// stops at a frame whose brightness jumps (a cut).
-fn smoothed_histograms<const N: usize>(ctx: &EffectCtx, img: &Image) -> [Vec<f64>; N] {
-    let mut h = histograms::<N>(img);
+fn smoothed_histograms<const N: usize>(ctx: &EffectCtx, mut h: [Vec<f64>; N]) -> [Vec<f64>; N] {
     let secs = ctx.params.f("temporalSmoothing");
     let Some(host) = ctx.env.host.filter(|_| secs > 0.0) else { return h };
     let fps = ctx.fps();
@@ -401,7 +400,7 @@ fn auto_correct(ctx: &EffectCtx, mut b: Buf, kind: u32) -> Buf {
 pub fn auto_correct_settings(ctx: &EffectCtx, img: &Image, kind: u32) -> ([(f32, f32); 3], [f32; 3]) {
     let black = ctx.params.f("blackClip").clamp(0.0, 49.0) / 100.0;
     let white = ctx.params.f("whiteClip").clamp(0.0, 49.0) / 100.0;
-    let h = smoothed_histograms::<4>(ctx, img);
+    let h = smoothed_histograms(ctx, histograms::<4>(img));
     let ranges: [(f32, f32); 3] = if kind == 1 {
         let mut combined = vec![0.0; BINS];
         for k in 0..3 {
@@ -516,14 +515,22 @@ pub fn manual_shadow_highlight_amounts(ctx: &EffectCtx) -> (f32, f32) {
 
 /// Shadow/Highlight's shadow and highlight amounts for `img` (Auto Amounts measures them).
 pub fn shadow_highlight_amounts(ctx: &EffectCtx, img: &Image) -> (f32, f32) {
+    shadow_highlight_analysis(ctx, img, 0.0, 0.0).0
+}
+
+/// Auto Amounts and clipping both analyse the input luminance. Measure the clip
+/// points before adding neighbouring frames, since only the amounts are smoothed.
+pub fn shadow_highlight_analysis(ctx: &EffectCtx, img: &Image, black: f64, white: f64) -> ((f32, f32), Option<(f32, f32)>) {
+    let clip = black > 0.0 || white > 0.0;
     if !ctx.params.b("autoAmounts") {
-        return manual_shadow_highlight_amounts(ctx);
+        return (manual_shadow_highlight_amounts(ctx), clip.then(|| luma_clip_points(img, black, white)));
     }
-    // Temporal Smoothing / Scene Detect average the analysis over neighbouring frames.
-    let mean = hist_mean(&smoothed_histograms::<1>(ctx, img)[0]) as f32;
+    let h = histograms::<1>(img);
+    let points = clip.then(|| clip_points(&h[0], black, white));
+    let mean = hist_mean(&smoothed_histograms(ctx, h)[0]) as f32;
     let s_amt = ((0.6 - mean) * 1.5).clamp(0.0, 1.0) * 0.8 + 0.1;
     let h_amt = ((mean - 0.6) * 1.5).clamp(0.0, 1.0) * 0.8;
-    (s_amt, h_amt)
+    ((s_amt, h_amt), points)
 }
 
 /// The luminance values clipping `black` / `white` fractions of `img`'s alpha-weighted
@@ -533,10 +540,9 @@ pub fn luma_clip_points(img: &Image, black: f64, white: f64) -> (f32, f32) {
 }
 
 fn shadow_highlight(ctx: &EffectCtx, mut b: Buf) -> Buf {
-    let (s_amt, h_amt) = shadow_highlight_amounts(ctx, &b.img);
-    let luma = Plane::luma(&b.img);
     let (bc, wc) = (ctx.params.f("moreOptions/blackClip").clamp(0.0, 49.0) / 100.0, ctx.params.f("moreOptions/whiteClip").clamp(0.0, 49.0) / 100.0);
-    let clip0 = (bc > 0.0 || wc > 0.0).then(|| luma_clip_points(&b.img, bc, wc));
+    let ((s_amt, h_amt), clip0) = shadow_highlight_analysis(ctx, &b.img, bc, wc);
+    let luma = Plane::luma(&b.img);
     let s_tw = (ctx.params.f("moreOptions/shadowTonalWidth") as f32 / 100.0).max(0.01);
     let h_tw = (ctx.params.f("moreOptions/highlightTonalWidth") as f32 / 100.0).max(0.01);
     let s_r = ctx.params.f("moreOptions/shadowRadius").max(0.0) * b.scale / 2.0;
