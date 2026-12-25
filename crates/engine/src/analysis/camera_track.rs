@@ -29,8 +29,8 @@ use serde::Serialize;
 use crate::analysis::frames_key;
 use crate::analysis::job::{Job, Progress, Shared};
 use crate::offload::JobKind;
-use crate::tracking::lock;
-use crate::warp::analysis_times;
+use crate::tracking::{FrameError, lock};
+use crate::warp::{analysis_times, analysis_truncated};
 use crate::{Event, Session};
 
 /// Live analysis progress (serde for agents / the control channel).
@@ -191,15 +191,14 @@ pub(crate) fn invalidate(before: &Project, after: &mut Project) -> Vec<(ItemId, 
 }
 
 /// The layer's input to effect `effect_index` at comp time `t`, in layer pixels at 100 %.
-pub(super) fn input_frame(r: &Renderer, ctx: &EvalCtx, layer: &Layer, effect_index: usize) -> Option<(Arc<effectcraft_raster::Image>, [f64; 2])> {
-    let buf = r.layer_input(ctx, layer, effect_index)?;
+pub(super) fn input_frame(r: &Renderer, ctx: &EvalCtx, layer: &Layer, effect_index: usize) -> Result<(Arc<effectcraft_raster::Image>, [f64; 2]), FrameError> {
+    let buf = r.layer_input(ctx, layer, effect_index).ok_or(FrameError::Missing)?;
     if (buf.scale - 1.0).abs() > 1e-9 && buf.scale > 0.0 {
-        let w = (buf.img.width as f64 / buf.scale).round().max(1.0) as u32;
-        let h = (buf.img.height as f64 / buf.scale).round().max(1.0) as u32;
+        let (w, h) = crate::tracking::layer_pixels(&buf.img, buf.scale)?;
         let off = [buf.offset[0] / buf.scale, buf.offset[1] / buf.scale];
-        return Some((Arc::new(effectcraft_raster::resample(&buf.img, w, h)), off));
+        return Ok((Arc::new(effectcraft_raster::resample(&buf.img, w, h)), off));
     }
-    Some((Arc::new(buf.img.clone()), buf.offset))
+    Ok((Arc::new(buf.img.clone()), buf.offset))
 }
 
 async fn run_work(w: CamWork, shared: &CameraShared) {
@@ -243,11 +242,15 @@ async fn run_work(w: CamWork, shared: &CameraShared) {
                 if shared.cancel.load(Ordering::Relaxed) {
                     return cancelled();
                 }
-                let Some(cur) = next.take() else { return fail(&format!("no frame at {:.3} s", w.times[k].seconds())) };
+                let cur = match std::mem::replace(&mut next, Err(FrameError::Missing)) {
+                    Ok(cur) => cur,
+                    Err(FrameError::Missing) => return fail(&format!("no frame at {:.3} s", w.times[k].seconds())),
+                    Err(e) => return fail(&format!("{e} (at {:.3} s)", w.times[k].seconds())),
+                };
                 let ((), nf) = crate::offload::join_fetch(
                     accel.is_some(),
                     || an.push(&effectcraft_track::Frame { img: &cur.0, offset: cur.1 }),
-                    || async { if k + 1 < w.times.len() { frame_at(w.times[k + 1]).await } else { None } },
+                    || async { if k + 1 < w.times.len() { frame_at(w.times[k + 1]).await } else { Err(FrameError::Missing) } },
                 )
                 .await;
                 next = nf;
@@ -322,9 +325,12 @@ impl Session {
         if l.switches.adjustment {
             return Err("3D Camera Tracker needs footage, not an adjustment layer".into());
         }
-        let times = analysis_times(c, l);
+        let times = analysis_times(c, l, crate::warp::MAX_ANALYSIS_FRAMES);
         if times.len() < 2 {
             return Err("the layer must be at least two frames long".into());
+        }
+        if analysis_truncated(c, l, &times) {
+            return Err(crate::warp::too_long_error());
         }
         let size = effectcraft_render::effect_bounds(&self.project, c, l).0;
         let params = static_params(g);
@@ -439,8 +445,13 @@ impl Session {
         if auto && self.camera_job.is_none() && self.offloaded(JobKind::Camera).is_none() {
             while let Some((c, l, e)) = self.camera_pending.first().copied() {
                 self.camera_pending.remove(0);
-                if self.start_camera(c, l, e, false).is_ok() {
-                    return true;
+                match self.start_camera(c, l, e, false) {
+                    Ok(_) => return true,
+                    // A layer gone or changed since it was queued has nothing to say; one too long does.
+                    Err(err) if err == crate::warp::too_long_error() => {
+                        self.events.push(Event::Toast { message: format!("3D Camera Tracker: {err}"), error: true });
+                    }
+                    Err(_) => {}
                 }
             }
         }
@@ -496,13 +507,15 @@ pub fn placed(project: &Project, cid: ItemId, lid: LayerId, uid: Uid) -> Option<
     let comp = project.comp(cid)?;
     let layer = comp.layer(lid)?;
     let g = layer.props.find_group(uid).filter(|g| is_tracker(g))?;
-    let solve = ct::solve(&static_params(g))?;
+    // A stored solve longer than any analysis makes (an older or edited project) is not placed
+    // cut short: its later frames would be dropped without a word.
+    let solve = ct::solve(&static_params(g)).filter(|s| s.frames.len() <= crate::warp::MAX_ANALYSIS_FRAMES)?;
     let scale = layer_scale(project, cid, layer);
     let k0 = solve.first_solved()?;
     let comp_size = [comp.width as f64, comp.height as f64];
     let world = solve.world(comp_size, solve.frames[k0].focal * scale);
-    let mut times = analysis_times(comp, layer);
-    times.truncate(solve.frames.len());
+    // Only the frames the solve has: not the whole layer's schedule, then cut.
+    let times = analysis_times(comp, layer, solve.frames.len());
     Some(Placed { solve, world, scale, times, comp_size })
 }
 
