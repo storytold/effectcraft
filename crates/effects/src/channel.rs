@@ -222,7 +222,8 @@ fn minimax(ctx: &EffectCtx, mut b: Buf) -> Buf {
     }
     let op = ctx.params.e("operation");
     let ch = ctx.params.e("channel");
-    let dont_shrink = ctx.params.b("dontShrinkEdges");
+    // After Effects ignores it for Maximum Then Minimum.
+    let dont_shrink = ctx.params.b("dontShrinkEdges") && op != 3;
     let (rx, ry) = match ctx.params.e("direction") {
         1 => (r, 0),
         2 => (0, r),
@@ -730,6 +731,20 @@ mod tests {
         assert_eq!(shrunk.get(4, 4)[0], 1.0);
         let kept = run("ec.channel.minimax", &[("radius", num(2.0)), ("operation", Value::Enum(0)), ("dontShrinkEdges", Value::Bool(true))], img);
         assert_eq!(kept.get(0, 4)[0], 1.0);
+    }
+
+    /// In After Effects 2027 Maximum Then Minimum closes dark gaps no larger than the radius and leaves the
+    /// rest, right up to the edges, whatever Don't Shrink Edges says.
+    #[test]
+    fn minimax_maximum_then_minimum_keeps_what_lies_at_the_edges() {
+        let mut img = Image::filled(12, 3, [0.0, 0.0, 0.0, 1.0]);
+        for y in 0..3 {
+            img.set(4, y, [1.0; 4]);
+        }
+        for keep in [false, true] {
+            let out = run("ec.channel.minimax", &[("radius", num(20.0)), ("operation", Value::Enum(3)), ("dontShrinkEdges", Value::Bool(keep))], img.clone());
+            assert_eq!([0, 4, 11].map(|x| out.get(x, 1)[0]), [0.0, 1.0, 0.0], "Don't Shrink Edges {keep}");
+        }
     }
 
     #[test]

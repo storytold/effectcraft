@@ -508,7 +508,7 @@ fn minimax(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
         return Some(b);
     }
     let op = ctx.params.e("operation");
-    let dont_shrink = ctx.params.b("dontShrinkEdges");
+    let dont_shrink = ctx.params.b("dontShrinkEdges") && op != 3;
     let (rx, ry) = match ctx.params.e("direction") {
         1 => (r, 0),
         2 => (0, r),
