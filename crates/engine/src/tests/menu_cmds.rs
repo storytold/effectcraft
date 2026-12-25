@@ -1224,6 +1224,51 @@ fn fonts_named_by_their_postscript_or_full_name_are_not_missing() {
     assert_eq!((&f["family"], &f["style"], &f["missing"]), (&json!("Inter"), &json!("Bold"), &json!(false)), "{f}");
 }
 
+/// A render's missing fonts are those of the text it draws: in a nested composition, in one
+/// character run and on a later keyframe too, but not on a layer that is hidden, a guide
+/// or outside the frame's time (#5651).
+#[test]
+fn a_render_lists_the_missing_fonts_of_the_text_it_draws() {
+    let mut s = comp_640x360();
+    let inner = s.active_comp_id().unwrap();
+    let text = |s: &mut Session, font: &str| s.execute("layer.newText", json!({"text": "Aa", "font": font})).unwrap()["layer"].as_u64().unwrap();
+    text(&mut s, "Inter-Bold");
+    let hidden = text(&mut s, "Gone Hidden");
+    s.execute("layer.setSwitch", json!({"layer": hidden, "switch": "video", "value": false})).unwrap();
+    let run = text(&mut s, "Inter");
+    s.execute("layer.setText", json!({"layer": run, "range": [1, 2], "font": "Gone Run"})).unwrap();
+    let keyed = text(&mut s, "Inter");
+    for (time, font) in [(0.0, "Inter"), (1.0, "Gone Key")] {
+        s.execute("prop.addKey", json!({"layer": keyed, "path": "text/sourceText", "time": time, "value": {"text": "Aa", "font": font}})).unwrap();
+    }
+    let outer = s.execute("comp.new", json!({"name": "Outer", "width": 640, "height": 360, "frameRate": 30, "duration": 4})).unwrap()["comp"].as_u64().unwrap();
+    s.execute("layer.addItem", json!({"item": inner.0})).unwrap();
+    let guide = text(&mut s, "Gone Guide");
+    s.execute("layer.setSwitch", json!({"layer": guide, "switch": "guide", "value": true})).unwrap();
+    let late = text(&mut s, "Gone Late");
+    std::sync::Arc::make_mut(&mut s.project).comp_mut(effectcraft_project::ItemId(outer)).unwrap().layer_mut(LayerId(late)).unwrap().in_point =
+        Tick::from_seconds_f64(2.0);
+
+    let fonts = |list: &Value| -> std::collections::BTreeSet<(u64, String)> {
+        list.as_array().unwrap().iter().map(|f| (f["layer"].as_u64().unwrap(), f["font"].as_str().unwrap().to_string())).collect()
+    };
+    let nested = [(run, "Gone Run".to_string()), (keyed, "Gone Key".to_string())];
+    let with_late = nested.iter().cloned().chain([(late, "Gone Late".to_string())]).collect();
+    let frame = |s: &mut Session, time: f64| fonts(&s.execute("text.missingFonts", json!({"comp": outer, "time": time})).unwrap()["fonts"]);
+    assert_eq!(frame(&mut s, 0.5), nested.iter().cloned().collect());
+    assert_eq!(frame(&mut s, 3.0), with_late);
+
+    s.execute("renderQueue.add", json!({"comp": outer})).unwrap();
+    let queued = |s: &mut Session, end: f64| {
+        s.execute("renderQueue.setRenderSettings", json!({"index": 1, "timeSpan": "custom", "start": 0, "end": end})).unwrap();
+        let items = s.queued_missing_fonts();
+        assert_eq!(items.len(), 1);
+        fonts(&json!(items[0].1))
+    };
+    assert_eq!(queued(&mut s, 1.0), nested.iter().cloned().collect());
+    assert_eq!(queued(&mut s, 3.0), with_late);
+}
+
 #[test]
 fn file_menu_project_ops() {
     let mut s = comp_640x360();

@@ -624,6 +624,47 @@ struct QueuedRules {
     proxy: ProxyUse,
 }
 
+impl QueuedRules {
+    fn of(settings: &RenderSettings) -> Self {
+        QueuedRules {
+            effects: settings.effects,
+            solo_off: settings.solo == CurrentOrOff::AllOff,
+            guides: settings.guide_layers == CurrentOrOff::Current,
+            proxy: settings.proxy_use,
+        }
+    }
+}
+
+/// A text layer that a render draws with another font, as the one it names is not installed.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissingFont {
+    pub font: String,
+    pub comp: u64,
+    pub comp_name: String,
+    pub layer: u64,
+    pub layer_name: String,
+}
+
+/// The times of a composition that a render samples.
+enum Sampled<'a> {
+    Item(QueuedSamples<'a>),
+    Frame(Tick),
+    /// A nested composition: it may be stretched or time-remapped, so its full duration is a
+    /// conservative bound once its wrapper can take part in the render.
+    Nested,
+}
+
+impl Sampled<'_> {
+    fn includes(&self, comp: &Comp, layer: &Layer) -> bool {
+        match self {
+            Sampled::Item(samples) => samples.includes(comp, layer),
+            Sampled::Frame(time) => layer.is_active_at(*time),
+            Sampled::Nested => layer.in_point < comp.duration && layer.out_point > Tick::ZERO,
+        }
+    }
+}
+
 /// The top-level composition times an item's output frames actually sample.
 struct QueuedSamples<'a> {
     settings: &'a RenderSettings,
@@ -833,40 +874,90 @@ impl Session {
     /// renderer does not draw takes no part, unless a drawn layer reads it as its track matte or
     /// through a layer parameter, and a nested composition drawn through its proxy is not entered.
     pub fn queued_missing_effects(&self) -> Vec<String> {
-        let mut stack: Vec<_> = self
-            .project
-            .render_queue
-            .iter()
-            .filter(|item| item.is_queued())
-            .filter_map(|item| {
-                let comp = self.project.comp(item.comp)?;
-                let rules = QueuedRules {
-                    effects: item.settings.effects,
-                    solo_off: item.settings.solo == CurrentOrOff::AllOff,
-                    guides: item.settings.guide_layers == CurrentOrOff::Current,
-                    proxy: item.settings.proxy_use,
-                };
-                Some((item.comp, rules, Some(QueuedSamples::new(&item.settings, comp))))
-            })
-            .collect();
-        let mut seen_nested = Vec::new();
+        let queued = self.project.render_queue.iter().filter(|item| item.is_queued()).filter_map(|item| self.item_start(item)).collect();
         let mut missing = std::collections::BTreeSet::new();
+        self.visit_drawn_layers(queued, |_, layer, rules| {
+            // The renderer runs no effect of a layer with its Effects switch off (after the
+            // item's All On / All Off has been applied to it).
+            let effects_on = match rules.effects {
+                EffectsMode::Current => layer.switches.effects,
+                EffectsMode::AllOn => true,
+                EffectsMode::AllOff => false,
+            };
+            if !effects_on {
+                return;
+            }
+            missing.extend(layer.effects().into_iter().flat_map(|fx| fx.groups()).filter_map(|g| match &g.kind {
+                effectcraft_project::GroupKind::Effect { effect } if g.enabled && crate::effects::find(effect).is_none() => Some(effect.clone()),
+                _ => None,
+            }));
+        });
+        missing.into_iter().collect()
+    }
+
+    /// The text that the next Render would draw with a substitute font, per queued item that has
+    /// any: (item id, its [`MissingFont`]s). Looks at the same layers as
+    /// [`Session::queued_missing_effects`].
+    pub fn queued_missing_fonts(&self) -> Vec<(u64, Vec<MissingFont>)> {
+        let queued = self.project.render_queue.iter().filter(|item| item.is_queued());
+        queued.filter_map(|item| Some((item.id, self.missing_fonts_from(self.item_start(item)?)))).filter(|(_, fonts)| !fonts.is_empty()).collect()
+    }
+
+    /// The text that a frame of composition `comp` at `time` would draw with a substitute font.
+    pub fn frame_missing_fonts(&self, comp: ItemId, time: Tick) -> Vec<MissingFont> {
+        let rules = QueuedRules { effects: EffectsMode::Current, solo_off: false, guides: false, proxy: ProxyUse::CurrentSettings };
+        self.missing_fonts_from((comp, rules, Sampled::Frame(time)))
+    }
+
+    /// Reads the fonts stored in Source Text: its value, or every keyframe's when it has any. A
+    /// font that only an expression sets is not found.
+    fn missing_fonts_from(&self, start: (ItemId, QueuedRules, Sampled)) -> Vec<MissingFont> {
+        let mut missing: Vec<MissingFont> = Vec::new();
+        self.visit_drawn_layers(vec![start], |comp, layer, _| {
+            let Some(text) = layer.props.prop("text/sourceText") else { return };
+            let values: Vec<_> = if text.keys.is_empty() { vec![&text.value] } else { text.keys.iter().map(|k| &k.value).collect() };
+            for doc in values.into_iter().filter_map(|v| v.as_text()) {
+                // Runs cover the whole text, so the base style draws only without them.
+                let styles: Vec<(&str, &str)> =
+                    if doc.runs.is_empty() { vec![(&doc.font, &doc.style)] } else { doc.runs.iter().map(|r| (&*r.style.font, &*r.style.style)).collect() };
+                for (font, style) in styles {
+                    let listed = missing.iter().any(|m| m.comp == comp.0 && m.layer == layer.id.0 && m.font == font);
+                    if !listed && effectcraft_text::resolve(font, style).missing {
+                        missing.push(MissingFont {
+                            font: font.to_string(),
+                            comp: comp.0,
+                            comp_name: self.project.item(comp).map(|i| i.name.clone()).unwrap_or_default(),
+                            layer: layer.id.0,
+                            layer_name: layer.name.clone(),
+                        });
+                    }
+                }
+            }
+        });
+        missing
+    }
+
+    /// Where [`Session::visit_drawn_layers`] starts for a queue item.
+    fn item_start<'a>(&self, item: &'a RenderQueueItem) -> Option<(ItemId, QueuedRules, Sampled<'a>)> {
+        let comp = self.project.comp(item.comp)?;
+        Some((item.comp, QueuedRules::of(&item.settings), Sampled::Item(QueuedSamples::new(&item.settings, comp))))
+    }
+
+    /// Calls `visit` with each layer that a render of the compositions in `stack` draws or reads,
+    /// also in the compositions nested in them. A nested composition reached twice under the same
+    /// rules is visited once.
+    fn visit_drawn_layers(&self, mut stack: Vec<(ItemId, QueuedRules, Sampled)>, mut visit: impl FnMut(ItemId, &Layer, QueuedRules)) {
+        let mut seen_nested = Vec::new();
         while let Some((id, rules, samples)) = stack.pop() {
             // Items of the same top-level comp can have different frame rates or field times.
-            if samples.is_none() {
+            if matches!(samples, Sampled::Nested) {
                 if seen_nested.contains(&(id, rules)) {
                     continue;
                 }
                 seen_nested.push((id, rules));
             }
             let Some(comp) = self.project.comp(id) else { continue };
-            // Nested comps may be stretched or time-remapped. Keep their full duration
-            // as a conservative bound once their wrapper can take part in the render.
-            let sampled = |layer: &&Layer| match &samples {
-                Some(samples) => samples.includes(comp, layer),
-                None => layer.in_point < comp.duration && layer.out_point > Tick::ZERO,
-            };
-            let candidates: Vec<&Layer> = comp.layers.iter().filter(sampled).collect();
+            let candidates: Vec<&Layer> = comp.layers.iter().filter(|layer| samples.includes(comp, layer)).collect();
             // The layers the renderer draws (the filter of `Accelerator::visible_layers`, with the
             // item's Solo Switches and Guide Layers; guide layers draw only in their own
             // comp), and the ones they read.
@@ -897,26 +988,12 @@ impl Session {
                     let proxied =
                         self.project.item(item).and_then(|it| it.proxy.as_deref()).is_some_and(|px| rules.proxy.uses(true, px.enabled) && px.footage.has_video);
                     if !proxied {
-                        stack.push((item, QueuedRules { guides: false, ..rules }, None));
+                        stack.push((item, QueuedRules { guides: false, ..rules }, Sampled::Nested));
                     }
                 }
-                // The renderer runs no effect of a layer with its Effects switch off (after the
-                // item's All On / All Off has been applied to it).
-                let effects_on = match rules.effects {
-                    EffectsMode::Current => layer.switches.effects,
-                    EffectsMode::AllOn => true,
-                    EffectsMode::AllOff => false,
-                };
-                if !effects_on {
-                    continue;
-                }
-                missing.extend(layer.effects().into_iter().flat_map(|fx| fx.groups()).filter_map(|g| match &g.kind {
-                    effectcraft_project::GroupKind::Effect { effect } if g.enabled && crate::effects::find(effect).is_none() => Some(effect.clone()),
-                    _ => None,
-                }));
+                visit(id, layer, rules);
             }
         }
-        missing.into_iter().collect()
     }
 
     /// Start rendering every queued item, refusing outputs that replace footage, proxies or

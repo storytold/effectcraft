@@ -962,6 +962,13 @@ in an unrendered composition does not); an effect the import did not keep at all
 reported by `render`. `--allow-missing-effects` renders anyway and warns on stderr.
 Only `render` checks this; `render-frame`, `exec renderQueue.render` and `mcp` do not.
 
+Text whose font is not installed is drawn with a substitute font. `render` and `render-frame` then print
+`warning: font '…' is not installed, …` on stderr, naming the font, layer and composition, and with `--json` list
+`{font, comp, compName, layer, layerName}` in `missingFonts` (`render`: per entry of `rendered`). The exit code stays
+0. They look at the layers the render draws, also in nested compositions, and at every Source Text keyframe; a font
+that only an expression sets is not reported. The query `text.missingFonts {comp?, time?}` gives the same list for one
+frame; `exec renderQueue.render` and the MCP render tools do not warn, so ask it first there.
+
 A long `run` doesn't fit on a command line (Windows caps it at 32 767 characters, Linux one
 argument at 128 KiB). `run --args-file F` reads the same `<id> <json>` arguments one per line;
 `run --commands FILE` reads steps as a JSON array of `{"command": ID, "params": {…}}` objects, or one

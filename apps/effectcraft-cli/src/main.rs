@@ -141,6 +141,8 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            --allow-missing-effects: render although the project uses effects
                                            that are not installed (default: exit 1 naming them; EFFECTCRAFT_HELPERS=1
                                            starts the external effect helpers first)
+                                           render/render-frame warn on stderr about text whose font is not
+                                           installed; the exit code stays 0
   render/render-frame --template T.ectemplate [--values V.json]   render one template instance
   bench [--comp C] [--time S] [--scale K] [--n N] [--play N] [--gpu [--adv3d]]   per-layer/effect render timings;
                                            --play N renders N consecutive frames with/without the layer cache;
@@ -882,7 +884,20 @@ fn run(cmd: &str, args: &Args, json_out: bool) -> Result<(), Failure> {
             let t0 = std::time::Instant::now();
             let f = b.render_to_file(comp.as_ref(), time, max_side, args.flag("--transparent"), &out)?;
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let info = json!({"path": out, "comp": f.comp, "time": f.time, "width": f.width, "height": f.height, "ms": (ms * 10.0).round() / 10.0});
+            let mut info = json!({"path": out, "comp": f.comp, "time": f.time, "width": f.width, "height": f.height, "ms": (ms * 10.0).round() / 10.0});
+            match b.exec("text.missingFonts", json!({"comp": f.comp, "time": f.time})) {
+                Ok(r) => {
+                    let fonts = r["fonts"].as_array().cloned().unwrap_or_default();
+                    for font in &fonts {
+                        note!("{}", missing_font_warning(font));
+                    }
+                    if !fonts.is_empty() {
+                        info["missingFonts"] = json!(fonts);
+                    }
+                }
+                // An older app over --bridge has no such query.
+                Err(e) => note!("warning: could not check for missing fonts: {e}"),
+            }
             if json_out {
                 emit(&info, true);
             } else {
@@ -1150,6 +1165,12 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
         }
     }
     refuse_missing_effects(&s, args)?;
+    let missing_fonts: std::collections::HashMap<u64, Value> = s.queued_missing_fonts().into_iter().map(|(id, fonts)| (id, json!(fonts))).collect();
+    // A composition queued twice is warned about once.
+    let warnings: std::collections::BTreeSet<String> = missing_fonts.values().filter_map(Value::as_array).flatten().map(missing_font_warning).collect();
+    for warning in warnings {
+        note!("{}", diagnostic(warning, progress));
+    }
     let attempted: std::collections::HashSet<u64> = s.project.render_queue.iter().filter(|i| i.is_queued()).map(|i| i.id).collect();
     let started = std::time::Instant::now();
     s.execute("renderQueue.render", json!({"wait": false, "allowMissing": args.flag("--allow-missing")})).map_err(err)?;
@@ -1168,6 +1189,9 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
                     note!("timing: {}", diagnostic(t.summary(), progress));
                 }
                 results.push(json!({"comp": name, "output": it.last_output, "seconds": it.render_time, "timing": it.last_timing, "timingSummary": it.last_timing.as_ref().map(|t| t.summary())}));
+                if let (Some(fonts), Some(result)) = (missing_fonts.get(&it.id), results.last_mut()) {
+                    result["missingFonts"] = fonts.clone();
+                }
             }
             RenderStatus::Failed(e) => failed.push(format!("{name}: {e}")),
             other => failed.push(format!("{name}: {}", other.label())),
@@ -1259,6 +1283,12 @@ fn wait_for_render(s: &mut Session, attempted: &std::collections::HashSet<u64>, 
         note!();
     }
     (lines && total > 0).then_some(total)
+}
+
+/// The warning for one entry of `text.missingFonts`. The text is still drawn, so the exit code stays 0.
+fn missing_font_warning(m: &Value) -> String {
+    let name = |key: &str| m[key].as_str().unwrap_or("?").to_string();
+    format!("warning: font '{}' is not installed, so layer '{}' in comp '{}' uses a substitute font", name("font"), name("layerName"), name("compName"))
 }
 
 /// A render skips an effect nothing provides without an error: refuse that unless it is asked for.
