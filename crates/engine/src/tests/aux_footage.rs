@@ -174,8 +174,13 @@ fn source_and_footage_replacement_follow() {
     assert_eq!(rec.last(), paths(&["/renders/a.exr"]));
     s.execute_checked("layer.replaceSource", json!({"layers": [l], "item": b})).unwrap();
     assert_eq!(rec.last(), paths(&["/renders/b.exr"]), "the layer's new source");
-    s.execute_checked("file.replaceFootage", json!({"item": b, "path": "/renders/c.exr"})).unwrap();
-    assert_eq!(rec.last(), paths(&["/renders/c.exr"]), "the item's new file");
+    // The importer supplies the EXR metadata, but replacement verifies the file on disk.
+    let dir = tempfile::tempdir().unwrap();
+    let replacement = dir.path().join("c.exr");
+    std::fs::write(&replacement, b"mock EXR").unwrap();
+    let path = replacement.to_str().unwrap();
+    s.execute_checked("file.replaceFootage", json!({"item": b, "path": path})).unwrap();
+    assert_eq!(rec.last(), paths(&[path]), "the item's new file");
 }
 
 /// A watch-folder render opens its project in a session sharing the host's footage source: the

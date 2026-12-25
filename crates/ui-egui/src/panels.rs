@@ -45,6 +45,7 @@ pub mod primitive_dialog;
 pub mod project;
 pub mod properties;
 pub mod puppet_tool;
+pub mod purge_confirm;
 pub mod render_queue;
 pub mod roto_tool;
 pub mod rq_templates;
@@ -264,6 +265,22 @@ pub(crate) fn viewer_scroll(ctx: &egui::Context) -> ViewerScroll {
     ViewerScroll { pan, zoom, trackpad, wheel_lines, wheel_modified }
 }
 
+/// A panel of options laid out top-down from `rect.min`, which returns where they end: they
+/// scroll while they are taller than the dock gives the panel, so a large neighbour cannot push
+/// them out of reach (#271). The rect it gets starts `offset` above the content and ends at its
+/// bottom, so painters clipped to it still clip at the panel's edges.
+fn scrolled(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: PanelKind, rect: Rect, body: fn(&mut EffectcraftApp, &mut egui::Ui, Rect) -> f32) {
+    let scroll = crate::widgets::PanelScroll::begin(ui, egui::Id::unique(("panel-scroll", p.id())), rect);
+    let mut rows = scroll.content;
+    rows.min.y -= scroll.offset;
+    let bottom = body(app, ui, rows);
+    let t = app.tokens;
+    // (Automation ids are lowerCamel: `tracker.scroll`.)
+    let id = p.id();
+    let key = format!("{}{}.scroll", id[..1].to_ascii_lowercase(), &id[1..]);
+    scroll.end(ui, &mut app.auto, &key, bottom + 10.0 - rows.min.y, &t);
+}
+
 pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: PanelKind, rect: Rect) {
     match p {
         PanelKind::Composition => viewers::show(app, ui, 0, rect),
@@ -276,32 +293,32 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: PanelKind, rect: Rec
         PanelKind::Preview => misc::preview(app, ui, rect),
         PanelKind::Character => text_panels::character(app, ui, rect),
         PanelKind::Paragraph => text_panels::paragraph(app, ui, rect),
-        PanelKind::Align => text_panels::align(app, ui, rect),
+        PanelKind::Align => scrolled(app, ui, p, rect, text_panels::align),
         PanelKind::Properties => properties::show(app, ui, rect),
         PanelKind::Audio => misc::audio(app, ui, rect),
         PanelKind::History => misc::history(app, ui, rect),
         PanelKind::Markers => misc::markers(app, ui, rect),
-        PanelKind::MaskInterpolation => anim_tools::mask_interpolation(app, ui, rect),
+        PanelKind::MaskInterpolation => scrolled(app, ui, p, rect, anim_tools::mask_interpolation),
         PanelKind::ScriptConsole => script_console::show(app, ui, rect),
-        PanelKind::Wiggler => anim_tools::wiggler(app, ui, rect),
-        PanelKind::Smoother => anim_tools::smoother(app, ui, rect),
-        PanelKind::MotionSketch => anim_tools::motion_sketch(app, ui, rect),
+        PanelKind::Wiggler => scrolled(app, ui, p, rect, anim_tools::wiggler),
+        PanelKind::Smoother => scrolled(app, ui, p, rect, anim_tools::smoother),
+        PanelKind::MotionSketch => scrolled(app, ui, p, rect, anim_tools::motion_sketch),
         PanelKind::RenderQueue => render_queue::show(app, ui, rect),
-        PanelKind::Tracker => tracker::show(app, ui, rect),
+        PanelKind::Tracker => scrolled(app, ui, p, rect, tracker::show),
         PanelKind::Layer => layer_panel::show(app, ui, rect),
-        PanelKind::Paint => paint_panels::paint(app, ui, rect),
-        PanelKind::Brushes => paint_panels::brushes(app, ui, rect),
+        PanelKind::Paint => scrolled(app, ui, p, rect, paint_panels::paint),
+        PanelKind::Brushes => scrolled(app, ui, p, rect, paint_panels::brushes),
         PanelKind::EssentialGraphics => essential::show(app, ui, rect),
         PanelKind::ScriptPanel(id) => scriptui_view::panel(app, ui, rect, id),
         PanelKind::Flowchart => flowchart::show(app, ui, rect),
         PanelKind::LumetriScopes => scopes_panel::show(app, ui, rect),
         PanelKind::Footage => footage_panel::show(app, ui, rect),
         PanelKind::MediaBrowser => media_panels::media_browser(app, ui, rect),
-        PanelKind::Metadata => media_panels::metadata(app, ui, rect),
+        PanelKind::Metadata => scrolled(app, ui, p, rect, media_panels::metadata),
         PanelKind::Progress => media_panels::progress(app, ui, rect),
-        PanelKind::ContentAwareFill => content_fill_panel::show(app, ui, rect),
-        PanelKind::CreateNullsFromPaths => path_vr_panels::create_nulls(app, ui, rect),
-        PanelKind::VrCompEditor => path_vr_panels::vr_editor(app, ui, rect),
+        PanelKind::ContentAwareFill => scrolled(app, ui, p, rect, content_fill_panel::show),
+        PanelKind::CreateNullsFromPaths => scrolled(app, ui, p, rect, path_vr_panels::create_nulls),
+        PanelKind::VrCompEditor => scrolled(app, ui, p, rect, path_vr_panels::vr_editor),
     }
 }
 
@@ -344,66 +361,86 @@ pub(crate) fn panel_menu_area(app: &mut EffectcraftApp, ui: &mut egui::Ui) {
             ui.set_min_width(200.0_f32.min(width));
             // only ever narrows what the area measured: the separator fills whatever width it is given
             ui.set_max_width(ui.max_rect().width().min(width));
-            if ui.button(tr("Close Panel")).clicked() {
-                let _ = app.dock_command(ui.ctx(), craft_behavior::dock::Action::close(panel));
-                close = true;
-            }
-            let floating = crate::dock::WorkspaceExt::is_floating(&app.ui.dock, panel);
-            if !floating && ui.button(tr("Undock Panel")).clicked() {
-                let r = crate::dock_ui::default_float_rect(ui.ctx().content_rect());
-                let _ = app.dock_command(ui.ctx(), craft_behavior::dock::Action::float(panel, r));
-                close = true;
-            }
-            // Multiple monitors: an OS window of its own, which can go on another screen. Where
-            // egui embeds viewports (the web), floating windows stay in the page.
-            if !ui.ctx().embed_viewports() {
-                let windowed = app.in_panel_window(panel);
-                if ui.button(if windowed { tr("Move Panel to Main Window") } else { tr("Move Panel to New Window") }).clicked() {
-                    let _ = crate::menus::invoke(app, &ui.ctx().clone(), "window.panelWindow", serde_json::json!({"panel": panel, "window": !windowed}));
+            // Justified: each entry spans the menu, so a press anywhere along it takes the entry.
+            ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+                if ui.button(tr("Close Panel")).clicked() {
+                    let _ = app.dock_command(ui.ctx(), craft_behavior::dock::Action::close(panel));
                     close = true;
                 }
-            }
-            if !floating && ui.button(if app.ui.maximized == Some(panel) { tr("Restore Panel Size") } else { tr("Maximize Panel") }).clicked() {
-                app.toggle_maximize(panel);
-                close = true;
-            }
-            ui.separator();
-            match panel {
-                PanelKind::Timeline => {
-                    for (label, id) in [
-                        ("Hide Shy Layers", "hideShy"),
-                        ("Enable Frame Blending", "frameBlending"),
-                        ("Enable Motion Blur", "motionBlur"),
-                        ("Draft 3D", "draft3d"),
-                    ] {
-                        if ui.button(label).clicked() {
-                            let _ = app.session.execute("comp.setSwitch", serde_json::json!({"switch": id}));
-                            close = true;
-                        }
-                    }
-                    if ui.button(tr("Composition Settings…")).clicked() {
-                        let _ = dialogs::open_comp_settings(app);
+                let floating = crate::dock::WorkspaceExt::is_floating(&app.ui.dock, panel);
+                if !floating && ui.button(tr("Undock Panel")).clicked() {
+                    let r = crate::dock_ui::default_float_rect(ui.ctx().content_rect());
+                    let _ = app.dock_command(ui.ctx(), craft_behavior::dock::Action::float(panel, r));
+                    close = true;
+                }
+                // Multiple monitors: an OS window of its own, which can go on another screen. Where
+                // egui embeds viewports (the web), floating windows stay in the page.
+                if !ui.ctx().embed_viewports() {
+                    let windowed = app.in_panel_window(panel);
+                    if ui.button(if windowed { tr("Move Panel to Main Window") } else { tr("Move Panel to New Window") }).clicked() {
+                        let _ = crate::menus::invoke(app, &ui.ctx().clone(), "window.panelWindow", serde_json::json!({"panel": panel, "window": !windowed}));
                         close = true;
                     }
                 }
-                PanelKind::Composition | PanelKind::Viewer(_) => {
-                    for (label, cmd) in [
-                        ("New Viewer", "view.newViewer"),
-                        ("Composition Settings…", "app.compSettings"),
-                        ("View Options…", "view.layerControls"),
-                        ("Show Grid", "view.grid"),
-                        ("Title/Action Safe", "view.safeMargins"),
-                    ] {
-                        if ui.button(label).clicked() {
-                            let _ = crate::menus::invoke(app, &ui.ctx().clone(), cmd, serde_json::json!({}));
+                if !floating && ui.button(if app.ui.maximized == Some(panel) { tr("Restore Panel Size") } else { tr("Maximize Panel") }).clicked() {
+                    app.toggle_maximize(panel);
+                    close = true;
+                }
+                ui.separator();
+                match panel {
+                    PanelKind::Timeline => {
+                        for (label, id) in [
+                            ("Hide Shy Layers", "hideShy"),
+                            ("Enable Frame Blending", "frameBlending"),
+                            ("Enable Motion Blur", "motionBlur"),
+                            ("Draft 3D", "draft3d"),
+                        ] {
+                            if ui.button(label).clicked() {
+                                let _ = app.session.execute("comp.setSwitch", serde_json::json!({"switch": id}));
+                                close = true;
+                            }
+                        }
+                        if ui.button(tr("Composition Settings…")).clicked() {
+                            let _ = dialogs::open_comp_settings(app);
                             close = true;
                         }
                     }
+                    PanelKind::Composition | PanelKind::Viewer(_) => {
+                        let scope = format!("panel.menu.{}", panel.id());
+                        let comp = viewers::id_of(panel).and_then(|id| viewers::comp_of(app, id));
+                        let mut picked = None;
+                        if let Some(comp) = comp {
+                            picked = viewer::comp_entries(ui, &mut app.auto, &app.session, &scope, comp);
+                            ui.separator();
+                        }
+                        let params = serde_json::json!({});
+                        // New Viewer and View Options… follow their registered commands' availability;
+                        // Show Grid and Title/Action Safe stay enabled as before.
+                        for (key, command, label, registered) in [
+                            ("newViewer", "view.newViewer", "New Viewer", true),
+                            ("viewOptions", "view.options", "View Options…", true),
+                            ("grid", "view.grid", "Show Grid", false),
+                            ("safeMargins", "view.safeMargins", "Title/Action Safe", false),
+                        ] {
+                            let enabled = !registered || app.session.is_enabled(command);
+                            let response = ui.add_enabled(enabled, egui::Button::new(crate::i18n::context_item(command, &params, label)));
+                            app.auto.add(&format!("{scope}.{key}"), response.rect, label);
+                            if response.clicked() {
+                                picked = Some((command.to_owned(), params.clone()));
+                            }
+                        }
+                        if let Some((command, params)) = picked {
+                            if let Err(e) = crate::menus::invoke(app, &ui.ctx().clone(), &command, params) {
+                                app.ui.status = e;
+                            }
+                            close = true;
+                        }
+                    }
+                    _ => {
+                        ui.label(egui::RichText::new(crate::i18n::label(app, "window.panel", panel.title())).weak());
+                    }
                 }
-                _ => {
-                    ui.label(egui::RichText::new(crate::i18n::label(app, "window.panel", panel.title())).weak());
-                }
-            }
+            });
         });
     });
     if close || crate::widgets::pressed_outside(ui.ctx(), &area.response) {
@@ -504,6 +541,40 @@ mod panel_menu_viewport_tests {
             let rect = pass(&mut app, &ctx, egui::ViewportId::ROOT, 1200.0, vec![]).unwrap();
             assert!((rect.width() - first.width()).abs() < 1.0, "and stays there, pass after pass: {rect:?}, first {first:?}");
         }
+    }
+
+    /// Each entry spans the menu with its label at the left edge, and a press past the end of the
+    /// label takes it.
+    #[test]
+    fn the_menus_entries_span_it_with_their_labels_at_the_left() {
+        fn labels(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| labels(s, out)),
+                egui::Shape::Text(t) => out.push((t.galley.text().to_owned(), t.visual_bounding_rect())),
+                _ => {}
+            }
+        }
+        let mut app = EffectcraftApp::new(Session::default());
+        let ctx = egui::Context::default();
+        open(&ctx, egui::ViewportId::ROOT);
+        let menu = (0..3).filter_map(|_| pass(&mut app, &ctx, egui::ViewportId::ROOT, 1200.0, vec![])).last().unwrap();
+        let mut texts = vec![];
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 400.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| panel_menu_popup(&mut app, ui));
+        out.shapes.iter().for_each(|c| labels(&c.shape, &mut texts));
+        out.textures_delta.clear();
+        assert!(texts.len() > 4, "the menu's entries: {texts:?}");
+        for (text, rect) in &texts {
+            assert!(rect.min.x - menu.min.x < 20.0, "{text:?} starts at the left edge: {rect:?} in {menu:?}");
+        }
+        let close = texts.iter().find(|(text, _)| text == "Close Panel").expect("the Close Panel entry").1;
+        let past = egui::pos2(menu.max.x - 12.0, close.center().y);
+        assert!(past.x > close.max.x + 20.0, "past the label's end: {past:?}, {close:?}");
+        pass(&mut app, &ctx, egui::ViewportId::ROOT, 1200.0, press(past));
+        assert!(is_open(&ctx), "a press inside the menu keeps it open");
+        let release = egui::Event::PointerButton { pos: past, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE };
+        pass(&mut app, &ctx, egui::ViewportId::ROOT, 1200.0, vec![release]);
+        assert!(!is_open(&ctx), "and its release takes the entry");
     }
 
     #[test]

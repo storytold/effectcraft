@@ -4,7 +4,7 @@ std::thread_local! {
 }
 
 use super::accel::{Accelerator, Backend, CpuFx, FxStep, FxTarget};
-use super::footage::{FootageSource, is_vector_footage};
+use super::footage::{FootageSource, RenderRead, continuously_rasterised};
 use super::frames::{blend_frames, cineon_frame, content_bounds, field_frame, frame_blend_mode, frame_position, frame_size, interpret_pixels, roi_inside};
 use super::fx_host::{FxHost, essential_overrides};
 use super::opts::{Collapse3d, LayerTiming, MAX_THROUGH, RenderOpts, Through};
@@ -55,6 +55,71 @@ pub struct PropertyOverride {
     pub(crate) keys: Vec<Keyframe>,
     /// A Font control changes only the font of the target text, not its text.
     pub(crate) font: bool,
+}
+
+/// How [`Renderer::warp_effect_source`] lays out the placed buffer.
+pub(crate) struct Placement {
+    /// Buffer pixels per destination unit, lowered only to stay within the memory budget.
+    pub(crate) scale: f64,
+    /// A rectangle a later cover allocates at that scale, so it is budgeted for as well.
+    pub(crate) cover: Option<kurbo::Rect>,
+    /// A perspective placement: the camera-depth (`w`) row of source layer → comp, and the
+    /// destination rectangle worth keeping (points near a horizon reach far past it).
+    pub(crate) perspective: Option<([f64; 3], kurbo::Rect)>,
+}
+
+/// The part of the convex polygon `points` where `row · (x, y, 1)` is at least `min`.
+fn clip_half_plane(points: &[effectcraft_geom::Vec2], row: [f64; 3], min: f64) -> Vec<effectcraft_geom::Vec2> {
+    let side = |p: effectcraft_geom::Vec2| row[0] * p.x + row[1] * p.y + row[2] - min;
+    let mut out = Vec::with_capacity(points.len() + 1);
+    for (&a, &b) in points.iter().zip(points.iter().cycle().skip(1)) {
+        let (fa, fb) = (side(a), side(b));
+        if fa >= 0.0 {
+            out.push(a);
+        }
+        if (fa >= 0.0) != (fb >= 0.0) {
+            out.push(a + (b - a) * (fa / (fa - fb)));
+        }
+    }
+    out
+}
+
+/// [`effectcraft_raster::accumulate_warp`] for a perspective `m` (`source` pixel → `img` pixel),
+/// leaving out what a plain divide by `w` would draw mirrored or the camera does not see: `img`
+/// points whose `w` is not positive (beyond the horizon) and source points nearer than the
+/// camera's near plane (`depth` is the `w` row of source layer → comp).
+fn accumulate_in_front(img: &mut Image, source: &Buf, m: &effectcraft_geom::Mat3, depth: [f64; 3], sampling: effectcraft_raster::Sampling, weight: f32) {
+    use effectcraft_raster::Sampling;
+    use rayon::prelude::*;
+    let Some(inverse) = m.inverse() else { return };
+    let (width, height) = (f64::from(source.img.width), f64::from(source.img.height));
+    img.data.par_chunks_mut((img.width as usize).max(1)).enumerate().for_each(|(y, row)| {
+        for (x, px) in row.iter_mut().enumerate() {
+            let [a, b, w] = inverse.0.map(|r| r[0] * (x as f64 + 0.5) + r[1] * (y as f64 + 0.5) + r[2]);
+            if w.is_nan() || w <= 0.0 {
+                continue;
+            }
+            let p = vec2(a / w, b / w);
+            let layer = vec2((p.x - source.offset[0]) / source.scale, (p.y - source.offset[1]) / source.scale);
+            if depth[0] * layer.x + depth[1] * layer.y + depth[2] < three_d::camera::NEAR {
+                continue;
+            }
+            if p.x < -1.0 || p.y < -1.0 || p.x > width + 1.0 || p.y > height + 1.0 {
+                continue;
+            }
+            let s = match sampling {
+                Sampling::Nearest => source.img.get(p.x.floor() as i64, p.y.floor() as i64),
+                Sampling::Bilinear => source.img.sample_bilinear(p.x, p.y),
+                Sampling::Bicubic => source.img.sample_bicubic(p.x, p.y),
+            };
+            if s[3] <= 0.0 {
+                continue;
+            }
+            for (d, s) in px.iter_mut().zip(s) {
+                *d += s * weight;
+            }
+        }
+    });
 }
 
 /// A Media Replacement an Essential Properties override gives a footage layer of a collapsed
@@ -111,6 +176,9 @@ fn blended_frame_key(f: &Footage, seed: impl std::hash::Hash) -> u64 {
     // Every file of a sequence: the key must tell two projects apart whose items share an id
     // and a first frame (on disk, no project-wide salt does, #3184).
     f.sequence.hash(&mut h);
+    if f.mpeg_picture_clock {
+        "mpeg-picture-clock".hash(&mut h);
+    }
     (f.alpha as u8).hash(&mut h);
     if f.alpha == effectcraft_project::AlphaMode::Premultiplied {
         f.premul_color.map(f32::to_bits).hash(&mut h);
@@ -120,6 +188,14 @@ fn blended_frame_key(f: &Footage, seed: impl std::hash::Hash) -> u64 {
         [c.converted_black, c.converted_white, c.black, c.white, c.gamma, c.rolloff].map(f32::to_bits).hash(&mut h);
     }
     h.finish()
+}
+
+#[test]
+fn blended_frames_distinguish_mpeg_picture_clocks() {
+    let mut f = Footage { path: "clip.ts".into(), kind: FootageKind::Video, ..Default::default() };
+    let legacy = blended_frame_key(&f, (&f.path, 1));
+    f.mpeg_picture_clock = true;
+    assert_ne!(legacy, blended_frame_key(&f, (&f.path, 1)));
 }
 
 /// The property and media overrides of a collapsed precomp layer. `None` when its Essential
@@ -178,16 +254,22 @@ fn collapsed_instance(ctx: &EvalCtx, layer: &Layer, item: ItemId) -> Option<(Vec
     Some((property, media))
 }
 
+pub(super) type CycleChecks = std::sync::Mutex<std::collections::HashMap<(ItemId, ItemId), bool>>;
+
 impl<'a> Renderer<'a> {
     /// A renderer over `project` and `footage` with the given options.
     pub fn new(project: &'a Project, footage: &'a dyn FootageSource, opts: RenderOpts) -> Renderer<'a> {
         Renderer {
+            frame_lookup: None,
             project,
+            cycle_checks: None,
             footage,
             expr: None,
             opts,
             cache: None,
             reads: None,
+            object_matte_warning: None,
+            vector_failure: None,
             profile: None,
             accel: None,
             depth: 0,
@@ -208,7 +290,7 @@ impl<'a> Renderer<'a> {
     /// The layer cache to keep this render's buffers in: none once its footage reads were
     /// called off, as they may have come back empty ([`FootageSource::called_off`], #329).
     pub(crate) fn cache_to_keep(&self) -> Option<&'a LayerCache> {
-        self.cache.filter(|_| !self.footage.called_off())
+        self.cache.filter(|_| !self.footage.called_off() && self.vector_failure.is_none_or(|failure| failure.get().is_none()))
     }
 
     /// `read`, a read of this render's footage source, with the files it uses noted in
@@ -231,6 +313,9 @@ impl<'a> Renderer<'a> {
     /// [`Renderer::reads`].
     pub(crate) fn cached(&self, key: Option<u64>) -> Option<(Arc<Buf>, Arc<ReadFiles>)> {
         let (buf, files) = self.cache?.get(key?)?;
+        if files.object_matte_mismatch() {
+            self.warn_object_matte_mismatch();
+        }
         if let Some(log) = self.reads {
             log.note_all(&files);
         }
@@ -243,14 +328,43 @@ impl<'a> Renderer<'a> {
     /// too: its pixels are the ones this render uses (a file that changed between the two reads
     /// then has two identities, and the list is incomplete).
     pub(crate) fn keep(&self, key: Option<u64>, buf: Arc<Buf>, files: &Arc<ReadFiles>) -> (Arc<Buf>, Arc<ReadFiles>) {
-        let (Some(c), Some(k)) = (self.cache_to_keep(), key) else { return (buf, files.clone()) };
+        // (a buffer made without a picture it needs is shown, never kept: see
+        // `ReadFiles::is_partial`)
+        let (Some(c), Some(k)) = (self.cache_to_keep().filter(|_| !files.is_partial()), key) else { return (buf, files.clone()) };
         let (kept, kept_files) = c.insert(k, buf, files.clone());
-        if !Arc::ptr_eq(&kept_files, files)
-            && let Some(log) = self.reads
-        {
-            log.note_all(&kept_files);
+        if !Arc::ptr_eq(&kept_files, files) {
+            if kept_files.object_matte_mismatch() {
+                self.warn_object_matte_mismatch();
+            }
+            if let Some(log) = self.reads {
+                log.note_all(&kept_files);
+            }
         }
         (kept, kept_files)
+    }
+
+    pub(crate) fn note_object_matte_mismatch(&self) {
+        if let Some(log) = self.reads {
+            log.note_object_matte_mismatch();
+        }
+        self.warn_object_matte_mismatch();
+    }
+
+    fn warn_object_matte_mismatch(&self) {
+        if let Some(warning) = self.object_matte_warning
+            && log::log_enabled!(log::Level::Warn)
+        {
+            warning.call_once(|| log::warn!("Object Matte is using a live matte because its saved matte cannot be used: its settings changed since it was frozen, or the saved data is damaged or does not fit the layer. Unfreeze and freeze again."));
+        }
+    }
+
+    /// What this render reads lacks a picture it needs (a preview shows a frame blend's available
+    /// neighbour): noted in [`Renderer::reads`], so neither the buffer being made nor any buffer
+    /// made from it is kept ([`ReadFiles::is_partial`]).
+    fn note_partial(&self) {
+        if let Some(log) = self.reads {
+            log.mark_partial();
+        }
     }
 
     /// Run `make`, which makes a buffer to keep under `key` in the layer cache, on this renderer
@@ -287,8 +401,9 @@ impl<'a> Renderer<'a> {
     }
 
     /// What this renderer passes down to the layers it draws beyond their own switches
-    /// ([`RenderOpts::nested_switches`], the switches inherited from the precomp layers above,
-    /// motion blur on): part of the cache key of a buffer that reads other layers.
+    /// ([`RenderOpts::nested_switches`], the quality inherited from the precomp layers above and
+    /// the containing comp's Enable Motion Blur switch, motion blur on): part of the cache key of
+    /// a buffer that reads other layers.
     pub(crate) fn nested_look(&self) -> u64 {
         let inherited = match self.inherited {
             None => 0,
@@ -304,19 +419,33 @@ impl<'a> Renderer<'a> {
         0x6e65_7374_0000_0000 | inherited << 2 | u64::from(self.opts.nested_switches) << 1 | u64::from(self.opts.motion_blur)
     }
 
-    /// A layer's Motion Blur switch, limited by the precomp layers above it.
-    pub(crate) fn layer_motion_blur(&self, layer: &Layer) -> bool {
-        layer.switches.motion_blur && self.inherited.is_none_or(|(_, mb)| mb)
+    /// The Enable Motion Blur switch in effect for `ctx`'s comp: with
+    /// [`RenderOpts::nested_switches`] on, a nested comp follows the comp it is rendered in (that
+    /// comp's effective switch, all the way up); otherwise, and at the top level, its own.
+    pub(crate) fn comp_motion_blur(&self, ctx: &EvalCtx) -> bool {
+        match self.inherited {
+            Some((_, mb)) if self.opts.nested_switches => mb,
+            _ => ctx.comp.enable_motion_blur,
+        }
     }
 
-    /// The renderer for the nested comp of precomp layer `layer`: its switches pass down when
-    /// [`RenderOpts::nested_switches`] is on.
-    fn nested_through(&self, layer: &Layer) -> Renderer<'a> {
+    /// The renderer for the nested comp of precomp layer `layer` in `ctx`'s comp: with
+    /// [`RenderOpts::nested_switches`] on, the precomp layer's Quality limits the nested layers
+    /// and the nested comp follows this comp's Enable Motion Blur switch. The precomp layer's
+    /// own Motion Blur switch blurs only its own motion here, not the nested layers.
+    fn nested_through(&self, ctx: &EvalCtx, layer: &Layer) -> Renderer<'a> {
         let mut sub = self.nested();
         if self.opts.nested_switches {
-            sub.inherited = Some((self.quality(layer), self.layer_motion_blur(layer)));
+            sub.inherited = Some((self.quality(layer), self.comp_motion_blur(ctx)));
         }
         sub
+    }
+
+    // Nested draws share answers only while rendering the same immutable project.
+    pub(super) fn comp_contains(&self, outer: ItemId, inner: ItemId) -> bool {
+        let Some(checks) = self.cycle_checks else { return self.project.comp_contains(outer, inner) };
+        let mut memo = checks.lock().unwrap_or_else(|e| e.into_inner());
+        *memo.entry((outer, inner)).or_insert_with(|| self.project.comp_contains(outer, inner))
     }
 
     /// The render options one level down (precomps, collapsed precomps, comps read by effects):
@@ -351,7 +480,7 @@ impl<'a> Renderer<'a> {
     /// blending, recursion) or draws nothing (outside the nested comp's span): use the CPU path.
     pub fn precomp_source(&self, ctx: &EvalCtx, layer: &Layer) -> Option<(Renderer<'a>, ItemId, Tick, f64)> {
         let LayerSource::Comp { item } = layer.source else { return None };
-        if layer.switches.adjustment || self.project.comp_contains(item, ctx.comp_id) {
+        if layer.switches.adjustment || self.comp_contains(item, ctx.comp_id) {
             return None;
         }
         let nc = self.project.comp(item)?;
@@ -364,7 +493,7 @@ impl<'a> Renderer<'a> {
         }
         let s = self.opts.scale;
         let bs = if s < 1.0 && nc.preserve_resolution { 1.0 } else { s };
-        let base = self.nested_through(layer);
+        let base = self.nested_through(ctx, layer);
         Some((Renderer { opts: RenderOpts { scale: bs, ..base.opts }, ..base }, item, lt, bs))
     }
 
@@ -378,7 +507,7 @@ impl<'a> Renderer<'a> {
             return None;
         }
         let LayerSource::Comp { item } = &layer.source else { return None };
-        if self.project.comp_contains(*item, ctx.comp_id) || self.project.comp(*item).is_none() {
+        if self.comp_contains(*item, ctx.comp_id) || self.project.comp(*item).is_none() {
             return None;
         }
         if layer.masks().is_some_and(|m| !m.children.is_empty()) {
@@ -421,9 +550,9 @@ impl<'a> Renderer<'a> {
             media_overrides: &collapsed.media_overrides,
             ..*ctx
         };
-        let (l2c, _) = ctx.layer_to_comp(layer);
+        let (l2c, _) = self.layer_to_comp(ctx, layer);
         let outer = Some(self.outer.map_or(l2c, |o| o * l2c));
-        let world = ctx.world_matrix(layer);
+        let world = self.world_matrix(ctx, layer);
         let c3 = Collapse3d {
             world: self.collapse3d.map_or(world, |c| c.world * world),
             cam: three_d::compose::camera_for(self, ctx),
@@ -437,10 +566,20 @@ impl<'a> Renderer<'a> {
         if let Some(slot) = slot {
             *slot = Some(link);
         }
-        Some((
-            Renderer { opts: self.nested_opts(), depth: self.depth + 1, outer, opacity_mul: opacity, collapse3d: Some(c3), through, through_lost, ..*self },
-            nctx,
-        ))
+        // The nested comp follows this comp's Enable Motion Blur switch as a flattened one does
+        // (`nested_through`); the quality the layers inherit stays this comp's.
+        let inherited = self.inherited_into(ctx);
+        let sub =
+            Renderer { opts: self.nested_opts(), depth: self.depth + 1, outer, opacity_mul: opacity, collapse3d: Some(c3), through, through_lost, ..*self };
+        Some((Renderer { inherited, ..sub }, nctx))
+    }
+
+    /// What a comp rendered inside `ctx`'s comp inherits without a precomp layer's Quality (a
+    /// collapsed precomp, a precomp's auxiliary channels): with [`RenderOpts::nested_switches`]
+    /// on, this comp's inherited quality (Best: no limit) and its Enable Motion Blur switch in
+    /// effect; otherwise what this comp inherited.
+    pub(crate) fn inherited_into(&self, ctx: &EvalCtx) -> Option<(Quality, bool)> {
+        if self.opts.nested_switches { Some((self.inherited.map_or(Quality::Best, |(q, _)| q), self.comp_motion_blur(ctx))) } else { self.inherited }
     }
 
     pub(crate) fn opacity_mul(&self) -> f32 {
@@ -495,14 +634,14 @@ impl<'a> Renderer<'a> {
             LayerSource::Text | LayerSource::Shape => true,
             LayerSource::Footage { item } => {
                 let item = ctx.media_item(layer, item);
-                layer.switches.collapse && matches!(self.project.item(item).map(|i| &i.kind), Some(ItemKind::Footage(f)) if is_vector_footage(f))
+                matches!(self.project.item(item).map(|i| &i.kind), Some(ItemKind::Footage(f)) if continuously_rasterised(layer, f))
             }
             _ => false,
         };
         if !continuous {
             return s;
         }
-        let (l2c, _) = ctx.layer_to_comp(layer);
+        let (l2c, _) = self.layer_to_comp(ctx, layer);
         let m = self.outer.map_or(l2c, |o| o * l2c);
         let a = layer.transform().map(|tr| ctx.v3(layer, tr, "anchor", [0.0; 3])).unwrap_or([0.0; 3]);
         let p0 = m.apply(vec2(a[0], a[1]));
@@ -516,6 +655,11 @@ impl<'a> Renderer<'a> {
         // a whole number maps the unit vectors to lengths a hair over 1, which must stay 1 (#390:
         // rounded up to 2^¼, unscaled text was drawn larger and resampled, softer).
         let mut k = 2f64.powf((k.log2() * 4.0 - 1e-6).ceil() / 4.0).clamp(1.0 / 16.0, 64.0);
+        // The area cap below is at least one. Avoid constructing glyph
+        // paths before a cache lookup when measuring has no side effects.
+        if k <= 1.0 && matches!(layer.source, LayerSource::Text) && text::plain_bundled_text(ctx, layer) {
+            return s * k;
+        }
         // Keep the buffer within about 16 million pixels (of the part the output shows, when
         // only that is rasterised: see `raster_clip`).
         if let Some(b) = content_bounds(ctx, layer) {
@@ -530,6 +674,39 @@ impl<'a> Renderer<'a> {
             k = k.min((16.0e6 / area).sqrt().max(1.0));
         }
         s * k
+    }
+
+    /// The scale of the buffer `layer`'s effects run on (pixels per effect-space unit): the
+    /// render scale for adjustment layers and composition-space effects, the decoded picture's
+    /// for footage and comp proxies, full size for a Preserve Resolution precomp, else
+    /// [`Self::raster_scale`].
+    pub(crate) fn effect_buffer_scale(&self, ctx: &EvalCtx, layer: &Layer) -> f64 {
+        let s = self.opts.scale;
+        if layer.switches.adjustment || ctx.effects_in_comp(layer) {
+            return s;
+        }
+        // A decoded picture `px` pixels wide for `w`×`h` layer pixels (see `footage_layout`).
+        let picture = |px: u32, w: u32, h: u32| {
+            let native = f64::from(px.max(1)) / f64::from(w.max(1));
+            if self.reduced_size(w, h).is_some() && native >= 1.0 { s } else { native }
+        };
+        match layer.source {
+            LayerSource::Footage { item } => {
+                let item = ctx.media_item(layer, item);
+                match self.project.item(item).map(|i| &i.kind) {
+                    Some(ItemKind::Footage(f)) if !(layer.switches.collapse && crate::is_vector_footage(f)) => {
+                        picture(self.proxy_for(item).unwrap_or(f).width, f.width, f.height)
+                    }
+                    _ => self.raster_scale(ctx, layer),
+                }
+            }
+            LayerSource::Comp { item } => match (self.project.comp(item), self.proxy_for(item)) {
+                (Some(nc), Some(proxy)) => picture(proxy.width, nc.width, nc.height),
+                (Some(nc), None) if s < 1.0 && nc.preserve_resolution => 1.0,
+                _ => s,
+            },
+            _ => self.raster_scale(ctx, layer),
+        }
     }
 
     /// The layer-space part of a 3D text or shape layer the output shows, when only that part
@@ -631,10 +808,12 @@ impl<'a> Renderer<'a> {
     /// while no longer [available](Accelerator::available). Decided when the accelerator answers:
     /// a frame it rendered never counts, whatever another frame does to the device afterwards.
     pub fn comp_frame_noting_gpu_loss(&self, comp_id: ItemId, t: Tick) -> (Image, bool) {
+        let checks = CycleChecks::default();
+        let renderer = Renderer { cycle_checks: self.cycle_checks.or(Some(&checks)), ..*self };
         let lost = std::cell::Cell::new(false);
-        let img = self
+        let img = renderer
             .comp_frame_with(comp_id, t, false, |a| {
-                let img = a.comp_frame(self, comp_id, t);
+                let img = a.comp_frame(&renderer, comp_id, t);
                 lost.set(img.is_none() && !a.available());
                 Ok::<_, std::convert::Infallible>(img)
             })
@@ -733,19 +912,18 @@ impl<'a> Renderer<'a> {
             return canvas;
         }
         let ctx = self.ctx(comp_id, comp, t);
-        self.draw_comp(&ctx, &mut canvas, true);
+        let checks = CycleChecks::default();
+        Renderer { cycle_checks: self.cycle_checks.or(Some(&checks)), ..*self }.draw_comp(&ctx, &mut canvas, true);
         // The canvas is already quantised after every layer; only re-encoding changes it.
         if let Some(c) = self.pipe.from_blend() {
-            color::convert(&mut canvas, &c);
-            self.pipe.quantize(&mut canvas);
+            self.pipe.convert_and_quantize(&mut canvas, &c);
         }
         // The top-level comp leaves the working space for the (sRGB) display / output.
         let out = self.output_pipe();
         if self.depth == 0
             && let Some(c) = out.output()
         {
-            color::convert(&mut canvas, &c);
-            self.pipe.quantize(&mut canvas);
+            self.pipe.convert_and_quantize(&mut canvas, &c);
         }
         if self.depth == 0
             && let Some((lin, mode, enc)) = out.output_hdr()
@@ -758,7 +936,12 @@ impl<'a> Renderer<'a> {
 
     /// Draw a comp's layers (bottom to top) into `canvas` (blending space).
     /// `blank`: the canvas is fully transparent (lets the first layer skip re-quantising).
-    fn draw_comp(&self, ctx: &EvalCtx<'a>, canvas: &mut Image, mut blank: bool) {
+    fn draw_comp(&self, ctx: &EvalCtx<'a>, canvas: &mut Image, blank: bool) {
+        let lookup = crate::eval::FrameLookup::new(ctx.comp);
+        Renderer { frame_lookup: Some(&lookup), ..*self }.draw_layers(ctx, canvas, blank);
+    }
+
+    fn draw_layers(&self, ctx: &EvalCtx<'a>, canvas: &mut Image, mut blank: bool) {
         // Bottom-to-top, with runs of consecutive 3D layers depth-sorted (farthest first).
         let visible = self.visible_layers(ctx);
         let mut i = 0;
@@ -868,7 +1051,7 @@ impl<'a> Renderer<'a> {
         }
         let mut mask_shapes = masks::shapes(ctx, layer);
         if ctx.effects_in_comp(layer) {
-            let matrix = ctx.layer_to_comp(layer).0;
+            let matrix = self.layer_to_comp(ctx, layer).0;
             for point in mask_shapes.iter_mut().flat_map(|mask| mask.points.iter_mut()) {
                 let at = matrix.apply(vec2(point[0], point[1]));
                 *point = [at.x, at.y];
@@ -890,7 +1073,7 @@ impl<'a> Renderer<'a> {
                 buf
             });
         }
-        let host = FxHost { r: self, ctx, layer, origin, index: 0, original: original.as_ref() };
+        let host = FxHost { r: self, ctx, layer, origin, index: 0, original: original.as_ref(), aux: &Default::default() };
         let env = EffectEnv {
             masks: &mask_shapes,
             host: Some(&host),
@@ -918,6 +1101,7 @@ impl<'a> Renderer<'a> {
             .collect();
         let accel = self.active_accel();
         let mut k = 0;
+        let mut previous_control = false;
         while k < stack.len() {
             let (i, g, spec) = stack[k];
             // A run of GPU effects goes to the accelerator in one go.
@@ -950,6 +1134,7 @@ impl<'a> Renderer<'a> {
                         let ms = t0.elapsed().as_secs_f64() * 1e3 / run.len() as f64;
                         v.extend(run.iter().map(|(_, _, s)| (format!("{} (gpu)", s.id), ms)));
                     }
+                    previous_control = false;
                     k += run.len();
                     continue;
                 }
@@ -960,10 +1145,16 @@ impl<'a> Renderer<'a> {
             let env = EffectEnv { host: Some(&host), effect_index: i, ..env };
             let ectx = EffectCtx { params: &params, time: lt.seconds(), layer_size, seed: g.uid as u32, adjustment, env };
             let t0 = web_time::Instant::now();
+            // Built-in expression controls pass pixels through. Keep the first integer
+            // conversion (the input may be off-grid), then reuse it until the run ends.
+            let control = spec.id.starts_with("ec.control.");
+            let quantize = !(control && previous_control);
+            previous_control = control;
             target.cpu(&mut |buf| {
                 let mut buf = effectcraft_effects::apply(spec, &ectx, buf);
-                // 8/16 bpc effects write integer pixels.
-                self.pipe.quantize(&mut buf.img);
+                if quantize {
+                    self.pipe.quantize(&mut buf.img);
+                }
                 buf
             });
             if let Some(v) = timing.as_deref_mut() {
@@ -998,7 +1189,7 @@ impl<'a> Renderer<'a> {
                 Some(Buf { img: Image::filled(w, h, px), offset: [0.0; 2], scale: s })
             }
             LayerSource::Comp { item } => {
-                if self.project.comp_contains(*item, ctx.comp_id) {
+                if self.comp_contains(*item, ctx.comp_id) {
                     return None;
                 }
                 // A composition proxy (a rendered still or movie) stands in for the comp. It is
@@ -1012,8 +1203,11 @@ impl<'a> Renderer<'a> {
                 if let Some(pf) = self.proxy_for(*item)
                     && let Some(nc) = self.project.comp(*item)
                 {
-                    let img = self.footage_frame(ctx, layer, *item, pf, lt, None)?;
-                    return Some(self.footage_buf(&img, pf, nc.width, nc.height, false));
+                    let Some(img) = self.required(|| self.footage_frame(ctx, layer, *item, pf, lt, None)) else {
+                        self.note_picture_failure(pf);
+                        return None;
+                    };
+                    return Some(self.footage_buf(img, pf, nc.width, nc.height, false));
                 }
                 // Essential Properties overrides render the nested comp with this instance's
                 // values.
@@ -1023,10 +1217,10 @@ impl<'a> Renderer<'a> {
                 // smaller (the buffer's scale places it).
                 let full = s < 1.0 && self.project.comp(*item).is_some_and(|nc| nc.preserve_resolution);
                 let bs = if full { 1.0 } else { s };
-                let base = self.nested_through(layer);
+                let base = self.nested_through(ctx, layer);
                 let base = Renderer { opts: RenderOpts { scale: bs, ..base.opts }, ..base };
                 let sub = match &tmp {
-                    Some(p) => Renderer { project: p, ..base },
+                    Some(p) => Renderer { project: p, cycle_checks: None, ..base },
                     None => base,
                 };
                 // Frame blending between the nested comp's frames (time-stretched/remapped).
@@ -1051,9 +1245,10 @@ impl<'a> Renderer<'a> {
                     return None;
                 }
                 // Continuously rasterised vector footage: drawn at the on-screen scale.
-                if layer.switches.collapse && is_vector_footage(f) {
+                let continuous = continuously_rasterised(layer, f);
+                if continuous {
                     let k = self.raster_scale(ctx, layer);
-                    if let Some(img) = self.read(|| self.footage.vector_frame(item, f, k)) {
+                    if let Some(img) = self.required(|| self.read(|| self.footage.vector_frame(item, f, k))) {
                         let mut buf = Buf { img: (*img).clone(), offset: [0.0; 2], scale: k };
                         if let Some(c) = self.pipe.media_in(f) {
                             color::convert(&mut buf.img, &c);
@@ -1065,8 +1260,23 @@ impl<'a> Renderer<'a> {
                 if quantized && let Some(buf) = self.footage_buf8(ctx, layer, item, self.proxy_for(item).unwrap_or(f), f, ctx.source_time(layer)) {
                     return Some(buf);
                 }
-                let (img, pf) = self.footage_picture_of(ctx, layer, item, f)?;
-                Some(self.footage_buf(&img, pf, f.width, f.height, quantized && Self::prequantized_footage(layer)))
+                let Some((img, pf)) = self.required(|| self.footage_picture_of(ctx, layer, item, f)) else {
+                    // (a called-off read is no failure: it falls through to `note_picture_failure`,
+                    // which ignores it as well)
+                    if continuous
+                        && let Some(failure) = self.vector_failure
+                        && !self.footage.called_off()
+                    {
+                        failure.get_or_init(|| match self.proxy_for(item) {
+                            Some(proxy) => format!("Could not draw {} or decode its proxy {}", f.path, proxy.path),
+                            None => format!("Could not draw or decode {}", f.path),
+                        });
+                    } else {
+                        self.note_picture_failure(self.proxy_for(item).unwrap_or(f));
+                    }
+                    return None;
+                };
+                Some(self.footage_buf(img, pf, f.width, f.height, quantized && Self::prequantized_footage(layer)))
             }
             // (the font files go to this render's log, which `ctx` may not carry: see
             // [`Renderer::with_reads`])
@@ -1090,6 +1300,28 @@ impl<'a> Renderer<'a> {
         }
     }
 
+    /// `read`, a footage read a strict render ([`Renderer::vector_failure`]) requires, tried once
+    /// more when it comes back empty, before [`Renderer::note_picture_failure`] latches the job's
+    /// failure. The latch is shared by every renderer of the job, including probes whose frames
+    /// are discarded, so one transient failure (an I/O error any read can hit) must not fail an
+    /// export whose read succeeds; a picture that stays unreadable still fails it. A called-off
+    /// read is not retried.
+    fn required<R>(&self, read: impl Fn() -> Option<R>) -> Option<R> {
+        read().or_else(|| (self.vector_failure.is_some() && !self.footage.called_off()).then(&read).flatten())
+    }
+
+    /// Strict renders require the selected movie or vector picture, unless cancelled.
+    fn note_picture_failure(&self, f: &Footage) {
+        let Some(failure) = self.vector_failure else { return };
+        if !f.has_video || self.footage.called_off() || (f.kind != FootageKind::Video && !crate::is_vector_footage(f)) {
+            return;
+        }
+        failure.get_or_init(|| match self.footage.render_problem(f, RenderRead::Ordinary) {
+            Some(why) => format!("Could not decode {}: {why}", f.path),
+            None => format!("Could not decode {}", f.path),
+        });
+    }
+
     /// The proxy footage used for `item` under this render's Proxy Use, if any.
     pub fn proxy_for(&self, item: ItemId) -> Option<&'a Footage> {
         let it = self.project.item(item)?;
@@ -1102,23 +1334,26 @@ impl<'a> Renderer<'a> {
     ///
     /// `quantized`: also clamp and quantise it to the project depth, as [`Renderer::masked_source`]
     /// would (fused with the copy of the cached frame: one pass over it instead of three).
-    fn footage_buf(&self, img: &Image, f: &Footage, w: u32, h: u32, quantized: bool) -> Buf {
+    fn footage_buf(&self, img: Arc<Image>, f: &Footage, w: u32, h: u32, quantized: bool) -> Buf {
         let c = self.pipe.media_in(f);
-        match self.footage_layout(img, w, h) {
+        match self.footage_layout(&img, w, h) {
             FootageLayout::Native { scale } => {
                 let img = match (quantized, &c) {
-                    (true, _) => self.pipe.copy_converted(img, c.as_ref()),
+                    // A blended frame may already own its pixels. Keep them when the
+                    // native float copy would neither transform nor quantise them.
+                    (_, None) if self.pipe.levels.is_none() => Arc::unwrap_or_clone(img),
+                    (true, _) => self.pipe.copy_converted(&img, c.as_ref()),
                     (false, Some(c)) => {
-                        let mut img = img.clone();
+                        let mut img = (*img).clone();
                         color::convert(&mut img, c);
                         img
                     }
-                    (false, None) => img.clone(),
+                    (false, None) => (*img).clone(),
                 };
                 Buf { img, offset: [0.0; 2], scale }
             }
             FootageLayout::Resample { width, height, scale } => {
-                let mut img = effectcraft_raster::resample(img, width, height);
+                let mut img = effectcraft_raster::resample(&img, width, height);
                 if let Some(c) = &c {
                     color::convert(&mut img, c);
                 }
@@ -1225,7 +1460,7 @@ impl<'a> Renderer<'a> {
         }
         let item = ctx.media_item(layer, *item);
         let ItemKind::Footage(f) = &self.project.item(item)?.kind else { return None };
-        if !f.has_video || (layer.switches.collapse && is_vector_footage(f)) {
+        if !f.has_video || continuously_rasterised(layer, f) {
             return None;
         }
         let pf = self.proxy_for(item).unwrap_or(f);
@@ -1302,12 +1537,14 @@ impl<'a> Renderer<'a> {
         }
         let fx_margin = effects_margin(ctx, layer)?;
         // (a source that reads whole frames anyway: the whole frame, which the layer cache keeps)
-        if comp_reads_pixels(ctx) || !self.footage.reads_rows(f, ctx.source_time(layer)) {
+        let reads_pixels = || comp_reads_pixels(ctx.comp);
+        let reads_pixels = self.lookup_for(ctx).map_or_else(reads_pixels, |lookup| *lookup.reads_pixels.get_or_init(reads_pixels));
+        if reads_pixels || !self.footage.reads_rows(f, ctx.source_time(layer)) {
             return None;
         }
         // (the transform the compositor places the 2D layer with: a 3D parent's matrix projected
         // to the comp's plane)
-        let inv = ctx.layer_to_comp(layer).0.inverse()?;
+        let inv = self.layer_to_comp(ctx, layer).0.inverse()?;
         let ys: Vec<f64> = [[roi[0], roi[1]], [roi[0] + roi[2], roi[1]], [roi[0], roi[1] + roi[3]], [roi[0] + roi[2], roi[1] + roi[3]]]
             .iter()
             .map(|p| inv.apply(effectcraft_geom::vec2(p[0], p[1])).y)
@@ -1385,13 +1622,21 @@ impl<'a> Renderer<'a> {
                 }
                 // Log scans are converted before they blend: the conversion is not linear.
                 let ((a, b), files) = self.recorded(key, |r| {
-                    let frame = |i| r.read(|| r.footage.frame_with(item, f, f.frame_rate.tick_of(i), None, float)).map(|a| cineon_frame(a, f));
+                    let frame = |i| r.required(|| r.read(|| r.footage.frame_with(item, f, f.frame_rate.tick_of(i), None, float))).map(|a| cineon_frame(a, f));
                     (frame(i), frame(i + 1))
                 });
-                if let (Some(a), Some(b)) = (a, b) {
-                    let img = blend_frames(mode, &a, &b, w as f32);
+                if let (Some(a), Some(b)) = (&a, &b) {
+                    let img = blend_frames(mode, a, b, w as f32);
                     let _kept = self.keep(key, Arc::new(Buf { img: img.clone(), offset: [0.0; 2], scale: 1.0 }), &files);
                     return Some(Arc::new(img));
+                }
+                // Preview can use either neighbour, but never cache it as a complete blend, nor
+                // anything made from it (the layer's input, its buffers, a nested comp's): a
+                // later render retries the missing picture.
+                self.note_picture_failure(f);
+                self.note_partial();
+                if let Some(available) = a.or(b) {
+                    return Some(available);
                 }
             }
         }
@@ -1428,11 +1673,17 @@ impl<'a> Renderer<'a> {
         // A weighted sum in one buffer, divided by the total weight at the end. A frame that does
         // not decode, or has another size than the first (a sequence of mixed sizes), is left
         // out and the mix renormalises over the rest. Log scans are converted before they mix.
-        let ((acc, total), files) = self.recorded(key, |r| {
+        let ((acc, total, complete), files) = self.recorded(key, |r| {
             let mut acc: Option<Image> = None;
             let mut total = 0.0;
+            let mut complete = true;
             for (j, w) in frames {
-                let Some(img) = r.read(|| r.footage.frame_with(item, f, f.frame_rate.tick_of(j), size, float)).map(|a| cineon_frame(a, f)) else { continue };
+                let Some(img) = r.required(|| r.read(|| r.footage.frame_with(item, f, f.frame_rate.tick_of(j), size, float))).map(|a| cineon_frame(a, f))
+                else {
+                    complete = false;
+                    r.note_picture_failure(f);
+                    continue;
+                };
                 let sum = acc.get_or_insert_with(|| Image::new(img.width, img.height));
                 if (sum.width, sum.height) != (img.width, img.height) {
                     continue;
@@ -1445,10 +1696,18 @@ impl<'a> Renderer<'a> {
                 });
                 total += w;
             }
-            (acc, total)
+            (acc, total, complete)
         });
-        let mut img = acc?;
+        let Some(mut img) = acc else {
+            if !complete {
+                self.note_partial();
+            }
+            return None;
+        };
         if total <= 1e-9 {
+            if !complete {
+                self.note_partial();
+            }
             return None;
         }
         let norm = (1.0 / total) as f32;
@@ -1457,7 +1716,13 @@ impl<'a> Renderer<'a> {
                 *c *= norm;
             }
         });
-        let _kept = self.keep(key, Arc::new(Buf { img: img.clone(), offset: [0.0; 2], scale: 1.0 }), &files);
+        // A later render (a strict one too) must retry every sample omitted from a preview: not
+        // kept here, nor in the buffers made from it.
+        if complete {
+            let _kept = self.keep(key, Arc::new(Buf { img: img.clone(), offset: [0.0; 2], scale: 1.0 }), &files);
+        } else {
+            self.note_partial();
+        }
         Some(Arc::new(img))
     }
 
@@ -1499,17 +1764,31 @@ impl<'a> Renderer<'a> {
         };
         let times = self.effect_source_times_with(ctx, layer, Some(source.as_ref()));
         let times = times.as_deref().unwrap_or(std::slice::from_ref(&ctx.time));
+        let transforms: Vec<_> = times.iter().map(|time| self.layer_to_comp(&ctx.at(*time), layer).0).collect();
+        let (size, origin) = ctx.effect_bounds(layer);
+        let cover = kurbo::Rect::new(origin[0], origin[1], origin[0] + size[0], origin[1] + size[1]);
+        let to = Placement { scale: self.opts.scale, cover: Some(cover), perspective: None };
+        Some(self.warp_effect_source(layer, source.as_ref(), &transforms, &to))
+    }
+
+    /// Place content on the destination's pixel grid without allocating the entire domain.
+    pub(crate) fn warp_effect_source(&self, layer: &Layer, source: &Buf, transforms: &[effectcraft_geom::Mat3], to: &Placement) -> Buf {
         let x0 = -source.offset[0] / source.scale;
         let y0 = -source.offset[1] / source.scale;
         let x1 = (source.img.width as f64 - source.offset[0]) / source.scale;
         let y1 = (source.img.height as f64 - source.offset[1]) / source.scale;
         let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
-        let bounds = times
+        let bounds = transforms
             .iter()
-            .filter_map(|time| {
-                let at = ctx.at(*time);
-                let matrix = at.layer_to_comp(layer).0;
-                let points = corners.map(|(x, y)| matrix.apply(vec2(x, y)));
+            .filter_map(|matrix| {
+                let mut points = corners.map(|(x, y)| vec2(x, y)).to_vec();
+                if let Some((depth, _)) = to.perspective {
+                    // `apply` divides by `w` whatever its sign: keep only what is in front of
+                    // the camera and on this side of the destination's horizon.
+                    points = clip_half_plane(&points, depth, three_d::camera::NEAR);
+                    points = clip_half_plane(&points, matrix.0[2], 1e-9);
+                }
+                let points: Vec<_> = points.into_iter().map(|p| matrix.apply(p)).collect();
                 let bounds = kurbo::Rect::new(
                     points.iter().map(|p| p.x).fold(f64::INFINITY, f64::min),
                     points.iter().map(|p| p.y).fold(f64::INFINITY, f64::min),
@@ -1520,19 +1799,19 @@ impl<'a> Renderer<'a> {
             })
             .reduce(|a, b| a.union(b))
             .unwrap_or(kurbo::Rect::ZERO);
+        let bounds = to.perspective.map_or(bounds, |(_, keep)| bounds.intersect(keep));
         let empty = || Buf { img: Image::new(1, 1), offset: [0.0; 2], scale: self.opts.scale };
         if bounds.width() <= 0.0 || bounds.height() <= 0.0 {
-            return Some(empty());
+            return empty();
         }
         // Off-comp paint can cast a shadow or be moved into view by an effect. Retain it,
-        // but budget for the logical domain too: a later cover must not allocate the large
-        // gap between a distant sparse source and the composition at full resolution.
-        let (size, origin) = ctx.effect_bounds(layer);
-        let extent = bounds.union(kurbo::Rect::new(origin[0], origin[1], origin[0] + size[0], origin[1] + size[1]));
+        // but budget for a later cover too: it must not allocate the large gap between a
+        // distant sparse source and the composition at full resolution.
+        let extent = to.cover.map_or(bounds, |cover| bounds.union(cover));
         // Reserve raster-window padding and bound each conversion before casting to u32.
-        let fit = self.opts.scale.min(16_380.0 / extent.width()).min(16_380.0 / extent.height());
+        let fit = to.scale.min(16_380.0 / extent.width()).min(16_380.0 / extent.height());
         if !fit.is_finite() || fit <= 0.0 {
-            return Some(empty());
+            return empty();
         }
         let (factor, _, _) = solid_size((extent.width() * fit).ceil() as u32, (extent.height() * fit).ceil() as u32, 1.0);
         let scale = fit * factor;
@@ -1543,20 +1822,23 @@ impl<'a> Renderer<'a> {
             (bounds.x1 * scale).ceil() / scale,
             (bounds.y1 * scale).ceil() / scale,
         );
-        let Some((width, height, offset)) = text::raster_window(bounds, scale, None) else { return Some(empty()) };
+        let Some((width, height, offset)) = text::raster_window(bounds, scale, None) else { return empty() };
         let mut img = Image::new(width, height);
-        let weight = 1.0 / times.len() as f32;
-        for time in times {
-            let at = ctx.at(*time);
+        let weight = 1.0 / transforms.len() as f32;
+        let mut warp = effectcraft_raster::warp::WarpSource::new(&source.img);
+        for matrix in transforms {
             let m = effectcraft_geom::Mat3::translate(vec2(offset[0], offset[1]))
                 * effectcraft_geom::Mat3::scale(vec2(scale, scale))
-                * at.layer_to_comp(layer).0
+                * *matrix
                 * effectcraft_geom::Mat3::scale(vec2(1.0 / source.scale, 1.0 / source.scale))
                 * effectcraft_geom::Mat3::translate(vec2(-source.offset[0], -source.offset[1]));
-            effectcraft_raster::accumulate_warp(&mut img, &source.img, &m, self.sampling(layer), weight);
+            match to.perspective {
+                Some((depth, _)) => accumulate_in_front(&mut img, source, &m, depth, self.sampling(layer), weight),
+                None => warp.accumulate(&mut img, &m, self.sampling(layer), weight),
+            }
         }
         self.pipe.quantize(&mut img);
-        Some(Buf { img, offset, scale })
+        Buf { img, offset, scale }
     }
 
     /// Fully processed layer buffer (source → masks → effects → layer styles, flattened).
@@ -1580,7 +1862,7 @@ impl<'a> Renderer<'a> {
             return x;
         }
         let mut nb = (*b).clone();
-        color::convert(&mut nb.img, &c);
+        self.pipe.convert_for_blend(&mut nb.img, &c);
         self.keep(key, Arc::new(nb), files).0
     }
 
@@ -1741,14 +2023,14 @@ fn effects_margin(ctx: &EvalCtx, layer: &Layer) -> Option<f64> {
 
 /// Does anything in the comp read layers' pixels where it likes: an enabled effect with a layer
 /// parameter set, or an expression (`sampleImage`).
-fn comp_reads_pixels(ctx: &EvalCtx) -> bool {
+fn comp_reads_pixels(comp: &Comp) -> bool {
     fn group(g: &effectcraft_project::PropGroup, effects: bool) -> bool {
         g.children.iter().any(|c| match c {
             effectcraft_project::Node::Prop(p) => p.has_expression() || (effects && matches!(p.value, effectcraft_keyframe::Value::Layer(Some(_)))),
             effectcraft_project::Node::Group(sub) => group(sub, effects || matches!(sub.kind, effectcraft_project::GroupKind::Effect { .. })),
         })
     }
-    ctx.comp.layers.iter().any(|l| group(&l.props, false))
+    comp.layers.iter().any(|l| group(&l.props, false))
 }
 
 /// Snap cells can be finer than 1/16 unit: preserve every coordinate bit so visible

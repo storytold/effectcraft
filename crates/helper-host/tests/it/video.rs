@@ -41,6 +41,9 @@ struct Fake {
     file: Option<File>,
     slots: Vec<Slot>,
     held: Option<(u64, Vec<u8>)>,
+    /// `bounded` only: the reply to an even frame, sent once the next frame's request is here, so
+    /// the host gets no further unless it has two frames in flight.
+    unsent: Option<VideoReply>,
 }
 
 impl Fake {
@@ -74,7 +77,17 @@ impl Fake {
             max_size: if self.is("huge_caps") { [u32::MAX, u32::MAX] } else { [4096, 4096] },
             rate_control: vec!["bitrate".into()],
         };
-        let device = Device { id: "nvenc:0".into(), name: "Fake GPU".into(), api: "nvenc".into(), driver: "1.0".into(), encode: vec![caps], decode: vec![] };
+        let encode = match self.scenario.as_str() {
+            "split_caps" => vec![
+                EncodeCaps { bit_depths: vec![10], ..caps.clone() },
+                EncodeCaps { profiles: vec!["main".into()], ..caps.clone() },
+                EncodeCaps { rate_control: vec!["cq".into()], ..caps.clone() },
+                EncodeCaps { rate_control: vec![], ..caps },
+            ],
+            "second_caps" => vec![EncodeCaps { max_size: [64, 64], ..caps.clone() }, caps],
+            _ => vec![caps],
+        };
+        let device = Device { id: "nvenc:0".into(), name: "Fake GPU".into(), api: "nvenc".into(), driver: "1.0".into(), encode, decode: vec![] };
         let (video_version, app_min) = match self.scenario.as_str() {
             "hello_video_v2" => (2, "0.0.1"),
             "hello_old_app" => (1, "99.0.0"),
@@ -106,7 +119,15 @@ impl Fake {
             self.write(out.offset, &bytes);
             packets.push(PacketRef { offset, len: bytes.len() as u64, pts: pts as i64, dts: pts as i64, key: pts == 0 });
         }
-        say(&VideoReply::EncodePackets { job, frame: Some(frame), packets });
+        let reply = VideoReply::EncodePackets { job, frame: Some(frame), packets };
+        if self.is("bounded") && frame.is_multiple_of(2) {
+            self.unsent = Some(reply);
+            return;
+        }
+        if let Some(earlier) = self.unsent.take() {
+            say(&earlier);
+        }
+        say(&reply);
     }
 
     fn flush(&mut self, job: u64, out: Region) {
@@ -135,9 +156,13 @@ impl Fake {
             VideoRequest::EncodeOpen(open) if self.is("open_unsupported") => {
                 say(&VideoReply::Error { job: open.job, frame: None, code: ErrorCode::Unsupported, message: "no".into() });
             }
+            VideoRequest::EncodeOpen(open) if self.is("bounded") && (open.slots.len() != 2 || !self.slots.is_empty()) => {
+                say(&VideoReply::Error { job: open.job, frame: None, code: ErrorCode::Encoder, message: "wrong slot count or previous job still open".into() });
+            }
             VideoRequest::EncodeOpen(open) => {
                 self.slots = open.slots;
                 self.held = None;
+                self.unsent = None;
                 say(&VideoReply::EncodeOpened { job: open.job, codec_config: "AQID".into(), delay: 1 });
             }
             VideoRequest::EncodeFrame { job, frame, slot, planes } => self.frame(job, frame, slot, planes.map(|p| p.offset)),
@@ -149,7 +174,8 @@ impl Fake {
                 }
             }
             VideoRequest::Cancel { job } if !self.is("ignore_cancel") => say(&VideoReply::Cancelled { job }),
-            VideoRequest::Cancel { .. } | VideoRequest::EncodeClose { .. } => {}
+            VideoRequest::EncodeClose { .. } => self.slots.clear(),
+            VideoRequest::Cancel { .. } => {}
             VideoRequest::Shutdown => return false,
         }
         true
@@ -157,7 +183,7 @@ impl Fake {
 }
 
 pub fn serve_fake() -> Result<(), String> {
-    let mut fake = Fake { scenario: std::env::var(SCENARIO).unwrap_or_default(), file: None, slots: vec![], held: None };
+    let mut fake = Fake { scenario: std::env::var(SCENARIO).unwrap_or_default(), file: None, slots: vec![], held: None, unsent: None };
     for line in std::io::stdin().lock().lines() {
         let line = line.map_err(|e| e.to_string())?;
         let request: VideoRequest = serde_json::from_str(&line).map_err(|e| format!("bad request {line}: {e}"))?;
@@ -239,26 +265,34 @@ fn expected(frame: u8) -> Vec<u8> {
     vec![0, 0, 0, 4, frame, 10 + frame, 20 + frame, 30 + frame]
 }
 
+fn bounded_jobs(h: &mut VideoHelper) -> Result<bool, VideoError> {
+    // An unaligned input, two output slots and another two outputs for a delay of one.
+    let p = EncodeParams { width: 130, height: 66, ..params() };
+    let pixels = (p.width * p.height) as usize;
+    let input = (pixels as u64 * 3 / 2).next_multiple_of(64);
+    let budget = 2 * input + (4 << 20);
+    for limit in [0, budget - 1] {
+        if !matches!(h.open_encoder_bounded(&p, limit), Err(VideoError::Job { code: ErrorCode::Unsupported, .. })) {
+            return Ok(false);
+        }
+    }
+    let job = h.open_encoder_bounded(&p, budget)?.job;
+    let uv = vec![0; pixels / 4];
+    for f in 0..6 {
+        h.submit(job, &Picture { y: &vec![f; pixels], u: &uv, v: &uv })?;
+    }
+    let packets = h.finish(job)?;
+    Ok(packets.len() == 6 && packets.iter().enumerate().all(|(i, packet)| packet.data.get(5) == Some(&(i as u8))))
+}
+
 fn failure(exe: &Path, scenario: &str, frame_timeout_ms: u64) -> Option<(VideoError, bool)> {
     let mut h = start(exe, scenario, frame_timeout_ms).ok()?;
     let e = encode(&mut h, 6).err()?;
     Some((e, h.is_running()))
 }
 
-pub fn run_checks(exe: &Path) -> bool {
+fn check_capabilities(exe: &Path) -> bool {
     let mut all = true;
-
-    // A job: more frames than fit in flight, so the helper's pace sets ours.
-    let mut h = start(exe, "ok", 20_000).ok();
-    let got = h.as_mut().map(|h| (h.devices().first().map(|d| d.id.clone()), encode(h, 20)));
-    let ok = matches!(&got, Some((Some(id), Ok(p))) if id == "nvenc:0" && p.len() == 20
-        && p.iter().enumerate().all(|(i, p)| p.pts == i as i64 && p.data == expected(i as u8) && p.key == (i == 0)));
-    all &= check("video: frames come back in order with the planes the helper read", ok, got.map(|g| g.1.map(|p| p.len())));
-
-    let opened = h.as_mut().map(|h| h.open_encoder(&params()).map(|o| (o.codec_config, o.delay)));
-    all &= check("video: opened gives the codec config and the delay", matches!(opened, Some(Ok((c, 1))) if c == [1, 2, 3]), "");
-    drop(h);
-
     // Settings the device can't do are refused before anything is opened.
     let mut h = start(exe, "ok", 20_000).ok();
     let refused: Vec<_> = [(WIDTH + 1, HEIGHT), (32, 32), (8192, 8192)]
@@ -275,6 +309,47 @@ pub fn run_checks(exe: &Path) -> bool {
         refused.len(),
     );
     drop(h);
+
+    let mut h = start(exe, "split_caps", 20_000).ok();
+    let split = h.as_mut().and_then(|h| h.open_encoder(&params()).err());
+    all &= check("video: one capability must cover the whole request", matches!(split, Some(VideoError::Job { code: ErrorCode::Unsupported, .. })), &split);
+    drop(h);
+
+    let mut h = start(exe, "second_caps", 20_000).ok();
+    let invalid = [
+        EncodeParams { rate: [0, 1], ..params() },
+        EncodeParams { rate: [30, 0], ..params() },
+        EncodeParams { keyint: 0, ..params() },
+        EncodeParams { bitrate_kbps: 0, ..params() },
+        EncodeParams { profile: "main".into(), ..params() },
+        EncodeParams { colour: Colour { range: ColourRange::Full, ..params().colour }, ..params() },
+    ];
+    let refused = invalid.iter().all(|p| matches!(h.as_mut().map(|h| h.open_encoder(p)), Some(Err(VideoError::Job { code: ErrorCode::Unsupported, .. }))));
+    let after = h.as_mut().map(|h| encode(h, 3).map(|p| p.len()));
+    all &= check("video: invalid settings leave a later matching capability usable", refused && matches!(after, Some(Ok(3))), &after);
+    drop(h);
+
+    all
+}
+
+pub fn run_checks(exe: &Path) -> bool {
+    let mut all = true;
+
+    // A job: more frames than fit in flight, so the helper's pace sets ours.
+    let mut h = start(exe, "ok", 20_000).ok();
+    let got = h.as_mut().map(|h| (h.devices().first().map(|d| d.id.clone()), encode(h, 20)));
+    let ok = matches!(&got, Some((Some(id), Ok(p))) if id == "nvenc:0" && p.len() == 20
+        && p.iter().enumerate().all(|(i, p)| p.pts == i as i64 && p.data == expected(i as u8) && p.key == (i == 0)));
+    all &= check("video: frames come back in order with the planes the helper read", ok, got.map(|g| g.1.map(|p| p.len())));
+
+    let opened = h.as_mut().map(|h| h.open_encoder(&params()).map(|o| (o.codec_config, o.delay)));
+    all &= check("video: opened gives the codec config and the delay", matches!(opened, Some(Ok((c, 1))) if c == [1, 2, 3]), "");
+    drop(h);
+
+    let bounded = start(exe, "bounded", 5_000).map(|mut h| bounded_jobs(&mut h));
+    all &= check("video: the exchange budget includes alignment and delayed output, and a refusal closes the job", matches!(bounded, Ok(Ok(true))), &bounded);
+
+    all &= check_capabilities(exe);
 
     // A helper that advertises absurd limits can't make us allocate or overflow.
     let mut h = start(exe, "huge_caps", 20_000).ok();

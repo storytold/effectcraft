@@ -178,6 +178,16 @@ fn match_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
     // Sampling ▸ Source Frame: the source (and, for the compensation, this layer) is sampled
     // at that frame; the current one when it is this frame or can't be rendered.
     let source = layer_sample_frame(ctx, &b, "noiseSourceLayer").unwrap_or_else(|| layer_or_self(ctx, &b, "noiseSourceLayer", false, false));
+    let comp = (ctx.params.f("compensateForExistingNoise") / 100.0) as f32;
+    if view == 3 {
+        // Preserve source and compensation reads (including frame fitting) even
+        // though their noise statistics cannot affect the blending matte.
+        if comp > 0.0 {
+            own_sample_frame(ctx, &b);
+        }
+        GrainLook::from_params(ctx).blending_matte(ctx, &mut b);
+        return b;
+    }
     let (src_boxes, src_points): (Vec<_>, Vec<_>) = sampling(ctx, &source, b.scale, b.offset).into_iter().unzip();
     let box_col = ctx.params.get("sampling/sampleBoxColor").map(|v| v.as_color()).unwrap_or([1.0, 1.0, 0.0, 1.0]);
     let own_img = || own_sample_frame(ctx, &b).unwrap_or_else(|| b.img.clone());
@@ -207,7 +217,6 @@ fn match_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
         }
     };
     let src_stats = clean_stats(&source, &src_boxes, &src_points);
-    let comp = (ctx.params.f("compensateForExistingNoise") / 100.0) as f32;
     // The own-layer boxes only matter for the compensation term; skip them when it is off.
     let own = if comp > 0.0 {
         let img = own_img();
@@ -242,24 +251,13 @@ fn match_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
         let raw = if look.mono { [at(0); 3] } else { [at(0), at(1), at(2)] };
         let g = look.color(raw);
         let weight = look.weights(c);
-        match view {
-            3 => {
-                let keep = 1.0 - back.as_ref().and_then(|k| k.data.get(i)).copied().unwrap_or(0.0);
-                let v = weight.map(|w| w.clamp(0.0, 1.0) * keep);
-                *px = [v[0], v[1], v[2], 1.0];
-            }
-            _ => {
-                if a <= 0.0 {
-                    return;
-                }
-                let o = [0, 1, 2].map(|k| look.blend(c[k], g[k] * amp[k] * weight[k]));
-                *px = premul(o, a);
-            }
+        if a <= 0.0 {
+            return;
         }
+        let o = [0, 1, 2].map(|k| look.blend(c[k], g[k] * amp[k] * weight[k]));
+        *px = premul(o, a);
     });
-    if view != 3 {
-        blend_back(&mut b, &orig, back.as_ref());
-    }
+    blend_back(&mut b, &orig, back.as_ref());
     if view == 0 {
         crate::noise::preview_compose(ctx, &mut b, &orig);
     }
