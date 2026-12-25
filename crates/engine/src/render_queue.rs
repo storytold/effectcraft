@@ -679,6 +679,17 @@ pub(crate) async fn run_items(
     run_work(work, shared, notify).await;
 }
 
+/// Seconds since `since`, less the `paused` seconds spent waiting at checkpoints.
+fn active_seconds(since: &web_time::Instant, paused: f64) -> f64 {
+    (since.elapsed().as_secs_f64() - paused).max(0.0)
+}
+
+/// An export's timing, measured by the exporter across a pause, without the `paused` seconds.
+pub(crate) fn without_pauses(timing: &mut RenderTiming, paused: f64) {
+    timing.wall_seconds = (timing.wall_seconds - paused).max(0.0);
+    timing.frames_per_second = if timing.wall_seconds > 0.0 { timing.frames as f64 / timing.wall_seconds } else { 0.0 };
+}
+
 async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared)) {
     let t0 = web_time::Instant::now();
     {
@@ -687,6 +698,8 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
     }
     let caches = RunCaches::new(w.cache_budget);
     let _run_end = RunEnd(w.accel.as_deref());
+    // Time spent paused across the run: the run's and the items' times count active time only.
+    let mut run_paused = 0.0_f64;
     for (k, modules) in w.items.iter().enumerate() {
         let Some(PlannedOutput { item, .. }) = modules.first() else { continue };
         if shared.cancel.load(Ordering::Relaxed) {
@@ -694,6 +707,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
             continue;
         }
         let t1 = web_time::Instant::now();
+        let mut item_paused = 0.0_f64;
         lock(&shared.updates).push(ItemUpdate::Started { id: item.id, unix: unix_now() });
         // Every output module encodes the same frames (Composition ▸ Add Output Module); the
         // first module's file is the item's output.
@@ -724,12 +738,16 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                 s.completed_output_frames = completed_output_frames;
                 s.done = 0;
                 s.total = 0;
-                s.elapsed = t0.elapsed().as_secs_f64();
-                s.item_elapsed = t1.elapsed().as_secs_f64();
+                s.elapsed = active_seconds(&t0, run_paused);
+                s.item_elapsed = active_seconds(&t1, item_paused);
                 s.output_elapsed = 0.0;
                 s.remaining = None;
                 shared.checkpoint(s, &mut outcome, &report)
             };
+            item_paused += paused;
+            run_paused += paused;
+            // The exporter times itself from here: the pause before it started is not in its timing.
+            let paused_before_export = paused;
             if shared.cancel.load(Ordering::Relaxed) {
                 outcome.state = OutputState::NotRun;
                 report(outcome);
@@ -766,18 +784,21 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                         outcome.frames_total = total;
                         s.done = done;
                         s.total = total;
-                        s.elapsed = t0.elapsed().as_secs_f64();
-                        s.item_elapsed = t1.elapsed().as_secs_f64();
-                        s.output_elapsed = (output_start.elapsed().as_secs_f64() - paused).max(0.0);
+                        s.elapsed = active_seconds(&t0, run_paused);
+                        s.item_elapsed = active_seconds(&t1, item_paused);
+                        s.output_elapsed = active_seconds(&output_start, paused);
                         s.remaining = (done > 0 && total > 0).then(|| s.output_elapsed / done as f64 * total.saturating_sub(done) as f64);
-                        paused += shared.checkpoint(s, &mut outcome, &report);
+                        let waited = shared.checkpoint(s, &mut outcome, &report);
+                        paused += waited;
+                        item_paused += waited;
+                        run_paused += waited;
                     }
                     notify(shared);
                     !shared.cancel.load(Ordering::Relaxed)
                 })
                 .await;
             // Active time, as the progress figures count it: the pauses are not part of it.
-            outcome.seconds = (output_start.elapsed().as_secs_f64() - paused).max(0.0);
+            outcome.seconds = active_seconds(&output_start, paused);
             outcome.state = match &rr {
                 Ok(res) => {
                     outcome.file = Some(res.path.clone());
@@ -797,6 +818,10 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                     // no progress callback was observed for this segment.
                     completed_output_frames = completed_output_frames.saturating_add(res.frames);
                     if mi == 0 {
+                        let mut res = res;
+                        if let Some(timing) = res.timing.as_mut() {
+                            without_pauses(timing, paused - paused_before_export);
+                        }
                         r = Ok(res);
                     }
                 }
@@ -806,7 +831,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                 }
             }
         }
-        let seconds = t1.elapsed().as_secs_f64();
+        let seconds = active_seconds(&t1, item_paused);
         let up = match r {
             Ok(res) => ItemUpdate::Finished { id: item.id, status: RenderStatus::Done, seconds, output: Some(res.path), timing: res.timing },
             Err(e) if e == CANCELLED => ItemUpdate::Finished { id: item.id, status: RenderStatus::UserStopped, seconds, output: None, timing: None },
@@ -826,7 +851,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
     s.pause_requested = false;
     s.comp_name = None;
     s.output = None;
-    s.elapsed = t0.elapsed().as_secs_f64();
+    s.elapsed = active_seconds(&t0, run_paused);
     s.finished = true;
 }
 

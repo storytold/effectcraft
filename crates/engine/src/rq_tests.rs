@@ -549,6 +549,7 @@ fn a_finished_output_reports_its_active_seconds_without_the_pause() {
     let (mut s, ready, advance) = gif_gate_session();
     let begun = Instant::now();
     s.execute("renderQueue.render", json!({"wait":false})).unwrap();
+    let shared = s.render_job.as_ref().unwrap().shared.clone();
     ready.recv().unwrap();
     s.execute("renderQueue.pause", json!({})).unwrap();
     advance.send(()).unwrap();
@@ -568,6 +569,26 @@ fn a_finished_output_reports_its_active_seconds_without_the_pause() {
     assert_eq!(outcome.state, effectcraft_project::render_queue::OutputState::Done);
     // The output's time plus the time it sat paused cannot exceed the run that contained both.
     assert!(outcome.seconds + paused_for <= whole_run, "seconds {} + paused {paused_for} > run {whole_run}", outcome.seconds);
+    // So does the item's Render Time, which spans the outputs, and the run's elapsed time.
+    let render_time = s.project.render_queue[0].render_time.unwrap();
+    assert!(render_time + paused_for <= whole_run, "render time {render_time} + paused {paused_for} > run {whole_run}");
+    assert!(render_time >= outcome.seconds);
+    let run_elapsed = shared.snapshot().elapsed;
+    assert!(run_elapsed + paused_for <= whole_run, "elapsed {run_elapsed} + paused {paused_for} > run {whole_run}");
+}
+
+#[test]
+fn a_timing_measured_across_a_pause_loses_the_pause_and_its_rate_follows() {
+    use effectcraft_project::render_queue::RenderTiming;
+    // 20 frames over 10 s of wall time, 8 s of it paused: 2 s of work at 10 frames/s.
+    let mut timing = RenderTiming { wall_seconds: 10.0, frames: 20, frames_per_second: 2.0, ..Default::default() };
+    crate::render_queue::without_pauses(&mut timing, 8.0);
+    assert_eq!(timing.wall_seconds, 2.0);
+    assert_eq!(timing.frames_per_second, 10.0);
+    // More paused than measured cannot leave a negative time or a rate from nothing.
+    crate::render_queue::without_pauses(&mut timing, 5.0);
+    assert_eq!(timing.wall_seconds, 0.0);
+    assert_eq!(timing.frames_per_second, 0.0);
 }
 
 #[test]

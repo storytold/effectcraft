@@ -562,7 +562,7 @@ fn queue_drop(app: &EffectcraftApp, ui: &egui::Ui, rect: Rect, p: &egui::Painter
 
 /// Elapsed and estimated remaining seconds at UI time `now`. The job reports them as frames
 /// finish; between reports they count on from the last one, as a clock does, so a slow frame
-/// doesn't read as a stalled render (#2593).
+/// doesn't read as a stalled render (#2593). A paused render's clock stands still.
 fn live_times(ctx: &egui::Context, pr: &effectcraft_engine::render_queue::JobState, now: f64) -> (f64, Option<f64>) {
     let report = (pr.current, pr.done, pr.item_elapsed.to_bits());
     let since = ctx.data_mut(|d| {
@@ -572,7 +572,7 @@ fn live_times(ctx: &egui::Context, pr: &effectcraft_engine::render_queue::JobSta
         }
         seen.1
     });
-    let dt = if pr.finished { 0.0 } else { (now - since).max(0.0) };
+    let dt = if pr.finished || pr.paused { 0.0 } else { (now - since).max(0.0) };
     (pr.item_elapsed + dt, pr.remaining.map(|r| (r - dt).max(0.0)))
 }
 
@@ -1314,6 +1314,9 @@ mod tests {
         assert_eq!(super::live_times(&ctx, &pr, 300.0).1, Some(0.0), "never below zero");
         (pr.done, pr.item_elapsed, pr.remaining) = (3, 31.0, Some(72.0));
         assert_eq!(super::live_times(&ctx, &pr, 301.0), (31.0, Some(72.0)));
+        pr.paused = true;
+        assert_eq!(super::live_times(&ctx, &pr, 350.0).0, 31.0, "a paused job stands still");
+        pr.paused = false;
         pr.finished = true;
         assert_eq!(super::live_times(&ctx, &pr, 400.0), (31.0, Some(72.0)), "a finished job stands still");
     }
