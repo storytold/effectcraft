@@ -266,3 +266,36 @@ fn rms(v: impl Iterator<Item = f32>) -> f32 {
     let (s, n) = v.fold((0.0f64, 0usize), |(s, n), x| (s + (x as f64) * (x as f64), n + 1));
     (s / n.max(1) as f64).sqrt() as f32
 }
+
+#[test]
+fn parallel_closed_gops_match_serial_movie_bytes() {
+    use effectcraft_export::render_queue::Channels;
+
+    // One and two threads both mux two frames per batch. Five-frame GOPs
+    // cross those boundaries and leave a short final GOP on a reused encoder.
+    let serial = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    let parallel = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    let (p, cid) = project(None);
+    let dir = out_dir("closed-gops");
+    for (format, codec) in [
+        (OutputFormat::Hevc, WebmVideoCodec::Vp9),
+        (OutputFormat::Av1, WebmVideoCodec::Vp9),
+        (OutputFormat::WebM, WebmVideoCodec::Av1),
+        (OutputFormat::WebM, WebmVideoCodec::Vp9),
+    ] {
+        let mut om = module(format, 5);
+        om.audio = AudioOutput::On;
+        om.webm_codec = codec;
+        if format == OutputFormat::WebM && codec == WebmVideoCodec::Vp9 {
+            om.channels = Channels::Rgba;
+        } else {
+            om.codec.profile = CodecProfile::Main10;
+        }
+        let bytes = |pool: &rayon::ThreadPool, name| {
+            let path = dir.join(name);
+            pool.install(|| run(&p, cid, &NoFootage, &om, &path));
+            std::fs::read(path).unwrap()
+        };
+        assert!(bytes(&serial, "serial") == bytes(&parallel, "parallel"), "{format:?} {codec:?}");
+    }
+}

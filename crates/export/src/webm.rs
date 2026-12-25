@@ -20,7 +20,6 @@ use craft_audio::pcm_export;
 use effectcraft_project::Comp;
 use effectcraft_project::render_queue::{AudioFormat, Channels};
 use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
-use web_time::Instant;
 
 use crate::encode::{Codes, mix, output_codes, pcm_bytes};
 use crate::pipeline::Stage;
@@ -303,13 +302,15 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         height: h,
         quality,
         full_range: false,
-        keyframe_interval: if job.output.keyframe_interval > 0 { job.output.keyframe_interval } else { (fps * 2.0).round().max(1.0) as u32 },
+        keyframe_interval: job.output.keyint(fps),
         target_kbps: job.output.webm_bitrate.then_some(job.output.bitrate_kbps.max(50)),
         frame_rate: fps,
         loop_filter: true,
     };
-    let mut color_enc = craft_video::vp9::Vp9Encoder::new(cfg.clone());
-    let mut alpha_enc = alpha.then(|| craft_video::vp9::Vp9Encoder::new(cfg.clone()));
+    let mut gops = crate::gop::Gops::new(job, cfg.keyframe_interval, w, h, st.total, || {
+        let make = || craft_video::vp9::Vp9Encoder::new(cfg.clone());
+        Ok((make(), alpha.then(make)))
+    })?;
     let with_audio = wants_audio(job);
     let (span_start, span_end) = job.settings.span(comp);
     let mut audio = OpusTrack::new(job, with_audio, span_start)?;
@@ -336,30 +337,30 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     let mut i = 0;
     while i < total {
         let end = (i + batch).min(total);
-        // Frames render in parallel; the VP9 streams (inter-coded) encode in order, colour and
-        // alpha side by side.
-        let pixels: Vec<Vec<u8>> =
-            job.frames(comp, (i..end).collect(), |_, img| job.pixels(&img, comp, if alpha { Channels::Rgba } else { colour_channels }, w, h)).await;
-        let mut frames: Vec<Frame> = Vec::with_capacity(pixels.len());
-        let t = Instant::now();
-        for (j, px) in pixels.iter().enumerate() {
-            let (color, a) = rayon::join(
-                || {
-                    let (y, u, vv) = craft_video::vp9::rgba_to_yuv420(px, w, h, false);
-                    color_enc.encode_frame(&y, &u, &vv, false)
+        let mut frames = gops
+            .batch(
+                job,
+                comp,
+                i..end,
+                |_, img| job.pixels(&img, comp, if alpha { Channels::Rgba } else { colour_channels }, w, h),
+                |(color_enc, alpha_enc), px, k| {
+                    let (color, a) = rayon::join(
+                        || {
+                            let (y, u, vv) = craft_video::vp9::rgba_to_yuv420(px, w, h, false);
+                            color_enc.encode_frame(&y, &u, &vv, false)
+                        },
+                        || {
+                            alpha_enc.as_mut().map(|ea| {
+                                let (y, u, vv) = craft_video::vp9::alpha_to_yuv420(px, w, h);
+                                ea.encode_frame(&y, &u, &vv, false).data
+                            })
+                        },
+                    );
+                    let bytes = color.data.capacity() + a.as_ref().map_or(0, Vec::capacity);
+                    Ok((Frame { ms: frame_ms(k), track: 1, key: color.key, prev_ms: (k > 0).then(|| frame_ms(k - 1)), data: color.data, alpha: a }, bytes))
                 },
-                || {
-                    alpha_enc.as_mut().map(|ea| {
-                        let (y, u, vv) = craft_video::vp9::alpha_to_yuv420(px, w, h);
-                        ea.encode_frame(&y, &u, &vv, false).data
-                    })
-                },
-            );
-            let k = i + j as u64;
-            frames.push(Frame { ms: frame_ms(k), track: 1, key: color.key, prev_ms: (k > 0).then(|| frame_ms(k - 1)), data: color.data, alpha: a });
-        }
-        drop(pixels);
-        job.add_time(Stage::Encode, t);
+            )
+            .await?;
         let t_end = if end >= total { span_end } else { job.settings.frame_time(comp, end) };
         job.timed_if(with_audio, Stage::Audio, || audio_until(t_end, &mut frames, end >= total))?;
         job.timed(Stage::Write, || -> Result<()> {

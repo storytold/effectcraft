@@ -1,5 +1,5 @@
 //! WebM with AV1 video (`V_AV1`, CodecPrivate = the `av1C` record, per the AV1-in-Matroska
-//! codec mapping) and Opus audio. Frames are rendered in parallel batches and encoded in order
+//! codec mapping) and Opus audio. Frames are rendered in parallel batches and encoded in GOP order
 //! (AV1 inter frames reference the previous frame); each batch becomes one Cluster whose
 //! SimpleBlocks carry the key-frame flag only on AV1 key frames (the Cues-less layout of the
 //! VP9 writer: players seek by scanning clusters).
@@ -10,7 +10,7 @@ use effectcraft_project::Comp;
 use effectcraft_project::render_queue::Channels;
 use effectcraft_time::Tick;
 
-use crate::encode::VideoEncoder;
+use crate::encode::encode_gop_frame;
 use crate::pipeline::Stage;
 use crate::webm::{CLUSTER, OpusTrack, el, el_uint, finish_segment, frame_ms, video_track, vint, webm_head};
 use crate::{Cx, Report, Result, State, batch_size, io, wants_audio};
@@ -43,7 +43,7 @@ fn cluster(blocks: &mut [Block]) -> Vec<u8> {
 pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) -> Result<Report> {
     let rate = job.settings.rate(comp);
     let codes = crate::encode::output_codes(&job.project.settings, job.output.channels);
-    let mut venc = crate::hevc_av1::Av1::new(w, h, rate, job.output, codes)?;
+    let mut gops = crate::gop::Gops::new(job, job.output.keyint(rate.as_f64()), w, h, st.total, || crate::hevc_av1::Av1::new(w, h, rate, job.output, codes))?;
     let with_audio = wants_audio(job);
     let (span_start, span_end) = job.settings.span(comp);
     let mut audio = OpusTrack::new(job, with_audio, span_start)?;
@@ -57,7 +57,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     // The codes the encoder is configured with and writes in its sequence header (`hevc_av1::Av1`).
     // Its pixel conversion, `rgba_to_yuv420_bits`, is BT.709 whatever the codes, matching their
     // matrix 1; a change to either has to keep the two in step.
-    let v = video_track("V_AV1", Some(&venc.av1c()), rate, w, h, false, codes);
+    let v = video_track("V_AV1", Some(&gops.first().av1c()), rate, w, h, false, codes);
     let (head, size_pos, seg_start) = webm_head(duration_ms, &v, &audio);
     job.timed(Stage::Write, || file.write_all(&head).map_err(io))?;
     let mut seg_len = head.len() as u64 - seg_start;
@@ -81,10 +81,9 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
         let end = (i + batch).min(total);
         // RGB, or the alpha matte alone (Channels: Alpha); AV1 in WebM carries no alpha track.
         let channels = if job.output.channels == Channels::Alpha { Channels::Alpha } else { Channels::Rgb };
-        let frames: Vec<Vec<u8>> = job.frames(comp, (i..end).collect(), |_, img| job.pixels(&img, comp, channels, w, h)).await;
-        for (j, px) in frames.iter().enumerate() {
-            let k = i + j as u64;
-            for p in job.timed(Stage::Encode, || venc.encode(px, k))? {
+        let packets = gops.batch(job, comp, i..end, |_, img| job.pixels(&img, comp, channels, w, h), |enc, px, k| encode_gop_frame(enc, px, k)).await?;
+        for (k, ps) in (i..end).zip(packets) {
+            for p in ps {
                 blocks.push(Block { ms: frame_ms(k), track: 1, key: p.key, data: p.data });
             }
         }

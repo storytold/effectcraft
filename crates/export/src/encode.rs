@@ -66,6 +66,12 @@ pub(crate) struct Packet {
     pub(crate) cto: i32,
 }
 
+pub(crate) fn encode_gop_frame(enc: &mut dyn VideoEncoder, px: &[u8], k: u64) -> Result<(Vec<Packet>, usize)> {
+    let packets = enc.encode(px, k)?;
+    let bytes = packets.capacity() * size_of::<Packet>() + packets.iter().map(|p| p.data.capacity()).sum::<usize>();
+    Ok((packets, bytes))
+}
+
 /// A frame for the movie encoder: 8-bit RGBA, or 8-bit 4:2:0 planes already converted on the
 /// render threads (for encoders whose [`VideoEncoder::takes_yuv420`] is true).
 pub(crate) enum Pixels {
@@ -374,16 +380,18 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         c => c,
     };
     let codes = output_codes(&job.project.settings, channels);
-    let mut venc: Box<dyn VideoEncoder> = match fmt {
-        OutputFormat::H264 => Box::new(H264::new(w, h, rate, job.output.bitrate_kbps, codes)?),
-        OutputFormat::Hevc => Box::new(crate::hevc_av1::Hevc::new(w, h, rate, job.output, codes)?),
-        OutputFormat::Av1 => Box::new(crate::hevc_av1::Av1::new(w, h, rate, job.output, codes)?),
-        OutputFormat::Uncompressed => Box::new(crate::uncompressed::Raw::new(w, h, channels == Channels::Rgba)?),
-        _ => Box::new(ProRes::new(w, h, job.output.prores_profile, if channels == Channels::Alpha { Channels::Rgb } else { channels }, prores_colr(codes))),
-    };
+    let mut gops = crate::gop::Gops::new(job, job.output.keyint(rate.as_f64()), w, h, st.total, || -> Result<Box<dyn VideoEncoder>> {
+        Ok(match fmt {
+            OutputFormat::H264 => Box::new(H264::new(w, h, rate, job.output.bitrate_kbps, codes)?),
+            OutputFormat::Hevc => Box::new(crate::hevc_av1::Hevc::new(w, h, rate, job.output, codes)?),
+            OutputFormat::Av1 => Box::new(crate::hevc_av1::Av1::new(w, h, rate, job.output, codes)?),
+            OutputFormat::Uncompressed => Box::new(crate::uncompressed::Raw::new(w, h, channels == Channels::Rgba)?),
+            _ => Box::new(ProRes::new(w, h, job.output.prores_profile, if channels == Channels::Alpha { Channels::Rgb } else { channels }, prores_colr(codes))),
+        })
+    })?;
     let brand = if matches!(fmt, OutputFormat::ProRes | OutputFormat::Uncompressed) { Brand::Mov } else { Brand::Mp4 };
     let batch = batch_size();
-    let yuv = venc.takes_yuv420();
+    let yuv = gops.first().takes_yuv420();
     let render = |_: u64, img: effectcraft_raster::Image| -> Pixels {
         let px = job.pixels(&img, comp, channels, w, h);
         if yuv { Pixels::Yuv420(Yuv420::from_rgba(&px, w as usize, h as usize)) } else { Pixels::Rgba(px) }
@@ -400,25 +408,31 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         Pixels::Yuv420(planes) => venc.encode_yuv420(planes, index),
     };
 
-    let beside = crate::pipeline::Beside::shared();
     let total = st.total;
 
     // Encode the first batch before creating tracks: encoders finalise their config on frame 1.
-    // Each batch encodes while the next one renders.
+    // Single-stream encoders overlap each batch with the next render.
     let first_end = batch.min(total);
-    let first: Vec<Pixels> = batch_frames((0..first_end).collect()).await;
-    let next_end = (first_end + batch).min(total);
-    let (pending, mut ready) = job
-        .beside(beside, batch_frames((first_end..next_end).collect()), || -> Result<Vec<Packet>> {
-            let mut pending = Vec::new();
-            for (k, px) in first.iter().enumerate() {
-                pending.extend(job.timed(Stage::Encode, || encode(&mut venc, px, k as u64))?);
-            }
-            Ok(pending)
-        })
-        .await?;
-    let pending = pending?;
-    drop(first);
+    let rgba = |_, img: effectcraft_raster::Image| job.pixels(&img, comp, channels, w, h);
+    let cq = |enc: &mut Box<dyn VideoEncoder>, px: &[u8], k| encode_gop_frame(enc.as_mut(), px, k);
+    let (pending, mut ready) = if gops.parallel() {
+        let packets = gops.batch(job, comp, 0..first_end, rgba, cq).await?;
+        (packets.into_iter().flatten().collect(), Vec::new())
+    } else {
+        let venc = gops.first();
+        let first: Vec<Pixels> = batch_frames((0..first_end).collect()).await;
+        let next_end = (first_end + batch).min(total);
+        let (pending, ready) = job
+            .beside(crate::pipeline::Beside::shared(), batch_frames((first_end..next_end).collect()), || -> Result<Vec<Packet>> {
+                let mut pending = Vec::new();
+                for (k, px) in first.iter().enumerate() {
+                    pending.extend(job.timed(Stage::Encode, || encode(venc, px, k as u64))?);
+                }
+                Ok(pending)
+            })
+            .await?;
+        (pending?, ready)
+    };
     st.advance(first_end)?;
 
     let path = job.place(job.path, 1);
@@ -440,7 +454,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let mux = Mp4Writer::new(&mut file, opts).map_err(mux_err);
     job.add_time(Stage::Write, t);
     let mut mux: Writer = mux?;
-    let mut entry = venc.sample_entry();
+    let mut entry = gops.first().sample_entry();
     if brand == Brand::Mov && job.settings.field_render != FieldRender::Off {
         let (fw, fh) = job.settings.output_size(comp);
         let (top, left, bottom, right) = job.output.crop.edges(fw, fh, job.settings.effective_scale(comp));
@@ -455,7 +469,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         }
     }
     let mut vcfg = TrackConfig::new(entry, rate.num as u32);
-    if let Some(start) = venc.media_start() {
+    if let Some(start) = gops.first().media_start() {
         // An explicit edit: the convenience `media_start` edit would subtract the B-frame delay
         // from the media duration and drop the last frame.
         let frames_ts = st.total as i128 * rate.den as i128;
@@ -526,23 +540,32 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let mut i = first_end;
     while i < total {
         let end = (i + batch).min(total);
-        let next_end = (end + batch).min(total);
-        let frames = std::mem::take(&mut ready);
-        let (done, next) = job
-            .beside(beside, batch_frames((end..next_end).collect()), || -> Result<()> {
-                for (k, px) in frames.iter().enumerate() {
-                    let ps = job.timed(Stage::Encode, || encode(&mut venc, px, i + k as u64))?;
-                    job.timed(Stage::Write, || write_video(&mut mux, ps))?;
-                }
-                audio_until(&mut mux, frame_end_time(end), &mut cursor)
-            })
-            .await?;
-        done?;
-        ready = next;
+        if gops.parallel() {
+            let packets = gops.batch(job, comp, i..end, rgba, cq).await?;
+            for ps in packets {
+                job.timed(Stage::Write, || write_video(&mut mux, ps))?;
+            }
+            audio_until(&mut mux, frame_end_time(end), &mut cursor)?;
+        } else {
+            let venc = gops.first();
+            let next_end = (end + batch).min(total);
+            let frames = std::mem::take(&mut ready);
+            let (done, next) = job
+                .beside(crate::pipeline::Beside::shared(), batch_frames((end..next_end).collect()), || -> Result<()> {
+                    for (k, px) in frames.iter().enumerate() {
+                        let ps = job.timed(Stage::Encode, || encode(venc, px, i + k as u64))?;
+                        job.timed(Stage::Write, || write_video(&mut mux, ps))?;
+                    }
+                    audio_until(&mut mux, frame_end_time(end), &mut cursor)
+                })
+                .await?;
+            done?;
+            ready = next;
+        }
         st.advance(end - i)?;
         i = end;
     }
-    let tail = job.timed(Stage::Encode, || venc.flush())?;
+    let tail = job.timed(Stage::Encode, || gops.first().flush())?;
     job.timed(Stage::Write, || write_video(&mut mux, tail))?;
     audio_until(&mut mux, span_end, &mut cursor)?;
     // Each write is timed before its error is passed on: a failed export's line keeps the time.

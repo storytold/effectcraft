@@ -234,6 +234,14 @@ pub(crate) fn map_frames_while<I: Send, T: Send>(
     out
 }
 
+/// A panicking encoder fails the export without taking down the render thread.
+pub(crate) fn catch_encode<T>(encode: impl FnOnce() -> T) -> crate::Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(encode)).map_err(|panic| {
+        let why = panic.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default();
+        crate::ExportError::Encode(format!("the encoder stopped unexpectedly: {why}"))
+    })
+}
+
 /// Threads that encode one batch of frames while the next renders ([`Cx::frames_beside`]).
 /// Their own pool: the encoder's parallel steps (colour conversion) would otherwise queue behind
 /// the render's work in the global pool. `None` where threads can't be started (a browser
@@ -753,15 +761,12 @@ impl<'a> Cx<'a> {
             Some(pool) if !self.deferred() => {
                 let mut done = None;
                 let frames = pool.in_place_scope(|s| {
-                    s.spawn(|_| done = Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(encode))));
+                    s.spawn(|_| done = Some(catch_encode(encode)));
                     effectcraft_render::passes::block_on(frames)
                 });
                 match done {
                     Some(Ok(a)) => Ok((a, frames)),
-                    Some(Err(panic)) => {
-                        let why = panic.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default();
-                        Err(crate::ExportError::Encode(format!("the encoder stopped unexpectedly: {why}")))
-                    }
+                    Some(Err(err)) => Err(err),
                     None => Err(crate::ExportError::Encode("the encoder stopped unexpectedly".into())),
                 }
             }

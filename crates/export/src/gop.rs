@@ -1,0 +1,198 @@
+//! Closed GOPs have no cross-keyframe references. Encode one frame of each at a
+//! time, retaining compressed packets instead of whole GOPs of rendered frames.
+
+use std::collections::VecDeque;
+use std::ops::Range;
+
+use effectcraft_project::Comp;
+use effectcraft_project::render_queue::{Channels, OutputFormat, OutputModule, RateControlMode, WebmVideoCodec};
+use effectcraft_raster::Image;
+use rayon::prelude::*;
+
+use crate::pipeline::{Stage, catch_encode};
+use crate::{Cx, Result};
+
+fn workers(om: &OutputModule, w: u32, h: u32, keyint: u64, total: u64, threads: usize) -> usize {
+    // Bitrate controllers carry debt across keyframes, even for a closed GOP.
+    let quality = match om.format {
+        OutputFormat::WebM if om.webm_codec == WebmVideoCodec::Vp9 => !om.webm_bitrate,
+        OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::WebM => om.codec.rate_control == RateControlMode::Quality,
+        _ => false,
+    };
+    if !quality || keyint == 0 || total <= keyint {
+        return 1;
+    }
+    // Estimate the encoder working sets (RGBA, planes, references and motion
+    // search scratch). Allow for padding on thin frames and the second VP9
+    // encoder for alpha. Rendering retains its own in-flight limits.
+    let alpha = om.format == OutputFormat::WebM && om.webm_codec == WebmVideoCodec::Vp9 && om.channels == Channels::Rgba;
+    let pixels = u64::from(w.max(128)) * u64::from(h.max(128));
+    let fit = (320 << 20) / if alpha { 80 } else { 40 } / pixels;
+    (threads as u64).min(16).min(fit).min(total.div_ceil(keyint)).max(1) as usize
+}
+
+struct Lane<E, P> {
+    encoder: E,
+    ready: VecDeque<(P, usize)>,
+}
+
+pub(crate) struct Gops<E, P> {
+    lanes: Vec<Lane<E, P>>,
+    keyint: u64,
+    total: u64,
+    buffered: usize,
+}
+
+impl<E: Send, P: Send> Gops<E, P> {
+    pub fn new(job: &Cx, keyint: u32, w: u32, h: u32, total: u64, make: impl Fn() -> Result<E>) -> Result<Self> {
+        let keyint = u64::from(keyint);
+        let n = if job.deferred() { 1 } else { workers(job.output, w, h, keyint, total, rayon::current_num_threads()) };
+        let lanes = (0..n).map(|_| Ok(Lane { encoder: make()?, ready: VecDeque::new() })).collect::<Result<_>>()?;
+        Ok(Self { lanes, keyint: keyint.max(1), total, buffered: 0 })
+    }
+
+    pub fn parallel(&self) -> bool {
+        self.lanes.len() > 1
+    }
+
+    pub fn first(&mut self) -> &mut E {
+        &mut self.lanes[0].encoder
+    }
+
+    /// Return the original mux batch, even when it cuts across GOPs. All calls
+    /// consume consecutive ranges starting at zero. An encoder is reused only
+    /// after a full GOP, so its next frame is naturally a keyframe.
+    pub async fn batch(
+        &mut self,
+        job: &Cx<'_>,
+        comp: &Comp,
+        range: Range<u64>,
+        render: impl Fn(u64, Image) -> Vec<u8> + Send + Sync,
+        encode: impl Fn(&mut E, &[u8], u64) -> Result<(P, usize)> + Sync,
+    ) -> Result<Vec<P>> {
+        let count = self.lanes.len() as u64;
+        let lane = |k: u64| (k / self.keyint % count) as usize;
+        // Auto measures CPU and GPU on the first contiguous batch. Keep its
+        // sample frames and assign each to the encoder that will continue it.
+        if !self.parallel() || job.choice().is_none() {
+            let frames = job.frames(comp, range.clone().collect(), render).await;
+            return job.timed(Stage::Encode, || {
+                catch_encode(|| frames.iter().zip(range).map(|(px, k)| encode(&mut self.lanes[lane(k)].encoder, px, k).map(|p| p.0)).collect())
+            })?;
+        }
+        let mut out = Vec::new();
+        for k in range {
+            let i = lane(k);
+            if let Some((packet, bytes)) = self.lanes[i].ready.pop_front() {
+                self.buffered -= bytes;
+                out.push(packet);
+                continue;
+            }
+            let lanes = &mut self.lanes[i..];
+            let mut indices = vec![k];
+            // At 64 MiB of queued packets, advance only the next frame due.
+            // At most one batch of new packets can cross the watermark.
+            if self.buffered < 64 << 20 {
+                let mut start = k - k % self.keyint;
+                for lane in lanes.iter().skip(1) {
+                    start = start.saturating_add(self.keyint);
+                    let next = start.saturating_add(lane.ready.len() as u64);
+                    if next >= self.total {
+                        break;
+                    }
+                    indices.push(next);
+                }
+            }
+            let frames = job.frames(comp, indices.clone(), &render).await;
+            let packets = job.timed(Stage::Encode, || {
+                catch_encode(|| {
+                    lanes.par_iter_mut().zip(frames).zip(indices).map(|((lane, px), index)| encode(&mut lane.encoder, &px, index)).collect::<Vec<_>>()
+                })
+            })?;
+            for (j, result) in packets.into_iter().enumerate() {
+                let (packet, size) = result?;
+                if j == 0 {
+                    out.push(packet);
+                } else {
+                    let bytes = size + size_of::<(P, usize)>();
+                    lanes[j].ready.push_back((packet, bytes));
+                    self.buffered += bytes;
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_independent_gops_that_fit_can_run_together() {
+        let mut om = OutputModule::for_format(OutputFormat::Hevc);
+        let count = |om: &OutputModule| workers(om, 1920, 1080, 60, 180, 4);
+        om.codec.rate_control = RateControlMode::Quality;
+        assert!(count(&om) > 1);
+        assert_eq!(workers(&om, u32::MAX, u32::MAX, 1, u64::MAX, usize::MAX), 1);
+        assert_eq!(workers(&om, 32, 32, u32::MAX.into(), 180, 4), 1);
+        om.format = OutputFormat::H264;
+        assert_eq!(count(&om), 1);
+        om.format = OutputFormat::WebM;
+        om.webm_codec = WebmVideoCodec::Vp9;
+        om.webm_bitrate = true;
+        assert_eq!(count(&om), 1);
+        om.webm_bitrate = false;
+        om.codec.rate_control = RateControlMode::Bitrate;
+        assert!(count(&om) > 1);
+        om.webm_codec = WebmVideoCodec::Av1;
+        assert_eq!(count(&om), 1);
+        for format in [OutputFormat::Hevc, OutputFormat::Av1] {
+            om.format = format;
+            assert_eq!(count(&om), 1);
+        }
+    }
+
+    #[test]
+    fn large_packets_pause_lookahead_and_worker_errors_reach_the_caller() {
+        use effectcraft_project::{ItemKind, Project, render_queue::RenderSettings};
+        use effectcraft_render::{NoFootage, passes::block_on};
+        use effectcraft_time::{FrameRate, Tick};
+
+        let mut project = Project::default();
+        let comp = Comp::new(16, 16, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let id = project.add_item("Comp", effectcraft_color::Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let mut output = OutputModule::for_format(OutputFormat::Hevc);
+        output.codec.rate_control = RateControlMode::Quality;
+        let job = crate::Job {
+            project: &project,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp: id,
+            settings: &RenderSettings::default(),
+            output: &output,
+            path: "movie.mp4",
+            sink: None,
+            nested_switches: true,
+            options: Default::default(),
+        };
+        let cx = Cx::new(&job);
+        let comp = cx.comp().unwrap();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let mut gops = pool.install(|| Gops::new(&cx, 4, 16, 16, 13, || Ok(Vec::new()))).unwrap();
+        let encode = |seen: &mut Vec<u64>, _: &[u8], k| {
+            if k == 12 {
+                return Err(crate::ExportError::Encode("last GOP failed".into()));
+            }
+            seen.push(k);
+            Ok((k, 128 << 20)) // Charge a large packet without allocating it.
+        };
+        let render = |_, _| vec![];
+        assert_eq!(block_on(gops.batch(&cx, comp, 0..4, render, encode)).unwrap(), [0, 1, 2, 3]);
+        assert_eq!(gops.lanes[1].encoder, [4], "stop after the first oversized packet");
+        assert_eq!(block_on(gops.batch(&cx, comp, 4..8, render, encode)).unwrap(), [4, 5, 6, 7]);
+        let err = block_on(gops.batch(&cx, comp, 8..9, render, encode));
+        assert!(matches!(err, Err(crate::ExportError::Encode(e)) if e == "last GOP failed"));
+    }
+}
