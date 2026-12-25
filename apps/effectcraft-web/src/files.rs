@@ -68,7 +68,12 @@ pub fn get_for_worker(path: &str) -> Option<(Arc<[u8]>, u64)> {
 /// project (`picture`: its picture-clock edits) without changing what the page plays
 /// ([`Accepted::for_job`]).
 pub fn get_for_job(path: &str, picture: &PicturePaths) -> Option<(Arc<[u8]>, u64)> {
-    ACCEPTED.for_job(&STORE, path, picture.has_sibling(path, false))
+    changed_for_job(path, picture, None)
+}
+
+/// As [`get_for_job`], skipping the revision already sent to this worker.
+pub(crate) fn changed_for_job(path: &str, picture: &PicturePaths, sent: Option<u64>) -> Option<(Arc<[u8]>, u64)> {
+    ACCEPTED.changed_for_job(&STORE, path, picture, sent)
 }
 
 /// Install `bytes` in `pool` under both spellings of `path`'s canonical form
@@ -631,8 +636,7 @@ impl Services for WebServices {
     /// The table's files in `dir` (picked and dropped files sit in `/`): picking or dropping a
     /// numbered file finds the other frames of its image sequence loaded before.
     fn list_dir(&self, dir: &str) -> Vec<String> {
-        let dir = dir.trim_end_matches('/');
-        list().into_iter().map(|(p, _)| p).filter(|p| p.rsplit_once('/').is_some_and(|(d, _)| d == dir)).collect()
+        STORE.files_in_dir(dir)
     }
     /// The table's files (the default asks `std::fs`, which has no files on wasm32).
     fn exists(&self, path: &str) -> bool {

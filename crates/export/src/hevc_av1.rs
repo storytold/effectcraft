@@ -24,6 +24,12 @@ pub(crate) fn rgba_to_yuv420_bits(rgba: &[u8], w: usize, h: usize, bits: u8, y: 
     u.resize(cw * ch, 0);
     v.resize(cw * ch, 0);
     y.par_chunks_mut(w * 2).zip(u.par_chunks_mut(cw).zip(v.par_chunks_mut(cw))).enumerate().for_each(|(cy, (yr, (ur, vr)))| {
+        if w.is_multiple_of(2) && h.is_multiple_of(2) && matches!(bits, 8 | 10) {
+            // Scale the unrounded code. Both depths stay in the positive
+            // limited range, so truncating after adding half rounds exactly.
+            effectcraft_raster::yuv::yuv420_row_pair(&rgba[cy * 8 * w..][..8 * w], yr, ur, vr, |x| (x * scale + 0.5) as u16);
+            return;
+        }
         let rows = yr.len() / w;
         let mut acc = vec![(0f32, 0f32, 0f32); cw];
         for dy in 0..rows {
@@ -180,6 +186,33 @@ mod tests {
         rgba_to_yuv420_bits(&rgba, 2, 2, 10, &mut y, &mut u, &mut v);
         assert_eq!((y[0], y[1]), (940, 64));
         assert_eq!(u.len(), 1);
+    }
+
+    #[test]
+    fn full_cells_match_the_same_pixels_with_an_odd_border() {
+        // The odd frame uses per-pixel division, round() and row accumulators.
+        let (w, h) = (512, 256);
+        let mut seed = 11u32;
+        let mut rgba = vec![0; 4 * w * h];
+        for byte in &mut rgba {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *byte = (seed >> 24) as u8;
+        }
+        // Two cells from a seeded RGB search with order-sensitive Cb ties
+        // at 8 and 10 bits respectively.
+        rgba[..16].copy_from_slice(&[182, 111, 196, 255, 157, 35, 177, 255, 78, 225, 55, 255, 85, 120, 168, 255]);
+        rgba[w * 4..][..16].copy_from_slice(&[88, 80, 243, 255, 215, 23, 101, 255, 176, 237, 59, 255, 79, 37, 94, 255]);
+        let mut padded = rgba.clone();
+        padded.resize(padded.len() + w * 4, 255);
+        let (mut y, mut u, mut v) = (vec![], vec![], vec![]);
+        for bits in [8, 10] {
+            let mut reference = Planes::default();
+            rgba_to_yuv420_bits(&padded, w, h + 1, bits, &mut reference.y, &mut reference.u, &mut reference.v);
+            rgba_to_yuv420_bits(&rgba, w, h, bits, &mut y, &mut u, &mut v);
+            assert_eq!(y, reference.y[..w * h]);
+            assert_eq!(u, reference.u[..w * h / 4]);
+            assert_eq!(v, reference.v[..w * h / 4]);
+        }
     }
 
     #[test]

@@ -943,3 +943,36 @@ fn replace_with_precomp_swaps_every_use_of_the_item_for_one_new_comp() {
     assert!(s.execute("file.replaceWithPrecomp", json!({"item": other.0})).is_err());
     assert!(s.execute("file.replaceWithPrecomp", json!({"item": 999_999})).is_err());
 }
+
+#[test]
+fn related_time_follows_the_first_discovered_path_through_a_diamond() {
+    let mut s = Session::default();
+    let [root, left, right, top] = ["Root", "Left", "Right", "Top"]
+        .map(|name| ItemId(s.execute("comp.new", json!({"name": name, "duration": 10, "frameRate": 10})).unwrap()["comp"].as_u64().unwrap()));
+    let id = solid(&mut s, "#000000");
+    let template = layer(&s, id);
+    let p = std::sync::Arc::make_mut(&mut s.project);
+    for _ in 0..10 {
+        p.add_item("Unrelated", effectcraft_color::Label::Red, None, effectcraft_project::ItemKind::Folder);
+    }
+    for (parent, child, start, stretch) in [
+        (root, ItemId(u64::MAX), 0., 100.),
+        (left, root, 1., 100.),
+        (right, root, 2., 100.),
+        (top, left, 1., 100.),
+        (top, right, 8., -100.),
+        (top, right, 3., 100.),
+        (top, top, 1., 100.),
+    ] {
+        let mut l = template.clone();
+        l.source = effectcraft_project::LayerSource::Comp { item: child };
+        l.start_time = Tick::from_seconds_f64(start);
+        l.stretch = stretch;
+        p.comp_mut(parent).unwrap().layers.push(l);
+    }
+    // The last parent pushed is visited first. Its first instance in Top wins.
+    s.state.times.clear();
+    s.set_time_of(root, Tick::from_seconds_f64(1.0));
+    let expected = [(root, 1.), (left, 2.), (right, 3.), (top, 5.)].map(|(id, t)| (id, Tick::from_seconds_f64(t)));
+    assert_eq!(s.state.times, expected.into_iter().collect());
+}

@@ -71,6 +71,31 @@ fn quantization_steps_per_depth() {
 }
 
 #[test]
+fn consecutive_controls_match_individually_quantized_effects() {
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        let (mut p, cid, comp) = setup(depth);
+        add_solid(&mut p, cid, [0.0; 3], BlendMode::Normal, 100.0);
+        let base = p.comp(cid).unwrap().layers[0].clone();
+        let mut stack = base.clone();
+        let mut singles = Vec::new();
+        for id in ["ec.control.slider", "ec.control.angle", "ec.channel.invert", "ec.control.color", "ec.control.point"] {
+            let mut single = base.clone();
+            super::add_effect(&mut p, &mut single, id, [40.0, 20.0], &[]);
+            super::add_effect(&mut p, &mut stack, id, [40.0, 20.0], &[]);
+            singles.push(single);
+        }
+        let ctx = crate::EvalCtx::new(&p, cid, &comp, Tick::ZERO);
+        let r = Renderer::new(&p, &crate::NoFootage, RenderOpts::default());
+        for adjustment in [false, true] {
+            let input = effectcraft_effects::Buf { img: Image::filled(40, 20, [-0.25, 0.31415, 1.5, 0.723]), scale: 1.0, offset: [0.0; 2] };
+            let expected = singles.iter().fold(input.clone(), |buf, layer| r.apply_effects(&ctx, layer, buf, adjustment));
+            let got = r.apply_effects(&ctx, &stack, input, adjustment);
+            assert_eq!(got.img.data, expected.img.data, "{depth:?}, adjustment={adjustment}");
+        }
+    }
+}
+
+#[test]
 fn linear_blending_of_red_over_green() {
     // 50% red over green: gamma blending gives (0.5, 0.5, 0); 1.0-gamma blending mixes linear
     // light, so each channel is the sRGB encoding of 0.5 linear ≈ 0.735.

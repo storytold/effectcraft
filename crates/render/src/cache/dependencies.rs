@@ -48,7 +48,14 @@ impl Dependencies<'_> {
         for node in &g.children {
             match node {
                 Node::Prop(p) => {
-                    if let Some(id) = ctx.value(layer, p).as_layer() {
+                    // Avoid cloning large static paths just to check for a layer reference.
+                    // Position may combine separated axes even without keys.
+                    let selected = if !p.is_animated() && !p.has_expression() && ctx.property_overrides.is_empty() && p.match_id != "position" {
+                        p.value.as_layer()
+                    } else {
+                        ctx.value(layer, p).as_layer()
+                    };
+                    if let Some(id) = selected {
                         p.uid.hash(self.h);
                         id.hash(self.h);
                         let other = ctx.layer(LayerId(id));
