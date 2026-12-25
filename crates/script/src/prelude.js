@@ -62,8 +62,10 @@ function __enum(name, keys, base) {
   e.__name = name;
   e.__keys = keys;
   e.__base = base;
+  __enum.all.push(e);
   return e;
 }
+__enum.all = [];
 function __enumKey(e, v) {
   var i = v - e.__base;
   return i >= 0 && i < e.__keys.length ? e.__keys[i] : null;
@@ -134,6 +136,18 @@ __justKey[ParagraphJustification.FULL_JUSTIFY_LASTLINE_FULL] = "justifyAll";
 
 // ------------------------------------------------------------------ output, $ and dialogs
 
+// Assigned, not declared: a script can then have its own `const` with the name.
+__ecGlobal.generateRandomNumber = function () { return Math.random(); };
+// The list and lookup are passed in, so a script's own function of the same name does not replace them.
+(function (all, keyOf) {
+  __ecGlobal.getEnumAsString = function (value) {
+    for (const e of all) {
+      var key = typeof value === "number" && keyOf(e, value);
+      if (key) return e.__name + "." + key;
+    }
+    throw __err("getEnumAsString: " + value + " is not an enum value");
+  };
+})(__enum.all, __enumKey);
 function writeLn(s) { __print(__str(s)); }
 function write(s) { __print(__str(s)); }
 function alert(s) { __print(__str(s)); }
