@@ -156,8 +156,8 @@ pub struct JobOptions<'a> {
     /// the device memory a frame measured, #3335). `EFFECTCRAFT_GPU_INFLIGHT` overrides it.
     pub gpu_frames: Option<usize>,
     /// Reads the bytes of memory the system can hand out now (`None`: unknown), for Auto's CPU
-    /// frames in flight (#1615) after a GPU frame measured its working memory, or to admit
-    /// frame reuse on CPU-only exports. `None`: CPU frames are capped only by
+    /// frames in flight (#1615): read at most once per job, when a job renders on the CPU after
+    /// a GPU frame measured a frame's working memory. `None`: CPU frames are capped only by
     /// `EFFECTCRAFT_CPU_INFLIGHT`.
     pub free_memory: Option<&'a (dyn Fn() -> Option<u64> + Sync)>,
     /// What each of the job's own two layer caches (one per compositor) may hold when it has no
@@ -445,7 +445,9 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         let end = (i + batch).min(st.total);
         let ks: Vec<u64> = (i..end).filter(|k| !(cx.settings.skip_existing && cx.frame_exists(&sequence_path(cx.path, f0 + *k as i64)))).collect();
         let last = ks.last().copied();
-        let replacement = std::sync::OnceLock::new();
+        let hit = std::sync::atomic::AtomicBool::new(false);
+        // The last frame's pixels and PNG when it missed (`None` inside: too large to keep).
+        let staged = std::sync::OnceLock::new();
         let written: Vec<Result<u64>> = cx
             .frames(comp, ks, |k, img| {
                 // Do not open a file for a failed draw.
@@ -465,14 +467,16 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                     let rgba = cx.pixels(&img, comp, channels, w, h);
                     let write = |data: &[u8]| cx.write_frame(&cx.place(&path, data.len() as u64), data);
                     if let Some(data) = slot.lookup(&rgba) {
-                        return write(data);
+                        let n = write(data)?;
+                        hit.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return Ok(n);
                     }
                     let mut data = Vec::new();
                     write_png(&mut data, &rgba, w, h, image::ExtendedColorType::Rgba8)?;
                     let n = write(&data)?;
                     if Some(k) == last {
-                        let capacity = data.capacity();
-                        let _ = replacement.set(slot.replacement(rgba, data, capacity));
+                        let fits = reuse::Reuse::<Vec<u8>>::fits(rgba.capacity(), data.capacity());
+                        let _ = staged.set(fits.then_some((rgba, data)));
                     }
                     return Ok(n);
                 }
@@ -487,14 +491,19 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         for r in written {
             bytes += r?;
         }
-        // Only a miss at the last scheduled frame stages a replacement.
-        // An entirely skipped batch says nothing about motion.
-        if let Some(next) = replacement.into_inner() {
-            reuse = next;
-        } else if last.is_some()
-            && let Some(slot) = &mut reuse
+        // A hit on any frame of the batch ends a run of misses, so record it before replacing
+        // the stored frame. Only a miss at the last scheduled frame replaces it: otherwise (a
+        // hit there, or an entirely skipped batch) it stays.
+        if let Some(slot) = &mut reuse
+            && hit.into_inner()
         {
             slot.hit();
+        }
+        if let Some(pair) = staged.into_inner() {
+            reuse = reuse.zip(pair).and_then(|(slot, (rgba, data))| {
+                let capacity = data.capacity();
+                slot.replacement(rgba, data, capacity)
+            });
         }
         st.advance(end - i)?;
         i = end;

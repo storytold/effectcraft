@@ -57,7 +57,6 @@ impl<T> Reuse<T> {
             || u64::from(w) * u64::from(h) > 2_097_152
             || cx.choice()?.renderer != JobRenderer::Cpu
             || cx.options.cache_budget.is_some_and(|budget| budget < bytes)
-            || cx.options.free_memory.is_some_and(|read| read().is_none_or(|free| free < bytes as u64))
         {
             return None;
         }
@@ -115,16 +114,16 @@ mod tests {
                     nested_switches: true,
                     path: "test.png",
                     sink,
-                    options: crate::JobOptions { free_memory: Some(&|| Some(budget)), ..Default::default() },
+                    options: crate::JobOptions { cache_budget: Some(budget), ..Default::default() },
                 };
                 Reuse::<Vec<u8>>::new(&Cx::new(&job), size, 1080, 10).is_some()
             })
         };
-        assert!(admitted(1, u64::MAX, 1920, None));
-        assert!(!admitted(2, u64::MAX, 1920, None));
-        assert!(!admitted(1, PAIR_BYTES as u64, 1920, None));
-        assert!(!admitted(1, u64::MAX, 3840, None));
-        assert!(!admitted(1, u64::MAX, 1920, Some(&|_, _| {})));
+        assert!(admitted(1, usize::MAX, 1920, None));
+        assert!(!admitted(2, usize::MAX, 1920, None));
+        assert!(!admitted(1, PAIR_BYTES, 1920, None));
+        assert!(!admitted(1, usize::MAX, 3840, None));
+        assert!(!admitted(1, usize::MAX, 1920, Some(&|_, _| {})));
     }
 
     #[test]
