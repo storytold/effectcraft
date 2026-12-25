@@ -492,6 +492,7 @@ fn carry_cursor_paint(animator: &mut PropGroup, prior: &[(&str, Property)]) {
 fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "layer.applyTextPreset";
     let (cid, lid) = layer_p(s, p, C)?;
+    super::unlocked(s, cid, vec![lid], C)?;
     let want = str_p(p, "preset").ok_or_else(|| bad(C, "`preset` id or name required"))?.to_string();
     let preset = presets()
         .iter()

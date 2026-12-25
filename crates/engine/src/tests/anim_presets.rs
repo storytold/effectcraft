@@ -157,3 +157,35 @@ fn every_behavior_preset_applies_and_undoes() {
         s.execute("edit.undo", json!({})).unwrap();
     }
 }
+
+/// #2006: neither preset path may change a locked layer's animation.
+fn check_preset_lock(cmd: &str, preset: serde_json::Value) {
+    use effectcraft_project::LayerId;
+    let (mut s, locked) = session();
+    let open = s.execute("layer.newSolid", json!({"name":"Open"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layers":[locked],"switch":"locked","value":true})).unwrap();
+    let effects = |s: &Session, id| s.active_comp().unwrap().layer(LayerId(id)).unwrap().effects().unwrap().groups().count();
+    let history = s.history.undo.len();
+    s.execute(cmd, json!({"layers":[locked,open],"preset":preset})).unwrap();
+    assert_eq!(effects(&s, locked), 0);
+    assert_eq!(effects(&s, open), 1);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(effects(&s, open), 0);
+    let error = s.execute(cmd, json!({"layers":[locked],"preset":preset})).unwrap_err();
+    assert!(error.to_string().contains("locked"), "{error}");
+    assert_eq!(effects(&s, locked), 0);
+    assert_eq!(s.history.undo.len(), history);
+}
+
+#[test]
+fn builtin_preset_respects_layer_locks() {
+    check_preset_lock("anim.applyBuiltinPreset", json!("wipeInFromLeft"));
+}
+
+#[test]
+fn saved_preset_respects_layer_locks() {
+    let (mut s, source) = session();
+    s.execute("anim.applyBuiltinPreset", json!({"layers":[source],"preset":"wipeInFromLeft"})).unwrap();
+    let effect = s.active_comp().unwrap().layers[0].effects().unwrap().groups().next().unwrap();
+    check_preset_lock("anim.applyPreset", json!({"effectcraftAnimationPreset":4,"effects":[effect]}));
+}
