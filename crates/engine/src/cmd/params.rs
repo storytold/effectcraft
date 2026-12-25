@@ -319,7 +319,24 @@ pub(crate) fn layers_or(s: &Session, p: &Value, fallback: &[LayerId]) -> Result<
     if let Some(v) = p.get("layer").filter(|v| !v.is_null()) {
         return Ok((cid, vec![resolve(v)?]));
     }
-    Ok((cid, fallback.iter().copied().filter(|l| comp.layer(*l).is_some()).collect()))
+    let lookup = layer_lookup(comp, fallback.len());
+    Ok((cid, fallback.iter().copied().filter(|l| lookup(*l).is_some()).collect()))
+}
+
+/// Avoid building an index for small selections or stacks. Like Comp::layer, keep the
+/// first match even if a malformed stack contains duplicate ids.
+fn layer_lookup<'a>(comp: &'a Comp, count: usize) -> impl Fn(LayerId) -> Option<&'a Layer> {
+    let index = (count >= 16 && comp.layers.len() >= 16).then(|| {
+        let mut index = std::collections::HashMap::with_capacity(comp.layers.len());
+        for layer in comp.layers.iter() {
+            index.entry(layer.id).or_insert(layer);
+        }
+        index
+    });
+    move |id| match &index {
+        Some(index) => index.get(&id).copied(),
+        None => comp.layer(id),
+    }
 }
 
 /// Whether a layer can be picked by the user (Select All, Ctrl+Up/Down, a Timeline click): not
@@ -332,10 +349,11 @@ pub(crate) fn selectable(comp: &Comp, l: &Layer) -> bool {
 /// An error when every one of them is locked.
 pub(crate) fn unlocked(s: &Session, cid: ItemId, ids: Vec<LayerId>, cmd: &str) -> Result<Vec<LayerId>> {
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
-    let locked = |id: &LayerId| comp.layer(*id).is_some_and(|l| l.switches.locked);
+    let lookup = layer_lookup(comp, ids.len());
+    let locked = |id: &LayerId| lookup(*id).is_some_and(|l| l.switches.locked);
     match ids.iter().find(|id| locked(id)) {
         Some(first) if ids.iter().all(locked) => {
-            let name = comp.layer(*first).map(|l| l.name.clone()).unwrap_or_default();
+            let name = lookup(*first).map(|l| l.name.clone()).unwrap_or_default();
             Err(bad(cmd, format!("“{name}” is locked (Layer ▸ Switches ▸ Unlock All Layers)")))
         }
         _ => Ok(ids.into_iter().filter(|id| !locked(id)).collect()),

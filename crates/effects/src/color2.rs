@@ -704,16 +704,60 @@ fn trimmed_mean(v: &mut [f32], clip: f64) -> f32 {
     if s.is_empty() { quantile(v, 0.5) } else { (s.iter().map(|x| *x as f64).sum::<f64>() / s.len() as f64) as f32 }
 }
 
+/// Unclipped luminance extremes. Defer non-finite samples to the sorted path.
+fn sample_extreme(img: &Image, brightest: bool) -> Option<[f32; 3]> {
+    let mut best = None;
+    for &px in &img.data {
+        if !px.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let (c, a) = unpremul(px);
+        if a <= 1e-3 {
+            continue;
+        }
+        let l = luminance(c[0], c[1], c[2]);
+        if !l.is_finite() {
+            return None;
+        }
+        // Stable sorting picks the last maximum and the first minimum.
+        if best.is_none_or(|(prev, _)| if brightest { l.total_cmp(&prev).is_ge() } else { l.total_cmp(&prev).is_lt() }) {
+            best = Some((l, c));
+        }
+    }
+    Some(best.map(|(_, c)| c).unwrap_or_default())
+}
+
 /// Representative colour (RGB) and alpha of an image for a Sample option (see [`LINK_SAMPLES`]),
 /// ignoring the fraction `clip` of pixels at each extreme. Fully transparent pixels are skipped
 /// for the colour samples.
 fn sample_color(img: &Image, how: u32, clip: f64) -> ([f32; 3], f32) {
     let clip = clip.clamp(0.0, 0.49);
+    if how == 0 && clip == 0.0 {
+        // Plain Average is alpha-weighted. Keep the f32 product before summing in f64.
+        let mut wsum = [0.0f64; 4];
+        for &px in &img.data {
+            let (c, a) = unpremul(px);
+            if a <= 1e-3 {
+                continue;
+            }
+            for k in 0..3 {
+                wsum[k] += (c[k] * a) as f64;
+            }
+            wsum[3] += a as f64;
+        }
+        let c = if wsum[3] == 0.0 { [0.0; 3] } else { [0, 1, 2].map(|k| (wsum[k] / wsum[3]) as f32) };
+        return (c, 1.0);
+    }
+    if clip == 0.0
+        && matches!(how, 2 | 3)
+        && let Some(c) = sample_extreme(img, how == 2)
+    {
+        return (c, 1.0);
+    }
     let alpha_mode = how >= 6;
     let mut ch: [Vec<f32>; 3] = Default::default();
     let mut lum: Vec<(f32, [f32; 3])> = vec![];
     let mut alphas: Vec<f32> = Vec::with_capacity(img.data.len());
-    let mut wsum = [0.0f64; 4];
     for px in &img.data {
         let (c, a) = unpremul(*px);
         alphas.push(a);
@@ -724,10 +768,6 @@ fn sample_color(img: &Image, how: u32, clip: f64) -> ([f32; 3], f32) {
             ch[k].push(c[k]);
         }
         lum.push((luminance(c[0], c[1], c[2]), c));
-        for k in 0..3 {
-            wsum[k] += (c[k] * a) as f64;
-        }
-        wsum[3] += a as f64;
     }
     if alpha_mode {
         alphas.sort_by(f32::total_cmp);
@@ -756,8 +796,6 @@ fn sample_color(img: &Image, how: u32, clip: f64) -> ([f32; 3], f32) {
             v.sort_by(f32::total_cmp);
             quantile(v, if how == 4 { 1.0 - clip } else { clip })
         }),
-        // Plain Average is alpha-weighted.
-        0 if clip <= 0.0 => [0, 1, 2].map(|k| (wsum[k] / wsum[3]) as f32),
         _ => ch.each_mut().map(|v| trimmed_mean(v, clip)),
     };
     (c, 1.0)

@@ -42,6 +42,17 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::store::{Store, canonical_path, content_hash};
 
+/// Send files separately in request order. The worker consumes only the
+/// project and job from JSON once these files have been delivered.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn worker_json(mut req: effectcraft_engine::offload::WorkerRequest, mut send: impl FnMut(&str)) -> Result<String, String> {
+    for path in &req.files {
+        send(path);
+    }
+    req.files.clear();
+    serde_json::to_string(&req).map_err(|e| e.to_string())
+}
+
 /// Originals and enabled proxies share one accepted revision per canonical path.
 #[derive(Default)]
 pub struct PicturePaths(HashMap<String, usize>);
@@ -423,14 +434,32 @@ impl Accepted {
     /// Falls back to the table's entry for a path the pool was never given, as
     /// [`Accepted::for_worker`] does.
     pub fn for_job(&self, store: &Store, path: &str, wants_picture: bool) -> Option<(Arc<[u8]>, u64)> {
-        if let Some(slot) = self.map.lock().unwrap_or_else(PoisonError::into_inner).get(&canonical_path(path)) {
+        self.job_revision(store, path, None, |_| wants_picture)
+    }
+
+    /// Only send bytes absent from this worker. The caller tracks each raw
+    /// spelling separately, while accepted revisions share a canonical path.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn changed_for_job(&self, store: &Store, path: &str, picture: &PicturePaths, sent: Option<u64>) -> Option<(Arc<[u8]>, u64)> {
+        self.job_revision(store, path, sent, |key| picture.0.contains_key(key))
+    }
+
+    fn job_revision(&self, store: &Store, path: &str, sent: Option<u64>, wants_picture: impl FnOnce(&str) -> bool) -> Option<(Arc<[u8]>, u64)> {
+        let owned;
+        let key = if path.starts_with('/') {
+            path
+        } else {
+            owned = canonical_path(path);
+            &owned
+        };
+        if let Some(slot) = self.map.lock().unwrap_or_else(PoisonError::into_inner).get(key) {
             let entry = match &slot.prior {
-                Some(prior) if prefers_prior(&slot.current, prior, wants_picture) => prior,
+                Some(prior) if prefers_prior(&slot.current, prior, wants_picture(key)) => prior,
                 _ => &slot.current,
             };
-            return Some((entry.bytes.clone(), entry.version));
+            return (sent != Some(entry.version)).then(|| (entry.bytes.clone(), entry.version));
         }
-        store.file_versioned(path)
+        store.canonical_file_if_changed(key, sent)
     }
 }
 
@@ -618,6 +647,72 @@ mod tests {
         // Deletion forgets both revisions.
         assert!(accepted.remove("/a.mpg"));
         assert_eq!(accepted.for_worker(&s, "/a.mpg"), None);
+    }
+
+    #[test]
+    fn worker_json_omits_paths_after_ordered_file_transfer() {
+        use effectcraft_engine::offload::{WorkerJob, WorkerRequest};
+        let (s, accepted) = (store(), Accepted::default());
+        let req = WorkerRequest {
+            id: 5,
+            project: "夜".into(),
+            files: vec!["b".into(), "/missing".into(), "/a".into(), "/b".into()],
+            job: WorkerJob::Render { strict_footage: true, items: vec![] },
+        };
+        s.put_file("/a", Arc::from([1]), true);
+        for byte in [2, 3] {
+            s.put_file("/b", Arc::from([byte]), true);
+            let mut sent = Vec::new();
+            let json = worker_json(req.clone(), |path| {
+                if let Some((data, _)) = accepted.for_worker(&s, path) {
+                    sent.push((path.to_owned(), data[0]));
+                }
+            })
+            .unwrap();
+            assert_eq!(sent, [("b".into(), byte), ("/a".into(), 1), ("/b".into(), byte)]);
+            assert!(json.len() < serde_json::to_string(&req).unwrap().len());
+            let back: WorkerRequest = serde_json::from_str(&json).unwrap();
+            assert!(back.files.is_empty());
+            assert_eq!((back.id, &back.project), (req.id, &req.project));
+            assert_eq!(serde_json::to_value(back.job).unwrap(), serde_json::to_value(&req.job).unwrap());
+        }
+    }
+
+    #[test]
+    fn frame_dispatch_checks_raw_tags_on_each_revision_and_reconnect() {
+        let (s, accepted) = (store(), Accepted::default());
+        let mut sent = HashMap::new();
+        let picture = PicturePaths(HashMap::from([("/a".into(), 1)]));
+        let indexed = PicturePaths::default();
+        accepted.record_probed("/a", Arc::from([1]), 1, Some(true));
+        accepted.record_probed("/a", Arc::from([2]), 2, Some(false));
+        let dispatch = |sent: &mut HashMap<String, u64>, prefs: &PicturePaths| {
+            let mut out = Vec::new();
+            for p in ["a", "/a", "b", "/missing"] {
+                if let Some((bytes, tag)) = accepted.changed_for_job(&s, p, prefs, sent.get(p).copied()) {
+                    out.push(bytes[0]);
+                    sent.insert(p.to_owned(), tag);
+                }
+            }
+            out
+        };
+        s.put_file("/b", Arc::from([3]), true);
+        assert_eq!(dispatch(&mut sent, &picture), [1, 1, 3]);
+        assert!(dispatch(&mut sent, &picture).is_empty());
+        s.put_file("/b", Arc::from([4]), true);
+        assert_eq!(dispatch(&mut sent, &indexed), [2, 2, 4]);
+        accepted.reconcile(|_| true);
+        assert!(dispatch(&mut sent, &indexed).is_empty());
+        assert_eq!(dispatch(&mut sent, &picture), [1, 1]);
+        sent.clear();
+        assert_eq!(dispatch(&mut sent, &picture), [1, 1, 4]);
+        // The fallback table can lose and regain a file while the worker
+        // keeps its previous tag. A same-size reimport still needs sending.
+        s.remove_file("b");
+        assert!(dispatch(&mut sent, &picture).is_empty());
+        s.put_file("b", Arc::from([5]), true);
+        assert_eq!(dispatch(&mut sent, &picture), [5]);
+        assert!(dispatch(&mut sent, &picture).is_empty());
     }
 
     /// A frame job rendered from an older project snapshot is sent the revision its own
