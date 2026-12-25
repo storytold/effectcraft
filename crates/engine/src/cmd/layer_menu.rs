@@ -130,7 +130,7 @@ fn show_all_video(s: &mut Session, p: &Value) -> Result<Value> {
         let c = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
         // Track mattes stay hidden (their video switch is off by design).
         let mattes: Vec<LayerId> = c.layers.iter().filter_map(|l| l.track_matte.map(|m| m.layer)).collect();
-        for l in c.layers.iter_mut_where(|l| !mattes.contains(&l.id)) {
+        for l in c.layers.iter_mut_where(|l| !l.switches.video && !mattes.contains(&l.id)) {
             l.switches.video = true;
         }
         Ok(())
@@ -141,7 +141,7 @@ fn show_all_video(s: &mut Session, p: &Value) -> Result<Value> {
 fn unlock_all(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
     s.edit("Unlock All Layers", None, |proj, _| {
-        for l in proj.comp_mut(cid).ok_or(EngineError::NoComp)?.layers.iter_mut() {
+        for l in proj.comp_mut(cid).ok_or(EngineError::NoComp)?.layers.iter_mut_where(|l| l.switches.locked) {
             l.switches.locked = false;
         }
         Ok(())

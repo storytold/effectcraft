@@ -157,6 +157,23 @@ fn numbered_names_keep_digits_that_end_a_word() {
 }
 
 #[test]
+fn numbered_items_respect_gaps_and_ignored_duplicates() {
+    let mut p = Project::default();
+    let [two, ignored, three, four, _, _] = ["clip2.mov 2", "clip2.mov 3", "clip2.mov 3", "clip2.mov 4", "clip2.mov 05", "clip2.mov 6"]
+        .map(|name| p.add_item(name, effectcraft_color::Label::Red, None, ItemKind::Folder));
+    let seen = std::cell::RefCell::new(Vec::new());
+    assert_eq!(
+        p.numbered_item_name("clip2.mov 01", |item| {
+            seen.borrow_mut().push(item.id);
+            item.id == ignored
+        }),
+        "clip2.mov 5"
+    );
+    assert_eq!(seen.into_inner(), [two, ignored, three, four]);
+    assert_eq!(p.numbered_item_name("clip2.mov", |item| item.id == four), "clip2.mov 4");
+}
+
+#[test]
 fn unique_names_and_cycles() {
     let (p, cid) = project_with_layer();
     let c = p.comp(cid).unwrap();
@@ -837,4 +854,107 @@ fn creation_metadata_stays_out_of_debug_cache_keys() {
     tagged.polystar_created_as_star = Some(true);
     tagged.merge_created_as_add = Some(true);
     assert_eq!(format!("{plain:?}"), format!("{tagged:?}"));
+}
+
+#[test]
+fn dirty_spans_match_layers_across_stack_edits() {
+    let (mut p, id) = project_with_layer();
+    let mut second = p.comp(id).unwrap().layers[0].clone();
+    second.id = crate::LayerId(p.alloc());
+    let split = Tick::from_seconds_f64(4.0);
+    second.in_point = split;
+    let end = second.out_point;
+    let c = p.comp_mut(id).unwrap();
+    c.shutter_angle = 0.0;
+    c.shutter_phase = 0.0;
+    c.layers.push(second);
+    let dirty = |q: &Project| q.dirty_spans(&p, id, &p.heard_layers().union(&q.heard_layers()), false);
+
+    let mut q = p.clone();
+    q.comp_mut(id).unwrap().layers.swap(0, 1);
+    assert_eq!(dirty(&q), None);
+
+    let mut q = p.clone();
+    q.comp_mut(id).unwrap().layers.remove(1);
+    assert_eq!(dirty(&q), Some(vec![(split, end)]));
+
+    let unsplit = q.clone();
+    let mut tail = q.comp(id).unwrap().layers[0].clone();
+    tail.id = crate::LayerId(q.alloc());
+    tail.in_point = split;
+    let layers = &mut q.comp_mut(id).unwrap().layers;
+    layers[0].out_point = split;
+    layers.insert(0, tail);
+    assert_eq!(q.dirty_spans(&unsplit, id, &q.heard_layers(), false), Some(vec![(split, end)]));
+
+    // A malformed stack repeats the first id. Matching the last occurrence instead would
+    // incorrectly dirty the first half too.
+    let mut repeated = unsplit;
+    let mut duplicate = repeated.comp(id).unwrap().layers[0].clone();
+    duplicate.in_point = split;
+    duplicate.start_time = split;
+    repeated.comp_mut(id).unwrap().layers.push(duplicate);
+    let c = repeated.comp(id).unwrap();
+    assert_eq!(c.changed_spans(c, false, &|_| false, false, &[]), Some(vec![(split, end)]));
+}
+
+#[test]
+fn dirty_spans_reach_shared_children_and_matte_users() {
+    use crate::{LayerId, MatteKind, TrackMatte};
+    let (mut p, id) = project_with_layer();
+    let mut child = p.comp(id).unwrap().layers[0].clone();
+    child.parent = Some(child.id);
+    child.id = LayerId(p.alloc());
+    let mut user = child.clone();
+    user.id = LayerId(p.alloc());
+    user.parent = None;
+    user.track_matte = Some(TrackMatte { layer: child.id, kind: MatteKind::Alpha });
+    let (a, b, end) = (Tick::from_seconds_f64(2.0), Tick::from_seconds_f64(6.0), user.out_point);
+    child.in_point = a;
+    child.out_point = b;
+    user.in_point = b;
+    let c = p.comp_mut(id).unwrap();
+    c.shutter_angle = 0.0;
+    c.shutter_phase = 0.0;
+    c.layers[0].out_point = a;
+    c.layers.push(child);
+    c.layers.push(user);
+    let mut q = p.clone();
+    q.comp_mut(id).unwrap().layers[0].start_time = a;
+    let expected = Some(vec![(Tick::ZERO, a), (a, b), (b, end)]);
+    assert_eq!(q.dirty_spans(&p, id, &p.heard_layers(), false), expected);
+    let old = p.comp(id).unwrap();
+    let spans = q.comp(id).unwrap().changed_spans(
+        old,
+        false,
+        &|layer| {
+            assert_eq!(layer, old.layers[0].id, "shared layers need no audio comparison");
+            false
+        },
+        false,
+        &[],
+    );
+    assert_eq!(spans, expected);
+}
+
+#[test]
+fn dirty_spans_follow_nested_edits_through_shared_layers() {
+    let (mut p, inner) = project_with_layer();
+    let mut outer = p.comp(inner).unwrap().clone();
+    outer.shutter_angle = 0.0;
+    outer.shutter_phase = 0.0;
+    outer.layers[0].id = crate::LayerId(p.alloc());
+    outer.layers[0].source = LayerSource::Comp { item: inner };
+    let offset = Tick::from_seconds_f64(1.0);
+    outer.layers[0].start_time = offset;
+    let end = outer.layers[0].out_point;
+    let id = p.add_item("Outer", effectcraft_color::Label::None, None, ItemKind::Comp(outer.into()));
+    let c = p.comp_mut(inner).unwrap();
+    c.shutter_angle = 0.0;
+    c.shutter_phase = 0.0;
+    let fd = c.frame_duration();
+    let mut q = p.clone();
+    let cut = Tick::from_seconds_f64(3.0);
+    q.comp_mut(inner).unwrap().layers[0].out_point = cut;
+    assert_eq!(q.dirty_spans(&p, id, &p.heard_layers(), false), Some(vec![(cut + offset - fd, end)]));
 }

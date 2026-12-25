@@ -209,6 +209,23 @@ fn clone_copies_offset_source_pixels() {
 }
 
 #[test]
+fn clone_reads_original_pixels_even_when_history_is_unavailable() {
+    let mut src = Image::new(64, 64);
+    src.set(20, 20, [-0.5, 1.5, 0.25, 1.0]);
+    let over = brush(&[[20.5, 20.5]]);
+    let clone = StrokeSpec { kind: StrokeKind::Clone, clone_position: [20.5, 20.5], ..brush(&[[40.5, 30.5]]) };
+    for (lock_time, clone_time_shift) in [(false, 0.0), (true, 0.0), (false, -1.0)] {
+        let stamp = StrokeSpec { lock_time, clone_time_shift, ..clone.clone() };
+        for transparent in [false, true] {
+            let g = fx_with(&[over.clone(), stamp.clone()], |g| g.get_mut("on_transparent").unwrap().value = Value::Bool(transparent));
+            let out = run(&g, src.clone(), 2.0);
+            assert_ne!(out.img.get(20, 20), src.get(20, 20));
+            assert_eq!(out.img.get(40, 30), src.get(20, 20));
+        }
+    }
+}
+
+#[test]
 fn stroke_transform_moves_the_stroke() {
     let g = fx_with(&[brush(&[[20.5, 20.5]])], |g| {
         let st = g.groups().next().unwrap().uid;

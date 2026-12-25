@@ -286,6 +286,23 @@ impl Image {
             o[3] = (a * 255.0 + 0.5) as u8;
         })
     }
+    /// Dimensions and straight-alpha bytes sampled from the origin at an integer stride
+    /// chosen to fit the longer side within `max_px` (at least one).
+    pub fn thumbnail_rgba8(&self, max_px: u32) -> ([u32; 2], Vec<u8>) {
+        let step = (self.width.max(self.height) as f32 / max_px.max(1) as f32).ceil().max(1.0) as u32;
+        if step == 1 {
+            return ([self.width, self.height], self.to_rgba8());
+        }
+        // Gather first so only the retained pixels need unpremultiplication and rounding.
+        let (w, h) = (self.width.div_ceil(step), self.height.div_ceil(step));
+        let mut thumb = Image::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                thumb.set(x, y, self.data[self.idx(x * step, y * step)]);
+            }
+        }
+        ([w, h], thumb.to_rgba8())
+    }
     /// [`Image::to_rgba8`] with the colour dithered ([`dither_u8`]); alpha is rounded.
     pub fn to_rgba8_dithered(&self) -> Vec<u8> {
         self.map_rgba8(|o, p, x, y| {
@@ -438,6 +455,24 @@ impl Mask {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thumbnail_matches_sampling_straight_alpha_bytes() {
+        let mut img = Image::new(5, 7);
+        for (i, p) in img.data.iter_mut().enumerate() {
+            *p = [i as f32 / 80.0, 0.25, 1.5, 0.5];
+        }
+        img.set(0, 0, [1.0, 0.0, 0.0, 0.0]);
+        img.set(4, 6, [0.75, -0.5, 2.0, 1.5]);
+        let full = img.to_rgba8();
+        let (size, bytes) = img.thumbnail_rgba8(4);
+        assert_eq!(size, [3, 4]);
+        let expected: Vec<_> =
+            full.as_chunks::<{ 5 * 4 }>().0.iter().step_by(2).flat_map(|row| row.as_chunks::<4>().0.iter().step_by(2).flatten().copied()).collect();
+        assert_eq!(bytes, expected);
+        assert_eq!(img.thumbnail_rgba8(7), ([5, 7], full));
+        assert_eq!(img.thumbnail_rgba8(0), ([1, 1], bytes[..4].to_vec()));
+    }
 
     /// Pixels kept as `quantize_px_u8` bytes expand to the 8 bpc pixel `quantize_px` writes, bit
     /// for bit: every level, exact halves, out-of-range, negative, NaN and premultiplied colour

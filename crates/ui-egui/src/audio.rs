@@ -291,7 +291,9 @@ impl AudioPlayback {
                 })
                 .map_err(|e| e.to_string())?
         };
-        device.start(feed.clone())?;
+        // On failure there is no playback to stop the feeder. Let any in-flight decode
+        // finish on its thread without blocking the UI.
+        device.start(feed.clone()).inspect_err(|_| stop.store(true, Ordering::Relaxed))?;
         Ok(AudioPlayback { feed, device, stop, thread: Some(thread), state, comp, mix, rate, span, timeline })
     }
 
