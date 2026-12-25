@@ -149,12 +149,16 @@ renderer. A document parse error alone still permits the ordinary fallback. Duri
 a strict export, if a continuous vector draw and its fallback both fail, the item
 fails and the exporter removes the partial files for that output module.
 
-On Unix, Render Queue exports open each output directory for reading and
-request an exclusive lock. If another export holds the lock, wait for it to
-finish. An image sequence rendered with **Skip Existing Files** requests a shared
-lock instead, so several machines can render one sequence into one folder. A
-timeline pre-render also shares the folder. On filesystems without directory
-locking, the exporter still checks individual files and locks replacements.
+On Unix, exports open each output directory for reading and share it with other
+exports as long as they only create new files, so renders and Save Current Preview
+with different file names can run side by side. An export that replaces an existing
+file, or writes a render log, requests an exclusive lock on that directory instead.
+If another export holds the directory, it fails with "another export is writing to"
+and leaves the file as it was, so wait for the other export to finish. A render log
+that cannot get the lock is skipped. An image sequence rendered with **Skip Existing
+Files** only creates files, so several machines can render one sequence into one
+folder. On filesystems without directory locking, the exporter still checks
+individual files and locks replacements.
 
 On disk, the exporter stages new files in a private `.effectcraft-cleanup-*`
 directory inside each output folder, including overflow folders. After rendering

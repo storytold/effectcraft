@@ -26,7 +26,15 @@ pub(crate) struct Written {
     refused_folder: bool,
     // Declared last so locks outlive cleanup. Aliases share one handle.
     #[cfg(unix)]
-    folder_locks: std::collections::HashMap<Identity, LockedOutput>,
+    folder_locks: std::collections::HashMap<Identity, FolderLock>,
+}
+
+// A held folder lock and whether it is exclusive: a job starts with a shared lock and takes
+// the exclusive one only when it replaces an existing file there.
+#[cfg(unix)]
+struct FolderLock {
+    lock: LockedOutput,
+    exclusive: bool,
 }
 
 // One private directory per output folder, reserved while there is still
@@ -51,8 +59,9 @@ fn parent(path: &Path) -> &Path {
 /// are complete, and whether the job keeps other exports out of its folders.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Policy {
-    /// Stage new files privately and publish them after the module succeeds, holding an
-    /// exclusive folder lock meanwhile.
+    /// Stage new files privately and publish them after the module succeeds. The folder is
+    /// shared with other exports until this job replaces an existing file there, which takes
+    /// the exclusive lock.
     Strict,
     /// An image sequence that skips existing frames, which other exports can share the
     /// folder to write. New frames are staged privately but published one by one, and share
@@ -702,15 +711,22 @@ impl Written {
         policy: impl Into<Policy>,
         reserve: impl FnOnce(&Path) -> io::Result<CleanupDir>,
         capture: impl FnOnce(&File) -> io::Result<Identity>,
-        #[cfg(unix)] lock: impl FnOnce(&File, bool) -> std::result::Result<(), fs::TryLockError>,
+        #[cfg(unix)] mut lock: impl FnMut(&File, bool) -> std::result::Result<(), fs::TryLockError>,
     ) -> Result<Option<Out<'static>>> {
         let policy = policy.into();
         let folder = parent(Path::new(path));
         fs::create_dir_all(folder).map_err(export_io)?;
+        // New files are protected by staging and the no-replace publish, so exports of
+        // different names can share a folder. Only an in-place replacement and its rollback
+        // need the folder to themselves.
         #[cfg(unix)]
-        self.reserve_folder_with(folder, policy, lock)?;
+        self.reserve_folder_with(folder, if policy == Policy::Strict { Policy::Shared } else { policy }, &mut lock)?;
         match fs::symlink_metadata(path) {
-            Ok(_) => return self.replace(path),
+            Ok(_) => {
+                #[cfg(unix)]
+                self.reserve_folder_with(folder, policy, &mut lock)?;
+                return self.replace(path);
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(export_io(e)),
         }
@@ -775,11 +791,12 @@ impl Written {
         !self.refused_folder && fs::create_dir_all(dir).is_ok() && self.reserve_folder(dir, policy.into()).is_ok()
     }
 
-    /// A strict job holds an exclusive lock on each output folder from its
-    /// first claim there until the job ends; any other job holds a shared one.
+    /// A job holds a shared lock on each output folder from its first claim there until the
+    /// job ends. A strict job takes the exclusive lock instead as soon as it replaces an
+    /// existing file there, or reserves its render log there.
     /// Cleanup and rollback can only check file identity and bytes, which
     /// cannot tell this job's output from a later export's in-place write of
-    /// the same file. So a cooperating export must not write there at all
+    /// the same file. So a cooperating export must not replace files there
     /// while this job could still remove or restore a file. Unix only:
     /// directories cannot be locked on Windows.
     #[cfg(unix)]
@@ -794,26 +811,35 @@ impl Written {
         &mut self,
         folder: &Path,
         policy: impl Into<Policy>,
-        lock_dir: impl FnOnce(&File, bool) -> std::result::Result<(), fs::TryLockError>,
+        mut lock_dir: impl FnMut(&File, bool) -> std::result::Result<(), fs::TryLockError>,
     ) -> Result<()> {
         let exclusive = policy.into().exclusive();
         // Never trust the path alone: the reserved directory may have been
         // renamed away and replaced by a different directory at this path,
         // which needs its own lock. Index held locks by the opened
         // directory's identity, so aliases of a held folder are recognised.
-        let lock = || -> std::result::Result<_, fs::TryLockError> {
+        let result = (|| -> std::result::Result<(), fs::TryLockError> {
             let dir = File::open(folder).map_err(fs::TryLockError::Error)?;
             let id = Identity::capture(&dir).map_err(fs::TryLockError::Error)?;
-            if self.folder_locks.contains_key(&id) {
-                return Ok(None);
+            match self.folder_locks.get_mut(&id) {
+                Some(held) if held.exclusive || !exclusive => Ok(()),
+                Some(held) => {
+                    // Converting a lock can drop the old one when it fails: take it back.
+                    if let Err(e) = lock_dir(&held.lock.0, true) {
+                        let _ = lock_dir(&held.lock.0, false);
+                        return Err(e);
+                    }
+                    held.exclusive = true;
+                    Ok(())
+                }
+                None => {
+                    lock_dir(&dir, exclusive)?;
+                    self.folder_locks.insert(id, FolderLock { lock: LockedOutput(dir), exclusive });
+                    Ok(())
+                }
             }
-            lock_dir(&dir, exclusive)?;
-            Ok(Some((id, dir)))
-        };
-        match lock() {
-            Ok(Some((id, dir))) => {
-                self.folder_locks.insert(id, LockedOutput(dir));
-            }
+        })();
+        match result {
             Err(fs::TryLockError::WouldBlock) => {
                 self.refused_folder = true;
                 return Err(export_io(format!("another export is writing to {}; run these exports one at a time", folder.display())));
@@ -821,8 +847,8 @@ impl Written {
             Err(fs::TryLockError::Error(e)) if exclusive && !lock_unsupported(&e) => {
                 return Err(export_io(format!("cannot reserve {} for a strict export: {e}. Choose a readable folder that supports locking", folder.display())));
             }
-            // An alias of a held folder, or a folder whose filesystem has no directory locks.
-            Ok(None) | Err(fs::TryLockError::Error(_)) => {}
+            // Held already, or a folder whose filesystem has no directory locks.
+            Ok(()) | Err(fs::TryLockError::Error(_)) => {}
         }
         Ok(())
     }
@@ -1970,6 +1996,43 @@ mod tests {
     }
 
     #[test]
+    fn strict_jobs_writing_new_files_with_different_names_share_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let [first, second] = ["first", "second"].map(|name| dir.path().join(name));
+        let (mut one, mut two) = (Written::default(), Written::default());
+        one.stream(first.to_str().unwrap(), true).unwrap().write_all(b"one").unwrap();
+        // Another export is running there: neither job is refused.
+        two.stream(second.to_str().unwrap(), true).unwrap().write_all(b"two").unwrap();
+        one.publish(None).unwrap();
+        two.publish(None).unwrap();
+        assert_eq!(fs::read(&first).unwrap(), b"one");
+        assert_eq!(fs::read(&second).unwrap(), b"two");
+    }
+
+    #[test]
+    fn replacing_an_existing_file_needs_the_folder_to_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let prior = dir.path().join("prior");
+        fs::write(&prior, b"old").unwrap();
+        let mut creator = Written::default();
+        creator.stream(dir.path().join("new").to_str().unwrap(), true).unwrap();
+        // A job that holds the folder for new files keeps a replacement out, and
+        // a refused replacement leaves the file as it was.
+        let mut replacer = Written::default();
+        assert!(busy(replacer.frame(prior.to_str().unwrap(), true, b"replaced")));
+        assert_eq!(fs::read(&prior).unwrap(), b"old");
+        drop((creator, replacer));
+        // And a job that replaces a file keeps others out until it ends.
+        let mut replacer = Written::default();
+        assert!(replacer.frame(prior.to_str().unwrap(), true, b"replaced").unwrap().is_none());
+        assert!(busy(Written::default().frame(dir.path().join("new").to_str().unwrap(), true, b"x")));
+        replacer.publish(None).unwrap();
+        assert_eq!(fs::read(&prior).unwrap(), b"replaced");
+        drop(replacer);
+        assert!(Written::default().frame(dir.path().join("new").to_str().unwrap(), true, b"x").unwrap().is_some());
+    }
+
+    #[test]
     fn dropping_a_job_releases_a_folder_lock_even_with_a_duplicate_handle() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("frame");
@@ -2041,6 +2104,10 @@ mod tests {
         fs::create_dir(&other).unwrap();
         let alias = dir.path().join("alias");
         std::os::unix::fs::symlink(&frames, &alias).unwrap();
+        // Replacing existing files is what takes the exclusive lock.
+        for path in [frames.join("one"), frames.join("two"), other.join("three")] {
+            fs::write(path, b"prior").unwrap();
+        }
         let mut strict = Written::default();
         strict.stream(frames.join("one").to_str().unwrap(), true).unwrap().finish().unwrap();
         strict.stream(alias.join("two").to_str().unwrap(), true).unwrap().finish().unwrap();
@@ -2224,6 +2291,8 @@ mod tests {
         let (mut shared, mut peer) = (Written::default(), Written::default());
         shared.shared_frame(dir.path().join("clip_0.png").to_str().unwrap(), b"x").unwrap();
         assert_eq!(peer.shared_frame(dir.path().join("clip_1.png").to_str().unwrap(), b"y").unwrap(), 1);
+        // A job that would replace a file in place needs the folder to itself.
+        fs::write(dir.path().join("clip_2.png"), b"prior").unwrap();
         assert!(busy(Written::default().frame(dir.path().join("clip_2.png").to_str().unwrap(), true, b"z")));
     }
 }
