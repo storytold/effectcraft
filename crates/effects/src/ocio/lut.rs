@@ -173,18 +173,24 @@ pub fn parse_csp(text: &str) -> Option<(Lut, [Vec<(f32, f32)>; 3])> {
 }
 
 fn shape(curve: &[(f32, f32)], x: f32) -> f32 {
-    if curve.len() < 2 {
+    shape_at(curve.len(), curve.partition_point(|p| p.0 < x), |k| curve[k], x)
+}
+
+/// Interpolate `x` on a curve of `len` points read through `at` (`(key, value)`), given the
+/// `partition_point` of `x` among the keys; nothing is copied out of the table.
+fn shape_at(len: usize, i: usize, at: impl Fn(usize) -> (f32, f32), x: f32) -> f32 {
+    if len < 2 {
         return x;
     }
-    let i = curve.partition_point(|p| p.0 < x).clamp(1, curve.len() - 1);
-    let (a, b) = (curve[i - 1], curve[i]);
+    let i = i.clamp(1, len - 1);
+    let (a, b) = (at(i - 1), at(i));
     let t = ((x - a.0) / (b.0 - a.0).max(1e-12)).clamp(0.0, 1.0);
     a.1 + (b.1 - a.1) * t
 }
 
+/// [`shape`] of the curve with its pairs swapped, looked up in place.
 fn shape_inv(curve: &[(f32, f32)], y: f32) -> f32 {
-    let flipped: Vec<(f32, f32)> = curve.iter().map(|&(a, b)| (b, a)).collect();
-    shape(&flipped, y)
+    shape_at(curve.len(), curve.partition_point(|p| p.1 < y), |k| (curve[k].1, curve[k].0), y)
 }
 
 /// Parse transform text by its format (detected from `ext` or the content).
@@ -269,14 +275,11 @@ impl FileXform {
                 }
                 if lut.n3 == 0 {
                     // 1D: invert each channel exactly through the (monotone) tables.
-                    let mut x = c;
-                    if lut.n1 > 1 {
-                        x = [0, 1, 2].map(|i| {
-                            let curve: Vec<(f32, f32)> =
-                                (0..lut.n1).map(|k| (lut.d1[k][i], lut.dmin[i] + (lut.dmax[i] - lut.dmin[i]) * k as f32 / (lut.n1 - 1) as f32)).collect();
-                            shape(&curve, c[i])
-                        });
-                    }
+                    let d1 = &lut.d1[..lut.n1.min(lut.d1.len())];
+                    let mut x = [0, 1, 2].map(|i| {
+                        let input = |k: usize| lut.dmin[i] + (lut.dmax[i] - lut.dmin[i]) * k as f32 / (d1.len() - 1) as f32;
+                        shape_at(d1.len(), d1.partition_point(|p| p[i] < c[i]), |k| (d1[k][i], input(k)), c[i])
+                    });
                     if let Some(s) = shaper {
                         x = [shape_inv(&s[0], x[0]), shape_inv(&s[1], x[1]), shape_inv(&s[2], x[2])];
                     }
