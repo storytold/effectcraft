@@ -47,6 +47,9 @@ helper answers with the usual fields plus a `video` object:
   through (`vaapi`, `nvenc`, `videotoolbox`, or later `mediafoundation`), the `driver`, and what
   it can `encode` and `decode`. Two GPUs that both offer H.264 are both listed; EffectCraft picks
   one and its render log says which. The rule for choosing is still open in RFC-0031.
+- A single `encode` entry on the chosen device must cover the codec, size, profile, 8-bit
+  depth and `bitrate` rate control. An omitted list advertises no support. Both frame rate
+  components, the bitrate and the keyframe interval must be positive.
 - The helper answers `describe` with no effects.
 - **Start-up order.** The helper starts its hardware APIs (CUDA, VA-API and others) on one thread,
   in a fixed order, before it answers `hello`. Starting NVENC and VA-API on two threads at once

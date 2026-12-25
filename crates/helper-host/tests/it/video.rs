@@ -74,7 +74,17 @@ impl Fake {
             max_size: if self.is("huge_caps") { [u32::MAX, u32::MAX] } else { [4096, 4096] },
             rate_control: vec!["bitrate".into()],
         };
-        let device = Device { id: "nvenc:0".into(), name: "Fake GPU".into(), api: "nvenc".into(), driver: "1.0".into(), encode: vec![caps], decode: vec![] };
+        let encode = match self.scenario.as_str() {
+            "split_caps" => vec![
+                EncodeCaps { bit_depths: vec![10], ..caps.clone() },
+                EncodeCaps { profiles: vec!["main".into()], ..caps.clone() },
+                EncodeCaps { rate_control: vec!["cq".into()], ..caps.clone() },
+                EncodeCaps { rate_control: vec![], ..caps },
+            ],
+            "second_caps" => vec![EncodeCaps { max_size: [64, 64], ..caps.clone() }, caps],
+            _ => vec![caps],
+        };
+        let device = Device { id: "nvenc:0".into(), name: "Fake GPU".into(), api: "nvenc".into(), driver: "1.0".into(), encode, decode: vec![] };
         let (video_version, app_min) = match self.scenario.as_str() {
             "hello_video_v2" => (2, "0.0.1"),
             "hello_old_app" => (1, "99.0.0"),
@@ -245,20 +255,8 @@ fn failure(exe: &Path, scenario: &str, frame_timeout_ms: u64) -> Option<(VideoEr
     Some((e, h.is_running()))
 }
 
-pub fn run_checks(exe: &Path) -> bool {
+fn check_capabilities(exe: &Path) -> bool {
     let mut all = true;
-
-    // A job: more frames than fit in flight, so the helper's pace sets ours.
-    let mut h = start(exe, "ok", 20_000).ok();
-    let got = h.as_mut().map(|h| (h.devices().first().map(|d| d.id.clone()), encode(h, 20)));
-    let ok = matches!(&got, Some((Some(id), Ok(p))) if id == "nvenc:0" && p.len() == 20
-        && p.iter().enumerate().all(|(i, p)| p.pts == i as i64 && p.data == expected(i as u8) && p.key == (i == 0)));
-    all &= check("video: frames come back in order with the planes the helper read", ok, got.map(|g| g.1.map(|p| p.len())));
-
-    let opened = h.as_mut().map(|h| h.open_encoder(&params()).map(|o| (o.codec_config, o.delay)));
-    all &= check("video: opened gives the codec config and the delay", matches!(opened, Some(Ok((c, 1))) if c == [1, 2, 3]), "");
-    drop(h);
-
     // Settings the device can't do are refused before anything is opened.
     let mut h = start(exe, "ok", 20_000).ok();
     let refused: Vec<_> = [(WIDTH + 1, HEIGHT), (32, 32), (8192, 8192)]
@@ -275,6 +273,44 @@ pub fn run_checks(exe: &Path) -> bool {
         refused.len(),
     );
     drop(h);
+
+    let mut h = start(exe, "split_caps", 20_000).ok();
+    let split = h.as_mut().and_then(|h| h.open_encoder(&params()).err());
+    all &= check("video: one capability must cover the whole request", matches!(split, Some(VideoError::Job { code: ErrorCode::Unsupported, .. })), &split);
+    drop(h);
+
+    let mut h = start(exe, "second_caps", 20_000).ok();
+    let invalid = [
+        EncodeParams { rate: [0, 1], ..params() },
+        EncodeParams { rate: [30, 0], ..params() },
+        EncodeParams { keyint: 0, ..params() },
+        EncodeParams { bitrate_kbps: 0, ..params() },
+        EncodeParams { profile: "main".into(), ..params() },
+        EncodeParams { colour: Colour { range: ColourRange::Full, ..params().colour }, ..params() },
+    ];
+    let refused = invalid.iter().all(|p| matches!(h.as_mut().map(|h| h.open_encoder(p)), Some(Err(VideoError::Job { code: ErrorCode::Unsupported, .. }))));
+    let after = h.as_mut().map(|h| encode(h, 3).map(|p| p.len()));
+    all &= check("video: invalid settings leave a later matching capability usable", refused && matches!(after, Some(Ok(3))), &after);
+    drop(h);
+
+    all
+}
+
+pub fn run_checks(exe: &Path) -> bool {
+    let mut all = true;
+
+    // A job: more frames than fit in flight, so the helper's pace sets ours.
+    let mut h = start(exe, "ok", 20_000).ok();
+    let got = h.as_mut().map(|h| (h.devices().first().map(|d| d.id.clone()), encode(h, 20)));
+    let ok = matches!(&got, Some((Some(id), Ok(p))) if id == "nvenc:0" && p.len() == 20
+        && p.iter().enumerate().all(|(i, p)| p.pts == i as i64 && p.data == expected(i as u8) && p.key == (i == 0)));
+    all &= check("video: frames come back in order with the planes the helper read", ok, got.map(|g| g.1.map(|p| p.len())));
+
+    let opened = h.as_mut().map(|h| h.open_encoder(&params()).map(|o| (o.codec_config, o.delay)));
+    all &= check("video: opened gives the codec config and the delay", matches!(opened, Some(Ok((c, 1))) if c == [1, 2, 3]), "");
+    drop(h);
+
+    all &= check_capabilities(exe);
 
     // A helper that advertises absurd limits can't make us allocate or overflow.
     let mut h = start(exe, "huge_caps", 20_000).ok();

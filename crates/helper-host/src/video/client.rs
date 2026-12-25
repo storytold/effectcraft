@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use super::check_hello;
 use super::jobs::{Jobs, MAX_BYTES_IN_FLIGHT, MAX_FRAMES_IN_FLIGHT, SendError, Verdict};
 use super::wire::{
-    Codec, Colour, Device, EncodeOpen, ErrorCode, HELPER_ARG, MAX_LINE, Plane, Region, Slot, VIDEO_VERSION, VideoReply, VideoRequest, parse_reply, request_line,
+    Codec, Colour, ColourRange, Device, EncodeOpen, ErrorCode, HELPER_ARG, MAX_LINE, Plane, Region, Slot, VIDEO_VERSION, VideoReply, VideoRequest, parse_reply,
+    request_line,
 };
 use crate::blocklist;
 use crate::frames::Exchange;
@@ -223,7 +224,9 @@ impl VideoHelper {
         if !self.state.is_empty() {
             return Err(VideoError::Request("a video job is already open on this helper: finish or cancel it first".into()));
         }
-        self.check_supported(p)?;
+        if p.width == 0 || p.height == 0 || !p.width.is_multiple_of(2) || !p.height.is_multiple_of(2) {
+            return Err(VideoError::Job { code: ErrorCode::Unsupported, message: format!("{}×{} is not an even size", p.width, p.height) });
+        }
         let in_len = u64::from(p.width).checked_mul(u64::from(p.height)).and_then(|n| n.checked_mul(3)).map(|n| n / 2).filter(|n| *n <= MAX_BYTES_IN_FLIGHT);
         let Some(in_len) = in_len else {
             let message = format!("a {}×{} picture is larger than {} MiB", p.width, p.height, MAX_BYTES_IN_FLIGHT >> 20);
@@ -247,6 +250,7 @@ impl VideoHelper {
         };
         // A request that can't be written is found before the job, the ids and the regions exist.
         request_line(&VideoRequest::EncodeOpen(build(self.jobs.next_id()))).map_err(VideoError::Request)?;
+        self.check_supported(p)?;
         self.grow(end)?;
         let msg = self.jobs.open(build).map_err(|e| VideoError::Request(e.to_string()))?;
         let job = msg.job;
@@ -375,21 +379,26 @@ impl VideoHelper {
             Codec::H264 => "h264",
             Codec::Hevc => "hevc",
         };
-        if p.width == 0 || p.height == 0 || !p.width.is_multiple_of(2) || !p.height.is_multiple_of(2) {
-            return refuse(format!("{}×{} is not an even size", p.width, p.height));
-        }
         let Some(device) = self.devices.iter().find(|d| d.id == p.device) else {
             return refuse(format!("the video helper has no device {}", p.device));
         };
-        let Some(caps) = device.encode.iter().find(|c| c.codec == codec) else {
-            return refuse(format!("{} can't encode {codec}", device.name));
-        };
-        let fits = p.width >= caps.min_size[0] && p.height >= caps.min_size[1] && p.width <= caps.max_size[0] && p.height <= caps.max_size[1];
-        if !fits {
-            return refuse(format!(
-                "{} encodes {codec} from {}×{} to {}×{}",
-                device.name, caps.min_size[0], caps.min_size[1], caps.max_size[0], caps.max_size[1]
-            ));
+        if p.rate.contains(&0) || p.bitrate_kbps == 0 || p.keyint == 0 {
+            return refuse("the frame rate, bitrate and keyframe interval must be positive".into());
+        }
+        if p.colour.range != ColourRange::Limited {
+            return refuse("the video helper requires limited range".into());
+        }
+        // A device can advertise several configurations for a codec. Never combine
+        // the size of one with the profile, depth or rate control of another.
+        if !device.encode.iter().any(|caps| {
+            caps.codec == codec
+                && (caps.min_size[0]..=caps.max_size[0]).contains(&p.width)
+                && (caps.min_size[1]..=caps.max_size[1]).contains(&p.height)
+                && caps.profiles.contains(&p.profile)
+                && caps.bit_depths.contains(&8)
+                && caps.rate_control.iter().any(|mode| mode == "bitrate")
+        }) {
+            return refuse(format!("{} can't encode 8-bit {codec} profile {} at {}×{} with bitrate control", device.name, p.profile, p.width, p.height));
         }
         Ok(())
     }
