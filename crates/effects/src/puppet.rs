@@ -115,6 +115,7 @@ pub fn specs() -> Vec<EffectSpec> {
         category: "Distort",
         params: vec![
             p("refinement", "Mesh Rotation Refinement", Value::Scalar(20.0), slider(0.0, 100.0, 0.0, 100.0, 0)),
+            p("onTransparent", "On Transparent", Value::Bool(true), ParamUi::Checkbox),
             p(SOLVER_VERSION, "Solver Version", Value::Enum(SOLVER_CURRENT), ParamUi::Hidden),
         ],
         render,
@@ -522,7 +523,32 @@ fn render(ctx: &EffectCtx, buf: Buf) -> Buf {
     // Stable sort: back to front.
     tris.sort_by(|a, b| a.2.0.total_cmp(&b.2.0).then(a.2.1.total_cmp(&b.2.1)));
     let tris: Vec<_> = tris.into_iter().map(|(r, d, _)| (r, d)).collect();
-    rasterize(&buf, &tris)
+    let puppet = rasterize(&buf, &tris);
+    if ctx.params.get("onTransparent").is_none_or(Value::as_bool) {
+        return puppet;
+    }
+    // Off: the parts of the layer outside the mesh stay, under the puppet.
+    let still = rasterize(&buf, &tris.iter().map(|(r, _)| (*r, *r)).collect::<Vec<_>>());
+    over_the_rest(buf, &still, &puppet)
+}
+
+/// `buf` without the pixels of `cut`, under `top` (premultiplied, all at one scale).
+fn over_the_rest(buf: Buf, cut: &Buf, top: &Buf) -> Buf {
+    let size = |b: &Buf| [f64::from(b.img.width), f64::from(b.img.height)];
+    // Buffer pixel (0, 0) of `b` in the output, whose corner is the least of both.
+    let corner = [buf.offset[0].max(top.offset[0]), buf.offset[1].max(top.offset[1])];
+    let at = |b: &Buf| [corner[0] - b.offset[0], corner[1] - b.offset[1]].map(|d| d.round() as i64);
+    let end = |i: usize| (at(&buf)[i] as f64 + size(&buf)[i]).max(at(top)[i] as f64 + size(top)[i]).clamp(1.0, 16384.0) as u32;
+    let mut out = Image::new(end(0), end(1));
+    let pixel = |b: &Buf, x: i64, y: i64| b.img.get(x - at(b)[0], y - at(b)[1]);
+    out.rows_mut().for_each(|(y, line)| {
+        for (x, o) in line.iter_mut().enumerate() {
+            let (x, y) = (x as i64, y as i64);
+            let (own, cut, top) = (pixel(&buf, x, y), pixel(cut, x, y), pixel(top, x, y));
+            *o = std::array::from_fn(|i| top[i] + (own[i] - cut[i]).max(0.0) * (1.0 - top[3]));
+        }
+    });
+    Buf { img: out, offset: corner, scale: buf.scale }
 }
 
 /// The deformed mesh tessellated for drawing (see [`smooth_mesh`]). `parent` is the triangle of the

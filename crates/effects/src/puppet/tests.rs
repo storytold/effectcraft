@@ -299,6 +299,24 @@ fn render_identity_and_translation() {
 }
 
 #[test]
+fn on_transparent_off_keeps_the_rest_of_the_layer() {
+    // A second shape, which the mesh around the first does not cover.
+    let mut img = test_image();
+    for x in 2..5 {
+        img.set(x, 2, [1.0, 0.5, 0.0, 1.0]);
+    }
+    let mut fx = puppet_fx(&[(PinKind::Position, [30.0, 30.0], [40.0, 35.0])]);
+    assert_eq!(at(&run(&fx, img.clone()), 3, 2), [0.0; 4]);
+    fx.get_mut("onTransparent").unwrap().value = Value::Bool(false);
+    let out = run(&fx, img.clone());
+    assert_eq!(at(&out, 3, 2), [1.0, 0.5, 0.0, 1.0]);
+    // The moved shape is over it all, and does not stay where it was.
+    let (o, e) = (at(&out, 40, 40), img.get(30, 35));
+    assert!((0..4).all(|c| (o[c] - e[c]).abs() < 1e-4), "{o:?} vs {e:?}");
+    assert!(at(&out, 14, 18)[3] < 0.01);
+}
+
+#[test]
 fn render_is_deterministic_and_bounded() {
     let img = test_image();
     let fx = puppet_fx(&[(PinKind::Position, [14.0, 30.0], [14.0, 30.0]), (PinKind::Position, [50.0, 30.0], [45.0, 10.0])]);
