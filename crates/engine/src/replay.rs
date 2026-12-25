@@ -152,7 +152,7 @@ pub fn save_repro(s: &Session, path: Option<&str>) -> Result<(String, usize)> {
     let text = export(s, None);
     let steps = text.lines().count().saturating_sub(1);
     if let Some(path) = path {
-        s.services.write_file(path, text.as_bytes()).map_err(|e| EngineError::Other(format!("cannot write {path}: {e}")))?;
+        s.write_output(path, text.as_bytes())?;
         return Ok((path.to_string(), steps));
     }
     let store = s.config.clone().ok_or_else(|| EngineError::Other("there is no settings folder to save the repro in; pass `path`".into()))?;
@@ -744,5 +744,22 @@ mod revert_tests {
         assert_eq!(again.path, s.path);
         assert_eq!(again.active_comp().unwrap().layers.len(), s.active_comp().unwrap().layers.len());
         assert_eq!(saved, std::fs::read(path).unwrap(), "replay must not rewrite the saved project");
+    }
+
+    #[test]
+    fn journal_export_from_a_script_needs_the_file_write_permission() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("repro.jsonl").to_string_lossy().into_owned();
+        let mut s = Session::new();
+        for id in ["journal.export", "help.exportRepro"] {
+            s.prefs.scripting.allow_scripts_write_files = false;
+            let err = s.execute_for_script(id, json!({"path": out})).unwrap_err();
+            assert!(err.to_string().contains("Allow Scripts to Write Files"), "{err}");
+            assert!(!std::path::Path::new(&out).exists(), "a refused script must not write the file");
+            s.prefs.scripting.allow_scripts_write_files = true;
+            s.execute_for_script(id, json!({"path": out})).unwrap();
+            assert!(std::path::Path::new(&out).exists());
+            std::fs::remove_file(&out).unwrap();
+        }
     }
 }
