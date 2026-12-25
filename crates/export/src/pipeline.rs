@@ -605,7 +605,8 @@ impl<'a> Cx<'a> {
     }
 
     pub(crate) fn free_memory(&self) -> Option<u64> {
-        *self.free.get_or_init(|| self.job.options.free_memory.and_then(|read| read()))
+        let read = self.job.options.recent_free_memory.or(self.job.options.free_memory);
+        *self.free.get_or_init(|| read.and_then(|read| read()))
     }
 
     /// Output frames `ks`, each mapped by `f` (encoding): rendered in parallel batches, or one
@@ -2021,6 +2022,45 @@ mod tests {
             cx.frame_on(cx.comp().unwrap(), 0, crate::JobRenderer::Gpu);
             cx.decide(Choice { renderer: crate::JobRenderer::Cpu, gpu_ms: Some(2.0), cpu_ms: Some(1.0), why: "measured on the first frames" });
             assert_eq!(cx.inflight().cpu, Some(2), "half of the 4 GiB free now, at 1 GiB a frame");
+        });
+    }
+
+    #[test]
+    fn admission_may_use_a_recent_reading_but_the_cpu_cap_reads_fresh() {
+        // A reader that answers from a recent reading serves admission only: the CPU cap reads
+        // `free_memory`, whatever the recent reading says.
+        use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
+        if overridden(&[CPU_INFLIGHT_ENV, RENDERER_ENV]) {
+            return;
+        }
+        let (settings, output) = (RenderSettings::default(), OutputModule::for_format(OutputFormat::PngSequence));
+        let mut p = Project::default();
+        p.settings.gpu_acceleration = true;
+        let comp = Comp::new(16, 8, effectcraft_time::FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let cid = p.add_item("Comp", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(comp.into()));
+        let accel = MemAccel(effectcraft_render::FrameMemory { budget: 3 << 30, peak: 2 << 30, frame: 1 << 30, reserve: 0 });
+        let recent = || Some(64u64 << 30);
+        let fresh = || Some(4u64 << 30);
+        let job = Job {
+            project: &p,
+            footage: &effectcraft_render::NoFootage,
+            expr: None,
+            accel: Some(&accel),
+            comp: cid,
+            settings: &settings,
+            output: &output,
+            path: "/c/f_[#####].png",
+            sink: None,
+            nested_switches: true,
+            options: crate::JobOptions { free_memory: Some(&fresh), recent_free_memory: Some(&recent), ..Default::default() },
+        };
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(16).build().unwrap();
+        pool.install(|| {
+            let cx = Cx::new(&job);
+            assert_eq!(cx.free_memory(), Some(64 << 30), "admission's reader");
+            cx.frame_on(cx.comp().unwrap(), 0, crate::JobRenderer::Gpu);
+            cx.decide(Choice { renderer: crate::JobRenderer::Cpu, gpu_ms: Some(2.0), cpu_ms: Some(1.0), why: "measured on the first frames" });
+            assert_eq!(cx.inflight().cpu, Some(2), "half of the 4 GiB read fresh, at 1 GiB a frame");
         });
     }
 

@@ -775,3 +775,14 @@ fn free_memory_readings_are_reused_until_they_expire() {
     assert_eq!(reads.get(), 2);
     assert_eq!(super::cached_reading(&slot, t0 + ttl * 2, ttl, read(Some(40))), Some(40));
 }
+
+#[test]
+fn a_zero_age_read_bypasses_a_fresh_reading_and_refreshes_it() {
+    use std::time::{Duration, Instant};
+    let slot = std::sync::Mutex::new(None);
+    let ttl = Duration::from_secs(3);
+    let t0 = Instant::now();
+    assert_eq!(super::cached_reading(&slot, t0, ttl, || Some(64)), Some(64), "admission's reading");
+    assert_eq!(super::cached_reading(&slot, t0, Duration::ZERO, || Some(4)), Some(4), "the CPU cap reads now, not admission's");
+    assert_eq!(super::cached_reading(&slot, t0, ttl, || Some(0)), Some(4), "the next job's admission gets the newer reading");
+}

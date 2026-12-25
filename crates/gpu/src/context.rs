@@ -141,9 +141,15 @@ const STAGING_BUDGET: u64 = 256 << 20;
 const STAGING_PER_SIZE: usize = 2;
 
 /// Keep up to [`STAGING_PER_SIZE`] buffers of one size, even when together they pass
-/// [`STAGING_BUDGET`] (a 4K f32 frame is 133 MB, so two are 265 MB): a single one must fit,
-/// and every other size is evicted first when the total would pass the budget. Dropping the
-/// second buffer would allocate and free a mapped buffer of that size on every frame.
+/// [`STAGING_BUDGET`] (a 4096×2160 f32 frame is 142 MB, so two are 283 MB): a single one must
+/// fit. Dropping the second buffer would allocate and free a mapped buffer of that size on
+/// every frame.
+///
+/// When the total would pass the budget, other sizes are evicted to make room (layers whose
+/// bounds change every frame read back at a new size each time). The exception is a pair that
+/// is over the budget by itself: a smaller size doesn't evict it, it is dropped instead (a
+/// small readback, such as a histogram, must not cost two large allocations on the next
+/// frame), so the pool stays within the budget or that pair. A larger size does evict it.
 fn keep_staging<T>(pool: &mut HashMap<u64, Vec<T>>, size: u64, buf: T) {
     let same = pool.get(&size).map_or(0, Vec::len);
     if same >= STAGING_PER_SIZE || size > STAGING_BUDGET {
@@ -151,6 +157,10 @@ fn keep_staging<T>(pool: &mut HashMap<u64, Vec<T>>, size: u64, buf: T) {
     }
     let held: u64 = pool.iter().map(|(k, v)| k * v.len() as u64).sum();
     if held.saturating_add(size) > STAGING_BUDGET {
+        let over_budget = pool.iter().filter(|(k, v)| **k != size && **k * v.len() as u64 > STAGING_BUDGET).map(|(k, _)| *k).max();
+        if over_budget.is_some_and(|big| size < big) {
+            return;
+        }
         pool.retain(|k, _| *k == size);
     }
     pool.entry(size).or_default().push(buf);
@@ -167,13 +177,19 @@ fn staging_counts_concurrent_returns_of_the_same_size() {
     keep_staging(&mut pool, STAGING_BUDGET + 1, ());
     assert!(pool.contains_key(&large), "an uncacheable buffer shouldn't evict reusable ones");
     assert!(!pool.contains_key(&(STAGING_BUDGET + 1)));
-    let other = STAGING_BUDGET / 4;
-    keep_staging(&mut pool, other, ());
-    assert!(!pool.contains_key(&large), "another size evicts the over-budget pair");
+    for other in [4 << 10, STAGING_BUDGET / 4, large - 1] {
+        keep_staging(&mut pool, other, ());
+        assert_eq!(pool[&large].len(), STAGING_PER_SIZE, "a smaller readback keeps the over-budget pair");
+        assert!(!pool.contains_key(&other), "and is not kept beside it");
+    }
+    let larger = STAGING_BUDGET / 2 + 10;
+    keep_staging(&mut pool, larger, ());
+    assert!(!pool.contains_key(&large), "a larger size evicts the over-budget pair");
+    assert!(pool.contains_key(&larger));
     let small = STAGING_BUDGET / 2;
     keep_staging(&mut pool, small, ());
     keep_staging(&mut pool, small, ());
-    assert!(!pool.contains_key(&other));
+    assert!(!pool.contains_key(&larger));
     assert_eq!(pool[&small].len() as u64 * small, STAGING_BUDGET);
 }
 
