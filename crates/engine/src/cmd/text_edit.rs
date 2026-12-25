@@ -7,6 +7,7 @@
 
 use effectcraft_keyframe::{CharStyle, TextDoc, Value as KV};
 use effectcraft_project::{ItemId, LayerId, LayerSource, text_layer_name};
+use effectcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -60,8 +61,8 @@ fn ime_revision_allocation_stops_at_exhaustion_without_reusing_a_stamp() {
 }
 
 use super::layer::create::text_range_p;
-use super::{CommandSpec, always, b_p, bad, comp_id, layer_mut, resolve_layer, str_p, uint_of, uint_p};
-use crate::{EditorState, EngineError, Result, Session, cmd};
+use super::{CommandSpec, always, b_p, bad, comp_id, f_p, layer_mut, resolve_layer, str_p, uint_of, uint_p};
+use crate::{EditorState, EngineError, Result, Session, cmd, query};
 
 /// An on-canvas text editing session.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -912,6 +913,13 @@ pub fn fonts(_s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"count": list.len(), "families": list, "added": added}))
 }
 
+/// The text that a frame of a composition would draw with a substitute font.
+fn missing_fonts(s: &mut Session, p: &Value) -> Result<Value> {
+    let cid = comp_id(s, p)?;
+    let time = f_p(p, "time").map_or_else(|| s.time_of(cid), Tick::from_seconds_f64);
+    Ok(json!({"comp": cid.0, "time": time.seconds(), "fonts": s.frame_missing_fonts(cid, time)}))
+}
+
 fn editing(s: &Session) -> std::result::Result<(), String> {
     if s.state.text_edit.is_some() { Ok(()) } else { Err("not editing text".into()) }
 }
@@ -947,6 +955,12 @@ pub fn specs() -> Vec<CommandSpec> {
             "{query?, variable?, rescan?} → {count, families: [{family, styles, origin: bundled|system|user, variable, nativeName?}], added} (variable: only variable fonts; rescan picks up fonts installed since launch)",
             always,
             fonts
+        ),
+        query!(
+            "text.missingFonts",
+            "Missing fonts of a frame",
+            "{comp?, time? (s)} → {comp, time, fonts: [{font, comp, compName, layer, layerName}]} (text the frame draws with a substitute font, also in nested comps)",
+            missing_fonts
         ),
         cmd!(
             "text.setSelection",

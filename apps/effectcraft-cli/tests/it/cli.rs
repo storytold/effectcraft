@@ -1433,6 +1433,50 @@ fn render_refuses_effects_that_are_not_installed_unless_allowed() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// #5651: text whose font is not installed still renders, with a substitute font, but `render` and
+/// `render-frame` name the font, layer and comp on stderr and in their JSON. Text with an
+/// installed font gives no warning.
+#[test]
+fn renders_warn_about_fonts_that_are_not_installed() {
+    let root = tmp("render-missing-font");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    for (font, missing) in [("NoSuchFont-Bold", true), ("Inter-Bold", false)] {
+        let project = root.join(format!("{font}.ecproj"));
+        let p = project.to_str().unwrap();
+        let text = format!(r#"{{"text":"HELLO","name":"Title","font":"{font}"}}"#);
+        ok_json(&[
+            "run",
+            "comp.new",
+            r#"{"name":"Card","width":64,"height":36,"duration":1,"frameRate":30}"#,
+            "layer.newText",
+            &text,
+            "--empty",
+            "--save-as",
+            p,
+        ]);
+        let (gif, png) = (root.join("out.gif"), root.join("out.png"));
+        let render = ["render", "--project", p, "--format", "gif", "--end", "0.1", "--out", gif.to_str().unwrap(), "--json"];
+        let frame = ["render-frame", "--project", p, "--out", png.to_str().unwrap(), "--json"];
+        for (args, result) in [(&render[..], "/rendered/0"), (&frame[..], "")] {
+            let out = bin().args(args).output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{err}");
+            let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let listed = v.pointer(result).unwrap().get("missingFonts");
+            if missing {
+                let entry = &listed.unwrap_or_else(|| panic!("{}: no missingFonts: {v}", args[0]))[0];
+                assert_eq!((&entry["font"], &entry["layerName"], &entry["compName"]), (&font.into(), &"Title".into(), &"Card".into()), "{v}");
+                let warning = err.lines().find(|l| l.starts_with("warning:")).unwrap_or_else(|| panic!("{}: no warning: {err}", args[0]));
+                assert!([font, "Title", "Card"].iter().all(|name| warning.contains(name)), "{warning}");
+            } else {
+                assert!(listed.is_none() && !err.contains("warning:"), "{v} {err}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// #4204: `EFFECTCRAFT_HELPERS=1` starts the effect helpers in a CLI session as it does at the
 /// desktop app's launch (`docs/external-helpers.md`). A helper that cannot start is reported on
 /// stderr, which shows the scan ran; without the variable nothing starts.
