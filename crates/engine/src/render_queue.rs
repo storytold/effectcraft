@@ -628,7 +628,23 @@ pub fn bytes_per_frame(om: &OutputModule, w: u32, h: u32, fps: f64) -> f64 {
             };
             (18 + w as u64 * h as u64 * bpp) as f64
         }
-        OutputFormat::WebM => mbps(8.0) * px / fps,
+        OutputFormat::WebM => {
+            use effectcraft_project::render_queue::{Channels, RateControlMode, WebmVideoCodec};
+            // VP9 gives its separate alpha encoder the same target as the colour encoder.
+            let tracks = match om.webm_codec {
+                WebmVideoCodec::Vp9 if om.webm_bitrate => {
+                    if om.channels == Channels::Rgba {
+                        2.0
+                    } else {
+                        1.0
+                    }
+                }
+                WebmVideoCodec::Av1 if om.codec.rate_control == RateControlMode::Bitrate => 1.0,
+                // Constant quality has no target. Keep the size-based estimate.
+                _ => return mbps(8.0) * px / fps,
+            };
+            tracks * f64::from(om.bitrate_kbps.max(50)) * 1000.0 / 8.0 / fps
+        }
         OutputFormat::Gif => w as f64 * h as f64 * 0.5,
         OutputFormat::Wav | OutputFormat::Aiff => om.audio_sample_rate as f64 * 4.0 / fps,
         _ => w as f64 * h as f64 * 3.0,

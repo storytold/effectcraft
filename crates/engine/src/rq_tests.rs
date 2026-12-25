@@ -48,6 +48,30 @@ fn rq_session() -> (Session, Arc<MockExporter>) {
 }
 
 #[test]
+fn webm_segment_budget_follows_the_selected_encoders_rate_control() {
+    use effectcraft_project::render_queue::{Channels, OutputModule, RateControlMode, WebmVideoCodec};
+    let estimate = |om: &OutputModule| crate::render_queue::bytes_per_frame(om, 960, 540, 25.0);
+    // Set the unused codec's controls the opposite way to catch cross-talk.
+    for (webm_codec, webm_bitrate, mode) in [(WebmVideoCodec::Vp9, true, RateControlMode::Quality), (WebmVideoCodec::Av1, false, RateControlMode::Bitrate)] {
+        let mut om = OutputModule { format: OutputFormat::WebM, webm_codec, webm_bitrate, bitrate_kbps: 40_000, ..Default::default() };
+        om.codec.rate_control = mode;
+        assert_eq!(estimate(&om), 40_000_000.0 / 8.0 / 25.0);
+        om.bitrate_kbps = 1;
+        assert_eq!(estimate(&om), 50_000.0 / 8.0 / 25.0);
+        om.webm_bitrate = !webm_bitrate;
+        om.codec.rate_control = if webm_bitrate { RateControlMode::Bitrate } else { RateControlMode::Quality };
+        let quality = estimate(&om);
+        om.bitrate_kbps = 40_000;
+        assert!(quality > 0.0 && quality == estimate(&om));
+    }
+    // VP9 encodes an RGBA output with separate colour and alpha encoders.
+    let mut om = OutputModule { format: OutputFormat::WebM, webm_bitrate: true, ..Default::default() };
+    let rgb = estimate(&om);
+    om.channels = Channels::Rgba;
+    assert_eq!(estimate(&om), 2.0 * rgb);
+}
+
+#[test]
 fn add_configure_render() {
     let (mut s, ex) = rq_session();
     assert!(s.is_enabled("renderQueue.add"));
