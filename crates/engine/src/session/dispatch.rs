@@ -64,11 +64,17 @@ impl Session {
                 None
             };
             self.journal.push(entry.unwrap_or_else(|| (id.to_string(), params)));
-            if self.journal.len() > 10_000 {
-                self.journal.drain(..1000);
-            }
+            self.trim_journal();
         }
         Ok(r)
+    }
+
+    /// Keep the journal bounded. Waits while a batch is open: an atomic rollback truncates the
+    /// journal to its length at the start, so earlier entries must not move until it closes.
+    pub(crate) fn trim_journal(&mut self) {
+        while self.history.batch_depth == 0 && self.journal.len() > 10_000 {
+            self.journal.drain(..1000);
+        }
     }
 
     /// [`Session::execute`] for agents and scripts (MCP, CLI, control channel): unknown top-level
