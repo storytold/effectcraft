@@ -915,16 +915,14 @@ impl<'a> Renderer<'a> {
         Renderer { cycle_checks: self.cycle_checks.or(Some(&checks)), ..*self }.draw_comp(&ctx, &mut canvas, true);
         // The canvas is already quantised after every layer; only re-encoding changes it.
         if let Some(c) = self.pipe.from_blend() {
-            color::convert(&mut canvas, &c);
-            self.pipe.quantize(&mut canvas);
+            self.pipe.convert_and_quantize(&mut canvas, &c);
         }
         // The top-level comp leaves the working space for the (sRGB) display / output.
         let out = self.output_pipe();
         if self.depth == 0
             && let Some(c) = out.output()
         {
-            color::convert(&mut canvas, &c);
-            self.pipe.quantize(&mut canvas);
+            self.pipe.convert_and_quantize(&mut canvas, &c);
         }
         if self.depth == 0
             && let Some((lin, mode, enc)) = out.output_hdr()
@@ -1856,7 +1854,7 @@ impl<'a> Renderer<'a> {
             return x;
         }
         let mut nb = (*b).clone();
-        color::convert(&mut nb.img, &c);
+        self.pipe.convert_for_blend(&mut nb.img, &c);
         self.keep(key, Arc::new(nb), files).0
     }
 
