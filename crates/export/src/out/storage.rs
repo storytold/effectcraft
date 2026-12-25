@@ -10,16 +10,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::Out;
-use crate::{ExportError, Result, io as export_io};
+use crate::{AllowsWrite, ExportError, Result, io as export_io};
 
 #[derive(Default)]
-pub(crate) struct Written {
+pub(crate) struct Written<'a> {
+    allows_write: Option<AllowsWrite<'a>>,
     direct: Vec<(String, Direct)>,
     cleanup: std::collections::HashMap<PathBuf, CleanupDir>,
     replacements: Vec<Replacement>,
     spool: Option<File>,
     #[cfg(not(target_arch = "wasm32"))]
-    journal: Option<tempfile::TempPath>,
+    journal: Option<OwnFile>,
     #[cfg(unix)]
     refused_folder: bool,
     // Declared last so locks outlive cleanup. Aliases share one handle.
@@ -490,24 +491,74 @@ fn open_regular(path: &str) -> io::Result<File> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn recovery_file(folder: &Path) -> io::Result<tempfile::NamedTempFile> {
+fn recovery_file(folder: &Path, allows_write: Option<AllowsWrite<'_>>) -> io::Result<tempfile::NamedTempFile> {
     let mut builder = tempfile::Builder::new();
     builder.prefix("effectcraft-recovery-");
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         // Keep the recovery path valid if the output folder moves, but never
-        // cross a mount point or require write access above the output folder.
+        // cross a mount point, leave the folders the job may write in or
+        // require write access above the output folder.
         let folder = fs::canonicalize(folder)?;
         let device = folder.metadata()?.dev();
         if let Some(base) = folder.parent()
+            && allows_write.is_none_or(|allowed| allowed(base))
             && base.metadata().is_ok_and(|m| m.dev() == device)
             && let Ok(file) = builder.tempfile_in(base)
         {
             return Ok(file);
         }
     }
+    #[cfg(not(unix))]
+    let _ = allows_write;
     builder.tempfile_in(folder)
+}
+
+/// A file a job made for itself, removed when this is dropped.
+#[cfg(not(target_arch = "wasm32"))]
+struct OwnFile {
+    path: tempfile::TempPath,
+    /// To empty the file first: its path doesn't lead to it any more once a folder above has moved.
+    contents: Option<File>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl OwnFile {
+    /// Also returns the open file.
+    fn new(file: tempfile::NamedTempFile) -> io::Result<(Self, File)> {
+        let (file, path) = file.into_parts();
+        Ok((Self { path, contents: Some(file.try_clone()?) }, file))
+    }
+
+    /// Leaves the file for the person.
+    fn keep(&mut self) {
+        self.path.disable_cleanup(true);
+        self.contents = None;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for OwnFile {
+    fn drop(&mut self) {
+        if let Some(contents) = self.contents.take()
+            && let Err(e) = contents.set_len(0)
+        {
+            log::warn!("Could not empty a recovery file: {e}; {}", location(&contents, &self.path, "path: ", "the file"));
+        }
+    }
+}
+
+/// Where a file left for the person is: at `path` if that still names it, as its folder can have
+/// moved. `here` goes before the path, `what` names the file when only its name is known.
+#[cfg(not(target_arch = "wasm32"))]
+fn location(file: &File, path: &Path, here: &str, what: &str) -> String {
+    if Identity::capture(file).and_then(|id| id.matches(path)).unwrap_or(false) {
+        format!("{here}{}", path.display())
+    } else {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        format!("current location unknown for {what} (search for filename {name})")
+    }
 }
 
 #[cfg(unix)]
@@ -525,7 +576,11 @@ fn lock_unsupported(e: &io::Error) -> bool {
             .is_some_and(|code| [Errno::BADF, Errno::NOLCK, Errno::OPNOTSUPP, Errno::NOTSUP, Errno::INVAL].contains(&Errno::from_raw_os_error(code)))
 }
 
-impl Written {
+impl<'a> Written<'a> {
+    pub fn new(allows_write: Option<AllowsWrite<'a>>) -> Self {
+        Self { allows_write, ..Default::default() }
+    }
+
     /// None means the writer should use the spool. No descriptor for the
     /// spool escapes the lock except for a single-output seekable encoder.
     fn open(&mut self, path: &str, strict: bool) -> Result<Option<Out<'static>>> {
@@ -675,13 +730,13 @@ impl Written {
                 {
                     // Allocate the recovery name before touching any originals. A failed
                     // restore may leave no space to create another copy.
-                    let (file, path) = recovery_file(parent(Path::new(path))).map_err(export_io)?.into_parts();
-                    self.journal = Some(path);
+                    let (journal, file) = recovery_file(parent(Path::new(path)), self.allows_write).and_then(OwnFile::new).map_err(export_io)?;
+                    self.journal = Some(journal);
                     Ok(self.spool.insert(file))
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
-                    let _ = path;
+                    let _ = (path, self.allows_write);
                     Err(export_io("file replacement requires native storage"))
                 }
             }
@@ -779,10 +834,10 @@ impl Written {
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 if !failures.is_empty()
-                    && let Some(mut path) = journal
+                    && let Some(mut journal) = journal
                 {
-                    path.disable_cleanup(true);
-                    failures.push_str(&format!("; recovery file: {}", path.display()));
+                    journal.keep();
+                    failures.push_str(&format!("; {}", location(&spool, &journal.path, "recovery file: ", "recovery file")));
                 }
                 return Err(match error {
                     ExportError::Io(reason) => export_io(format!("{reason}{failures}")),
@@ -971,13 +1026,7 @@ fn update_log(
         if let Err(restore_error) = restored {
             // Do not let a failed identity check discard the only remaining copy.
             backup.disable_cleanup(true);
-            let backup_path = backup.path();
-            let location = if Identity::capture(backup.as_file()).and_then(|id| id.matches(backup_path)).unwrap_or(false) {
-                format!("private backup retained at {}", backup_path.display())
-            } else {
-                let name = backup_path.file_name().unwrap_or_default().to_string_lossy();
-                format!("current location unknown for private backup (search for filename {name})")
-            };
+            let location = location(backup.as_file(), backup.path(), "private backup retained at ", "private backup");
             return Err(io::Error::other(format!("cannot update render log: {write_error}; cannot restore original log: {restore_error}; {location}")));
         }
         return Err(write_error);
@@ -1541,32 +1590,73 @@ mod tests {
         assert_eq!(fs::metadata(&recovery.0).unwrap().mode() & 0o077, 0);
     }
 
-    #[test]
-    fn failed_rollback_keeps_the_original_bytes_after_output_directory_moves() {
-        let dir = tempfile::tempdir().unwrap();
-        let frames = dir.path().join("frames");
-        let moved = dir.path().join("moved");
-        fs::create_dir(&frames).unwrap();
-        let mut files = Written::default();
+    /// Publishes two frames whose folder moves in between, so that the first can't be restored:
+    /// the error, and where the folder is now.
+    fn publish_into_moved_folder(dir: &Path, allows_write: Option<AllowsWrite<'_>>) -> io::Result<(String, PathBuf)> {
+        let frames = dir.join("frames");
+        let moved = dir.join("moved");
+        fs::create_dir(&frames)?;
+        let mut files = Written::new(allows_write);
         for name in ["one", "two"] {
             let path = frames.join(name);
-            fs::write(&path, b"original frame").unwrap();
-            files.frame(path.to_str().unwrap(), true, b"new").unwrap();
+            fs::write(&path, b"original frame")?;
+            files.frame(&path.to_string_lossy(), true, b"new").map_err(|error| io::Error::other(error.to_string()))?;
         }
+        let mut renamed = Ok(());
         let result = files.publish_with(None, |path| {
             if path.ends_with("two") {
-                fs::rename(&frames, &moved).unwrap();
+                renamed = fs::rename(&frames, &moved);
             }
         });
-        let reason = result.unwrap_err().to_string();
-        let recovery = Retained::after(&reason, "recovery file: ");
+        renamed?;
+        let reason = result.err().map(|error| error.to_string()).unwrap_or_default();
         assert!(reason.contains("cannot publish") && reason.contains("cannot restore"), "{reason}");
         files.remove();
         drop(files);
-        assert_eq!(fs::read(moved.join("one")).unwrap(), b"new");
+        assert_eq!(fs::read(moved.join("one"))?, b"new");
         assert!(reason.contains("offset 6, length 14"), "{reason}");
+        Ok((reason, moved))
+    }
+
+    #[test]
+    fn failed_rollback_keeps_the_original_bytes_after_output_directory_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let (reason, _) = publish_into_moved_folder(dir.path(), None).unwrap();
+        let recovery = Retained::after(&reason, "recovery file: ");
         let bytes = fs::read(&recovery.expect("recovery file named").0).unwrap();
         assert_eq!(&bytes[6..20], b"original frame");
+    }
+
+    /// Beside the output the recovery file moves along, so the error can't give its path.
+    #[test]
+    fn failed_rollback_names_a_recovery_file_that_moved_with_the_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let (reason, moved) = publish_into_moved_folder(dir.path(), Some(&|_| false)).unwrap();
+        let (_, name) = reason.split_once("current location unknown for recovery file (search for filename ").expect(&reason);
+        let bytes = fs::read(moved.join(name.trim_end_matches(')'))).unwrap();
+        assert_eq!(&bytes[6..20], b"original frame");
+    }
+
+    #[test]
+    fn a_recovery_file_whose_folder_moved_is_left_empty() {
+        for publish in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (frames, moved) = (dir.path().join("frames"), dir.path().join("moved"));
+            fs::create_dir(&frames).unwrap();
+            let path = frames.join("one");
+            fs::write(&path, b"prior").unwrap();
+            let mut files = Written::new(Some(&|_| false));
+            files.frame(path.to_str().unwrap(), true, b"new").unwrap();
+            fs::rename(&frames, &moved).unwrap();
+            let recovery = || fs::read_dir(&moved).unwrap().map(|e| e.unwrap()).find(|e| e.file_name() != "one").unwrap().metadata().unwrap().len();
+            assert_eq!(recovery(), 3);
+            if publish {
+                files.publish(None).unwrap_err();
+            }
+            files.remove();
+            assert_eq!(recovery(), 0, "publish: {publish}");
+            assert_eq!(fs::read(moved.join("one")).unwrap(), b"prior");
+        }
     }
 
     #[test]

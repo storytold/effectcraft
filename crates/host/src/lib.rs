@@ -145,6 +145,7 @@ impl FileExporter {
                     // Web delivery also needs memory for the transfer, archive and download blob.
                     strict_sink_budget: cfg!(target_arch = "wasm32").then_some(256 << 20),
                     sink_budget,
+                    allows_write: job.allows_write,
                 },
                 nested_switches: job.nested_switches,
             };

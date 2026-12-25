@@ -279,7 +279,7 @@ pub(crate) struct Cx<'a> {
     pub frame_times: Option<Mutex<Vec<(u64, f64)>>>,
     /// Files written to an overflow folder.
     pub overflowed: Mutex<Vec<String>>,
-    written: Mutex<out::Written>,
+    written: Mutex<out::Written<'a>>,
     pending: out::Pending,
     /// Busy time per stage, for the log's timing line (#3713).
     phases: Phases,
@@ -416,7 +416,7 @@ impl<'a> Cx<'a> {
             cpu_frames: Mutex::new(None),
             frame_times,
             overflowed: Mutex::new(vec![]),
-            written: Mutex::default(),
+            written: Mutex::new(out::Written::new(job.options.allows_write)),
             pending: out::Pending::new(job.options.strict_sink_budget),
             phases: Phases::default(),
         };
@@ -1029,7 +1029,7 @@ impl<'a> Cx<'a> {
         self.written().stream(path, self.job.options.strict_footage)
     }
 
-    fn written(&self) -> std::sync::MutexGuard<'_, out::Written> {
+    fn written(&self) -> std::sync::MutexGuard<'_, out::Written<'a>> {
         self.written.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
