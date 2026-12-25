@@ -23,9 +23,11 @@ use crate::{EffectcraftApp, widgets};
 /// A 3D view's name in the interface's language: the View menu's row for its `view.3d.*` command,
 /// else the panel catalog, else the English source. The menu's rows carry After Effects' words —
 /// フロントビュー rather than フロント — so the viewer's dropdown and the comp's view label read
-/// the same names as View ▸ Switch 3D View.
+/// the same names as View ▸ Switch 3D View. A preset is named by the user: see
+/// [`super::view_presets::view_name`].
 pub(crate) fn view3d_label(v: View3D) -> &'static str {
     let id = match v {
+        View3D::Preset(_) => return crate::i18n::tr("Preset"),
         View3D::ActiveCamera => "view.3d.activeCamera",
         View3D::Default => "view.3d.default",
         View3D::Front => "view.3d.front",
@@ -47,10 +49,16 @@ pub(crate) fn choice_label(c: &three_d::ViewChoice) -> String {
     c.camera.as_ref().map_or_else(|| view3d_label(c.view).to_string(), |(_, name)| name.clone())
 }
 
-/// The name of the view at layout position `pos`: the camera layer picked by name, else
-/// [`view3d_label`].
-pub(crate) fn pane_view_label(views: &three_d::Views3D, comp: &Comp, pos: usize) -> String {
-    views.picked_camera_name(comp, pos).map_or_else(|| view3d_label(views.view_at(pos)).to_string(), str::to_string)
+/// The name of the view at layout position `pos` of comp `cid`: the camera layer picked by name,
+/// else the view's name ([`super::view_presets::view_name`]).
+pub(crate) fn pane_view_label(
+    app: &EffectcraftApp,
+    cid: Option<effectcraft_engine::project::ItemId>,
+    views: &three_d::Views3D,
+    comp: &Comp,
+    pos: usize,
+) -> String {
+    views.picked_camera_name(comp, pos).map_or_else(|| super::view_presets::view_name(app, cid, views.view_at(pos)), str::to_string)
 }
 
 /// Viewer mapping published each frame (for the control channel and other panels).
@@ -950,7 +958,7 @@ fn phase_rigs(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
         draw_rigs(app, &painter, &map, ectx, &selected, cam_state(ectx), through.map(|l| l.id), None, handles);
         let label = match (views.view_at(active), through) {
             (View3D::ActiveCamera, Some(c)) if views.picked_camera_name(comp, active).is_none() => crate::i18n::tr_args("Active Camera ({})", &[&c.name]),
-            _ => pane_view_label(&views, comp, active),
+            _ => pane_view_label(app, Some(cid), &views, comp, active),
         };
         painter.text(area.left_top() + vec2(12.0, 10.0), Align2::LEFT_TOP, label, Tokens::ui(12.0), t.text_dim);
     }

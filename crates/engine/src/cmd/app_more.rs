@@ -386,6 +386,8 @@ pub(crate) fn view_command(v: effectcraft_render::three_d::View3D) -> &'static s
         Custom1 => "view.3d.custom1",
         Custom2 => "view.3d.custom2",
         Custom3 => "view.3d.custom3",
+        // A view preset has no command of its own.
+        Preset(_) => "",
     }
 }
 
@@ -403,7 +405,11 @@ fn assign_view_shortcut(s: &mut Session, p: &Value) -> Result<Value> {
             format!("the view looks through the camera “{name}”, which no shortcut can name yet: choose Active Camera in View ▸ Switch 3D View, then assign"),
         ));
     }
-    reassign(s, view_command(vs.current), &slot, "view.assign3dShortcut")
+    let command = view_command(vs.current);
+    if command.is_empty() {
+        return Err(bad("view.assign3dShortcut", "a view preset has no shortcut: pick a built-in view"));
+    }
+    reassign(s, command, &slot, "view.assign3dShortcut")
 }
 
 /// Window ▸ Assign Shortcut to `"<workspace>"` Workspace: Shift+F10, Shift+F11 or Shift+F12.

@@ -118,6 +118,12 @@ pub fn dynamic(s: &Session, name: &str, cx: &DynCtx) -> (Vec<MenuEntry>, Option<
             s.history.undo.iter().rev().enumerate().map(|(i, (l, _))| dyn_entry(format!("Undo {l}"), "edit.history", json!({"steps": i + 1}))).collect(),
             Some("No History"),
         ),
+        // A view preset has no command a key could run.
+        "view3dShortcuts"
+            if crate::commands::view_command(s.active_comp_id().and_then(|c| s.state.views3d.get(&c)).map(|v| v.current).unwrap_or_default()).is_empty() =>
+        {
+            (vec![], Some("No Shortcut for This View"))
+        }
         // View ▸ Switch 3D View: every camera layer of the active comp by name, below Active Camera.
         "view3dCameras" => (
             s.active_comp_id()
@@ -216,7 +222,8 @@ pub fn submenu_label(s: &Session, label: &str, cx: &DynCtx) -> String {
             let picked = cid.and_then(|c| s.project.comp(c)).and_then(|comp| vs.picked_camera_name(comp, vs.active()));
             let name = match picked {
                 Some(n) => n.to_string(),
-                None => crate::commands::find(crate::commands::view_command(vs.current)).map_or("Active Camera", |c| c.label).to_string(),
+                None => crate::commands::find(crate::commands::view_command(vs.current))
+                    .map_or_else(|| crate::commands::view_presets::view_name(s, vs.current), |c| c.label.to_string()),
             };
             format!("Assign Shortcut to “{name}”")
         }

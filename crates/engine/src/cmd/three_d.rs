@@ -353,16 +353,23 @@ fn light_settings(s: &mut Session, p: &Value) -> Result<Value> {
 
 // 3D views
 
-fn views(s: &mut Session, cid: ItemId) -> &mut Views3D {
+pub(super) fn views(s: &mut Session, cid: ItemId) -> &mut Views3D {
     s.state.views3d.entry(cid).or_default()
 }
 
-fn view_p(p: &Value, cmd: &str) -> Result<View3D> {
-    let v = str_p(p, "view").ok_or_else(|| bad(cmd, "missing `view` (activeCamera|default|front|left|top|back|right|bottom|custom1|custom2|custom3)"))?;
-    View3D::from_id(v).ok_or_else(|| bad(cmd, format!("unknown view `{v}`")))
+/// The `view` parameter. A view preset (`preset7`) must exist in the settings, and is given its
+/// saved angle in comp `cid` when the comp has not shown it yet.
+fn view_p(s: &mut Session, cid: ItemId, p: &Value, cmd: &str) -> Result<View3D> {
+    let v = str_p(p, "view")
+        .ok_or_else(|| bad(cmd, "missing `view` (activeCamera|default|front|left|top|back|right|bottom|custom1|custom2|custom3|preset<id>)"))?;
+    let v = View3D::from_id(v).ok_or_else(|| bad(cmd, format!("unknown view `{v}`")))?;
+    if let View3D::Preset(id) = v {
+        super::view_presets::ensure_base(s, cid, id).map_err(|e| bad(cmd, e))?;
+    }
+    Ok(v)
 }
 
-fn switch_view(s: &mut Session, cid: ItemId, v: View3D) -> Value {
+pub(super) fn switch_view(s: &mut Session, cid: ItemId, v: View3D) -> Value {
     let vs = views(s, cid);
     if vs.current != v {
         vs.last = vs.current;
@@ -399,13 +406,24 @@ fn resolve_camera_layer(comp: &Comp, v: &Value) -> Option<LayerId> {
 
 fn set_3d_view(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
-    let v = view_p(p, "view.set3DView")?;
+    let v = view_p(s, cid, p, "view.set3DView")?;
     let cam = camera_layer_p(s, cid, p, v, "view.set3DView")?;
+    pick_preset(s, cid, v, "view.set3DView")?;
     if v == View3D::ActiveCamera {
         let active = views(s, cid).active();
         views(s, cid).pick_camera(active, cam);
     }
     Ok(switch_view(s, cid, v))
+}
+
+/// Picking a view preset by command shows its saved angle, as its menu row does: a move of its
+/// view is dropped. (Not in [`view_p`]: `view.set3DViewCamera` names a view to move it, and
+/// Switch to Last 3D View goes back to a view as it was left.)
+fn pick_preset(s: &mut Session, cid: ItemId, v: View3D, cmd: &str) -> Result<()> {
+    match v {
+        View3D::Preset(id) => super::view_presets::restore(s, cid, id).map_err(|e| bad(cmd, e)),
+        _ => Ok(()),
+    }
 }
 
 /// The view of one pane of the View Layout, named by its layout `position` (0 top-left,
@@ -415,7 +433,7 @@ fn set_3d_view(s: &mut Session, p: &Value) -> Result<Value> {
 fn set_pane_view(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "view.setPaneView";
     let cid = comp_id(s, p)?;
-    let v = view_p(p, CMD)?;
+    let v = view_p(s, cid, p, CMD)?;
     let cam = camera_layer_p(s, cid, p, v, CMD)?;
     let active = views(s, cid).active();
     let given = |k: &str| p.get(k).filter(|v| !v.is_null());
@@ -428,6 +446,7 @@ fn set_pane_view(s: &mut Session, p: &Value) -> Result<Value> {
         }
         (None, None) => return Err(bad(CMD, "pane: 0 (the active pane) to 3, or position: 0 to 3")),
     };
+    pick_preset(s, cid, v, CMD)?;
     let vs = views(s, cid);
     if v == View3D::ActiveCamera {
         vs.pick_camera(pos, cam);
@@ -524,7 +543,7 @@ fn reset_view(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn set_view_camera(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
-    let v = view_p(p, "view.set3DViewCamera")?;
+    let v = view_p(s, cid, p, "view.set3DViewCamera")?;
     if v == View3D::ActiveCamera {
         return Err(bad("view.set3DViewCamera", "edit the camera layer for the active camera view"));
     }
@@ -583,7 +602,8 @@ fn get_3d(s: &mut Session, p: &Value) -> Result<Value> {
     let active = comp.active_camera(t).map(|l| json!({"id": l.id.0, "name": l.name, "twoNode": camera::is_two_node(l)}));
     Ok(json!({
         "view": vs.current.id(),
-        "label": vs.pane_label(comp, vs.active()),
+        "label": vs.picked_camera_name(comp, vs.active()).map_or_else(|| super::view_presets::view_name(s, vs.current), str::to_string),
+        "changed": vs.is_changed(vs.current),
         "activePosition": vs.active(),
         "positions": (0..4).map(|i| vs.view_at(i).id()).collect::<Vec<_>>(),
         "views": View3D::ALL.iter().map(|v| v.id()).collect::<Vec<_>>(),
@@ -801,7 +821,7 @@ fn camera_tool(s: &mut Session, p: &Value, op: ToolOp, cmd: &str, label: &str) -
             pos + fwd * zoom
         };
         let used = if fallback { Some(pw.apply(poi)).filter(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite()) } else { pivot };
-        let mut rig = Rig { eye: pos, poi, zoom, ortho: false };
+        let mut rig = Rig { eye: pos, poi, zoom, ortho: false, down: vec3(0.0, 1.0, 0.0) };
         apply(&mut rig, true, local_pivot, mode);
         set_at(l, "transform/position", t, KV::Vec3(camera::arr(rig.eye)));
         if two {
@@ -1065,7 +1085,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Switch 3D View",
             [],
             None,
-            "{view: activeCamera|default|front|left|top|back|right|bottom|custom1|custom2|custom3, layer? (camera layer for activeCamera), comp?}",
+            "{view: activeCamera|default|front|left|top|back|right|bottom|custom1|custom2|custom3|preset<id> (a view preset at its saved angle, see view.presets), layer? (camera layer for activeCamera), comp?}",
             has_comp,
             set_3d_view
         ),
@@ -1074,7 +1094,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set View of Pane",
             [],
             None,
-            "{pane?: 0 (the active pane) | 1 | 2 | 3 (= position pane - 1), position?: 0..3 (top-left, top-right, bottom-left, bottom-right; instead of pane), view: activeCamera|default|front|left|top|back|right|bottom|custom1|custom2|custom3, layer? (camera layer for activeCamera), comp?} → {position, view, views, positions, activePosition, pane (when given)}",
+            "{pane?: 0 (the active pane) | 1 | 2 | 3 (= position pane - 1), position?: 0..3 (top-left, top-right, bottom-left, bottom-right; instead of pane), view: activeCamera|default|front|left|top|back|right|bottom|custom1|custom2|custom3|preset<id>, layer? (camera layer for activeCamera), comp?} → {position, view, views, positions, activePosition, pane (when given)}",
             has_comp,
             set_pane_view
         ),

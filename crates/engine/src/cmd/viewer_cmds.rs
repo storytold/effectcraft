@@ -465,6 +465,9 @@ fn split_locked(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => effectcraft_render::three_d::View3D::from_id(v).ok_or_else(|| bad("view.splitLockedViewer", format!("unknown view `{v}`")))?,
         None => s.state.views3d.get(&cid).map(|v| v.current).unwrap_or_default(),
     };
+    if let effectcraft_render::three_d::View3D::Preset(id) = view {
+        super::view_presets::ensure_base(s, cid, id).map_err(|e| bad("view.splitLockedViewer", e))?;
+    }
     // Split from a main view that looks through a picked camera, the locked viewer keeps that camera.
     let camera = if view == effectcraft_render::three_d::View3D::ActiveCamera { s.view_camera_layer(cid) } else { None };
     let locked = LockedViewer { comp: cid, view, camera };
