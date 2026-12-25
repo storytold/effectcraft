@@ -71,7 +71,19 @@ fn cancelling_during_repeated_hevc_gops_discards_the_movie() {
     let (p, cid) = project(None);
     let om = module(OutputFormat::Hevc, 2);
     let path = out_dir("hevc-cancel").join("comp.mp4");
-    let result = run_with_progress(&p, cid, &NoFootage, &om, &path, &mut |pr| pr.done < 4);
+    // Two threads => two-frame batches: the first progress call precedes file
+    // creation, so cancel on a later call and prove the partial movie existed.
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    let result = pool.install(|| {
+        run_with_progress(&p, cid, &NoFootage, &om, &path, &mut |pr| {
+            if pr.done < 4 {
+                true
+            } else {
+                assert!(path.exists(), "cancel must happen after the movie file is created");
+                false
+            }
+        })
+    });
     assert!(matches!(result, Err(effectcraft_export::ExportError::Cancelled)));
     assert!(!path.exists());
 }
