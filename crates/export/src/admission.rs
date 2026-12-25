@@ -19,6 +19,10 @@ pub(crate) struct Window<'a> {
 }
 
 impl Window<'_> {
+    pub fn limited(&self) -> bool {
+        self.frames < self.group
+    }
+
     /// Keep audio mixing, interleaving and WebM clusters on the original
     /// frame boundaries, even when the render batch doesn't divide the group.
     pub fn movie_end(&self, start: u64, total: u64) -> u64 {
@@ -86,7 +90,7 @@ pub(crate) fn admit(job: &crate::Cx<'_>, comp: &Comp, total: u64) -> Window<'sta
     let budget = effectcraft_render::memory::Accountant::global().budget() as u64;
     let limit = free.map_or(crate::CACHE_BUDGET as u64, |n| n / 2).min(budget);
     let window = reserve(&RESERVED, limit, frame, requested, job.output.format.is_movie());
-    if window.frames < requested {
+    if window.limited() {
         log::info!(target: "effectcraft_export", "{}: {} of {requested} frames per batch ({frame} estimated bytes/frame, {limit} shared bytes)", job.options.label, window.frames);
     }
     window

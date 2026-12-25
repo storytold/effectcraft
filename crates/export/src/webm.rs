@@ -338,23 +338,24 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     while i < total {
         let end = window.movie_end(i, total);
         // Frames render in parallel; the VP9 streams (inter-coded) encode in order, colour and
-        // alpha side by side.
+        // alpha side by side when memory permits.
         let pixels: Vec<Vec<u8>> =
             job.frames(comp, (i..end).collect(), |_, img| job.pixels(&img, comp, if alpha { Channels::Rgba } else { colour_channels }, w, h)).await;
         let t = Instant::now();
         for (j, px) in pixels.iter().enumerate() {
-            let (color, a) = rayon::join(
-                || {
-                    let (y, u, vv) = craft_video::vp9::rgba_to_yuv420(px, w, h, false);
-                    color_enc.encode_frame(&y, &u, &vv, false)
-                },
-                || {
-                    alpha_enc.as_mut().map(|ea| {
-                        let (y, u, vv) = craft_video::vp9::alpha_to_yuv420(px, w, h);
-                        ea.encode_frame(&y, &u, &vv, false).data
-                    })
-                },
-            );
+            let mut encode_color = || {
+                let (y, u, vv) = craft_video::vp9::rgba_to_yuv420(px, w, h, false);
+                color_enc.encode_frame(&y, &u, &vv, false)
+            };
+            let mut encode_alpha = || {
+                alpha_enc.as_mut().map(|ea| {
+                    let (y, u, vv) = craft_video::vp9::alpha_to_yuv420(px, w, h);
+                    ea.encode_frame(&y, &u, &vv, false).data
+                })
+            };
+            // Under pressure keep VP9 scratch on the calling thread. Even without
+            // alpha, a join can leave large allocations on several worker heaps.
+            let (color, a) = if window.limited() { (encode_color(), encode_alpha()) } else { rayon::join(encode_color, encode_alpha) };
             let k = i + j as u64;
             frames.push(Frame { ms: frame_ms(k), track: 1, key: color.key, prev_ms: (k > 0).then(|| frame_ms(k - 1)), data: color.data, alpha: a });
         }

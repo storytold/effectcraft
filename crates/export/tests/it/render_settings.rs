@@ -1131,11 +1131,17 @@ fn low_memory_limits_software_batches_before_the_first_cancel() {
 fn memory_pressure_reduces_batch_size_without_changing_video_or_audio() {
     let (p, cid) = project(FrameRate::FPS_25, |_, _| {});
     let settings = custom(0., 0.2);
+    let mut alpha = OutputModule::for_format(OutputFormat::WebM);
+    alpha.channels = Channels::Rgba;
     let mut av1 = OutputModule::for_format(OutputFormat::WebM);
     av1.webm_codec = WebmVideoCodec::Av1;
-    for mut output in
-        [OutputModule::for_format(OutputFormat::Gif), OutputModule::for_format(OutputFormat::Uncompressed), OutputModule::for_format(OutputFormat::WebM), av1]
-    {
+    for mut output in [
+        OutputModule::for_format(OutputFormat::Gif),
+        OutputModule::for_format(OutputFormat::Uncompressed),
+        OutputModule::for_format(OutputFormat::WebM),
+        alpha,
+        av1,
+    ] {
         output.audio = AudioOutput::On;
         let render = |free: u64| {
             let bytes = Arc::new(Mutex::new(Vec::new()));
