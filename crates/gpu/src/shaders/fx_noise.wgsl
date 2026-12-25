@@ -492,32 +492,29 @@ fn fxn_typed_noise(x_in: f32, y_in: f32, z_in: f32, seed: u32, nt: u32) -> f32 {
 }
 
 // noise3::shape.
-fn fxn_shape(kind: u32, n: f32) -> f32 {
-    let s = n * 2.0 - 1.0;
+fn fxn_shape(kind: u32, a: f32) -> f32 {
     switch kind {
         case 1u: {
-            return 1.0 - s * s;
+            return a * a;
         }
-        case 2u: {
-            return 1.0 - abs(s);
+        case 2u, 8u, 15u: {
+            return a * a * (3.0 - 2.0 * a);
         }
-        case 3u: {
-            let t = 1.0 - abs(s);
-            return t * t;
-        }
-        case 8u: {
-            let t = clamp(abs(s) / 0.12, 0.0, 1.0);
-            return 1.0 - t * t;
+        case 10u, 12u, 13u: {
+            return a;
         }
         default: {
-            return n;
+            return 2.0 * a / (1.0 + a);
         }
     }
 }
 
 // Fractal::layer. `o` = octave data base index.
 fn fxn_layer(u: f32, v: f32, o: u32, z: f32, seed: u32) -> f32 {
-    let nt = P.u[0].y;
+    return fxn_layer_as(P.u[0].y, u, v, o, z, seed);
+}
+
+fn fxn_layer_as(nt: u32, u: f32, v: f32, o: u32, z: f32, seed: u32) -> f32 {
     if (P.u[1].y != 0u) {
         let t = P.f[2].x;
         let c = P.f[2].y;
@@ -529,10 +526,15 @@ fn fxn_layer(u: f32, v: f32, o: u32, z: f32, seed: u32) -> f32 {
     return fxn_typed_noise(u, v, data[o + 7u] + z, seed, nt);
 }
 
+// Fractal::other: octave 0's strength read with another seed.
+fn fxn_other(u: f32, v: f32, z: f32, seed: u32) -> f32 {
+    return (fxn_layer(u, v, 0u, z, P.u[0].w ^ seed) * 2.0 - 1.0) * data[9];
+}
+
 // u[0] = (kind, noise type, octaves, seed); u[1] = (sub rotation, cycle, invert, overflow);
 // u[2].x = blend mode (BlendMode::ALL index, 255 = None); f[0] = (sin, cos, size x, size y);
 // f[1] = (contrast, brightness, opacity, blend with original); f[2] = (cycle t, cycle, t / cycle,
-// norm); data = 10 floats per octave (noise3::FractalGpu).
+// norm); data = 12 floats per octave (noise3::FractalGpu). The steps are noise3's Fractal::grey.
 @compute @workgroup_size(16, 16)
 fn fxn_fractal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let p = fxn_pixel(gid);
@@ -547,12 +549,18 @@ fn fxn_fractal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let y = f32(p.y) + 0.5;
     var sum = 0.0;
     var best = 0.0;
+    var keep = 1.0;
+    var first = 0.0;
+    var bend = vec2<f32>(0.0);
+    var fine = 1.0;
+    var flow = vec2<f32>(0.0);
+    let signed_kind = kind == 0u || (kind >= 4u && kind <= 6u) || kind == 11u || kind == 14u;
     for (var oi = 0u; oi < n_oct; oi++) {
-        let o = oi * 10u;
-        let dx = x - data[o];
-        let dy = y - data[o + 1u];
-        var u = (dx * cr + dy * sr) / P.f[0].z;
-        var v = (-dx * sr + dy * cr) / P.f[0].w;
+        let o = oi * 12u;
+        let dx = (x - data[o]) / P.f[0].z;
+        let dy = (y - data[o + 1u]) / P.f[0].w;
+        var u = dx * cr + dy * sr;
+        var v = -dx * sr + dy * cr;
         if (P.u[1].x != 0u) {
             let s = data[o + 2u];
             let c = data[o + 3u];
@@ -560,38 +568,122 @@ fn fxn_fractal(@builtin(global_invocation_id) gid: vec3<u32>) {
             v = -u * s + v * c;
             u = u2;
         }
+        if (oi == 0u) {
+            let u0 = u;
+            let v0 = v;
+            u += data[10];
+            v += data[11];
+            if (kind == 8u) {
+                first = abs(fxn_other(u, v, 9.2, 0x99u));
+            } else if (kind == 12u || kind == 13u) {
+                first = max(0.57 - 0.36 * fxn_other(u * 0.5, v * 0.5, 9.2, 0x99u), 0.0);
+            } else if (kind == 15u) {
+                first = max(0.5 - 0.5 * fxn_other(u, v, 9.2, 0x99u), 0.0);
+            }
+            var far = 0.0;
+            if (kind == 9u) {
+                far = 1.6;
+            } else if (kind == 10u) {
+                far = 2.6;
+            }
+            if (far > 0.0) {
+                bend = vec2<f32>(far * fxn_other(u * 0.7, v * 0.7, 3.1, 0x55u), far * fxn_other(u * 0.7, v * 0.7, 5.7, 0xaau));
+            }
+            if (kind == 14u) {
+                // Fractal::fineness
+                let m = fxn_layer_as(2u, u * 0.5, v * 0.5, 0u, 9.2, P.u[0].w ^ 0x99u) * 2.0 - 1.0;
+                fine = 1.0 + P.f[3].x * m * m;
+            }
+            u = u0;
+            v = v0;
+        }
+        if (kind == 9u || kind == 10u) {
+            u += bend.x;
+            v += bend.y;
+        }
+        u += flow.x;
+        v += flow.y;
         let f = data[o + 4u];
-        u = scaled_lattice_coordinate(u, f);
-        v = scaled_lattice_coordinate(v, f);
+        u = scaled_lattice_coordinate(u, f) + data[o + 10u];
+        v = scaled_lattice_coordinate(v, f) + data[o + 11u];
         let z = data[o + 8u];
         let seed = P.u[0].w + oi;
-        if (kind >= 4u && kind <= 6u) {
-            let k = data[o + 9u];
-            let a = fxn_layer(u * 0.5, v * 0.5, o, z + 3.1, seed ^ 0x55u) - 0.5;
-            let bb = fxn_layer(u * 0.5, v * 0.5, o, z + 5.7, seed ^ 0xaau) - 0.5;
-            if (kind == 5u) {
-                let s = sin(a * 3.0);
-                let c = cos(a * 3.0);
-                let u2 = u * c - v * s;
-                v = u * s + v * c;
-                u = u2;
-            } else {
-                u += a * 1.5 * k;
-                v += bb * 1.5 * k;
+        if (kind >= 4u && kind <= 6u && oi + 1u < n_oct) {
+            let t = max(P.u[0].y, 2u);
+            let k = P.f[3].y * data[o + 9u] / f;
+            let here = fxn_layer_as(t, u, v, o, z, seed);
+            let du = (fxn_layer_as(t, u + 0.05, v, o, z, seed) - here) * k;
+            let dv = (fxn_layer_as(t, u, v + 0.05, o, z, seed) - here) * k;
+            flow += select(vec2<f32>(du, dv), vec2<f32>(dv, -du), kind == 5u);
+        }
+        var n = 0.0;
+        if (kind == 14u) {
+            let whole = floor(fine);
+            let k = whole + 1.0;
+            n = fxn_layer((u - 0.5) * whole + 0.5, (v - 0.5) * whole + 0.5, o, z, seed) * (1.0 - (fine - whole))
+                + fxn_layer((u - 0.5) * k + 0.5, (v - 0.5) * k + 0.5, o, z, seed) * (fine - whole);
+        } else {
+            n = fxn_layer(u, v, o, z, seed);
+        }
+        let gain = data[o + 9u];
+        let s = (n * 2.0 - 1.0) * gain;
+        let a = min(abs(s), 1.0);
+        let amp = data[o + 5u];
+        let w = amp * data[o + 6u];
+        if (kind == 11u) {
+            let t = min(a / 0.13, 1.0);
+            let level = 0.25 * t * t * (3.0 - 2.0 * t) / gain;
+            sum += (0.5 + select(level, -level, s < 0.0)) * w;
+        } else if (signed_kind) {
+            sum += n * amp * data[o + 6u];
+        } else if (kind == 7u) {
+            best = max(best, a * amp);
+        } else if (kind == 16u) {
+            let h = select(0.1, 1.0, P.u[0].y == 0u);
+            let across = fxn_layer(u + h, v, o, z, seed) - fxn_layer(u - h, v, o, z, seed);
+            let down = fxn_layer(u, v + h, o, z, seed) - fxn_layer(u, v - h, o, z, seed);
+            sum += max(abs(across), abs(down)) / h * 0.413 * gain * w;
+        } else if (kind == 8u) {
+            keep *= 1.0 + fxn_shape(8u, a) * w;
+        } else if (kind == 15u) {
+            keep *= 1.0 - 0.75 * fxn_shape(15u, a) * w;
+        } else {
+            keep *= 1.0 - fxn_shape(kind, a) * w;
+        }
+    }
+    let contrast = P.f[1].x;
+    var val: f32;
+    if (signed_kind) {
+        val = (sum / max(P.f[2].w, 1e-6) - 0.5) * contrast + 0.5;
+    } else {
+        switch kind {
+            case 7u: {
+                val = best * contrast;
+            }
+            case 16u: {
+                val = sum / max(P.f[2].w, 1e-6) * contrast;
+            }
+            case 8u: {
+                val = 1.0 - first * keep * contrast;
+            }
+            case 9u: {
+                val = 1.0 - keep * contrast;
+            }
+            case 12u: {
+                val = (1.0 - first * keep) * contrast;
+            }
+            case 13u: {
+                val = 4.0 * first * keep * contrast;
+            }
+            case 15u: {
+                val = 1.0 - (1.0 - first * keep) * contrast;
+            }
+            default: {
+                val = (1.0 - keep) * contrast;
             }
         }
-        let n = fxn_shape(kind, fxn_layer(u, v, o, z, seed));
-        let amp = data[o + 5u];
-        if (kind == 7u) {
-            best = max(best, n * amp);
-        }
-        sum += n * amp * data[o + 6u];
     }
-    var raw = sum / max(P.f[2].w, 1e-6);
-    if (kind == 7u) {
-        raw = best;
-    }
-    var val = (raw - 0.5) * P.f[1].x + 0.5 + P.f[1].y;
+    val += P.f[1].y;
     let ov = P.u[1].w;
     if (ov == 0u) {
         val = clamp(val, 0.0, 1.0);

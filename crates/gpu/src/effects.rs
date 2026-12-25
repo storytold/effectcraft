@@ -264,7 +264,7 @@ fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
         "ec.color.huesaturation" if !effectcraft_effects::huesat_ranges_identity(ctx) => crate::fx_tone::hue_saturation(e, ctx, b),
         "ec.color.levels" if !effectcraft_effects::levels_channels_identity(ctx) => crate::fx_tone::levels(e, ctx, b),
         "ec.channel.invert" if (4..=11).contains(&ctx.params.e("channel")) => crate::fx_tone::invert(e, ctx, b),
-        "ec.noise.fractal" if crate::fx_noise::fractal_extra(ctx) => crate::fx_noise::fractal(e, ctx, b, false),
+        "ec.noise.fractal" => crate::fx_noise::fractal(e, ctx, b, false),
         _ if id.starts_with("ec.control.") => Some(b),
         _ => match MODULES.iter().find(|(ids, _)| ids.contains(&id)) {
             Some((_, run)) => run(e, id, ctx, b),
@@ -651,47 +651,6 @@ fn pointwise(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
             p.f[1] = rgb(ctx.params.color("startColor"));
             p.f[2] = rgb(ctx.params.color("endColor"));
             p.f[3] = [len2 as f32, f("scatter") as f32 / 512.0, f("blend") as f32 / 100.0, 0.0];
-        }
-        "ec.noise.fractal" => {
-            // The shader covers Soft Linear noise, the Basic / Turbulent Smooth / Turbulent Basic
-            // types, all Overflow modes, independent width / height scaling, Sub Influence and Sub
-            // Scaling, and the None / Normal blending modes; anything else renders on the CPU.
-            let pr = ctx.params;
-            let kind = pr.e("fractalType");
-            let mode = pr.e("blendingMode");
-            let sub_offset = pr.v2("subSettings/subOffset");
-            if pr.e("noiseType") != 2
-                || kind > 2
-                || mode > 1
-                || pr.b("evolutionOptions/cycleEvolution")
-                || pr.b("transform/perspectiveOffset")
-                || f("subSettings/subRotation") != 0.0
-                || (!pr.b("subSettings/centerSubscale") && sub_offset != [0.0, 0.0])
-            {
-                return None;
-            }
-            let octaves = f("complexity").clamp(1.0, 20.0);
-            let (sr, cr) = (f("transform/rotation") as f32).to_radians().sin_cos();
-            let (ox, oy) = b.to_px(pr.v2("transform/offset"));
-            let s = f("transform/scale");
-            let (sw, sh) = if pr.b("transform/uniformScaling") { (s, s) } else { (f("transform/scaleWidth"), f("transform/scaleHeight")) };
-            let sub = effectcraft_effects::sub_scaling_ratio(f("subSettings/subScaling"));
-            p.u[0] = [10, kind, octaves.ceil() as u32, f("evolutionOptions/seed") as u32 ^ 0x51ed];
-            p.u[1] = [pr.b("invert") as u32, pr.e("overflow"), mode, 0];
-            p.f[0] = [
-                f("contrast") as f32 / 100.0,
-                f("brightness") as f32 / 100.0,
-                (sw * effectcraft_effects::NOISE_CELL * b.scale).max(1.0) as f32,
-                (octaves - octaves.floor()) as f32,
-            ];
-            p.f[1] = [effectcraft_effects::noise_offset_px(ox), effectcraft_effects::noise_offset_px(oy), sr, cr];
-            p.f[2] = [
-                f("evolution") as f32 / 360.0,
-                f("blend") as f32 / 100.0,
-                (f("opacity") as f32 / 100.0).clamp(0.0, 1.0),
-                (sh * effectcraft_effects::NOISE_CELL * b.scale).max(1.0) as f32,
-            ];
-            p.f[3] = [(f("subSettings/subInfluence") as f32 / 100.0).clamp(0.0, 1.0), 1.0 / sub as f32, effectcraft_effects::OCTAVE_SCALE_MAX, 0.0];
         }
         _ => return None,
     }
