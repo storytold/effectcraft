@@ -1254,6 +1254,105 @@ fn sequence_layers() {
     assert_eq!(layer(&s, c).props.prop("transform/opacity").unwrap().keys.len(), 2);
 }
 
+/// Sequences solids of these lengths (seconds), the first of `order` first, and gives the in point,
+/// the out point and the Opacity keys of each, in composition time. The last solid is on top.
+fn sequenced<const N: usize>(lengths: [f64; N], order: [usize; N], duration: f64, transition: &str) -> [(f64, f64, Vec<(f64, f64)>); N] {
+    let mut s = comp_640x360();
+    let ids = lengths.map(|out| {
+        let id = solid(&mut s, "#ff0000");
+        s.execute("layer.timing", json!({"layers": [id], "out": out})).unwrap();
+        id
+    });
+    s.execute("layer.sequence", json!({"layers": order.map(|i| ids[i]).to_vec(), "overlap": true, "duration": duration, "transition": transition})).unwrap();
+    ids.map(|id| {
+        let l = layer(&s, id);
+        let keys = l.props.prop("transform/opacity").unwrap().keys.iter().map(|k| (l.comp_time(k.time).seconds(), k.value.as_f64())).collect();
+        (l.in_point.seconds(), l.out_point.seconds(), keys)
+    })
+}
+
+#[test]
+fn a_sequenced_layer_never_starts_or_ends_before_the_one_it_follows() {
+    let layers = sequenced([2.0, 3.0, 1.0], [0, 1, 2], 8.0, "off");
+    assert_eq!(layers.map(|(start, end, _)| (start, end)), [(0.0, 2.0), (0.0, 3.0), (2.0, 3.0)]);
+}
+
+#[test]
+fn a_sequenced_layer_too_short_for_both_fades_is_full_where_they_meet() {
+    // (both layers of a Cross Dissolve fade, whichever is in front)
+    for (duration, starts, order) in [(2.0, [0.0, 1.0, 2.0], [0, 1, 2]), (2.0, [0.0, 1.0, 2.0], [2, 1, 0]), (8.0, [0.0; 3], [0, 1, 2])] {
+        let layers = sequenced([3.0; 3], order, duration, "crossDissolve");
+        let [first, middle, last] = order.map(|i| layers[i].clone());
+        let fade = f64::min(duration, 3.0);
+        assert_eq!(first, (starts[0], starts[0] + 3.0, vec![(starts[0] + 3.0 - fade, 100.0), (starts[0] + 3.0, 0.0)]));
+        assert_eq!(middle, (starts[1], starts[1] + 3.0, vec![(starts[1], 0.0), (starts[1] + 1.5, 100.0), (starts[1] + 3.0, 0.0)]));
+        assert_eq!(last, (starts[2], starts[2] + 3.0, vec![(starts[2], 0.0), (starts[2] + fade, 100.0)]));
+    }
+}
+
+#[test]
+fn fades_that_just_fill_a_sequenced_layer_meet_at_a_frame() {
+    // Two layers of five frames between two longer ones, and an overlap of two and a half frames.
+    let frame = 1.0 / 30.0;
+    let layers = sequenced([1.0, 5.0 * frame, 5.0 * frame, 1.0], [0, 1, 2, 3], 2.5 * frame, "crossDissolve");
+    let full: Vec<f64> = layers[2].2.iter().filter(|(_, opacity)| *opacity == 100.0).map(|(time, _)| time / frame).collect();
+    assert!(full.len() == 1 && (full[0] - full[0].round()).abs() < 1e-6, "{full:?}");
+}
+
+#[test]
+fn dissolve_front_layer_fades_whichever_of_two_layers_is_in_front() {
+    let opacity = |order| sequenced([2.0; 3], order, 1.0, "dissolveFront").map(|(_, _, keys)| keys);
+    // Each layer in front of the one before it: it fades in.
+    assert_eq!(opacity([0, 1, 2]), [vec![], vec![(1.0, 0.0), (2.0, 100.0)], vec![(2.0, 0.0), (3.0, 100.0)]]);
+    // Each layer in front of the one after it: it fades out.
+    assert_eq!(opacity([2, 1, 0]), [vec![], vec![(2.0, 100.0), (3.0, 0.0)], vec![(1.0, 100.0), (2.0, 0.0)]]);
+    // The one in the middle in front of both.
+    assert_eq!(opacity([1, 2, 0]), [vec![], vec![], vec![(1.0, 0.0), (2.0, 100.0), (3.0, 0.0)]]);
+}
+
+#[test]
+fn a_gap_between_sequenced_layers_has_no_dissolve() {
+    let layers = sequenced([2.0; 3], [0, 1, 2], -1.0, "crossDissolve");
+    assert_eq!(layers, [(0.0, 2.0, vec![]), (3.0, 5.0, vec![]), (6.0, 8.0, vec![])]);
+}
+
+#[test]
+fn a_sequenced_layer_without_a_fade_keeps_its_opacity_keys() {
+    let mut s = comp_640x360();
+    let (back, front) = (solid(&mut s, "#ff0000"), solid(&mut s, "#00ff00"));
+    s.execute("prop.addKey", json!({"layer": back, "path": "transform/opacity", "time": 1.0, "value": 40.0})).unwrap();
+    s.execute("layer.sequence", json!({"layers": [back, front], "overlap": true, "duration": 1, "transition": "dissolveFront"})).unwrap();
+    assert_eq!(layer(&s, back).props.prop("transform/opacity").unwrap().keys.len(), 1);
+}
+
+/// The in and out points of the layers of a sequence made from the selected items, with an overlap
+/// of 2 s, and the duration of its composition.
+fn sequenced_selection(s: &mut Session, items: &[u64]) -> (Vec<(f64, f64)>, f64) {
+    s.state.project_selection = items.iter().copied().map(effectcraft_project::ItemId).collect();
+    let r = s.execute("file.newCompFromSelection", json!({"single": true, "sequence": true, "overlap": true, "overlapDuration": 2})).unwrap();
+    let c = s.project.comp(effectcraft_project::ItemId(r["comps"][0].as_u64().unwrap())).unwrap();
+    (c.layers.iter().map(|l| (l.in_point.seconds(), l.out_point.seconds())).collect(), c.duration.seconds())
+}
+
+fn comp_lasting(s: &mut Session, duration: f64) -> u64 {
+    s.execute("comp.new", json!({"width": 64, "height": 64, "frameRate": 30, "duration": duration})).unwrap()["comp"].as_u64().unwrap()
+}
+
+#[test]
+fn a_sequenced_comp_from_selection_lasts_as_long_as_its_layers() {
+    let mut s = Session::default();
+    let items = [4.0, 1.0, 4.0].map(|duration| comp_lasting(&mut s, duration));
+    assert_eq!(sequenced_selection(&mut s, &items), (vec![(0.0, 4.0), (3.0, 4.0), (3.0, 7.0)], 7.0));
+}
+
+#[test]
+fn a_solid_in_a_sequenced_comp_from_selection_lasts_as_long_as_a_still() {
+    let mut s = Session::default();
+    let solid = s.execute("file.importSolid", json!({"name": "Grey"})).unwrap()["item"].as_u64().unwrap();
+    let (short, long) = (comp_lasting(&mut s, 1.0), comp_lasting(&mut s, 3.0));
+    assert_eq!(sequenced_selection(&mut s, &[short, solid, long]), (vec![(0.0, 1.0), (0.0, 10.0), (8.0, 11.0)], 11.0));
+}
+
 /// File ▸ Dependencies ▸ Find Missing Fonts lists a text layer only when no face matches its
 /// font by family, PostScript or full name.
 #[test]
