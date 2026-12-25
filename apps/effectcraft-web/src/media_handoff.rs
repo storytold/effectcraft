@@ -42,6 +42,17 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::store::{Store, canonical_path, content_hash};
 
+/// Send files separately in request order. The worker consumes only the
+/// project and job from JSON once these files have been delivered.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn worker_json(mut req: effectcraft_engine::offload::WorkerRequest, mut send: impl FnMut(&str)) -> Result<String, String> {
+    for path in &req.files {
+        send(path);
+    }
+    req.files.clear();
+    serde_json::to_string(&req).map_err(|e| e.to_string())
+}
+
 /// Originals and enabled proxies share one accepted revision per canonical path.
 #[derive(Default)]
 pub struct PicturePaths(HashMap<String, usize>);
@@ -618,6 +629,35 @@ mod tests {
         // Deletion forgets both revisions.
         assert!(accepted.remove("/a.mpg"));
         assert_eq!(accepted.for_worker(&s, "/a.mpg"), None);
+    }
+
+    #[test]
+    fn worker_json_omits_paths_after_ordered_file_transfer() {
+        use effectcraft_engine::offload::{WorkerJob, WorkerRequest};
+        let (s, accepted) = (store(), Accepted::default());
+        let req = WorkerRequest {
+            id: 5,
+            project: "夜".into(),
+            files: vec!["b".into(), "/missing".into(), "/a".into(), "/b".into()],
+            job: WorkerJob::Render { strict_footage: true, items: vec![] },
+        };
+        s.put_file("/a", Arc::from([1]), true);
+        for byte in [2, 3] {
+            s.put_file("/b", Arc::from([byte]), true);
+            let mut sent = Vec::new();
+            let json = worker_json(req.clone(), |path| {
+                if let Some((data, _)) = accepted.for_worker(&s, path) {
+                    sent.push((path.to_owned(), data[0]));
+                }
+            })
+            .unwrap();
+            assert_eq!(sent, [("b".into(), byte), ("/a".into(), 1), ("/b".into(), byte)]);
+            assert!(json.len() < serde_json::to_string(&req).unwrap().len());
+            let back: WorkerRequest = serde_json::from_str(&json).unwrap();
+            assert!(back.files.is_empty());
+            assert_eq!((back.id, &back.project), (req.id, &req.project));
+            assert_eq!(serde_json::to_value(back.job).unwrap(), serde_json::to_value(&req.job).unwrap());
+        }
     }
 
     /// A frame job rendered from an older project snapshot is sent the revision its own
