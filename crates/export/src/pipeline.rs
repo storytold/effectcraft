@@ -349,8 +349,13 @@ impl<'a> std::ops::Deref for Cx<'a> {
 
 /// The project as the Render Settings render it: Effects All On / All Off, Solo Switches All
 /// Off, Frame Blending and Motion Blur "On for Checked Layers" (the composition switches on).
-pub(crate) fn apply_overrides(p: &mut Project, job: &Job) {
-    let s = job.settings;
+fn apply_overrides(p: &mut Project, s: &effectcraft_project::render_queue::RenderSettings) {
+    let effects = match s.effects {
+        EffectsMode::Current => None,
+        EffectsMode::AllOn => Some(true),
+        EffectsMode::AllOff => Some(false),
+    };
+    let clear_solo = s.solo == CurrentOrOff::AllOff;
     let ids: Vec<_> = p.comps().map(|(i, _)| *i).collect();
     for id in ids {
         let Some(c) = p.comp_mut(id) else { continue };
@@ -364,13 +369,15 @@ pub(crate) fn apply_overrides(p: &mut Project, job: &Job) {
             SwitchOverride::OnForChecked => c.enable_motion_blur = true,
             SwitchOverride::OffForAll => c.enable_motion_blur = false,
         }
-        for l in c.layers.iter_mut() {
-            match s.effects {
-                EffectsMode::Current => {}
-                EffectsMode::AllOn => l.switches.effects = true,
-                EffectsMode::AllOff => l.switches.effects = false,
+        if effects.is_none() && !clear_solo {
+            continue;
+        }
+        // Keep unchanged layers shared with the source project.
+        for l in c.layers.iter_mut_where(|l| effects.is_some_and(|on| l.switches.effects != on) || (clear_solo && l.switches.solo)) {
+            if let Some(on) = effects {
+                l.switches.effects = on;
             }
-            if s.solo == CurrentOrOff::AllOff {
+            if clear_solo {
                 l.switches.solo = false;
             }
         }
@@ -380,7 +387,7 @@ pub(crate) fn apply_overrides(p: &mut Project, job: &Job) {
 impl<'a> Cx<'a> {
     pub fn new(job: &'a Job<'a>) -> Cx<'a> {
         let mut project = job.project.clone();
-        apply_overrides(&mut project, job);
+        apply_overrides(&mut project, job.settings);
         // Render Settings ▸ Color Depth overrides the project's depth for the whole render (every
         // layer and effect quantises at it), not just the finished frame (#2022).
         project.settings.bit_depth = job.settings.color_depth.resolve(project.settings.bit_depth);
@@ -1287,6 +1294,36 @@ mod tests {
     use super::*;
     use rayon::prelude::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn export_shares_exactly_the_layers_whose_switches_stay_the_same() {
+        use effectcraft_color::Label;
+        use effectcraft_project::{ItemKind, LayerSource, build, render_queue::RenderSettings};
+        use effectcraft_time::FrameRate;
+
+        let mut p = Project::default();
+        let mut comp = Comp::new(8, 8, FrameRate::new(24, 1), Tick::from_seconds_f64(1.0));
+        for (effects, solo) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut layer = build::layer(&mut p, &comp, "Layer", LayerSource::Null, (8, 8), None);
+            layer.switches.effects = effects;
+            layer.switches.solo = solo;
+            comp.layers.push(layer);
+        }
+        let id = p.add_item("Comp", Label::Red, None, ItemKind::Comp(comp.into()));
+        for effects in [EffectsMode::Current, EffectsMode::AllOn, EffectsMode::AllOff] {
+            for solo in [CurrentOrOff::Current, CurrentOrOff::AllOff] {
+                let mut export = p.clone();
+                apply_overrides(&mut export, &RenderSettings { effects, solo, ..Default::default() });
+                for (before, after) in p.comp(id).unwrap().layers.iter().zip(export.comp(id).unwrap().layers.iter()) {
+                    let mut expected = before.clone();
+                    expected.switches.effects = effects == EffectsMode::AllOn || (effects == EffectsMode::Current && before.switches.effects);
+                    expected.switches.solo = solo == CurrentOrOff::Current && before.switches.solo;
+                    assert_eq!(after, &expected);
+                    assert_eq!(std::ptr::eq(before, after), before == after);
+                }
+            }
+        }
+    }
 
     #[test]
     fn weave_reuses_the_first_field_and_keeps_rows_the_second_cannot_supply() {
