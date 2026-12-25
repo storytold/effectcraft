@@ -672,6 +672,37 @@ struct Uploads {
     clock: u64,
 }
 
+/// Keep ordinary insertions allocation-free. If two victims aren't enough,
+/// order the rest once, breaking ties as repeated min_by_key scans would.
+fn evict_uploads<T>(map: &mut HashMap<usize, T>, mut bytes: usize, budget: usize, mut age: impl FnMut(&T) -> u64, mut size: impl FnMut(&T) -> usize) -> usize {
+    let mut removed = 0;
+    while bytes > budget {
+        if removed == 2 {
+            let mut order = Vec::new();
+            if order.try_reserve_exact(map.len()).is_ok() {
+                order.extend(map.iter().enumerate().map(|(i, (&key, entry))| (age(entry), i, key)));
+                order.sort_unstable();
+                for (_, _, key) in order {
+                    if bytes <= budget {
+                        break;
+                    }
+                    if let Some(entry) = map.remove(&key) {
+                        bytes -= size(&entry);
+                    }
+                }
+                break;
+            }
+            // Allocation failed: continue scanning one victim at a time.
+        }
+        let Some((&key, _)) = map.iter().min_by_key(|(_, entry)| age(entry)) else { break };
+        if let Some(entry) = map.remove(&key) {
+            bytes -= size(&entry);
+        }
+        removed += 1;
+    }
+    bytes
+}
+
 /// The device and everything compiled for it.
 pub struct GpuContext {
     pub device: wgpu::Device,
@@ -1919,12 +1950,8 @@ impl GpuContext {
                     budget >> 20
                 );
             }
-            while u.bytes > budget {
-                let Some(k) = u.map.iter().min_by_key(|(_, e)| e.last_use).map(|(k, _)| *k) else { break };
-                if let Some(e) = u.map.remove(&k) {
-                    u.bytes -= e.bytes;
-                }
-            }
+            let bytes = u.bytes;
+            u.bytes = evict_uploads(&mut u.map, bytes, budget, |e| e.last_use, |e| e.bytes);
         }
         Some(img)
     }
@@ -2550,6 +2577,43 @@ fn map_for_read(
         crate::readback::finish_map(r, &callback_mapping, ticket, || b.unmap(), || on_mapped(&b, &callback_mapping));
     });
     mapping
+}
+
+#[cfg(test)]
+#[test]
+fn bulk_upload_eviction_matches_repeated_scans_including_ties() {
+    let entries: HashMap<_, _> = (0..128usize).map(|i| (i, ((i % 5) as u64, i % 13, i))).collect();
+    let total = entries.values().map(|e| e.1).sum::<usize>();
+    for budget in [0, 1, total / 3, total - 1, total] {
+        let mut expected = entries.clone();
+        let mut bytes = total;
+        let mut victims = vec![];
+        while bytes > budget {
+            let &key = expected.keys().min_by_key(|k| expected[k].0).unwrap();
+            bytes -= expected.remove(&key).unwrap().1;
+            victims.push(key);
+        }
+        let mut actual = entries.clone();
+        let mut removed = vec![];
+        let mut visits = 0;
+        let remaining = evict_uploads(
+            &mut actual,
+            total,
+            budget,
+            |e| {
+                visits += 1;
+                e.0
+            },
+            |e| {
+                removed.push(e.2);
+                e.1
+            },
+        );
+        assert_eq!(remaining, bytes);
+        assert_eq!(removed, victims);
+        assert_eq!(actual, expected);
+        assert!(visits <= 3 * entries.len());
+    }
 }
 
 #[cfg(test)]
