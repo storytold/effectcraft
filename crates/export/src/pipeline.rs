@@ -808,7 +808,7 @@ impl<'a> Cx<'a> {
     /// CPU frames in flight (#1615): `EFFECTCRAFT_CPU_INFLIGHT`, else Auto's
     /// ([`Cx::auto_cpu_frames`]) while the job renders on the CPU (it chose the CPU's
     /// compositor, or the GPU stopped for good). `None`: not capped.
-    fn cpu_cap(&self) -> Option<usize> {
+    pub(crate) fn cpu_cap(&self) -> Option<usize> {
         if let Some(n) = cpu_inflight(std::env::var(CPU_INFLIGHT_ENV).ok().as_deref()) {
             return Some(n);
         }

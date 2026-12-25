@@ -405,6 +405,36 @@ fn encode_window(encoders: &mut [Box<dyn VideoEncoder>], frames: &[Pixels], star
     encoders.par_iter_mut().zip(frames).enumerate().map(|(k, (v, px))| encode_pixels(v.as_mut(), px, start + k as u64)).collect()
 }
 
+// Packets reach `emit` in frame order. A window holds at most one frame per encoder and no more
+// than `cap` (CPU frames in flight, #1615), so at most that many are encoded at once.
+fn encode_batch(
+    encoders: &mut [Box<dyn VideoEncoder>],
+    frames: &[Pixels],
+    start: u64,
+    cap: Option<usize>,
+    encoded: impl Fn(Instant),
+    mut emit: impl FnMut(Vec<Packet>) -> Result<()>,
+) -> Result<()> {
+    let len = cap.unwrap_or(usize::MAX).min(encoders.len()).max(1);
+    for (i, window) in frames.chunks(len).enumerate() {
+        let index = start + (i * len) as u64;
+        let t = Instant::now();
+        if let [px] = window {
+            // Stateful MP4 encoders always use this serial path.
+            let packets = encode_pixels(encoders[0].as_mut(), px, index);
+            encoded(t);
+            emit(packets?)?;
+        } else {
+            let results = encode_window(encoders, window, index);
+            encoded(t);
+            for packets in results {
+                emit(packets?)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) -> Result<Report> {
     let rate = job.settings.rate(comp);
     let fmt = job.output.format;
@@ -439,20 +469,9 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let batch_frames = async |ks: Vec<u64>| -> Vec<Pixels> {
         if gpu_yuv { job.h264_frames(comp, ks, w, h, |p| Pixels::Yuv420(Yuv420::Packed(p)), render) } else { job.frames(comp, ks, render).await }
     };
-    let encode_batch = |encoders: &mut [Box<dyn VideoEncoder>], frames: &[Pixels], start: u64, emit: &mut dyn FnMut(Vec<Packet>) -> Result<()>| {
-        for (i, window) in frames.chunks(encoders.len()).enumerate() {
-            let index = start + (i * encoders.len()) as u64;
-            if let [px] = window {
-                // Stateful MP4 encoders always use this serial path.
-                emit(job.timed(Stage::Encode, || encode_pixels(encoders[0].as_mut(), px, index))?)?;
-            } else {
-                for packets in job.timed(Stage::Encode, || encode_window(encoders, window, index)) {
-                    emit(packets?)?;
-                }
-            }
-        }
-        Ok::<_, ExportError>(())
-    };
+    // Read as each batch is encoded: Auto's CPU cap settles only once frames have rendered.
+    let encode_cap = || if workers > 1 { job.cpu_cap() } else { None };
+    let encoded = |t| job.add_time(Stage::Encode, t);
 
     let beside = crate::pipeline::Beside::shared();
     let total = st.total;
@@ -465,7 +484,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let (pending, mut ready) = job
         .beside(beside, batch_frames((first_end..next_end).collect()), || -> Result<Vec<Packet>> {
             let mut pending = Vec::new();
-            encode_batch(&mut encoders, &first, 0, &mut |ps| {
+            encode_batch(&mut encoders, &first, 0, encode_cap(), encoded, |ps| {
                 pending.extend(ps);
                 Ok(())
             })?;
@@ -585,7 +604,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         let frames = std::mem::take(&mut ready);
         let (done, next) = job
             .beside(beside, batch_frames((end..next_end).collect()), || -> Result<()> {
-                encode_batch(&mut encoders, &frames, i, &mut |ps| job.timed(Stage::Write, || write_video(&mut mux, ps)))?;
+                encode_batch(&mut encoders, &frames, i, encode_cap(), encoded, |ps| job.timed(Stage::Write, || write_video(&mut mux, ps)))?;
                 audio_until(&mut mux, frame_end_time(end), &mut cursor)
             })
             .await?;
@@ -653,6 +672,45 @@ mod tests {
         let frames = [Pixels::Rgba(vec![1; 4]), Pixels::Rgba(vec![2; 4])];
         let results = encode_window(&mut workers, &frames, 5);
         assert!(matches!(results.as_slice(), [Ok(_), Err(ExportError::Encode(_))]));
+    }
+
+    /// Packets name the encoder that made them and the frame number it was given.
+    struct Numbered(u8);
+
+    impl VideoEncoder for Numbered {
+        fn sample_entry(&self) -> SampleEntry {
+            SampleEntry::prores(FourCc(*b"apcn"), 1, 1)
+        }
+        fn encode(&mut self, _rgba: &[u8], index: u64) -> Result<Vec<Packet>> {
+            Ok(vec![Packet { data: vec![self.0, index as u8], key: true, cto: 0 }])
+        }
+        fn flush(&mut self) -> Result<Vec<Packet>> {
+            Ok(vec![])
+        }
+    }
+
+    #[test]
+    fn mov_batch_holds_to_the_cpu_cap_across_windows() {
+        let frames: Vec<_> = (0..7).map(|_| Pixels::Rgba(vec![0; 4])).collect();
+        // A window's frames go to the first encoders, one each: none past the cap is used.
+        for (cap, used) in [(None, 3), (Some(8), 3), (Some(2), 2), (Some(1), 1)] {
+            let mut encoders: Vec<Box<dyn VideoEncoder>> = (0..3).map(|id| Box::new(Numbered(id)) as _).collect();
+            let mut got = Vec::new();
+            encode_batch(
+                &mut encoders,
+                &frames,
+                10,
+                cap,
+                |_| {},
+                |ps| {
+                    got.extend(ps.into_iter().map(|p| (p.data[0], p.data[1])));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            let expected: Vec<(u8, u8)> = (0..7).map(|k| (k % used, 10 + k)).collect();
+            assert_eq!(got, expected, "cap {cap:?}");
+        }
     }
 
     /// The conversion as first written (per-pixel division and `f32::round`).
