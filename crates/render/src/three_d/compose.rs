@@ -220,7 +220,7 @@ pub(crate) fn visible_clip(r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> Option
     let comp = view_size(r, ctx);
     let s = r.opts.scale;
     let outer = r.collapse3d.map_or(Mat4::IDENTITY, |c| c.world);
-    let world = outer * ctx.world_matrix(layer);
+    let world = outer * r.world_matrix(ctx, layer);
     let (off, w, h) = match r.roi_offset() {
         Some((x, y, w, h)) => ((x, y), w as f64, h as f64),
         None => ((0.0, 0.0), (comp.0 * s).round(), (comp.1 * s).round()),
@@ -294,7 +294,7 @@ fn prepare_with<'a>(r: &Renderer, ctx: &EvalCtx<'_>, layer: &'a Layer, order: us
     let s = r.opts.scale;
     let cam = fixed_cam.copied().unwrap_or_else(|| camera_for(r, ctx));
     let outer = r.collapse3d.map_or(Mat4::IDENTITY, |c| c.world);
-    let world = outer * ctx.world_matrix(layer) * local;
+    let world = outer * r.world_matrix(ctx, layer) * local;
     // Depth of field: a bokeh blur by each buffer pixel's circle of confusion (constant for a
     // layer facing the camera, progressive for a tilted one).
     let mut plane_dof = None;
@@ -323,7 +323,7 @@ fn prepare_with<'a>(r: &Renderer, ctx: &EvalCtx<'_>, layer: &'a Layer, order: us
                 let f = phase + angle * i as f64 / (n - 1) as f64;
                 let sub = ctx.at(ctx.time + Tick::from_seconds_f64(f * fd));
                 let c = fixed_cam.copied().unwrap_or_else(|| camera_for(r, &sub));
-                geo(&c, outer * sub.world_matrix(layer) * local, bounds, comp, s, out, r.out_offset())
+                geo(&c, outer * r.world_matrix(&sub, layer) * local, bounds, comp, s, out, r.out_offset())
             })
             .collect()
     };
@@ -625,6 +625,8 @@ fn gather<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, run: &[&'a Layer], out: (u32,
 fn collapsed_items<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, layer: &'a Layer, collapsed: &crate::Collapsed, order: usize, out: (u32, u32)) -> Vec<Item<'a>> {
     let op = ctx.opacity(layer) as f32 * r.opacity_mul();
     let Some((sub, nctx)) = r.collapse_into(ctx, layer, collapsed, op) else { return vec![] };
+    let lookup = crate::eval::FrameLookup::new(nctx.comp);
+    let sub = Renderer { frame_lookup: Some(&lookup), ..sub };
     let t = nctx.time;
     let Some(nc) = r.project.comp(collapsed.item) else { return vec![] };
     let any_solo = nc.any_solo();
