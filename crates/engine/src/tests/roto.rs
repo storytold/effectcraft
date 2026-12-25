@@ -474,6 +474,33 @@ fn freeze_saves_only_while_its_input_key_holds() {
     assert!(toasts(&mut s).iter().any(|(m, _)| m.contains("changed while freezing")), "the job did not say why it dropped its result");
 }
 
+/// #4838: nor does one whose own settings change while it runs, here or in a job worker: the
+/// renderer would refuse its mattes while the instance reads as frozen.
+#[test]
+fn freeze_saves_only_while_its_settings_hold() {
+    let refused = |s: &mut Session, clip: LayerId, what: &str| {
+        let st = s.execute("roto.status", json!({"layer": clip.0})).unwrap();
+        assert_eq!(st["frozen"], false, "{what}: a freeze made with the old settings was saved: {st}");
+        assert!(toasts(s).iter().any(|(m, _)| m.contains("the settings changed while freezing")), "{what}: the job did not say why");
+    };
+    let (mut s, clip, uid) = painted(center, "disk-late-settings.mov");
+    s.execute("roto.span", json!({"layer": clip.0, "end": 3})).unwrap();
+    let gate = Gate::install(&mut s);
+    s.execute_checked("roto.freeze", json!({"layer": clip.0})).unwrap();
+    gate.wait_running();
+    s.execute_checked("prop.set", json!({"layer": clip.0, "path": format!("effects/@{uid}/rotoBrushMatte/feather"), "value": 5})).unwrap();
+    gate.release();
+    finish_job(&mut s);
+    refused(&mut s, clip, "Feather");
+
+    let (mut s, clip, uid, off) = offloaded_freeze("disk-offload-late-settings.mov");
+    s.execute_checked("roto.freeze", json!({"layer": clip.0})).unwrap();
+    s.execute_checked("prop.set", json!({"layer": clip.0, "path": format!("effects/@{uid}/quality"), "value": 1})).unwrap();
+    off.run(s.footage.clone());
+    assert!(s.poll_offload(), "the reply was handled");
+    refused(&mut s, clip, "Quality, in a job worker");
+}
+
 /// Save `uid`'s Input Key the way a release before tone mapping saved it, so `sync` keeps that
 /// key as long as the legacy signature matches. Returns it.
 fn stamp_legacy_input_key(s: &mut Session, clip: LayerId, uid: u64) -> String {
@@ -957,9 +984,32 @@ fn object_matte_background_job_cancel_and_freeze() {
     assert_eq!(status(&mut s)["computed"].as_array().unwrap().len(), 25);
     let before = alpha_at(&s, 4);
 
-    // Freeze, then drop the segmentations: renders use the frozen mattes and compute nothing.
-    let r = s.execute_checked("objectMatte.freeze", json!({"layer": clip.0, "effect": uid, "wait": true})).unwrap();
-    assert_eq!(r["frozen"], true, "{r}");
+    // #4838: a change to the sampled Feather invalidates the pending Freeze.
+    let feather = format!("effects/@{uid}/objectMatte/feather");
+    s.layer_cache.clear();
+    let gate = Gate::install(&mut s);
+    s.execute_checked("objectMatte.freeze", json!({"layer": clip.0, "effect": uid})).unwrap();
+    gate.wait_running();
+    let edit = s.execute_checked("prop.set", json!({"layer": clip.0, "path": feather, "value": 5.0}));
+    gate.release();
+    edit.unwrap();
+    wait_done(&mut s);
+    assert!(toast(&s, "Object Matte: the settings changed while freezing"), "{:?}", s.events);
+    assert_eq!(status(&mut s)["frozen"], false, "a freeze made with the old Feather was saved");
+
+    // Removing the sole key keeps the sampled Feather. Its value becomes the static value.
+    s.execute_checked("prop.addKey", json!({"layer": clip.0, "path": feather, "time": 0.0, "value": 0.0})).unwrap();
+    s.layer_cache.clear();
+    let gate = Gate::install(&mut s);
+    s.execute_checked("objectMatte.freeze", json!({"layer": clip.0, "effect": uid})).unwrap();
+    gate.wait_running();
+    let deleted = s.execute_checked("keys.delete", json!({"keys": [{"layer": clip.0, "path": feather, "index": 0}]}));
+    gate.release();
+    assert_eq!(deleted.unwrap(), 1);
+    wait_done(&mut s);
+    assert_eq!(status(&mut s)["frozen"], true, "a freeze with unchanged effective Feather was refused");
+
+    // Drop the segmentations: renders use the frozen mattes and compute nothing.
     let keys: Vec<u64> = s.roto_keys(cid, clip, uid).unwrap().into_iter().map(|(_, k)| k).collect();
     assert_eq!(keys.len(), 25);
     effectcraft_effects::roto::forget(keys.iter().copied());
