@@ -2399,14 +2399,15 @@ fn layout(app: &mut EffectcraftApp, ui: &egui::Ui, rect: Rect, cid: ItemId, comp
     ctx.data_mut(|d| d.insert_temp(egui::Id::unique("timeline-graph-area"), (graph_x0, graph_x1 - graph_x0)));
     let fit_pps = fit_pps(graph_x1 - graph_x0, comp);
     let pps = app.ui.timeline.pps.unwrap_or(fit_pps);
+    let scroll_to = app.ui.timeline.scroll_to.take();
     if app.ui.timeline.pps.is_none() {
         app.ui.timeline.start = 0.0;
-    } else if app.playback.playing {
-        // During playback the view pages to keep the CTI in sight (After Effects).
+    } else if app.playback.playing || scroll_to == Some(crate::state::ScrollTo::JumpedTime) {
+        // During playback, and after a jump (#1072), the view pages to keep the CTI in sight
+        // (After Effects).
         let span = ((graph_x1 - graph_x0 - 6.0) as f64 / pps).max(0.0);
         app.ui.timeline.start = page_to_cti(app.ui.timeline.start, span, comp.duration.seconds(), app.session.time().seconds());
     }
-    let scroll_to = app.ui.timeline.scroll_to.take();
     if scroll_to == Some(crate::state::ScrollTo::Time) && app.ui.timeline.pps.is_some() {
         let span = ((graph_x1 - graph_x0 - 6.0) as f64 / pps).max(0.0);
         app.ui.timeline.start = centered_on(span, comp.duration.seconds(), app.session.time().seconds());
