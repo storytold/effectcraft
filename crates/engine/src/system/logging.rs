@@ -197,7 +197,40 @@ pub fn install_panic_hook() {
 
 /// The `Logs` folder inside `config_dir` (the settings folder), or in the temporary folder.
 pub fn log_dir(config_dir: Option<&Path>) -> PathBuf {
-    config_dir.map(Path::to_path_buf).unwrap_or_else(std::env::temp_dir).join("Logs")
+    config_dir.map(Path::to_path_buf).unwrap_or_else(fallback_root).join("Logs")
+}
+
+/// Where logs go without a settings folder: the temporary folder, which on Unix every user
+/// shares, so the app keeps a folder of its own there, named for the user ([`private_folder`]).
+fn fallback_root() -> PathBuf {
+    #[cfg(unix)]
+    {
+        std::env::temp_dir().join(format!("EffectCraft-{}", rustix::process::geteuid().as_raw()))
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir()
+    }
+}
+
+/// Make `dir`, the fallback folder, if it is not there, and check that it is this user's own and
+/// closed to others: a folder another user made first (or a link to one) would take the log.
+#[cfg(unix)]
+fn private_folder(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.is_dir() || meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is not a private folder of this user; remove it, or set EFFECTCRAFT_CONFIG_DIR so logs go to the settings folder", dir.display()),
+        ));
+    }
+    Ok(())
 }
 
 /// Help ▸ Enable Logging's file inside `config_dir` (the settings folder), or the temporary folder.
@@ -323,9 +356,21 @@ pub fn set_enabled(on: bool, file: PathBuf) -> std::io::Result<()> {
     install();
     if on {
         if let Some(d) = file.parent() {
+            #[cfg(unix)]
+            if d.starts_with(fallback_root()) {
+                private_folder(&fallback_root())?;
+            }
             std::fs::create_dir_all(d)?;
         }
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&file)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // A link planted at the log's name is not followed.
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = options.open(&file)?;
         writeln!(f, "{} INFO  effectcraft: logging enabled ({} {})", timestamp(unix_millis()), std::env::consts::OS, env!("CARGO_PKG_VERSION"))?;
     }
     if let Ok(mut st) = STATE.lock() {
@@ -353,6 +398,25 @@ pub fn recent() -> Vec<String> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_fallback_log_folder_is_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("private");
+        private_folder(&dir).unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o077, 0, "closed to others");
+        private_folder(&dir).unwrap();
+        // Open to others, or a link: refused, so a log is never written through them.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(private_folder(&dir).is_err());
+        let link = temp_dir("private-link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(private_folder(&link).is_err());
+        std::fs::remove_file(&link).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(log_dir(None).starts_with(fallback_root()) && fallback_root() != std::env::temp_dir());
+    }
 
     #[test]
     fn identity_header_precedes_buffered_records_independent_of_log_filter() {
