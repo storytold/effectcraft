@@ -35,7 +35,8 @@ impl Source<'_> {
             Channels::Rgba => match self.mode {
                 AlphaMode::Straight if a > 0.0 => [0, 1, 2].map(|i| p[i] / p[3]),
                 AlphaMode::Straight => [0.0; 3],
-                AlphaMode::Premultiplied => [0, 1, 2].map(|i| p[i].min(a)),
+                // `clamp` keeps a NaN colour for `unit` to zero; `min` would turn it into `a`.
+                AlphaMode::Premultiplied => [0, 1, 2].map(|i| p[i].clamp(0.0, a)),
             },
         };
         let [r, g, b] = rgb.map(unit);
@@ -184,6 +185,16 @@ mod tests {
             let (mut y, mut u, mut v) = ([0; 1], [0; 1], [0; 1]);
             source.pack::<1, 1>(1, &mut y, &mut u, &mut v);
             assert_eq!((y[0], u[0], v[0]), (64 * 4, 512 * 4, 512 * 4));
+        }
+    }
+
+    #[test]
+    fn nan_colour_under_opaque_alpha_packs_as_black() {
+        let mut img = Image::new(1, 1);
+        img.data[0] = [f32::NAN, f32::NAN, f32::NAN, 1.0];
+        for (channels, mode) in [(Channels::Rgb, AlphaMode::Straight), (Channels::Rgba, AlphaMode::Straight), (Channels::Rgba, AlphaMode::Premultiplied)] {
+            let source = Source { img: &img, channels, mode, bg: [0.0; 3] };
+            assert_eq!(source.pixel(0, 0), [0.0, 0.0, 0.0, 1.0]);
         }
     }
 
