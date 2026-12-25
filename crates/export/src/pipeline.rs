@@ -255,6 +255,17 @@ fn global_pool_threads() -> usize {
         .unwrap_or_else(rayon::current_num_threads)
 }
 
+/// Stack size of an export render thread. A frame whose expressions look up compositions by name
+/// needs a little over rayon's 2 MiB default in a debug build, which aborted the process (#4982).
+/// The render queue's worker and the preview pools have the same 8 MiB; a batch of one frame runs
+/// on the pool thread that installed it, where the render queue's thread used to render it.
+const RENDER_STACK: usize = 8 << 20;
+
+/// The builder of the pool that renders movie frames: `threads` threads, each with [`RENDER_STACK`].
+fn render_pool_builder(threads: usize) -> rayon::ThreadPoolBuilder {
+    rayon::ThreadPoolBuilder::new().num_threads(threads).stack_size(RENDER_STACK).thread_name(|i| format!("export-render-{i}"))
+}
+
 fn movie_threads(cores: usize) -> Option<(usize, usize)> {
     let encode = cores / 2;
     (encode > 0).then_some((cores - encode, encode))
@@ -266,7 +277,7 @@ impl Beside {
     fn new() -> Beside {
         let cores = std::thread::available_parallelism().map_or(1, usize::from).min(global_pool_threads());
         let pools = movie_threads(cores).and_then(|(render, encode)| {
-            let render = rayon::ThreadPoolBuilder::new().num_threads(render).thread_name(|i| format!("export-render-{i}")).build().ok()?;
+            let render = render_pool_builder(render).build().ok()?;
             let encode = rayon::ThreadPoolBuilder::new().num_threads(encode).thread_name(|i| format!("export-encode-{i}")).build().ok()?;
             Some(MoviePools { render, encode })
         });
@@ -2228,6 +2239,25 @@ mod tests {
         let beside = narrow.install(Beside::new);
         let expected = movie_threads(cores.min(global_pool_threads())).map(|(_, encode)| encode);
         assert_eq!(beside.encoder_threads(), expected);
+    }
+
+    /// #4982: an export render thread has an 8 MiB stack. The frame below recurses through 768
+    /// levels of 4 KiB each (about 3 MiB), more than rayon's 2 MiB default, so a pool built with
+    /// that default would overflow and abort the process. Only a reference to each level's array
+    /// goes through `black_box`, so a debug build does not copy it in and out.
+    #[test]
+    fn render_pool_threads_have_room_for_a_deep_frame() {
+        fn recurse(depth: usize) -> u64 {
+            let frame = [depth as u8; 4096];
+            let frame = std::hint::black_box(&frame);
+            if depth == 0 {
+                return 0;
+            }
+            recurse(depth - 1) + u64::from(frame[0])
+        }
+        let pool = render_pool_builder(1).build().expect("a render pool");
+        let sum = pool.install(|| recurse(std::hint::black_box(768)));
+        assert!(sum > 0, "the deep frame finished");
     }
 
     #[test]
