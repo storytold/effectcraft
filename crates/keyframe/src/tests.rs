@@ -991,3 +991,35 @@ fn path_discrete_parts_wait_for_the_destination_key_when_eased_progress_overshoo
     // Direct calls keep the endpoint behaviour.
     assert_eq!(open.lerp(&closed, 1.0).as_path().unwrap().segment_count(), 3);
 }
+
+/// Measured in After Effects 2027: auto-Bezier end keys leave and arrive with their segment's own speed.
+#[test]
+fn auto_bezier_end_keys_take_their_segment_slope() {
+    let keys = |pairs: &[(f64, f64)]| -> Vec<Keyframe> {
+        pairs
+            .iter()
+            .map(|&(t, v)| {
+                let mut k = Keyframe::new(s(t), Value::Scalar(v)).eased();
+                k.auto_bezier = true;
+                k
+            })
+            .collect()
+    };
+    let speeds = |k: &[Keyframe]| {
+        let last = k.len() - 1;
+        [side_ease(k, 0, 0, false, true).unwrap().speed, side_ease(k, last, 0, false, false).unwrap().speed]
+    };
+    let at = |k: &[Keyframe], t: f64| evaluate(k, s(t), false).unwrap().components()[0];
+    let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-3, "{a} is not {b}");
+    let two = keys(&[(0.0, 10.0), (1.0, 50.0)]);
+    let three = keys(&[(0.0, 10.0), (1.0, 20.0), (2.0, 60.0)]);
+    let uneven = keys(&[(0.0, 10.0), (0.4, 20.0), (1.4, 80.0), (2.0, 50.0)]);
+    for (k, [first, last]) in [(&two, [40.0, 40.0]), (&three, [10.0, 40.0]), (&uneven, [25.0, -50.0])] {
+        near(speeds(k)[0], first);
+        near(speeds(k)[1], last);
+    }
+    near(at(&two, 0.25), 20.0);
+    near(at(&three, 0.25), 12.0450487);
+    near(at(&three, 0.5), 14.0625);
+    near(at(&uneven, 0.1), 12.1966991);
+}

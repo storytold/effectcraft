@@ -428,19 +428,21 @@ pub fn spatial_handles(keys: &[Keyframe], i: usize) -> ([f64; 3], [f64; 3]) {
     (tin, tout)
 }
 
-/// Effective temporal ease of key `i` for dimension `d` (auto-Bezier keys get the neighbour slope).
+/// Effective temporal ease of key `i` for dimension `d` (auto-Bezier keys get the neighbour slope;
+/// the first and last key have one neighbour, so they get the slope of their only segment, as After Effects).
 fn effective_ease<K: Borrow<Keyframe>>(keys: &[K], i: usize, d: usize, spatial: bool, out: bool) -> Ease {
     let k = keys[i].borrow();
     let list = if out { &k.out_ease } else { &k.in_ease };
-    if k.auto_bezier && i > 0 && i + 1 < keys.len() {
-        let dt = secs(keys[i + 1].borrow().time) - secs(keys[i - 1].borrow().time);
+    if k.auto_bezier && keys.len() > 1 {
+        let (p, n) = (keys[i.saturating_sub(1)].borrow(), keys[(i + 1).min(keys.len() - 1)].borrow());
+        let dt = secs(n.time) - secs(p.time);
         let slope = if spatial {
-            let a = v3(&keys[i - 1].borrow().value);
-            let c = v3(&keys[i + 1].borrow().value);
+            let a = v3(&p.value);
+            let c = v3(&n.value);
             ((c[0] - a[0]).powi(2) + (c[1] - a[1]).powi(2) + (c[2] - a[2]).powi(2)).sqrt() / dt.max(1e-12)
         } else {
-            let a = keys[i - 1].borrow().value.components();
-            let c = keys[i + 1].borrow().value.components();
+            let a = p.value.components();
+            let c = n.value.components();
             (c.get(d).unwrap_or(&0.0) - a.get(d).unwrap_or(&0.0)) / dt.max(1e-12)
         };
         return Ease { speed: slope, influence: 1.0 / 6.0 };
