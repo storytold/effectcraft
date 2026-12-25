@@ -281,6 +281,24 @@ fn line_anchor_and_character_offset() {
     assert_eq!(substitute('-', &CharXf { char_offset: 2.0, ..Default::default() }), None);
     assert_eq!(substitute('-', &CharXf { char_offset: 2.0, char_range: 1, ..Default::default() }), Some('/'));
     assert_eq!(substitute('a', &CharXf { char_value: Some((66.0, 1.0)), ..Default::default() }), Some('B'));
+    assert_eq!(substitute('a', &CharXf { char_value: Some((0.0, 1.0)), char_range: 1, ..Default::default() }), None);
+}
+
+/// A Character Value of 0 in a later animator keeps the character an earlier one put in.
+#[test]
+fn a_later_character_value_of_zero_changes_nothing() {
+    let drawn = |values: &[f64]| {
+        let (mut p, cid, comp) = setup(600, 200);
+        let mut l = text_layer(&mut p, &comp, doc("iii", 40.0));
+        for (i, v) in values.iter().enumerate() {
+            animator(&mut p, &mut l, &["characterValue"], &["range"]);
+            set(&mut l, &format!("text/animators/#{}/properties/characterValue", i + 1), Value::Scalar(*v));
+        }
+        p.comp_mut(cid).unwrap().layers.push(l);
+        bounds_of(&glyph_paths(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0])).width()
+    };
+    assert_eq!(drawn(&[77.0, 0.0]), drawn(&[77.0]));
+    assert!(drawn(&[77.0]) > drawn(&[]) * 1.5);
 }
 
 /// Without a Line Anchor, tracking grows each line from where its paragraph's alignment pins it:
@@ -536,7 +554,7 @@ fn forced_kerned_text_on_a_closed_path_closes_with_the_same_gap() {
 #[test]
 fn forced_text_on_a_partial_arc_of_a_loop_puts_its_end_pivots_on_the_margins() {
     // A closed square, 200 a side, from (100, 100) clockwise: 800 long. First Margin 100 is
-    // (200, 100) on the top side; Last Margin 300 is 500 along, (200, 300) on the bottom side.
+    // (200, 100) on the top side; Last Margin -300 is 500 along, (200, 300) on the bottom side.
     let square = [[100.0, 100.0], [300.0, 100.0], [300.0, 300.0], [100.0, 300.0]];
     for tracking in [0.0, 300.0] {
         let (mut p, cid, comp) = setup(400, 400);
@@ -548,7 +566,7 @@ fn forced_text_on_a_partial_arc_of_a_loop_puts_its_end_pivots_on_the_margins() {
         set(&mut l, "text/pathOptions/reversePath", Value::Bool(true));
         set(&mut l, "text/pathOptions/forceAlignment", Value::Bool(true));
         set(&mut l, "text/pathOptions/firstMargin", Value::Scalar(100.0));
-        set(&mut l, "text/pathOptions/lastMargin", Value::Scalar(300.0));
+        set(&mut l, "text/pathOptions/lastMargin", Value::Scalar(-300.0));
         p.comp_mut(cid).unwrap().layers.push(l);
         let g = glyph_paths(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0]);
         assert_eq!(g.len(), 4);
@@ -1461,4 +1479,20 @@ fn selector_evaluations_are_counted_across_the_layer_not_timed() {
     // Taken by any animator's selectors in turn; the fourth finds none, and stays none.
     assert!([b.take(), b.take(), b.take()].iter().all(|t| *t));
     assert!(!b.take() && !b.take());
+}
+
+#[test]
+fn a_later_animators_colour_blends_over_an_earlier_one_by_its_amount() {
+    let (green, red) = ([0.0, 1.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]);
+    let (mut color, mut mix) = (None, 0.0);
+    blend_color(&mut color, &mut mix, green, 0.5);
+    assert_eq!((color, mix), (Some(green), 0.5));
+    blend_color(&mut color, &mut mix, red, 0.0);
+    assert_eq!((color, mix), (Some(green), 0.5));
+    // Over white: half green, then a quarter of the way to red.
+    blend_color(&mut color, &mut mix, red, 0.25);
+    let c = adjust_color([1.0; 4], color, mix, [0.0; 3], 100.0);
+    for (a, b) in c.iter().zip([0.625, 0.75, 0.375, 1.0]) {
+        assert!((a - b).abs() < 1e-6, "{c:?}");
+    }
 }
