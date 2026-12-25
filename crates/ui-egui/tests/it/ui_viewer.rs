@@ -10,7 +10,7 @@ use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::state::Tool;
 use egui::{Event, Pos2, Rect, pos2, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 
 fn app() -> EffectcraftApp {
@@ -924,6 +924,51 @@ fn tool_creates_mask_draws_a_mask_on_the_selected_shape_layer() {
     assert_eq!(masks.groups().count(), 1, "a mask");
     assert_eq!(masks.groups().next().unwrap().get("path").unwrap().value.as_path().unwrap().vertices.len(), 10, "a star");
     assert_eq!(layer.props.sub("contents").unwrap().groups().count(), 1, "no new shape");
+}
+
+/// #4777: with a mask selected in the Timeline the shape tools and the Pen draw masks on its
+/// layer, a shape layer too; Tool Creates Shape goes back to shapes.
+#[test]
+fn a_selected_mask_makes_the_tools_draw_masks_on_a_shape_layer() {
+    let mut h = harness();
+    let s = &mut h.state_mut().session;
+    let l = s.execute("layer.newShape", json!({"kind": "rect", "size": [100, 100], "position": [320, 180]})).unwrap()["layer"].as_u64().unwrap();
+    let mask = s.execute("layer.addMask", json!({"layer": l})).unwrap()["mask"].as_u64().unwrap();
+    s.execute("prop.select", json!({"layer": l, "prop": mask, "selectKeys": false})).unwrap();
+    s.state.selected_vertices.clear();
+    let count = |h: &Harness<'_, EffectcraftApp>| {
+        let comp = h.state().session.active_comp().unwrap();
+        let l = comp.layer(LayerId(l)).unwrap();
+        (comp.layers.len(), l.masks().unwrap().groups().count(), l.props.sub("contents").unwrap().groups().count())
+    };
+    let (layers, masks, shapes) = count(&h);
+    h.state_mut().ui.tool = Tool::Ellipse;
+    h.run_steps(2);
+    assert!(h.state().auto.find("header.fill").is_none(), "no Fill or Stroke for masks");
+    let mode = h.get_by_label("Mask Mode");
+    assert_eq!(mode.accesskit_node().role(), egui::accesskit::Role::Status);
+    assert_eq!(mode.accesskit_node().live(), egui::accesskit::Live::Polite);
+    let (a, b) = (screen(&h, [100.0, 100.0]), screen(&h, [200.0, 200.0]));
+    drag(&mut h, a, b);
+    assert_eq!(count(&h), (layers, masks + 1, shapes), "the ellipse is a mask");
+    h.state_mut().session.state.selected_vertices.clear();
+    h.state_mut().ui.tool = Tool::Pen;
+    h.run_steps(2);
+    let at = screen(&h, [420.0, 300.0]);
+    click(&mut h, at);
+    assert_eq!(count(&h), (layers, masks + 2, shapes), "the Pen starts a mask");
+    let shape = rect(&h, "header.createsShape").center();
+    click(&mut h, shape);
+    assert!(h.state().session.state.selected_vertices.is_empty(), "the mask's point is no longer selected");
+    h.run_steps(2);
+    assert!(h.query_by_label("Mask Mode").is_none(), "the viewer returns to shape mode");
+    let next = screen(&h, [500.0, 100.0]);
+    click(&mut h, next);
+    assert_eq!(count(&h), (layers, masks + 2, shapes + 1), "the Pen leaves its mask and starts a shape");
+    h.state_mut().ui.tool = Tool::Ellipse;
+    h.run_steps(2);
+    drag(&mut h, a, b);
+    assert_eq!(count(&h), (layers, masks + 2, shapes + 2), "the Ellipse tool draws shapes again");
 }
 
 // ---- the shape tools' drag ghost

@@ -11,7 +11,7 @@ use crate::theme::Tokens;
 use crate::widgets;
 use crate::{Dialog, EffectcraftApp};
 use effectcraft_color::BlendMode;
-use effectcraft_engine::commands::shape_tool::{PaintKind, ToolPaint};
+use effectcraft_engine::commands::shape_tool::{PaintKind, ToolPaint, mask_target};
 use effectcraft_engine::geom::vec2 as gv2;
 use effectcraft_engine::project::{LayerId, LayerSource, PropGroup};
 use effectcraft_engine::viewer as vw;
@@ -285,7 +285,7 @@ fn tool_options_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Paint
         x = creates_buttons(app, ui, x, cy);
     }
     // Fill and Stroke, hidden while the tools draw masks.
-    let masking = drawing && !shape_layers.is_empty() && app.session.state.shape_tool.creates_mask;
+    let masking = drawing && !shape_layers.is_empty() && creates_mask(app);
     if (drawing || !shape_layers.is_empty()) && !masking {
         x = fill_stroke_options(app, ui, p, &shape_layers, x, cy);
     }
@@ -514,10 +514,8 @@ fn create_on_double_click(app: &EffectcraftApp, tool: Tool) -> Option<(&'static 
             // Rectangles and ellipses fill the comp; a Polystar's Outer Radius is half the comp
             // height (Inner Radius: a quarter of it), so it gets a comp-height square.
             let (w, h) = if matches!(tool, Tool::Polygon | Tool::Star) { (ch, ch) } else { (cw, ch) };
-            // A mask on the selected layer: any non-shape layer (the tool switches to Mask by
-            // itself), or a shape layer while Tool Creates Mask is on — as dragging does.
-            let sel = app.session.state.selected_layers.first().copied().and_then(|id| comp.layer(id));
-            if let Some(l) = sel.filter(|l| l.source.is_av() && (app.session.state.shape_tool.creates_mask || !matches!(l.source, LayerSource::Shape))) {
+            // A mask on the layer dragging would draw one on.
+            if let Some(l) = mask_target(&app.session, comp).and_then(|id| comp.layer(id)) {
                 // The box in layer space, so a moved, scaled or rotated layer still gets a
                 // comp-filling mask: all four corners are mapped, and their bounds are the
                 // smallest axis-aligned box around the comp box.
@@ -592,15 +590,22 @@ fn picker_id(key: &str) -> egui::Id {
     egui::Id::unique(("tool-pick", key))
 }
 
+/// Whether the shape tools would draw a mask now.
+fn creates_mask(app: &EffectcraftApp) -> bool {
+    app.session.active_comp().is_some_and(|c| mask_target(&app.session, c).is_some())
+}
+
 /// Tool Creates Shape / Tool Creates Mask: with a shape layer selected, whether the shape tools
 /// and the Pen draw shapes into it or masks on it. Returns the next x.
 fn creates_buttons(app: &mut EffectcraftApp, ui: &mut egui::Ui, mut x: f32, cy: f32) -> f32 {
     let t = app.tokens;
     for (mask, icon, tip, key) in [(false, Icon::ShapeLayer, "Tool Creates Shape", "createsShape"), (true, Icon::MaskVis, "Tool Creates Mask", "createsMask")] {
         let r = Rect::from_min_size(pos2(x, cy - 13.0), vec2(26.0, 26.0));
-        let on = app.session.state.shape_tool.creates_mask == mask;
+        let on = creates_mask(app) == mask;
         if widgets::icon_button(ui, r, icon, on, &t, egui::Id::unique(("tool-creates", key))).on_hover_text(tip).clicked() {
             tool_options(app, json!({"createsMask": mask}));
+            // The Pen's path in progress is of the other kind: the next click starts a new one.
+            ui.data_mut(|d| d.remove::<(LayerId, u64)>(crate::panels::viewer::pen_id()));
         }
         app.auto.add(&format!("header.{key}"), r, tip);
         x += 28.0;

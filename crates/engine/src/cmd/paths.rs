@@ -151,6 +151,15 @@ fn parametric_path(ctx: &EvalCtx, layer: &effectcraft_project::Layer, g: &PropGr
     effectcraft_path::from_kurbo(&path).into_iter().next()
 }
 
+/// The path a path item of a shape layer's Contents draws (Path, Rectangle, Ellipse or Polystar
+/// Path), in the item's own space; `None` for any other item.
+pub(super) fn item_path(ctx: &EvalCtx, layer: &effectcraft_project::Layer, g: &PropGroup) -> Option<ShapePath> {
+    match g.match_id.as_str() {
+        "path" => ctx.group_value(layer, g, "path")?.as_path().cloned(),
+        _ => parametric_path(ctx, layer, g),
+    }
+}
+
 /// How deep [`parametric_in`] looks into nested shape groups; deeper ones are left alone.
 const MAX_SHAPE_DEPTH: usize = 64;
 
