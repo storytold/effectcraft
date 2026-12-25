@@ -209,6 +209,17 @@ fn popup_eyedropper(app: &mut EffectcraftApp, ui: &mut egui::Ui, painter: &egui:
     }
 }
 
+/// The pass a viewer last waited in for the click of an armed crosshair or eyedropper.
+fn pick_pass_id() -> egui::Id {
+    egui::Id::unique("viewer-pick-pass")
+}
+
+/// Whether a viewer drawn in the running pass of this window waits for the click of an armed crosshair or eyedropper
+/// (an effect point or colour, a Cryptomatte ID, a text colour).
+pub(crate) fn pick_drawn(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp(pick_pass_id())) == Some(ctx.cumulative_pass_nr())
+}
+
 /// Effect Controls' part of the Composition viewer, called by the viewer after its own
 /// interaction (so these controls sit on top):
 ///
@@ -259,6 +270,10 @@ pub fn viewer_hook(
     text_color_pick(app, ui, painter, map, ectx, &mut actions);
     popup_eyedropper(app, ui, painter, map);
     let picking = app.ui.fx_pick.is_some() || app.ui.text_color_pick.is_some();
+    if picking {
+        let pass = ctx.cumulative_pass_nr();
+        ctx.data_mut(|d| d.insert_temp(pick_pass_id(), pass));
+    }
     let point_pick = app.ui.fx_pick.clone().filter(|p| p.kind == "point");
     if app.ui.viewer.show_layer_controls || point_pick.is_some() {
         // ⊕ controls for the point parameters of the selected effects.

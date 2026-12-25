@@ -46,4 +46,5 @@ pub(crate) use common::{gesture_key, scope_lock, shown_layer_id};
 pub(crate) use panel::handle_arrow_key;
 pub use panel::{show, start_rename};
 pub(crate) use rows::toggle_pick;
+pub(crate) use viewer::pick_drawn;
 pub use viewer::viewer_hook;

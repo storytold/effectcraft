@@ -65,13 +65,22 @@ fn compatible(old: &Footage, new: &Footage) -> bool {
             || (old.native_rate.unwrap_or(old.frame_rate) == new.frame_rate && old.frame_rate.frame_at(old.duration) == new.frame_rate.frame_at(new.duration)))
 }
 
+/// The names a file stored at `stored` may have in the chosen folder. A path from a Windows computer has `\` between
+/// its parts, which other systems take for a character of the name: the name as this system reads it comes first, then
+/// the part after the last separator of either kind. A path from `/` is this system's own.
+fn file_names(stored: &str) -> impl Iterator<Item = &str> {
+    let own = Path::new(stored).file_name().and_then(std::ffi::OsStr::to_str);
+    let last = (!stored.starts_with('/')).then(|| super::relink_moved::file_name(stored)).filter(|name| !name.is_empty());
+    own.into_iter().chain(last)
+}
+
 fn sequence_at(old: &Footage, path: &str) -> Option<Vec<String>> {
     let parent = Path::new(path).parent()?;
     old.sequence
         .iter()
         .map(|file| {
-            let mapped = parent.join(Path::new(file).file_name()?);
-            std::fs::symlink_metadata(&mapped).is_ok_and(|m| m.is_file()).then(|| mapped.to_str().map(str::to_string)).flatten()
+            let mapped = file_names(file).map(|name| parent.join(name)).find(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))?;
+            mapped.to_str().map(str::to_string)
         })
         .collect()
 }
@@ -115,7 +124,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let supported = matches!(old.kind, FootageKind::Still | FootageKind::Sequence | FootageKind::Video | FootageKind::Audio)
                 && old.layer.is_none() && old.page == 0;
-            let name = Path::new(&old.path).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("");
+            let name = file_names(&old.path).find(|name| index.contains_key(*name)).unwrap_or("");
             let paths = index.get(name).map_or(&[][..], Vec::as_slice);
             // Past a few candidates the item is ambiguous anyway: list no more of them.
             // Count duplicate names from the directory listing (`paths.len()`
@@ -1439,6 +1448,42 @@ mod tests {
         dir.file("new/plate.png", b"valid");
         assert_eq!(search(&mut s, &dir, false)["relinked"], 0);
         assert_eq!(get(&s, id), old);
+    }
+
+    /// A project from another system names its files with `\`: outside Windows too, the name is the last part.
+    #[test]
+    fn windows_and_network_paths_are_found_by_their_file_name() {
+        let dir = Fixture::new();
+        let (mut s, id, mut old) = setup(&dir, "plate.png");
+        let new = dir.file("new/plate.png", b"valid");
+        for stored in [r"\\server\share\plate.png", r"C:\shots\plate.png"] {
+            old.path = stored.into();
+            Arc::make_mut(&mut s.project).item_mut(id).unwrap().kind = ItemKind::Footage(old.clone());
+            assert_eq!(search(&mut s, &dir, false)["relinked"], 1, "{stored}");
+            assert_eq!(get(&s, id).path, new);
+        }
+        dir.file("new/shot_0002.png", b"valid");
+        dir.file("new/shot_0004.png", b"valid");
+        old.kind = FootageKind::Sequence;
+        old.path = r"\\server\share\shot_0002.png".into();
+        old.sequence = vec![old.path.clone(), r"\\server\share\shot_0004.png".into()];
+        Arc::make_mut(&mut s.project).item_mut(id).unwrap().kind = ItemKind::Footage(old);
+        assert_eq!(search(&mut s, &dir, false)["relinked"], 1);
+        assert!(get(&s, id).sequence[1].ends_with("shot_0004.png"));
+    }
+
+    /// Outside Windows a `\` can be part of a file's name: what follows it is another file.
+    #[cfg(unix)]
+    #[test]
+    fn a_backslash_in_a_local_file_name_is_not_a_separator() {
+        let dir = Fixture::new();
+        let (mut s, id, old) = setup(&dir, r"a\plate.png");
+        dir.file("new/plate.png", b"valid");
+        assert_eq!(search(&mut s, &dir, false)["items"][0]["status"], "notFound");
+        assert_eq!(get(&s, id), old);
+        let new = dir.file(r"new/a\plate.png", b"valid");
+        assert_eq!(search(&mut s, &dir, false)["relinked"], 1);
+        assert_eq!(get(&s, id).path, new);
     }
 
     struct BlockingProbe {

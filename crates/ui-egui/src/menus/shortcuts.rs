@@ -351,6 +351,7 @@ fn escape_dialog(app: &mut EffectcraftApp, ctx: &egui::Context) {
         }
         // Escape is Cancel: a Preview that edited the project rolls back.
         crate::panels::live_preview::cancel(app);
+        crate::panels::missing_footage::dismiss(app);
         app.dialog = None;
     }
 }
@@ -385,6 +386,7 @@ fn cancel_dialog(app: &mut EffectcraftApp, ctx: &egui::Context) {
         app.session.prefs_changed();
     }
     crate::panels::live_preview::cancel(app);
+    crate::panels::missing_footage::dismiss(app);
     app.dialog = None;
 }
 

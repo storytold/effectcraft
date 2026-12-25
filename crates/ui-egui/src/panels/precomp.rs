@@ -961,6 +961,7 @@ pub fn mini_flowchart(app: &mut EffectcraftApp, ctx: &egui::Context) {
             );
         });
     });
+    crate::widgets::note_options_popup(ctx);
     let (click, autos) = result;
     for (id, r, label) in &autos {
         app.auto.add(id, *r, label);

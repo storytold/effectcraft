@@ -277,6 +277,16 @@ including files overwritten at the same path and byte size.
   When locating moved files, EffectCraft leaves an MPEG-2 item missing if the candidate cannot
   use its saved picture timing. Use File ▸ Replace Footage on that item to accept different
   timing.
+- **Footage missing on open** is listed in a Missing Footage window once that check is done and
+  no text is being typed, no mouse button is held, no crosshair or eyedropper waits for its click in
+  the viewer, no import is running and no menu, popup or other dialog is open: Reload looks again,
+  Find in Folder… is Relink Missing Footage (below), Close leaves it missing. Plugging the drive back in is enough: the files are found again within seconds and the
+  window closes. A path that is not opened (on another computer, unless the project is on the same
+  share, or a Windows drive on another system) says why in its row; Reload finds a copy of the
+  file in the project's folder. Once closed with Close or Escape, the window does not come back
+  when the open project is reverted or reloaded after an outside save; File ▸ Open offers it
+  again. Missing proxies are not listed. The window is part of the desktop app; the browser
+  version does not check footage on open.
 - **File ▸ Reload Footage** (Ctrl+Alt+L) reads the files again. A sequence picks up frames
   added to its folder (a render still in progress) and keeps its interpretation, except a
   colour profile read from the file (an ACES OpenEXR's), which follows the first frame as it is
@@ -284,7 +294,8 @@ including files overwritten at the same path and byte size.
   numbered files sit next to it.
 
 **File ▸ Dependencies ▸ Relink Missing Footage…** searches a chosen folder and its subfolders
-for missing source files on the desktop. It relinks unique exact filenames whose decoded type,
+for missing source files on the desktop, by the file name the stored path ends with (also a
+Windows or network path, on any system). It relinks unique exact filenames whose decoded type,
 dimensions, codec and audio/video flags agree with the saved footage (movies and audio also
 require matching native frame rate and frame count). MPEG-2 footage must support the saved
 timing. If a matched file changes size or modification time during the search, it stays

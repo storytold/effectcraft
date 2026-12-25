@@ -588,6 +588,7 @@ fn opentype_popup(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui::Id, pos
             });
         });
     });
+    widgets::note_options_popup(ui.ctx());
     for (aid, r, label) in rects {
         app.auto.add(&aid, r, &label);
     }

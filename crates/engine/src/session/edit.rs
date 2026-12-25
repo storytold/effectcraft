@@ -313,7 +313,11 @@ impl Session {
         self.roto_job = None;
         self.roto_pending.clear();
         self.drop_project_tasks();
+        let same_project_reload = self.reverting && path.is_some() && self.path == path;
         self.script_ui.project_epoch = self.script_ui.project_epoch.wrapping_add(1);
+        if !same_project_reload {
+            self.script_ui.opened_epoch = self.script_ui.project_epoch;
+        }
         p.fix_next_id();
         let lost = upgrade_effects(&mut p);
         // The instances of the new project have identities of their own: no caller holds one yet.
@@ -354,7 +358,6 @@ impl Session {
         self.aux_footage = None;
         self.aux_needs = None;
         self.history.restart();
-        let same_project_reload = self.reverting && path.is_some() && self.path == path;
         // Clear inputs now, before another edit can reuse a layer ID discarded by Revert.
         let project = &self.project;
         let mut layer_ids = None;

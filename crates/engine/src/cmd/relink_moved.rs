@@ -32,7 +32,7 @@ fn sep_of(path: &str) -> char {
     if path.contains('\\') && !path.contains('/') { '\\' } else { '/' }
 }
 
-fn file_name(path: &str) -> &str {
+pub(crate) fn file_name(path: &str) -> &str {
     parts(path).last().copied().unwrap_or("")
 }
 

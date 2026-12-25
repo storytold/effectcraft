@@ -67,7 +67,7 @@ pub fn start(s: &mut Session, items: Option<Vec<ItemId>>, wait: bool) -> crate::
                 return Err(crate::render_queue::CANCELLED.into());
             }
             let f = &j.footage;
-            // A path that is not followed is never looked for (the item stays missing).
+            // A path that is not followed is not opened: only a copy in the project's folder (below) brings the item back.
             let followed = stored.check(f).is_ok();
             let exists = |p: &str| stored.exists(services.as_ref(), p);
             let present = available(&stored, services.as_ref(), f);
@@ -277,11 +277,18 @@ fn repair(saved: &mut Footage, measured: Footage) {
     }
 }
 
+/// The files `f` is read from.
+fn files_of(f: &Footage) -> Vec<String> {
+    std::iter::once(&f.path).chain(&f.sequence).cloned().collect()
+}
+
 /// Write the findings into the project. Not an undo step: it records the state of the disk,
 /// not an edit (the same as After Effects marking footage missing at open).
 fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>, services: &dyn crate::Services, importer: Option<&dyn crate::Importer>) -> Value {
     let checked = found.len();
-    let (mut missing, mut probed, mut moved, mut changed) = (0, 0, 0, false);
+    let (mut missing, mut probed, mut moved) = (0, 0, 0);
+    // The files of the items that changed: what was made without them is not kept.
+    let mut changed = std::collections::BTreeSet::new();
     let mut unreadable = vec![];
     let mut unverified = vec![];
     for (source, f) in found {
@@ -323,7 +330,7 @@ fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>, serv
                     // probe); an ordinary measurement deferred nothing.
                     crate::commands::relink_moved::notify_committed(importer, [committed]);
                     probed += 1;
-                    changed = true;
+                    changed.extend(files_of(cur));
                     continue;
                 }
                 // Discard stale measurements. A different file can still be
@@ -338,7 +345,7 @@ fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>, serv
                     moved += 1;
                     *cur = nf;
                     crate::commands::relink_moved::notify_committed(importer, [committed]);
-                    changed = true;
+                    changed.extend(files_of(cur));
                     continue;
                 }
                 !back
@@ -347,17 +354,17 @@ fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>, serv
         missing += usize::from(unavailable);
         if cur.missing != unavailable {
             cur.missing = unavailable;
-            changed = true;
+            changed.extend(files_of(cur));
         }
     }
-    if changed {
+    if !changed.is_empty() {
         let dirty = s.is_dirty();
         s.bump();
         if !dirty {
             // Only the disk changed: the project isn't modified.
             s.mark_saved();
         }
-        s.events.push(crate::Event::PurgeCaches);
+        super::footage_reload::forget_media(s, &changed);
     }
     if moved > 0 {
         s.toast(format!("Found {moved} footage item(s) in the project's new folder"));
@@ -565,6 +572,15 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(s.project.items.values().all(|i| matches!(&i.kind, ItemKind::Footage(f) if f.missing)));
+        // Back again: thumbnails and rendered frames made without the file are not kept.
+        std::fs::write(&there, b"x").unwrap();
+        let reloads = |s: &Session| s.footage_reloads.load(std::sync::atomic::Ordering::Relaxed);
+        let before = reloads(&s);
+        s.execute("footage.check", json!({"wait": true})).unwrap();
+        assert_ne!(reloads(&s), before, "a file that came back is read again");
+        let before = reloads(&s);
+        s.execute("footage.check", json!({"wait": true})).unwrap();
+        assert_eq!(reloads(&s), before, "nothing changed: nothing is dropped");
         let _ = std::fs::remove_dir_all(dir);
     }
 
