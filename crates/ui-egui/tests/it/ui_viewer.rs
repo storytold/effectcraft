@@ -3170,6 +3170,25 @@ fn puppet_tool_harness(tool: Tool) -> (Harness<'static, EffectcraftApp>, u64) {
     (h, id)
 }
 
+/// #5403: a preview hides the pins; they stay where they are for a marquee and a click.
+#[test]
+fn puppet_pins_that_a_preview_hides_can_still_be_selected() {
+    let (mut h, id) = puppet_tool_harness(Tool::Puppet);
+    let pin = h.state_mut().session.execute("puppet.addPin", json!({"layer": id, "position": [40, 40]})).unwrap()["pin"].as_u64().unwrap();
+    h.state_mut().playback.layer_controls = false;
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "playback.toggle", json!({})).unwrap();
+    h.step();
+    let selected = |h: &Harness<'_, EffectcraftApp>| h.state().session.state.selected_props.iter().map(|(_, u)| *u).collect::<Vec<u64>>();
+    let (from, to) = (screen(&h, [200.0, 100.0]), screen(&h, [440.0, 260.0]));
+    drag(&mut h, from, to);
+    assert_eq!(selected(&h), [pin], "a marquee around it");
+    let at = screen(&h, [320.0, 180.0]);
+    click(&mut h, at);
+    assert_eq!((selected(&h), puppet_pins(&mut h, id).len()), (vec![pin], 1), "a click on it");
+    assert!(h.state().auto.find(&format!("viewer.puppetPin.{pin}")).is_none(), "the preview still plays, without the pin");
+}
+
 /// The Box's pins (puppet.info): (kind, rest, position) each.
 fn puppet_pins(h: &mut Harness<'_, EffectcraftApp>, layer: u64) -> Vec<(String, [f64; 2], [f64; 2])> {
     let info = h.state_mut().session.execute("puppet.info", json!({"layer": layer})).unwrap();

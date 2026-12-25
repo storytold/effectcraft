@@ -37,7 +37,7 @@ pub fn viewer_hook(
     ectx: &EvalCtx,
     l2c: &dyn Fn(&EvalCtx, &Layer) -> Mat3,
 ) {
-    if !app.ui.viewer.show_layer_controls {
+    if !app.layer_controls_visible() {
         return;
     }
     let t = app.tokens;
