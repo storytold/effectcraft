@@ -1261,20 +1261,7 @@ fn bicubic(src: &Image, w: u32, h: u32) -> Image {
         let mid = effectcraft_raster::warp::resample(src, w * 2, h * 2);
         return bicubic(&mid, w, h);
     }
-    let mut out = Image::new(w, h);
-    let (sx, sy) = (src.width as f64 / w as f64, src.height as f64 / h as f64);
-    for y in 0..h {
-        for x in 0..w {
-            let o = out.idx(x, y);
-            // Clamp to the edge so borders stay opaque.
-            let fx = ((x as f64 + 0.5) * sx).clamp(0.5, src.width as f64 - 0.5);
-            let fy = ((y as f64 + 0.5) * sy).clamp(0.5, src.height as f64 - 0.5);
-            let mut p = src.sample_bicubic(fx, fy);
-            p[3] = p[3].min(1.0);
-            out.data[o] = p;
-        }
-    }
-    out
+    src.resize_bicubic(w, h)
 }
 
 /// Premultiplied 8-bit RGBA (colour matted with black), the colour dithered when `dither`.
@@ -2235,6 +2222,37 @@ mod tests {
             options: Default::default(),
         };
         Cx::new(&job).crop_resize(img)
+    }
+
+    #[test]
+    fn high_quality_resize_matches_individual_samples_bit_for_bit() {
+        // Include an odd border, hard coverage edges, negative and HDR colour,
+        // and reductions on either side of the two-axis prefilter threshold.
+        for (sw, sh, w, h) in [(1, 1, 3, 5), (9, 7, 17, 11), (16, 12, 8, 6), (17, 12, 8, 6), (17, 13, 8, 6)] {
+            let mut src = Image::new(sw, sh);
+            for (i, p) in src.data.iter_mut().enumerate() {
+                *p = [i as f32 / 23.0 - 0.4, (i % 7) as f32 / 3.0, 0.123, if i % 5 < 2 { 0.0 } else { 1.0 }];
+            }
+            let actual = bicubic(&src, w, h);
+            let filtered;
+            let input = if sw > w * 2 && sh > h * 2 {
+                filtered = effectcraft_raster::warp::resample(&src, w * 2, h * 2);
+                &filtered
+            } else {
+                &src
+            };
+            let sx = input.width as f64 / w as f64;
+            let sy = input.height as f64 / h as f64;
+            for y in 0..h {
+                for x in 0..w {
+                    let fx = ((x as f64 + 0.5) * sx).clamp(0.5, input.width as f64 - 0.5);
+                    let fy = ((y as f64 + 0.5) * sy).clamp(0.5, input.height as f64 - 0.5);
+                    let mut expected = input.sample_bicubic(fx, fy);
+                    expected[3] = expected[3].min(1.0);
+                    assert_eq!(actual.data[actual.idx(x, y)].map(f32::to_bits), expected.map(f32::to_bits));
+                }
+            }
+        }
     }
 
     /// Match predicted dimensions across crop, padding, ROI scale, aspect locks and resize qualities.

@@ -163,29 +163,75 @@ impl Image {
     }
     /// Catmull-Rom bicubic sample; transparent outside.
     pub fn sample_bicubic(&self, x: f64, y: f64) -> Px {
-        let fx = x - 0.5;
-        let fy = y - 0.5;
-        let x0 = fx.floor();
-        let y0 = fy.floor();
-        let tx = fx - x0;
-        let ty = fy - y0;
-        let w = |t: f64| -> [f32; 4] {
-            let t2 = t * t;
-            let t3 = t2 * t;
-            [(-0.5 * t3 + t2 - 0.5 * t) as f32, (1.5 * t3 - 2.5 * t2 + 1.0) as f32, (-1.5 * t3 + 2.0 * t2 + 0.5 * t) as f32, (0.5 * t3 - 0.5 * t2) as f32]
-        };
-        let wx = w(tx);
-        let wy = w(ty);
+        self.bicubic_checked(Self::cubic_taps(x), Self::cubic_taps(y))
+    }
+
+    /// First source pixel and four Catmull-Rom weights for one axis.
+    fn cubic_taps(center: f64) -> (i64, [f32; 4]) {
+        let f = center - 0.5;
+        let base = f.floor();
+        let t = f - base;
+        let t2 = t * t;
+        let t3 = t2 * t;
+        let weights =
+            [(-0.5 * t3 + t2 - 0.5 * t) as f32, (1.5 * t3 - 2.5 * t2 + 1.0) as f32, (-1.5 * t3 + 2.0 * t2 + 0.5 * t) as f32, (0.5 * t3 - 0.5 * t2) as f32];
+        (base as i64 - 1, weights)
+    }
+
+    fn bicubic_checked(&self, (x, wx): (i64, [f32; 4]), (y, wy): (i64, [f32; 4])) -> Px {
         let mut o = [0.0f32; 4];
         for j in 0..4 {
             for i in 0..4 {
-                let p = self.get(x0 as i64 - 1 + i as i64, y0 as i64 - 1 + j as i64);
+                let p = self.get(x + i as i64, y + j as i64);
                 let k = wx[i] * wy[j];
                 for c in 0..4 {
                     o[c] += p[c] * k;
                 }
             }
         }
+        Self::normalize_bicubic(o)
+    }
+
+    /// Bicubic resize with sample centres clamped to the image and transparent
+    /// exterior taps. The caller handles any prefilter needed for large reductions.
+    pub fn resize_bicubic(&self, w: u32, h: u32) -> Image {
+        let mut out = Image::new(w, h);
+        if self.is_empty() || out.is_empty() {
+            return out;
+        }
+        let axis = |src: u32, dst: u32| {
+            let scale = src as f64 / dst as f64;
+            (0..dst).map(move |i| Self::cubic_taps(((i as f64 + 0.5) * scale).clamp(0.5, src as f64 - 0.5)))
+        };
+        let columns: Vec<_> = axis(self.width, w).collect();
+        for ((y, wy), line) in axis(self.height, h).zip(out.data.chunks_exact_mut(w as usize)) {
+            for (&(x, wx), pixel) in columns.iter().zip(line) {
+                let mut p = if x >= 0 && x + 4 <= self.width as i64 && y >= 0 && y + 4 <= self.height as i64 {
+                    // Read contiguous rows but keep the scalar sampler's tap order.
+                    // A separable pass would round the intermediate sums differently.
+                    let mut o = [0.0; 4];
+                    for (j, weight) in wy.iter().enumerate() {
+                        let start = (y as usize + j) * self.width as usize + x as usize;
+                        let row = &self.data[start..start + 4];
+                        for i in 0..4 {
+                            let k = wx[i] * weight;
+                            for c in 0..4 {
+                                o[c] += row[i][c] * k;
+                            }
+                        }
+                    }
+                    Self::normalize_bicubic(o)
+                } else {
+                    self.bicubic_checked((x, wx), (y, wy))
+                };
+                p[3] = p[3].min(1.0);
+                *pixel = p;
+            }
+        }
+        out
+    }
+
+    fn normalize_bicubic(mut o: Px) -> Px {
         // Ringing can push coverage above 1 at a hard edge (body and ring shares resampled
         // apart would then cover more than the pixel). Scale the whole pixel back to full
         // coverage, keeping its straight colour (which may legitimately exceed alpha in HDR);
