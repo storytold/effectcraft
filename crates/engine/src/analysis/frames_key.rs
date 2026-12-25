@@ -18,7 +18,7 @@
 //! them, and a matching saved key is kept rather than rewritten: frozen Roto Brush mattes and
 //! segmentations hash the saved key itself.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use effectcraft_keyframe::{Ease, FeatherPoint, Gradient, Interp, Keyframe, ShapePath, Value};
@@ -251,6 +251,81 @@ pub(crate) fn key_matches_after_edit(before: &Project, after: &Project, comp: It
     !media.is_empty() && key(signature(after, comp, layer), Era::Current) == saved
 }
 
+/// An instance replaces the property's value and keys. Its own expression
+/// still runs on the replacement, so only a static control rules out Manual.
+fn effective<'a>(stored: &'a Property, overrides: &[(Uid, &'a Property)]) -> &'a Property {
+    overrides.iter().rev().find(|(uid, _)| *uid == stored.uid).map_or(stored, |(_, value)| *value)
+}
+
+fn shutter_inputs<'a>(g: &'a PropGroup, overrides: &[(Uid, &'a Property)]) -> Option<(&'a Property, &'a Property)> {
+    if !g.enabled || !matches!(&g.kind, GroupKind::Effect { effect } if effect == "ec.time.pixelmotionblur") {
+        return None;
+    }
+    let mode = g.prop("shutterControl")?;
+    let control = effective(mode, overrides);
+    if !mode.has_expression() && !control.has_expression() && control.keys.is_empty() && control.value.as_enum() != 1 {
+        return None;
+    }
+    let stored = g.prop("shutterAngle")?;
+    let angle = effective(stored, overrides);
+    (stored.has_expression() || angle.has_expression() || !angle.keys.is_empty() || angle.value.as_f64() > 720.0).then_some((control, angle))
+}
+
+fn changed_shutter_angle(g: &PropGroup) -> bool {
+    shutter_inputs(g, &[]).is_some()
+}
+
+/// Matte keys omit ordinary precomp contents. Record only the effective
+/// controls whose old clamp can change pixels, including values forwarded
+/// through another instance's Essential group. Distinct incoming overrides
+/// can make two visits to the same nested layer render differently.
+fn nested_render_inputs(p: &Project, layer: &Layer) -> String {
+    let mut text = Text::new();
+    let mut seen = HashSet::new();
+    let mut stack = vec![(layer, Vec::<(Uid, &Property)>::new())];
+    while let Some((owner, incoming)) = stack.pop() {
+        let LayerSource::Comp { item } = owner.source else { continue };
+        let Some(comp) = p.comp(item) else { continue };
+        let sources: Vec<_> = incoming.iter().map(|(target, source)| (*target, source.uid)).collect();
+        if !seen.insert((item, owner.id, sources)) {
+            continue;
+        }
+        let mut targets = HashMap::<LayerId, Vec<(Uid, &Property)>>::new();
+        if let (Some(controls), Some(group)) = (&comp.essential, essential::group(owner)) {
+            let overridden = essential::overridden(owner);
+            group.walk("", &mut |_, prop| {
+                if !overridden.contains(&prop.uid) {
+                    return;
+                }
+                let Some(control) = essential::control_of(&prop.match_id).and_then(|id| controls.resolve(id)) else { return };
+                let source = effective(prop, &incoming);
+                for (id, uid) in control.kind.targets() {
+                    targets.entry(id).or_default().push((uid, source));
+                }
+            });
+        }
+        for child in &comp.layers {
+            let overrides = targets.remove(&child.id).unwrap_or_default();
+            if child.switches.effects
+                && let Some(fx) = child.effects()
+            {
+                for g in fx.groups() {
+                    if let Some((control, angle)) = shutter_inputs(g, &overrides) {
+                        text.field("extendedShutterAngle", g.uid);
+                        text.field("instance", owner.id.0);
+                        text.property(control);
+                        text.property(angle);
+                    }
+                }
+            }
+            if matches!(child.source, LayerSource::Comp { .. }) {
+                stack.push((child, overrides));
+            }
+        }
+    }
+    text.0
+}
+
 /// The text a key is hashed from. Fields are `name=value;`; strings are quoted and escaped, so
 /// no value can end its field early.
 struct Text(String);
@@ -327,6 +402,7 @@ impl Text {
                     self.field("h", c.height);
                     self.rate("rate", c.frame_rate);
                     self.tick("duration", c.duration);
+                    self.0.push_str(&nested_render_inputs(p, layer));
                     if !previous {
                         // A descendant on the MPEG picture clock draws other pictures than the
                         // indexed ones, however alike this comp's size, rate and duration stay:
@@ -868,6 +944,9 @@ impl Text {
         self.str("group", match_id);
         self.str("name", name);
         self.group_kind(kind);
+        if changed_shutter_angle(g) {
+            self.word("extendedShutterAngle");
+        }
         self.field("enabled", enabled);
         for c in children {
             match c {
@@ -1044,6 +1123,66 @@ fn interp(i: Interp) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_shutter_changes_invalidate_old_matte_keys() {
+        use crate::Session;
+        use serde_json::json;
+
+        let mut s = Session::default();
+        s.execute("comp.new", json!({"name":"Inner","width":16,"height":16})).unwrap();
+        let inner = s.active_comp_id().unwrap();
+        let clip = s.execute("layer.newSolid", json!({"color":"#808080","width":16,"height":16})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("effect.apply", json!({"layers":[clip],"effect":"ec.time.pixelmotionblur"})).unwrap();
+        s.execute("prop.set", json!({"layer":clip,"path":"effects/#1/shutterControl","value":1})).unwrap();
+        let path = "effects/#1/shutterAngle";
+        s.execute("prop.set", json!({"layer":clip,"path":path,"value":720.0})).unwrap();
+        let control = s.execute("essential.addProperty", json!({"layer":clip,"path":path})).unwrap()["controls"][0].as_u64().unwrap();
+        let mode = s.execute("essential.addProperty", json!({"layer":clip,"path":"effects/#1/shutterControl"})).unwrap()["controls"][0].as_u64().unwrap();
+        s.execute("comp.new", json!({"name":"Outer","width":16,"height":16})).unwrap();
+        let outer = s.active_comp_id().unwrap();
+        let id = s.execute("layer.addItem", json!({"item":inner.0})).unwrap()["layer"].as_u64().unwrap();
+        let key = |s: &Session| input_key(&s.project, outer, s.project.comp(outer).unwrap().layer(LayerId(id)).unwrap(), 1);
+        // Older input keys omitted nested effects, so the signature at the
+        // old limit is also what they saved for an imported angle beyond it.
+        let old = key(&s);
+        s.execute("essential.set", json!({"layer":id,"control":control,"value":1440.0})).unwrap();
+        let overridden = key(&s);
+        s.execute("essential.set", json!({"layer":id,"control":control,"value":2880.0})).unwrap();
+        let other_override = key(&s);
+        s.execute("essential.revert", json!({"layer":id,"control":control})).unwrap();
+        assert_eq!(key(&s), old);
+        s.execute("prop.set", json!({"comp":inner.0,"layer":clip,"path":path,"value":1440.0})).unwrap();
+        let direct = key(&s);
+        s.execute("prop.set", json!({"comp":inner.0,"layer":clip,"path":path,"value":2880.0})).unwrap();
+        let other_direct = key(&s);
+        s.execute("essential.set", json!({"layer":id,"control":mode,"value":0})).unwrap();
+        let auto_override = key(&s);
+        s.execute("essential.revert", json!({"layer":id,"control":mode})).unwrap();
+        s.execute("prop.set", json!({"comp":inner.0,"layer":clip,"path":"effects/#1/shutterControl","value":0})).unwrap();
+        let automatic = key(&s);
+        s.execute("essential.set", json!({"layer":id,"control":mode,"value":1})).unwrap();
+        let manual_override = key(&s);
+
+        // Expose this instance's angle through a second level of controls.
+        s.execute("essential.set", json!({"layer":id,"control":control,"value":360.0})).unwrap();
+        let master = format!("essential/{}", essential::match_id(control));
+        let forwarded = s.execute("essential.addProperty", json!({"layer":id,"path":master})).unwrap()["controls"][0].as_u64().unwrap();
+        s.execute("comp.new", json!({"name":"Parent","width":16,"height":16})).unwrap();
+        let parent = s.active_comp_id().unwrap();
+        let top = s.execute("layer.addItem", json!({"item":outer.0})).unwrap()["layer"].as_u64().unwrap();
+        let parent_key = |s: &Session| input_key(&s.project, parent, s.project.comp(parent).unwrap().layer(LayerId(top)).unwrap(), 1);
+        let initial = parent_key(&s);
+        s.execute("essential.set", json!({"layer":top,"control":forwarded,"value":5000.0})).unwrap();
+        let expanded = parent_key(&s);
+        assert_eq!(old, automatic, "static Automatic ignores its stored angle");
+        assert_eq!(old, auto_override, "the instance selects Automatic");
+        assert_ne!(old, manual_override, "the instance selects Manual");
+        assert_ne!(overridden, other_override, "different extended override angles");
+        assert_ne!(direct, other_direct, "different extended stored angles");
+        assert_ne!(initial, expanded, "forwarded override changes the shutter");
+        assert!(old != direct && old != overridden, "old={old}, direct={direct}, override={overridden}");
+    }
 
     /// A Roto Brush / Object Matte on a precomp layer: the current signature records the
     /// precomp's size, rate and duration, so a nested clip changing to the MPEG picture

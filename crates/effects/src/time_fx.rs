@@ -148,7 +148,7 @@ pub fn specs() -> Vec<EffectSpec> {
             "Pixel Motion Blur",
             vec![
                 p("shutterControl", "Shutter Control", Value::Enum(0), popup(&["Automatic", "Manual"])),
-                p("shutterAngle", "Shutter Angle", num(180.0), slider(0.0, 720.0, 0.0, 360.0, 1)),
+                p("shutterAngle", "Shutter Angle", num(180.0), slider(0.0, 5000.0, 0.0, 360.0, 1)),
                 p("shutterSamples", "Shutter Samples", num(16.0), slider(1.0, 64.0, 1.0, 32.0, 0)),
                 p("vectorDetail", "Vector Detail", num(20.0), slider(0.0, 100.0, 0.0, 100.0, 1)),
             ],
@@ -1068,10 +1068,12 @@ fn wide_time(ctx: &EffectCtx, b: Buf) -> Buf {
     mean_of(ctx, b, &times)
 }
 
-fn shutter_times(ctx: &EffectCtx) -> Vec<f64> {
+/// The layer times Pixel Motion Blur averages: Shutter Samples instants across the shutter,
+/// centred on the frame. Shared with the GPU.
+pub fn shutter_times(ctx: &EffectCtx) -> Vec<f64> {
     let angle = if ctx.params.e("shutterControl") == 1 { ctx.params.f("shutterAngle") } else { 180.0 };
     let n = ctx.params.f("shutterSamples").round().clamp(1.0, 64.0) as usize;
-    let span = angle.clamp(0.0, 720.0) / 360.0 / ctx.fps();
+    let span = angle.clamp(0.0, 5000.0) / 360.0 / ctx.fps();
     (0..n).map(|i| ctx.time - span * 0.5 + if n > 1 { span * i as f64 / (n - 1) as f64 } else { span * 0.5 }).collect()
 }
 
@@ -1220,6 +1222,32 @@ mod tests {
             let shown = out.img.get(2, 2)[0] / 0.05;
             assert!((shown - n as f32).abs() < 0.5, "frame {n} is nearest source frame {n}, not {shown}");
         }
+    }
+
+    /// #3481: a Shutter Angle above 720° opens the shutter further. At 10 fps, 720° reaches 0.1 s
+    /// either side of the frame and 5000° about 0.7 s, past the white that starts 0.3 s away.
+    #[test]
+    fn pixel_motion_blur_reaches_further_past_720_degrees() {
+        struct WhiteAround;
+        impl EffectHost for WhiteAround {
+            fn layer(&self, _: u64, _: bool) -> Option<LayerPixels> {
+                None
+            }
+            fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
+                None
+            }
+            fn self_at(&self, t: f64, _: usize) -> Option<Buf> {
+                let v = if (t - 1.0).abs() > 0.29 { 1.0 } else { 0.0 };
+                Some(Buf { img: Image::filled(6, 4, [v, v, v, 1.0]), offset: [0.0; 2], scale: 1.0 })
+            }
+        }
+        let at = |angle: f64| {
+            let env = EffectEnv { host: Some(&WhiteAround), frame_rate: 10.0, comp_time: 1.0, ..Default::default() };
+            let vals = [("shutterControl", Value::Enum(1)), ("shutterAngle", num(angle))];
+            run_fx("ec.time.pixelmotionblur", &vals, Image::filled(6, 4, [0.0, 0.0, 0.0, 1.0]), 1.0, env).img.get(2, 2)[0]
+        };
+        assert!(at(720.0) < 0.01, "{}", at(720.0));
+        assert!(at(5000.0) > 0.3, "{}", at(5000.0));
     }
 
     #[test]
