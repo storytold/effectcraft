@@ -322,6 +322,7 @@ fn a_custom_control_receives_drags_after_its_dock_scrolls() {
                 p.add("group").preferredSize = [100, 1100];
                 var pad = p.add("group", undefined, undefined, { name: "pad" });
                 pad.preferredSize = [100, 100];
+                pad.helpTip = "Drag on the pad";
                 pad.onDraw = function () { this.graphics.rectPath(0, 0, 100, 100); };
                 var log = p.add("statictext", undefined, "", { name: "log" });
                 log.preferredSize = [130, 20];
@@ -361,8 +362,10 @@ fn a_custom_control_receives_drags_after_its_dock_scrolls() {
     let from = scrolled.min + vec2(20.0, 18.0);
     let to = from + vec2(0.0, 36.0);
     assert!(dock.contains(from) && dock.contains(to), "the scroll brings the pad {scrolled:?} inside the dock {dock:?}");
+    use egui_kittest::kittest::Queryable;
     h.input_mut().events.push(Event::PointerMoved(from));
-    h.run_steps(1);
+    h.run_steps(60);
+    assert!(h.query_by_label("Drag on the pad").is_some());
     h.input_mut().events.push(Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
     h.run_steps(1);
     h.input_mut().events.push(Event::PointerMoved(to));
