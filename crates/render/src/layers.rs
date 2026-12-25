@@ -1,3 +1,4 @@
+use rayon::iter::IntoParallelIterator;
 use std::cell::RefCell;
 
 use super::frames::adaptive_samples;
@@ -656,8 +657,9 @@ impl<'a> Renderer<'a> {
         // Sub-samples sum straight into one buffer (each warp is row-parallel).
         let mut acc = Image::new(target.width, target.height);
         let k = 1.0 / pl.matrices.len() as f32;
+        let mut source = effectcraft_raster::warp::WarpSource::new(&buf.img);
         for m in &pl.matrices {
-            effectcraft_raster::accumulate_warp(&mut acc, &buf.img, m, opts.sampling, k);
+            source.accumulate(&mut acc, m, opts.sampling, k);
         }
         target.blend_from(&acc, mode, opacity, pl.seed);
         None
@@ -888,7 +890,7 @@ impl<'a> Renderer<'a> {
     /// [`Self::composite_iso`] with the track matte's pixels already drawn (`matte`, e.g. a 3D
     /// matte seen through the camera); otherwise the matte layer is placed in 2D.
     pub(crate) fn composite_iso_with(&self, ctx: &EvalCtx, layer: &Layer, mut iso: Image, canvas: &mut Image, opacity: f32, matte_img: Option<Image>) {
-        self.apply_track_matte(ctx, layer, &mut iso, matte_img);
+        self.apply_track_matte(ctx, layer, &mut iso, matte_img, None);
         if layer.preserve_transparency {
             iso.data.par_iter_mut().zip(canvas.data.par_iter()).for_each(|(p, q)| {
                 for c in p.iter_mut() {
@@ -900,8 +902,8 @@ impl<'a> Renderer<'a> {
     }
 
     /// Multiply `img` (comp-sized) by the layer's track matte, if it has one; `matte_img` as in
-    /// [`Self::composite_iso_with`].
-    fn apply_track_matte(&self, ctx: &EvalCtx, layer: &Layer, img: &mut Image, matte_img: Option<Image>) {
+    /// [`Self::composite_iso_with`]. Return the bounds safe to use for the final blend.
+    fn apply_track_matte(&self, ctx: &EvalCtx, layer: &Layer, img: &mut Image, matte_img: Option<Image>, mut bounds: Option<[u32; 4]>) -> Option<[u32; 4]> {
         let matte = layer.track_matte.and_then(|tm| ctx.comp.layer(tm.layer).filter(|m| m.id != layer.id).map(|m| (m, tm.kind)));
         if let Some((m, kind)) = matte {
             let mimg = match matte_img {
@@ -912,12 +914,13 @@ impl<'a> Renderer<'a> {
                         && let Some(mb) = self.layer_buf(ctx, m)
                     {
                         let mo = ctx.opacity(m) as f32;
-                        self.place(ctx, m, &mb, &mut mimg, BlendMode::Normal, mo);
+                        let drawn = self.place_changed(ctx, m, &mb, &mut mimg, PlacementBlend { mode: BlendMode::Normal, opacity: mo, quantize: None });
+                        bounds = bounds.filter(|&layer| matte_bounds_safe(&mimg, drawn, layer));
                     }
                     mimg
                 }
             };
-            img.data.par_iter_mut().zip(mimg.data.par_iter()).for_each(|(p, q)| {
+            zip_rect(img, &mimg, bounds, |p, q| {
                 let k = match kind {
                     MatteKind::Alpha => q[3],
                     MatteKind::AlphaInverted => 1.0 - q[3],
@@ -930,6 +933,7 @@ impl<'a> Renderer<'a> {
                 }
             });
         }
+        bounds
     }
 
     /// Adjustment layer: effects applied to the comp below, limited to the layer's footprint
@@ -941,7 +945,7 @@ impl<'a> Renderer<'a> {
         let _ = masks::apply(ctx, layer, &mut foot, self.mask_blur(ctx, layer));
         let mut matte = Image::new(canvas.width, canvas.height);
         self.place(ctx, layer, &foot, &mut matte, BlendMode::Normal, 1.0);
-        self.apply_track_matte(ctx, layer, &mut matte, None);
+        self.apply_track_matte(ctx, layer, &mut matte, None, None);
         let o = self.roi_offset().map(|(x, y, _, _)| [-x, -y]).unwrap_or([0.0; 2]);
         let mut below = Buf { img: canvas.clone(), offset: o, scale: self.opts.scale };
         // Effects run in the working space, not the linear blending space.
@@ -1062,6 +1066,39 @@ fn warp_stack(
         }
         None => warp_sample(target, &st.body, &pl.body, sample, body_mode),
     }
+}
+
+/// A NaN matte factor turns even transparent black into NaNs. Check the matte's
+/// written region only if it extends beyond the isolated layer.
+fn matte_bounds_safe(matte: &Image, drawn: Option<[u32; 4]>, [x0, y0, x1, y1]: [u32; 4]) -> bool {
+    let [l, t, r, b] = drawn.unwrap_or([0, 0, matte.width, matte.height]);
+    if l >= r || t >= b || (l >= x0 && t >= y0 && r <= x1 && b <= y1) {
+        return true;
+    }
+    (t..b).into_par_iter().all(|y| {
+        let i = y as usize * matte.width as usize;
+        matte.data[i + l as usize..i + r as usize].iter().flatten().all(|c| c.is_finite())
+    })
+}
+
+/// Pair matching pixels in two comp-sized images. A tracked empty warp can have
+/// u32::MAX as its origin, so reject it before computing row offsets.
+fn zip_rect(dst: &mut Image, src: &Image, bounds: Option<[u32; 4]>, f: impl Fn(&mut [f32; 4], &[f32; 4]) + Sync + Send) {
+    let Some([x0, y0, x1, y1]) = bounds else {
+        dst.data.par_iter_mut().zip(src.data.par_iter()).for_each(|(d, s)| f(d, s));
+        return;
+    };
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let w = dst.width as usize;
+    let rows = y0 as usize * w..y1 as usize * w;
+    dst.data[rows.clone()].par_chunks_mut(w).zip(src.data[rows].par_chunks(w)).for_each(|(d, s)| {
+        let cols = x0 as usize..x1 as usize;
+        for (p, q) in d[cols.clone()].iter_mut().zip(&s[cols]) {
+            f(p, q);
+        }
+    });
 }
 
 /// Zero `rect` of `img` (scratch that is only drawn inside `rect`).

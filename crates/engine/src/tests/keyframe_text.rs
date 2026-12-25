@@ -506,3 +506,45 @@ fn widened_effect_ranges_keep_their_keyframe_text_units() {
         }
     }
 }
+
+#[test]
+fn paste_before_existing_keys_preserves_metadata_and_converted_selection_order() {
+    use effectcraft_keyframe::{Keyframe, Value};
+
+    let (mut s, layer) = session();
+    let path = "transform/opacity";
+    let prop = uid(&s, layer, path);
+    let original = Keyframe::new(frame(&s, 50), Value::Scalar(75.));
+    let keys: Vec<_> = (0..32)
+        .map(|i| {
+            let mut k = Keyframe::new(Tick(i), Value::Scalar(i as f64)).eased();
+            k.in_ease[0].speed = 2.;
+            k.label = 3;
+            k
+        })
+        .collect();
+    s.state.key_clipboard = vec![crate::KeyClip { layer, path: path.into(), keys: keys.clone(), mirrored: true }];
+    // At 200% distinct clipboard ticks collide. At -100% insertion order reverses.
+    for stretch in [100., 200., -100.] {
+        edit_layer(&mut s, layer, |l| {
+            l.stretch = stretch;
+            let pr = l.props.find_mut(prop).unwrap();
+            pr.keys = vec![original.clone()];
+            pr.hold_only = true;
+        });
+        let l = s.active_comp().unwrap().layer(layer).unwrap();
+        let mut expected = std::collections::BTreeMap::from([(original.time, original.clone())]);
+        let mut selection = Vec::new();
+        for mut k in keys.clone() {
+            k.time = l.layer_time(k.time);
+            k.in_ease[0].speed *= -1.;
+            selection.push(KeyRef { layer, prop, time: k.time });
+            expected.insert(k.time, k.hold());
+        }
+        s.execute("keys.paste", json!({"layer": layer.0, "path": path, "time": 0.})).unwrap();
+        assert_eq!(s.state.selected_keys, selection);
+        assert_eq!(s.active_comp().unwrap().layer(layer).unwrap().props.find(prop).unwrap().keys, expected.into_values().collect::<Vec<_>>());
+        assert!(s.undo());
+        assert_eq!(s.active_comp().unwrap().layer(layer).unwrap().props.find(prop).unwrap().keys, std::slice::from_ref(&original));
+    }
+}
