@@ -448,6 +448,9 @@ build real projects through these interfaces; they are worked examples of everyt
   `layer.mask.set {field: feather|expansion|opacity, value}`. A Rounded Rectangle mask's corner
   radius (`roundness`, layer pixels) is set when it's added and changed later with
   `mask.setRoundness {layer, mask, roundness}` (0 = square corners); it only reshapes a rectangular mask.
+  Opening a path with `mask.setClosed {closed:false}` or the Closed menu keeps feather points
+  on the closing segment. `mask.featherPoint.list` reports `onPath:false` while that segment
+  is missing. Closing the path restores those points in place.
 * **Renders**: `renderQueue.add {comp, format: h264|prores|webm|png…, channels: rgba,
   proresProfile: 4444, output}` then `renderQueue.render {"wait": true}` (an item whose footage is
   missing or outside the read roots fails unless `allowMissing: true`, see [mcp.md](mcp.md)). For an asynchronous
