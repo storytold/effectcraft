@@ -7,6 +7,7 @@
 //! it reports progress through [`JobShared`], and [`Session::poll_render`] copies item status /
 //! start time / render time back into the project.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -873,22 +874,28 @@ impl Session {
             let any_solo = !rules.solo_off && comp.any_solo();
             let mut counted: Vec<bool> =
                 candidates.iter().map(|l| l.has_video() && !l.environment && (!any_solo || l.switches.solo) && (rules.guides || !l.switches.guide)).collect();
-            loop {
-                let read: Vec<_> = candidates
-                    .iter()
-                    .zip(&counted)
-                    .filter(|(_, counted)| **counted)
-                    .flat_map(|(l, _)| l.track_matte.iter().map(|m| m.layer).chain(l.picked_layers()))
-                    .collect();
-                let mut changed = false;
-                for (layer, counted) in candidates.iter().zip(counted.iter_mut()) {
-                    if !*counted && read.contains(&layer.id) {
-                        *counted = true;
-                        changed = true;
-                    }
+            // A read includes every sampled layer with that ID, even in a damaged
+            // project with duplicate IDs. Remove the whole group on its first read.
+            let mut hidden: HashMap<_, Vec<usize>> = HashMap::new();
+            let mut pending = Vec::new();
+            for (i, layer) in candidates.iter().enumerate() {
+                if counted[i] {
+                    pending.push(*layer);
+                } else {
+                    hidden.entry(layer.id).or_default().push(i);
                 }
-                if !changed {
+            }
+            while let Some(layer) = pending.pop() {
+                if hidden.is_empty() {
                     break;
+                }
+                for id in layer.track_matte.iter().map(|m| m.layer).chain(layer.picked_layers()) {
+                    if let Some(indices) = hidden.remove(&id) {
+                        for i in indices {
+                            counted[i] = true;
+                            pending.push(candidates[i]);
+                        }
+                    }
                 }
             }
             for layer in candidates.into_iter().zip(counted).filter_map(|(layer, counted)| counted.then_some(layer)) {
