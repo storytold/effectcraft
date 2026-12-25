@@ -12,6 +12,8 @@ mod aux_channels;
 mod collapse;
 mod color;
 mod drop_shadow_cover;
+mod effect_masks;
+mod effect_masks_sweep;
 mod fill_cover;
 mod footage_size;
 mod frame_blend;

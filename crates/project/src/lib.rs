@@ -9,6 +9,7 @@
 pub mod ae_order;
 pub mod build;
 pub mod dolby_vision;
+pub mod effect_masks;
 pub mod essential;
 mod file_check;
 pub mod limits;

@@ -265,6 +265,8 @@ pub fn flatten_params(g: &PropGroup, eval: &mut dyn FnMut(&Property) -> Value) -
                     }
                     out.insert(format!("{pre}{}", p.match_id), v);
                 }
+                // Compositing Options say where the effect shows, not how it renders.
+                effectcraft_project::Node::Group(sg) if sg.match_id == effectcraft_project::effect_masks::GROUP => {}
                 effectcraft_project::Node::Group(sg) => {
                     gi += 1;
                     let sp = format!("{pre}#{gi}/");
@@ -1053,6 +1055,12 @@ pub const LAYER_SOURCE_OPTIONS: [&str; 3] = ["Source", "Masks", "Effects & Masks
 /// into [`LAYER_SOURCE_OPTIONS`]).
 pub fn layer_source_id(id: &str) -> String {
     format!("{id}Source")
+}
+
+/// Whether masks can limit effect `id` (Compositing Options): it draws, unlike audio effects and
+/// expression controls.
+pub fn takes_masks(id: &str) -> bool {
+    !audio_fx::is_audio_effect(id) && !id.starts_with("ec.control.")
 }
 
 /// Build the property group for a new instance of an effect.
