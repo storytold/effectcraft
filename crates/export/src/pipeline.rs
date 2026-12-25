@@ -1165,6 +1165,10 @@ impl<'a> Cx<'a> {
                 Err(e) => Err(crate::io(format!("cannot write render log {path}: {e}"))),
             };
         }
+        // The log beside a file another render wrote first is that render's.
+        if self.sink.is_none() && self.written().refused_new_file() {
+            return Ok(None);
+        }
         // A diagnostic log is independent of the render, even on failure.
         #[cfg(unix)]
         if self.sink.is_none() && !self.written().reserve_log(&path, self.job.options.strict_footage) {

@@ -21,6 +21,7 @@ use effectcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::output_guard::Writes;
 use crate::{Event, Session};
 
 /// Stack size of the render-queue worker. A template render that evaluates expressions looking up
@@ -791,7 +792,7 @@ impl Session {
             return None;
         }
         if tpl.contains(VERSION_TOKEN)
-            && let Ok(path) = self.versioned_output(item, module)
+            && let Ok(path) = self.versioned_output(item, module, &|_| false)
         {
             return Some(path);
         }
@@ -817,12 +818,13 @@ impl Session {
     /// one more than the highest version of the name in the output folder
     /// ([`output_version::next_number`]), then stepped up until no file has the name, so the
     /// automatic number never lands on a file that is there. Fails with the reason when the
-    /// token cannot be used.
+    /// token cannot be used, or the host's read policy does not permit a folder it would read.
+    /// `chosen`: whether another output of the same render already has the name.
     ///
     /// The folder, and with Use Storage Overflow the overflow folders, are read on every call
     /// (their names only: no file is opened and no link is followed) and nothing is kept, so a
     /// render never starts from a stale number.
-    pub(crate) fn versioned_output(&self, item: &RenderQueueItem, module: &OutputModule) -> Result<String, String> {
+    pub(crate) fn versioned_output(&self, item: &RenderQueueItem, module: &OutputModule, chosen: &dyn Fn(&str) -> bool) -> Result<String, String> {
         let place = || output_version::TOKEN_PLACE.to_string();
         let tpl = module.output.trim();
         let format = module.format;
@@ -868,6 +870,10 @@ impl Session {
         // every file this session's renders handed on there (each output module's, not only the
         // first one an item keeps as its last output).
         let on_disk = self.outputs_on_disk();
+        // Nothing in a folder is looked at, not even names, that the host does not let be read.
+        if on_disk && let Some(closed) = folders.iter().find(|folder| !self.services.allows(&folder.to_string_lossy())) {
+            return Err(format!("cannot read the output folder {}: it is outside the folders that may be read", closed.display()));
+        }
         let mut number = if on_disk {
             let mut number = output_version::next_number([], name, extension);
             for folder in &folders {
@@ -898,7 +904,7 @@ impl Session {
                 folders.iter().all(|folder| is_free(&folder.join(&file)))
                     && is_free(std::path::Path::new(&effectcraft_project::render_queue::log_path(&candidate)))
             };
-            if !on_disk || free() {
+            if !chosen(&candidate) && (!on_disk || free()) {
                 return Ok(candidate);
             }
             let Some(next) = number.checked_add(1) else { break };
@@ -1020,43 +1026,77 @@ impl Session {
     pub(crate) fn outputs_of(&self, it: &RenderQueueItem, formats: Option<&[OutputFormat]>) -> Result<Vec<(RenderQueueItem, String)>, RenderStatus> {
         let mut modules = vec![];
         for om in it.output_modules() {
-            let mut m = it.clone();
-            m.output = om.clone();
-            // Version Number: the token is filled in here, once for this render, or the item
-            // fails with the reason before anything is written.
-            let automatic = om.output.contains(VERSION_TOKEN) && self.project.comp(it.comp).is_some();
-            let resolved = if automatic { Some(self.versioned_output(&m, &m.output).map_err(RenderStatus::Failed)?) } else { self.resolve_output(&m) };
-            match resolved {
-                Some(p) if formats.is_none_or(|f| f.contains(&om.format)) => {
-                    // Settings ▸ Export: Append Bit Depth to File Name, Segment Sequences /
-                    // Movie Files.
-                    let bits =
-                        if om.format == OutputFormat::ExrSequence { om.exr_bit_depth.bits() } else { output_bits(om.format, self.project.settings.bit_depth) };
-                    let named = self.prefs.output_name(&p, bits);
-                    let outputs = self.segments(&m, &named);
-                    // Those settings change the name after the number was chosen: the file
-                    // written would not be the one that was checked, every render would take the
-                    // same number and write over the last one.
-                    if automatic && !matches!(outputs.as_slice(), [(_, only)] if *only == p) {
-                        return Err(RenderStatus::Failed(output_version::NOT_WITH_NAME_SETTINGS.into()));
-                    }
-                    modules.extend(outputs);
-                }
-                Some(_) => return Err(RenderStatus::Failed(format!("{} export is not available", om.format.label()))),
-                None if self.project.comp(it.comp).is_none() => return Err(RenderStatus::Failed("composition missing".into())),
-                None => return Err(RenderStatus::NeedsOutput),
-            }
+            modules.extend(self.module_outputs(it, om, formats, &Writes::default())?);
         }
         Ok(modules)
     }
 
+    /// [`Session::outputs_of`] for one output module. An automatic Version Number passes over the
+    /// names in `chosen`.
+    fn module_outputs(
+        &self,
+        it: &RenderQueueItem,
+        om: &OutputModule,
+        formats: Option<&[OutputFormat]>,
+        chosen: &Writes,
+    ) -> Result<Vec<(RenderQueueItem, String)>, RenderStatus> {
+        let mut m = it.clone();
+        m.output = om.clone();
+        // Version Number: the token is filled in here, once for this render, or the item
+        // fails with the reason before anything is written.
+        let automatic = om.output.contains(VERSION_TOKEN) && self.project.comp(it.comp).is_some();
+        let resolved = if automatic {
+            Some(self.versioned_output(&m, &m.output, &|path| self.is_chosen(chosen, &m, path)).map_err(RenderStatus::Failed)?)
+        } else {
+            self.resolve_output(&m)
+        };
+        match resolved {
+            Some(p) if formats.is_none_or(|f| f.contains(&om.format)) => {
+                // Settings ▸ Export: Append Bit Depth to File Name, Segment Sequences /
+                // Movie Files.
+                let bits =
+                    if om.format == OutputFormat::ExrSequence { om.exr_bit_depth.bits() } else { output_bits(om.format, self.project.settings.bit_depth) };
+                let named = self.prefs.output_name(&p, bits);
+                let outputs = self.segments(&m, &named);
+                // Those settings change the name after the number was chosen: the file
+                // written would not be the one that was checked, every render would take the
+                // same number and write over the last one.
+                if automatic && !matches!(outputs.as_slice(), [(_, only)] if *only == p) {
+                    return Err(RenderStatus::Failed(output_version::NOT_WITH_NAME_SETTINGS.into()));
+                }
+                Ok(outputs)
+            }
+            Some(_) => Err(RenderStatus::Failed(format!("{} export is not available", om.format.label()))),
+            None if self.project.comp(it.comp).is_none() => Err(RenderStatus::Failed("composition missing".into())),
+            None => Err(RenderStatus::NeedsOutput),
+        }
+    }
+
     /// What the next Render would write: for each queued item its [`Session::outputs_of`], and
-    /// the status of each queued item that has none.
+    /// the status of each queued item that has none. Outputs on the automatic Version Number take
+    /// numbers no other item of this render has: first the names that are fixed, then each
+    /// automatic item in queue order.
     pub(crate) fn queued_outputs(&self, formats: &[OutputFormat]) -> (Vec<Vec<(RenderQueueItem, String)>>, Vec<(u64, RenderStatus)>) {
         let (mut items, mut problems) = (Vec::new(), Vec::new());
-        for it in self.project.render_queue.iter().filter(|i| i.is_queued()) {
-            match self.outputs_of(it, Some(formats)) {
-                Ok(modules) => items.push(modules),
+        let queued = || self.project.render_queue.iter().filter(|i| i.is_queued());
+        let automatic = |om: &OutputModule| om.output.contains(VERSION_TOKEN);
+        let mut chosen = Writes::default();
+        for it in queued() {
+            for om in it.output_modules().filter(|om| !automatic(om)) {
+                // A module with no output is reported below, with its item.
+                if let Ok(outputs) = self.module_outputs(it, om, Some(formats), &chosen) {
+                    self.choose(&mut chosen, &outputs);
+                }
+            }
+        }
+        for it in queued() {
+            let outputs: Result<Vec<_>, _> = it.output_modules().map(|om| self.module_outputs(it, om, Some(formats), &chosen)).collect();
+            match outputs {
+                Ok(modules) => {
+                    let modules: Vec<_> = modules.into_iter().flatten().collect();
+                    self.choose(&mut chosen, modules.iter().filter(|(m, _)| automatic(&m.output)));
+                    items.push(modules);
+                }
                 Err(status) => problems.push((it.id, status)),
             }
         }

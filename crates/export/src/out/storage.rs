@@ -16,6 +16,8 @@ use crate::{ExportError, Result, io as export_io};
 pub(crate) struct Written {
     /// `JobOptions::new_file`: a file that is already there is an error and stays as it is.
     new_file: bool,
+    /// A `new_file` job found a file under its name: that render owns the name and its log.
+    refused_new_file: bool,
     direct: Vec<(String, Direct)>,
     cleanup: std::collections::HashMap<PathBuf, CleanupDir>,
     replacements: Vec<Replacement>,
@@ -565,7 +567,10 @@ impl Written {
         self.reserve_folder_with(folder, strict, lock)?;
         if !strict {
             let out = if self.new_file {
-                Out::File(BufWriter::new(File::create_new(path).map_err(|e| export_io(format!("{path}: {e}")))?))
+                Out::File(BufWriter::new(File::create_new(path).map_err(|e| {
+                    self.refused_new_file |= e.kind() == io::ErrorKind::AlreadyExists;
+                    export_io(format!("{path}: {e}"))
+                })?))
             } else {
                 super::create(None, None, path)?
             };
@@ -606,6 +611,11 @@ impl Written {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => self.replace(path),
             Err(e) => Err(export_io(e)),
         }
+    }
+
+    /// Whether this job failed because another render had written its file first.
+    pub(crate) fn refused_new_file(&self) -> bool {
+        self.refused_new_file
     }
 
     /// A failed contender must never replace the owner's render log, even
@@ -669,6 +679,7 @@ impl Written {
 
     fn replace(&mut self, path: &str) -> Result<Option<Out<'static>>> {
         if self.new_file {
+            self.refused_new_file = true;
             return Err(export_io(format!("{path}: {}", io::Error::from(io::ErrorKind::AlreadyExists))));
         }
         let mut original = open_regular(path).map_err(|e| export_io(format!("{path}: {e}")))?;

@@ -639,6 +639,8 @@ fn item_json(s: &Session, it: &RenderQueueItem, index: usize) -> Value {
         o.insert("postRenderAction".into(), json!(it.post_render.label()));
         o.insert("logLabel".into(), json!(it.log.label()));
         // Errors Only writes its log only when the render fails, so it is shown once it exists.
+        // With the automatic Version Number this is the log of the file shown, the next render's;
+        // after a render has ended, that render's log is not named here.
         if let Some(p) = &output_path {
             let log = effectcraft_project::render_queue::log_path(p);
             if it.log != RenderLog::ErrorsOnly || s.services.exists(&log) {
@@ -717,7 +719,7 @@ fn add_one(s: &mut Session, cid: effectcraft_project::ItemId, p: &Value) -> Resu
         let chosen = it.output.output.clone();
         s.avoid_sources(&mut it);
         // A typed number names one file. Stepping aside with `_1` would put text after the
-        // number (`Comp_r5_1` is no version), so it is refused, as FilmCraft's export queue does.
+        // number (`Comp_r5_1` is no version), so it is refused.
         if matches!(version, Some(Version::Number(_))) && it.output.output != chosen {
             it.output.output = chosen;
             let name = s

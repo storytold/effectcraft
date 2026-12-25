@@ -10,12 +10,6 @@
 //!   folder ([`next_number`]). The engine then steps it up until no file has the name.
 //!
 //! This file only works on text. It reads no folder and no file.
-//!
-//! Merge note: FilmCraft reads these endings back in Replace From Folder
-//! (`crates/engine/src/relink/versions.rs`, `version_of`) and writes them in its own
-//! `export_version.rs`. The apps share no crate yet, so the rule is written in each; the test
-//! `version_endings_agree_with_replace_from_folder` below is this copy's only pin. When the rule
-//! moves into craft-libs, this file's [`split`] and [`next_number`] go there with that test.
 
 use crate::render_queue::OutputFormat;
 
@@ -105,7 +99,7 @@ fn split_extension(name: &str) -> (&str, &str) {
 /// one more than the highest version of that name there. Letter case is not compared (ASCII).
 ///
 /// - A plain name counts the versions of both letters, and a file with the plain name as
-///   version 1, because Replace From Folder ranks a clip on the plain name by the number alone.
+///   version 1: it is the render the numbered ones came after, whichever letter they use.
 /// - A name with its own ending counts its own number and the files of its own letter.
 /// - Another extension, a bare number and text after the number do not count.
 ///
@@ -220,10 +214,10 @@ mod tests {
         ending.map(|e| (base.to_string(), e.separator, e.letter, e.number))
     }
 
-    /// This table is the rule of FilmCraft's `relink/versions.rs::version_of`: what this file
-    /// writes, Replace From Folder reads back as the same name and number.
+    /// What this file writes, it reads back as the same name and number: the next number is
+    /// counted from those.
     #[test]
-    fn version_endings_agree_with_replace_from_folder() {
+    fn version_endings_are_read_back_as_written() {
         for name in ["G08", "My Clip", "a.b"] {
             for number in [1, 2, 12] {
                 let written = with_number(name, number);

@@ -663,6 +663,7 @@ fn cancelled_export_removes_only_files_it_opened() {
 /// A job whose file must be new (`JobOptions::new_file`, Version Number) fails instead of
 /// replacing a file that is there when it opens it, also in a storage overflow folder: the file
 /// another render wrote in the meantime keeps its bytes, and the failed job does not remove it.
+/// That render's log stays too.
 #[test]
 fn a_file_that_must_be_new_is_not_replaced() {
     let guard = tempfile::tempdir().unwrap();
@@ -683,6 +684,8 @@ fn a_file_that_must_be_new_is_not_replaced() {
         let settings = RenderSettings { storage_overflow: overflow, ..custom(0.0, 0.2) };
         let om = OutputModule::for_format(OutputFormat::H264);
         let path = dir.join("clip_r1.mp4");
+        let log = effectcraft_project::render_queue::log_path(path.to_str().unwrap());
+        std::fs::write(&log, b"another render's log").unwrap();
         let job = |new_file: bool| Job {
             project: &p,
             footage: &NoFootage,
@@ -704,6 +707,7 @@ fn a_file_that_must_be_new_is_not_replaced() {
         };
         let result = export(&job(true), &mut |_| true);
         assert!(result.is_err(), "overflow {overflow}, strict {strict}: {result:?}");
+        assert_eq!(std::fs::read(&log).unwrap(), b"another render's log", "overflow {overflow}, strict {strict}");
         assert_eq!(std::fs::read(output_dir.join("clip_r1.mp4")).unwrap(), b"another render", "overflow {overflow}, strict {strict}");
         // an ordinary job still replaces it
         export(&job(false), &mut |_| true).unwrap();

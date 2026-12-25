@@ -183,9 +183,8 @@ fn version_number_can_be_set_typed_and_removed() {
 }
 
 /// A typed number names one file. A second item of the composition with that number would step
-/// aside with `_1` after the number (`Comp_r5_1`, which is no version and which Replace From
-/// Folder does not read): it is refused, as FilmCraft's export queue refuses it, and nothing is
-/// added.
+/// aside with `_1` after the number (`Comp_r5_1`, which is no version): it is refused, and
+/// nothing is added.
 #[test]
 fn a_typed_number_another_item_holds_is_refused() {
     let mut f = Fixture::new("version-typed-held");
@@ -604,4 +603,83 @@ fn version_number_for_a_selection_passes_over_image_sequences() {
     let error = f.s.execute("renderQueue.setOutput", json!({"items": [sequence], "versionNumber": true})).unwrap_err().to_string();
     assert!(error.contains(NO_SEQUENCES), "{error}");
     assert_eq!(f.s.project.render_queue, queue);
+}
+
+/// Items on the automatic number that render together take different numbers: two finished
+/// items of one composition ticked again, and a duplicated item.
+#[test]
+fn automatic_items_rendered_together_take_different_numbers() {
+    let mut f = Fixture::new("version-together");
+    f.comp("Comp");
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        ids.push(f.s.execute("renderQueue.add", json!({"versionNumber": true})).unwrap()["item"].clone());
+        render(&mut f).unwrap();
+    }
+    for id in &ids {
+        f.s.execute("renderQueue.setRender", json!({"item": id, "render": true})).unwrap();
+    }
+    f.s.execute("renderQueue.duplicate", json!({"item": ids[0]})).unwrap();
+    render(&mut f).unwrap();
+    let written = f.exported();
+    let mut unique = written.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!((written.len(), unique.len()), (5, 5), "{written:?}");
+    let numbers: Vec<_> = written.iter().map(|path| version(&json!(path))).collect();
+    assert!(numbers.is_sorted_by(|a, b| a < b), "one series, in queue order: {written:?}");
+}
+
+/// An automatic item passes over a name that another item of the same render has as plain text,
+/// also one later in the queue.
+#[test]
+fn an_automatic_number_passes_over_a_typed_one_in_the_same_render() {
+    let mut f = Fixture::new("version-beside-typed");
+    f.comp("Comp");
+    let first = f.s.execute("renderQueue.add", json!({"versionNumber": true})).unwrap()["item"].clone();
+    render(&mut f).unwrap();
+    // the finished item holds no name, so the typed one is taken: the number it would use next
+    f.s.execute("renderQueue.add", json!({"versionNumber": 2})).unwrap();
+    f.s.execute("renderQueue.setRender", json!({"item": first, "render": true})).unwrap();
+    render(&mut f).unwrap();
+    let numbers: Vec<_> = f.exported().iter().map(|path| version(&json!(path))).collect();
+    assert_eq!(numbers.len(), 3, "{:?}", f.exported());
+    // in queue order: the automatic item first, above the typed one behind it
+    assert!(numbers[1] > numbers[2], "{:?}", f.exported());
+}
+
+/// A host whose read policy leaves out one folder, as a confined automation session does.
+struct Closed(PathBuf);
+
+impl crate::Services for Closed {
+    fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
+        crate::FsServices.read_file(path)
+    }
+    fn write_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
+        crate::FsServices.write_file(path, data)
+    }
+    fn allows(&self, path: &str) -> bool {
+        !Path::new(path).starts_with(&self.0)
+    }
+    fn exists(&self, path: &str) -> bool {
+        self.allows(path) && crate::FsServices.exists(path)
+    }
+}
+
+/// A folder that may not be read is not listed for a number: the item says none, and its render
+/// fails with the reason before anything is written.
+#[test]
+fn a_folder_that_may_not_be_read_gives_no_version_number() {
+    let mut f = Fixture::new("version-closed");
+    f.comp("Comp");
+    std::fs::create_dir_all(f.path("closed")).unwrap();
+    f.write("closed/Comp_r41.mp4", EARLIER);
+    f.s.services = std::sync::Arc::new(Closed(f.path("closed")));
+    let output = f.text("closed/[compName]_r[versionNumber].[fileExtension]");
+    let item = f.s.execute("renderQueue.add", json!({"output": output})).unwrap();
+    assert_eq!(item["versionNumber"], Value::Null, "{item}");
+    assert!(!item.to_string().contains("r42"), "{item}");
+    let error = render(&mut f).unwrap_err().to_string();
+    assert!(error.contains("may be read"), "{error}");
+    assert!(f.exported().is_empty());
 }

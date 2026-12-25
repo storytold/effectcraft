@@ -617,7 +617,7 @@ struct Clash<'a> {
 /// The outputs of a job in the order they render, to find the one that writes what an earlier
 /// one does.
 #[derive(Default)]
-struct Writes {
+pub(crate) struct Writes {
     all: Vec<Write>,
     has_sequences: bool,
     path_bytes: usize,
@@ -1050,6 +1050,25 @@ impl Session {
             }
         }
         Ok(paths)
+    }
+
+    /// Add the destinations of `outputs` to `chosen`, for [`Session::is_chosen`].
+    pub(crate) fn choose<'a>(&self, chosen: &mut Writes, outputs: impl IntoIterator<Item = &'a (RenderQueueItem, String)>) {
+        for (m, path) in outputs {
+            // Past the limits on path names nothing more is added: the render is then refused
+            // by [`Session::duplicate_outputs`], which has the same limits.
+            let Ok(paths) = self.write_paths(m, path) else { continue };
+            for path in paths {
+                if chosen.push(self.write_of(m, &path)).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Whether `path`, as an output of `m`, would write what an output in `chosen` writes.
+    pub(crate) fn is_chosen(&self, chosen: &Writes, m: &RenderQueueItem, path: &str) -> bool {
+        self.write_paths(m, path).is_ok_and(|paths| paths.iter().any(|path| chosen.clash(&self.write_of(m, path)).is_some()))
     }
 
     /// What `path`, an output of `m`, writes.
