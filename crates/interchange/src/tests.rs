@@ -752,6 +752,53 @@ fn muted_non_uniform_scale_does_not_force_prerendering() {
     assert_eq!(prerender_reason(&p, cid, lid, &ExportOptions::default()).as_deref(), Some("non-uniform scale"));
 }
 
+/// With Position separated, X and Y Position place the layer and the old Position beside them does
+/// not: a clip gets the values of X and Y. Keys on them, or Auto-Orient along a moving Position,
+/// are more than a clip holds, so the layer is pre-rendered.
+#[test]
+fn separated_position_and_auto_orient_reach_the_timeline() {
+    let export_with = |edit: &dyn Fn(&mut Layer), prerender| {
+        let (mut p, cid) = ae_project();
+        let lid = layer(p.comp(cid).unwrap(), "clip a").id;
+        let mut next = p.next_id;
+        let l = p.comp_mut(cid).unwrap().layer_mut(lid).unwrap();
+        for (id, v) in [("positionX", 100.0), ("positionY", 50.0)] {
+            l.transform_mut().unwrap().children.push(effectcraft_project::build::Ids(&mut next).prop(id, id, Value::Scalar(v)).into());
+        }
+        edit(l);
+        p.next_id = next;
+        let opts = ExportOptions { prerender, ..Default::default() };
+        let out = export(&p, cid, &opts, &HashMap::new()).unwrap();
+        let (q, r) = import_doc(&out.bytes, "Main.xml", &mut probe);
+        let main = r.comps.iter().copied().find(|c| q.item(*c).unwrap().name == "Main").unwrap();
+        let clip = q.comp(main).unwrap().layers.iter().find(|l| l.name == "clip a");
+        (prerender_reason(&p, cid, lid, &opts), clip.map(|l| tr_orig(l).clone()))
+    };
+    let (reason, position) = export_with(&|_| {}, PrerenderMode::Unsupported);
+    assert_eq!(reason, None, "a clip holds a still position");
+    let position = position.expect("the clip");
+    assert!(!position.is_animated(), "the keys of the old Position were exported");
+    assert_eq!(position.value.as_vec3()[..2], [100.0, 50.0]);
+
+    let keyed = |l: &mut Layer| {
+        let x = l.transform_mut().unwrap().get_mut("positionX").unwrap();
+        x.keys = vec![Keyframe::new(t(0.5), Value::Scalar(100.0)), Keyframe::new(t(1.0), Value::Scalar(300.0))];
+    };
+    assert!(export_with(&keyed, PrerenderMode::Unsupported).0.is_some_and(|w| w.contains("Position")));
+    // told not to pre-render, the clip still moves as X and Y say
+    let keys = export_with(&keyed, PrerenderMode::None).1.expect("the clip").keys;
+    assert_eq!(keys.iter().map(|k| k.value.as_vec3()[0]).collect::<Vec<_>>(), [100.0, 300.0]);
+
+    let still = |l: &mut Layer| l.auto_orient = effectcraft_project::AutoOrient::AlongPath;
+    assert_eq!(export_with(&still, PrerenderMode::Unsupported).0, None, "it has no path to turn along");
+
+    let along_path = |l: &mut Layer| {
+        l.transform_mut().unwrap().children.retain(|c| !["positionX", "positionY"].contains(&c.match_id()));
+        l.auto_orient = effectcraft_project::AutoOrient::AlongPath;
+    };
+    assert_eq!(export_with(&along_path, PrerenderMode::Unsupported).0.as_deref(), Some("Auto-Orient"));
+}
+
 #[test]
 fn export_without_prerender_leaves_text_out() {
     let (p, cid) = ae_project();
