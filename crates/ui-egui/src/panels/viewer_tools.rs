@@ -832,7 +832,10 @@ pub(crate) fn bottom_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect,
     p.line_segment([bar.left_top(), bar.right_top()], Stroke::new(1.0, t.separator));
     app.auto.add("viewer.controls", bar, "Viewer controls");
     ui.scope_builder(egui::UiBuilder::new().max_rect(bar), |ui| {
-        let scroll = &mut ui.style_mut().spacing.scroll;
+        let style = ui.style_mut();
+        // Let a plain vertical mouse wheel scroll this horizontal bar when the viewer is narrow.
+        style.always_scroll_the_only_direction = true;
+        let scroll = &mut style.spacing.scroll;
         scroll.floating = false;
         scroll.foreground_color = true;
         scroll.bar_width = 4.0;
