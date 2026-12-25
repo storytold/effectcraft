@@ -1926,6 +1926,36 @@ fn select_equal_previous_and_following_keyframes() {
 }
 
 #[test]
+fn related_keys_keep_the_original_picks_and_append_each_property_time_once() {
+    use effectcraft_keyframe::{Ease, Keyframe};
+
+    let mut s = comp_640x360();
+    let layer = LayerId(solid(&mut s, "#ff0000"));
+    let cid = s.state.active_comp.unwrap();
+    let props = &mut std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().layer_mut(layer).unwrap().props;
+    let mut uids = ["transform/opacity", "transform/rotation"].map(|path| {
+        let pr = props.prop_mut(path).unwrap();
+        pr.keys = [1, 1, 2, 3].map(|t| Keyframe::new(Tick(t), KV::Scalar(20.0))).to_vec();
+        pr.keys[2].out_ease.push(Ease::EASY);
+        pr.uid
+    });
+    uids.sort();
+    let [a, b] = uids;
+    let key = |prop, t| crate::KeyRef { layer, prop, time: Tick(t) };
+    // A stale pick must not set the boundary for Previous.
+    let picked = [key(b, 2), key(a, 2), key(a, 0), key(b, 2)];
+    for (command, extra) in [
+        ("keys.selectPrevious", vec![key(a, 1), key(b, 1)]),
+        ("keys.selectFollowing", vec![key(a, 3), key(b, 3)]),
+        ("keys.selectEqual", vec![key(a, 1), key(a, 3), key(b, 1), key(b, 3)]),
+    ] {
+        s.state.selected_keys = picked.to_vec();
+        s.execute(command, json!({})).unwrap();
+        assert_eq!(s.state.selected_keys, [picked.as_slice(), &extra].concat(), "{command}");
+    }
+}
+
+#[test]
 fn keys_from_several_layers_paste_in_order_and_paste_reversed_respects_stretch() {
     let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
