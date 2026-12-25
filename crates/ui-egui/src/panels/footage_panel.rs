@@ -8,8 +8,9 @@ use crate::i18n::{tr, tr_args};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use effectcraft_engine::commands::footage_panel;
 use effectcraft_engine::project::{FootageKind, ItemKind};
-use effectcraft_engine::render::{CancellableFootage, FloatCurve, FootageSource, FootageView, cineon_frame};
+use effectcraft_engine::render::CancellableFootage;
 use effectcraft_engine::time::Tick;
 use egui::{Align2, Color32, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::json;
@@ -120,16 +121,12 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         // ponytail: a thread per read, as Project panel thumbnails do; a long-lived worker if spawning shows up in profiles.
         if !busy && shown.as_ref().is_none_or(|(k, _)| *k != key) {
             let (source, item, f, t) = (app.session.footage.clone(), view.item, f.clone(), view.time);
-            let comp_view = FootageView::of(&app.session.project.settings, item, &f);
+            let settings = app.session.project.settings.clone();
             let (cancel, slot) = (Arc::<AtomicBool>::default(), Arc::<Mutex<_>>::default());
             let (job_cancel, job_slot, wake, viewport) = (cancel.clone(), Arc::clone(&slot), ctx.clone(), ctx.viewport_id());
             let job = move || {
                 let read = CancellableFootage { inner: source.as_ref(), cancel: job_cancel.clone(), pictured: None };
-                // As `footage_panel::frame` draws it (Cineon Settings, HLG as comps show it), at `size`.
-                let img = match &comp_view {
-                    Some(v) => v.frame(&read, t, size.map_or(1.0, |[w, _]| f64::from(w) / f64::from(f.width))),
-                    None => read.frame_with(item, &f, t, size.map(|[w, h]| (w, h)), FloatCurve::Srgb).map(|img| cineon_frame(img, &f)),
-                };
+                let img = footage_panel::frame_sized(&settings, &read, item, &f, t, size.map(|[w, h]| (w, h)));
                 let ci = img
                     .filter(|_| !job_cancel.load(Ordering::SeqCst))
                     .map(|img| egui::ColorImage::from_rgba_unmultiplied([img.width as usize, img.height as usize], &img.to_rgba8()));
