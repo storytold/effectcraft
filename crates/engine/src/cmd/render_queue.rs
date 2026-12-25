@@ -486,7 +486,13 @@ fn apply_output(om: &mut OutputModule, templates: &RenderTemplates, roi: Option<
         if om.format == OutputFormat::WebM && r != OPUS_RATE {
             return Err(bad(cmd, format!("WebM Opus requires sampleRate {OPUS_RATE} Hz")));
         }
-        om.audio_sample_rate = r.clamp(8_000, 192_000);
+        // WebM reports OPUS_RATE already; keep the saved PCM preference.
+        if om.format != OutputFormat::WebM {
+            om.audio_sample_rate = r.clamp(8_000, 192_000);
+        }
+    }
+    if p.get("opusApplication").is_some_and(|v| !v.is_null()) && om.format != OutputFormat::WebM {
+        return Err(bad(cmd, "opusApplication is for WebM Opus only."));
     }
     if let Some(value) = p.get("audioBitrate").filter(|v| !v.is_null()) {
         if om.format != OutputFormat::WebM {
@@ -618,17 +624,9 @@ fn item_json(s: &Session, it: &RenderQueueItem, index: usize) -> Value {
                 report_audio(om, module);
             }
         }
-        let extra: Vec<Value> = it
-            .extra_outputs
-            .iter()
-            .map(|om| {
-                let mut c = it.clone();
-                c.output = om.clone();
-                json!({"summary": om.summary(), "outputPath": s.resolve_output(&c)})
-            })
-            .collect();
+        let extra: Vec<Value> = it.extra_outputs.iter().map(|om| json!({"summary": om.summary(), "outputPath": s.resolve_module_output(it, om)})).collect();
         o.insert("outputModules".into(), json!(it.extra_outputs.len() + 1));
-        o.insert("extraOutputs".into(), json!(extra));
+        o.insert("extraOutputs".into(), Value::Array(extra));
         o.insert("postRenderAction".into(), json!(it.post_render.label()));
         o.insert("logLabel".into(), json!(it.log.label()));
         // Errors Only writes its log only when the render fails, so it is shown once it exists.
@@ -931,7 +929,9 @@ fn render(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|(_, i)| ids.contains(&i.id) || (queued.contains(&i.id) && matches!(i.status, RenderStatus::Failed(_))))
         .map(|(k, i)| item_json(s, i, k))
         .collect();
-    Ok(json!({"rendering": s.is_rendering(), "items": items}))
+    let mut reply = json!({"rendering": s.is_rendering()});
+    reply["items"] = Value::Array(items);
+    Ok(reply)
 }
 
 fn stop(s: &mut Session, _: &Value) -> Result<Value> {
@@ -951,7 +951,9 @@ fn poll_render_query(s: &mut Session) {
 fn list(s: &mut Session, _: &Value) -> Result<Value> {
     poll_render_query(s);
     let items: Vec<Value> = s.project.render_queue.iter().enumerate().map(|(k, i)| item_json(s, i, k)).collect();
-    Ok(json!({"items": items, "rendering": s.is_rendering(), "progress": s.render_progress()}))
+    let mut reply = json!({"rendering": s.is_rendering(), "progress": s.render_progress()});
+    reply["items"] = Value::Array(items);
+    Ok(reply)
 }
 
 fn progress(s: &mut Session, _: &Value) -> Result<Value> {
