@@ -175,11 +175,20 @@ fn protocol_round_trips() {
     }
 }
 
+fn check_project_payload(req: &WorkerRequest) {
+    let project = Project::from_json_transfer(&req.project).unwrap();
+    let saved = project.to_json();
+    assert!(req.project.len() < saved.len());
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&req.project).unwrap(), serde_json::from_str::<serde_json::Value>(&saved).unwrap());
+    assert_eq!(Project::from_json(&req.project).ok(), Project::from_json(&saved).ok());
+}
+
 /// An [`Offload`] that runs the job right away in a second session, through JSON (what a
 /// Web Worker does, minus the threads).
 struct Inline;
 impl Offload for Inline {
     fn start(&self, req: WorkerRequest, inbox: Arc<Inbox>) -> Result<(), String> {
+        check_project_payload(&req);
         let req: WorkerRequest = serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
         let mut w = Session { exporter: Some(Arc::new(crate::rq_tests::MockExporter { log: Default::default() })), ..Default::default() };
         let post: Post = Rc::new(move |r| inbox.push(serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap()));
@@ -195,6 +204,7 @@ fn render_runs_through_the_offload() {
         Session { exporter: Some(Arc::new(crate::rq_tests::MockExporter { log: Default::default() })), offload: Some(Arc::new(Inline)), ..Default::default() };
     s.execute("file.openDemoProject", serde_json::json!({})).unwrap();
     s.execute("renderQueue.add", serde_json::json!({"output": "/x.gif"})).unwrap();
+    Arc::make_mut(&mut s.project).items.values_mut().next().unwrap().name = "夜 \"cut\"".into();
     let ids = s.start_render(false).unwrap();
     // (the inline offload has replied already; replies are applied when polled)
     s.poll_render();
@@ -228,6 +238,7 @@ fn render_runs_through_the_offload_for_a_project_past_the_file_id_limit() {
 struct InlineWith(Arc<dyn effectcraft_render::FootageSource>);
 impl Offload for InlineWith {
     fn start(&self, req: WorkerRequest, inbox: Arc<Inbox>) -> Result<(), String> {
+        check_project_payload(&req);
         let req: WorkerRequest = serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
         let mut w = Session { footage: self.0.clone(), ..Default::default() };
         let post: Post = Rc::new(move |r| inbox.push(serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap()));

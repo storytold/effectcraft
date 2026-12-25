@@ -54,7 +54,7 @@ use crate::{Event, Session};
 #[serde(rename_all = "camelCase")]
 pub struct WorkerRequest {
     pub id: u64,
-    /// The project ([`Project::to_json`]).
+    /// The project ([`Project::to_json_compact`]).
     pub project: String,
     /// Footage files the job reads; the host ships their bytes before the request.
     pub files: Vec<String>,
@@ -776,7 +776,7 @@ impl Session {
                 Some(crate::roto::Started::of(&self.project, comp, l, uid, g))
             })
             .flatten();
-        let req = WorkerRequest { id, project: self.project.to_json(), files: footage_files(&self.project), job };
+        let req = WorkerRequest { id, project: self.project.to_json_compact(), files: footage_files(&self.project), job };
         off.start(req, inbox.clone())?;
         self.offloaded.push(OffloadedJob {
             id,
