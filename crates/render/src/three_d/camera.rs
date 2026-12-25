@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 
 use effectcraft_geom::{Mat4, Vec2, Vec3, vec2, vec3};
-use effectcraft_project::{AutoOrient, Comp, Layer, LayerId};
+use effectcraft_project::{AutoOrient, Comp, Layer, LayerId, Renderer};
 use effectcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 
@@ -25,8 +25,11 @@ pub struct Dof {
     pub focus: f64,
     /// Aperture diameter (pixels).
     pub aperture: f64,
-    /// Blur Level (1.0 = 100%).
-    pub blur_level: f64,
+    /// Blur Level in front of the plane in focus and behind it (1.0 = 100%).
+    pub blur_level: [f64; 2],
+    /// Focus Area Width as the circle of confusion it takes off (comp pixels).
+    #[serde(default)]
+    pub in_focus: f64,
     /// Iris Shape, Rotation, Roundness, Aspect Ratio and Diffraction Fringe.
     #[serde(default)]
     pub iris: super::bokeh::Iris,
@@ -42,7 +45,9 @@ impl Dof {
         if !z.is_finite() || z <= NEAR || !self.focus.is_finite() || self.focus <= 0.0 {
             return 0.0;
         }
-        self.aperture * (z - self.focus).abs() / z * self.blur_level
+        let coc = self.aperture * (z - self.focus).abs() / z;
+        let coc = (coc - self.in_focus).max(0.0);
+        coc * self.blur_level[usize::from(z > self.focus)]
     }
 }
 
@@ -395,10 +400,26 @@ pub fn layer_camera(ctx: &EvalCtx, cam: &Layer) -> CameraState {
         // A non-finite Focus Distance would make every blur radius non-finite; use the value the
         // property defaults to (the zoom plane) instead.
         let focus = ctx.f(cam, g, "focusDistance", zoom);
+        let focus = if focus.is_finite() { focus } else { zoom };
+        let mut aperture = ctx.f(cam, g, "aperture", default_aperture(w)).max(0.0);
+        let mut blur_level = [ctx.f(cam, g, "blurLevel", 100.0).max(0.0) / 100.0; 2];
+        let mut in_focus = 0.0;
+        if ctx.comp.renderer == Renderer::Advanced3D {
+            // Measured in After Effects 2027's Advanced 3D: the blur grows with Zoom / Focus
+            // Distance, and Focus Area Width takes off a fixed share of the comp's width whatever
+            // the depth, zoom and aperture. Neither option exists in Classic 3D.
+            if focus > 0.0 {
+                aperture *= zoom / focus;
+            }
+            let split = ctx.v2(cam, g, "splitBlurLevel", [100.0, 100.0]);
+            blur_level = [0, 1].map(|i| blur_level[i] * split[i].max(0.0) / 100.0);
+            in_focus = ctx.f(cam, g, "focusAreaWidth", 0.0).max(0.0) * w / 11520.0;
+        }
         Dof {
-            focus: if focus.is_finite() { focus } else { zoom },
-            aperture: ctx.f(cam, g, "aperture", default_aperture(w)).max(0.0),
-            blur_level: ctx.f(cam, g, "blurLevel", 100.0).max(0.0) / 100.0,
+            focus,
+            aperture,
+            blur_level,
+            in_focus,
             iris: super::bokeh::Iris {
                 sides: super::bokeh::Iris::sides_of_shape(ctx.e(cam, g, "irisShape")),
                 rotation: ctx.f(cam, g, "irisRotation", 0.0),

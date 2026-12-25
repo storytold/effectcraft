@@ -706,6 +706,8 @@ pub fn camera_options_for(ids: &mut Ids, zoom: f64, comp_w: f64) -> PropGroup {
         .with(ids.prop("focusDistance", "Focus Distance", Value::Scalar(zoom)).with_ui(ParamUi::Pixels))
         .with(ids.prop("aperture", "Aperture", Value::Scalar(25.3 * comp_w / 1920.0)).with_ui(ParamUi::Pixels))
         .with(ids.prop("blurLevel", "Blur Level", Value::Scalar(100.0)).with_ui(ParamUi::Percent))
+        .with(ids.prop("focusAreaWidth", "Focus Area Width", Value::Scalar(0.0)).with_ui(ParamUi::Pixels))
+        .with(ids.prop("splitBlurLevel", "Near, Far Blur Level", Value::Vec2([100.0, 100.0])).with_ui(ParamUi::Percent))
         .with(ids.prop("irisShape", "Iris Shape", Value::Enum(0)).with_ui(popup(&[
             "Fast Rectangle",
             "Triangle",

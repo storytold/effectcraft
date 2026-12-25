@@ -689,12 +689,39 @@ fn dof_blur_matches_across_render_resolutions() {
 /// `Dof::coc` treats a non-finite focus or depth as in focus.
 #[test]
 fn dof_coc_is_zero_for_non_finite_inputs() {
-    let d = |focus: f64| super::camera::Dof { focus, aperture: 50.0, blur_level: 1.0, iris: Default::default(), highlight: Default::default() };
+    let d =
+        |focus: f64| super::camera::Dof { focus, aperture: 50.0, blur_level: [1.0; 2], in_focus: 0.0, iris: Default::default(), highlight: Default::default() };
     for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         assert_eq!(d(bad).coc(500.0), 0.0, "focus {bad}");
         assert_eq!(d(400.0).coc(bad), 0.0, "depth {bad}");
     }
     assert!(d(400.0).coc(500.0) > 0.0);
+}
+
+/// Near, Far Blur Level, Focus Area Width and the Zoom / Focus Distance factor count in Advanced
+/// 3D only, measured in After Effects 2027.
+#[test]
+fn near_far_blur_and_focus_area_are_advanced_3d_options() {
+    use effectcraft_project::Renderer::{Advanced3D, Classic3D};
+    let coc = |renderer, z: f64| {
+        let (mut p, cid) = dof_scene(1000.0, (60, 60), 100.0);
+        let c = p.comp_mut(cid).unwrap();
+        c.renderer = renderer;
+        // 576 px of a 200 px wide comp take 10 px off.
+        for (id, v) in [("zoom", 2000.0), ("aperture", 200.0), ("focusAreaWidth", 576.0)] {
+            set(&mut c.layers[0], &format!("cameraOptions/{id}"), Value::Scalar(v));
+        }
+        set(&mut c.layers[0], "cameraOptions/splitBlurLevel", Value::Vec2([50.0, 200.0]));
+        let c = p.comp(cid).unwrap();
+        super::camera::layer_camera(&crate::EvalCtx::new(&p, cid, c, Tick::ZERO), &c.layers[0]).dof.unwrap().coc(z)
+    };
+    // Plain circles: 40 px at 1250 and 50 px at 800; Advanced 3D: (circle x 2 - 10) x level.
+    for (renderer, z, want) in
+        [(Classic3D, 1250.0, 40.0), (Classic3D, 800.0, 50.0), (Advanced3D, 1250.0, 140.0), (Advanced3D, 800.0, 45.0), (Advanced3D, 1001.0, 0.0)]
+    {
+        let got = coc(renderer, z);
+        assert!((got - want).abs() < 1e-9, "{renderer:?} at {z}: {got} for {want}");
+    }
 }
 
 /// Pixels among `pts` whose alpha is strictly between 0.05 and 0.95.
