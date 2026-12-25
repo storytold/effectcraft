@@ -894,6 +894,24 @@ impl Store {
         self.lock().list(FILES).into_iter().filter_map(|(k, n, m, p)| Some((key_path(&k)?.to_string(), n, m, p))).collect()
     }
 
+    /// Snapshot just the files needed to rebuild a Media Browser subtree. An
+    /// exact file can shadow a folder inferred from its descendants.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn browser_files(&self, path: &str) -> Vec<(String, usize, f64, bool)> {
+        if path.is_empty() {
+            return self.files();
+        }
+        let key = format!("{FILES}{path}");
+        let prefix = format!("{key}/");
+        let m = self.lock();
+        m.entries
+            .get_key_value(&key)
+            .into_iter()
+            .chain(m.under(&prefix))
+            .filter_map(|(k, e)| Some((key_path(k)?.to_owned(), e.data.len(), e.modified, e.persist)))
+            .collect()
+    }
+
     /// Stored (persisted) files by kind: `{projects, media, autoSaves}`, each `{count, bytes}`
     /// (the storage manager, `storage.info`).
     pub fn usage(&self) -> serde_json::Value {
@@ -1206,6 +1224,35 @@ mod tests {
                 })
                 .collect();
             assert_eq!(WebFiles(s.clone()).list(Path::new(raw)), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn browser_subtrees_match_full_listings_with_collisions_and_aliases() {
+        use effectcraft_engine::media_browser::VirtualTree;
+        let s = store();
+        for k in
+            ["files", "files/A", "files/A/clip.png", "files/AB/x", "files//a/b", "files/子/x.mov", "files/子/y.unknown", "files/子//z", "files/Folders/a/b"]
+        {
+            s.lock().load(k, Arc::from([1]), 2000.0);
+        }
+        s.put_file("/子/render.gif", Arc::from([1]), false);
+        let tree = |path| {
+            let mut t = VirtualTree::default();
+            t.add_dir("/root");
+            for (p, n, m, persisted) in s.browser_files(path) {
+                if persisted && !p.starts_with("/Folders") {
+                    t.add_file(&format!("/root{p}"), &p, n as u64, Some((m / 1000.0) as u64));
+                }
+            }
+            t
+        };
+        let full = tree("");
+        for path in ["/A", "/AB", "//a", "/子", "/missing", "/Folders"] {
+            let dir = format!("/root{path}");
+            for filter in [true, false] {
+                assert_eq!(tree(path).list(&dir, filter), full.list(&dir, filter));
+            }
         }
     }
 
