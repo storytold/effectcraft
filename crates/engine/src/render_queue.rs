@@ -1096,11 +1096,25 @@ impl Session {
         self.poll_render();
         let exporter = self.exporter.clone().ok_or("export is not available in this build")?;
         let RenderPlan { items, problems, refused, replacing } = self.render_plan(&exporter.formats(), allow_missing)?;
+        let unavailable = if items.is_empty() && refused.is_empty() {
+            problems.first().map(|(id, status)| {
+                let reason = match status {
+                    RenderStatus::Failed(error) => error.as_str(),
+                    other => other.label(),
+                };
+                format!("Render queue item {id}: {reason}")
+            })
+        } else {
+            None
+        };
         if !problems.is_empty() {
             self.edit_without_undo(|p| {
                 for (id, st) in problems {
                     if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == id) {
                         i.last_outputs.clear();
+                        i.started = None;
+                        i.render_time = None;
+                        i.last_timing = None;
                         i.status = st;
                     }
                 }
@@ -1117,7 +1131,7 @@ impl Session {
         }
         if items.is_empty() {
             return Err(match refused.as_slice() {
-                [] => "nothing is queued: add a composition (Composition ▸ Add to Render Queue) and tick Render".into(),
+                [] => unavailable.unwrap_or_else(|| "nothing is queued: add a composition (Composition ▸ Add to Render Queue) and tick Render".into()),
                 [only] => only.reason.clone(),
                 [first, ..] if refused.len() == replacing => {
                     format!("{} items would replace files the project reads; first: {}", refused.len(), first.reason)

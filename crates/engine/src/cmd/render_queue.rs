@@ -876,6 +876,11 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn preflight(s: &mut Session, p: &Value) -> Result<Value> {
     not_rendering(s).map_err(EngineError::Other)?;
+    // A finished but unpolled worker can still have queue and post-render edits.
+    // Leave those to the normal polling path, never apply edits from a dry run.
+    if s.render_job.is_some() {
+        return Err(EngineError::Other("Read renderQueue.progress to finish the previous render before checking the queue".into()));
+    }
     let allow_missing = match p.get("allowMissing") {
         None => false,
         Some(Value::Bool(allow)) => *allow,
@@ -883,10 +888,20 @@ fn preflight(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let exporter = s.exporter.as_ref().ok_or_else(|| EngineError::Other("export is not available in this build".into()))?;
     let plan = s.render_plan(&exporter.formats(), allow_missing).map_err(EngineError::Other)?;
-    let outputs: Vec<_> = plan.items.iter().flatten().map(|o| {
-        let frames = s.project.comp(o.item.comp).map(|c| o.item.settings.frame_count(c));
-        json!({"item": o.item.id, "module": o.module, "segment": o.segment, "path": o.path, "frames":frames, "sequence": o.item.output.format.is_sequence()})
-    }).collect();
+    let outputs: Vec<_> = plan
+        .items
+        .iter()
+        .flatten()
+        .map(|o| {
+            let comp = s.project.comp(o.item.comp);
+            let sequence = o.item.output.format.is_sequence();
+            json!({
+                "item": o.item.id, "module": o.module, "segment": o.segment, "path": o.path,
+                "sequence": sequence, "frames": comp.map(|c| o.item.settings.frame_count(c)),
+                "firstFrame": comp.filter(|_| sequence).map(|c| o.item.settings.first_frame(c)),
+            })
+        })
+        .collect();
     let problems: Vec<_> = plan.problems.iter().map(|(id, status)| json!({"item": id, "status": status, "statusLabel": status.label()})).collect();
     Ok(json!({"ready": !outputs.is_empty() && problems.is_empty(), "allowMissing": allow_missing, "outputs": outputs, "problems": problems}))
 }
@@ -910,14 +925,14 @@ fn render(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let queued: std::collections::HashSet<u64> = s.project.render_queue.iter().filter(|i| i.is_queued()).map(|i| i.id).collect();
     let ids = s.start_render_with(wait, allow_missing).map_err(EngineError::Other)?;
-    // Source refusals fail before the exporter starts. Report them just like encoding
-    // failures, so CLI/MCP callers do not mistake a partly refused queue for full success.
+    // Report every preflight refusal, including an unresolved output in a
+    // partly runnable queue. Otherwise clients can mistake it for full success.
     let items: Vec<Value> = s
         .project
         .render_queue
         .iter()
         .enumerate()
-        .filter(|(_, i)| ids.contains(&i.id) || (queued.contains(&i.id) && matches!(i.status, RenderStatus::Failed(_))))
+        .filter(|(_, i)| ids.contains(&i.id) || (queued.contains(&i.id) && matches!(i.status, RenderStatus::Failed(_) | RenderStatus::NeedsOutput)))
         .map(|(k, i)| item_json(s, i, k))
         .collect();
     Ok(json!({"rendering": s.is_rendering(), "items": items}))
