@@ -174,11 +174,17 @@ fn turbulent_displace(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
+/// The displacement parameter's supported range in buffer pixels, shared by the CPU and GPU.
+pub fn displacement_map_max_offset(value: f64, scale: f64) -> f64 {
+    let offset = value.clamp(-32000.0, 32000.0) * scale;
+    if offset.is_finite() && offset.abs() <= f32::MAX as f64 { offset } else { 0.0 }
+}
+
 fn displacement_map(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let hs = src_at(ctx.params.e("useForHorizontal"));
     let vs = src_at(ctx.params.e("useForVertical"));
-    let mh = ctx.params.f("maxHorizontal") * b.scale;
-    let mv = ctx.params.f("maxVertical") * b.scale;
+    let mh = displacement_map_max_offset(ctx.params.f("maxHorizontal"), b.scale);
+    let mv = displacement_map_max_offset(ctx.params.f("maxVertical"), b.scale);
     let wrap = ctx.params.b("wrapPixelsAround");
     if ctx.params.b("expandOutput") && !wrap && !ctx.adjustment {
         b.pad(mh.abs().max(mv.abs()).ceil() as u32);
@@ -225,16 +231,22 @@ fn displacement_map(ctx: &EffectCtx, mut b: Buf) -> Buf {
             return px;
         }
         let map_px = map.get(x as i64, y as i64);
-        let (c, a) = unpremul(map_px);
-        let rgb = if a > 0.0 { rgb3(map_px) } else { [0.0; 3] };
+        // Hue reads straight colour independently of coverage, even at very small positive alpha.
+        let a = map_px[3];
+        let c = if a > 0.0 { rgb3(map_px).map(|v| v / a) } else { [0.0; 3] };
+        let unit = |v: f32| if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
+        let (c, a) = (c.map(unit), unit(a));
         let d = |s: Src, m: f64| {
-            if s == Src::Off {
-                return 0.0;
-            }
-            // Keep the intensity gradient of a blurred transparent stroke (#5225). `pick` gets
-            // premultiplied colour here on purpose; only Hue and Saturation need straight colour.
-            let color = if matches!(s, Src::Hue | Src::Saturation) { c } else { rgb };
-            (pick(s, color, a) as f64 - 0.5) * 2.0 * m
+            let v = if s == Src::Luminance { crate::color_fx::luma_601(c) } else { pick(s, c, a) } as f64;
+            // After Effects 24.6.1: RGB, luma and lightness weight the signed offset by
+            // coverage. Saturation weights the channel first; hue, alpha and constants do not.
+            let signed = match s {
+                Src::Red | Src::Green | Src::Blue | Src::Luminance | Src::Lightness => (2.0 * v - 1.0) * a as f64,
+                Src::Saturation => 2.0 * v * a as f64 - 1.0,
+                Src::Off => 0.0,
+                _ => 2.0 * v - 1.0,
+            };
+            signed * m
         };
         let (dx, dy) = (d(hs, mh), d(vs, mv));
         if dx == 0.0 && dy == 0.0 {
@@ -1024,24 +1036,31 @@ mod tests {
     }
 
     #[test]
-    fn displacement_map_preserves_opaque_channel_offsets() {
-        let img = test_img(32, 32);
-        let out = run(
-            "ec.distort.displacementmap",
-            &[
-                ("useForHorizontal", Value::Enum(0)),
-                ("useForVertical", Value::Enum(1)),
-                ("maxHorizontal", num(4.0)),
-                ("maxVertical", num(4.0)),
-                ("expandOutput", Value::Bool(false)),
-            ],
-            img.clone(),
-        );
-        // The opaque map's red and green ramps reach 0.25, 0.5 and 0.75 at 8, 16 and 24.
-        // With a four-pixel maximum these sample two pixels back, in place and two ahead.
-        assert_eq!(out.img.get(8, 24), img.get(6, 26));
-        assert_eq!(out.img.get(16, 16), img.get(16, 16));
-        assert_eq!(out.img.get(24, 8), img.get(26, 6));
+    fn displacement_map_weights_self_map_channel_offsets_by_coverage() {
+        for alpha in [1.0, 0.5] {
+            let mut img = test_img(32, 32);
+            for pixel in &mut img.data {
+                for channel in pixel {
+                    *channel *= alpha;
+                }
+            }
+            let out = run(
+                "ec.distort.displacementmap",
+                &[
+                    ("useForHorizontal", Value::Enum(0)),
+                    ("useForVertical", Value::Enum(1)),
+                    ("maxHorizontal", num(4.0)),
+                    ("maxVertical", num(4.0)),
+                    ("expandOutput", Value::Bool(false)),
+                ],
+                img.clone(),
+            );
+            // The signed two-pixel offset of the opaque ramp is halved at 50% alpha.
+            let d = (2.0 * alpha) as i64;
+            assert_eq!(out.img.get(8, 24), img.get(8 - d, 24 + d));
+            assert_eq!(out.img.get(16, 16), img.get(16, 16));
+            assert_eq!(out.img.get(24, 8), img.get(24 + d, 8 - d));
+        }
     }
 
     #[test]
@@ -1061,6 +1080,28 @@ mod tests {
         // Full → +2 px horizontally: pixel x shows source x + 2; Off → no vertical displacement.
         let (a, b2) = (o.img.get(5, 5), img.get(7, 5));
         assert!((0..4).all(|i| (a[i] - b2[i]).abs() < 1e-5), "{a:?} vs {b2:?}");
+    }
+
+    #[test]
+    fn displacement_map_extreme_amount_wraps_within_supported_range() {
+        let img = test_img(32, 24);
+        let render = |amount| {
+            run(
+                "ec.distort.displacementmap",
+                &[
+                    ("useForHorizontal", Value::Enum(8)),
+                    ("useForVertical", Value::Enum(8)),
+                    ("maxHorizontal", num(amount)),
+                    ("maxVertical", num(f64::NAN)),
+                    ("wrapPixelsAround", Value::Bool(true)),
+                ],
+                img.clone(),
+            )
+            .img
+        };
+        assert_eq!(render(f64::INFINITY), render(32000.0));
+        assert_eq!(render(f64::NEG_INFINITY), render(-32000.0));
+        assert_eq!(render(f64::NAN), img);
     }
 
     #[test]
@@ -1361,6 +1402,99 @@ mod tests {
         // Expand Output grows the layer by the maximum displacement.
         let o = run("ec.distort.displacementmap", &[("maxHorizontal", num(6.0))], img.clone());
         assert_eq!((o.img.width, o.img.height), (32 + 12, 24 + 12));
+    }
+
+    #[test]
+    fn displacement_map_weights_signed_color_offsets_by_coverage() {
+        let img = test_img(32, 24);
+        let spec = crate::find("ec.distort.displacementmap").unwrap();
+        let mut params = Params { values: spec.params.iter().map(|p| (p.id.to_string(), p.default.clone())).collect() };
+        for (key, value) in
+            [("displacementMapLayer", Value::Layer(Some(7))), ("maxHorizontal", num(3.0)), ("maxVertical", num(3.0)), ("expandOutput", Value::Bool(false))]
+        {
+            params.values.insert(key.into(), value);
+        }
+        // After Effects 24.6.1: a 50%-alpha red map moves half as far as opaque red,
+        // and a transparent pixel or semi-transparent neutral gray has zero RGB offset.
+        let cases = [
+            ([1.0, 0.0, 0.0, 1.0], 3.0),
+            ([0.5, 0.0, 0.0, 0.5], 1.5),
+            ([0.25, 0.0, 0.0, 0.25], 0.75),
+            ([0.25, 0.25, 0.25, 0.5], 0.0),
+            ([0.0; 4], 0.0),
+            ([0.0, 0.0, 0.0, 1.0], -3.0),
+        ];
+        params.values.insert("useForHorizontal".into(), Value::Enum(0));
+        params.values.insert("useForVertical".into(), Value::Enum(0));
+        for behavior in 0..3 {
+            params.values.insert("displacementMapBehavior".into(), Value::Enum(behavior));
+            for (adjustment, source_mode) in [(false, 0), (false, 1), (false, 2), (true, 0), (true, 1), (true, 2)] {
+                params.values.insert("displacementMapLayerSource".into(), Value::Enum(source_mode));
+                for (map_pixel, offset) in cases {
+                    let host = FlatHost(map_pixel);
+                    let env = crate::EffectEnv { host: Some(&host), ..Default::default() };
+                    let ctx = EffectCtx { params: &params, time: 0.0, layer_size: [32.0, 24.0], seed: 1, adjustment, env };
+                    let actual = crate::apply(spec, &ctx, Buf { img: img.clone(), offset: [0.0; 2], scale: 1.0 });
+                    let expected = img.sample_bilinear(16.5 + offset, 12.5 + offset);
+                    let pixel = actual.img.get(16, 12);
+                    assert!(
+                        (0..4).all(|c| (expected[c] - pixel[c]).abs() < 1e-5),
+                        "behavior {behavior}, adjustment {adjustment}, source {source_mode}, map {map_pixel:?}: {pixel:?} vs {expected:?}"
+                    );
+                }
+            }
+        }
+
+        // The other channel choices have distinct alpha handling. These cases use the
+        // measured channel offsets, including the Rec. 601 primaries and clamped HDR red.
+        for (channel, pixel, offset) in [
+            (1, [0.0, 0.5, 0.0, 0.5], 1.5),
+            (2, [0.0, 0.0, 0.5, 0.5], 1.5),
+            (3, [0.25, 0.0, 0.0, 0.25], -1.5),
+            (3, [0.0; 4], -3.0),
+            (4, [0.5, 0.0, 0.0, 0.5], -0.603),
+            (4, [0.0, 0.5, 0.0, 0.5], 0.261),
+            (4, [0.0, 0.0, 0.5, 0.5], -1.158),
+            (4, [0.0; 4], 0.0),
+            (5, [0.0, 0.5, 0.0, 0.5], -1.0),
+            (5, [0.0, 1e-8, 0.0, 1e-8], -1.0),
+            (6, [0.5, 0.0, 0.0, 0.5], 0.0),
+            (6, [0.5, 0.5, 0.5, 0.5], 1.5),
+            (7, [0.5, 0.0, 0.0, 0.5], 0.0),
+            (7, [0.25, 0.0, 0.0, 0.25], -1.5),
+            (7, [0.0; 4], -3.0),
+            (8, [0.0; 4], 3.0),
+            (9, [0.0; 4], 0.0),
+            (10, [0.0; 4], 0.0),
+            (0, [2.0, 0.0, 0.0, 1.0], 3.0),
+            (0, [-2.0, 0.0, 0.0, 1.0], -3.0),
+            (4, [2.0, 0.0, 0.0, 1.0], -1.206),
+            (6, [2.0, 0.0, 0.0, 1.0], 0.0),
+        ] {
+            params.values.insert("useForHorizontal".into(), Value::Enum(channel));
+            params.values.insert("useForVertical".into(), Value::Enum(10));
+            let host = FlatHost(pixel);
+            let env = crate::EffectEnv { host: Some(&host), ..Default::default() };
+            let ctx = EffectCtx { params: &params, time: 0.0, layer_size: [32.0, 24.0], seed: 1, adjustment: true, env };
+            let actual = crate::apply(spec, &ctx, Buf { img: img.clone(), offset: [0.0; 2], scale: 1.0 });
+            let expected = img.sample_bilinear(16.5 + offset, 12.5);
+            let actual = actual.img.get(16, 12);
+            assert!((0..4).all(|c| (expected[c] - actual[c]).abs() < 1e-5), "channel {channel}, map {pixel:?}: {actual:?} vs {expected:?}");
+        }
+
+        // A missing Effects & Masks reference falls back to the coverage-weighted self map.
+        params.values.insert("displacementMapLayerSource".into(), Value::Enum(2));
+        params.values.insert("useForHorizontal".into(), Value::Enum(0));
+        params.values.insert("useForVertical".into(), Value::Enum(10));
+        let mut img = img;
+        for pixel in &mut img.data {
+            for channel in pixel {
+                *channel *= 0.5;
+            }
+        }
+        let ctx = EffectCtx { params: &params, time: 0.0, layer_size: [32.0, 24.0], seed: 1, adjustment: true, env: Default::default() };
+        let out = crate::apply(spec, &ctx, Buf { img: img.clone(), offset: [0.0; 2], scale: 1.0 });
+        assert_eq!(out.img.get(16, 12), img.get(16, 12));
     }
 
     #[test]
