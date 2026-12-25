@@ -2558,3 +2558,39 @@ fn script_key_summaries_preserve_comp_times_selection_and_coercion() {
     let times = &o.result[3];
     assert_eq!(o.result, json!([true, 2, times, times, [2], 1, 2, 2, 0]));
 }
+
+#[test]
+fn script_collection_queries_follow_mutations_and_report_bounds() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var p = app.project, items = p.items, f = items.addFolder("F");
+        var c = f.items.addComp("C", 100, 100, 1, 3, 25), layers = c.layers;
+        var before = [items.length, p.numItems, p.item("2") === c, f.item(1) === c, layers.length];
+        var a = layers.addNull(), b = layers.addNull();
+        var order = [c.numLayers, layers[1] === b, c.layer(2) === a, layers[0] === undefined];
+        var errors = [];
+        try { c.layer(1.5); } catch (e) { errors.push(e.message); }
+        b.remove();
+        try { c.layer(2); } catch (e) { errors.push(e.message); }
+        var live = [layers.length, layers[1] === a, layers[2] === undefined];
+        c.remove();
+        var deleted = false;
+        try { layers.length; } catch (e) { deleted = e.message.includes("deleted"); }
+        [before, order, errors, live, deleted, items.length === p.numItems, f.numItems]
+        "#,
+    );
+    assert_eq!(
+        o.result,
+        json!([
+            [2, 2, true, true, 0],
+            [2, true, true, true],
+            ["layer index 1.5 is out of range 1..2", "layer index 2 is out of range 1..1"],
+            [1, true, true],
+            true,
+            true,
+            0
+        ])
+    );
+}

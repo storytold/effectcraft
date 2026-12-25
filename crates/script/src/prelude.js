@@ -1469,8 +1469,11 @@ function LayerCollection(comp) {
 LayerCollection.prototype = {
   constructor: LayerCollection,
   __ids: function () { return __get("item", { id: this.__comp }).layers; },
-  get length() { return this.__ids().length; },
-  __at: function (i) { var ids = this.__ids(); return i >= 1 && i <= ids.length ? __layer(this.__comp, ids[i - 1]) : undefined; },
+  get length() { return __get("layers", { id: this.__comp }).count; },
+  __at: function (i) {
+    var r = __get("layers", { id: this.__comp, index: i });
+    return i >= 1 && i <= r.count ? __layer(this.__comp, r.id) : undefined;
+  },
   __new: function (r) { return __layer(this.__comp, r.layer); },
   __dur: function (layer, duration) {
     if (duration !== undefined && duration !== null) {
@@ -1548,8 +1551,15 @@ ItemCollection.prototype = {
     if (this.__folder === 0) return __get("project").items;
     return __get("item", { id: this.__folder }).children;
   },
-  get length() { return this.__ids().length; },
-  __at: function (i) { var ids = this.__ids(); return i >= 1 && i <= ids.length ? __item(ids[i - 1]) : undefined; },
+  get length() { return this.__folder === 0 ? __get("items").count : this.__ids().length; },
+  __at: function (i) {
+    if (this.__folder === 0) {
+      var r = __get("items", { index: i });
+      return i >= 1 && i <= r.count ? __item(r.id) : undefined;
+    }
+    var ids = this.__ids();
+    return i >= 1 && i <= ids.length ? __item(ids[i - 1]) : undefined;
+  },
   __place: function (id) {
     if (this.__folder) __call("project.move", { items: [id], folder: this.__folder });
     return __item(id);
@@ -1661,7 +1671,7 @@ CompItem.prototype.constructor = CompItem;
   P.__settings = function (o) { o.comp = this.__id; __call("comp.settings", o); };
   def("typeName", function () { return "Composition"; });
   def("layers", function () { return new LayerCollection(this.__id); });
-  def("numLayers", function () { return this.__info().layers.length; });
+  def("numLayers", function () { return __get("layers", { id: this.__id }).count; });
   def("selectedLayers", function () { var c = this.__id; return this.__info().selectedLayers.map(function (l) { return __layer(c, l); }); });
   def("selectedProperties", function () {
     var c = this.__id, out = [];
@@ -1708,15 +1718,16 @@ CompItem.prototype.constructor = CompItem;
   def("markerProperty", function () { return new MarkerProperty(this.__id, null); });
   def("hasVideo", function () { return true; });
   P.layer = function (a, b) {
-    var ids = this.__info().layers;
     if (typeof a === "number") {
+      var r = __get("layers", { id: this.__id, index: a });
       if (b !== undefined) {
         // layer(otherLayer, relIndex)
         throw __err("layer(index, relIndex) is not supported");
       }
-      if (a < 1 || a > ids.length || Math.floor(a) !== a) throw __err("layer index " + a + " is out of range 1.." + ids.length);
-      return __layer(this.__id, ids[a - 1]);
+      if (a < 1 || a > r.count || Math.floor(a) !== a) throw __err("layer index " + a + " is out of range 1.." + r.count);
+      return __layer(this.__id, r.id);
     }
+    var ids = this.__info().layers;
     if (a?.__id !== undefined && typeof b === "number") {
       var j = a.index + b;
       return j >= 1 && j <= ids.length ? __layer(this.__id, ids[j - 1]) : null;
@@ -1998,7 +2009,7 @@ Project.prototype = {
   constructor: Project,
   __info: function () { return __get("project"); },
   get items() { return new ItemCollection(0); },
-  get numItems() { return this.__info().items.length; },
+  get numItems() { return __get("items").count; },
   get rootFolder() { return __item(0); },
   get activeItem() { return __item(this.__info().active); },
   get selection() { return this.__info().selection.map(__item); },

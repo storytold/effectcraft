@@ -38,6 +38,17 @@ fn layer_of<'a>(s: &'a Session, a: &J) -> Result<(ItemId, &'a Comp, &'a Layer), 
 pub fn query(s: &mut Session, kind: &str, a: &J) -> R {
     match kind {
         "project" => Ok(project(s)),
+        "items" => {
+            let items = &s.project.items;
+            let id = collection_index(a, items.len()).and_then(|i| items.keys().nth(i)).map(|id| id.0);
+            Ok(json!({"count": items.len(), "id": id}))
+        }
+        "layers" => {
+            let id = ItemId(u(a, "id").ok_or("missing id")?);
+            let c = s.project.comp(id).ok_or("the item no longer exists (it was deleted)")?;
+            let id = collection_index(a, c.layers.len()).map(|i| c.layers[i].id.0);
+            Ok(json!({"count": c.layers.len(), "id": id}))
+        }
         "item" => item(s, a),
         "layer" => layer(s, a),
         "node" => node(s, a),
@@ -64,6 +75,11 @@ pub fn query(s: &mut Session, kind: &str, a: &J) -> R {
         )),
         _ => Err(format!("unknown query `{kind}`")),
     }
+}
+
+// Script collections are one-based. A missing index asks only for the count.
+fn collection_index(a: &J, len: usize) -> Option<usize> {
+    usize::try_from(u(a, "index")?).ok()?.checked_sub(1).filter(|&i| i < len)
 }
 
 fn project(s: &Session) -> J {
