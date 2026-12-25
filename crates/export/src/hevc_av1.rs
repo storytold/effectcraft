@@ -20,6 +20,9 @@ pub(crate) fn rgba_to_yuv420_bits(rgba: &[u8], w: usize, h: usize, bits: u8, y: 
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     let scale = (1u32 << (bits - 8)) as f32;
     let (lo, hi) = (scale, 254.0 * scale + (scale - 1.0));
+    // Limited-range 8/10-bit codes are positive and well below 1024.
+    // Add half after scaling, then truncate with the existing range limits.
+    let code = |v: f32| (v * scale + 0.5).clamp(lo, hi) as u16;
     y.resize(w * h, 0);
     u.resize(cw * ch, 0);
     v.resize(cw * ch, 0);
@@ -31,7 +34,7 @@ pub(crate) fn rgba_to_yuv420_bits(rgba: &[u8], w: usize, h: usize, bits: u8, y: 
             for x in 0..w {
                 let (r, g, b) = (src[x * 4] as f32 / 255.0, src[x * 4 + 1] as f32 / 255.0, src[x * 4 + 2] as f32 / 255.0);
                 let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                yr[dy * w + x] = ((16.0 + 219.0 * l) * scale).round().clamp(lo, hi) as u16;
+                yr[dy * w + x] = code(16.0 + 219.0 * l);
                 let a = &mut acc[x / 2];
                 a.0 += (b - l) / 1.8556;
                 a.1 += (r - l) / 1.5748;
@@ -39,8 +42,8 @@ pub(crate) fn rgba_to_yuv420_bits(rgba: &[u8], w: usize, h: usize, bits: u8, y: 
             }
         }
         for (cx, a) in acc.iter().enumerate() {
-            ur[cx] = ((128.0 + 224.0 * a.0 / a.2) * scale).round().clamp(lo, hi) as u16;
-            vr[cx] = ((128.0 + 224.0 * a.1 / a.2) * scale).round().clamp(lo, hi) as u16;
+            ur[cx] = code(128.0 + 224.0 * a.0 / a.2);
+            vr[cx] = code(128.0 + 224.0 * a.1 / a.2);
         }
     });
 }
@@ -170,6 +173,16 @@ impl VideoEncoder for Av1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ten_bit_half_codes_round_after_scaling() {
+        let (mut y, mut u, mut v) = (vec![], vec![], vec![]);
+        for (rgb, channel, half) in [([232, 74, 1], 0, 415.5f32), ([61, 45, 0], 1, 426.5), ([83, 19, 0], 2, 627.5)] {
+            let [r, g, b] = rgb;
+            rgba_to_yuv420_bits(&[r, g, b, 255], 1, 1, 10, &mut y, &mut u, &mut v);
+            assert_eq!([y[0], u[0], v[0]][channel], half.round() as u16);
+        }
+    }
 
     #[test]
     fn ten_bit_planes_scale_eight_bit_ones() {
