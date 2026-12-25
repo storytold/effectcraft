@@ -264,7 +264,7 @@ impl<'a> Renderer<'a> {
             return None;
         }
         let sh = self.shutter(ctx);
-        if sh.angle <= 0.0 {
+        if sh.angle <= 0.0 || (self.independent_2d(ctx, layer) && cache::static_content(layer)) {
             return None;
         }
         let n = if self.opts.draft { 4 } else { (sh.samples as usize).clamp(2, 64) };
