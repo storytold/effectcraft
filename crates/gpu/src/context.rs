@@ -2589,7 +2589,7 @@ fn bulk_upload_eviction_matches_repeated_scans_including_ties() {
         let mut bytes = total;
         let mut victims = vec![];
         while bytes > budget {
-            let &key = expected.keys().min_by_key(|k| expected[k].0).unwrap();
+            let &key = expected.keys().min_by_key(|k| expected[*k].0).unwrap();
             bytes -= expected.remove(&key).unwrap().1;
             victims.push(key);
         }
