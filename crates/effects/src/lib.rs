@@ -767,7 +767,10 @@ impl EffectCtx<'_> {
         self.layer_param_selection(id, masks_and_effects).and_then(|(lid, mode)| self.env.host?.layer_within(lid, mode, within))
     }
 
-    fn layer_param_selection(&self, id: &str, masks_and_effects: bool) -> Option<(u64, u32)> {
+    /// The layer chosen in layer parameter `id` and the source it is read with (`mode` as in
+    /// [`EffectHost::layer_within`]), `None` when no layer is chosen. Parameters with the same
+    /// selection read the same pixels, so an effect with several can read each selection once.
+    pub fn layer_param_selection(&self, id: &str, masks_and_effects: bool) -> Option<(u64, u32)> {
         let lid = self.params.get(id)?.as_layer()?;
         let mode = self.params.get(&layer_source_id(id)).map(Value::as_enum).unwrap_or(if masks_and_effects { 2 } else { 0 });
         Some((lid, mode.min(2)))
