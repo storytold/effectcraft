@@ -280,29 +280,32 @@ fn levels_ic(ctx: &EffectCtx, mut b: Buf) -> Buf {
 
 const BINS: usize = 1024;
 
-/// Alpha-weighted histograms of straight R, G, B and luminance.
-fn histograms(img: &Image) -> [Vec<f64>; 4] {
+/// Alpha-weighted histograms of luminance alone (N = 1) or straight R, G, B and
+/// luminance (N = 4). Both paths bin and reduce luminance in the same order.
+fn histograms<const N: usize>(img: &Image) -> [Vec<f64>; N] {
     img.data
         .par_chunks(4096)
         .map(|chunk| {
-            let mut h: [Vec<f64>; 4] = std::array::from_fn(|_| vec![0.0; BINS]);
+            let mut h: [Vec<f64>; N] = std::array::from_fn(|_| vec![0.0; BINS]);
             for &px in chunk {
                 let (c, a) = unpremul(px);
                 if a <= 1e-4 {
                     continue;
                 }
                 let bin = |v: f32| ((v.clamp(0.0, 1.0) * (BINS - 1) as f32).round() as usize).min(BINS - 1);
-                for k in 0..3 {
-                    h[k][bin(c[k])] += a as f64;
+                if N == 4 {
+                    for k in 0..3 {
+                        h[k][bin(c[k])] += a as f64;
+                    }
                 }
-                h[3][bin(luminance(c[0], c[1], c[2]))] += a as f64;
+                h[N - 1][bin(luminance(c[0], c[1], c[2]))] += a as f64;
             }
             h
         })
         .reduce(
             || std::array::from_fn(|_| vec![0.0; BINS]),
             |mut a, b| {
-                for k in 0..4 {
+                for k in 0..N {
                     for i in 0..BINS {
                         a[k][i] += b[k][i];
                     }
@@ -353,22 +356,22 @@ fn hist_mean(h: &[f64]) -> f64 {
 /// The histograms the automatic corrections analyse: the current frame's, or with Temporal
 /// Smoothing (seconds) the sum over the frames within that range on either side. Scene Detect
 /// stops at a frame whose brightness jumps (a cut).
-fn smoothed_histograms(ctx: &EffectCtx, img: &Image) -> [Vec<f64>; 4] {
-    let mut h = histograms(img);
+fn smoothed_histograms<const N: usize>(ctx: &EffectCtx, img: &Image) -> [Vec<f64>; N] {
+    let mut h = histograms::<N>(img);
     let secs = ctx.params.f("temporalSmoothing");
     let Some(host) = ctx.env.host.filter(|_| secs > 0.0) else { return h };
     let fps = ctx.fps();
     let n = (secs * fps).round().clamp(0.0, 240.0) as i64;
     let scene = ctx.params.b("sceneDetect");
-    let m0 = hist_mean(&h[3]);
+    let m0 = hist_mean(&h[N - 1]);
     for dir in [-1i64, 1] {
         for k in 1..=n {
             let Some(nb) = host.self_at(ctx.time + (dir * k) as f64 / fps, ctx.env.effect_index) else { break };
-            let hn = histograms(&nb.img);
-            if scene && (hist_mean(&hn[3]) - m0).abs() > 0.15 {
+            let hn = histograms::<N>(&nb.img);
+            if scene && (hist_mean(&hn[N - 1]) - m0).abs() > 0.15 {
                 break;
             }
-            for c in 0..4 {
+            for c in 0..N {
                 for i in 0..BINS {
                     h[c][i] += hn[c][i];
                 }
@@ -398,7 +401,7 @@ fn auto_correct(ctx: &EffectCtx, mut b: Buf, kind: u32) -> Buf {
 pub fn auto_correct_settings(ctx: &EffectCtx, img: &Image, kind: u32) -> ([(f32, f32); 3], [f32; 3]) {
     let black = ctx.params.f("blackClip").clamp(0.0, 49.0) / 100.0;
     let white = ctx.params.f("whiteClip").clamp(0.0, 49.0) / 100.0;
-    let h = smoothed_histograms(ctx, img);
+    let h = smoothed_histograms::<4>(ctx, img);
     let ranges: [(f32, f32); 3] = if kind == 1 {
         let mut combined = vec![0.0; BINS];
         for k in 0..3 {
@@ -461,9 +464,11 @@ fn cdf(h: &[f64]) -> Vec<f32> {
 /// Equalize's lookup tables (`BINS` entries each) for `img`: the R, G and B cumulative
 /// histograms (Style RGB), the luminance one (Brightness) or the combined one (Photoshop Style).
 pub fn equalize_tables(img: &Image, style: u32) -> Vec<Vec<f32>> {
-    let h = histograms(img);
+    if style == 1 {
+        return vec![cdf(&histograms::<1>(img)[0])];
+    }
+    let h = histograms::<4>(img);
     match style {
-        1 => vec![cdf(&h[3])],
         2 => {
             let mut combined = vec![0.0; BINS];
             for k in 0..3 {
@@ -515,7 +520,7 @@ pub fn shadow_highlight_amounts(ctx: &EffectCtx, img: &Image) -> (f32, f32) {
         return manual_shadow_highlight_amounts(ctx);
     }
     // Temporal Smoothing / Scene Detect average the analysis over neighbouring frames.
-    let mean = if ctx.params.f("temporalSmoothing") > 0.0 { hist_mean(&smoothed_histograms(ctx, img)[3]) } else { hist_mean(&histograms(img)[3]) } as f32;
+    let mean = hist_mean(&smoothed_histograms::<1>(ctx, img)[0]) as f32;
     let s_amt = ((0.6 - mean) * 1.5).clamp(0.0, 1.0) * 0.8 + 0.1;
     let h_amt = ((mean - 0.6) * 1.5).clamp(0.0, 1.0) * 0.8;
     (s_amt, h_amt)
@@ -524,7 +529,7 @@ pub fn shadow_highlight_amounts(ctx: &EffectCtx, img: &Image) -> (f32, f32) {
 /// The luminance values clipping `black` / `white` fractions of `img`'s alpha-weighted
 /// luminance histogram (Shadow/Highlight's Black / White Clip).
 pub fn luma_clip_points(img: &Image, black: f64, white: f64) -> (f32, f32) {
-    clip_points(&histograms(img)[3], black, white)
+    clip_points(&histograms::<1>(img)[0], black, white)
 }
 
 fn shadow_highlight(ctx: &EffectCtx, mut b: Buf) -> Buf {
