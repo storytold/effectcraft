@@ -408,6 +408,19 @@ fn a_write_after_a_regex_in_a_generator_or_an_async_function_is_the_expressions_
     assert_close!(f.num("async function f(){ `${false ? await /}/ : (length = 5)}`; }\nf();\nlength === 5 ? 1 : 0", 0.0), 1.0);
 }
 
+#[test]
+fn static_and_async_generator_methods_work() {
+    let f = fx();
+    for (code, want) in [
+        ("class C { static *g() { yield 7 } } C.g().next().value", 7.0),
+        ("class C { static *[Symbol.iterator]() { yield 3; yield 4 } } [...C][1] * 2", 8.0),
+        ("class C { static async *g() { yield 7 } } C.g().next() instanceof Promise ? 1 : 0", 1.0),
+        ("var o = { a: 1, async *g() { yield 7 } }; typeof o.g().next == 'function' ? 1 : 0", 1.0),
+    ] {
+        assert_eq!(f.ev(f.a, ROT, code, 0.0).unwrap().as_f64(), want, "{code}");
+    }
+}
+
 /// An object's key named `class` or `function` declares nothing: a regex after the next block is
 /// still a regex, and the array sum after the template is elementwise.
 #[test]
