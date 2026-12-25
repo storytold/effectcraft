@@ -873,7 +873,7 @@ impl<'a> Cx<'a> {
                     (a, lost)
                 } else {
                     let (b, lost_b) = self.render_at(second, on).await;
-                    (interleave(&a, &b, upper_first), lost || lost_b)
+                    (interleave(a, &b, upper_first), lost || lost_b)
                 }
             }
         };
@@ -1221,8 +1221,8 @@ pub(crate) fn describe_choice(c: &Choice) -> String {
 }
 
 /// Weave two fields: the dominant field's lines (even lines when `upper_first`) from `first`.
-pub(crate) fn interleave(first: &Image, second: &Image, upper_first: bool) -> Image {
-    let mut out = first.clone();
+pub(crate) fn interleave(first: Image, second: &Image, upper_first: bool) -> Image {
+    let mut out = first;
     let w = out.width as usize;
     for y in 0..out.height as usize {
         let from_first = (y % 2 == 0) == upper_first;
@@ -1300,6 +1300,27 @@ mod tests {
     use super::*;
     use rayon::prelude::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn weave_reuses_the_first_field_and_keeps_rows_the_second_cannot_supply() {
+        for upper_first in [true, false] {
+            for (w, h) in [(2, 5), (2, 3), (1, 5)] {
+                let first = Image::filled(2, 5, [1.0; 4]);
+                let storage = first.data.as_ptr();
+                let mut second = Image::new(w, h);
+                for (i, p) in second.data.iter_mut().enumerate() {
+                    *p = [i as f32 + 2.0; 4];
+                }
+                let out = interleave(first, &second, upper_first);
+                assert_eq!(out.data.as_ptr(), storage);
+                for (i, p) in out.data.iter().enumerate() {
+                    let y = i / 2;
+                    let replace = (y % 2 == 1) == upper_first && w == 2 && y < h as usize;
+                    assert_eq!(*p, if replace { second.data[i] } else { [1.0; 4] });
+                }
+            }
+        }
+    }
 
     fn overridden(vars: &[&str]) -> bool {
         let Some(var) = vars.iter().find(|v| std::env::var_os(v).is_some()) else { return false };

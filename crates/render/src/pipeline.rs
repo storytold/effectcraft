@@ -644,6 +644,11 @@ impl<'a> Renderer<'a> {
         // a whole number maps the unit vectors to lengths a hair over 1, which must stay 1 (#390:
         // rounded up to 2^¼, unscaled text was drawn larger and resampled, softer).
         let mut k = 2f64.powf((k.log2() * 4.0 - 1e-6).ceil() / 4.0).clamp(1.0 / 16.0, 64.0);
+        // The area cap below is at least one. Avoid constructing glyph
+        // paths before a cache lookup when measuring has no side effects.
+        if k <= 1.0 && matches!(layer.source, LayerSource::Text) && text::plain_bundled_text(ctx, layer) {
+            return s * k;
+        }
         // Keep the buffer within about 16 million pixels (of the part the output shows, when
         // only that is rasterised: see `raster_clip`).
         if let Some(b) = content_bounds(ctx, layer) {
