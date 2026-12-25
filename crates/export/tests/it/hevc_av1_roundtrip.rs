@@ -79,7 +79,14 @@ fn cancelling_during_repeated_hevc_gops_discards_the_movie() {
             if pr.done < 4 {
                 true
             } else {
-                assert!(path.exists(), "cancel must happen after the movie file is created");
+                // A new movie is staged privately until it is complete, so the partial
+                // file lives in the output folder's cleanup directory, not at its name.
+                let staged = std::fs::read_dir(path.parent().unwrap())
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .filter(|e| e.file_name().to_string_lossy().starts_with(".effectcraft-cleanup-"))
+                    .any(|dir| std::fs::read_dir(dir.path()).is_ok_and(|mut files| files.next().is_some()));
+                assert!(staged, "cancel must happen after the movie file is created");
                 false
             }
         })

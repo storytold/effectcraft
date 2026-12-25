@@ -1643,6 +1643,36 @@ fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 
+/// One output module segment of the most recent queue run. The frame
+/// count records progress callbacks, not proof that files were published.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OutputOutcome {
+    /// One-based positions in the render snapshot.
+    pub module: usize,
+    pub segment: usize,
+    /// Resolved destination (number pattern for an image sequence).
+    pub path: String,
+    /// Sequence frame number at offset zero, absent for other formats.
+    pub first_frame: Option<i64>,
+    pub frames_total: u64,
+    pub frames_done: u64,
+    pub state: OutputState,
+    pub seconds: f64,
+    /// Reported by the exporter on success, including the first file of a sequence.
+    pub file: Option<String>,
+    pub bytes: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum OutputState {
+    Rendering,
+    Paused,
+    Done,
+    Failed(String),
+    UserStopped,
+    NotRun,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RenderQueueItem {
     /// Stable id (unique within the queue).
@@ -1669,6 +1699,9 @@ pub struct RenderQueueItem {
     /// export; the item's own Render Time covers all of its Output Modules.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_timing: Option<RenderTiming>,
+    /// Outcomes in dispatch order. Never use these as permission to skip files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_outputs: Vec<OutputOutcome>,
     /// Further Output Modules (Composition ▸ Add Output Module): the same frames are encoded
     /// once per module.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1873,6 +1906,7 @@ impl RenderQueueItem {
             render_time: None,
             last_output: None,
             last_timing: None,
+            last_outputs: Vec::new(),
             extra_outputs: vec![],
             post_render: PostRenderAction::None,
             log: RenderLog::ErrorsOnly,

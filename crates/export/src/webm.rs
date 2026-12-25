@@ -2,7 +2,7 @@
 //!
 //! The WebM container is written from the Matroska / WebM specifications (IETF RFC 8794 EBML,
 //! the Matroska element registry and the WebM container guidelines): EBML header, Segment
-//! (size patched at the end), Info, Tracks and one Cluster per render batch. Video frames are
+//! (size patched at the end), Info, Tracks and one Cluster per group of frames. Video frames are
 //! SimpleBlocks; with alpha (Channels: RGB + Alpha) each frame is a BlockGroup whose
 //! BlockAdditional (BlockAddID 1) carries a second VP9 frame coding the alpha channel as luma,
 //! with `AlphaMode` 1 on the track, as WebM defines. VP9 comes from `craft_video::vp9` (key
@@ -24,7 +24,7 @@ use web_time::Instant;
 
 use crate::encode::{Codes, mix, output_codes, pcm_bytes};
 use crate::pipeline::{Beside, Stage};
-use crate::{Cx, ExportError, Report, Result, State, batch_size, io, wants_audio};
+use crate::{Cx, ExportError, Report, Result, State, io, wants_audio};
 
 // Element ids (with their length markers).
 pub(crate) const EBML: u32 = 0x1A45_DFA3;
@@ -330,54 +330,59 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         audio.until(job, until, finish, |ms, data| frames.push(Frame { ms, track: 2, key: true, prev_ms: None, data, alpha: None }))
     };
 
-    let batch = batch_size();
+    let window = crate::admission::admit(job, comp, st.total);
+    let mut frames = Vec::new();
     let channels = if alpha { Channels::Rgba } else { colour_channels };
     let render = |ks| job.frames(comp, ks, |_, img| job.pixels(&img, comp, channels, w, h));
     let beside = Beside::shared();
     let mut i = 0;
-    let mut end = batch.min(total);
+    let mut end = window.movie_end(0, total);
     let mut pixels = render((i..end).collect()).await;
     while i < total {
         // Keep the inter-frame encoder in order while rendering one batch ahead.
-        let next_end = end.saturating_add(batch).min(total);
+        // Under pressure keep VP9 scratch on the calling thread: no colour/alpha join.
+        let next_end = window.movie_end(end, total);
+        let limited = window.limited();
         let encode = || {
             let mut frames: Vec<Frame> = Vec::with_capacity(pixels.len());
             let t = Instant::now();
             for (j, px) in pixels.into_iter().enumerate() {
-                let (color, a) = rayon::join(
-                    || {
-                        let (y, u, vv) = craft_video::vp9::rgba_to_yuv420(&px, w, h, false);
-                        color_enc.encode_frame(&y, &u, &vv, false)
-                    },
-                    || {
-                        alpha_enc.as_mut().map(|ea| {
-                            let (y, u, vv) = craft_video::vp9::alpha_to_yuv420(&px, w, h);
-                            ea.encode_frame(&y, &u, &vv, false).data
-                        })
-                    },
-                );
+                let mut encode_color = || {
+                    let (y, u, vv) = craft_video::vp9::rgba_to_yuv420(&px, w, h, false);
+                    color_enc.encode_frame(&y, &u, &vv, false)
+                };
+                let mut encode_alpha = || {
+                    alpha_enc.as_mut().map(|ea| {
+                        let (y, u, vv) = craft_video::vp9::alpha_to_yuv420(&px, w, h);
+                        ea.encode_frame(&y, &u, &vv, false).data
+                    })
+                };
+                let (color, a) = if limited { (encode_color(), encode_alpha()) } else { rayon::join(encode_color, encode_alpha) };
                 let k = i + j as u64;
                 frames.push(Frame { ms: frame_ms(k), track: 1, key: color.key, prev_ms: (k > 0).then(|| frame_ms(k - 1)), data: color.data, alpha: a });
             }
             job.add_time(Stage::Encode, t);
             frames
         };
-        let (mut frames, next) = job.beside(beside, render((end..next_end).collect()), encode).await?;
-        let t_end = if end >= total { span_end } else { job.settings.frame_time(comp, end) };
-        job.timed_if(with_audio, Stage::Audio, || audio_until(t_end, &mut frames, end >= total))?;
-        job.timed(Stage::Write, || -> Result<()> {
-            let c = cluster(&mut frames);
-            file.write_all(&c).map_err(io)?;
-            seg_len += c.len() as u64;
-            Ok(())
-        })?;
+        let (encoded, next) = job.beside(beside, render((end..next_end).collect()), encode).await?;
+        frames.extend(encoded);
+        if window.ends_group(end, total) {
+            let t_end = if end >= total { span_end } else { job.settings.frame_time(comp, end) };
+            job.timed_if(with_audio, Stage::Audio, || audio_until(t_end, &mut frames, end >= total))?;
+            job.timed(Stage::Write, || -> Result<()> {
+                let c = cluster(&mut frames);
+                file.write_all(&c).map_err(io)?;
+                seg_len += c.len() as u64;
+                Ok(())
+            })?;
+            frames.clear();
+        }
         st.advance(end - i)?;
         pixels = next;
         i = end;
         end = next_end;
     }
     if total == 0 {
-        let mut frames = vec![];
         job.timed_if(with_audio, Stage::Audio, || audio_until(span_end, &mut frames, true))?;
         if !frames.is_empty() {
             job.timed(Stage::Write, || -> Result<()> {
