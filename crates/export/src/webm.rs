@@ -359,6 +359,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
                     let bytes = color.data.capacity() + a.as_ref().map_or(0, Vec::capacity);
                     Ok((Frame { ms: frame_ms(k), track: 1, key: color.key, prev_ms: (k > 0).then(|| frame_ms(k - 1)), data: color.data, alpha: a }, bytes))
                 },
+                |n| st.advance(n),
             )
             .await?;
         let t_end = if end >= total { span_end } else { job.settings.frame_time(comp, end) };
@@ -369,7 +370,6 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
             seg_len += c.len() as u64;
             Ok(())
         })?;
-        st.advance(end - i)?;
         i = end;
     }
     if total == 0 {

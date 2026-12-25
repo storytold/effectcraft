@@ -416,7 +416,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let rgba = |_, img: effectcraft_raster::Image| job.pixels(&img, comp, channels, w, h);
     let cq = |enc: &mut Box<dyn VideoEncoder>, px: &[u8], k| encode_gop_frame(enc.as_mut(), px, k);
     let (pending, mut ready) = if gops.parallel() {
-        let packets = gops.batch(job, comp, 0..first_end, rgba, cq).await?;
+        let packets = gops.batch(job, comp, 0..first_end, rgba, cq, |n| st.advance(n)).await?;
         (packets.into_iter().flatten().collect(), Vec::new())
     } else {
         let venc = gops.first();
@@ -431,9 +431,10 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
                 Ok(pending)
             })
             .await?;
-        (pending?, ready)
+        let pending = pending?;
+        st.advance(first_end)?;
+        (pending, ready)
     };
-    st.advance(first_end)?;
 
     let path = job.place(job.path, 1);
     let mut file = job.timed(Stage::Write, || job.create(&path))?;
@@ -541,7 +542,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     while i < total {
         let end = (i + batch).min(total);
         if gops.parallel() {
-            let packets = gops.batch(job, comp, i..end, rgba, cq).await?;
+            let packets = gops.batch(job, comp, i..end, rgba, cq, |n| st.advance(n)).await?;
             for ps in packets {
                 job.timed(Stage::Write, || write_video(&mut mux, ps))?;
             }
@@ -561,8 +562,8 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
                 .await?;
             done?;
             ready = next;
+            st.advance(end - i)?;
         }
-        st.advance(end - i)?;
         i = end;
     }
     let tail = job.timed(Stage::Encode, || gops.first().flush())?;

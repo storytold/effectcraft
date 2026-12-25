@@ -81,7 +81,8 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
         let end = (i + batch).min(total);
         // RGB, or the alpha matte alone (Channels: Alpha); AV1 in WebM carries no alpha track.
         let channels = if job.output.channels == Channels::Alpha { Channels::Alpha } else { Channels::Rgb };
-        let packets = gops.batch(job, comp, i..end, |_, img| job.pixels(&img, comp, channels, w, h), |enc, px, k| encode_gop_frame(enc, px, k)).await?;
+        let render = |_, img| job.pixels(&img, comp, channels, w, h);
+        let packets = gops.batch(job, comp, i..end, render, |enc, px, k| encode_gop_frame(enc, px, k), |n| st.advance(n)).await?;
         for (k, ps) in (i..end).zip(packets) {
             for p in ps {
                 blocks.push(Block { ms: frame_ms(k), track: 1, key: p.key, data: p.data });
@@ -90,7 +91,6 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
         let t_end = if end >= total { span_end } else { job.settings.frame_time(comp, end) };
         job.timed_if(with_audio, Stage::Audio, || audio_until(t_end, &mut blocks, end >= total))?;
         job.timed(Stage::Write, || flush_blocks(&mut blocks, &mut file, &mut seg_len))?;
-        st.advance(end - i)?;
         i = end;
     }
     if total == 0 {

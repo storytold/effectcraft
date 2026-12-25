@@ -24,7 +24,8 @@
 //!
 //! Frames are rendered in parallel batches (rayon; one batch ≈ one frame per core) and handed to
 //! the muxer in order. They share the job's layer cache, as viewer frames share the viewer's:
-//! static and transform-only layers render once per job. Progress is reported after each batch through a callback that can cancel
+//! static and transform-only layers render once per job. Progress is reported after each batch (and, while closed GOPs
+//! encode in parallel, after each pass over them, counting the frames encoded) through a callback that can cancel
 //! the job by returning `false`. Codecs and the MP4/MOV muxer are FilmCraft's pure-Rust crates
 //! (plan ADR 0001); nothing outside this crate touches them.
 //!
@@ -194,7 +195,7 @@ pub enum JobRenderer {
     Cpu,
 }
 
-/// Progress after a batch of frames.
+/// Progress after a batch of frames, or after a pass of parallel GOP encoding.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Progress {
     pub done: u64,

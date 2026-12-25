@@ -555,6 +555,24 @@ impl<'a> Cx<'a> {
         self.project.comp(self.job.comp)
     }
 
+    /// Whether the job's frames can read movie footage: a layer's, a nested comp's, a Media
+    /// Replacement's, one an expression can reach, or the proxy this render shows for any of
+    /// them. A movie decodes cheaply in time order only.
+    pub(crate) fn draws_movies(&self) -> bool {
+        let renderer = self.renderer_on(self.backend());
+        let movie = |id: effectcraft_project::ItemId| {
+            let shown = renderer.proxy_for(id).or_else(|| match &self.project.item(id)?.kind {
+                effectcraft_project::ItemKind::Footage(f) => Some(f),
+                _ => None,
+            });
+            shown.is_some_and(|f| f.has_video && f.kind == effectcraft_project::FootageKind::Video)
+        };
+        match self.project.pixel_reach(self.job.comp, &self.project.heard_layers()).items {
+            Some(items) => items.into_iter().any(movie),
+            None => self.project.items.keys().copied().any(movie),
+        }
+    }
+
     /// The renderer of the job's frames: the Render Settings' options, the job's accelerator
     /// and layer cache.
     #[cfg(test)]
@@ -2009,7 +2027,7 @@ mod tests {
             held.fetch_sub(1, Ordering::SeqCst);
             Ok((k, 0))
         };
-        let out = pool.install(|| effectcraft_render::passes::block_on(late.batch(&cx, comp, 0..16, render, encode))).unwrap();
+        let out = pool.install(|| effectcraft_render::passes::block_on(late.batch(&cx, comp, 0..16, render, encode, |_| Ok(())))).unwrap();
         assert_eq!(out, (0..16).collect::<Vec<_>>());
         assert!(max.load(Ordering::SeqCst) <= 2, "{max:?} frames held");
 
