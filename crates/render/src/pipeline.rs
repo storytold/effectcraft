@@ -254,11 +254,14 @@ fn collapsed_instance(ctx: &EvalCtx, layer: &Layer, item: ItemId) -> Option<(Vec
     Some((property, media))
 }
 
+pub(super) type CycleChecks = std::sync::Mutex<std::collections::HashMap<(ItemId, ItemId), bool>>;
+
 impl<'a> Renderer<'a> {
     /// A renderer over `project` and `footage` with the given options.
     pub fn new(project: &'a Project, footage: &'a dyn FootageSource, opts: RenderOpts) -> Renderer<'a> {
         Renderer {
             project,
+            cycle_checks: None,
             footage,
             expr: None,
             opts,
@@ -437,6 +440,13 @@ impl<'a> Renderer<'a> {
         sub
     }
 
+    // Nested draws share answers only while rendering the same immutable project.
+    pub(super) fn comp_contains(&self, outer: ItemId, inner: ItemId) -> bool {
+        let Some(checks) = self.cycle_checks else { return self.project.comp_contains(outer, inner) };
+        let mut memo = checks.lock().unwrap_or_else(|e| e.into_inner());
+        *memo.entry((outer, inner)).or_insert_with(|| self.project.comp_contains(outer, inner))
+    }
+
     /// The render options one level down (precomps, collapsed precomps, comps read by effects):
     /// guide layers render only in their own comp, never when it is nested.
     fn nested_opts(&self) -> RenderOpts {
@@ -469,7 +479,7 @@ impl<'a> Renderer<'a> {
     /// blending, recursion) or draws nothing (outside the nested comp's span): use the CPU path.
     pub fn precomp_source(&self, ctx: &EvalCtx, layer: &Layer) -> Option<(Renderer<'a>, ItemId, Tick, f64)> {
         let LayerSource::Comp { item } = layer.source else { return None };
-        if layer.switches.adjustment || self.project.comp_contains(item, ctx.comp_id) {
+        if layer.switches.adjustment || self.comp_contains(item, ctx.comp_id) {
             return None;
         }
         let nc = self.project.comp(item)?;
@@ -496,7 +506,7 @@ impl<'a> Renderer<'a> {
             return None;
         }
         let LayerSource::Comp { item } = &layer.source else { return None };
-        if self.project.comp_contains(*item, ctx.comp_id) || self.project.comp(*item).is_none() {
+        if self.comp_contains(*item, ctx.comp_id) || self.project.comp(*item).is_none() {
             return None;
         }
         if layer.masks().is_some_and(|m| !m.children.is_empty()) {
@@ -797,10 +807,12 @@ impl<'a> Renderer<'a> {
     /// while no longer [available](Accelerator::available). Decided when the accelerator answers:
     /// a frame it rendered never counts, whatever another frame does to the device afterwards.
     pub fn comp_frame_noting_gpu_loss(&self, comp_id: ItemId, t: Tick) -> (Image, bool) {
+        let checks = CycleChecks::default();
+        let renderer = Renderer { cycle_checks: self.cycle_checks.or(Some(&checks)), ..*self };
         let lost = std::cell::Cell::new(false);
-        let img = self
+        let img = renderer
             .comp_frame_with(comp_id, t, false, |a| {
-                let img = a.comp_frame(self, comp_id, t);
+                let img = a.comp_frame(&renderer, comp_id, t);
                 lost.set(img.is_none() && !a.available());
                 Ok::<_, std::convert::Infallible>(img)
             })
@@ -899,19 +911,18 @@ impl<'a> Renderer<'a> {
             return canvas;
         }
         let ctx = self.ctx(comp_id, comp, t);
-        self.draw_comp(&ctx, &mut canvas, true);
+        let checks = CycleChecks::default();
+        Renderer { cycle_checks: self.cycle_checks.or(Some(&checks)), ..*self }.draw_comp(&ctx, &mut canvas, true);
         // The canvas is already quantised after every layer; only re-encoding changes it.
         if let Some(c) = self.pipe.from_blend() {
-            color::convert(&mut canvas, &c);
-            self.pipe.quantize(&mut canvas);
+            self.pipe.convert_and_quantize(&mut canvas, &c);
         }
         // The top-level comp leaves the working space for the (sRGB) display / output.
         let out = self.output_pipe();
         if self.depth == 0
             && let Some(c) = out.output()
         {
-            color::convert(&mut canvas, &c);
-            self.pipe.quantize(&mut canvas);
+            self.pipe.convert_and_quantize(&mut canvas, &c);
         }
         if self.depth == 0
             && let Some((lin, mode, enc)) = out.output_hdr()
@@ -1172,7 +1183,7 @@ impl<'a> Renderer<'a> {
                 Some(Buf { img: Image::filled(w, h, px), offset: [0.0; 2], scale: s })
             }
             LayerSource::Comp { item } => {
-                if self.project.comp_contains(*item, ctx.comp_id) {
+                if self.comp_contains(*item, ctx.comp_id) {
                     return None;
                 }
                 // A composition proxy (a rendered still or movie) stands in for the comp. It is
@@ -1203,7 +1214,7 @@ impl<'a> Renderer<'a> {
                 let base = self.nested_through(ctx, layer);
                 let base = Renderer { opts: RenderOpts { scale: bs, ..base.opts }, ..base };
                 let sub = match &tmp {
-                    Some(p) => Renderer { project: p, ..base },
+                    Some(p) => Renderer { project: p, cycle_checks: None, ..base },
                     None => base,
                 };
                 // Frame blending between the nested comp's frames (time-stretched/remapped).
@@ -1806,6 +1817,7 @@ impl<'a> Renderer<'a> {
         let Some((width, height, offset)) = text::raster_window(bounds, scale, None) else { return empty() };
         let mut img = Image::new(width, height);
         let weight = 1.0 / transforms.len() as f32;
+        let mut warp = effectcraft_raster::warp::WarpSource::new(&source.img);
         for matrix in transforms {
             let m = effectcraft_geom::Mat3::translate(vec2(offset[0], offset[1]))
                 * effectcraft_geom::Mat3::scale(vec2(scale, scale))
@@ -1814,7 +1826,7 @@ impl<'a> Renderer<'a> {
                 * effectcraft_geom::Mat3::translate(vec2(-source.offset[0], -source.offset[1]));
             match to.perspective {
                 Some((depth, _)) => accumulate_in_front(&mut img, source, &m, depth, self.sampling(layer), weight),
-                None => effectcraft_raster::accumulate_warp(&mut img, &source.img, &m, self.sampling(layer), weight),
+                None => warp.accumulate(&mut img, &m, self.sampling(layer), weight),
             }
         }
         self.pipe.quantize(&mut img);
@@ -1842,7 +1854,7 @@ impl<'a> Renderer<'a> {
             return x;
         }
         let mut nb = (*b).clone();
-        color::convert(&mut nb.img, &c);
+        self.pipe.convert_for_blend(&mut nb.img, &c);
         self.keep(key, Arc::new(nb), files).0
     }
 

@@ -610,14 +610,24 @@ impl Coverage {
     }
     /// Multiply by `1 - other` where they overlap.
     fn erase_by(&mut self, other: &Coverage) {
-        let w = self.w;
-        let (x0, y0) = (self.x0, self.y0);
-        self.data.par_chunks_mut(w.max(1)).enumerate().for_each(|(j, row)| {
-            for (i, c) in row.iter_mut().enumerate() {
-                let e = other.at(x0 + i as i64, y0 + j as i64);
-                *c *= 1.0 - e;
-            }
-        });
+        // Coverage is clipped to the u32 image dimensions before allocation.
+        let x = self.x0.max(other.x0);
+        let y = self.y0.max(other.y0);
+        let right = (self.x0 + self.w as i64).min(other.x0 + other.w as i64);
+        let bottom = (self.y0 + self.h as i64).min(other.y0 + other.h as i64);
+        if right <= x || bottom <= y {
+            return;
+        }
+        let (dx, dy) = ((x - self.x0) as usize, (y - self.y0) as usize);
+        let (sx, sy) = ((x - other.x0) as usize, (y - other.y0) as usize);
+        let (w, h) = ((right - x) as usize, (bottom - y) as usize);
+        self.data[dy * self.w..(dy + h) * self.w].par_chunks_mut(self.w).zip(other.data[sy * other.w..(sy + h) * other.w].par_chunks(other.w)).for_each(
+            |(dst, src)| {
+                for (c, e) in dst[dx..dx + w].iter_mut().zip(&src[sx..sx + w]) {
+                    *c *= 1.0 - *e;
+                }
+            },
+        );
     }
 }
 
@@ -749,17 +759,18 @@ pub fn paint_strokes(ctx: &EffectCtx, buf: Buf, strokes: &[&Stroke], on_transpar
         if s.kind != StrokeKind::Eraser || s.erase_mode == 0 {
             continue;
         }
-        let e = covs[j].clone();
+        let (earlier, rest) = covs.split_at_mut(j);
+        let e = &rest[0];
         if s.erase_mode == 1 {
             for i in 0..j {
                 if strokes[i].kind != StrokeKind::Eraser {
-                    covs[i].erase_by(&e);
+                    earlier[i].erase_by(e);
                 }
             }
         } else {
             let target = (0..j).rev().find(|i| if s.target != 0 { strokes[*i].uid == s.target } else { strokes[*i].kind != StrokeKind::Eraser });
             if let Some(i) = target {
-                covs[i].erase_by(&e);
+                earlier[i].erase_by(e);
             }
         }
     }

@@ -23,7 +23,7 @@ use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
 use web_time::Instant;
 
 use crate::encode::{Codes, mix, output_codes, pcm_bytes};
-use crate::pipeline::Stage;
+use crate::pipeline::{Beside, Stage};
 use crate::{Cx, ExportError, Report, Result, State, batch_size, io, wants_audio};
 
 // Element ids (with their length markers).
@@ -331,33 +331,38 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     };
 
     let batch = batch_size();
+    let channels = if alpha { Channels::Rgba } else { colour_channels };
+    let render = |ks| job.frames(comp, ks, |_, img| job.pixels(&img, comp, channels, w, h));
+    let beside = Beside::shared();
     let mut i = 0;
+    let mut end = batch.min(total);
+    let mut pixels = render((i..end).collect()).await;
     while i < total {
-        let end = (i + batch).min(total);
-        // Frames render in parallel; the VP9 streams (inter-coded) encode in order, colour and
-        // alpha side by side.
-        let pixels: Vec<Vec<u8>> =
-            job.frames(comp, (i..end).collect(), |_, img| job.pixels(&img, comp, if alpha { Channels::Rgba } else { colour_channels }, w, h)).await;
-        let mut frames: Vec<Frame> = Vec::with_capacity(pixels.len());
-        let t = Instant::now();
-        for (j, px) in pixels.iter().enumerate() {
-            let (color, a) = rayon::join(
-                || {
-                    let (y, u, vv) = craft_video::vp9::rgba_to_yuv420(px, w, h, false);
-                    color_enc.encode_frame(&y, &u, &vv, false)
-                },
-                || {
-                    alpha_enc.as_mut().map(|ea| {
-                        let (y, u, vv) = craft_video::vp9::alpha_to_yuv420(px, w, h);
-                        ea.encode_frame(&y, &u, &vv, false).data
-                    })
-                },
-            );
-            let k = i + j as u64;
-            frames.push(Frame { ms: frame_ms(k), track: 1, key: color.key, prev_ms: (k > 0).then(|| frame_ms(k - 1)), data: color.data, alpha: a });
-        }
-        drop(pixels);
-        job.add_time(Stage::Encode, t);
+        // Keep the inter-frame encoder in order while rendering one batch ahead.
+        let next_end = end.saturating_add(batch).min(total);
+        let encode = || {
+            let mut frames: Vec<Frame> = Vec::with_capacity(pixels.len());
+            let t = Instant::now();
+            for (j, px) in pixels.into_iter().enumerate() {
+                let (color, a) = rayon::join(
+                    || {
+                        let (y, u, vv) = craft_video::vp9::rgba_to_yuv420(&px, w, h, false);
+                        color_enc.encode_frame(&y, &u, &vv, false)
+                    },
+                    || {
+                        alpha_enc.as_mut().map(|ea| {
+                            let (y, u, vv) = craft_video::vp9::alpha_to_yuv420(&px, w, h);
+                            ea.encode_frame(&y, &u, &vv, false).data
+                        })
+                    },
+                );
+                let k = i + j as u64;
+                frames.push(Frame { ms: frame_ms(k), track: 1, key: color.key, prev_ms: (k > 0).then(|| frame_ms(k - 1)), data: color.data, alpha: a });
+            }
+            job.add_time(Stage::Encode, t);
+            frames
+        };
+        let (mut frames, next) = job.beside(beside, render((end..next_end).collect()), encode).await?;
         let t_end = if end >= total { span_end } else { job.settings.frame_time(comp, end) };
         job.timed_if(with_audio, Stage::Audio, || audio_until(t_end, &mut frames, end >= total))?;
         job.timed(Stage::Write, || -> Result<()> {
@@ -367,7 +372,9 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
             Ok(())
         })?;
         st.advance(end - i)?;
+        pixels = next;
         i = end;
+        end = next_end;
     }
     if total == 0 {
         let mut frames = vec![];
