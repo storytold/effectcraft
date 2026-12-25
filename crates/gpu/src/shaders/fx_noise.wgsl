@@ -551,8 +551,15 @@ fn fxn_fractal(@builtin(global_invocation_id) gid: vec3<u32>) {
         let o = oi * 10u;
         let dx = x - data[o];
         let dy = y - data[o + 1u];
-        var u = (dx * cr + dy * sr) / P.f[0].z;
-        var v = (-dx * sr + dy * cr) / P.f[0].w;
+        var u = dx * cr + dy * sr;
+        var v = -dx * sr + dy * cr;
+        if (P.u[2].y != 0u) {
+            u *= P.f[0].z;
+            v *= P.f[0].w;
+        } else {
+            u /= P.f[0].z;
+            v /= P.f[0].w;
+        }
         if (P.u[1].x != 0u) {
             let s = data[o + 2u];
             let c = data[o + 3u];
