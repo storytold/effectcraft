@@ -1453,6 +1453,41 @@ fn begin_vertex_drag(app: &mut EffectcraftApp, map: &ViewerMap, h: &VertexHit, p
     Some(Gesture::Vertices { start: map.to_comp(press), src: [src.x, src.y], applied: [0.0; 2], inv, layer: h.layer })
 }
 
+/// Drag the whole mask `p`, taken on its outline at comp point `edge`, selecting all its points
+/// first (Shift: adding them).
+fn begin_outline_drag(app: &mut EffectcraftApp, map: &ViewerMap, p: &ov::PathInfo, edge: [f64; 2], press: Pos2, add: bool) -> Option<Gesture> {
+    // As for a point: a layer with no inverse (scaled to nothing) is not dragged.
+    let inv = p.m.inverse()?;
+    let held = app.session.state.selected_vertices.iter().filter(|v| v.layer == p.layer && v.mask == p.uid).count();
+    if held != p.sp.vertices.len() {
+        let _ = app.session.execute("mask.selectVertices", json!({"vertices": all_points(p), "add": add}));
+    }
+    // What snaps is the outline where it was taken, not the pointer a few points beside it.
+    Some(Gesture::Vertices { start: map.to_comp(press), src: edge, applied: [0.0; 2], inv, layer: p.layer })
+}
+
+/// Every point of the path `p`, as `mask.selectVertices` takes them.
+fn all_points(p: &ov::PathInfo) -> Vec<serde_json::Value> {
+    (0..p.sp.vertices.len()).map(|index| json!({"layer": p.layer.0, "mask": p.uid, "index": index})).collect()
+}
+
+/// What of a selected layer's paths a Selection-tool drag starts on.
+#[derive(Clone, Copy)]
+enum PathPress<'a> {
+    Tangent(VertexHit),
+    Point(VertexHit),
+    /// A mask's outline, and the comp point of it under the pointer.
+    Outline(&'a ov::PathInfo, [f64; 2]),
+}
+
+fn begin_path_drag(app: &mut EffectcraftApp, map: &ViewerMap, hit: PathPress<'_>, press: Pos2, mods: egui::Modifiers) -> Option<Gesture> {
+    match hit {
+        PathPress::Tangent(h) => tangent_drag(&h, false),
+        PathPress::Point(h) => begin_vertex_drag(app, map, &h, press, mods),
+        PathPress::Outline(p, edge) => begin_outline_drag(app, map, p, edge, press, mods.shift),
+    }
+}
+
 /// Pull new symmetric tangents out of a path point.
 fn pull_tangents(h: &VertexHit, press: Pos2) -> Option<Gesture> {
     let inv = h.l2c.inverse()?;
@@ -1560,6 +1595,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
         let reach = vertex_grab_radius(pos, handle_hits.iter().map(|(_, _, h, _)| *h));
         vertex_hits.iter().rev().filter(|h| h.tangent.is_some() == tangents).find(|h| h.pos.distance(pos) < reach).copied()
     };
+    let outline_at = |pos: Pos2| tools::outline_at(&paths, &map, &axis_hits, handle_hits.iter().map(|(_, _, h, _)| *h), pos);
     let puppet_layer = |app: &mut EffectcraftApp, cpt: [f64; 2]| -> Option<LayerId> {
         if puppet_layers.is_empty() {
             return pick(app, ectx, cpt, false);
@@ -1575,6 +1611,15 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
         let press = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
         let tool = if space_pan { Tool::Hand } else { app.ui.tool };
         let light_handle = tools::light_handle_at(&v.light_handles, press);
+        // Points and tangents go first, then a mask's outline (the arrows and box handles drawn
+        // over an outline take the press before it).
+        let path_press = (tool == Tool::Selection)
+            .then(|| {
+                let tangent = vertex_at(press, true).map(PathPress::Tangent);
+                let point = || vertex_at(press, false).map(PathPress::Point);
+                tangent.or_else(point).or_else(|| outline_at(press).map(|(p, edge)| PathPress::Outline(p, edge)))
+            })
+            .flatten();
         let g = match tool {
             Tool::Hand => Some(Gesture::Pan { start_pan: app.ui.viewer.pan }),
             // Region of Interest armed: the drag draws it.
@@ -1721,8 +1766,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                     super::tracker::begin_drag(layer, tu, time, &m, hit, map.to_comp(press)).map(|drag| Gesture::Track { layer: tl, tracker: tu, drag })
                 })
             }
-            Tool::Selection if vertex_at(press, true).is_some() => vertex_at(press, true).and_then(|h| tangent_drag(&h, false)),
-            Tool::Selection if vertex_at(press, false).is_some() => vertex_at(press, false).and_then(|h| begin_vertex_drag(app, &map, &h, press, mods)),
+            Tool::Selection if path_press.is_some() => path_press.and_then(|hit| begin_path_drag(app, &map, hit, press, mods)),
             // Everything starts where the button went down: by the time the pointer has moved
             // far enough to count as a drag it may have left a small handle.
             Tool::Selection => {
@@ -2313,6 +2357,7 @@ fn phase_clicked(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Response
         let reach = vertex_grab_radius(pos, handle_hits.iter().map(|(_, _, h, _)| *h));
         vertex_hits.iter().rev().filter(|h| h.tangent.is_some() == tangents).find(|h| h.pos.distance(pos) < reach).copied()
     };
+    let outline_at = |pos: Pos2| tools::outline_at(&paths, &map, &v.axis_hits, handle_hits.iter().map(|(_, _, h, _)| *h), pos);
     let puppet_layer = |app: &mut EffectcraftApp, cpt: [f64; 2]| -> Option<LayerId> {
         if puppet_layers.is_empty() {
             return pick(app, ectx, cpt, false);
@@ -2358,7 +2403,7 @@ fn phase_clicked(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Response
             // Delete Vertex removes the keyframe, Convert Vertex switches it between Linear and
             // Auto Bezier spatial interpolation.
             Tool::PenAdd => {
-                if let Some((l, m, seg, tt)) = ov::segment_at(&paths, &map, pos, 6.0) {
+                if let Some((l, m, seg, tt)) = ov::insert_at(&paths, &map, pos, 6.0, VERTEX_GRAB) {
                     let _ = app.session.execute("mask.insertVertex", json!({"layer": l.0, "mask": m, "segment": seg, "t": tt}));
                 } else if let Some(f) = ov::motion_frame_at(&motion_frames, &key_hits, pos) {
                     add_motion_key(app, f);
@@ -2403,6 +2448,13 @@ fn phase_clicked(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Response
                 if let Some(h) = vertex_at(pos, false) {
                     let me = json!({"layer": h.layer.0, "mask": h.mask, "index": h.index});
                     let _ = app.session.execute("mask.selectVertices", json!({"vertices": [me], "add": mods.shift, "toggle": mods.shift}));
+                }
+            }
+            // A click on a mask's outline selects that mask (every one of the layer's masks), but not
+            // through an arrow or box handle drawn over it, as for a drag.
+            Tool::Selection if outline_at(pos).is_some() => {
+                if let Some((p, _)) = outline_at(pos) {
+                    let _ = app.session.execute("mask.selectVertices", json!({"vertices": all_points(p), "add": mods.shift, "toggle": mods.shift}));
                 }
             }
             // The Roto Brush paints in the Layer panel only: select as usual and say so.
@@ -2617,7 +2669,7 @@ use geometry::{
 #[cfg(test)]
 use geometry::{box_corners, project_clipped, project_segment};
 pub(crate) use geometry::{from_effect_space, fx2c, l2c, layer_outline, layer_quad, path_vertex_delta};
-use gesture::{Gesture, HANDLE, ROTO_HINT, pen_id, roi_drag, roi_handles, vertex_grab_radius};
+use gesture::{Gesture, HANDLE, ROTO_HINT, VERTEX_GRAB, pen_id, roi_drag, roi_handles, vertex_grab_radius};
 pub(crate) use shapes::{click_pick, layer_at, layer_at_including_locked, layer_hit, layers_at, pick, selectable_layers};
 use shapes::{create_shape, draw_shape_ghost, shape_drag};
 use tools::{
