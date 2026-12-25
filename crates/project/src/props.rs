@@ -524,6 +524,22 @@ impl PropGroup {
             }
         }
     }
+    /// Visit properties in walk order without constructing paths.
+    pub fn visit_props<'a>(&'a self, f: &mut dyn FnMut(&'a Property)) {
+        self.any_prop(&mut |p| {
+            f(p);
+            false
+        });
+    }
+
+    /// Stop at the first matching property, including in nested groups.
+    pub fn any_prop<'a>(&'a self, predicate: &mut dyn FnMut(&'a Property) -> bool) -> bool {
+        self.children.iter().any(|c| match c {
+            Node::Prop(p) => predicate(p),
+            Node::Group(g) => g.any_prop(predicate),
+        })
+    }
+
     pub fn walk_mut(&mut self, f: &mut dyn FnMut(&mut Property)) {
         for c in &mut self.children {
             match c {
@@ -659,10 +675,7 @@ impl PropGroup {
     }
     /// Any property in this subtree animated (keys or expression).
     pub fn any_animated(&self) -> bool {
-        self.children.iter().any(|c| match c {
-            Node::Prop(p) => p.is_animated() || p.has_expression(),
-            Node::Group(g) => g.any_animated(),
-        })
+        self.any_prop(&mut |p| p.is_animated() || p.has_expression())
     }
     /// Re-assign fresh uids (after duplicating a subtree).
     pub fn reassign_uids(&mut self, next: &mut Uid) {

@@ -851,3 +851,20 @@ fn match_paths_count_only_matching_siblings_at_each_level() {
     assert_eq!(effects.match_path_of(6).as_deref(), Some("ec.blur#2/amount#2"));
     assert_eq!(effects.match_path_of(7), None);
 }
+
+#[test]
+fn property_visitors_follow_walk_order_and_stop_inside_a_group() {
+    let (project, cid) = project_with_layer();
+    let root = &project.comp(cid).unwrap().layers[0].props;
+    let mut expected = vec![];
+    root.walk("", &mut |_, p| expected.push(p.uid));
+    let mut visited = vec![];
+    root.visit_props(&mut |p| visited.push(p.uid));
+    assert_eq!(visited, expected);
+    visited.clear();
+    assert!(root.any_prop(&mut |p| {
+        visited.push(p.uid);
+        p.uid == expected[1]
+    }));
+    assert_eq!(visited, expected[..2]);
+}
