@@ -72,3 +72,36 @@ fn directional_smear() {
     check("ec.distort.ccsmear", &set(100.0, 50.0), &[from(300, 180, -130.0), from(420, 180, -128.0), from(460, 180, 0.0)]);
     check("ec.distort.ccsmear", &set(-50.0, 50.0), &[from(120, 180, 95.0), from(200, 180, 26.0), from(300, 180, 0.0)]);
 }
+
+#[test]
+fn wave_warp() {
+    let wave = |kind: u32, width: f64, points: &[(i64, f64)]| {
+        let set = [("waveType", Value::Enum(kind)), ("height", num(20.0)), ("width", num(width)), ("direction", num(90.0)), ("speed", num(0.0))];
+        check("ec.distort.wavewarp", &set, &points.iter().map(|&(x, d)| ((x, 100), Some((x as f64, 100.0 + d)))).collect::<Vec<_>>());
+    };
+    wave(0, 100.0, &[(0, -1.0), (48, -20.0), (104, 3.0), (152, 20.0)]);
+    wave(1, 40.0, &[(8, -20.0), (48, 20.0), (88, -20.0)]);
+    wave(2, 40.0, &[(0, 19.0), (16, 3.0), (40, -20.0), (64, 5.0)]);
+    wave(3, 40.0, &[(0, 20.0), (40, 0.0), (72, -16.0)]);
+    wave(4, 40.0, &[(8, -17.0), (32, -16.0), (56, 20.0)]);
+    wave(5, 40.0, &[(0, -13.0), (8, 5.0), (40, 20.0), (72, 3.0)]);
+    wave(6, 40.0, &[(0, -15.0), (8, -4.0), (16, 0.0), (40, 15.0), (72, 4.0)]);
+}
+
+/// Noise is a level per 1/360 wave, Smooth Noise a calmer curve; both repeat every two Wave Widths.
+#[test]
+fn wave_warp_noise() {
+    let shift = |kind: u32| {
+        let set = [("waveType", Value::Enum(kind)), ("height", num(20.0)), ("width", num(100.0)), ("direction", num(90.0)), ("speed", num(0.0))];
+        let at: Vec<_> = (0..600).map(|x| (x, 150)).collect();
+        seen("ec.distort.wavewarp", &set, &at).into_iter().map(|p| p.unwrap().1 - 150.0).collect::<Vec<_>>()
+    };
+    for (kind, spread, step) in [(7, 11.0, 13.0), (8, 3.1, 0.8)] {
+        let d = shift(kind);
+        assert!((0..400).all(|i| (d[i] - d[i + 200]).abs() < 0.1), "{kind} repeats");
+        let mean = d.iter().sum::<f64>() / 600.0;
+        let sd = (d.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / 600.0).sqrt();
+        let jump = d.windows(2).map(|w| (w[1] - w[0]).abs()).sum::<f64>() / 599.0;
+        assert!((sd / spread - 1.0).abs() < 0.3 && (jump / step - 1.0).abs() < 0.4, "{kind}: spread {sd:.2}, step {jump:.2}");
+    }
+}

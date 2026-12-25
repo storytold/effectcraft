@@ -77,13 +77,17 @@ fn dst_half_circle(u: f32) -> f32 {
     return sqrt(max(1.0 - v * v, 0.0));
 }
 
-fn dst_wave_noise(i: f32, seed: u32) -> f32 {
-    return hash_noise(bitcast<u32>(i32(i)), 0x5eedu, seed) * 2.0 - 1.0;
+fn dst_wave_noise(i: f32, k: u32, seed: u32) -> f32 {
+    return hash_noise(u32(i), k, seed) * 2.0 - 1.0;
 }
 
-// distort::wave_shape at the phase `cf + ci` in cycles (t / 2π), split into a fraction cf in
-// [0, 2) and whole cycles ci so the fraction keeps full precision.
-fn dst_wave_shape(kind: u32, cf: f32, ci: f32, seed: u32) -> f32 {
+fn dst_wave_level(i: f32, seed: u32) -> f32 {
+    let n = i % 32.0;
+    return 0.22 * (dst_wave_noise(n, 0x5eedu, seed) + dst_wave_noise(n, 0x5eeeu, seed));
+}
+
+// distort::wave_shape at the phase cf in cycles (t / 2π).
+fn dst_wave_shape(kind: u32, cf: f32, seed: u32) -> f32 {
     let ph = cf - floor(cf);
     switch kind {
         case 1u: {
@@ -102,21 +106,20 @@ fn dst_wave_shape(kind: u32, cf: f32, ci: f32, seed: u32) -> f32 {
             return -dst_half_circle(ph * 2.0 - 1.0);
         }
         case 5u: {
-            return 2.0 * dst_half_circle(fract(ph * 2.0)) - 1.0;
+            return 1.0 - 2.0 * dst_half_circle(ph);
         }
         case 6u: {
-            return 1.0 - 2.0 * dst_half_circle(fract(ph * 2.0));
+            return select(-1.0, 1.0, ph <= 0.5) * (1.0 - dst_half_circle(fract(ph * 2.0)));
         }
         case 7u: {
-            return dst_wave_noise(floor(cf * 2.0) + 2.0 * ci, seed);
+            return dst_wave_noise(floor(ph * 360.0), 0x5eedu, seed);
         }
         case 8u: {
-            let u = cf * 2.0;
+            let u = ph * 32.0;
             let i = floor(u);
             let f = u - i;
             let s = f * f * (3.0 - 2.0 * f);
-            let n = i + 2.0 * ci;
-            return dst_wave_noise(n, seed) * (1.0 - s) + dst_wave_noise(n + 1.0, seed) * s;
+            return dst_wave_level(i, seed) * (1.0 - s) + dst_wave_level(i + 1.0, seed) * s;
         }
         default: {
             return sin(ph * DST_TAU);
@@ -144,8 +147,7 @@ fn dst_wave_pin(pin: u32, x: f32, y: f32, r: vec4<f32>) -> f32 {
 }
 
 // u[0] = (wave type, pinning, seed, buffer width); f[0] = (dx, dy, height); f[2] = layer rect
-// (x, y, w, h). data: the phase in cycles (along / width + phase / 2π) as per-column and per-row
-// (fraction, whole cycles) pairs: fx (w), ix (w), fy (h), iy (h).
+// (x, y, w, h). data: the phase in cycles, without whole ones, as a part per column (w) and per row (h).
 @compute @workgroup_size(16, 16)
 fn dst_wavewarp(@builtin(global_invocation_id) gid: vec3<u32>) {
     let p = vec2<i32>(gid.xy);
@@ -158,9 +160,7 @@ fn dst_wavewarp(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = P.u[0].w;
     let x = u32(p.x);
     let y = u32(p.y);
-    let cf = data[x] + data[2u * w + y];
-    let ci = data[w + x] + data[2u * w + u32(out_dims().y) + y];
-    let disp = dst_wave_shape(P.u[0].x, cf, ci, P.u[0].z) * P.f[0].z * dst_wave_pin(P.u[0].y, q.x, q.y, P.f[2]);
+    let disp = dst_wave_shape(P.u[0].x, data[x] + data[w + y], P.u[0].z) * P.f[0].z * dst_wave_pin(P.u[0].y, q.x, q.y, P.f[2]);
     textureStore(out, p, sample_bilinear(src, q.x + dy * disp, q.y - dx * disp));
 }
 

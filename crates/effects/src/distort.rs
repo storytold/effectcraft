@@ -100,7 +100,7 @@ fn wave_shape(kind: u32, t: f64, seed: u32) -> f64 {
     let ph = t.rem_euclid(tau) / tau;
     // A half circle over u in 0..1 (0 at the ends, 1 in the middle).
     let half = |u: f64| (1.0 - (2.0 * u - 1.0).powi(2)).max(0.0).sqrt();
-    let noise = |i: f64| crate::util::hash1(i as i64 as u32, 0x5eed, seed) as f64 * 2.0 - 1.0;
+    let noise = |i: f64, k: u32| crate::util::hash1(i as u32, k, seed) as f64 * 2.0 - 1.0;
     match kind {
         1 => {
             if ph < 0.5 {
@@ -119,17 +119,19 @@ fn wave_shape(kind: u32, t: f64, seed: u32) -> f64 {
                 -half(ph * 2.0 - 1.0)
             }
         }
-        // Semicircle: a row of half circles bulging the same way.
-        5 => 2.0 * half((ph * 2.0).fract()) - 1.0,
+        // Semicircle: a row of half circles bulging the same way, one per wave.
+        5 => 1.0 - 2.0 * half(ph),
         // Uncircle: the concave gaps between half circles, meeting in cusps.
-        6 => 1.0 - 2.0 * half((ph * 2.0).fract()),
-        // Noise: a random level per half wave; Smooth Noise eases between the levels.
-        7 => noise((t / tau * 2.0).floor()),
+        6 => (1.0 - half((ph * 2.0).fract())).copysign(0.5 - ph),
+        // Noise: 360 random levels per wave. Smooth Noise: 32 smaller ones with easing between them,
+        // as strong as After Effects 2027's. Both repeat with every wave.
+        7 => noise((ph * 360.0).floor(), 0x5eed),
         8 => {
-            let u = t / tau * 2.0;
+            let u = ph * 32.0;
             let (i, f) = (u.floor(), u - u.floor());
             let s = f * f * (3.0 - 2.0 * f);
-            noise(i) * (1.0 - s) + noise(i + 1.0) * s
+            let level = |i: f64| 0.22 * (noise(i % 32.0, 0x5eed) + noise(i % 32.0, 0x5eee));
+            level(i) * (1.0 - s) + level(i + 1.0) * s
         }
         _ => t.sin(),
     }
@@ -138,6 +140,13 @@ fn wave_shape(kind: u32, t: f64, seed: u32) -> f64 {
 pub(crate) const WAVE_TYPES: [&str; 9] = ["Sine", "Square", "Triangle", "Sawtooth", "Circle", "Semicircle", "Uncircle", "Noise", "Smooth Noise"];
 pub(crate) const WAVE_PINNING: [&str; 9] =
     ["None", "All Edges", "Center", "Left Edge", "Top Edge", "Right Edge", "Bottom Edge", "Horizontal Edges", "Vertical Edges"];
+
+/// Wave Warp's phase in cycles: Phase and Wave Speed move the noise shapes 64/360 as far as the others
+/// (After Effects 2027).
+pub fn wave_phase(ctx: &EffectCtx) -> f64 {
+    let turns = ctx.params.f("phase") / 360.0 + ctx.time * ctx.params.f("speed");
+    if ctx.params.e("waveType") >= 7 { turns * 64.0 / 360.0 } else { turns }
+}
 
 /// Wave Warp pinning weight (0 = pinned, 1 = free) at buffer pixel (x, y) of the layer
 /// rectangle `(x0, y0, w, h)`.
@@ -164,8 +173,7 @@ fn wave_warp(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let h = ctx.params.f("height") * b.scale;
     let w = (ctx.params.f("width") * b.scale).max(1.0);
     let dir = ctx.params.f("direction").to_radians();
-    let speed = ctx.params.f("speed");
-    let phase = ctx.params.f("phase").to_radians() + ctx.time * speed * std::f64::consts::TAU;
+    let phase = wave_phase(ctx);
     let kind = ctx.params.e("waveType");
     let pin = ctx.params.e("pinning");
     let seed = ctx.seed ^ 0x3a7e;
@@ -179,9 +187,10 @@ fn wave_warp(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let (x0, y0, lw, lh) = layer_rect(ctx, &b);
     let rect = (x0, y0, lw.max(1.0), lh.max(1.0));
     b.img = remap_hq(&b.img, false, ctx.params.e("antialiasing") == 1, |x, y| {
-        // Waves travel along `dir`; displacement is perpendicular to it.
-        let along = x * dx + y * dy;
-        let disp = wave_shape(kind, along / w * std::f64::consts::TAU + phase, seed) * h * wave_pin(pin, x, y, rect);
+        // Waves travel along `dir` from the layer's corner; displacement is perpendicular to it. As
+        // in After Effects 2027, Wave Width is half a wave: from one zero to the next.
+        let along = (x - x0) * dx + (y - y0) * dy;
+        let disp = wave_shape(kind, (along / (2.0 * w) + phase) * std::f64::consts::TAU, seed) * h * wave_pin(pin, x, y, rect);
         (x + dy * disp, y - dx * disp)
     });
     b
