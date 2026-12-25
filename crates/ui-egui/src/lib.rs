@@ -580,6 +580,8 @@ pub struct EffectcraftApp {
     pub(crate) unpublished_viewports: Vec<egui::ViewportId>,
     /// A floating panel shown by a command: its window comes to the front next frame.
     pub(crate) pending_panel_raise: Option<PanelKind>,
+    /// Maximize or Restore Application Window, followed until the window manager obeys.
+    pub(crate) maximize_app: app::MaximizeApp,
     /// What the dock area keeps between frames.
     pub(crate) live_dock: dock_ui::LiveDock,
     /// Home screen: recent-project thumbnail textures by path (None = no thumbnail).

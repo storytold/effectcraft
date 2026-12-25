@@ -245,6 +245,57 @@ fn ctrl_backslash_maximizes_or_restores_the_window() {
     assert!(cmds.contains(&egui::ViewportCommand::Maximized(false)), "{cmds:?}");
 }
 
+/// #2644: a tiling window manager ignores Maximize and Restore, so the window goes full screen
+/// instead, and the next press leaves it. One that obeys never gets full screen.
+#[test]
+fn maximizing_goes_full_screen_where_the_window_manager_ignores_it() {
+    use egui::ViewportCommand::{Fullscreen, Maximized};
+    // The commands a pass at `time` sends in a window that reports `maximized` and `fullscreen`.
+    let pass = |app: &mut EffectcraftApp, ctx: &egui::Context, time: f64, maximized: Option<bool>, fullscreen: bool, press: bool| {
+        let info = egui::ViewportInfo { maximized, fullscreen: Some(fullscreen), ..Default::default() };
+        let input = egui::RawInput { time: Some(time), viewports: std::iter::once((egui::ViewportId::ROOT, info)).collect(), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            if press {
+                invoke(app, ui.ctx(), "window.maximizeApp", json!({})).unwrap();
+            }
+            app.draw(ui, &eframe::Frame::_new_kittest());
+        });
+        out.textures_delta.clear();
+        let sent = out.viewport_output.remove(&egui::ViewportId::ROOT).map(|v| v.commands).unwrap_or_default();
+        sent.into_iter().filter(|c| matches!(c, Fullscreen(_) | Maximized(_))).collect::<Vec<_>>()
+    };
+    let start = |maximized| {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        for i in 0..3 {
+            pass(&mut app, &ctx, f64::from(i) * 0.01, maximized, false, false);
+        }
+        (app, ctx)
+    };
+    // A tile reports either state (one that fills the screen counts as maximized) and keeps it.
+    for tile in [false, true] {
+        let (mut app, ctx) = start(Some(tile));
+        assert_eq!(pass(&mut app, &ctx, 1.0, Some(tile), false, true), [Maximized(!tile)]);
+        assert_eq!(pass(&mut app, &ctx, 1.1, Some(tile), false, false), [], "the window manager gets time to answer");
+        assert_eq!(pass(&mut app, &ctx, 9.0, Some(tile), false, false), [Fullscreen(true)]);
+        assert_eq!(pass(&mut app, &ctx, 9.1, Some(tile), true, false), []);
+        assert_eq!(pass(&mut app, &ctx, 10.0, Some(tile), true, true), [Fullscreen(false)]);
+        assert_eq!(pass(&mut app, &ctx, 20.0, Some(tile), false, false), []);
+        // Left by other means, full screen isn't left again: the press starts over.
+        pass(&mut app, &ctx, 21.0, Some(tile), false, true);
+        pass(&mut app, &ctx, 29.0, Some(tile), false, false);
+        assert_eq!(pass(&mut app, &ctx, 30.0, Some(tile), false, true), [Maximized(!tile)]);
+    }
+    let (mut app, ctx) = start(Some(false));
+    pass(&mut app, &ctx, 1.0, Some(false), false, true);
+    assert_eq!(pass(&mut app, &ctx, 9.0, Some(true), false, false), [], "it obeyed");
+    // The web doesn't report the state.
+    let (mut app, ctx) = start(None);
+    pass(&mut app, &ctx, 1.0, None, false, true);
+    assert_eq!(pass(&mut app, &ctx, 9.0, None, false, false), []);
+}
+
 #[test]
 fn keyboard_only_commands_are_bound() {
     let app = EffectcraftApp::new(effectcraft_engine::Session::default());
