@@ -619,6 +619,39 @@ mod tests {
         }
     }
 
+    /// The encoder's own automatic layout (`threads` left `None`) is the reference: an overlapped
+    /// export with a worker limit must write the same stream whatever the limit is.
+    #[test]
+    fn h264_worker_limit_does_not_change_the_packets() {
+        let (w, h) = (160usize, 144usize);
+        let codes = Codes { primaries: 1, transfer: 1, matrix: 1 };
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let frames: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = (0..8usize)
+            .map(|k| {
+                let y = (0..w * h).map(|i| ((i % w) * 3 + (i / w) * 5 + k * 17) as u8).collect();
+                let u = (0..cw * ch).map(|i| ((i % cw) * 7 + k * 11) as u8).collect();
+                let v = (0..cw * ch).map(|i| ((i / cw) * 9 + k * 13) as u8).collect();
+                (y, u, v)
+            })
+            .collect();
+        let encode = |threads: Option<usize>| {
+            let cfg = h264_config(w as u32, h as u32, FrameRate::new(30, 1), &OutputModule::default(), codes, threads);
+            let mut enc = craft_video::h264::Encoder::new(cfg).expect("encoder");
+            let mut packets = vec![];
+            for (k, (y, u, v)) in frames.iter().enumerate() {
+                let frame = craft_video::h264::YuvFrame { y, u, v, y_stride: w, uv_stride: cw };
+                packets.extend(enc.try_encode(&frame, k as i64).expect("encode"));
+            }
+            packets.extend(enc.flush());
+            packets.into_iter().map(|p| (p.data, p.keyframe, p.pts, p.dts)).collect::<Vec<_>>()
+        };
+        let automatic = encode(None);
+        assert!(!automatic.is_empty());
+        for limit in [1, 3, 4] {
+            assert_eq!(encode(Some(limit)), automatic, "{limit} workers");
+        }
+    }
+
     /// The conversion as first written (per-pixel division and `f32::round`).
     fn yuv420_reference(rgba: &[u8], w: usize, h: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));

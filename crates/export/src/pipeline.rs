@@ -243,6 +243,18 @@ struct MoviePools {
     encode: rayon::ThreadPool,
 }
 
+/// The global Rayon pool's thread count, read from a thread outside every pool:
+/// `rayon::current_num_threads()` answers for the caller's pool, and the shared pools outlive
+/// whichever export built them. Falls back to the current pool when the probe thread cannot start.
+fn global_pool_threads() -> usize {
+    std::thread::Builder::new()
+        .name("export-pool-probe".into())
+        .spawn(rayon::current_num_threads)
+        .ok()
+        .and_then(|probe| probe.join().ok())
+        .unwrap_or_else(rayon::current_num_threads)
+}
+
 fn movie_threads(cores: usize) -> Option<(usize, usize)> {
     let encode = cores / 2;
     (encode > 0).then_some((cores - encode, encode))
@@ -252,7 +264,7 @@ impl Beside {
     pub const SERIAL: Self = Self(None);
 
     fn new() -> Beside {
-        let cores = std::thread::available_parallelism().map_or(1, usize::from).min(rayon::current_num_threads());
+        let cores = std::thread::available_parallelism().map_or(1, usize::from).min(global_pool_threads());
         let pools = movie_threads(cores).and_then(|(render, encode)| {
             let render = rayon::ThreadPoolBuilder::new().num_threads(render).thread_name(|i| format!("export-render-{i}")).build().ok()?;
             let encode = rayon::ThreadPoolBuilder::new().num_threads(encode).thread_name(|i| format!("export-encode-{i}")).build().ok()?;
@@ -2207,6 +2219,15 @@ mod tests {
             assert!(render > 0 && encode > 0);
             assert_eq!(render + encode, cores);
         }
+    }
+
+    #[test]
+    fn worker_budget_ignores_the_pool_the_first_export_runs_in() {
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let narrow = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let beside = narrow.install(Beside::new);
+        let expected = movie_threads(cores.min(global_pool_threads())).map(|(_, encode)| encode);
+        assert_eq!(beside.encoder_threads(), expected);
     }
 
     #[test]
