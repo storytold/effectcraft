@@ -219,3 +219,18 @@ fn append_bit_depth_follows_the_exr_bit_depth() {
         assert!(outs.iter().all(|(_, p)| p.contains(tag)), "{depth:?}: {outs:?}");
     }
 }
+
+#[test]
+fn project_link_is_unavailable_and_cannot_be_enabled() {
+    let mut s = session();
+    let added = s.execute("renderQueue.add", json!({"format": "h264"})).unwrap();
+    let err = s.execute("renderQueue.setOutputModule", json!({"item": added["item"], "includeProjectLink": true, "bitrate": 1234})).unwrap_err();
+    assert!(err.to_string().contains("includeProjectLink"));
+    let current = s.execute("renderQueue.list", json!({})).unwrap();
+    assert_eq!(current["items"][0]["output"], added["output"]);
+    assert_eq!(added["output"]["include_project_link"], false);
+    let mut legacy = added["output"].clone();
+    legacy["include_project_link"] = json!(true);
+    let restored: effectcraft_project::render_queue::OutputModule = serde_json::from_value(legacy).unwrap();
+    assert!(!restored.include_project_link);
+}

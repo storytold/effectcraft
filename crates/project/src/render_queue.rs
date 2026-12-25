@@ -1297,8 +1297,8 @@ pub struct OutputModule {
     /// WebM Opus audio bitrate (stereo total), kbit/s.
     pub opus_bitrate_kbps: u32,
     pub opus_application: OpusApplication,
-    /// Include Project Link: kept for parity; EffectCraft's writers have no place to store a
-    /// link back to the project, so it changes nothing in the file.
+    /// Legacy field. No writer embeds a project link, even for older projects that saved it as on.
+    #[serde(skip_deserializing)]
     pub include_project_link: bool,
 }
 
@@ -1328,7 +1328,7 @@ impl Default for OutputModule {
             webm_codec: WebmVideoCodec::Vp9,
             opus_bitrate_kbps: 192,
             opus_application: OpusApplication::Audio,
-            include_project_link: true,
+            include_project_link: false,
         }
     }
 }
@@ -1404,7 +1404,7 @@ impl OutputModule {
                 ),
             ));
         }
-        v.push(("Include Project Link", if self.include_project_link { "On" } else { "Off" }.into()));
+        v.push(("Include Project Link", "Unsupported".into()));
         v
     }
     pub fn for_format(format: OutputFormat) -> OutputModule {
