@@ -230,6 +230,7 @@ impl Gpu {
             return None;
         }
         self.ctx.check_health().map_err(|e| log::error!("gpu display: {e}")).ok()?;
+        let _memo = r.frame_memo(comp, t);
         let mut e = Enc::new(&self.ctx);
         let img = walk::render(&mut e, r, comp, t)?;
         let texture = e.display(&img);
@@ -424,6 +425,7 @@ impl Accelerator for Gpu {
             return None;
         }
         let yp = self.ctx.yuv_pipe()?;
+        let _memo = r.frame_memo(comp, t);
         let mut e = Enc::new(&self.ctx);
         let img = walk::render(&mut e, r, comp, t)?;
         let planes = yuv::convert(&mut e, yp, &img, bg)?;

@@ -814,7 +814,28 @@ impl<'a> Renderer<'a> {
         self.comp_frame_with(comp_id, t, true, scope)
     }
 
+    /// Remember what is worked out for the top-level frame of `comp_id` at `t` until the returned
+    /// guard drops (`None` for a nested comp: its frame's scope is open). Every way to draw a
+    /// frame opens it first.
+    ///
+    /// Every 3D layer (its plane, its mattes, its raster scale) asks for the active camera, and an
+    /// expression-driven camera re-ran its expressions each time: the project cannot change during
+    /// this frame, so its cameras are worked out once (on whichever thread).
+    pub fn frame_memo(&self, comp_id: ItemId, t: Tick) -> Option<crate::three_d::EvalMemo<'a>> {
+        if self.depth != 0 {
+            return None;
+        }
+        let memo = crate::three_d::EvalMemo::scope(self.project);
+        // Worked out here, before the frame's layers fan out over threads that would all miss
+        // the memo at once and each work them out again.
+        if let Some(comp) = self.project.comp(comp_id) {
+            crate::three_d::compose::warm_cameras(self, &self.ctx(comp_id, comp, t));
+        }
+        Some(memo)
+    }
+
     fn comp_frame_with<E>(&self, comp_id: ItemId, t: Tick, scoped: bool, scope: impl FnOnce(&dyn Accelerator) -> Result<Option<Image>, E>) -> Result<Image, E> {
+        let _memo = self.frame_memo(comp_id, t);
         let cpu = if scoped { self.with_accel(None) } else { self.with_accel(self.accel) };
         // Classic 3D runs composite on the GPU too (M12.7), so Auto sends 3D comps there as well;
         // Auto renders each comp on whichever compositor measured faster ([`AutoPick`]).
@@ -857,6 +878,7 @@ impl<'a> Renderer<'a> {
     /// [`Self::comp_frame`] on the CPU compositor only.
     pub fn comp_frame_cpu(&self, comp_id: ItemId, t: Tick) -> Image {
         let Some(comp) = self.project.comp(comp_id) else { return Image::new(1, 1) };
+        let _memo = self.frame_memo(comp_id, t);
         let s = self.opts.scale;
         let (w, h) = frame_size(comp.width, comp.height, s);
         // Region of interest on a comp with 3D layers: render the frame and crop it. A region
