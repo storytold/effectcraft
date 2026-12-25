@@ -1,4 +1,4 @@
-//! The files owned by one output module. New files are written directly. For
+//! The files owned by one output module. New files are published without clobbering a late arrival. For
 //! replacements, append encoded frames to one private file, then append the
 //! originals as an undo journal during publication. A movie uses the same spool
 //! as its seekable encoder output and is always the module's only file.
@@ -14,7 +14,7 @@ use crate::{ExportError, Result, io as export_io};
 
 #[derive(Default)]
 pub(crate) struct Written {
-    direct: Vec<(String, Direct)>,
+    created: Vec<NewOutput>,
     cleanup: std::collections::HashMap<PathBuf, CleanupDir>,
     replacements: Vec<Replacement>,
     spool: Option<File>,
@@ -266,6 +266,41 @@ impl Drop for CleanupDir {
     }
 }
 
+// Timeline jobs already write to a private staging path supplied by the host.
+// All other new outputs start inside the destination's private cleanup directory.
+struct NewOutput {
+    path: String,
+    staged: Option<PathBuf>,
+    guard: Direct,
+}
+
+impl NewOutput {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn publish(&mut self, dir: &CleanupDir) -> io::Result<()> {
+        let Some(source) = self.staged.as_ref() else { return Ok(()) };
+        dir.verify()?;
+        let Direct::Owned(id) = &self.guard else { return Err(io::Error::other("missing staged file identity")) };
+        if !id.matches(source)? {
+            return Err(io::Error::other("staged file changed during export"));
+        }
+        #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "redox"))]
+        {
+            use rustix::fs::{CWD, RenameFlags, renameat_with};
+            let name = source.file_name().ok_or_else(|| io::Error::other("missing staged file name"))?;
+            renameat_with(&dir.handle, name, CWD, self.path.as_str(), RenameFlags::NOREPLACE)?;
+        }
+        #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "redox")))]
+        {
+            // Keep cleanup under the identity guard even on a failed rename.
+            let mut temp = tempfile::TempPath::try_from_path(source)?;
+            temp.disable_cleanup(true);
+            temp.persist_noclobber(&self.path).map_err(|e| e.error)?;
+        }
+        self.staged = None;
+        still_named(id, &self.path)
+    }
+}
+
 enum Direct {
     Owned(Identity),
     // If initial capture failed, keep the original descriptor for cleanup.
@@ -273,7 +308,7 @@ enum Direct {
 }
 
 impl Direct {
-    fn remove(self, path: &str, cleanup: Option<&CleanupDir>, index: usize, before_move: impl FnOnce()) -> io::Result<()> {
+    fn remove(self, path: &Path, cleanup: Option<&CleanupDir>, index: usize, before_move: impl FnOnce()) -> io::Result<()> {
         let id = match self {
             Self::Owned(id) => id,
             Self::Uncaptured(file) => {
@@ -286,7 +321,6 @@ impl Direct {
         };
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let path = std::path::Path::new(path);
             let changed = || io::Error::other("cannot verify cleanup after the output was replaced");
             if !id.matches(path)? {
                 return Err(changed());
@@ -551,8 +585,6 @@ impl Written {
         capture: impl FnOnce(&File) -> io::Result<Identity>,
         #[cfg(unix)] lock: impl FnOnce(&File, bool) -> std::result::Result<(), fs::TryLockError>,
     ) -> Result<Option<Out<'static>>> {
-        #[cfg(not(unix))]
-        let _ = strict;
         let folder = parent(Path::new(path));
         fs::create_dir_all(folder).map_err(export_io)?;
         #[cfg(unix)]
@@ -563,11 +595,14 @@ impl Written {
             Err(e) => return Err(export_io(e)),
         }
         let prepare = |e: io::Error| export_io(format!("cannot prepare cleanup for {path}: {e}"));
-        if let Some(dir) = self.cleanup.get(folder) {
-            dir.verify().map_err(prepare)?;
-        } else {
-            self.cleanup.insert(folder.to_owned(), reserve(folder).map_err(prepare)?);
-        }
+        let dir = match self.cleanup.entry(folder.to_owned()) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                entry.get().verify().map_err(prepare)?;
+                entry.into_mut()
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(reserve(folder).map_err(prepare)?),
+        };
+        let staged = strict.then(|| dir.path.join(format!("pending-{}", self.created.len())));
         let mut create = OpenOptions::new();
         #[cfg(windows)]
         {
@@ -576,20 +611,19 @@ impl Written {
             // adopting this newly created file before publication or cancellation.
             create.share_mode(1 | 4); // FILE_SHARE_READ | FILE_SHARE_DELETE
         }
-        match create.read(true).write(true).create_new(true).open(path) {
+        match create.read(true).write(true).create_new(true).open(staged.as_deref().unwrap_or(Path::new(path))) {
             Ok(file) => {
                 let id = match capture(&file) {
                     Ok(id) => id,
                     Err(e) => {
-                        self.direct.push((path.to_owned(), Direct::Uncaptured(file)));
+                        self.created.push(NewOutput { path: path.to_owned(), staged, guard: Direct::Uncaptured(file) });
                         return Err(export_io(format!("{path}: {e}")));
                     }
                 };
-                self.direct.push((path.to_owned(), Direct::Owned(id)));
+                self.created.push(NewOutput { path: path.to_owned(), staged, guard: Direct::Owned(id) });
                 Ok(Some(Out::File(BufWriter::new(file))))
             }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => self.replace(path),
-            Err(e) => Err(export_io(e)),
+            Err(e) => Err(export_io(format!("cannot stage {path}: {e}"))),
         }
     }
 
@@ -707,6 +741,14 @@ impl Written {
             if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) { Err(ExportError::Cancelled) } else { Ok(()) }
         };
         check_stop()?;
+        // Publish new names first. A later failure removes just the files
+        // we still own, whether their name is private or already public.
+        #[cfg(not(target_arch = "wasm32"))]
+        for output in &mut self.created {
+            let dir = self.cleanup.get(parent(Path::new(&output.path))).ok_or_else(|| export_io("missing staging directory"))?;
+            output.publish(dir).map_err(|e| export_io(format!("cannot publish {}: {e}", output.path)))?;
+            check_stop()?;
+        }
         let Some(mut spool) = self.spool.take() else { return Ok(()) };
         #[cfg(not(target_arch = "wasm32"))]
         let journal = self.journal.take();
@@ -795,10 +837,10 @@ impl Written {
         self.journal.take();
         self.replacements.clear();
         let mut failures = Vec::new();
-        for (index, (path, guard)) in self.direct.drain(..).enumerate() {
+        for (index, NewOutput { path, staged, guard }) in self.created.drain(..).enumerate() {
             // A missing name cannot confirm cleanup of a tracked frame:
             // its parent may have moved before strict publication failed.
-            if let Err(e) = guard.remove(&path, self.cleanup.get(parent(Path::new(&path))), index, || {}) {
+            if let Err(e) = guard.remove(staged.as_deref().unwrap_or(Path::new(&path)), self.cleanup.get(parent(Path::new(&path))), index, || {}) {
                 failures.push(format!("{path}: {e}"));
             }
         }
@@ -1738,9 +1780,10 @@ mod tests {
         let name = path.to_str().unwrap();
         let mut files = Written::default();
         files.stream(name, true).unwrap().finish().unwrap();
-        let (_, guard) = files.direct.pop().unwrap();
+        files.publish(None).unwrap();
+        let guard = files.created.pop().unwrap().guard;
         let error = guard
-            .remove(name, files.cleanup.get(dir.path()), 0, || {
+            .remove(&path, files.cleanup.get(dir.path()), 0, || {
                 fs::rename(&path, dir.path().join("moved")).unwrap();
                 fs::create_dir(&path).unwrap();
                 fs::write(path.join("keep"), b"theirs").unwrap();
@@ -1758,6 +1801,7 @@ mod tests {
         let path = dir.path().join("new");
         let mut files = Written::default();
         files.stream(path.to_str().unwrap(), true).unwrap().finish().unwrap();
+        files.publish(None).unwrap();
         fs::rename(&path, dir.path().join("moved")).unwrap();
         fs::write(&path, b"successor").unwrap();
         assert!(files.remove().is_some_and(|why| why.contains(path.to_str().unwrap()) && why.contains("cannot verify cleanup")));
@@ -1823,9 +1867,10 @@ mod cleanup_tests {
         let name = path.to_str().unwrap();
         let mut files = Written::default();
         files.stream(name, true).unwrap().finish().unwrap();
-        let (_, guard) = files.direct.pop().unwrap();
+        files.publish(None).unwrap();
+        let guard = files.created.pop().unwrap().guard;
         let error = guard
-            .remove(name, files.cleanup.get(dir.path()), 0, || {
+            .remove(&path, files.cleanup.get(dir.path()), 0, || {
                 fs::rename(&path, dir.path().join("moved")).unwrap();
                 fs::write(&path, b"successor").unwrap();
             })
@@ -1844,10 +1889,11 @@ mod cleanup_tests {
         let name = path.to_str().unwrap();
         let mut files = Written::default();
         files.stream(name, true).unwrap().finish().unwrap();
-        let (_, guard) = files.direct.pop().unwrap();
+        files.publish(None).unwrap();
+        let guard = files.created.pop().unwrap().guard;
         let reserved = &files.cleanup[dir.path()];
         let moved = dir.path().join("moved");
-        guard.remove(name, Some(reserved), 0, || fs::rename(&reserved.path, &moved).unwrap()).unwrap();
+        guard.remove(&path, Some(reserved), 0, || fs::rename(&reserved.path, &moved).unwrap()).unwrap();
         assert!(!path.exists());
         assert_eq!(fs::read_dir(moved).unwrap().count(), 0);
     }
@@ -1859,6 +1905,7 @@ mod cleanup_tests {
         let path = dir.path().join("output");
         let mut files = Written::default();
         files.stream(path.to_str().unwrap(), true).unwrap().finish().unwrap();
+        files.publish(None).unwrap();
         assert!(fs::write(&path, b"other").is_err());
         let slot = files.cleanup[dir.path()].path.join("frame-0");
         fs::write(&slot, b"recovery").unwrap();
@@ -1875,10 +1922,11 @@ mod cleanup_tests {
         let name = path.to_str().unwrap();
         let mut files = Written::default();
         files.stream(name, true).unwrap().finish().unwrap();
-        let (_, guard) = files.direct.pop().unwrap();
+        files.publish(None).unwrap();
+        let guard = files.created.pop().unwrap().guard;
         let reserved = &files.cleanup[dir.path()];
         let slot = reserved.path.join("frame-0");
-        let result = guard.remove(name, Some(reserved), 0, || fs::write(&slot, b"recovery").unwrap());
+        let result = guard.remove(&path, Some(reserved), 0, || fs::write(&slot, b"recovery").unwrap());
         assert!(result.is_err());
         assert_eq!(fs::read(slot).unwrap(), b"recovery");
         assert!(path.is_file());
@@ -2074,10 +2122,13 @@ mod cleanup_tests {
         files.stream(new.to_str().unwrap(), true).unwrap().finish().unwrap();
         files.stream(reused.to_str().unwrap(), true).unwrap().finish().unwrap();
         let moved = dir.path().join("moved");
-        fs::rename(&frames, &moved).unwrap();
-        fs::create_dir(&frames).unwrap();
-        fs::write(&reused, b"successor").unwrap();
-        assert!(files.publish(None).is_err());
+        // Displace the folder after the new frames publish but before the overwrite.
+        let result = files.publish_with(None, |_| {
+            fs::rename(&frames, &moved).unwrap();
+            fs::create_dir(&frames).unwrap();
+            fs::write(&reused, b"successor").unwrap();
+        });
+        assert!(result.is_err());
         let reason = files.remove().unwrap();
         assert!(reason.contains(new.to_str().unwrap()) && reason.contains(reused.to_str().unwrap()), "{reason}");
         assert_eq!(fs::read(reused).unwrap(), b"successor");
@@ -2108,7 +2159,7 @@ mod cleanup_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("frame.png");
         let mut files = Written::default();
-        let result = files.open_with(path.to_str().unwrap(), true, CleanupDir::create, |_| {
+        let result = files.open_with(path.to_str().unwrap(), false, CleanupDir::create, |_| {
             fs::rename(&path, dir.path().join("original")).unwrap();
             fs::write(&path, b"successor").unwrap();
             Err(io::Error::other("capture failed"))

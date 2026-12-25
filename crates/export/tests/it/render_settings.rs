@@ -708,8 +708,15 @@ fn failed_or_panicked_export_removes_only_files_it_opened() {
         };
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             export(&job, &mut |_| {
-                // Stop the export by a panic once its output is on disk.
-                assert!(!(panics && first.exists()), "a stage panics part way");
+                // Stop only once the writer has created an on-disk output.
+                let on_disk = || {
+                    first.exists()
+                        || std::fs::read_dir(dir).unwrap().any(|entry| {
+                            let path = entry.unwrap().path();
+                            path.is_dir() && path != dir.join(blocked) && std::fs::read_dir(path).unwrap().next().is_some()
+                        })
+                };
+                assert!(!(panics && on_disk()), "a stage panics part way");
                 true
             })
         }));
@@ -726,6 +733,38 @@ fn failed_or_panicked_export_removes_only_files_it_opened() {
         for name in decoys {
             assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"keep", "{name}");
         }
+    }
+}
+
+#[test]
+fn new_movie_stays_private_and_never_clobbers_a_late_arrival() {
+    let (project, comp) = project(FrameRate::new(25, 1), |_, _| {});
+    for strict_footage in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.gif");
+        let job = Job {
+            project: &project,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp,
+            settings: &custom(0.0, 0.12),
+            output: &OutputModule::for_format(OutputFormat::Gif),
+            path: path.to_str().unwrap(),
+            sink: None,
+            nested_switches: true,
+            options: JobOptions { strict_footage, ..Default::default() },
+        };
+        let result = export(&job, &mut |progress| {
+            assert!(!path.exists(), "incomplete movie visible to a reader");
+            if progress.done == progress.total {
+                std::fs::write(&path, b"another job").unwrap();
+            }
+            true
+        });
+        assert!(result.unwrap_err().to_string().contains("clip.gif"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"another job");
+        assert!(std::fs::read_dir(dir.path()).unwrap().all(|e| e.unwrap().path().is_file()));
     }
 }
 
