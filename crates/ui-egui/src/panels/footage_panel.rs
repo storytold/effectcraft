@@ -43,11 +43,19 @@ fn drop_read_ahead(ctx: &egui::Context) {
 }
 
 /// Playback's read-ahead at frame `key` (clock frame `now`); pause, another item, a reload, a new
-/// size or a jump back (the loop to the start) drops it.
+/// size or a jump back (the loop to the start, also of footage shorter than the read-ahead) drops it.
 fn read_ahead(ctx: &egui::Context, playing: bool, key: FrameKey, now: i64, fr: FrameRate) -> Option<Ahead> {
+    // The clock frame last time: a clock gone back (a loop wrap) drops what was read ahead of it.
+    let cid = egui::Id::unique("footage-panel-ahead-clock");
+    let before: Option<i64> = ctx.data_mut(|d| {
+        let before = d.get_temp(cid);
+        d.insert_temp(cid, now);
+        before
+    });
     let ahead: Ahead = ctx.data(|d| d.get_temp(egui::Id::unique("footage-panel-ahead")))?;
     let last = ahead.0;
-    if playing && (last.0, last.2, last.3, last.4) == (key.0, key.2, key.3, key.4) && fr.frame_at(Tick(last.1)) <= now.saturating_add(AHEAD) {
+    let forward = before.is_none_or(|b| now >= b) && fr.frame_at(Tick(last.1)) <= now.saturating_add(AHEAD);
+    if playing && (last.0, last.2, last.3, last.4) == (key.0, key.2, key.3, key.4) && forward {
         return Some(ahead);
     }
     drop_read_ahead(ctx);
@@ -268,8 +276,12 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         let frame = fr.frame_duration().seconds();
         // (The time now: a scrub this frame has moved it.)
         let now = app.session.state.footage_panel.as_ref().map_or(view.time, |v| v.time).seconds();
-        let pos: f64 = ctx.data(|d| d.get_temp(pos_id)).filter(|p: &f64| (p - now).abs() < frame).unwrap_or(now);
-        let dt = ctx.input(|i| i.stable_dt).min(0.1) as f64;
+        let clock: Option<f64> = ctx.data(|d| d.get_temp(pos_id)).filter(|p: &f64| (p - now).abs() < frame);
+        let pos = clock.unwrap_or(now);
+        // A running clock moves by the time since the last pass: it wakes on its own timer, after
+        // which egui's `stable_dt` is only the predicted frame time. A restarted clock (Play, a
+        // scrub) takes `stable_dt`, so the idle time before it isn't played.
+        let dt = ctx.input(|i| if clock.is_some() { i.unstable_dt } else { i.stable_dt }).clamp(0.0, 0.1) as f64;
         let next = pos + dt;
         let next = if next >= dur.seconds() - frame { 0.0 } else { next };
         ctx.data_mut(|d| d.insert_temp(pos_id, next));
@@ -290,7 +302,10 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     );
     x += 92.0;
     if kit::button(app, ui, Rect::from_min_size(pos2(x, y), vec2(54.0, 20.0)), "footage.play", if playing { "Pause" } else { "Play" }, false) {
-        ctx.data_mut(|d| d.insert_temp(play_id, !playing));
+        ctx.data_mut(|d| {
+            d.insert_temp(play_id, !playing);
+            d.remove::<f64>(pos_id);
+        });
     }
     x += 60.0;
     if kit::button(app, ui, Rect::from_min_size(pos2(x, y), vec2(28.0, 20.0)), "footage.setIn", "{", false) {
