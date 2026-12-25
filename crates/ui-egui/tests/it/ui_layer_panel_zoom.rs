@@ -138,6 +138,49 @@ fn wheel_zooms_around_the_pointer_and_hand_tool_pans() {
     assert!(layer.effects().is_none_or(|fx| fx.groups().count() == 0), "panning adds no Roto Brush effect");
 }
 
+/// How many effects Box has (a paint or Roto Brush stroke adds one).
+fn effect_count(h: &Harness<'_, EffectcraftApp>) -> usize {
+    let comp = h.state().session.active_comp().unwrap();
+    comp.layers.iter().find(|l| l.name == "Box").unwrap().effects().map_or(0, |fx| fx.groups().count())
+}
+
+/// #2896: a middle-drag that began on the canvas keeps panning once the pointer has left it, and
+/// one that began off the canvas doesn't pan when the pointer moves over it. Neither paints with
+/// the Roto Brush.
+#[test]
+fn middle_drag_keeps_panning_off_the_canvas_and_needs_a_press_on_it() {
+    let mut h = harness();
+    h.state_mut().ui.tool = Tool::RotoBrush;
+    h.run_steps(2);
+    let area = rect(&h, "layerPanel.area");
+    let c = area.center();
+    // The title strip, just above the canvas.
+    let off = pos2(c.x, area.min.y - 10.0);
+    drag_with(&mut h, egui::PointerButton::Middle, c, off);
+    let [x, y] = h.state().ui.layer_pan;
+    assert!(x.abs() < 1.0 && (y - (off.y - c.y)).abs() < 1.0, "the pan follows the whole drag: [{x}, {y}]");
+    let pan = h.state().ui.layer_pan;
+    drag_with(&mut h, egui::PointerButton::Middle, off, c);
+    assert_eq!(h.state().ui.layer_pan, pan, "a press off the canvas doesn't pan it");
+    assert_eq!(effect_count(&h), 0, "a middle-drag paints no Roto Brush stroke");
+}
+
+/// #2896: only the primary button paints.
+#[test]
+fn secondary_drag_paints_nothing_in_the_layer_panel() {
+    let mut h = harness();
+    for tool in [Tool::RotoBrush, Tool::Brush] {
+        h.state_mut().ui.tool = tool;
+        h.run_steps(2);
+        let c = rect(&h, "layerPanel.area").center();
+        drag_with(&mut h, egui::PointerButton::Secondary, c, c + vec2(40.0, 20.0));
+        assert_eq!(effect_count(&h), 0, "a secondary-drag paints nothing");
+    }
+    let c = rect(&h, "layerPanel.area").center();
+    drag_with(&mut h, egui::PointerButton::Primary, c, c + vec2(40.0, 20.0));
+    assert_eq!(effect_count(&h), 1, "a primary-drag paints a Brush stroke");
+}
+
 #[test]
 fn zoom_tool_click_zooms_in_the_layer_panel() {
     let mut h = harness();
