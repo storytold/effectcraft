@@ -75,7 +75,7 @@ pub(super) fn paste(app: &mut EffectcraftApp, ctx: &egui::Context) -> Result<Val
     if app.session.command_gate.is_some() || app.hooks.clipboard_svg.is_none() {
         return paste_sources(app, ctx, ClipboardSvgOffer::default(), offer, None);
     }
-    if !app.hooks.clipboard_svg_offered
+    if !app.hooks.clipboard_native_offered
         && app.session.is_enabled("edit.paste")
         && matches!(&offer, Some(PasteOffer::Text(text)) if *text == super::frontend::clipboard_text(&app.session))
     {
@@ -168,6 +168,25 @@ fn paste_sources(
     }
     if image_only {
         return last_error.map_or(Ok(Value::Null), Err);
+    }
+    if app.session.active_comp_id().is_some()
+        && let Some(files) = native.files.filter(|files| !files.is_empty())
+    {
+        let paths = files
+            .iter()
+            .map(|path| path.to_str().ok_or_else(|| crate::i18n::tr("Cannot paste a file with a non-Unicode name").to_owned()))
+            .collect::<Result<Vec<_>, _>>()?;
+        return run_engine(
+            app,
+            ctx,
+            "file.import",
+            json!({
+                "paths": paths,
+                "addToComp": true,
+                "background": true,
+                "time": requested_time.map(Tick::seconds),
+            }),
+        );
     }
     let preview_time = app.session.time();
     let restore_preview = requested_time.filter(|time| *time != preview_time);

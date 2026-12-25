@@ -166,7 +166,7 @@ pub(crate) fn entry_enabled(app: &EffectcraftApp, e: &MenuEntry) -> bool {
     if e.command == "edit.paste"
         && super::invoke::no_params(&e.params)
         && app.session.state.text_edit.is_none()
-        && app.hooks.clipboard_svg_offered
+        && app.hooks.clipboard_native_offered
         && app.session.is_enabled("edit.pasteSvg")
     {
         return true;

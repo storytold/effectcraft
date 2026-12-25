@@ -821,7 +821,7 @@ impl eframe::App for Desktop {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if let Some(probe) = self.clipboard_probe.as_mut() {
             let wanted = self.app.session.active_comp_id().is_some();
-            self.app.hooks.clipboard_svg_offered = probe.pasteable(wanted).unwrap_or(false);
+            self.app.hooks.clipboard_native_offered = probe.pasteable(wanted).unwrap_or(false);
         }
         #[cfg(target_os = "macos")]
         self.menu_sync.before(&mut self.app, |app| self.menu.update(app, ctx));
