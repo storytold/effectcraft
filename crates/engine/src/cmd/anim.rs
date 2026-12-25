@@ -142,6 +142,16 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             let Some(l) = comp.layer_mut(*lid) else { continue };
             let times: Vec<Tick> = clip[*ci].keys.iter().map(|k| l.layer_time(t + k.time)).collect();
             let Some(pr) = l.props.find_mut(*uid) else { continue };
+            // A sorted prefix can move the old keys once. Check layer times after stretch
+            // and rounding: collisions still need the per-key replacement order.
+            let count = times.len();
+            let prepend = count > 16
+                && times.last().zip(pr.keys.first()).is_some_and(|(last, first)| *last < first.time)
+                && times.is_sorted_by(|a, b| a < b)
+                && pr.keys.is_sorted_by(|a, b| a.time < b.time);
+            if prepend {
+                pr.keys.reserve(count);
+            }
             for (k, lt) in clip[*ci].keys.iter().zip(times) {
                 let mut k = k.clone();
                 k.time = lt;
@@ -155,11 +165,18 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                 if pr.hold_only {
                     k = k.hold();
                 }
-                match pr.keys.binary_search_by(|x| x.time.cmp(&k.time)) {
-                    Ok(i) => pr.keys[i] = k,
-                    Err(i) => pr.keys.insert(i, k),
+                if prepend {
+                    pr.keys.push(k);
+                } else {
+                    match pr.keys.binary_search_by(|x| x.time.cmp(&k.time)) {
+                        Ok(i) => pr.keys[i] = k,
+                        Err(i) => pr.keys.insert(i, k),
+                    }
                 }
                 sel.push(KeyRef { layer: *lid, prop: *uid, time: lt });
+            }
+            if prepend {
+                pr.keys.rotate_right(count);
             }
             retime_roving(&mut pr.keys, pr.spatial);
         }
