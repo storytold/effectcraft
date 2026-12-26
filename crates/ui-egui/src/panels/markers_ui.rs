@@ -6,7 +6,8 @@
 //! deletes it, double-click opens the Marker dialog, right-click offers Settings / Convert /
 //! Delete. Protected regions (Responsive Design) shade the timeline. A marker dragged out of the
 //! composition marker bin, at the right end of the time ruler, adds a composition marker where it
-//! is dropped. Every change is an engine command, so it is undoable and agent-drivable.
+//! is dropped. Cmd (Ctrl elsewhere) held during either drag turns snapping the other way, as for a
+//! layer drag in the viewer. Every change is an engine command, so it is undoable and agent-drivable.
 
 use crate::i18n::tr;
 use effectcraft_engine::project::{Comp, Layer, LayerId, Marker};
@@ -249,11 +250,25 @@ fn drag_state_id() -> egui::Id {
     egui::Id::unique("marker-drag")
 }
 
-/// Snap `t` (comp seconds) to the CTI, the work area and other marker times within 8 px.
-fn snap(app: &EffectcraftApp, comp: &Comp, tm: TMap, t: f64, skip: MarkerRef) -> f64 {
+/// Where the button that ends `resp`'s drag in this pass came up, and the keys held then. A drag ends there: a later
+/// press in the same pass (one press per pass follows a release) has moved the pointer on, and a key may have changed
+/// after the release. `None` while the drag goes on, and for a drag that Escape ended.
+fn released(ui: &egui::Ui, resp: &egui::Response) -> Option<(Pos2, egui::Modifiers)> {
+    let up = ui.input(|i| {
+        i.events.iter().find_map(|e| match e {
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, pos, modifiers } => Some((*pos, *modifiers)),
+            _ => None,
+        })
+    });
+    up.filter(|_| resp.drag_stopped())
+}
+
+/// Snap `t` (comp seconds) to the CTI, the work area and other marker times within 8 px, when
+/// snapping is on for the keys held now (`mods`).
+fn snap(app: &EffectcraftApp, mods: egui::Modifiers, comp: &Comp, tm: TMap, t: f64, skip: MarkerRef) -> f64 {
     let fr = comp.frame_rate;
     let mut t = fr.snap_nearest(Tick::from_seconds_f64(t.max(0.0))).seconds();
-    if !app.session.state.snapping {
+    if !super::viewer_tools::snapping_on(app, mods) {
         return t;
     }
     let mut cands = vec![app.session.time().seconds(), comp.work_area.0.seconds(), comp.work_area.1.seconds()];
@@ -334,22 +349,25 @@ fn marker(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, comp: 
         }
         return;
     }
-    if resp.clicked() && (if cfg!(target_os = "macos") { mods.mac_cmd || mods.command } else { mods.ctrl }) {
+    // A short drag is also a click to egui: it moved the marker, so it does not delete it.
+    if resp.clicked() && !resp.drag_stopped() && (if cfg!(target_os = "macos") { mods.mac_cmd || mods.command } else { mods.ctrl }) {
         let _ = app.session.execute("markers.delete", r.params());
         return;
     }
     if resp.drag_started() {
         ctx.data_mut(|d| d.insert_temp(drag_state_id(), (r.layer, r.index, mods.alt)));
     }
-    if resp.dragged()
-        && let Some(pt) = resp.interact_pointer_pos()
+    // The pass that ends the drag still moves the marker: the last move, or a key change, can come with the release.
+    let released = released(ui, &resp);
+    if (resp.dragged() || released.is_some())
+        && let Some(pt) = released.map(|(p, _)| p).or(resp.interact_pointer_pos())
         && let Some((layer, index, alt)) = ctx.data(|d| d.get_temp::<(Option<u64>, usize, bool)>(drag_state_id()))
     {
         let cur = MarkerRef { layer, index };
         let merge = format!("marker-drag-{layer:?}");
         let mut params = cur.params();
         params["merge"] = json!(merge);
-        let tt = snap(app, comp, tm, tm.t(pt.x), cur);
+        let tt = snap(app, released.map_or(mods, |(_, m)| m), comp, tm, tm.t(pt.x), cur);
         if alt {
             params["duration"] = json!((tt - comp_t).max(0.0));
         } else {
@@ -460,17 +478,11 @@ pub(crate) fn marker_bin(app: &mut EffectcraftApp, ui: &mut egui::Ui, comp: &Com
         ui.ctx().set_cursor_icon(if resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
     }
     icons::paint(ui.painter(), bin, Icon::MarkerBin, if hot { t.icon_active } else { t.icon });
-    // A drag ends where its button came up: a later press in the same pass (one press per pass
-    // follows a release) has moved the pointer on.
-    let released_at = ui.input(|i| {
-        i.events.iter().find_map(|e| match e {
-            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, pos, .. } => Some(*pos),
-            _ => None,
-        })
-    });
-    let pointer = if resp.drag_stopped() { released_at.or(resp.interact_pointer_pos()) } else { resp.interact_pointer_pos() };
+    let released = released(ui, &resp);
+    let pointer = released.map(|(p, _)| p).or(resp.interact_pointer_pos());
     let at = pointer.filter(|p| p.x >= strip.min.x && p.x < strip.max.x).map(|p| {
-        let snapped = snap(app, comp, tm, tm.t(p.x), MarkerRef { layer: None, index: usize::MAX });
+        let mods = released.map_or_else(|| ui.input(|i| i.modifiers), |(_, m)| m);
+        let snapped = snap(app, mods, comp, tm, tm.t(p.x), MarkerRef { layer: None, index: usize::MAX });
         snapped.min(comp.duration.seconds())
     });
     let Some(at) = at else { return };
