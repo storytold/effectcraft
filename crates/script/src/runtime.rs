@@ -421,11 +421,10 @@ fn binary_bytes(data: &str) -> Result<Vec<u8>, String> {
     data.chars().map(|c| u8::try_from(c as u32).map_err(|_| format!("BINARY encoding cannot represent U+{:04X}", c as u32))).collect()
 }
 
-/// `__file(op, path, data)`: text and one-byte-per-character BINARY reads/writes,
-/// byte-for-byte copy, plus file and folder operations.
 /// `__system(command)`: ExtendScript's `system.callSystem`. As in After Effects it runs only while
 /// Allow Scripts to Write Files and Access Network is on; the command runs in the system shell
 /// (`cmd /C` on Windows, `sh -c` elsewhere), without a window, and its standard output comes back.
+/// The script, and the application with it, waits until the command ends.
 fn native_system(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let command = arg_string(args, 0, ctx)?;
     with_active(|a| {
@@ -445,7 +444,9 @@ fn run_system(command: &str) -> Result<String, String> {
     let mut c = {
         use std::os::windows::process::CommandExt;
         let mut c = std::process::Command::new("cmd");
-        c.arg("/C").raw_arg(command);
+        // The outer shell sets UTF-8 output for the inner one, which gets the command as written: the
+        // variable is only put in after the outer one has read its line, and /S takes off the added quotes.
+        c.raw_arg(r#"/D /V:ON /S /C ">nul chcp 65001 & cmd /V:OFF /S /C "!EC_CALL_SYSTEM!"""#).env("EC_CALL_SYSTEM", command);
         c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         c
     };
@@ -464,6 +465,8 @@ fn run_system(_: &str) -> Result<String, String> {
     Err("system.callSystem: there are no system commands in the web build".into())
 }
 
+/// `__file(op, path, data)`: text and one-byte-per-character BINARY reads/writes,
+/// byte-for-byte copy, plus file and folder operations.
 fn native_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let op = arg_string(args, 0, ctx)?;
     let path = arg_string(args, 1, ctx)?;

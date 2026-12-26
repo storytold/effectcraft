@@ -520,4 +520,17 @@ fn call_system_follows_the_file_access_pref() {
     s.execute("prefs.set", json!({"key": "scripting.allowScriptsWriteFiles", "value": true})).unwrap();
     let o = run_code(&mut s, "system.callSystem('echo hi').replace(/\\s+$/, '')", "t.jsx");
     assert_eq!(o.result, json!("hi"), "{:?}", o.error);
+    // Letters outside ASCII come back, and quoted parts, `&` and `!` reach the shell as written.
+    let o = run_code(&mut s, "system.callSystem('echo caf\\u00e9 \\u65e5!').replace(/\\s+$/, '')", "t.jsx");
+    assert_eq!(o.result, json!("caf\u{e9} \u{65e5}!"), "{:?}", o.error);
+    #[cfg(windows)]
+    {
+        let dir = std::env::temp_dir().join(format!("ec call {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("say it.cmd"), "@echo [%1]\r\n").unwrap();
+        let command = format!("\"{}\" \"a & b\" & echo c", dir.join("say it.cmd").display());
+        let o = run_code(&mut s, &format!("system.callSystem({}).split(/\\s*\\r\\n/).join('|')", json!(command)), "t.jsx");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(o.result, json!("[\"a & b\"]|c|"), "{:?}", o.error);
+    }
 }
