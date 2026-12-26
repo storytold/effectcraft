@@ -573,7 +573,8 @@ fn noise(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b.img.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
             let a = px[3];
-            if a <= 0.0 {
+            // A NaN alpha is left alone: as a clamp bound it would panic.
+            if a.is_nan() || a <= 0.0 {
                 continue;
             }
             let n = |k: u32| (hash_noise(x as u32 + k * w, y as u32, frame_seed) - 0.5) * amt;
@@ -1002,6 +1003,14 @@ pub fn specs() -> Vec<EffectSpec> {
 
 #[cfg(test)]
 mod tests {
+    /// A NaN alpha used to reach a clamp bound and panic.
+    #[test]
+    fn noise_leaves_a_nan_alpha_pixel_alone() {
+        let img = effectcraft_raster::Image::filled(4, 4, [0.5, 0.5, 0.5, f32::NAN]);
+        let out = crate::run_fx("ec.noise.noise", &[("amount", effectcraft_keyframe::Value::Scalar(50.0))], img, 0.0, Default::default());
+        assert!(out.img.data.iter().all(|p| p[0] == 0.5 && p[3].is_nan()));
+    }
+
     use super::*;
     use crate::{EffectEnv, run_fx};
 

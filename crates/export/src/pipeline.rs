@@ -1466,7 +1466,8 @@ fn premultiplied8(img: &Image, dither: bool) -> Vec<u8> {
     let w = img.width.max(1) as usize;
     let mut out = Vec::with_capacity(img.data.len() * 4);
     for (i, p) in img.data.iter().enumerate() {
-        let a = p[3].clamp(0.0, 1.0);
+        // A NaN alpha is written as 0: as a clamp bound it would panic (#5732).
+        let a = if p[3].is_nan() { 0.0 } else { p[3].clamp(0.0, 1.0) };
         let a8 = (a * 255.0 + 0.5) as u8;
         let (x, y) = ((i % w) as u32, (i / w) as u32);
         for c in 0..3 {
@@ -1699,6 +1700,15 @@ mod tests {
         assert!(px.as_chunks::<4>().0.iter().all(|p| p[3] == 100));
         let plain = premultiplied8(&img, false);
         assert!(plain.as_chunks::<4>().0.iter().all(|p| *p == [100, 100, 100, 100]));
+    }
+
+    /// A render can hold a NaN alpha; writing it must not panic (#5732).
+    #[test]
+    fn premultiplied_export_writes_a_nan_alpha_as_transparent() {
+        let img = Image::filled(2, 2, [0.5, f32::NAN, 0.25, f32::NAN]);
+        for dither in [false, true] {
+            assert!(premultiplied8(&img, dither).iter().all(|c| *c == 0));
+        }
     }
 
     /// Frames `0..n` through [`map_frames`] with `cap`, recording the most running at once.

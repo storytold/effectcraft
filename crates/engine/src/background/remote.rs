@@ -250,7 +250,7 @@ impl Mirror {
 pub fn rgba8_premultiplied(img: &Image) -> Vec<u8> {
     let mut out = Vec::with_capacity(img.data.len() * 4);
     for p in &img.data {
-        let a = p[3].clamp(0.0, 1.0);
+        let a = if p[3].is_nan() { 0.0 } else { p[3].clamp(0.0, 1.0) };
         let c = |v: f32| (v.clamp(0.0, a) * 255.0 + 0.5) as u8;
         out.extend_from_slice(&[c(p[0]), c(p[1]), c(p[2]), (a * 255.0 + 0.5) as u8]);
     }
@@ -539,3 +539,15 @@ impl FrameServer {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod nan_tests {
+    use super::*;
+
+    /// A rendered frame can hold a NaN alpha; sending it to a viewer must not panic.
+    #[test]
+    fn a_nan_alpha_is_sent_as_transparent() {
+        let img = Image::filled(2, 2, [0.5, 0.5, 0.5, f32::NAN]);
+        assert!(rgba8_premultiplied(&img).iter().all(|c| *c == 0));
+    }
+}
