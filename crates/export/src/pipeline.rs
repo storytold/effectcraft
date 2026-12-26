@@ -234,6 +234,47 @@ pub(crate) fn map_frames_while<I: Send, T: Send>(
     out
 }
 
+/// Run `f` with its parallel work on at most `n` threads (Settings ▸ Memory & CPU ▸ Render
+/// Threads): inside a pool of `n` threads, made once and kept while the limit stays the same.
+/// `0`, a limit at or above the threads there are, or a pool that cannot be made run `f` where
+/// it is called, with no limit.
+fn limited<R: Send>(n: usize, f: impl FnOnce() -> R + Send) -> R {
+    if n == 0 || n >= rayon::current_num_threads() {
+        return f();
+    }
+    match limited_pool(n) {
+        Some(pool) => pool.install(f),
+        None => f(),
+    }
+}
+
+/// Stack size of the threads of [`limited_pool`]: that of the render-queue thread, as frames
+/// can need more than the 2 MiB default (#4982).
+const LIMITED_STACK: usize = 8 << 20;
+
+/// The pool of [`limited`] with `n` threads: the last one made, or a new one when the limit
+/// changed (a job still in the old one keeps it until it is done).
+fn limited_pool(n: usize) -> Option<std::sync::Arc<rayon::ThreadPool>> {
+    static POOL: Mutex<Option<(usize, std::sync::Arc<rayon::ThreadPool>)>> = Mutex::new(None);
+    let mut slot = POOL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((have, pool)) = slot.as_ref()
+        && *have == n
+    {
+        return Some(pool.clone());
+    }
+    match rayon::ThreadPoolBuilder::new().num_threads(n).stack_size(LIMITED_STACK).thread_name(|i| format!("export-render-{i}")).build() {
+        Ok(pool) => {
+            let pool = std::sync::Arc::new(pool);
+            *slot = Some((n, pool.clone()));
+            Some(pool)
+        }
+        Err(e) => {
+            log::warn!(target: "effectcraft_export", "render threads: no pool of {n} threads ({e}); rendering without a limit");
+            None
+        }
+    }
+}
+
 /// Threads that encode one batch of frames while the next renders ([`Cx::frames_beside`]).
 /// Their own pool: the encoder's parallel steps (colour conversion) would otherwise queue behind
 /// the render's work in the global pool. `None` where threads can't be started (a browser
@@ -275,6 +316,8 @@ pub(crate) struct Cx<'a> {
     /// Auto's CPU frames in flight once settled ([`Cx::auto_cpu_frames`]; `Some(None)`: not
     /// capped).
     cpu_frames: Mutex<Option<Option<usize>>>,
+    /// The threads there are without a Render Threads limit, which a later batch may not have.
+    all_threads: usize,
     /// (output frame, seconds) of every rendered frame (Plus Per Frame Info logs).
     pub frame_times: Option<Mutex<Vec<(u64, f64)>>>,
     /// Files written to an overflow folder.
@@ -414,6 +457,8 @@ impl<'a> Cx<'a> {
             gpu_rendered: Default::default(),
             gpu_fallback_frames: Default::default(),
             cpu_frames: Mutex::new(None),
+            // (read here, outside the pool of [`limited`])
+            all_threads: rayon::current_num_threads(),
             frame_times,
             overflowed: Mutex::new(vec![]),
             written: Mutex::default(),
@@ -623,8 +668,21 @@ impl<'a> Cx<'a> {
 
     /// `render` then `encode` over the frames `ks` on the job's compositor, results in `ks`
     /// order. The first call of a job that still has to choose its compositor measures both on
-    /// its first frames ([`Cx::probe`]) and keeps the faster one's.
+    /// its first frames ([`Cx::probe`]) and keeps the faster one's. With a thread limit
+    /// ([`crate::JobOptions::render_threads`], read once per call, so a change applies from the
+    /// next batch) all of this runs on that many threads.
     fn render_frames<I: Send, T: Send>(
+        &self,
+        ks: Vec<u64>,
+        render: impl Fn(u64, crate::JobRenderer) -> I + Sync + Send,
+        encode: impl Fn(u64, I) -> T + Sync + Send,
+    ) -> Vec<T> {
+        let threads = self.job.options.render_threads.map_or(0, |n| n.load(std::sync::atomic::Ordering::Relaxed));
+        limited(threads, || self.render_frames_here(ks, render, encode))
+    }
+
+    /// [`Cx::render_frames`] on the threads of the pool it is called in.
+    fn render_frames_here<I: Send, T: Send>(
         &self,
         ks: Vec<u64>,
         render: impl Fn(u64, crate::JobRenderer) -> I + Sync + Send,
@@ -832,7 +890,8 @@ impl<'a> Cx<'a> {
         // system's memory can take a second (PowerShell on Windows).
         let frame = self.job.accel.and_then(|a| a.frame_memory()).map(|m| m.frame);
         let free = self.job.options.free_memory.and_then(|read| read());
-        let n = auto_cpu_frames(frame, free, rayon::current_num_threads());
+        // Not the threads of this pool: the answer is kept, and the limit can be raised.
+        let n = auto_cpu_frames(frame, free, self.all_threads);
         let mut slot = self.cpu_frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         *slot.get_or_insert_with(|| {
             let mib = |b: Option<u64>| b.map_or_else(|| "unknown".to_string(), |b| format!("{} MiB", b >> 20));
@@ -1962,6 +2021,79 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(5));
         now.fetch_sub(1, Ordering::SeqCst);
         k
+    }
+
+    /// A CPU job with `options`.
+    fn with_options<R>(options: crate::JobOptions, accel: Option<&dyn effectcraft_render::Accelerator>, f: impl FnOnce(&Cx) -> R) -> R {
+        use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
+        let (settings, output) = (RenderSettings::default(), OutputModule::for_format(OutputFormat::PngSequence));
+        let p = Project::default();
+        let job = Job {
+            project: &p,
+            footage: &effectcraft_render::NoFootage,
+            expr: None,
+            accel,
+            comp: effectcraft_project::ItemId(0),
+            settings: &settings,
+            output: &output,
+            path: "/t/f_[#####].png",
+            sink: None,
+            nested_switches: true,
+            options,
+        };
+        f(&Cx::new(&job))
+    }
+
+    #[test]
+    fn a_thread_limit_bounds_the_frames_rendering_at_once_and_a_change_applies_to_the_next_batch() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
+        let limit = AtomicUsize::new(2);
+        with_options(crate::JobOptions { render_threads: Some(&limit), ..Default::default() }, None, |cx| {
+            let (now, max) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let out = pool.install(|| cx.render_frames((0..16).collect(), |k, _| track(&now, &max, k), |_, k| k));
+            assert_eq!(out, (0..16).collect::<Vec<_>>());
+            assert!(max.load(Ordering::SeqCst) <= 2, "{max:?} frames at once with a limit of 2");
+            // Changed while the job runs: the next batch follows it.
+            limit.store(0, Ordering::SeqCst);
+            let (now, more) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            pool.install(|| cx.render_frames((16..32).collect(), |k, _| track(&now, &more, k), |_, k| k));
+            assert!(more.load(Ordering::SeqCst) > max.load(Ordering::SeqCst), "no limit renders more frames at once: {more:?} vs {max:?}");
+        });
+    }
+
+    /// Auto's CPU cap is settled once per job. Settled inside the pool of a low Render Threads
+    /// limit, it would hold the whole job to that limit after it was raised.
+    #[test]
+    fn auto_cpu_frames_are_not_held_to_the_render_threads_limit() {
+        struct Measured;
+        impl effectcraft_render::Accelerator for Measured {
+            fn name(&self) -> String {
+                "measured".into()
+            }
+            fn comp_frame(&self, _r: &Renderer, _comp: effectcraft_project::ItemId, _t: Tick) -> Option<Image> {
+                None
+            }
+            fn supports_effect(&self, _id: &str) -> bool {
+                false
+            }
+            fn effects(
+                &self,
+                _chain: &[effectcraft_render::FxStep],
+                _buf: &effectcraft_effects::Buf,
+                _levels: Option<f32>,
+            ) -> Option<effectcraft_effects::Buf> {
+                None
+            }
+            fn frame_memory(&self) -> Option<effectcraft_render::FrameMemory> {
+                Some(effectcraft_render::FrameMemory { frame: 1 << 20, ..Default::default() })
+            }
+        }
+        let free = || Some(64u64 << 30);
+        with_options(crate::JobOptions { free_memory: Some(&free), ..Default::default() }, Some(&Measured), |cx| {
+            cx.gpu_rendered.store(true, Ordering::Relaxed);
+            let all = rayon::current_num_threads();
+            assert_eq!(limited(1, || cx.auto_cpu_frames()), Some(all));
+        });
     }
 
     #[test]

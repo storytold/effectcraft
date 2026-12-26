@@ -47,6 +47,10 @@ impl Session {
         }
         // Settings ▸ Roto Brush / Face Tracking: load (or drop) the chosen trained models.
         self.apply_models();
+        // Settings ▸ Memory & CPU ▸ Render Threads: a running render follows from its next batch.
+        if let Some(job) = &self.render_job {
+            job.shared.render_threads.store(self.prefs.memory.render_threads(), std::sync::atomic::Ordering::Relaxed);
+        }
         self.prefs_revision += 1;
     }
 

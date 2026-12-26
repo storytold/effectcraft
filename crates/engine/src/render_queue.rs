@@ -7,7 +7,7 @@
 //! it reports progress through [`JobShared`], and [`Session::poll_render`] copies item status /
 //! start time / render time back into the project.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use effectcraft_project::render_queue::{
@@ -64,6 +64,10 @@ pub struct ExportJob<'a> {
     pub object_matte_warning: Option<&'a std::sync::Once>,
     /// Settings ▸ Memory & CPU ▸ GPU Frames Rendered at Once: 1 to 3, `None` for Auto.
     pub gpu_frames: Option<usize>,
+    /// Settings ▸ Memory & CPU ▸ Render Threads, as it is now (a change of the settings reaches
+    /// a running job; the exporter reads it before each batch of frames). `0` or `None`: every
+    /// thread.
+    pub render_threads: Option<&'a std::sync::atomic::AtomicUsize>,
     /// What each of a one-off export's own two layer caches may hold
     /// ([`Session::export_cache_budget`], #3941); `None`: the exporter's default.
     pub cache_budget: Option<usize>,
@@ -245,6 +249,9 @@ impl ItemUpdate {
 #[derive(Default)]
 pub struct JobShared {
     pub cancel: AtomicBool,
+    /// Settings ▸ Memory & CPU ▸ Render Threads for this run's exports: set when the job starts
+    /// and again when the settings change ([`Session::prefs_changed`]).
+    pub(crate) render_threads: AtomicUsize,
     pub state: Mutex<JobState>,
     pub updates: Mutex<Vec<ItemUpdate>>,
     /// A waiting control request retains its own items across requeue/removal/project edits.
@@ -559,6 +566,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                 renderer: Some(&renderer),
                 object_matte_warning: Some(&object_matte_warning),
                 gpu_frames: w.gpu_frames,
+                render_threads: Some(&shared.render_threads),
                 cache_budget: Some(w.cache_budget),
             };
             let rr = w
@@ -1040,6 +1048,7 @@ impl Session {
             cache_budget: self.export_cache_budget(),
         };
         let shared = Arc::new(JobShared::default());
+        shared.render_threads.store(self.prefs.memory.render_threads(), Ordering::Relaxed);
         if wait {
             effectcraft_render::passes::block_on(run_work(work, &shared, &mut |_| {}));
             self.render_job = Some(RenderJob { shared, thread: None, remote: None });

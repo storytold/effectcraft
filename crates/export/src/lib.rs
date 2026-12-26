@@ -163,6 +163,11 @@ pub struct JobOptions<'a> {
     /// in the memory accountant's common budget, so together with the other caches they stay
     /// within it. `None`: [`CACHE_BUDGET`].
     pub cache_budget: Option<usize>,
+    /// Settings ▸ Memory & CPU ▸ Render Threads: the most threads that render the job's frames,
+    /// read before each batch of frames (so a change applies from the next one). `0` or `None`:
+    /// every thread. Movie encoding, reading footage and the GPU use their own threads and are
+    /// not limited.
+    pub render_threads: Option<&'a std::sync::atomic::AtomicUsize>,
     /// Most bytes a strict job with a [`Sink`] may hold before its module succeeds, counting
     /// files still being encoded (`None`: no limit). Going past it fails the job with no
     /// media delivery. Diagnostic logs, non-strict jobs and file-system jobs are exempt.

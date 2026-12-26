@@ -232,9 +232,19 @@ page!(Memory {
     /// GPU Frames Rendered at Once (Render Queue): `auto` (from the GPU memory a frame
     /// measured, 1 to 3) or `1`, `2`, `3`. `EFFECTCRAFT_GPU_INFLIGHT` overrides it.
     gpu_frames_in_flight: String = "auto".into(),
+    /// Render Threads (0 = All): the most threads that render the frames of a Render Queue job
+    /// ([`Memory::render_threads`]). Not an exact share of the processor: movie encoding,
+    /// reading footage and the GPU use their own threads.
+    render_threads: u32 = 0,
 });
 
 impl Memory {
+    /// [`Memory::render_threads`] as a count; `0`: every thread (so is a number at or above the
+    /// threads there are).
+    pub fn render_threads(&self) -> usize {
+        self.render_threads as usize
+    }
+
     /// [`Memory::gpu_frames_in_flight`] as a count: 1 to 3, or `None` for Auto (and anything
     /// else, as a hand-edited settings file may hold).
     pub fn gpu_frames(&self) -> Option<usize> {

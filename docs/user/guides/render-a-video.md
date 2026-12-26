@@ -21,6 +21,10 @@ Shortcuts on this page use Ctrl. On macOS, use Cmd instead of Ctrl and Option in
 
 Tick **Notify** to get a sound and a notification when the queue finishes.
 
+## Keep the computer usable while rendering
+
+Next to **Current Render** in the Render Queue panel, set **Render Threads:** to a number below **All** to limit how many processor threads render frames. You can change it while a render runs; the change applies from the next batch of frames. Movie encoding, reading footage and the GPU are not limited, so this is not an exact share of the processor. The same setting is under **Settings ▸ Memory & CPU**.
+
 ## Formats
 
 The **Output Module:** menu lists the formats your build can export:

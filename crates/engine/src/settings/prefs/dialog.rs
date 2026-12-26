@@ -333,6 +333,7 @@ pub fn pages() -> Vec<Page> {
                 MemoryUse,
                 s("memory.reduceCacheWhenLow", "Reduce Cache Size When System Is Low on Memory", B, true),
                 s("memory.gpuFramesInFlight", "GPU Frames Rendered at Once", Kind::Choice(&[("Auto", "auto"), ("1", "1"), ("2", "2"), ("3", "3")]), true),
+                s("memory.renderThreads", "Render Threads (0 = All)", Kind::Int(0, 256, ""), true),
             ],
         },
         Page {
