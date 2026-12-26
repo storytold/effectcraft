@@ -15,7 +15,8 @@ impl Project {
     /// before an edit): [`Comp::changed_spans`] of its layers, and for a precomp whose comp
     /// changed, the spans that comp changed in, where the precomp shows them (#1641). Layers that
     /// can't change the picture ([`Project::silent_layers`]) don't count, except for the index they
-    /// shift (an expression's `wiggle` and `random` seed from it), nor does the audio of
+    /// shift (an expression's `wiggle` and `random` seed from it; a reorder reaches every layer
+    /// with an expression, which can look up layers by computed names), nor does the audio of
     /// layers no effect draws it from (`heard`, best of both states). Expressions can read
     /// anything, so any change (`outside` these comps too: another comp, an item's name) reaches
     /// the layers that have one. `None` when the edit can reach any frame.
@@ -69,10 +70,13 @@ impl Project {
         }
         // `wiggle` and `random` seed from the layer's index in the whole comp, silent layers
         // included: a layer with an expression whose index shifted draws differently all along.
+        // Expressions can look up layers in ways their text doesn't show, so a reorder reaches
+        // every layer with one.
         let (before, after) = new_c.shutter_margin();
         let old_at = old_indices.get_or_insert_with(|| old_c.layer_indices());
+        let reordered = !new_c.layers.iter().filter_map(|l| old_at.get(&l.id)).is_sorted();
         for (i, l) in new_c.layers.iter().enumerate() {
-            if !quiet.contains(&l.id) && old_at.get(&l.id).is_some_and(|&j| j != i) && l.props.any_prop(&mut |p| p.has_expression()) {
+            if !quiet.contains(&l.id) && (reordered || old_at.get(&l.id).is_some_and(|&j| j != i)) && l.props.any_prop(&mut |p| p.has_expression()) {
                 touched.push(l.id);
                 nested.push((l.in_point - before, l.out_point + after));
             }

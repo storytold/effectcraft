@@ -2555,6 +2555,27 @@ fn kept_frames_render_the_same() {
             |s, c, _| _ = music(s, c),
             Keep::Part,
         ),
+        // An expression that looks a layer up by number reads whichever layer is there: a swap
+        // of two layers below it reaches all of it, though its own index stays and the swapped
+        // layers are never active with it. (The names are built, as a script may build them.)
+        (
+            "reorder under a computed layer lookup",
+            |s, c, l| {
+                for color in ["#0000ff", "#ffff00"] {
+                    l.push(solid(s, color));
+                }
+                // (keyed from different starts: at the reader's frames they stand apart)
+                timing(s, c, l[2], 41, 41, 45);
+                timing(s, c, l[3], 0, 41, 45);
+                let reader = solid(s, "#ffffff");
+                timing(s, c, reader, 0, 0, 20);
+                let e = r#"var c = thisLayer["contai" + "ningCo" + "mp"]; c["lay" + "er"](2).transform.position"#;
+                run(s, "prop.setExpression", json!({"layer": reader, "path": "transform/position", "expression": e}));
+                l.push(reader);
+            },
+            |s, _, l| _ = run(s, "layer.arrange", json!({"layers": [l[2]], "to": "forward"})),
+            Keep::Part,
+        ),
     ];
     let expr = effectcraft_host::session().expr.expect("an expression engine");
     for (name, setup, edit, expect) in scenarios {

@@ -1005,8 +1005,34 @@ fn a_reorder_reaches_all_of_a_layer_reading_other_times() {
         let mut q = p.clone();
         q.comp_mut(id).unwrap().layers.swap(0, 1);
         let dirty = stack_dirty(&q, &p, id).expect("a reorder keeps some frames");
-        let reaches_later = dirty.iter().any(|&(s, e)| s < secs(5.0) && e > secs(1.0));
-        assert_eq!(reaches_later, echo, "echo {echo}: {dirty:?}");
+        if echo {
+            assert!(dirty.iter().any(|&(s, e)| s <= secs(0.0) && e >= secs(5.0)), "echo: {dirty:?}");
+        } else {
+            assert!(dirty.iter().all(|&(_, e)| e <= secs(1.0)), "without echo: {dirty:?}");
+        }
+    }
+}
+
+/// An expression can look a layer up in ways its text doesn't show (a name it computes): a reorder
+/// reaches all of an expression layer, even one that keeps its index and crosses nothing.
+#[test]
+fn a_reorder_reaches_all_of_an_expression_layer_that_stays_put() {
+    let still = (5.0, 10.0);
+    let span = (secs(still.0), secs(still.1));
+    for expression in [false, true] {
+        let (mut p, id) = stack(&[(0.0, 1.0), (2.0, 3.0), still]);
+        if expression {
+            let position = p.comp_mut(id).unwrap().layers[2].props.prop_mut("transform/position").unwrap();
+            position.expr = Some(crate::Expression { text: "value".into(), enabled: true });
+        }
+        let mut q = p.clone();
+        q.comp_mut(id).unwrap().layers.swap(0, 1);
+        let dirty = stack_dirty(&q, &p, id).expect("a reorder keeps some frames");
+        if expression {
+            assert!(dirty.iter().any(|&(s, e)| s <= span.0 && e >= span.1), "expression: {dirty:?}");
+        } else {
+            assert!(dirty.iter().all(|&(s, e)| e <= span.0 || s >= span.1), "without an expression: {dirty:?}");
+        }
     }
 }
 
