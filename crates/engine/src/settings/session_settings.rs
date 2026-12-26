@@ -273,10 +273,26 @@ impl Session {
         self.disk_cache = Some(dc);
     }
 
-    /// Write settings to the config store.
+    /// Write settings to the config store. The view presets stay as the store has them: only the
+    /// preset commands and `prefs.set` change them, and another running copy of the app may have
+    /// saved some since this one read them.
     pub fn save_prefs(&self) {
+        let Some(c) = &self.config else { return };
+        let mut prefs = self.prefs.clone();
+        if let Some(saved) = c.read(PREFS_FILE) {
+            crate::commands::view_presets::take_saved_presets(&mut prefs, &saved);
+        }
+        self.write_prefs(&prefs);
+    }
+
+    /// [`Session::save_prefs`] after a change that set the view presets themselves.
+    pub(crate) fn save_prefs_and_presets(&self) {
+        self.write_prefs(&self.prefs);
+    }
+
+    fn write_prefs(&self, prefs: &Prefs) {
         if let Some(c) = &self.config
-            && let Err(e) = c.write(PREFS_FILE, &self.prefs.to_json())
+            && let Err(e) = c.write(PREFS_FILE, &prefs.to_json())
         {
             log::warn!("saving settings: {e}");
         }

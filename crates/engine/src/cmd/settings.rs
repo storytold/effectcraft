@@ -30,6 +30,11 @@ fn prefs_set(s: &mut Session, p: &Value) -> Result<Value> {
     if pairs.is_empty() {
         return Err(bad("prefs.set", "give `key` and `value` (or `values: {key: value}`)"));
     }
+    // The preset list (or the next preset id) given by name is the user's new one.
+    let presets = pairs.iter().any(|(k, _)| k.starts_with("viewPreset"));
+    if presets {
+        super::view_presets::reload_presets(s);
+    }
     let mut next = s.prefs.clone();
     for (k, v) in &pairs {
         next.set(k, v.clone()).map_err(|e| bad("prefs.set", e))?;
@@ -37,9 +42,15 @@ fn prefs_set(s: &mut Session, p: &Value) -> Result<Value> {
     if s.running_for_script() && !next.scripting.same_permissions(&s.prefs.scripting) {
         return Err(EngineError::Other(SCRIPT_PERMISSIONS.into()));
     }
+    // A deleted preset's id is never given again.
+    next.view_preset_next_id = next.view_preset_next_id.max(s.prefs.view_preset_next_id);
     s.prefs = next;
     s.prefs_changed();
-    s.save_prefs();
+    if presets {
+        s.save_prefs_and_presets();
+    } else {
+        s.save_prefs();
+    }
     let out: serde_json::Map<String, Value> = pairs.iter().map(|(k, _)| (k.clone(), s.prefs.get(k).unwrap_or(Value::Null))).collect();
     Ok(Value::Object(out))
 }

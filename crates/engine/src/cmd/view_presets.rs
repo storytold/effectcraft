@@ -7,7 +7,8 @@
 //! menu then offers to update it), and picking it again or Reset 3D View goes back to it.
 //!
 //! The commands write the settings at once, like the other saved presets: none of them is an
-//! undo step.
+//! undo step. Several running copies of the app share the settings file, so the list is read from
+//! it again before it is used.
 
 use effectcraft_project::ItemId;
 use effectcraft_render::EvalCtx;
@@ -61,6 +62,7 @@ pub fn view_name(s: &Session, v: View3D) -> String {
 
 /// Give comp `cid` the saved angle of preset `id` when it has not shown the preset yet.
 pub(super) fn ensure_base(s: &mut Session, cid: ItemId, id: u32) -> std::result::Result<(), String> {
+    reload_presets(s);
     let Some(i) = find(s, id) else { return Err(format!("no view preset {id}")) };
     if views(s, cid).bases.contains_key(&View3D::Preset(id)) {
         return Ok(());
@@ -96,6 +98,39 @@ fn find(s: &Session, id: u32) -> Option<usize> {
     s.prefs.view_presets.iter().position(|v| v.id == id)
 }
 
+/// Give `prefs` the preset list of settings file text `text`, and the larger next preset id.
+/// Nothing changes when the text holds no preset list. True when something changed.
+pub(crate) fn take_saved_presets(prefs: &mut Prefs, text: &str) -> bool {
+    // (`Prefs::from_json` gives no presets for what it can't read.)
+    if !serde_json::from_str::<Value>(text).is_ok_and(|v| v.get("viewPresets").is_some_and(Value::is_array)) {
+        return false;
+    }
+    let saved = Prefs::from_json(text);
+    let next = prefs.view_preset_next_id.max(saved.view_preset_next_id);
+    let changed = prefs.view_presets != saved.view_presets || prefs.view_preset_next_id != next;
+    prefs.view_presets = saved.view_presets;
+    prefs.view_preset_next_id = next;
+    changed
+}
+
+/// Read the presets from the settings file again: another running copy of the app may have saved,
+/// renamed or deleted some since this one read it. A replaced angle shows at once. A preset deleted
+/// there leaves the views here, except a moved one, which stays where it was put.
+pub(crate) fn reload_presets(s: &mut Session) {
+    let Some(text) = s.config.as_ref().and_then(|c| c.read(PREFS_FILE)) else { return };
+    let had: Vec<u32> = s.prefs.view_presets.iter().map(|p| p.id).collect();
+    if !take_saved_presets(&mut s.prefs, &text) {
+        return;
+    }
+    s.prefs_revision += 1;
+    for id in had {
+        if find(s, id).is_none() {
+            leave_preset(s, id, true);
+        }
+    }
+    fit_bases_to_comps(s);
+}
+
 /// Store the presets. In the settings file only they (and the id counter) change: the other
 /// settings stay as last saved, since an open Settings dialog may hold changes not confirmed yet.
 /// With no settings file yet, none was ever saved: the others are written as the defaults a
@@ -112,9 +147,10 @@ fn save_settings(s: &mut Session) {
     s.prefs_revision += 1;
 }
 
-/// Preset `id` changed: every comp that has shown it goes to its new angle (comp sizes differ, so
-/// each gets the preset's camera at its own size).
-fn refresh_preset(s: &mut Session, id: u32) {
+/// Preset `id` got a new angle from comp `from`: every comp that has shown it takes it (comp sizes
+/// differ, so each gets the preset's camera at its own size). `from` shows it; a view moved in
+/// another comp stays where it was put.
+fn refresh_preset(s: &mut Session, id: u32, from: ItemId) {
     let Some(i) = find(s, id) else { return };
     let preset = s.prefs.view_presets[i].clone();
     let v = View3D::Preset(id);
@@ -127,8 +163,11 @@ fn refresh_preset(s: &mut Session, id: u32) {
         .collect();
     for (cid, w, h) in sizes {
         let vs = views(s, cid);
+        // (A view camera equal to the old angle is no move.)
+        if cid == from || !vs.is_changed(v) {
+            vs.cams.remove(&v);
+        }
         vs.bases.insert(v, preset_cam(&preset, w, h));
-        vs.cams.remove(&v);
     }
 }
 
@@ -180,6 +219,7 @@ fn active_view_cam(s: &Session, cid: ItemId) -> Result<ViewCam> {
 /// the preset shows, from its menu row (`view.applyPreset`) or by `view.set3DView` and
 /// `view.setPaneView`. A comp keeps one camera per view, so every pane showing the preset follows.
 pub(super) fn restore(s: &mut Session, cid: ItemId, id: u32) -> std::result::Result<(), String> {
+    reload_presets(s);
     let Some(i) = find(s, id) else { return Err(format!("no view preset {id}")) };
     let (w, h) = comp_wh(s, cid).map_err(|e| e.to_string())?;
     let cam = preset_cam(&s.prefs.view_presets[i], w, h);
@@ -215,6 +255,7 @@ fn save_preset(s: &mut Session, p: &Value) -> Result<Value> {
     let (w, h) = comp_wh(s, cid)?;
     let shown = views(s, cid).current;
     let cam = if shown == View3D::ActiveCamera { active_view_cam(s, cid)? } else { views(s, cid).cam(shown, w, h) };
+    reload_presets(s);
     let existing = s.prefs.view_presets.iter().position(|v| v.name == name);
     if existing.is_some() && !replace {
         return Err(bad(CMD, format!("a preset named “{name}” exists")));
@@ -235,7 +276,7 @@ fn save_preset(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // This comp, and every comp that shows the preset, gets it as the settings give it back.
     views(s, cid).bases.insert(View3D::Preset(id), cam);
-    refresh_preset(s, id);
+    refresh_preset(s, id, cid);
     save_settings(s);
     Ok(json!({"id": id, "view": views(s, cid).current.id()}))
 }
@@ -249,15 +290,17 @@ fn update_preset(s: &mut Session, p: &Value) -> Result<Value> {
     let View3D::Preset(id) = shown else {
         return Err(bad(CMD, "the current 3D view is not a view preset"));
     };
-    let i = find(s, id).ok_or_else(|| bad(CMD, format!("no view preset {id}")))?;
+    // Taken before the reload, which takes an unmoved view off a preset deleted elsewhere.
     let cam = views(s, cid).cam(shown, w, h);
+    reload_presets(s);
+    let i = find(s, id).ok_or_else(|| bad(CMD, format!("no view preset {id}")))?;
     let name = s.prefs.view_presets[i].name.clone();
     let preset = preset_from_cam(id, &name, &cam, w, h);
     if !preset.is_valid() {
         return Err(unsavable(CMD));
     }
     s.prefs.view_presets[i] = preset;
-    refresh_preset(s, id);
+    refresh_preset(s, id, cid);
     save_settings(s);
     Ok(json!({"id": id}))
 }
@@ -267,6 +310,7 @@ fn rename_preset(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "view.renamePreset";
     let id = id_p(p, CMD)?;
     let name = name_p(p, CMD)?.to_string();
+    reload_presets(s);
     let i = find(s, id).ok_or_else(|| bad(CMD, format!("no view preset {id}")))?;
     if s.prefs.view_presets.iter().any(|v| v.id != id && v.name == name) {
         return Err(bad(CMD, format!("a preset named “{name}” exists")));
@@ -282,10 +326,27 @@ fn rename_preset(s: &mut Session, p: &Value) -> Result<Value> {
 fn delete_preset(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "view.deletePreset";
     let id = id_p(p, CMD)?;
+    reload_presets(s);
     let i = find(s, id).ok_or_else(|| bad(CMD, format!("no view preset {id}")))?;
     s.prefs.view_presets.remove(i);
+    leave_preset(s, id, false);
+    save_settings(s);
+    Ok(Value::Null)
+}
+
+/// Views showing preset `id`, which is gone, go to Default. With `keep_moved`, a comp whose view of
+/// it was moved keeps showing that.
+fn leave_preset(s: &mut Session, id: u32, keep_moved: bool) {
     let v = View3D::Preset(id);
+    if let Some(lv) = s.state.locked_viewer.as_mut().filter(|lv| lv.view == v)
+        && !(keep_moved && s.state.views3d.get(&lv.comp).is_some_and(|vs| vs.is_changed(v)))
+    {
+        lv.view = View3D::Default;
+    }
     for vs in s.state.views3d.values_mut() {
+        if keep_moved && vs.is_changed(v) {
+            continue;
+        }
         if vs.current == v {
             vs.current = View3D::Default;
         }
@@ -300,15 +361,11 @@ fn delete_preset(s: &mut Session, p: &Value) -> Result<Value> {
         vs.cams.remove(&v);
         vs.bases.remove(&v);
     }
-    if let Some(lv) = s.state.locked_viewer.as_mut().filter(|lv| lv.view == v) {
-        lv.view = View3D::Default;
-    }
-    save_settings(s);
-    Ok(Value::Null)
 }
 
 /// `view.presets`: the saved view presets.
 fn list(s: &mut Session, _: &Value) -> Result<Value> {
+    reload_presets(s);
     Ok(json!(s.prefs.view_presets.iter().map(|v| json!({"id": v.id, "name": v.name, "view": View3D::Preset(v.id).id()})).collect::<Vec<_>>()))
 }
 

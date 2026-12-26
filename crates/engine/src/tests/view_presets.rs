@@ -535,3 +535,102 @@ fn preset_views_round_trip_through_the_editor_state() {
     let old: Views3D = serde_json::from_value(json!({"current": "Custom2", "last": "Front"})).unwrap();
     assert_eq!((old.current, old.last), (View3D::Custom2, View3D::Front));
 }
+
+/// Two running copies of the app, sharing one settings folder.
+fn two_copies() -> (std::sync::Arc<crate::config::MemoryConfig>, Session, Session) {
+    let store = std::sync::Arc::new(crate::config::MemoryConfig::default());
+    let copy = || {
+        let mut s = Session { config: Some(store.clone()), ..Default::default() };
+        s.load_settings();
+        new_comp(&mut s, 640, 360);
+        s.execute("view.3d.default", json!({})).unwrap();
+        s
+    };
+    let (a, b) = (copy(), copy());
+    (store, a, b)
+}
+
+fn stored_names(store: &crate::config::MemoryConfig) -> Vec<String> {
+    use crate::config::ConfigStore;
+    let text = store.read(crate::prefs::PREFS_FILE).unwrap();
+    crate::prefs::Prefs::from_json(&text).view_presets.into_iter().map(|p| p.name).collect()
+}
+
+/// A copy of the app that read the settings before another one saved a preset keeps it: in its own
+/// preset commands (which also give no id twice) and when it saves any other setting.
+#[test]
+fn two_running_copies_keep_each_others_presets() {
+    let (store, mut a, mut b) = two_copies();
+    let hero = save(&mut a, "Hero");
+    assert_ne!(save(&mut b, "Side"), hero);
+    assert_eq!(stored_names(&store), ["Hero", "Side"]);
+    save(&mut a, "Third");
+    b.execute("prefs.set", json!({"key": "general.recentItems", "value": 7})).unwrap();
+    assert_eq!(stored_names(&store), ["Hero", "Side", "Third"], "another setting saved");
+    a.execute("view.deletePreset", json!({"id": hero})).unwrap();
+    assert!(b.execute("view.set3DView", json!({"view": format!("preset{hero}")})).is_err(), "deleted there");
+    b.execute("view.renamePreset", json!({"id": hero + 1, "name": "Left side"})).unwrap();
+    assert_eq!(stored_names(&store), ["Left side", "Third"], "the deleted preset does not come back");
+    b.execute("prefs.set", json!({"key": "viewPresets", "value": []})).unwrap();
+    assert!(stored_names(&store).is_empty(), "a list given by name is stored");
+}
+
+/// A preset another copy deleted leaves this one's views: an unmoved view goes to Default, a moved
+/// one stays where it was put.
+#[test]
+fn a_preset_deleted_by_another_copy_keeps_a_moved_view() {
+    let (_store, mut a, mut b) = two_copies();
+    let (still, moved) = (save(&mut a, "Still"), save(&mut a, "Moved"));
+    b.execute("view.setPaneView", json!({"position": 0, "view": format!("preset{still}")})).unwrap();
+    b.execute("view.applyPreset", json!({"id": moved})).unwrap();
+    b.execute("camera.orbit", json!({"yaw": 25.0})).unwrap();
+    let cam = vs(&b).cam(View3D::Preset(moved), 640.0, 360.0);
+    a.execute("view.deletePreset", json!({"id": still})).unwrap();
+    a.execute("view.deletePreset", json!({"id": moved})).unwrap();
+    b.execute("view.presets", json!({})).unwrap();
+    assert_eq!(vs(&b).pane(0), View3D::Default);
+    assert_eq!(current(&b), View3D::Preset(moved));
+    assert!(same_cam(&vs(&b).cam(View3D::Preset(moved), 640.0, 360.0), &cam));
+}
+
+/// Updating or replacing a preset from one comp leaves another comp's moved view where it was put;
+/// that comp's saved angle is the new one.
+#[test]
+fn a_new_preset_angle_leaves_another_comps_moved_view() {
+    for replace in [false, true] {
+        let mut s = session(640, 360);
+        let a = s.active_comp_id().unwrap();
+        s.execute("view.3d.default", json!({})).unwrap();
+        let id = save(&mut s, "Hero");
+        new_comp(&mut s, 640, 360);
+        let b = s.active_comp_id().unwrap();
+        s.execute("view.applyPreset", json!({"id": id})).unwrap();
+        s.execute("camera.orbit", json!({"yaw": 15.0})).unwrap();
+        let in_b = vs(&s).cam(View3D::Preset(id), 640.0, 360.0);
+        s.execute("comp.open", json!({"comp": a.0})).unwrap();
+        s.execute("view.applyPreset", json!({"id": id})).unwrap();
+        s.execute("camera.orbit", json!({"yaw": 40.0})).unwrap();
+        if replace {
+            s.execute("view.savePreset", json!({"name": "Hero", "replace": true})).unwrap();
+        } else {
+            s.execute("view.updatePreset", json!({})).unwrap();
+        }
+        let v = View3D::Preset(id);
+        assert!(!vs(&s).is_changed(v), "the comp it was saved from shows the new angle");
+        let other = &s.state.views3d[&b];
+        assert!(other.is_changed(v), "replace: {replace}");
+        assert!(same_cam(&other.cam(v, 640.0, 360.0), &in_b), "replace: {replace}");
+        assert!(same_cam(&other.bases[&v], &vs(&s).cam(v, 640.0, 360.0)), "replace: {replace}");
+    }
+}
+
+/// `prefs.set` cannot make a deleted preset's id be given again.
+#[test]
+fn prefs_set_cannot_lower_the_next_preset_id() {
+    let mut s = session(640, 360);
+    s.execute("view.3d.default", json!({})).unwrap();
+    let id = save(&mut s, "Hero");
+    s.execute("view.deletePreset", json!({"id": id})).unwrap();
+    s.execute("prefs.set", json!({"key": "viewPresetNextId", "value": 1})).unwrap();
+    assert_ne!(save(&mut s, "Side"), id);
+}
