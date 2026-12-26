@@ -361,6 +361,7 @@ fn unprecompose_warnings(comp: &effectcraft_project::Comp, layer: &Layer, nested
         why.push("a property of another layer refers to it (that reference is cleared)".to_string());
     }
     why.extend(expression_warnings(comp, layer, nested.layers.len()));
+    why.extend(nested_expression_warnings(comp, layer, nested));
     if layer.blend_mode != effectcraft_color::BlendMode::default() {
         why.push("the layer has a blending mode".to_string());
     }
@@ -467,6 +468,31 @@ fn expression_warnings(comp: &effectcraft_project::Comp, layer: &Layer, added: u
             }
             if p.expr.as_ref().is_some_and(|e| names_it(&e.text)) {
                 out.push(format!("layer “{}” {} has an expression that refers to “{}” (it will no longer find it)", o.name, p.name, layer.name));
+            }
+        });
+    }
+    out
+}
+
+/// One warning per property of a nested layer whose expression would find a different layer once
+/// the copies are in `comp`: one naming, in quotes, a nested layer that is renamed because another
+/// layer of `comp` has its name (it would find that layer), or one naming a nested layer by an
+/// index that moves because the pre-comp layer is not the first. Detection is by text, as in
+/// [`expression_warnings`]; the expressions are left as they are.
+fn nested_expression_warnings(comp: &effectcraft_project::Comp, layer: &Layer, nested: &effectcraft_project::Comp) -> Vec<String> {
+    let taken = |name: &str| comp.layers.iter().any(|o| o.id != layer.id && o.name == name);
+    let renamed: Vec<&str> = nested.layers.iter().map(|l| l.name.as_str()).filter(|n| taken(n)).collect();
+    let moved = comp.layers.iter().position(|l| l.id == layer.id).is_some_and(|at| at > 0);
+    let len = nested.layers.len();
+    let mut out = vec![];
+    for n in &nested.layers {
+        n.props.walk("", &mut |_, p| {
+            let Some(e) = &p.expr else { return };
+            if let Some(name) = renamed.iter().find(|r| e.text.contains(&format!("\"{r}\"")) || e.text.contains(&format!("'{r}'"))) {
+                out.push(format!("layer “{}” {} has an expression that names “{name}”, which is renamed (it would find this comp's “{name}”)", n.name, p.name));
+            }
+            if moved && indexed_layers(&e.text).iter().any(|i| (1..=len).contains(i)) {
+                out.push(format!("layer “{}” {} has an expression that names a layer by number, and the nested layers are renumbered", n.name, p.name));
             }
         });
     }

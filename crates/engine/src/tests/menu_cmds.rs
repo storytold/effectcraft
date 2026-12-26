@@ -2999,6 +2999,70 @@ fn unprecompose_warns_when_it_renumbers_the_layers_an_expression_names() {
     assert!(!warned(&mut s, index - 1), "a number above it");
 }
 
+/// A nested layer whose name the parent comp already uses is renamed when expanded, so an
+/// expression inside the nested comp that names it would read the parent comp's layer of that
+/// name instead (#5743): refused, or the expression still reads the nested layer.
+#[test]
+fn unprecompose_keeps_nested_expressions_on_their_own_layers() {
+    let mut s = Session::default();
+    let comp = json!({"width": 64, "height": 48, "duration": 2, "frameRate": 10});
+    let new_comp = |s: &mut Session, name: &str| {
+        let mut p = comp.clone();
+        p["name"] = json!(name);
+        let id = s.execute("comp.new", p).unwrap()["comp"].as_u64().unwrap();
+        s.execute("comp.open", json!({"comp": id})).unwrap();
+        id
+    };
+    let named_solid = |s: &mut Session, name: &str, pos: [f64; 2]| {
+        let l = solid(s, "#ff0000");
+        s.execute("layer.rename", json!({"layers": [l], "name": name})).unwrap();
+        s.execute("prop.set", json!({"layer": l, "path": "transform/position", "value": pos})).unwrap();
+        l
+    };
+    let inner = new_comp(&mut s, "Inner");
+    named_solid(&mut s, "Dot", [10.0, 10.0]);
+    let follower = named_solid(&mut s, "Follower", [0.0, 0.0]);
+    let text = "thisComp.layer(\"Dot\").transform.position";
+    s.execute("prop.setExpression", json!({"layer": follower, "path": "transform/position", "expression": text})).unwrap();
+    new_comp(&mut s, "Outer");
+    let other = named_solid(&mut s, "Dot", [50.0, 40.0]);
+    let pre = s.execute("layer.addItem", json!({"item": inner, "time": 0.0})).unwrap()["layer"].as_u64().unwrap();
+
+    let Ok(r) = s.execute("layer.unprecompose", json!({"layers": [pre]})) else { return };
+    let expr = layer(&s, id_named(&s, "Follower")).transform().unwrap().get("position").unwrap().expr.clone().unwrap().text;
+    let target = expr.split('"').nth(1).unwrap().to_string();
+    assert_ne!(id_named(&s, &target), other, "`{expr}` now names the parent comp's “Dot”; warnings: {}", r["warnings"]);
+}
+
+/// An expression inside the nested comp that names a nested layer the expansion renames (its name
+/// is taken in the parent comp), or names one by an index that moves (the pre-comp layer is not
+/// the first), would find another layer: a warning. Names that don't clash and indexes that stay
+/// are no warning.
+#[test]
+fn unprecompose_warns_about_nested_expressions_that_would_find_another_layer() {
+    let nested_expression = |text: &str| {
+        let (mut s, outer, inner, pre) = unprecompose_scene();
+        s.execute("comp.open", json!({"comp": inner})).unwrap();
+        let b = id_named(&s, "B");
+        s.execute("prop.setExpression", json!({"layer": b, "path": "transform/rotation", "expression": text})).unwrap();
+        s.execute("comp.open", json!({"comp": outer.0})).unwrap();
+        (s, pre)
+    };
+    let dry = |s: &mut Session, pre: u64| s.execute("layer.unprecompose", json!({"layers": [pre], "dryRun": true})).unwrap()["warnings"].clone();
+
+    let (mut s, pre) = nested_expression("thisComp.layer(\"A\").transform.rotation");
+    assert_eq!(dry(&mut s, pre), json!([]), "no layer of the parent comp is named “A”");
+    let d = solid(&mut s, "#ffff00");
+    s.execute("layer.rename", json!({"layers": [d], "name": "A"})).unwrap();
+    warned_then_forced(&mut s, pre, "names “A”, which is renamed");
+
+    let (mut s, pre) = nested_expression("thisComp.layer(1).transform.rotation");
+    s.execute("layer.arrange", json!({"layers": [pre], "to": "front"})).unwrap();
+    assert_eq!(dry(&mut s, pre), json!([]), "the pre-comp layer is the first, so the nested indexes stay");
+    s.execute("layer.arrange", json!({"layers": [id_named(&s, "C")], "to": "front"})).unwrap();
+    warned_then_forced(&mut s, pre, "the nested layers are renumbered");
+}
+
 /// A nested comp that preserves its own frame rate (10 fps in a 30 fps comp) samples its layers on
 /// its own frames; expanded, they would change on every frame of the parent: a warning. Without
 /// Preserve Frame Rate the nested layers are sampled at the parent's times already: no warning.
