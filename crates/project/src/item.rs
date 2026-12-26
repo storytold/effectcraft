@@ -18,7 +18,7 @@ pub(crate) fn name_stem(base: &str) -> &str {
     }
 }
 
-pub(crate) fn numbered_name(base: &str, taken: impl Fn(&str) -> bool) -> String {
+pub(crate) fn numbered_name(base: &str, mut taken: impl FnMut(&str) -> bool) -> String {
     let stem = name_stem(base);
     (2u64..).map(|k| format!("{stem} {k}")).find(|n| !taken(n)).unwrap_or_default()
 }
@@ -124,6 +124,8 @@ impl Default for Project {
             render_queue: Vec::new(),
             render_templates: Default::default(),
             render_prefs: Default::default(),
+            instance_ids: Default::default(),
+            comp_ids: Default::default(),
         }
     }
 }
@@ -269,7 +271,23 @@ impl Project {
     /// `numbered_name` gives it (`Comp 1` → `Comp 2`, `Name` → `Name 2`, then `Name 3`,
     /// `v-b1.mp4` → `v-b1.mp4 2`). Items for which `ignore` holds don't count.
     pub fn numbered_item_name(&self, base: &str, ignore: impl Fn(&Item) -> bool) -> String {
-        numbered_name(base, |n| self.items.values().any(|i| i.name == n && !ignore(i)))
+        // Try the common first candidate without allocating an index. On collisions, group
+        // exact matches in item order so ignore still sees only the same items in the same order.
+        let mut by_name: Option<std::collections::HashMap<&str, Vec<&Item>>> = None;
+        numbered_name(base, |n| {
+            if let Some(index) = &by_name {
+                return index.get(n).is_some_and(|items| items.iter().any(|item| !ignore(item)));
+            }
+            if !self.items.values().any(|i| i.name == n && !ignore(i)) {
+                return false;
+            }
+            let mut index = std::collections::HashMap::new();
+            for item in self.items.values() {
+                index.entry(item.name.as_str()).or_insert_with(Vec::new).push(item);
+            }
+            by_name = Some(index);
+            true
+        })
     }
     /// `base` when no project item has that name, else the next free numbered name as
     /// [`Project::numbered_item_name`] gives it. Items for which `ignore` holds don't count.
@@ -278,10 +296,6 @@ impl Project {
     }
     pub fn folder_named(&self, name: &str) -> Option<ItemId> {
         self.items.values().find(|i| i.is_folder() && i.name == name).map(|i| i.id)
-    }
-    /// Find the comp that contains `layer`.
-    pub fn comp_of_layer(&self, layer: LayerId) -> Option<ItemId> {
-        self.comps().find(|(_, c)| c.layer(layer).is_some()).map(|(id, _)| *id)
     }
     /// The compositions whose layers use `item` as their source (footage, solid, 3D model or
     /// precomp), each with how many of its layers do, ordered by comp name then id. Only direct
@@ -302,13 +316,15 @@ impl Project {
     }
     /// Whether comp `inner` is (transitively) nested inside comp `outer` (to prevent cycles).
     pub fn comp_contains(&self, outer: ItemId, inner: ItemId) -> bool {
+        outer == inner || self.comp_any_source(outer, |s| matches!(s, LayerSource::Comp { item } if *item == inner))
+    }
+    /// Whether a layer of comp `outer`, or of a comp nested in it at any depth, has a source
+    /// `f` holds for.
+    pub fn comp_any_source(&self, outer: ItemId, mut f: impl FnMut(&LayerSource) -> bool) -> bool {
         // A walk with a stack and a visited set rather than recursion (#1237): a damaged project
-        // may hold a precomp cycle that doesn't pass `inner` (recursion never ended), a long
-        // chain must not use up the call stack, and comps shared by many paths are visited once
-        // (recursion re-walked them for every path).
-        if outer == inner {
-            return true;
-        }
+        // may hold a precomp cycle (recursion never ended), a long chain must not use up the
+        // call stack, and comps shared by many paths are visited once (recursion re-walked them
+        // for every path).
         let mut seen = std::collections::HashSet::new();
         let mut stack = vec![outer];
         while let Some(id) = stack.pop() {
@@ -317,13 +333,13 @@ impl Project {
             }
             let Some(c) = self.comp(id) else { continue };
             for l in &c.layers {
-                if let LayerSource::Comp { item } = l.source {
-                    if item == inner {
-                        return true;
-                    }
-                    if !seen.contains(&item) {
-                        stack.push(item);
-                    }
+                if f(&l.source) {
+                    return true;
+                }
+                if let LayerSource::Comp { item } = l.source
+                    && !seen.contains(&item)
+                {
+                    stack.push(item);
                 }
             }
         }
@@ -333,11 +349,18 @@ impl Project {
     pub fn fix_next_id(&mut self) {
         let mut m = self.next_id;
         for (id, it) in &self.items {
-            // Saturating: a damaged file's ids must not overflow (the import then refuses it).
+            // Saturating: a damaged file's ids must not overflow (loading then refuses it,
+            // see `limits::MAX_NEXT_ID`).
             m = m.max(id.0.saturating_add(1));
             if let ItemKind::Comp(c) = &it.kind {
                 for l in &c.layers {
                     m = m.max(l.id.0.saturating_add(1)).max(l.props.max_uid().saturating_add(1));
+                }
+                // Essential Graphics controls take their ids from the same counter.
+                if let Some(eg) = &c.essential {
+                    for ctl in eg.flat() {
+                        m = m.max(ctl.id.saturating_add(1));
+                    }
                 }
             }
         }
@@ -365,8 +388,9 @@ impl Project {
     }
     /// The project file's text: the project with the version that wrote it (`savedBy`), checked
     /// to read back, so a save never writes a file that can't be opened. Values JSON can't hold
-    /// (NaN or infinity, written as `null`, and nesting too deep to parse) are refused on every
-    /// save; debug builds also read the text back.
+    /// (NaN or infinity, written as `null`, and nesting too deep to parse) and an id counter past
+    /// [`limits::MAX_NEXT_ID`] (which loading refuses) are refused on every save; debug builds
+    /// also read the text back.
     pub fn to_file_json(&self) -> Result<String, ProjectError> {
         self.to_file_json_with_view(&SavedView::default(), false)
     }
@@ -375,6 +399,7 @@ impl Project {
     pub fn to_file_json_with_view(&self, view: &SavedView, compact: bool) -> Result<String, ProjectError> {
         craft_ecproj_format::check_schema(self.schema)
             .map_err(|e| ProjectError::Invalid(format!("the project can't be saved: it holds a value a project file can't store ({e})")))?;
+        self.check_next_id_savable()?;
         let file = craft_ecproj_format::File::new(APP_VERSION, view, self);
         file_check::check(&file)
             .map_err(|e| ProjectError::Invalid(format!("the project can't be saved: it holds a value a project file can't store ({e})")))?;
@@ -385,6 +410,23 @@ impl Project {
             .map_err(|e| ProjectError::Invalid(format!("the project can't be saved: it holds a value a project file can't store ({e})")))?;
         Ok(text)
     }
+    /// Refuses an id counter past [`limits::MAX_NEXT_ID`]: loading refuses a file with one, so a
+    /// file written with it could not be opened again (a project loaded at the limit passes it
+    /// with its next new id). Every writer of a project file that opens again (save, Collect
+    /// Files, template export, auto-save) checks this before [`Project::to_json`] or
+    /// [`Project::to_json_compact`], which don't.
+    pub fn check_next_id_savable(&self) -> Result<(), ProjectError> {
+        if self.next_id > limits::MAX_NEXT_ID {
+            return Err(ProjectError::Invalid(format!(
+                "the project can't be saved: its ids reach {}, past the largest a project file can hold ({})",
+                self.next_id,
+                limits::MAX_NEXT_ID
+            )));
+        }
+        Ok(())
+    }
+    /// The project as pretty JSON, unchecked: call [`Project::check_next_id_savable`] first when
+    /// the text is written to a file.
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).unwrap_or_default()
     }
@@ -398,10 +440,32 @@ impl Project {
     /// [`Project::from_json`], also returning one line per value that was out of [`limits`] and
     /// was corrected (a composition of a billion pixels, a zero frame rate…), so a corrupt or
     /// hostile file still opens, within bounds, and the user can be told what changed.
+    ///
+    /// A file whose id counter is past [`limits::MAX_NEXT_ID`] is refused; for the app's own copy
+    /// of the open project (which may have allocated past it since it was opened) use
+    /// [`Project::from_json_transfer`].
     pub fn from_json_repaired(s: &str) -> Result<(Project, Vec<String>), ProjectError> {
+        Project::read_json(s, true)
+    }
+    /// [`Project::from_json`] for a copy of the open project handed to another engine instance (a
+    /// render or analysis worker, the web frame worker): the same repairs, but no file-open
+    /// refusal of an id counter past [`limits::MAX_NEXT_ID`]. A project loaded at the limit that
+    /// then allocated is still the user's open project, and the worker must run its jobs; only
+    /// writing it to a file is refused ([`Project::check_next_id_savable`]).
+    pub fn from_json_transfer(s: &str) -> Result<Project, ProjectError> {
+        Project::read_json(s, false).map(|(p, _)| p)
+    }
+    fn read_json(s: &str, file_open: bool) -> Result<(Project, Vec<String>), ProjectError> {
         let mut p: Project = serde_json::from_str(s).map_err(|e| ProjectError::Invalid(e.to_string()))?;
         craft_ecproj_format::check_schema(p.schema).map_err(|e| ProjectError::Invalid(e.to_string()))?;
         p.fix_next_id();
+        if file_open && p.next_id > limits::MAX_NEXT_ID {
+            return Err(ProjectError::Invalid(format!(
+                "project ids reach {}, past the largest this version can allocate safely ({})",
+                p.next_id,
+                limits::MAX_NEXT_ID
+            )));
+        }
         let mut notes = vec![];
         for item in p.items.values_mut() {
             limits::repair_item(item, &mut notes);

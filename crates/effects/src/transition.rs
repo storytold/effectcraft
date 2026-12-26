@@ -13,7 +13,7 @@ use crate::sim2::{Piece, PiecePlan, PieceTex, rot_axis, sort_far_first};
 use crate::util::{Plane, gauss_plane, hash1, layer_rect, remap, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, ParamSpec, col, num, p, popup, slider};
 
-fn spec(id: &'static str, name: &'static str, params: Vec<ParamSpec>, render: crate::RenderFn) -> EffectSpec {
+pub(crate) fn spec(id: &'static str, name: &'static str, params: Vec<ParamSpec>, render: crate::RenderFn) -> EffectSpec {
     EffectSpec { id, name, category: "Transition", params, render, gpu: false, float: true }
 }
 
@@ -47,8 +47,8 @@ pub fn place_layer(ctx: &EffectCtx, b: &Buf, other: &crate::LayerPixels, mode: u
 }
 
 /// Largest distance from `c` to a corner of the buffer.
-fn max_corner_dist(b: &Buf, c: (f64, f64), metric: impl Fn(f64, f64) -> f64) -> f64 {
-    let (w, h) = (b.img.width as f64, b.img.height as f64);
+pub fn max_corner_dist(size: (u32, u32), c: (f64, f64), metric: impl Fn(f64, f64) -> f64) -> f64 {
+    let (w, h) = (size.0 as f64, size.1 as f64);
     [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].iter().map(|(x, y)| metric(x - c.0, y - c.1)).fold(1e-6, f64::max)
 }
 
@@ -247,8 +247,10 @@ pub(crate) fn card_wipe_plan(ctx: &EffectCtx, b: &Buf) -> Option<PiecePlan> {
     };
     let (jx, jy, jz, js) =
         (f("positionJitter/xJitterAmount"), f("positionJitter/yJitterAmount"), f("positionJitter/zJitterAmount"), f("positionJitter/jitterSpeed"));
+    let (jys, jzs) = (f("positionJitter/yJitterSpeed"), f("positionJitter/zJitterSpeed"));
     let (rjx, rjy, rjz, rjs) =
         (f("rotationJitter/xRotJitterAmount"), f("rotationJitter/yRotJitterAmount"), f("rotationJitter/zRotJitterAmount"), f("rotationJitter/rotJitterSpeed"));
+    let (rjys, rjzs) = (f("rotationJitter/yRotJitterSpeed"), f("rotationJitter/zRotJitterSpeed"));
     let mut pieces: Vec<Piece> = (0..rows * cols)
         .into_par_iter()
         .filter_map(|k| {
@@ -287,12 +289,12 @@ pub(crate) fn card_wipe_plan(ctx: &EffectCtx, b: &Buf) -> Option<PiecePlan> {
             let flip = if around_x { rot_axis([1.0, 0.0, 0.0], a) } else { rot_axis([0.0, 1.0, 0.0], a) };
             let jr = crate::card3d::rot_ordered(
                 (rjx * jit(i, j, 11, rjs)).to_radians(),
-                (rjy * jit(i, j, 12, rjs)).to_radians(),
-                (rjz * jit(i, j, 13, rjs)).to_radians(),
+                (rjy * jit(i, j, 12, rjys)).to_radians(),
+                (rjz * jit(i, j, 13, rjzs)).to_radians(),
                 0,
             );
             let r = crate::card3d::mat_mul(&jr, &flip);
-            let pos = [ccx + jx * jit(i, j, 21, js) * cw, ccy + jy * jit(i, j, 22, js) * ch, jz * jit(i, j, 23, js) * cw.max(ch)];
+            let pos = [ccx + jx * jit(i, j, 21, js) * cw, ccy + jy * jit(i, j, 22, jys) * ch, jz * jit(i, j, 23, jzs) * cw.max(ch)];
             // Card Scale: each card is scaled about its centre (gaps below 1, cropped above 1).
             let (sw, sh) = ((cw * 0.5 * card_scale.min(1.0)) as f32, (ch * 0.5 * card_scale.min(1.0)) as f32);
             let (cx, cy) = (ccx as f32, ccy as f32);
@@ -346,7 +348,7 @@ impl GridWipe {
             2 => dx.abs().max(dy.abs()),
             _ => dx.hypot(dy),
         };
-        let maxd = max_corner_dist(b, c, |dx, dy| {
+        let maxd = max_corner_dist((b.img.width, b.img.height), c, |dx, dy| {
             let (qx, qy) = (dx * co + dy * s, -dx * s + dy * co);
             metric(qx, qy)
         });
@@ -406,7 +408,7 @@ fn radial_scale_wipe(ctx: &EffectCtx, mut b: Buf) -> Buf {
     }
     let c = b.to_px(ctx.params.v2("center"));
     let reverse = ctx.params.b("reverse");
-    let maxd = max_corner_dist(&b, c, f64::hypot);
+    let maxd = max_corner_dist((b.img.width, b.img.height), c, f64::hypot);
     let hole = done * maxd;
     let src = b.img.clone();
     b.img = remap(&src, false, |x, y| {
@@ -471,7 +473,7 @@ fn light_wipe(ctx: &EffectCtx, mut b: Buf) -> Buf {
             _ => qx.hypot(qy),
         }
     };
-    let maxd = max_corner_dist(&b, c, metric);
+    let maxd = max_corner_dist((b.img.width, b.img.height), c, metric);
     let edge = if reverse { (1.0 - done) * maxd } else { done * maxd };
     let band = (maxd * 0.06).max(2.0);
     let ramp = (done * 20.0).min(1.0) as f32 * ((1.0 - done) * 20.0).min(1.0) as f32;
@@ -584,11 +586,15 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("positionJitter/xJitterAmount", "X Jitter Amount", num(0.0), slider(0.0, 100.0, 0.0, 5.0, 2)),
                 p("positionJitter/jitterSpeed", "Jitter Speed", num(1.0), slider(0.0, 100.0, 0.0, 10.0, 2)),
                 p("positionJitter/yJitterAmount", "Y Jitter Amount", num(0.0), slider(0.0, 100.0, 0.0, 5.0, 2)),
+                p("positionJitter/yJitterSpeed", "Y Jitter Speed", num(1.0), slider(0.0, 100.0, 0.0, 10.0, 2)),
                 p("positionJitter/zJitterAmount", "Z Jitter Amount", num(0.0), slider(0.0, 100.0, 0.0, 5.0, 2)),
+                p("positionJitter/zJitterSpeed", "Z Jitter Speed", num(1.0), slider(0.0, 100.0, 0.0, 10.0, 2)),
                 p("rotationJitter/xRotJitterAmount", "X Rot Jitter Amount", num(0.0), slider(0.0, 360.0, 0.0, 90.0, 1)),
                 p("rotationJitter/rotJitterSpeed", "Rot Jitter Speed", num(1.0), slider(0.0, 100.0, 0.0, 10.0, 2)),
                 p("rotationJitter/yRotJitterAmount", "Y Rot Jitter Amount", num(0.0), slider(0.0, 360.0, 0.0, 90.0, 1)),
+                p("rotationJitter/yRotJitterSpeed", "Y Rot Jitter Speed", num(1.0), slider(0.0, 100.0, 0.0, 10.0, 2)),
                 p("rotationJitter/zRotJitterAmount", "Z Rot Jitter Amount", num(0.0), slider(0.0, 360.0, 0.0, 90.0, 1)),
+                p("rotationJitter/zRotJitterSpeed", "Z Rot Jitter Speed", num(1.0), slider(0.0, 100.0, 0.0, 10.0, 2)),
             ])
             .collect(),
             card_wipe,

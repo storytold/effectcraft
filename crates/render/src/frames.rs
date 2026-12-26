@@ -51,6 +51,23 @@ pub fn cineon_frame(img: Arc<Image>, f: &Footage) -> Arc<Image> {
     Arc::new(out)
 }
 
+/// A decoded (premultiplied) frame of `f`, read as [`crate::color::Pipe::analysis_float`] says,
+/// as analyses reading footage at its native size take it in a project with colour pipeline
+/// `pipe`: its Cineon Settings applied, and where compositions convert its HLG for SDR,
+/// interpreted as the layer interprets before the conversion and converted into the working
+/// space ([`crate::color::Pipe::tone_map_in`]), so the frame is the picture of a layer that draws
+/// the footage from its decoded frames (not one that rasterises it continuously:
+/// [`crate::continuously_rasterised`]). The layer interprets before it converts, because
+/// Interpret As Linear Light encodes the light in the footage's profile and the conversion decodes
+/// it from there.
+pub fn footage_analysis_frame(img: Arc<Image>, f: &Footage, pipe: &crate::color::Pipe) -> Arc<Image> {
+    let img = cineon_frame(img, f);
+    let Some(c) = pipe.tone_map_in(f) else { return img };
+    let mut out = interpret_pixels(&img, f, pipe.linear_footage_space(f));
+    crate::color::convert(&mut out, &c);
+    Arc::new(out)
+}
+
 /// Interpret Footage ▸ Invert Alpha and Interpret As Linear Light on decoded (premultiplied)
 /// pixels; linear light is encoded in `space` ([`color::Pipe::linear_footage_space`]).
 pub fn interpret_pixels(img: &Image, f: &Footage, space: effectcraft_color::ColorSpace) -> Image {

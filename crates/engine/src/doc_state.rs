@@ -27,6 +27,11 @@ pub struct KeyClip {
     pub path: String,
     /// Keys with times relative to the earliest copied key (layer time).
     pub keys: Vec<effectcraft_keyframe::Keyframe>,
+    /// Set by Paste Reversed Keyframes on the mirrored copy it pastes: the keys' sides are already
+    /// swapped, and `keys.paste` still has to flip the signs of the ease speeds for the property
+    /// each key lands in, which may be of another kind than the source.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mirrored: bool,
 }
 
 /// A selected mask vertex: layer, mask group uid, vertex index.
@@ -35,6 +40,22 @@ pub struct VertexRef {
     pub layer: LayerId,
     pub mask: Uid,
     pub index: usize,
+}
+
+/// Resolve selected layers in stack order. For many lookups, index the first
+/// occurrence of each ID, matching Comp::layer even for duplicate IDs.
+pub(crate) fn layer_positions(comp: &crate::Comp, lookups: usize) -> impl Fn(LayerId) -> Option<usize> + '_ {
+    let positions = (lookups > 16 && comp.layers.len() > 16).then(|| {
+        let mut positions = std::collections::HashMap::with_capacity(comp.layers.len());
+        for (i, l) in comp.layers.iter().enumerate() {
+            positions.entry(l.id).or_insert(i);
+        }
+        positions
+    });
+    move |id| match &positions {
+        Some(map) => map.get(&id).copied(),
+        None => comp.layers.iter().position(|l| l.id == id),
+    }
 }
 
 /// One composition's selection. The active comp's copy lives in [`EditorState::selected_layers`]
@@ -94,6 +115,9 @@ pub struct EditorState {
     /// Paste adds them to the selected layers at the destination comp's CTI.
     #[serde(skip)]
     pub effect_clipboard: Vec<effectcraft_project::PropGroup>,
+    /// Layer inputs removed from copied effects as their project changed or reloaded.
+    #[serde(skip)]
+    pub effect_clipboard_cleared_layer_references: usize,
     /// Copied shape items (Edit ▸ Copy with groups, paths, paints or path operations selected in
     /// a shape layer's Contents); Paste adds them to the selected shape layers.
     #[serde(skip)]
@@ -123,6 +147,16 @@ pub struct EditorState {
     /// Viewer 3D view per comp (Active Camera / Front / … / Custom View 3 and edited view cameras).
     #[serde(default)]
     pub views3d: std::collections::BTreeMap<ItemId, effectcraft_render::three_d::Views3D>,
+    /// The comp ([`effectcraft_project::CompIds`]) that each id of [`Self::views3d`] stands for.
+    #[serde(skip)]
+    pub(crate) views3d_owners: std::collections::BTreeMap<ItemId, u64>,
+    /// The 3D views of comps whose id another comp has now, by the comp's identity.
+    #[serde(skip)]
+    pub(crate) views3d_parked: std::collections::BTreeMap<u64, effectcraft_render::three_d::Views3D>,
+    /// Batches running (`grouped` in `cmd/app_more.rs`): their undo states are kept apart from the
+    /// history while they run, so [`Self::release_views3d`] waits until the last one ends.
+    #[serde(skip)]
+    pub(crate) views3d_batches: u32,
     /// Tracker panel ▸ Current Track: (tracked layer, tracker group uid) in the active comp.
     #[serde(default)]
     pub current_track: Option<(LayerId, Uid)>,
@@ -188,6 +222,68 @@ pub struct EditorState {
     /// View ▸ Split with New Locked Viewer: the second viewer's comp and 3D view.
     #[serde(default)]
     pub locked_viewer: Option<commands::viewer_cmds::LockedViewer>,
+}
+
+impl EditorState {
+    /// Make [`Self::views3d`] hold the views of the comps `project` has. A comp id is given out
+    /// again after an undo, so the views kept under an id can be another comp's: they are set
+    /// aside for that comp, and the comp that has the id now gets the views it was set aside with,
+    /// or starts at the defaults. Call it whenever the project's comps may have changed.
+    pub(crate) fn bind_views3d(&mut self, project: &effectcraft_project::Project) {
+        for (id, _) in project.comps() {
+            let Some(comp) = project.comp_ids.get(*id) else { continue };
+            let Some(owner) = self.views3d_owners.insert(*id, comp).filter(|owner| *owner != comp) else { continue };
+            if let Some(views) = self.views3d.remove(id) {
+                self.views3d_parked.insert(owner, views);
+            }
+            if let Some(views) = self.views3d_parked.remove(&comp) {
+                self.views3d.insert(*id, views);
+            }
+        }
+    }
+
+    /// Let go of the 3D views set aside for comps that no state of `history` (or `current`) has
+    /// any more: the history dropped them (undo levels, a purge, a merged step), so nothing can
+    /// bring those comps back. Call it after anything that drops history states.
+    pub(crate) fn release_views3d(&mut self, history: &crate::history::History, current: &effectcraft_project::Project) {
+        if self.views3d_parked.is_empty() || self.views3d_batches > 0 {
+            return;
+        }
+        let mut reachable = std::collections::BTreeSet::new();
+        let mut note = |project: &effectcraft_project::Project| {
+            for (id, _) in project.comps() {
+                reachable.extend(project.comp_ids.get(*id));
+            }
+        };
+        note(current);
+        for (_, project) in history.undo.iter().chain(&history.redo) {
+            note(project);
+        }
+        for branch in &history.branches {
+            note(&branch.parent);
+            for (_, project) in &branch.steps {
+                note(project);
+            }
+        }
+        self.views3d_parked.retain(|comp, _| reachable.contains(comp));
+    }
+
+    pub(crate) fn clear_effect_clipboard_layer_references(&mut self, mut should_clear: impl FnMut(u64) -> bool) {
+        let mut cleared = 0;
+        for group in &mut self.effect_clipboard {
+            group.walk_mut(&mut |prop| {
+                for value in std::iter::once(&mut prop.value).chain(prop.keys.iter_mut().map(|key| &mut key.value)) {
+                    if let effectcraft_keyframe::Value::Layer(input) = value
+                        && input.is_some_and(&mut should_clear)
+                    {
+                        *input = None;
+                        cleared += 1;
+                    }
+                }
+            });
+        }
+        self.effect_clipboard_cleared_layer_references += cleared;
+    }
 }
 
 fn one_view() -> u8 {

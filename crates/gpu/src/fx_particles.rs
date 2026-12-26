@@ -9,7 +9,7 @@
 //! them), Particle Playground's dots, text strokes and Layer Map frames
 //! (`effects::playground_plan`), and the plans of the effects that read the layer's pixels to
 //! place or colour their particles (`effects::pixel_plan`: CC Ball Action's balls, CC
-//! Scatterize's pixel dots, CC Pixel Polly's shards; the frame is read back once). Rasterising
+//! Scatterize's pixel dots, CC Pixel Polly's flat shards). Textured shards use only geometry. Rasterising
 //! runs here: items are tiled like `fx_sim`'s and `fxp_raster` composites each pixel's items in
 //! the CPU's order over a base image, so a plan too large for one item table is drawn in
 //! several passes, each over the previous one ([`Chunked`]; the per-pixel arithmetic is the
@@ -29,15 +29,7 @@ use crate::fx_sim::{Items, piece_pass, sprite_layer, sprites};
 pub(crate) const KERNELS: &[&str] = &["fxp_raster", "fxp_under", "fxp_curl_pot", "fxp_curl_vel", "fxp_curl_view", "fxp_curl_flow"];
 
 /// Effect ids implemented here.
-pub(crate) const IDS: &[&str] = &[
-    "ec.sim.ccparticleworld",
-    "ec.sim.ccparticlesystems2",
-    "ec.sim.particleplayground",
-    "ec.sim.ccballaction",
-    "ec.sim.ccpixelpolly",
-    "ec.sim.ccscatterize",
-    "ec.noise.curlnoise",
-];
+pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::PARTICLES;
 
 /// Run effect `id` (one of [`IDS`]); `None` = this parameter combination runs on the CPU.
 pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
@@ -49,10 +41,17 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
         },
         "ec.sim.particleplayground" => playground(e, ctx, b, &geo),
         "ec.noise.curlnoise" => curl_noise(e, ctx, b),
+        // Match the planners' identity checks before reading any pixels, including the
+        // scatter distance's f32 conversion and the twists' f64 conversion to radians.
+        "ec.sim.ccpixelpolly" if ctx.time - ctx.params.f("startTime") <= 0.0 => Some(b),
+        "ec.sim.ccscatterize"
+            if ctx.params.f("scatter") as f32 == 0.0 && ctx.params.f("rightTwist").to_radians() == 0.0 && ctx.params.f("leftTwist").to_radians() == 0.0 =>
+        {
+            Some(b)
+        }
         _ => {
-            // The plan reads the layer's pixels.
-            let img = e.download(&b.img)?;
-            let cpu = Buf { img, offset: b.offset, scale: b.scale };
+            // Textured triangles and squares sample the layer only in the raster pass.
+            let cpu = if id == "ec.sim.ccpixelpolly" && matches!(ctx.params.e("object"), 1 | 3) { geo } else { Buf { img: e.download(&b.img)?, ..geo } };
             match effectcraft_effects::pixel_plan(id, ctx, &cpu) {
                 Some(PixelPlan::Sprites(plan)) => sprites(e, b, &plan),
                 Some(PixelPlan::Pieces(plan)) => piece_pass(e, b, &plan),
@@ -62,7 +61,7 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
     }
 }
 
-// ---------------------------------------------------------------- chunked raster
+// chunked raster
 
 /// Items rasterised by `fxp_raster` over a base image (transparent at first), flushed into a
 /// new pass whenever the item table would outgrow one kernel's data. `kind`: 0 sprites, 1
@@ -140,7 +139,7 @@ fn disc_bounds(x: f64, y: f64, r: f64) -> Option<[f32; 4]> {
     (r > 0.0).then(|| [(x - r - 1.0) as f32, (y - r - 1.0) as f32, ((x + r + 1.0).ceil() - 1.0) as f32, ((y + r + 1.0).ceil() - 1.0) as f32])
 }
 
-// ---------------------------------------------------------------- Foam's extras
+// Foam's extras
 
 /// Foam: the bubble sprites, then the User Defined texture's discs, the Environment Map's
 /// reflections and the flow-map preview (sim2::FoamPlan::finish).
@@ -179,7 +178,7 @@ pub(crate) fn foam(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     Some(GBuf { img: fx, ..b })
 }
 
-// ---------------------------------------------------------------- Particle Playground
+// Particle Playground
 
 fn playground(e: &mut Enc, ctx: &EffectCtx, b: GBuf, geo: &Buf) -> Option<GBuf> {
     let plan = effectcraft_effects::playground_plan(ctx, geo);
@@ -247,8 +246,6 @@ fn playground(e: &mut Enc, ctx: &EffectCtx, b: GBuf, geo: &Buf) -> Option<GBuf> 
     // The particles replace the layer's own pixels.
     Some(GBuf { img: fx, ..b })
 }
-
-// ---------------------------------------------------------------- Curl Noise
 
 /// noise2::curl_noise: the potential, its curl and the streamline trace.
 fn curl_noise(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {

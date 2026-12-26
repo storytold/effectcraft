@@ -12,7 +12,7 @@ fn out_dims() -> vec2<i32> {
 // Warp `src` by the inverse matrix (output pixel → source pixel) and blend over `aux`
 // (raster::composite_warp / accumulate_warp).
 // u[0] = (mode, sampling, seed, flags: 1 accumulate, 2 clear outside bounds)
-// f[0..3] = inverse rows; f[3] = (opacity, weight); f[4] = bounds (x0, y0, x1, y1)
+// f[0..3] = inverse rows; f[3] = (opacity, weight, levels, 1/levels); f[4] = bounds (x0, y0, x1, y1)
 @compute @workgroup_size(16, 16)
 fn warp_blend(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = out_dims();
@@ -33,7 +33,7 @@ fn warp_blend(@builtin(global_invocation_id) gid: vec3<u32>) {
         if ((flags & 2u) != 0u) {
             d = vec4<f32>(0.0);
         }
-        store_q(vec2<i32>(x, y), d, P.f[3].z, P.f[3].w);
+        store_warp(vec2<i32>(x, y), d);
         return;
     }
     let r0 = P.f[0];
@@ -52,19 +52,19 @@ fn warp_blend(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (stencil && (flags & 1u) == 0u) {
             d = blend_pixel(mode, d, vec4<f32>(0.0), 0.5);
         }
-        store_q(vec2<i32>(x, y), d, P.f[3].z, P.f[3].w);
+        store_warp(vec2<i32>(x, y), d);
         return;
     }
     var s = sample(src, sampling, px, py);
     if ((flags & 1u) != 0u) {
-        if (s.w > 0.0) {
-            d = d + s * P.f[3].y;
-        }
-        store_q(vec2<i32>(x, y), d, P.f[3].z, P.f[3].w);
+        // A plain weighted sum, colour at zero alpha included (averaging sub-samples must not
+        // drop it).
+        d = d + s * P.f[3].y;
+        store_warp(vec2<i32>(x, y), d);
         return;
     }
     if (s.w <= 0.0 && !stencil) {
-        store_q(vec2<i32>(x, y), d, P.f[3].z, P.f[3].w);
+        store_warp(vec2<i32>(x, y), d);
         return;
     }
     let op = P.f[3].x;
@@ -75,11 +75,16 @@ fn warp_blend(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (mode == 1u || mode == 2u) {
         n = hash_noise(u32(x), u32(y), seed);
     }
-    store_q(vec2<i32>(x, y), blend_pixel(mode, d, s, n), P.f[3].z, P.f[3].w);
+    store_warp(vec2<i32>(x, y), blend_pixel(mode, d, s, n));
 }
 
-// Blend `src` (same size) onto `aux` (Image::blend_from).
-// u[0] = (mode, _, seed); f[0].x = opacity
+// Store a warp_blend result, clamped and quantised to the levels in f[3].z/w when set.
+fn store_warp(p: vec2<i32>, v: vec4<f32>) {
+    store_q(p, v, P.f[3].z, P.f[3].w);
+}
+
+// Blend `src` (same size) onto `aux` (Image::blend_from), clamped and quantised to the
+// levels in f[0].y/z when set. u[0] = (mode, _, seed); f[0].x = opacity.
 @compute @workgroup_size(16, 16)
 fn blend_full(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = out_dims();
@@ -146,6 +151,71 @@ fn knockout(@builtin(global_invocation_id) gid: vec3<u32>) {
     textureStore(out, p, textureLoad(src, p, 0) * keep);
 }
 
+// One share at full strength over its fraction of the pixel (styles::blend_beside_pixel).
+fn beside_full(mode: u32, d: vec4<f32>, s: vec4<f32>, noise: f32) -> vec4<f32> {
+    if (s.w <= 0.0) {
+        return d;
+    }
+    let opaque = vec4<f32>(s.xyz / s.w, 1.0);
+    return d + s.w * (blend_pixel(mode, d, opaque, noise) - d);
+}
+
+// Body (`src`) and outside-Stroke ring (`aux`) shares over the backdrop in `data` rows,
+// each in its own mode (styles::blend_beside_body).
+// u[0] = (body mode, ring mode, seed, backdrop row stride in pixels)
+@compute @workgroup_size(16, 16)
+fn blend_beside(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let dims = out_dims();
+    let p = vec2<i32>(gid.xy);
+    if (p.x >= dims.x || p.y >= dims.y) {
+        return;
+    }
+    let body_mode = P.u[0].x;
+    let ring_mode = P.u[0].y;
+    let i = (gid.y * P.u[0].w + gid.x) * 4u;
+    let d = vec4<f32>(data[i], data[i + 1u], data[i + 2u], data[i + 3u]);
+    let body = textureLoad(src, p, 0);
+    let ring = textureLoad(aux, p, 0);
+    if (body.w <= 0.0 && ring.w <= 0.0 && !is_stencil(body_mode)) {
+        textureStore(out, p, d);
+        return;
+    }
+    let noise = hash_noise(gid.x, gid.y, P.u[0].z);
+    var o: vec4<f32>;
+    if (body_mode == 1u || body_mode == 2u) {
+        if (body.w > 0.0 && noise < body.w) {
+            o = blend_pixel(body_mode, d, body, noise);
+        } else {
+            o = blend_pixel(ring_mode, d, ring, 1.0 - noise);
+        }
+    } else if (ring_mode == 1u || ring_mode == 2u) {
+        if (ring.w > 0.0 && 1.0 - noise < ring.w) {
+            o = blend_pixel(body_mode, blend_pixel(ring_mode, d, ring, 1.0 - noise), body, noise);
+        } else {
+            o = blend_pixel(body_mode, d, body, noise);
+        }
+    } else {
+        let over_body = blend_pixel(body_mode, d, body, noise);
+        let over_ring = blend_pixel(ring_mode, d, ring, 1.0 - noise);
+        o = over_body + over_ring - d;
+        let body_classic = body_mode == 6u || body_mode == 13u || body_mode == 24u;
+        let ring_classic = ring_mode == 6u || ring_mode == 13u || ring_mode == 24u;
+        if (body_classic || ring_classic) {
+            let beside_sum = beside_full(body_mode, d, body, noise) + beside_full(ring_mode, d, ring, 1.0 - noise) - d;
+            var k = 0.0;
+            if (body_classic && body.w < 1.0) {
+                k = max(k, clamp(ring.w / (1.0 - body.w), 0.0, 1.0));
+            }
+            if (ring_classic && ring.w < 1.0) {
+                k = max(k, clamp(body.w / (1.0 - ring.w), 0.0, 1.0));
+            }
+            o = o + k * (beside_sum - o);
+        }
+        o.w = min(o.w, 1.0);
+    }
+    textureStore(out, p, o);
+}
+
 // Styled layer finish: canvas `src` moves toward `aux` by the opacity, per enabled channel.
 // u[0].xyz = R/G/B switches; f[0].x = opacity.
 @compute @workgroup_size(16, 16)
@@ -203,7 +273,8 @@ fn store_q(p: vec2<i32>, v: vec4<f32>, levels: f32, inv: f32) {
 }
 
 // Colour conversion on straight colour (render::color::convert).
-// u[0] = (decode curve, has matrix, encode curve); f[0..3] = matrix rows.
+// u[0] = (decode curve, has matrix, encode curve, has HLG OOTF); f[0..3] = matrix rows;
+// f[3] = the OOTF's luminance weights (xyz) and exponent (w).
 @compute @workgroup_size(16, 16)
 fn convert(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = out_dims();
@@ -217,10 +288,13 @@ fn convert(@builtin(global_invocation_id) gid: vec3<u32>) {
         textureStore(out, p, s);
         return;
     }
-    var c = s.xyz / a;
+    var c = unpremul_rgb(s.xyz, a);
     let dc = P.u[0].x;
     if (dc != 0u) {
         c = vec3<f32>(curve_decode(dc, c.x), curve_decode(dc, c.y), curve_decode(dc, c.z));
+    }
+    if (P.u[0].w != 0u) {
+        c = hlg_ootf(c, P.f[3].xyz, P.f[3].w);
     }
     if (P.u[0].y != 0u) {
         let m0 = P.f[0].xyz;
@@ -391,7 +465,7 @@ fn glow_bright(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let thr = P.f[0].x;
-    var l = luminance(px.xyz / a);
+    var l = luminance(unpremul_rgb(px.xyz, a));
     if (P.u[0].y != 0u) {
         l = a;
     }
@@ -413,7 +487,7 @@ fn glow_bright(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Original colours, per channel (effects::misc::glow_bright_channel): gain 8.0 is
         // effects::GLOW_GAIN, 0.0611 is effects::GLOW_KNEE (checked by the test
         // glow_constants_match_the_cpu).
-        let c = max(8.0 * (px.xyz / a - vec3<f32>(thr - 0.0611)), vec3<f32>(0.0));
+        let c = max(8.0 * (unpremul_rgb(px.xyz, a) - vec3<f32>(thr - 0.0611)), vec3<f32>(0.0));
         textureStore(out, p, vec4<f32>(c * a, ga));
     }
 }
@@ -536,6 +610,17 @@ fn lattice(ix: i32, iy: i32, iz: i32, seed: u32) -> f32 {
     return f32(h & 0xffffu) / 65535.0;
 }
 
+const LATTICE_COORDINATE_MAX: f32 = 2147483520.0;
+
+fn lattice_coordinate(x: f32) -> f32 {
+    return clamp(x, -LATTICE_COORDINATE_MAX, LATTICE_COORDINATE_MAX);
+}
+
+fn scaled_lattice_coordinate(x: f32, scale: f32) -> f32 {
+    let reach = 2.0 * LATTICE_COORDINATE_MAX / scale;
+    return lattice_coordinate(clamp(x, -reach, reach) * scale);
+}
+
 fn fade(t: f32) -> f32 {
     return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
 }
@@ -550,7 +635,10 @@ fn value_noise_linear_z(x: f32, y: f32, z: f32, seed: u32) -> f32 {
     return value_noise_z(x, y, z, seed, false);
 }
 
-fn value_noise_z(x: f32, y: f32, z: f32, seed: u32, ease_z: bool) -> f32 {
+fn value_noise_z(x_in: f32, y_in: f32, z_in: f32, seed: u32, ease_z: bool) -> f32 {
+    let x = lattice_coordinate(x_in);
+    let y = lattice_coordinate(y_in);
+    let z = lattice_coordinate(z_in);
     let x0 = floor(x);
     let y0 = floor(y);
     let z0 = floor(z);
@@ -598,12 +686,15 @@ fn soft_linear_slice(ix: i32, iy: i32, iz: i32, wx: vec3<f32>, wy: vec3<f32>, se
     return sum;
 }
 
-fn soft_linear_noise(x: f32, y: f32, z: f32, seed: u32) -> f32 {
-    let x0 = floor(x + 0.5);
-    let y0 = floor(y + 0.5);
+fn soft_linear_noise(x_in: f32, y_in: f32, z_in: f32, seed: u32) -> f32 {
+    let x = lattice_coordinate(x_in + 0.5);
+    let y = lattice_coordinate(y_in + 0.5);
+    let z = lattice_coordinate(z_in);
+    let x0 = floor(x);
+    let y0 = floor(y);
     let z0 = floor(z);
-    let wx = bspline(x + 0.5 - x0);
-    let wy = bspline(y + 0.5 - y0);
+    let wx = bspline(x - x0);
+    let wy = bspline(y - y0);
     let a = soft_linear_slice(i32(x0), i32(y0), i32(z0), wx, wy, seed);
     let b = soft_linear_slice(i32(x0), i32(y0), i32(z0) + 1, wx, wy, seed);
     let n = a + (b - a) * (z - z0);
@@ -619,7 +710,7 @@ fn put(px: vec4<f32>, g: vec3<f32>, ga: f32, blend_orig: f32) -> vec4<f32> {
 
 // Straight-colour map helper: skips transparent pixels (Image::map_straight).
 fn straight(px: vec4<f32>) -> vec3<f32> {
-    return px.xyz / px.w;
+    return unpremul_rgb(px.xyz, px.w);
 }
 
 // u[0].x = op:
@@ -670,7 +761,7 @@ fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
                     px = vec4<f32>(max((c + br - 0.5) * k + 0.5, vec3<f32>(0.0)) * a, a);
                 } else if (P.u[0].y == 2u) {
                     // Brightness & Contrast tone curves (effects crate bc_modern, AE-fitted #681).
-                    var o = c;
+                    var o = array<f32, 3>(c.x, c.y, c.z);
                     // Negative settings invert the positive curves (reciprocal exponents).
                     var g = max(1.0 + 0.53 * abs(ct), 0.05);
                     if (ct < 0.0) {
@@ -696,7 +787,7 @@ fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
                             o[i] = v;
                         }
                     }
-                    px = vec4<f32>(o * a, a);
+                    px = vec4<f32>(vec3<f32>(o[0], o[1], o[2]) * a, a);
                 }
             }
         }
@@ -747,30 +838,20 @@ fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let g = P.f[0].z;
                 let ob = P.f[0].w;
                 let ow = P.f[1].x;
-                var o = vec3<f32>(0.0);
+                var o = array<f32, 3>(0.0, 0.0, 0.0);
                 for (var i = 0; i < 3; i++) {
-                    var t = (c[i] - ib) / max(iw - ib, 1e-6);
-                    if (P.u[0].y != 0u) {
-                        t = max(t, 0.0);
-                    }
-                    if (P.u[0].z != 0u) {
-                        t = min(t, 1.0);
-                    }
-                    // color_fx::levels_gamma: unclipped values below 0 mirror the curve.
-                    if (t >= 0.0) {
-                        t = powz(t, 1.0 / g);
-                    } else {
-                        t = -powz(-t, 1.0 / g);
-                    }
-                    o[i] = ob + (ow - ob) * t;
+                    // Levels saturates its own infinite inputs after clipping and gamma (as in
+                    // fx_tone's Levels), so pass an infinity through rather than unpremul_rgb's F32_MAX.
+                    let v = select(c[i], px[i], levels_is_inf(px[i]));
+                    o[i] = levels_level(v, ib, iw, g, ob, ow, P.u[0].y != 0u, P.u[0].z != 0u);
                 }
-                px = vec4<f32>(o * a, a);
+                px = vec4<f32>(vec3<f32>(o[0], o[1], o[2]) * a, a);
             }
         }
         case 5u: {
             if (a > 0.0) {
                 let c = straight(px);
-                var o = vec3<f32>(0.0);
+                var o = array<f32, 3>(0.0, 0.0, 0.0);
                 for (var i = 0; i < 3; i++) {
                     // Per-channel gain, offset, gamma; negative values are mirrored. The
                     // linear-light conversion is a pure 2.2 power: effects::EXPOSURE_LINEAR_GAMMA
@@ -784,7 +865,7 @@ fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
                         o[i] = sign(x) * powz(powz(abs(x), 1.0 / P.f[2][i]), 1.0 / 2.2);
                     }
                 }
-                px = vec4<f32>(o * a, a);
+                px = vec4<f32>(vec3<f32>(o[0], o[1], o[2]) * a, a);
             }
         }
         case 6u: {
@@ -833,15 +914,15 @@ fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
                 var c = vec3<f32>(0.0);
                 var aa = max(a, 0.0);
                 if (a > 1e-6) {
-                    c = px.xyz / a;
+                    c = unpremul_rgb(px.xyz, a);
                     aa = a;
                 }
-                var o = vec3<f32>(0.0);
+                var o = array<f32, 3>(0.0, 0.0, 0.0);
                 for (var i = 0; i < 3; i++) {
                     o[i] = curve_eval(P.f[0][i + 1], curve_eval(P.f[0].x, c[i]));
                 }
                 let na = clamp(curve_eval(P.f[1].x, aa), 0.0, 1.0);
-                px = vec4<f32>(o * na, na);
+                px = vec4<f32>(vec3<f32>(o[0], o[1], o[2]) * na, na);
             }
         }
         case 9u: {
@@ -896,7 +977,7 @@ fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (o + 1u == n_oct && frac > 0.0) {
                     w = frac;
                 }
-                var n = soft_linear_noise(u * f, v * f, evo + f32(o) * 7.31, seed + o);
+                var n = soft_linear_noise(scaled_lattice_coordinate(u, f), scaled_lattice_coordinate(v, f), evo + f32(o) * 7.31, seed + o);
                 let s = n * 2.0 - 1.0;
                 if (kind == 1u) {
                     n = 1.0 - s * s;
@@ -972,7 +1053,7 @@ fn bokeh_boost(@builtin(global_invocation_id) gid: vec3<u32>) {
     let satk = P.f[0].z;
     if (c.w > 0.0 && gain > 0.0) {
         let a = c.w;
-        let rgb = c.xyz / a;
+        let rgb = unpremul_rgb(c.xyz, a);
         let l = 0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z;
         if (!(l < thr || (thr >= 1.0 && l < 1.0))) {
             var over = 1.0;

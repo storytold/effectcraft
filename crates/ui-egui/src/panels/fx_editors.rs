@@ -41,6 +41,7 @@ pub const RESHAPE: &str = "ec.distort.reshape";
 pub const EXTRACTOR: &str = "ec.3d.extractor";
 pub const CRYPTOMATTE: &str = "ec.3d.cryptomatte";
 pub const MESH_WARP: &str = "ec.distort.meshwarp";
+pub const LIQUIFY: &str = "ec.distort.liquify";
 
 fn str_value(layer: &Layer, ectx: &EvalCtx, g: &PropGroup, id: &str) -> String {
     match g.get(id).map(|p| ectx.value(layer, p)) {
@@ -112,11 +113,10 @@ fn reset_link(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, r:
     resp.clicked()
 }
 
-fn graph_size(width: f32) -> f32 {
+pub(crate) fn graph_size(width: f32) -> f32 {
     (width - 72.0).clamp(120.0, 256.0)
 }
 
-// ---------------------------------------------------------------------------------------------
 // Inline editors (inside a parameter group)
 
 /// Height of the editor shown at the top of group `path` (spec-id path with a trailing `/`)
@@ -403,7 +403,6 @@ fn huesat_curves(
     p.text(pos2(gr.min.x, gr.max.y + 13.0), Align2::LEFT_CENTER, tr("Click adds a point (½ height = no change)"), Tokens::ui(10.5), t.text_faint);
 }
 
-// ---------------------------------------------------------------------------------------------
 // Colorama output cycle
 
 fn wheel_size(width: f32) -> f32 {
@@ -618,7 +617,6 @@ fn colorama_wheel(
     }
 }
 
-// ---------------------------------------------------------------------------------------------
 // Header editors (under the effect's title)
 
 /// Height of the editor under `effect`'s header (`g`: the instance), 0 when none.
@@ -736,7 +734,6 @@ fn glow_map(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, laye
     }
 }
 
-// ---------------------------------------------------------------------------------------------
 // Reshape
 
 /// Reshape's correspondence pairs (source, destination outline fractions), in stored order.
@@ -826,7 +823,6 @@ fn reshape_buttons(
     p.text(pos2(r.min.x + 24.0, r.min.y + 38.0), Align2::LEFT_CENTER, status, Tokens::ui(11.5), t.text_dim);
 }
 
-// ---------------------------------------------------------------------------------------------
 // EXtractoR: the layer's OpenEXR layers and channels
 
 /// EXtractoR's channel parameters, shown in red, green, blue and alpha.

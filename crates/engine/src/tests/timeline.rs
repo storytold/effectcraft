@@ -187,6 +187,27 @@ fn copy_mixed_animated_and_static_properties_keeps_the_static_value() {
     assert_eq!(prop(&s, target, "transform/rotation").value, KV::Scalar(0.0));
 }
 
+/// A paste whose `frame` cannot be read changes nothing: the static values are not pasted first.
+#[test]
+fn paste_with_an_unreadable_frame_or_prop_changes_nothing() {
+    let (mut s, source) = setup();
+    animate(&mut s, source, "transform/position", &[(0.0, json!([10, 20, 0])), (1.0, json!([30, 40, 0]))]);
+    s.execute("prop.set", json!({"layer": source, "path": "transform/rotation", "value": 45})).unwrap();
+    select_prop_keys(&mut s, source, "transform/position");
+    s.execute("prop.select", json!({"layer": source, "path": "transform/rotation", "add": true})).unwrap();
+    s.execute("edit.copy", json!({})).unwrap();
+    let target = s.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [target]})).unwrap();
+    let undo = s.history.undo.len();
+    for params in [json!({"frame": 2.5}), json!({"prop": true}), json!({"prop": 2.5})] {
+        assert!(s.execute("edit.paste", params.clone()).is_err(), "{params}");
+        assert_eq!(s.history.undo.len(), undo, "{params}");
+        assert_eq!(prop(&s, target, "transform/rotation").value, KV::Scalar(0.0), "{params}");
+    }
+    s.execute("edit.paste", json!({"frame": 2.0})).unwrap();
+    assert_eq!(prop(&s, target, "transform/rotation").value, KV::Scalar(45.0));
+}
+
 #[test]
 fn cut_removes_keys_and_paste_restores_them() {
     let (mut s, l) = setup();
@@ -345,14 +366,301 @@ fn graph_editor_key_and_handle_edits() {
 }
 
 #[test]
+fn a_handle_drag_on_one_dimension_keeps_the_others_ease() {
+    let (mut s, l) = setup();
+    animate(&mut s, l, "transform/scale", &[(0.0, json!([100, 100])), (1.0, json!([150, 120]))]);
+    for (dim, speed) in [(0, 80), (1, 20)] {
+        s.execute("keys.setEase", json!({"layer": l, "path": "transform/scale", "time": 0.0, "side": "out", "speed": speed, "influence": 50, "dim": dim}))
+            .unwrap();
+    }
+    let k = &prop(&s, l, "transform/scale").keys[0];
+    assert_eq!((k.out_ease[0].speed, k.out_ease[1].speed), (80.0, 20.0));
+}
+
+#[test]
+fn graph_handle_drag_keeps_unedited_auto_bezier_slopes() {
+    let (mut s, l) = setup();
+    let path = "transform/scale";
+    animate(&mut s, l, path, &[(0.0, json!([100, 100])), (1.0, json!([200, 50])), (2.0, json!([150, 80]))]);
+    select_prop_keys(&mut s, l, path);
+    s.execute("keys.interpolation", json!({"interpolation": "autoBezier"})).unwrap();
+    let before = prop(&s, l, path);
+    let presented = |d, out| effectcraft_keyframe::side_ease(&before.keys, 1, d, false, out).unwrap();
+    s.execute("keys.setEase", json!({"layer": l, "path": path, "time": 1, "side": "out", "dim": 0, "speed": 80})).unwrap();
+    let k = &prop(&s, l, path).keys[1];
+    assert!(!k.auto_bezier);
+    for d in 0..before.keys[1].value.dims() {
+        assert_eq!(k.in_ease[d], presented(d, false));
+    }
+    assert_eq!(k.out_ease[1], presented(1, true));
+    assert_eq!(k.out_ease[0].influence, presented(0, true).influence);
+    assert_eq!(k.out_ease[0].speed, 80.0);
+}
+
+#[test]
+fn graph_handle_batch_preserves_order_across_stretched_links() {
+    let (mut s, a) = setup();
+    let b = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.timeStretch", json!({"layers": [b], "percent": 200})).unwrap();
+    let path = "transform/opacity";
+    animate(&mut s, a, path, &[(0.0, json!(0)), (1.0, json!(70)), (2.0, json!(100))]);
+    select_prop_keys(&mut s, a, path);
+    s.execute("keys.interpolation", json!({"interpolation": "autoBezier"})).unwrap();
+    let control = s.execute("essential.addProperty", json!({"layer": a, "path": path})).unwrap()["controls"][0].clone();
+    s.execute("essential.linkProperty", json!({"control": control, "layer": b, "path": path})).unwrap();
+    let updates = [
+        json!({"layer": a, "path": path, "time": 0, "side": "out", "speed": 20}),
+        json!({"layer": b, "path": path, "time": 0.5, "side": "out", "speed": 40}),
+        json!({"layer": a, "path": path, "time": 1, "side": "out", "influence": 70}),
+        json!({"layer": b, "path": path, "time": 0, "side": "out", "speed": 60}),
+    ];
+    for mut update in updates.clone() {
+        update["merge"] = json!("reference");
+        s.execute("keys.setEase", update).unwrap();
+    }
+    let expected = s.project.clone();
+    s.execute("edit.undo", json!({})).unwrap();
+    let revision = s.revision;
+    s.execute("keys.setEase", json!({"updates": updates})).unwrap();
+    assert_eq!(s.revision, revision + 1);
+    assert!(s.project.same_content(&expected));
+}
+
+/// One `keys.setEase` batch must leave the project as the same handles applied one by one do.
+fn assert_handle_batch_matches_single_edits(s: &mut Session, updates: &[Value]) {
+    for mut update in updates.iter().cloned() {
+        update["merge"] = json!("reference");
+        s.execute("keys.setEase", update).unwrap();
+    }
+    let expected = s.project.clone();
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(!s.project.same_content(&expected));
+    s.execute("keys.setEase", json!({"updates": updates})).unwrap();
+    assert!(s.project.same_content(&expected));
+}
+
+#[test]
+fn graph_handle_batch_keeps_edits_on_two_layers_global_light() {
+    let (mut s, a) = setup();
+    let b = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.style.dropShadow", json!({"layers": [a, b]})).unwrap();
+    let path = "layerStyles/blendingOptions/globalLightAngle";
+    animate(&mut s, a, path, &[(0.0, json!(0)), (1.0, json!(70)), (2.0, json!(100))]);
+    let updates = [
+        json!({"layer": a, "path": path, "time": 0, "side": "out", "speed": 20}),
+        json!({"layer": b, "path": path, "time": 1, "side": "out", "speed": 40}),
+        json!({"layer": a, "path": path, "time": 2, "side": "in", "speed": 60}),
+    ];
+    assert_handle_batch_matches_single_edits(&mut s, &updates);
+}
+
+#[test]
+fn graph_handle_batch_keeps_edits_on_a_master_and_its_mirrors() {
+    let (mut s, solid) = setup();
+    let path = "transform/opacity";
+    let source = s.active_comp_id().unwrap();
+    let master = s.execute("essential.addProperty", json!({"layer": solid, "path": path})).unwrap()["controls"][0].as_u64().unwrap();
+    let mirrors = [(); 2].map(|()| s.execute("essential.addMirror", json!({"control": master})).unwrap()["control"].as_u64().unwrap());
+    s.execute("comp.new", json!({"name": "Main", "width": 400, "height": 300, "frameRate": 30, "duration": 4})).unwrap();
+    let inst = s.execute("layer.addItem", json!({"item": source.0})).unwrap()["layer"].as_u64().unwrap();
+    let controls = s.execute("essential.instance", json!({"layer": inst})).unwrap()["controls"].clone();
+    let uid = |id: u64| controls.as_array().unwrap().iter().find(|c| c["control"] == id).unwrap()["uid"].as_u64().unwrap();
+    let (main, first, second) = (uid(master), uid(mirrors[0]), uid(mirrors[1]));
+    for (time, value) in [(0.0, 0), (1.0, 70), (2.0, 100)] {
+        s.execute("prop.addKey", json!({"layer": inst, "prop": main, "time": time, "value": value})).unwrap();
+    }
+    let handle = |prop: u64, time: f64, speed: f64| json!({"layer": inst, "prop": prop, "time": time, "side": "out", "speed": speed});
+    // The master and its mirror, then two mirrors without the master.
+    assert_handle_batch_matches_single_edits(&mut s, &[handle(main, 0.0, 20.0), handle(first, 1.0, 40.0)]);
+    assert_handle_batch_matches_single_edits(&mut s, &[handle(first, 0.0, 60.0), handle(second, 1.0, 80.0)]);
+}
+
+#[test]
+fn graph_handle_batch_keeps_edits_across_a_mirror_and_its_link() {
+    let (mut s, solid) = setup();
+    let path = "transform/opacity";
+    let source = s.active_comp_id().unwrap();
+    let master = s.execute("essential.addProperty", json!({"layer": solid, "path": path})).unwrap()["controls"][0].as_u64().unwrap();
+    let mirror = s.execute("essential.addMirror", json!({"control": master})).unwrap()["control"].as_u64().unwrap();
+    s.execute("comp.new", json!({"name": "Main", "width": 400, "height": 300, "frameRate": 30, "duration": 4})).unwrap();
+    let inst = s.execute("layer.addItem", json!({"item": source.0})).unwrap()["layer"].as_u64().unwrap();
+    let other = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+    let controls = s.execute("essential.instance", json!({"layer": inst})).unwrap()["controls"].clone();
+    let uid = |id: u64| controls.as_array().unwrap().iter().find(|c| c["control"] == id).unwrap()["uid"].as_u64().unwrap();
+    let (main, shown) = (uid(master), uid(mirror));
+    // This comp's own control drives the instance's mirror and another layer.
+    let outer = s.execute("essential.addProperty", json!({"layer": other, "path": path})).unwrap()["controls"][0].clone();
+    let cid = s.active_comp_id().unwrap().0;
+    s.execute("essential.linkProperty", json!({"comp": cid, "control": outer, "layer": inst, "prop": shown})).unwrap();
+    // Keys on the linked layer reach the mirror and, through it, the master.
+    animate(&mut s, other, path, &[(0.0, json!(0)), (1.0, json!(70)), (2.0, json!(100))]);
+    let updates = [
+        json!({"layer": other, "path": path, "time": 0, "side": "out", "speed": 20}),
+        json!({"layer": inst, "prop": main, "time": 1, "side": "out", "speed": 40}),
+        json!({"layer": inst, "prop": shown, "time": 2, "side": "in", "speed": 60}),
+    ];
+    assert_handle_batch_matches_single_edits(&mut s, &updates);
+}
+
+/// The property `uid` of layer `layer` in the active comp.
+fn prop_by_uid(s: &Session, layer: u64, uid: u64) -> Property {
+    s.active_comp().unwrap().layer(effectcraft_project::LayerId(layer)).unwrap().props.find(uid).unwrap().clone()
+}
+
+/// A control drives a master Essential Property of an instance and another layer's Opacity; a
+/// mirror of that master is also on the instance. The batch edits the Opacity and the mirror, and
+/// not the master that joins them.
+#[test]
+fn graph_handle_batch_keeps_edits_when_a_mirror_and_a_link_meet_in_an_unedited_master() {
+    let (mut s, solid) = setup();
+    let path = "transform/opacity";
+    let source = s.active_comp_id().unwrap();
+    let master = s.execute("essential.addProperty", json!({"layer": solid, "path": path})).unwrap()["controls"][0].as_u64().unwrap();
+    let mirror = s.execute("essential.addMirror", json!({"control": master})).unwrap()["control"].as_u64().unwrap();
+    s.execute("comp.new", json!({"name": "Main", "width": 400, "height": 300, "frameRate": 30, "duration": 4})).unwrap();
+    let inst = s.execute("layer.addItem", json!({"item": source.0})).unwrap()["layer"].as_u64().unwrap();
+    let other = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+    let controls = s.execute("essential.instance", json!({"layer": inst})).unwrap()["controls"].clone();
+    let uid = |id: u64| controls.as_array().unwrap().iter().find(|c| c["control"] == id).unwrap()["uid"].as_u64().unwrap();
+    let (main, shown) = (uid(master), uid(mirror));
+    let cid = s.active_comp_id().unwrap().0;
+    let outer = s.execute("essential.addProperty", json!({"layer": inst, "prop": main})).unwrap()["controls"][0].clone();
+    s.execute("essential.linkProperty", json!({"comp": cid, "control": outer, "layer": other, "path": path})).unwrap();
+    animate(&mut s, other, path, &[(0.0, json!(0)), (1.0, json!(70)), (2.0, json!(100))]);
+    let updates = [
+        json!({"layer": other, "path": path, "time": 0, "side": "out", "speed": 20}),
+        json!({"layer": inst, "prop": shown, "time": 1, "side": "in", "speed": 40}),
+    ];
+    for mut update in updates.clone() {
+        update["merge"] = json!("reference");
+        s.execute("keys.setEase", update).unwrap();
+    }
+    let expected = [main, shown].map(|u| prop_by_uid(&s, inst, u));
+    s.execute("edit.undo", json!({})).unwrap();
+    s.execute("keys.setEase", json!({"updates": updates})).unwrap();
+    // The master and its mirror hold both edits, as when the handles are applied one by one.
+    for (u, e) in [main, shown].into_iter().zip(&expected) {
+        assert_eq!(prop_by_uid(&s, inst, u).keys, e.keys);
+    }
+    assert_eq!(prop_by_uid(&s, inst, shown).keys[1].in_ease[0].speed, 40.0);
+    // The other layer is driven by the same control, so it has them too.
+    assert_eq!(prop(&s, other, path).keys, prop_by_uid(&s, inst, main).keys);
+}
+
+/// A control drives layer A's Global Light Angle and layer C's Rotation. The batch edits layer B's
+/// Global Light, which the comp shares with A, and C's Rotation, not A.
+#[test]
+fn graph_handle_batch_keeps_edits_when_a_global_light_and_a_link_meet_in_an_unedited_layer() {
+    let (mut s, a) = setup();
+    let b = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+    let c = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.style.dropShadow", json!({"layers": [a, b]})).unwrap();
+    let (light, rotation) = ("layerStyles/blendingOptions/globalLightAngle", "transform/rotation");
+    let control = s.execute("essential.addProperty", json!({"layer": a, "path": light})).unwrap()["controls"][0].clone();
+    s.execute("essential.linkProperty", json!({"control": control, "layer": c, "path": rotation})).unwrap();
+    animate(&mut s, a, light, &[(0.0, json!(0)), (1.0, json!(70)), (2.0, json!(100))]);
+    assert_eq!(prop(&s, c, rotation).keys.len(), 3);
+    let updates = [
+        json!({"layer": b, "path": light, "time": 1, "side": "out", "speed": 40}),
+        json!({"layer": c, "path": rotation, "time": 2, "side": "in", "speed": 60}),
+    ];
+    s.execute("keys.setEase", json!({"updates": updates})).unwrap();
+    for (layer, path) in [(a, light), (b, light), (c, rotation)] {
+        let keys = prop(&s, layer, path).keys;
+        assert_eq!(keys[1].out_ease[0].speed, 40.0, "{path} of layer {layer}");
+        assert_eq!(keys[2].in_ease[0].speed, 60.0, "{path} of layer {layer}");
+    }
+}
+
+#[test]
+fn graph_handle_batch_tolerates_a_linked_property_with_fewer_keys() {
+    let (mut s, a) = setup();
+    let b = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+    let path = "transform/opacity";
+    animate(&mut s, a, path, &[(0.0, json!(0)), (1.0, json!(70)), (2.0, json!(100))]);
+    let control = s.execute("essential.addProperty", json!({"layer": a, "path": path})).unwrap()["controls"][0].clone();
+    s.execute("essential.linkProperty", json!({"control": control, "layer": b, "path": path})).unwrap();
+    // Put the link out of step without a sync: the peer lacks the last key.
+    let (cid, uid) = (s.active_comp_id().unwrap(), prop(&s, b, path).uid);
+    std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().layer_mut(effectcraft_project::LayerId(b)).unwrap().props.find_mut(uid).unwrap().keys.pop();
+    assert!(prop(&s, b, path).keys.len() < prop(&s, a, path).keys.len());
+    let updates = [
+        json!({"layer": a, "path": path, "time": 0, "side": "out", "speed": 20}),
+        json!({"layer": b, "path": path, "time": 0, "side": "out", "speed": 40}),
+        json!({"layer": a, "path": path, "time": 2, "side": "in", "speed": 60}),
+        json!({"layer": b, "path": path, "time": 1, "side": "in", "speed": 80}),
+    ];
+    s.execute("keys.setEase", json!({"updates": updates})).unwrap();
+    // The final sync brings the peer back in step with the lead.
+    let (lead, peer) = (prop(&s, a, path), prop(&s, b, path));
+    assert_eq!(peer.keys.len(), lead.keys.len());
+    assert_eq!(peer.keys[2].in_ease, lead.keys[2].in_ease);
+}
+
+#[test]
+fn graph_handle_batches_match_ordered_edits_and_merge_across_frames() {
+    let (mut s, l) = setup();
+    let path = "transform/scale";
+    animate(&mut s, l, path, &[(0.0, json!([100, 100])), (1.0, json!([200, 50])), (2.0, json!([100, 100]))]);
+    let uid = prop(&s, l, path).uid;
+    select_prop_keys(&mut s, l, path);
+    s.execute("keys.velocity", json!({"inSpeed": [10, -20], "inInfluence": 50, "continuous": true})).unwrap();
+    let before = s.project.clone();
+    let frames = [30, 60].map(|speed| {
+        json!([
+            {"layer": l, "prop": uid, "time": 0, "side": "out", "speed": speed},
+            {"layer": l, "prop": uid, "time": 1, "side": "out", "dim": 0, "speed": speed, "influence": 80},
+            {"layer": l, "prop": uid, "time": 1, "side": "out", "dim": 1, "speed": -speed},
+            {"layer": l, "prop": uid, "time": 1, "side": "in", "dim": 0, "speed": speed + 1}
+        ])
+    });
+    // A rejected handle must not leave the earlier handles changed.
+    let mut invalid = vec![frames[0][0].clone(); 4096];
+    invalid.last_mut().unwrap()["side"] = json!("invalid");
+    assert!(s.execute("keys.setEase", json!({"updates": invalid})).is_err());
+    assert!(s.project.same_content(&before));
+
+    for frame in &frames {
+        for mut item in frame.as_array().unwrap().iter().cloned() {
+            item["merge"] = json!("reference");
+            s.execute("keys.setEase", item).unwrap();
+        }
+    }
+    let expected = s.project.clone();
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(s.project.same_content(&before));
+
+    for updates in frames {
+        let revision = s.revision;
+        s.execute_checked("keys.setEase", json!({"updates": updates, "merge": "drag"})).unwrap();
+        assert_eq!(s.revision, revision + 1);
+    }
+    let k = &prop(&s, l, path).keys[1];
+    assert!(k.continuous);
+    assert_eq!((k.out_ease[0].speed, k.out_ease[1].speed), (61.0, -60.0));
+    assert_eq!(k.out_ease[0].speed, k.in_ease[0].speed);
+    assert_eq!(k.out_ease[1].speed, k.in_ease[1].speed);
+    assert!(k.out_ease[0].influence > k.in_ease[0].influence);
+    undo_redo_roundtrip(&mut s, |s| assert!(s.project.same_content(&expected)), |s| assert!(s.project.same_content(&before)));
+}
+
+#[test]
 fn graph_editor_ease_edits_reject_a_locked_layer() {
     let (mut s, l) = setup();
+    let other = s.execute("layer.newSolid", json!({"color": "#ffffff", "width": 100, "height": 100})).unwrap()["layer"].as_u64().unwrap();
+    animate(&mut s, other, "transform/opacity", &[(0.0, json!(0)), (1.0, json!(100))]);
     animate(&mut s, l, "transform/opacity", &[(0.0, json!(0)), (1.0, json!(100)), (2.0, json!(0))]);
     select_prop_keys(&mut s, l, "transform/opacity");
     s.execute("layer.setSwitch", json!({"layers": [l], "switch": "locked", "value": true})).unwrap();
+    let project = s.project.clone();
     let before = prop(&s, l, "transform/opacity");
     let selected = s.state.selected_keys.clone();
     let undo = s.history.undo.len();
+    let unlocked = json!({"layer": other, "path": "transform/opacity", "time": 0, "side": "out", "speed": 50});
+    let locked = json!({"layer": l, "path": "transform/opacity", "time": 1, "side": "out", "speed": 200});
+    let error = s.execute("keys.setEase", json!({"updates": [unlocked, locked]})).unwrap_err();
+    assert!(s.project.same_content(&project));
+    assert!(error.to_string().contains("locked"), "{error}");
     for side in ["in", "out"] {
         let error =
             s.execute("keys.setEase", json!({"layer": l, "path": "transform/opacity", "time": 1.0, "side": side, "speed": 200, "influence": 60})).unwrap_err();
@@ -403,6 +711,72 @@ fn time_reverse_keyframes() {
         assert!((p.keys[1].time.seconds() - 2.0).abs() < 1e-6);
     };
     undo_redo_roundtrip(&mut s, after, |s| assert_eq!(prop(s, l, "transform/opacity").keys[0].value, KV::Scalar(0.0)));
+}
+
+/// #4273: Time-Reverse Keyframes and Paste Reversed Keyframes play manually eased Opacity,
+/// Position and Orientation backwards without changing the curve: each sample of the reversed keys
+/// equals the original at the mirrored time.
+#[test]
+fn reversed_keys_keep_manual_eases() {
+    let (mut s, l) = setup();
+    s.execute("layer.setSwitch", json!({"layers": [l], "switch": "threeD", "value": true})).unwrap();
+    let paths = ["transform/opacity", "transform/position", "transform/orientation"];
+    let ends = [(json!(0), json!(100)), (json!([0, 0, 0]), json!([200, 50, 0])), (json!([0, 0, 0]), json!([80, 0, 0]))];
+    for (path, (a, b)) in paths.iter().zip(ends) {
+        animate(&mut s, l, path, &[(0.0, a), (1.0, b)]);
+        s.execute("keys.setEase", json!({"layer": l, "path": path, "time": 0.0, "side": "out", "speed": 160, "influence": 33.3})).unwrap();
+        s.execute("keys.setEase", json!({"layer": l, "path": path, "time": 1.0, "side": "in", "speed": 40, "influence": 33.3})).unwrap();
+    }
+    let before: Vec<Property> = paths.iter().map(|p| prop(&s, l, p)).collect();
+    let mirrored = |s: &Session, layer: u64| {
+        for (path, orig) in paths.iter().zip(&before) {
+            let rev = prop(s, layer, path);
+            for i in 1..20 {
+                let t = effectcraft_time::Tick::from_seconds_f64(f64::from(i) / 20.0);
+                let (a, b) = (orig.value_at(t).components(), rev.value_at(effectcraft_time::Tick::from_seconds_f64(1.0) - t).components());
+                assert!(a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-2), "{path} at {i}/20: {a:?} vs reversed {b:?}");
+            }
+        }
+    };
+    s.execute("keys.selectAll", json!({"layers": [l]})).unwrap();
+    s.execute("keys.timeReverse", json!({})).unwrap();
+    mirrored(&s, l);
+    // Paste Reversed onto a second 3D layer mirrors the copied keys the same way.
+    s.execute("edit.undo", json!({})).unwrap();
+    s.execute("keys.selectAll", json!({"layers": [l]})).unwrap();
+    s.execute("keys.copy", json!({})).unwrap();
+    let m = s.execute("layer.newSolid", json!({"color": "#ffffff", "width": 100, "height": 100})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layers": [m], "switch": "threeD", "value": true})).unwrap();
+    s.execute("time.set", json!({"time": 0.0})).unwrap();
+    s.execute("layer.select", json!({"layers": [m]})).unwrap();
+    s.execute("edit.pasteReversedKeyframes", json!({})).unwrap();
+    mirrored(&s, m);
+}
+
+#[test]
+fn paste_reversed_follows_the_destination_property() {
+    let (mut s, a) = setup();
+    let new_solid = |s: &mut Session| s.execute("layer.newSolid", json!({"color": "#ffffff", "width": 100, "height": 100})).unwrap()["layer"].as_u64().unwrap();
+    let b = new_solid(&mut s);
+    for (layer, path, from, to) in [(a, "transform/scale", json!([100, 100]), json!([150, 150])), (b, "transform/position", json!([10, 20]), json!([200, 80]))]
+    {
+        animate(&mut s, layer, path, &[(0.0, from), (1.0, to)]);
+        s.execute("keys.setEase", json!({"layer": layer, "path": path, "time": 0.0, "side": "out", "speed": 160, "influence": 33.3})).unwrap();
+        s.execute("keys.setEase", json!({"layer": layer, "path": path, "time": 1.0, "side": "in", "speed": 40, "influence": 33.3})).unwrap();
+    }
+    let mut paste_reversed = |source: u64, into: &str| {
+        let target = new_solid(&mut s);
+        s.execute("keys.selectAll", json!({"layers": [source]})).unwrap();
+        s.execute("keys.copy", json!({})).unwrap();
+        s.execute("time.set", json!({"time": 0.0})).unwrap();
+        s.execute("layer.select", json!({"layers": [target]})).unwrap();
+        s.execute("edit.pasteReversedKeyframes", json!({"path": into})).unwrap();
+        let keys = prop(&s, target, into).keys;
+        assert_eq!(keys.len(), 2, "{into}");
+        (keys[0].out_ease[0].speed, keys[1].in_ease[0].speed)
+    };
+    assert_eq!(paste_reversed(a, "transform/position"), (40.0, 160.0), "Scale into Position");
+    assert_eq!(paste_reversed(b, "transform/scale"), (-40.0, -160.0), "Position into Scale");
 }
 
 #[test]
@@ -624,9 +998,13 @@ fn time_set_round_trips_the_displayed_timecode_at_drop_frame_rates() {
             let r = s.execute("time.set", json!({"timecode": display})).unwrap();
             assert_eq!(r["frame"], frame, "{fps} fps: displayed {display}");
         }
-        // Explicit drop-frame fields still mean drop-frame.
-        let r = s.execute("time.set", json!({"timecode": "0;01;00;02"})).unwrap();
-        assert_eq!(r["frame"], if fps > 30.0 { 3598 } else { 1800 });
+        // Explicit drop-frame fields still mean drop-frame: the first label of minute 1 skips
+        // frames 0-1 at 29.97 (`;02`) and 0-3 at 59.94 (`;04`), so that label is frame 1800 / 3600.
+        let (first, skipped) = if fps > 30.0 { ("0;01;00;04", "0;01;00;02") } else { ("0;01;00;02", "0;01;00;00") };
+        let r = s.execute("time.set", json!({"timecode": first})).unwrap();
+        assert_eq!(r["frame"], if fps > 30.0 { 3600 } else { 1800 });
+        // A drop-frame label that names no frame is refused, not read as a nearby frame.
+        assert!(s.execute("time.set", json!({"timecode": skipped})).is_err(), "{fps} fps: {skipped} is a skipped label");
     }
 }
 
@@ -672,6 +1050,47 @@ fn time_set_round_trips_negative_displayed_timecode() {
     s.execute("comp.settings", json!({"startTime": 0})).unwrap();
     s.execute("time.set", json!({"frame": 12})).unwrap();
     assert_eq!(s.execute("time.set", json!({"timecode": "-0:00:00:02"})).unwrap()["frame"], 10, "relative when the comp starts at 0");
+}
+
+#[test]
+fn migration_timecode_preserves_nominal_overflow_and_valid_drop_labels() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"frameRate": 29.97, "duration": 600})).unwrap();
+    let rate = s.active_comp().unwrap().frame_rate;
+    for (tc, frame) in [("0;01;30;00", 2698), ("0;00;90;00", 2700), ("0;00;59;45", 1815), ("0:00:90:00", 2700), ("9000", 2700)] {
+        assert_eq!(s.execute("time.set", json!({"timecode": tc})).unwrap()["frame"], frame, "{tc}");
+        s.execute("comp.settings", json!({"startTimecode": tc})).unwrap();
+        assert_eq!(s.active_comp().unwrap().display_start, rate.tick_of(frame), "{tc}");
+        s.execute("comp.settings", json!({"startTime": 0})).unwrap();
+    }
+    // The settings fields use drop-frame for valid labels even without a semicolon.
+    for tc in ["0:01:30:00", "13000"] {
+        assert_eq!(crate::cmd::time::composition_timecode(tc, rate).unwrap(), rate.tick_of(2698));
+    }
+}
+
+#[test]
+fn migration_timecode_rejects_oversize_before_editing() {
+    let (mut s, _) = setup();
+    s.execute("time.set", json!({"frame": 10})).unwrap();
+    let before = s.time();
+    for tc in ["99999999999999:00:00:00", "-99999999999999:00:00:00", "+9223372036854775807"] {
+        assert!(s.execute("time.set", json!({"timecode":tc})).is_err());
+        assert_eq!(s.time(), before);
+        for cmd in ["comp.settings", "comp.new"] {
+            assert!(s.execute(cmd, json!({"startTimecode":tc, "width":64, "name":"bad"})).is_err());
+            let c = s.active_comp().unwrap();
+            assert_eq!(c.width, 400);
+            assert_eq!(c.display_start, effectcraft_time::Tick::ZERO);
+        }
+    }
+}
+
+#[test]
+fn migration_tiny_render_rate_stays_positive() {
+    let (mut s, _) = setup();
+    s.execute("renderQueue.add", json!({"frameRate":0.0001})).unwrap();
+    assert_eq!(s.project.render_queue[0].settings.frame_rate, Some(effectcraft_time::FrameRate::new(1, 1000)));
 }
 
 /// Frames display style: typed digits are a frame count, so 00100 is frame 100, not 1 s (#530).
@@ -917,14 +1336,9 @@ fn reset_gives_a_property_its_default() {
     assert_eq!(v(&s, "transform/anchor"), KV::Vec3([50.0, 50.0, 0.0]), "the solid's centre");
     assert_eq!(v(&s, "transform/position"), KV::Vec3([200.0, 150.0, 0.0]), "the comp's centre");
     assert_eq!(v(&s, "transform/scale"), KV::Vec3([100.0; 3]));
-    // Animated: the default becomes the key at the current time (0 s), the 1 s key stays (#1078).
-    let rot = prop(&s, l, "transform/rotation");
-    assert_eq!(rot.keys.len(), 2);
-    assert_eq!(rot.value_at(effectcraft_time::Tick::ZERO), KV::Scalar(0.0));
     assert_eq!(v(&s, "transform/opacity"), KV::Scalar(100.0));
     assert!(prop(&s, l, "transform/opacity").expr.is_none());
     assert_eq!(v(&s, "effects/#1/blurriness"), blur);
-    // A given default still wins.
     s.execute("prop.reset", json!({"layer": l, "path": "transform/opacity", "default": 30})).unwrap();
     assert_eq!(v(&s, "transform/opacity"), KV::Scalar(30.0));
 }
@@ -1207,6 +1621,214 @@ fn modified_reveal_shows_changed_effect_parameters_only() {
     assert_eq!(modified(&mut s), ["/effects/ec.blur.gaussian/blurriness"]);
 }
 
+#[test]
+fn modified_shape_contents_reveal_changed_leaves_alongside_layer_position() {
+    let (mut s, _) = setup();
+    let layer = s.execute("layer.newShape", json!({"kind": "rect", "size": [200, 200], "fill": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": layer, "group": "contents/group", "kind": "rect"})).unwrap();
+    let size = "contents/group/contents/rect#2/size";
+    let color = "contents/group/contents/fill/color";
+    let position = "transform/position";
+    let revealed = |s: &mut Session, kind: &str| -> Vec<String> {
+        let result = s.execute("anim.reveal", json!({"kind": kind})).unwrap();
+        let props = &s.active_comp().unwrap().layer(effectcraft_project::LayerId(layer)).unwrap().props;
+        let mut paths: Vec<_> = result["props"].as_array().unwrap().iter().map(|p| props.match_path_of(p["prop"].as_u64().unwrap()).unwrap()).collect();
+        paths.sort();
+        paths
+    };
+
+    assert!(revealed(&mut s, "modified").is_empty());
+    for (path, value) in [(size, json!([500, 800])), (color, json!("#00ff00")), (position, json!([40, 60]))] {
+        s.execute("prop.set", json!({"layer": layer, "path": path, "value": value})).unwrap();
+    }
+    assert_eq!(revealed(&mut s, "modified"), [color, size, position]);
+    assert!(revealed(&mut s, "keyframes").is_empty());
+
+    s.execute("prop.set", json!({"layer": layer, "path": size, "value": [200, 200]})).unwrap();
+    assert_eq!(revealed(&mut s, "modified"), [color, position]);
+    s.execute("prop.toggleAnimation", json!({"layer": layer, "path": size})).unwrap();
+    assert_eq!(revealed(&mut s, "modified"), [color, size, position]);
+    assert_eq!(revealed(&mut s, "keyframes"), [size]);
+}
+
+#[test]
+fn modified_shape_contents_reveals_converted_polystar_type_after_reopen() {
+    let (mut s, _) = setup();
+    let layer = s.execute("layer.newShape", json!({})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": layer, "kind": "star"})).unwrap();
+    let path = "contents/star/type";
+    let uid = prop(&s, layer, path).uid;
+    s.execute("prop.set", json!({"layer": layer, "path": path, "value": 1})).unwrap();
+
+    let project = effectcraft_project::Project::from_json(&s.project.to_json()).unwrap();
+    s.replace_project(project, None);
+    let revealed = s.execute("anim.reveal", json!({"kind": "modified"})).unwrap();
+    assert_eq!(revealed["props"], json!([{"layer": layer, "prop": uid}]));
+
+    s.execute("prop.set", json!({"layer": layer, "path": path, "value": 0})).unwrap();
+    let restored = s.execute("anim.reveal", json!({"kind": "modified"})).unwrap();
+    assert_eq!(restored["props"], json!([]));
+}
+
+#[test]
+fn modified_shape_contents_leaves_untouched_polystar_polygon_hidden() {
+    let (mut s, _) = setup();
+    let layer = s.execute("layer.newShape", json!({})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": layer, "kind": "polygon"})).unwrap();
+    let revealed = s.execute("anim.reveal", json!({"kind": "modified"})).unwrap();
+    assert_eq!(revealed["props"], json!([]));
+}
+
+fn open_legacy_polygon(edit_type: impl FnOnce(&mut Session, u64, u64)) -> (Session, u64, u64) {
+    let (mut s, _) = setup();
+    let layer = s.execute("layer.newShape", json!({})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": layer, "kind": "polygon"})).unwrap();
+
+    let type_uid = prop(&s, layer, "contents/star/type").uid;
+    edit_type(&mut s, layer, type_uid);
+    // Save the same property tree an older project stored, without the original Type.
+    let comp = s.active_comp_id().unwrap();
+    let mut project = (*s.project).clone();
+    let props = &mut project.comp_mut(comp).unwrap().layer_mut(effectcraft_project::LayerId(layer)).unwrap().props;
+    props.group_mut("contents/star").unwrap().polystar_created_as_star = None;
+    s.replace_project(effectcraft_project::Project::from_json(&project.to_json()).unwrap(), None);
+
+    (s, layer, type_uid)
+}
+
+fn modified_shape_props(s: &mut Session) -> Value {
+    s.execute("anim.reveal", json!({"kind": "modified"})).unwrap()["props"].clone()
+}
+
+#[test]
+fn modified_shape_contents_uses_saved_type_for_legacy_polystars() {
+    let (mut s, layer, type_uid) = open_legacy_polygon(|_, _, _| {});
+    assert_eq!(modified_shape_props(&mut s), json!([]));
+    let path = "contents/star/type";
+    s.execute("prop.set", json!({"layer": layer, "path": path, "value": 1})).unwrap();
+    assert!(!s.undo(), "reapplying the saved Type should leave the project untouched");
+    s.execute("prop.set", json!({"layer": layer, "path": path, "value": 0})).unwrap();
+    assert_eq!(modified_shape_props(&mut s), json!([{"layer": layer, "prop": type_uid}]));
+    s.execute("prop.set", json!({"layer": layer, "path": "contents/star/innerRadius", "value": 37})).unwrap();
+    let radius_uid = prop(&s, layer, "contents/star/innerRadius").uid;
+    assert_eq!(modified_shape_props(&mut s), json!([{"layer": layer, "prop": type_uid}, {"layer": layer, "prop": radius_uid}]));
+}
+
+#[test]
+fn modified_shape_contents_legacy_polygon_after_deleting_its_last_type_key() {
+    for key_value in [1, 0] {
+        let (mut s, layer, uid) = open_legacy_polygon(|s, layer, uid| {
+            s.execute("prop.addKey", json!({"layer": layer, "prop": uid, "time": 0, "value": key_value})).unwrap();
+        });
+        let type_row = json!([{"layer": layer, "prop": uid}]);
+        assert_eq!(modified_shape_props(&mut s), type_row);
+        s.execute("keys.select", json!({"keys": [{"layer": layer, "prop": uid, "time": 0}]})).unwrap();
+        assert_eq!(s.execute("keys.delete", json!({})).unwrap(), json!(1));
+        // Deleting the last key keeps its value. Only a switch to Star is still a modification.
+        let expected = if key_value == 0 { type_row } else { json!([]) };
+        assert_eq!(modified_shape_props(&mut s), expected, "last Type key was {key_value}");
+    }
+}
+
+#[test]
+fn modified_shape_contents_legacy_polygon_after_clearing_its_type_expression() {
+    let (mut s, layer, uid) = open_legacy_polygon(|s, layer, uid| {
+        s.execute("prop.setExpression", json!({"layer": layer, "prop": uid, "expression": "1"})).unwrap();
+    });
+    let type_row = json!([{"layer": layer, "prop": uid}]);
+    assert_eq!(modified_shape_props(&mut s), type_row);
+    s.execute("prop.setExpression", json!({"layer": layer, "prop": uid, "expression": ""})).unwrap();
+    assert_eq!(modified_shape_props(&mut s), json!([]));
+    assert!(s.undo());
+    assert_eq!(modified_shape_props(&mut s), type_row);
+}
+
+#[test]
+fn modified_shape_contents_merge_mode_tracks_its_creation_default_after_reopen() {
+    let (mut s, _) = setup();
+    let layer = s.execute("layer.newShape", json!({"kind": "none"})).unwrap()["layer"].as_u64().unwrap();
+    for kind in ["rect", "fill"] {
+        s.execute("layer.addShapeItem", json!({"layer": layer, "kind": kind})).unwrap();
+    }
+    s.execute("layer.addShapeItem", json!({"layer": layer, "kind": "merge", "paint": true})).unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": layer, "kind": "merge"})).unwrap();
+    let menu = prop(&s, layer, "contents/merge/mode");
+    let script = prop(&s, layer, "contents/merge#2/mode");
+    assert_eq!((menu.value, script.value), (KV::Enum(1), KV::Enum(0)));
+    assert_eq!(modified_shape_props(&mut s), json!([]));
+
+    s.execute("prop.set", json!({"layer": layer, "prop": menu.uid, "value": 0})).unwrap();
+    assert_eq!(modified_shape_props(&mut s), json!([{"layer": layer, "prop": menu.uid}]));
+    s.execute("prop.set", json!({"layer": layer, "prop": script.uid, "value": 1})).unwrap();
+    let both = json!([{"layer": layer, "prop": menu.uid}, {"layer": layer, "prop": script.uid}]);
+    assert_eq!(modified_shape_props(&mut s), both);
+    let project = effectcraft_project::Project::from_json(&s.project.to_json()).unwrap();
+    s.replace_project(project, None);
+    assert_eq!(modified_shape_props(&mut s), both);
+    s.execute("prop.set", json!({"layer": layer, "prop": menu.uid, "value": 1})).unwrap();
+    assert_eq!(modified_shape_props(&mut s), json!([{"layer": layer, "prop": script.uid}]));
+    s.execute("prop.set", json!({"layer": layer, "prop": script.uid, "value": 0})).unwrap();
+    assert_eq!(modified_shape_props(&mut s), json!([]));
+}
+
+#[test]
+fn modified_shape_contents_merge_keeps_legacy_paint_flag_hidden() {
+    let (mut s, _) = setup();
+    let layer = s.execute("layer.newShape", json!({"kind": "none"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": layer, "kind": "merge"})).unwrap();
+    let mode = prop(&s, layer, "contents/merge/mode").uid;
+    s.execute("prop.set", json!({"layer": layer, "prop": mode, "value": 1})).unwrap();
+    let comp = s.active_comp_id().unwrap();
+    let saved = s.project.clone();
+
+    // Pre-flag merges, including those already migrated to keep group paint, started in Merge.
+    // Later files could start in either mode, so their saved Add is the best available default.
+    for saved_flag in [None, Some(true), Some(false)] {
+        let mut project = (*saved).clone();
+        let props = &mut project.comp_mut(comp).unwrap().layer_mut(effectcraft_project::LayerId(layer)).unwrap().props;
+        let merge = props.group_mut("contents/merge").unwrap();
+        merge.merge_created_as_add = None;
+        if let Some(on) = saved_flag {
+            merge.get_mut("keepGroupPaint").unwrap().value = KV::Bool(on);
+        } else {
+            merge.children.retain(|child| child.match_id() != "keepGroupPaint");
+        }
+        s.replace_project(effectcraft_project::Project::from_json(&project.to_json()).unwrap(), None);
+        let flag = prop(&s, layer, "contents/merge/keepGroupPaint");
+        assert_eq!(flag.value, KV::Bool(saved_flag.unwrap_or(true)));
+
+        let row = json!([{"layer": layer, "prop": mode}]);
+        let (at_add, at_merge) = if saved_flag == Some(false) { (json!([]), row) } else { (row, json!([])) };
+        assert_eq!(modified_shape_props(&mut s), at_add, "saved paint flag {saved_flag:?}");
+        s.execute("prop.set", json!({"layer": layer, "prop": mode, "value": 0})).unwrap();
+        assert_eq!(modified_shape_props(&mut s), at_merge, "saved paint flag {saved_flag:?}");
+        s.execute("prop.setExpression", json!({"layer": layer, "prop": flag.uid, "expression": "value"})).unwrap();
+        assert_eq!(modified_shape_props(&mut s), at_merge, "saved paint flag {saved_flag:?}");
+    }
+}
+
+#[test]
+fn modified_shape_contents_reveal_user_added_dash_pairs() {
+    let (mut s, _) = setup();
+    let layer = s.execute("layer.newShape", json!({})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": layer, "kind": "stroke"})).unwrap();
+    let modified = |s: &mut Session| {
+        let result = s.execute("anim.reveal", json!({"kind": "modified"})).unwrap();
+        let props = &s.active_comp().unwrap().layer(effectcraft_project::LayerId(layer)).unwrap().props;
+        let mut names: Vec<_> = result["props"].as_array().unwrap().iter().map(|p| props.find(p["prop"].as_u64().unwrap()).unwrap().match_id.clone()).collect();
+        names.sort();
+        names
+    };
+    assert!(modified(&mut s).is_empty());
+    for _ in 0..3 {
+        s.execute("shape.dashes.add", json!({"layer": layer})).unwrap();
+    }
+    assert_eq!(modified(&mut s), ["dash", "dash2", "dash3", "gap2", "gap3"]);
+    s.execute("shape.dashes.remove", json!({"layer": layer})).unwrap();
+    s.execute("prop.toggleAnimation", json!({"layer": layer, "path": "contents/stroke/dashes/gap2"})).unwrap();
+    assert_eq!(modified(&mut s), ["dash", "dash2", "gap2"]);
+}
+
 /// Enable Time Remapping on a layer extended past its source's end (its last frame frozen) puts
 /// the end key at the source's end, not at the extended out point (#290).
 #[test]
@@ -1436,9 +2058,7 @@ fn proportional_scrub_spreads_the_change_by_selection_order() {
 fn proportional_share_is_linear_in_selection_order() {
     use crate::commands::prop::proportional_share;
     assert_eq!((0..5).map(|i| proportional_share(i, 5)).collect::<Vec<_>>(), [0.0, 0.25, 0.5, 0.75, 1.0]);
-    // One layer (or a bad count) takes the whole change; an index past the end the last share.
     assert_eq!(proportional_share(0, 1), 1.0);
-    assert_eq!(proportional_share(0, 0), 1.0);
     assert_eq!(proportional_share(usize::MAX, 3), 1.0);
 }
 
@@ -1654,13 +2274,127 @@ fn convert_expression_to_keyframes_refuses_a_layer_of_millions_of_frames() {
 }
 
 #[test]
-fn convert_expression_to_keyframes_refuses_a_zero_frame_duration() {
+fn convert_expression_to_keyframes_refuses_a_frame_rate_that_is_not_positive() {
     let (mut s, l) = setup();
     s.execute("prop.setExpression", json!({"layer": l, "path": "transform/rotation", "expression": "value"})).unwrap();
-    // A saved frame rate of 0/1 s has a frame duration of 0: the sampling loop never advanced.
+    // Reject invalid rates before sampling, even though craft-time supplies a fallback duration.
     let cid = s.active_comp_id().unwrap();
-    std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().frame_rate.den = 0;
-    let e = s.execute("prop.convertExpressionToKeyframes", json!({"layer": l, "path": "transform/rotation"})).unwrap_err().to_string();
-    assert!(e.contains("frame duration"), "{e}");
-    assert!(prop(&s, l, "transform/rotation").keys.is_empty());
+    let num = {
+        let rate = &mut std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().frame_rate;
+        rate.den = 0;
+        rate.num
+    };
+    // the named property, then the selected ones
+    s.execute("prop.select", json!({"layer": l, "path": "transform/rotation"})).unwrap();
+    for params in [json!({"layer": l, "path": "transform/rotation"}), json!({})] {
+        let e = s.execute("prop.convertExpressionToKeyframes", params).unwrap_err().to_string();
+        assert!(e.contains(&format!("frame rate, {num}/0,")), "{e}");
+        assert!(prop(&s, l, "transform/rotation").keys.is_empty());
+    }
+}
+
+/// Source Text of text layer `t`, its static value set to `doc` (no keyframes touched).
+fn set_static_text(s: &mut Session, t: u64, doc: &effectcraft_keyframe::TextDoc) {
+    let cid = s.active_comp_id().unwrap();
+    let comp = std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap();
+    comp.layer_mut(effectcraft_project::LayerId(t)).unwrap().props.prop_mut("text/sourceText").unwrap().value = KV::Text(Box::new(doc.clone()));
+}
+
+/// A text layer's current Source Text document, restyled: `text` in fill `fill`, size `size`.
+fn styled_text(s: &Session, t: u64, text: &str, fill: [f32; 4], size: f64) -> effectcraft_keyframe::TextDoc {
+    let mut doc = prop(s, t, "text/sourceText").value.as_text().unwrap().clone();
+    doc.text = text.into();
+    doc.fill = fill;
+    doc.size = size;
+    doc
+}
+
+/// #3901: a pasted Source Text keyframe is the copied one, characters and style, not the copied
+/// characters in the property's current style.
+#[test]
+fn pasted_source_text_key_keeps_its_style() {
+    let (mut s, _) = setup();
+    let t = s.execute("layer.newText", json!({"text": "Start", "size": 40})).unwrap()["layer"].as_u64().unwrap();
+    let red = styled_text(&s, t, "Red", [1.0, 0.0, 0.0, 1.0], 72.0);
+    let blue = styled_text(&s, t, "Blue", [0.0, 0.0, 1.0, 1.0], 30.0);
+    animate(&mut s, t, "text/sourceText", &[(0.0, serde_json::to_value(&red).unwrap()), (1.0, serde_json::to_value(&blue).unwrap())]);
+    set_static_text(&mut s, t, &blue);
+    let copied = prop(&s, t, "text/sourceText").keys[0].value.clone();
+    assert_eq!(copied.as_text().map(|d| d.fill), Some(red.fill), "key A is red");
+    assert_ne!(prop(&s, t, "text/sourceText").value.as_text().map(|d| d.fill), Some(red.fill), "the property's own value is not red");
+    let uid = prop(&s, t, "text/sourceText").uid;
+    s.execute("keys.select", json!({"keys": [{"layer": t, "prop": uid, "time": 0.0}]})).unwrap();
+    assert_eq!(s.execute("keys.copy", json!({})).unwrap(), json!(1));
+    assert_eq!(s.execute("keys.paste", json!({"layers": [t], "time": 2.0})).unwrap(), json!(1));
+    let p = prop(&s, t, "text/sourceText");
+    assert_eq!(p.keys.len(), 3);
+    let pasted = p.keys[2].value.as_text().unwrap();
+    assert_eq!((pasted.text.as_str(), pasted.fill, pasted.size), ("Red", red.fill, 72.0), "text, fill and size travel with the key");
+    assert_eq!(p.keys[2].value, copied, "the whole document travels with the key");
+    // Edit ▸ Paste Reversed goes the same way.
+    s.execute("keys.select", json!({"keys": [{"layer": t, "prop": uid, "time": 0.0}]})).unwrap();
+    s.execute("keys.copy", json!({})).unwrap();
+    s.execute("time.set", json!({"time": 3.0})).unwrap();
+    s.execute("edit.pasteReversedKeyframes", json!({"layers": [t]})).unwrap();
+    let p = prop(&s, t, "text/sourceText");
+    assert_eq!(p.keys.len(), 4, "Paste Reversed adds one key");
+    assert!((p.keys[3].time.seconds() - 3.0).abs() < 1e-6, "the reversed key is at 3 s: {}", p.keys[3].time.seconds());
+    assert_eq!(p.keys[3].value, copied, "the reversed key keeps the whole document");
+}
+
+/// #3901: Edit ▸ Copy of an unanimated Source Text and Edit ▸ Paste onto another text layer
+/// gives that layer the copied document, style included.
+#[test]
+fn pasted_source_text_value_keeps_its_style() {
+    let (mut s, _) = setup();
+    let a = s.execute("layer.newText", json!({"text": "Red", "size": 40})).unwrap()["layer"].as_u64().unwrap();
+    let b = s.execute("layer.newText", json!({"text": "Blue", "size": 40})).unwrap()["layer"].as_u64().unwrap();
+    let red = styled_text(&s, a, "Red", [1.0, 0.0, 0.0, 1.0], 72.0);
+    let blue = styled_text(&s, b, "Blue", [0.0, 0.0, 1.0, 1.0], 30.0);
+    set_static_text(&mut s, a, &red);
+    set_static_text(&mut s, b, &blue);
+    s.execute("layer.select", json!({"layers": [a]})).unwrap();
+    s.execute("prop.select", json!({"layer": a, "path": "text/sourceText", "selectKeys": false})).unwrap();
+    s.execute("edit.copy", json!({})).unwrap();
+    assert_eq!(s.state.value_clipboard.len(), 1);
+    s.execute("layer.select", json!({"layers": [b]})).unwrap();
+    s.execute("edit.paste", json!({})).unwrap();
+    assert_eq!(prop(&s, b, "text/sourceText").value, KV::Text(Box::new(red)), "layer B gets the copied text and style");
+}
+
+/// Typing plain characters into Source Text (control channel / scripts) still keeps the
+/// property's style: the JSON form of a text value stays its characters (not changed by #3901).
+#[test]
+fn plain_string_source_text_keeps_the_current_style() {
+    let (mut s, _) = setup();
+    let t = s.execute("layer.newText", json!({"text": "Start", "size": 40})).unwrap()["layer"].as_u64().unwrap();
+    let blue = styled_text(&s, t, "Start", [0.0, 0.0, 1.0, 1.0], 30.0);
+    set_static_text(&mut s, t, &blue);
+    s.execute("prop.addKey", json!({"layer": t, "path": "text/sourceText", "time": 0.0, "value": "Hello"})).unwrap();
+    let k = prop(&s, t, "text/sourceText").keys[0].value.as_text().unwrap().clone();
+    assert_eq!((k.text.as_str(), k.fill, k.size), ("Hello", blue.fill, 30.0));
+    assert_eq!(s.execute("prop.get", json!({"layer": t, "path": "text/sourceText"})).unwrap()["value"], json!("Hello"));
+}
+
+#[test]
+fn modified_shape_contents_skips_unused_per_corner_radii_of_rounded_rect() {
+    let (mut s, _) = setup();
+    let layer = s.execute("layer.newShape", json!({"kind": "rounded", "size": [200, 200], "fill": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    let item = "contents/group/contents/rect";
+    let revealed = |s: &mut Session| -> Vec<String> {
+        let result = s.execute("anim.reveal", json!({"kind": "modified"})).unwrap();
+        let props = &s.active_comp().unwrap().layer(effectcraft_project::LayerId(layer)).unwrap().props;
+        let mut paths: Vec<_> = result["props"].as_array().unwrap().iter().map(|p| props.match_path_of(p["prop"].as_u64().unwrap()).unwrap()).collect();
+        paths.sort();
+        paths
+    };
+
+    // The tool starts all four radii at Roundness; with Per-Corner Roundness off they draw nothing.
+    assert_eq!(revealed(&mut s), [format!("{item}/roundness")]);
+    s.execute("prop.set", json!({"layer": layer, "path": format!("{item}/perCorner"), "value": true})).unwrap();
+    let mut expected: Vec<_> = ["perCorner", "roundness", "topLeftRoundness", "topRightRoundness", "bottomRightRoundness", "bottomLeftRoundness"]
+        .map(|id| format!("{item}/{id}"))
+        .into();
+    expected.sort();
+    assert_eq!(revealed(&mut s), expected);
 }

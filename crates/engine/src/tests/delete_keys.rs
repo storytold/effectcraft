@@ -3,22 +3,40 @@
 use effectcraft_project::LayerId;
 use serde_json::json;
 
+use super::setup;
 use crate::{KeyRef, Session};
-
-fn setup() -> (Session, u64, u64) {
-    let mut s = Session::default();
-    s.execute_checked("comp.new", json!({"width": 64, "height": 64, "frameRate": 30, "duration": 4})).unwrap();
-    let layer = s.execute_checked("layer.newSolid", json!({"name": "Box", "color": "#fff"})).unwrap()["layer"].as_u64().unwrap();
-    for t in 0..3 {
-        s.execute_checked("prop.addKey", json!({"layer": layer, "path": "transform/opacity", "time": t, "value": t * 25})).unwrap();
-    }
-    let prop = s.active_comp().unwrap().layer(LayerId(layer)).unwrap().props.prop("transform/opacity").unwrap().uid;
-    (s, layer, prop)
-}
 
 fn keys_of(s: &Session, layer: u64, prop: u64) -> Vec<KeyRef> {
     let keys = &s.active_comp().unwrap().layer(LayerId(layer)).unwrap().props.find(prop).unwrap().keys;
     keys.iter().map(|k| KeyRef { layer: LayerId(layer), prop, time: k.time }).collect()
+}
+
+#[test]
+fn delete_all_keeps_the_value_of_the_last_distinct_key_in_request_order() {
+    let (mut s, layer, prop) = setup();
+    let keys = keys_of(&s, layer, prop);
+    let stale = KeyRef { time: keys[2].time + keys[1].time, ..keys[0] };
+    let expected = s.active_comp().unwrap().layer(LayerId(layer)).unwrap().props.find(prop).unwrap().keys[1].value.clone();
+    s.state.selected_keys = vec![keys[2], keys[0], keys[1], keys[2], stale];
+    assert_eq!(s.execute_checked("keys.delete", json!({})).unwrap(), json!(3));
+    let property = s.active_comp().unwrap().layer(LayerId(layer)).unwrap().props.find(prop).unwrap();
+    assert!(property.keys.is_empty());
+    assert_eq!(property.value, expected);
+    assert!(s.state.selected_keys.is_empty());
+}
+
+#[test]
+fn move_collision_uses_the_last_distinct_source_in_selection_order() {
+    let (s, layer, prop) = setup();
+    let keys = keys_of(&s, layer, prop);
+    let mut comp = s.active_comp().unwrap().clone();
+    let stale = KeyRef { time: keys[2].time + keys[1].time, ..keys[0] };
+    let mut winner = comp.layer(LayerId(layer)).unwrap().props.find(prop).unwrap().keys[0].clone();
+    winner.time = keys[1].time;
+    let from = [keys[2], keys[0], keys[2], stale].repeat(8);
+    let moved = crate::cmd::prop::move_key_refs(&mut comp, &from, |_, _| Ok(keys[1].time)).unwrap();
+    assert_eq!(moved, [keys[1]]);
+    assert_eq!(comp.layer(LayerId(layer)).unwrap().props.find(prop).unwrap().keys, [winner]);
 }
 
 #[test]
