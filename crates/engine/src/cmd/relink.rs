@@ -421,6 +421,19 @@ mod tests {
         assert_eq!(reloaded.duration, old.duration);
     }
 
+    /// [`Probe`], noting which threads read files through it.
+    #[derive(Default)]
+    struct Threads(std::sync::Mutex<Vec<std::thread::ThreadId>>);
+    impl crate::Importer for Threads {
+        fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
+            self.probe_with_origin(path, true)
+        }
+        fn probe_with_origin(&self, path: &str, clock: bool) -> std::result::Result<Footage, String> {
+            self.0.lock().unwrap().push(std::thread::current().id());
+            Probe.probe_with_origin(path, clock)
+        }
+    }
+
     /// An older project gets the new MPEG-2 timing by importing the file again (docs/footage.md), from the window too.
     #[test]
     fn importing_a_held_file_adds_the_new_ts_timing_as_another_item() {
@@ -428,6 +441,8 @@ mod tests {
             let dir = Fixture::new();
             let (mut s, id, old) = legacy_ts(&dir);
             dir.file("old/clip.ts", b"valid");
+            let threads = Arc::new(Threads::default());
+            s.importer = Some(threads.clone());
             let import = |s: &mut Session| {
                 let r = s.execute("file.import", json!({"paths": [old.path], "skipImported": true, "background": background})).unwrap();
                 s.execute("jobs.wait", json!({})).unwrap();
@@ -437,6 +452,8 @@ mod tests {
                 s.project.items.values().filter_map(|i| if let ItemKind::Footage(f) = &i.kind { Some(f.mpeg_picture_clock) } else { None }).collect::<Vec<_>>()
             };
             import(&mut s);
+            let here = threads.0.lock().unwrap().contains(&std::thread::current().id());
+            assert_eq!(here, !background, "background {background}: a background import reads no file on the calling thread");
             assert_eq!(get(&s, id), old, "background {background}: the old item stays");
             assert_eq!(clocks(&s), [false, true], "background {background}");
             // picked once more, the new item holds it
@@ -446,41 +463,23 @@ mod tests {
         }
     }
 
-    /// A held file a fresh import reads without picture timing too is held: its item keeps its clock and timing.
+    /// A movie file is never read on the picture clock, so the project's own record holds it, and reading it again
+    /// keeps its saved clock.
     #[test]
-    fn importing_a_held_file_without_picture_timing_leaves_it_held() {
+    fn importing_a_held_mpeg2_movie_file_leaves_it_held() {
         for background in [false, true] {
             let dir = Fixture::new();
-            let (mut s, id, old) = legacy_ts(&dir);
-            dir.file("old/clip.ts", b"indexed");
-            let undo = s.history.undo.len();
-            s.execute("file.import", json!({"paths": [old.path], "skipImported": true, "background": background})).unwrap();
+            let (mut s, id, fresh) = setup(&dir, "clip.mp4");
+            let ItemKind::Footage(f) = &mut Arc::make_mut(&mut s.project).item_mut(id).unwrap().kind else { panic!("footage") };
+            (f.mpeg_picture_clock, f.duration) = (false, f.frame_rate.tick_of(24));
+            let old = f.clone();
+            dir.file("old/clip.mp4", b"valid");
+            let items = s.project.items.len();
+            s.execute("file.import", json!({"paths": [fresh.path], "skipImported": true, "background": background})).unwrap();
             s.execute("jobs.wait", json!({})).unwrap();
+            assert_eq!(s.project.items.len(), items, "background {background}");
             assert_eq!(get(&s, id), old, "background {background}");
-            assert_eq!(s.history.undo.len(), undo, "background {background}: nothing to undo");
         }
-    }
-
-    /// The file can gain picture timing between the look for held files and the read: the held item keeps its clock.
-    #[test]
-    fn a_held_file_that_gains_picture_timing_during_the_import_keeps_the_saved_clock() {
-        #[derive(Default)]
-        struct Gains(std::sync::atomic::AtomicBool);
-        impl crate::Importer for Gains {
-            fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
-                let now = self.0.swap(true, std::sync::atomic::Ordering::SeqCst);
-                Probe.probe_with_origin(path, now)
-            }
-            fn probe_with_origin(&self, path: &str, clock: bool) -> std::result::Result<Footage, String> {
-                Probe.probe_with_origin(path, clock)
-            }
-        }
-        let dir = Fixture::new();
-        let (mut s, id, old) = legacy_ts(&dir);
-        s.importer = Some(Arc::new(Gains::default()));
-        dir.file("old/clip.ts", b"valid");
-        s.execute("file.import", json!({"paths": [old.path], "skipImported": true})).unwrap();
-        assert_eq!(get(&s, id), old);
     }
 
     #[test]

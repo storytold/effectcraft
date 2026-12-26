@@ -542,14 +542,22 @@ impl HeldFootage {
     }
 }
 
-/// Whether importing `path` again gives new picture timing: the held video `f` is an MPEG stream saved without the
-/// picture clock, and a fresh import reads it on that clock. It then arrives as a new item and `f` stays as it is, the
-/// way an older project gets the new timing (docs/footage.md).
-fn retimed(s: &Session, f: &effectcraft_project::Footage, path: &str) -> bool {
+/// Movie containers: a file named as one is never read on the MPEG picture clock, which only transport and program
+/// streams have.
+const UNCLOCKED_CONTAINERS: [&str; 6] = ["avi", "m4v", "mkv", "mov", "mp4", "mxf"];
+
+/// Whether importing `path` again could give new picture timing: the held video `f` may be an MPEG stream saved without
+/// the picture clock. Only reading the file would tell, and nothing is read here (this runs on the window's thread), so
+/// such a file is not held: it arrives as a new item and `f` stays as it is, the way an older project gets the new
+/// timing (docs/footage.md).
+fn may_gain_timing(f: &effectcraft_project::Footage, path: &str) -> bool {
     f.kind == FootageKind::Video
         && !f.mpeg_picture_clock
         && !super::file_more::confirmed_non_mpeg(f)
-        && s.importer.as_ref().is_some_and(|importer| importer.probe_noting(path).is_ok_and(|(now, _)| now.mpeg_picture_clock))
+        && !std::path::Path::new(path)
+            .extension()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|e| UNCLOCKED_CONTAINERS.iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
 /// [`real_path`] of a footage path the project holds. One stored in a document is looked for only
@@ -840,7 +848,7 @@ fn prepare_import(s: &mut Session, p: &Value) -> Result<PendingImport> {
     if b_p(p, "skipImported").unwrap_or(false) && !layer && !sources.is_empty() {
         let held = HeldFootage::new(s);
         let mut at = 0_usize;
-        sources.retain(|src| match held.find(s, src, page, asked_rate).filter(|(_, f)| !retimed(s, f, src.path())) {
+        sources.retain(|src| match held.find(s, src, page, asked_rate).filter(|(_, f)| !may_gain_timing(f, src.path())) {
             Some((item, f)) => {
                 let clock = (f.kind == FootageKind::Video).then_some(f.mpeg_picture_clock);
                 already.push(Held { src: src.clone(), item, at, clock, read: None });
@@ -1257,7 +1265,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "File...",
             ["File", "Import"],
             Some("Cmd+I"),
-            "{paths: [string] (files or folders), sequence?: bool (the Sequence checkbox: true imports numbered stills of one run as one image sequence, one picked file bringing its whole run and several picked files that range; default false: picked or dropped files import as stills, as in After Effects; folders' runs import as sequences; false imports stills and a folder's files individually), alphabetical?: bool (Force Alphabetical Order: every image of that type in the folder, by name), preserveSequenceRuns?: bool (with alphabetical, sort within numbered runs and keep them separate), frameRate?: fps (image sequences; default Settings ▸ Import ▸ Sequence Footage), importAs?: footage|composition|compositionLayerSizes (Photoshop, PhotoCraft, PDF, Illustrator and EPS files), layer?: name|index (footage of one Photoshop layer), page?: number from 1 (PDF / Illustrator page), drag?: bool (dropped files: Settings ▸ Import ▸ Default Drag Import As; files import as stills unless sequence), addToComp?: bool (also add them to the active comp, at time?, index?, position? as in layer.addItem), newComp?: bool (make one new composition of the footage and solids imported, as file.newCompFromSelection with single; a layered file imported as a composition is that composition and gets no other; takes precedence over addToComp), background?: bool (probe the files in a background job, jobs.list / jobs.wait; returns {job}), skipImported?: bool (leave out files the project holds already as footage, an image sequence only at the same frameRate if one is given, and not an MPEG-2 video saved without picture timing that a fresh import would now give it; each is read again into the item that holds it; the result's alreadyImported lists each one's path, item and folder, its order lists the footage items as the files were picked, those included, and with addToComp or newComp those items go into the comp in their places and intoComp is true)}",
+            "{paths: [string] (files or folders), sequence?: bool (the Sequence checkbox: true imports numbered stills of one run as one image sequence, one picked file bringing its whole run and several picked files that range; default false: picked or dropped files import as stills, as in After Effects; folders' runs import as sequences; false imports stills and a folder's files individually), alphabetical?: bool (Force Alphabetical Order: every image of that type in the folder, by name), preserveSequenceRuns?: bool (with alphabetical, sort within numbered runs and keep them separate), frameRate?: fps (image sequences; default Settings ▸ Import ▸ Sequence Footage), importAs?: footage|composition|compositionLayerSizes (Photoshop, PhotoCraft, PDF, Illustrator and EPS files), layer?: name|index (footage of one Photoshop layer), page?: number from 1 (PDF / Illustrator page), drag?: bool (dropped files: Settings ▸ Import ▸ Default Drag Import As; files import as stills unless sequence), addToComp?: bool (also add them to the active comp, at time?, index?, position? as in layer.addItem), newComp?: bool (make one new composition of the footage and solids imported, as file.newCompFromSelection with single; a layered file imported as a composition is that composition and gets no other; takes precedence over addToComp), background?: bool (probe the files in a background job, jobs.list / jobs.wait; returns {job}), skipImported?: bool (leave out files the project holds already as footage, an image sequence only at the same frameRate if one is given, but not a video saved without MPEG picture timing whose codec is MPEG-2 or unknown, unless it is named .avi, .m4v, .mkv, .mov, .mp4 or .mxf; each is read again into the item that holds it; the result's alreadyImported lists each one's path, item and folder, its order lists the footage items as the files were picked, those included, and with addToComp or newComp those items go into the comp in their places and intoComp is true)}",
             always,
             import_cmd
         ),
