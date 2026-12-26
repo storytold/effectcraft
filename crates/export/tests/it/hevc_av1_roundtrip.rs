@@ -71,15 +71,23 @@ fn cancelling_during_repeated_hevc_gops_discards_the_movie() {
     let (p, cid) = project(None);
     let om = module(OutputFormat::Hevc, 2);
     let path = out_dir("hevc-cancel").join("comp.mp4");
-    // Two threads => two-frame batches: the first progress call precedes file
-    // creation, so cancel on a later call and prove the partial movie existed.
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    // One thread => one stream (closed GOPs encode in parallel only with more) and two-frame
+    // batches: the first progress call precedes file creation, so cancel on a later call and
+    // prove the partial movie existed.
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
     let result = pool.install(|| {
         run_with_progress(&p, cid, &NoFootage, &om, &path, &mut |pr| {
             if pr.done < 4 {
                 true
             } else {
-                assert!(path.exists(), "cancel must happen after the movie file is created");
+                // A new movie is staged privately until it is complete, so the partial
+                // file lives in the output folder's cleanup directory, not at its name.
+                let staged = std::fs::read_dir(path.parent().unwrap())
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .filter(|e| e.file_name().to_string_lossy().starts_with(".effectcraft-cleanup-"))
+                    .any(|dir| std::fs::read_dir(dir.path()).is_ok_and(|mut files| files.next().is_some()));
+                assert!(staged, "cancel must happen after the movie file is created");
                 false
             }
         })
@@ -298,4 +306,87 @@ fn webm_low_bitrate_opus_modes() {
 fn rms(v: impl Iterator<Item = f32>) -> f32 {
     let (s, n) = v.fold((0.0f64, 0usize), |(s, n), x| (s + (x as f64) * (x as f64), n + 1));
     (s / n.max(1) as f64).sqrt() as f32
+}
+
+/// Both opacities round to the same undithered 8-bit matte. A deep render into
+/// 10-bit video must still distinguish them, including the separate WebM writer.
+#[test]
+fn deep_mattes_survive_movie_packing() {
+    use effectcraft_export::render_queue::{Channels, ColorDepth};
+    let d = out_dir("deep-matte");
+    let (mut p, cid) = project(None);
+    let settings = RenderSettings {
+        time_span: TimeSpan::Custom { start: Tick::ZERO, end: Tick::from_seconds_f64(0.1) },
+        color_depth: ColorDepth::Bpc16,
+        ..Default::default()
+    };
+    for format in [OutputFormat::Hevc, OutputFormat::Av1, OutputFormat::WebM, OutputFormat::ProRes] {
+        let mut om = module(format, 1);
+        om.codec.profile = CodecProfile::Main10;
+        om.codec.quality = 100;
+        om.webm_codec = WebmVideoCodec::Av1;
+        om.channels = Channels::Alpha;
+        let mut encode = |opacity| {
+            let layer = &mut p.comp_mut(cid).unwrap().layers[0];
+            layer.in_point = Tick::ZERO;
+            layer.props.prop_mut("transform/opacity").unwrap().value = effectcraft_keyframe::Value::Scalar(opacity);
+            let path = d.join(format!("{format:?}-{opacity}.{}", format.extension()));
+            let job = Job {
+                project: &p,
+                footage: &NoFootage,
+                expr: None,
+                accel: None,
+                comp: cid,
+                settings: &settings,
+                output: &om,
+                path: path.to_str().unwrap(),
+                sink: None,
+                nested_switches: true,
+                options: Default::default(),
+            };
+            export(&job, &mut |_| true).unwrap();
+            let footage = effectcraft_media::probe(&path).unwrap();
+            let frame = MediaPool::new().frame_at(&footage, Tick::ZERO).unwrap();
+            let centre = crate::support::px(&frame, W / 2, H / 2)[0];
+            (std::fs::read(path).unwrap(), centre)
+        };
+        let (low, a) = encode(50.02);
+        let (high, b) = encode(50.36);
+        assert!(low != high, "{format:?} lost sub-8-bit coverage");
+        // File metadata alone could change the bytes. Check the actual matte too.
+        assert!(a < b, "{format:?} decoded coverage {a} did not increase at {b}");
+    }
+}
+
+#[test]
+fn parallel_closed_gops_match_serial_movie_bytes() {
+    use effectcraft_export::render_queue::Channels;
+
+    // One and two threads both mux two frames per batch. Five-frame GOPs
+    // cross those boundaries and leave a short final GOP on a reused encoder.
+    let serial = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    let parallel = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    let (p, cid) = project(None);
+    let dir = out_dir("closed-gops");
+    for (format, codec) in [
+        (OutputFormat::Hevc, WebmVideoCodec::Vp9),
+        (OutputFormat::Av1, WebmVideoCodec::Vp9),
+        (OutputFormat::WebM, WebmVideoCodec::Av1),
+        (OutputFormat::WebM, WebmVideoCodec::Vp9),
+    ] {
+        let mut om = module(format, 5);
+        om.audio = AudioOutput::On;
+        om.webm_codec = codec;
+        if format == OutputFormat::WebM && codec == WebmVideoCodec::Vp9 {
+            om.channels = Channels::Rgba;
+        } else {
+            om.codec.profile = CodecProfile::Main10;
+        }
+        let bytes = |pool: &rayon::ThreadPool, name| {
+            let path = dir.join(name);
+            pool.install(|| run(&p, cid, &NoFootage, &om, &path));
+            std::fs::read(path).unwrap()
+        };
+        assert!(bytes(&serial, "serial") == bytes(&parallel, "parallel"), "{format:?} {codec:?}");
+    }
 }

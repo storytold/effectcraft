@@ -11,12 +11,13 @@ use effectcraft_ui_egui::{ControlRequest, EffectcraftApp};
 use egui_kittest::Harness;
 use serde_json::{Value, json};
 
-struct Gate(AtomicBool);
+struct Gate(AtomicBool, std::sync::OnceLock<bool>);
 impl Exporter for Gate {
     fn formats(&self) -> Vec<OutputFormat> {
         vec![OutputFormat::H264]
     }
     fn export(&self, job: &ExportJob, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String> {
+        let _ = self.1.set(job.strict_footage);
         let end = Instant::now() + Duration::from_secs(3);
         while !self.0.load(Ordering::SeqCst) {
             if !progress(0, 10) {
@@ -32,7 +33,7 @@ impl Exporter for Gate {
 }
 
 fn harness() -> (Harness<'static, EffectcraftApp>, Arc<Gate>, std::sync::mpsc::Sender<ControlRequest>) {
-    let gate = Arc::new(Gate(AtomicBool::new(false)));
+    let gate = Arc::new(Gate(AtomicBool::new(false), Default::default()));
     let mut s = effectcraft_host::session();
     s.exporter = Some(gate.clone());
     s.prefs.auto_save.enabled = false;
@@ -150,6 +151,19 @@ fn closing_on_the_completion_frame_cannot_skip_the_unsaved_changes_guard() {
     assert!(h.output().viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| v.commands.contains(&egui::ViewportCommand::CancelClose)));
     assert_eq!(reply.try_recv().unwrap()["result"]["result"], 23);
     assert!(h.state().session.is_dirty());
+}
+
+#[test]
+fn render_menu_and_panel_refuse_missing_footage_unless_explicitly_allowed() {
+    for (params, strict) in [(json!({}), true), (json!({"wait":false}), true), (json!({"wait":true}), true), (json!({"allowMissing":true}), false)] {
+        let (mut h, gate, tx) = harness();
+        gate.0.store(true, Ordering::SeqCst);
+        let reply = send(&tx, "ui.menu.invoke", json!({"command":"renderQueue.render", "params":params}));
+        let done = finish(&mut h, &reply);
+        assert_eq!(done["ok"], true, "{done}");
+        wait_worker(&h);
+        assert_eq!(gate.1.get(), Some(&strict), "{params}");
+    }
 }
 
 #[test]

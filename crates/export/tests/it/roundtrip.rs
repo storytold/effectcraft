@@ -240,6 +240,27 @@ fn prores_4444_with_alpha() {
     }
 }
 
+/// RGB + Alpha promotes HQ to 4444. Both opacities round to the same 10-bit
+/// alpha, but the deep frame must retain the difference through the MOV.
+#[test]
+fn prores_promoted_to_4444_retains_fine_coverage() {
+    let d = out_dir("prores-deep-alpha");
+    let (mut p, cid) = project(None);
+    p.settings.bit_depth = effectcraft_project::BitDepth::Bpc32;
+    let om = OutputModule { channels: Channels::Rgba, prores_profile: ProResProfile::Hq, ..OutputModule::for_format(OutputFormat::ProRes) };
+    let mut render = |opacity| {
+        let layer = &mut p.comp_mut(cid).unwrap().layers[0];
+        layer.props.prop_mut("transform/opacity").unwrap().value = effectcraft_keyframe::Value::Scalar(opacity);
+        let path = d.join(format!("alpha-{opacity}.mov"));
+        run(&p, cid, &NoFootage, &om, &path);
+        let f = effectcraft_media::probe(&path).unwrap();
+        let img = MediaPool::new().frame_at(&f, f.frame_rate.tick_of(7)).unwrap();
+        px(&img, W / 2, H / 2)[3]
+    };
+    let (a, b) = (render(50.01), render(50.05));
+    assert!(a < b, "decoded alpha {a} did not increase at {b}");
+}
+
 /// Checks stored alpha run codewords in exported MOVs across both 4444 profiles,
 /// without relying on permissive decoders.
 #[test]

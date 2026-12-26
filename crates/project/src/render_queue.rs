@@ -573,7 +573,7 @@ pub enum OutputFormat {
     PngSequence,
     JpegSequence,
     TiffSequence,
-    /// OpenEXR sequence (32-bit float, linear light).
+    /// OpenEXR sequence (half or full float, linear light).
     ExrSequence,
     /// Targa sequence: uncompressed 24-bit RGB or 32-bit RGB + Alpha (8 alpha bits), top-left
     /// origin.
@@ -582,9 +582,9 @@ pub enum OutputFormat {
     Gif,
     /// WebM: VP9 video (alpha with RGB + Alpha) + Opus audio.
     WebM,
-    /// Audio only: WAV (16-bit PCM).
+    /// Audio only: WAV (integer or float PCM).
     Wav,
-    /// Audio only: AIFF (16-bit PCM).
+    /// Audio only: AIFF (integer PCM) or AIFF-C (float).
     Aiff,
     /// HEVC (H.265) video (+ AAC audio) in MP4 (`hvc1`).
     Hevc,
@@ -613,6 +613,20 @@ impl OutputFormat {
         OutputFormat::Wav,
         OutputFormat::Aiff,
     ];
+
+    /// Stored colour depths across this format's codecs, or sample widths for audio-only files.
+    /// WebM reaches 10 bits only with AV1. These are independent of render precision.
+    pub fn bit_depths(self) -> &'static [u32] {
+        use OutputFormat::*;
+        match self {
+            Hevc | Av1 | WebM => &[8, 10],
+            PngSequence | TiffSequence => &[8, 16],
+            ProRes => &[10, 12],
+            ExrSequence => &[16, 32],
+            Wav | Aiff => &[16, 24, 32],
+            H264 | Uncompressed | JpegSequence | TargaSequence | Gif => &[8],
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -795,7 +809,7 @@ pub enum AudioFormat {
     #[default]
     S16,
     S24,
-    /// 32-bit float (WAV, QuickTime; AIFF writes 24-bit).
+    /// 32-bit float (WAV, QuickTime or AIFF-C).
     F32,
 }
 
@@ -1258,6 +1272,15 @@ impl OpusApplication {
     }
 }
 
+/// Integer sample width in PNG and TIFF sequences. Existing modules keep their
+/// dithered 8-bit output even when the render depth is higher.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StillBitDepth {
+    #[default]
+    Bpc8,
+    Bpc16,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OutputModule {
@@ -1274,6 +1297,7 @@ pub struct OutputModule {
     pub quality: u8,
     /// H.264 target bitrate (and WebM's when `webm_bitrate`; HEVC / AV1 with [`RateControlMode::Bitrate`]).
     pub bitrate_kbps: u32,
+    pub h264_preset: H264Preset,
     /// WebM: rate control by `bitrate_kbps` instead of `quality`.
     pub webm_bitrate: bool,
     /// Movies: frames between key frames (0 = automatic, two seconds).
@@ -1283,6 +1307,7 @@ pub struct OutputModule {
     pub exr_compression: ExrCompression,
     /// OpenEXR sequence: half or 32-bit float samples.
     pub exr_bit_depth: ExrBitDepth,
+    pub still_bit_depth: StillBitDepth,
     pub crop: Crop,
     pub resize: Resize,
     pub audio: AudioOutput,
@@ -1304,6 +1329,15 @@ pub struct OutputModule {
     pub include_project_link: bool,
 }
 
+/// Software H.264 compression effort. Speed also avoids frame reordering.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum H264Preset {
+    Speed,
+    #[default]
+    Balanced,
+    Quality,
+}
+
 impl Default for OutputModule {
     fn default() -> Self {
         OutputModule {
@@ -1314,11 +1348,13 @@ impl Default for OutputModule {
             output: DEFAULT_TEMPLATE.into(),
             quality: 90,
             bitrate_kbps: 10_000,
+            h264_preset: H264Preset::Balanced,
             webm_bitrate: false,
             keyframe_interval: 0,
             prores_profile: ProResProfile::Hq,
             exr_compression: ExrCompression::Zip,
             exr_bit_depth: ExrBitDepth::Float,
+            still_bit_depth: StillBitDepth::default(),
             crop: Crop::default(),
             resize: Resize::default(),
             audio: AudioOutput::Auto,
@@ -1336,6 +1372,37 @@ impl Default for OutputModule {
 }
 
 impl OutputModule {
+    /// Only the 4444 profiles can store RGB + Alpha. Keep an explicit XQ selection.
+    pub fn effective_prores_profile(&self) -> ProResProfile {
+        if self.channels == Channels::Rgba && !self.prores_profile.is_4444() { ProResProfile::P4444 } else { self.prores_profile }
+    }
+
+    /// Bits per colour channel (or per audio-only sample) written by this specific module.
+    pub fn output_bits(&self) -> u32 {
+        match self.format {
+            OutputFormat::PngSequence | OutputFormat::TiffSequence => match self.still_bit_depth {
+                StillBitDepth::Bpc8 => 8,
+                StillBitDepth::Bpc16 => 16,
+            },
+            OutputFormat::ExrSequence => self.exr_bit_depth.bits(),
+            OutputFormat::Wav | OutputFormat::Aiff => match self.audio_format {
+                AudioFormat::S16 => 16,
+                AudioFormat::S24 => 24,
+                AudioFormat::F32 => 32,
+            },
+            OutputFormat::ProRes => {
+                if self.effective_prores_profile().is_4444() {
+                    12
+                } else {
+                    10
+                }
+            }
+            OutputFormat::WebM if self.webm_codec == WebmVideoCodec::Vp9 => 8,
+            OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::WebM => self.codec.profile.bit_depth().into(),
+            fixed => fixed.bit_depths()[0],
+        }
+    }
+
     /// The size of the frames this module writes for frames rendered at `w`×`h` with render
     /// scale `scale`: after Crop and Resize (before codec rounding).
     pub fn frame_size(&self, w: u32, h: u32, scale: f64) -> (u32, u32) {
@@ -1365,16 +1432,24 @@ impl OutputModule {
     pub fn describe(&self) -> Vec<(&'static str, String)> {
         let mut v = vec![
             ("Template", if self.name.is_empty() { "Custom".into() } else { self.name.clone() }),
-            ("Format", self.format.label().into()),
+            ("Format", if self.format == OutputFormat::WebM { format!("WebM ({} + Opus)", self.webm_codec.label()) } else { self.format.label().into() }),
             ("Channels", self.channels.label().into()),
             ("Output To", self.output.clone()),
         ];
+        if self.format != OutputFormat::ExrSequence && !self.format.is_audio_only() {
+            v.push(("Bit Depth", format!("{} bpc", self.output_bits())));
+        }
         if self.channels == Channels::Rgba {
             v.insert(3, ("Color", format!("{:?}", self.alpha_mode)));
         }
         match self.format {
-            OutputFormat::H264 => v.push(("Bitrate", format!("{} kbps", self.bitrate_kbps))),
-            OutputFormat::ProRes => v.push(("Codec", self.prores_profile.label().into())),
+            OutputFormat::H264 => {
+                v.push(("Bitrate", format!("{} kbps", self.bitrate_kbps)));
+                if self.h264_preset != H264Preset::Balanced {
+                    v.push(("Encoder Preset", format!("{:?}", self.h264_preset)));
+                }
+            }
+            OutputFormat::ProRes => v.push(("Codec", self.effective_prores_profile().label().into())),
             OutputFormat::ExrSequence => {
                 v.push(("Compression", self.exr_compression_label()));
                 v.push(("Bit Depth", self.exr_bit_depth.label().into()));
@@ -1481,11 +1556,11 @@ impl OutputModule {
         let ch = self.channels.label();
         match self.format {
             OutputFormat::H264 => format!("H.264 · {} kbps", self.bitrate_kbps),
-            OutputFormat::ProRes => format!(
-                "{} · {ch}",
-                if self.channels == Channels::Rgba && !self.prores_profile.is_4444() { "Apple ProRes 4444" } else { self.prores_profile.label() }
-            ),
+            OutputFormat::ProRes => format!("{} · {ch}", self.effective_prores_profile().label()),
             OutputFormat::Hevc | OutputFormat::Av1 => format!("{} · {}", self.format.label(), self.codec_summary()),
+            OutputFormat::PngSequence | OutputFormat::TiffSequence if self.still_bit_depth == StillBitDepth::Bpc16 => {
+                format!("{} · 16 bpc · {ch}", self.format.label())
+            }
             OutputFormat::ExrSequence => format!("{} · {} · {} · {ch}", self.format.label(), self.exr_compression_label(), self.exr_bit_depth.label()),
             OutputFormat::WebM if self.webm_codec == WebmVideoCodec::Av1 => {
                 format!("WebM (AV1 + Opus {} kbps) · {}", self.opus_bitrate_kbps, self.codec_summary())
@@ -1610,6 +1685,36 @@ fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 
+/// One output module segment of the most recent queue run. The frame
+/// count records progress callbacks, not proof that files were published.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OutputOutcome {
+    /// One-based positions in the render snapshot.
+    pub module: usize,
+    pub segment: usize,
+    /// Resolved destination (number pattern for an image sequence).
+    pub path: String,
+    /// Sequence frame number at offset zero, absent for other formats.
+    pub first_frame: Option<i64>,
+    pub frames_total: u64,
+    pub frames_done: u64,
+    pub state: OutputState,
+    pub seconds: f64,
+    /// Reported by the exporter on success, including the first file of a sequence.
+    pub file: Option<String>,
+    pub bytes: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum OutputState {
+    Rendering,
+    Paused,
+    Done,
+    Failed(String),
+    UserStopped,
+    NotRun,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RenderQueueItem {
     /// Stable id (unique within the queue).
@@ -1636,6 +1741,9 @@ pub struct RenderQueueItem {
     /// export; the item's own Render Time covers all of its Output Modules.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_timing: Option<RenderTiming>,
+    /// Outcomes in dispatch order. Never use these as permission to skip files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_outputs: Vec<OutputOutcome>,
     /// Further Output Modules (Composition ▸ Add Output Module): the same frames are encoded
     /// once per module.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1766,6 +1874,7 @@ impl RenderQueueItem {
             render_time: None,
             last_output: None,
             last_timing: None,
+            last_outputs: Vec::new(),
             extra_outputs: vec![],
             post_render: PostRenderAction::None,
             log: RenderLog::ErrorsOnly,
@@ -2328,6 +2437,22 @@ mod tests {
     }
 
     #[test]
+    fn prores_colour_depth_follows_the_profile_that_writes_the_frame() {
+        let mut om = OutputModule::for_format(OutputFormat::ProRes);
+        assert_eq!(om.output_bits(), 10);
+        om.channels = Channels::Rgba;
+        assert_eq!(om.output_bits(), 12);
+        assert!(om.describe().iter().any(|(k, v)| *k == "Codec" && v == ProResProfile::P4444.label()));
+        om.prores_profile = ProResProfile::P4444Xq;
+        assert!(om.summary().contains("4444 XQ"));
+        om.channels = Channels::Rgb;
+        assert_eq!(om.output_bits(), 12);
+        om.prores_profile = ProResProfile::Hq;
+        om.channels = Channels::Alpha;
+        assert_eq!(om.output_bits(), 10);
+    }
+
+    #[test]
     fn hevc_av1_codec_options() {
         assert_eq!(OutputFormat::Hevc.coded_size(33, 17), (32, 16));
         assert_eq!(OutputFormat::Av1.coded_size(33, 17), (33, 17));
@@ -2350,6 +2475,8 @@ mod tests {
         m.webm_codec = WebmVideoCodec::Av1;
         assert!(!m.supports_alpha());
         assert!(m.summary().starts_with("WebM (AV1 + Opus 192 kbps)"), "{}", m.summary());
+        m.codec.profile = CodecProfile::Main10;
+        assert!(m.describe().iter().any(|(k, v)| *k == "Format" && v.contains("AV1")));
         let mut h = OutputModule::for_format(OutputFormat::Hevc);
         assert_eq!(h.keyint(29.97), 60);
         h.keyframe_interval = 1;

@@ -9,7 +9,7 @@
 
 use craft_media::isobmff::{CodecConfig, FourCc, SampleEntry, VideoParams};
 
-use crate::encode::{Packet, VideoEncoder};
+use crate::encode::{Input, Packet, Pixels, VideoEncoder};
 use crate::{ExportError, Result};
 
 pub(crate) struct Raw {
@@ -77,7 +77,14 @@ impl VideoEncoder for Raw {
         }
     }
 
-    fn encode(&mut self, rgba: &[u8], _index: u64) -> Result<Vec<Packet>> {
+    fn input(&self, _: effectcraft_project::BitDepth) -> Input {
+        Input::Rgba8
+    }
+
+    fn encode(&mut self, pixels: &Pixels, _index: u64) -> Result<Vec<Packet>> {
+        let Pixels::Rgba(rgba) = pixels else {
+            return Err(ExportError::Encode("uncompressed video requires RGBA".into()));
+        };
         let (w, h) = (self.w as usize, self.h as usize);
         let row = self.row_bytes();
         let size = row.checked_mul(h).ok_or_else(|| ExportError::Encode("frame too large".into()))?;
@@ -108,7 +115,7 @@ mod tests {
     fn rgb_rows_are_padded_to_even_bytes() {
         let mut r = Raw::new(3, 2, false).unwrap();
         let rgba: Vec<u8> = (0..24).collect();
-        let p = r.encode(&rgba, 0).unwrap();
+        let p = r.encode(&Pixels::Rgba(rgba), 0).unwrap();
         assert_eq!(p[0].data, [0, 1, 2, 4, 5, 6, 8, 9, 10, 0, 12, 13, 14, 16, 17, 18, 20, 21, 22, 0]);
         assert_eq!(r.sample_entry().video.unwrap().depth, 24);
     }
@@ -116,7 +123,7 @@ mod tests {
     #[test]
     fn argb_moves_alpha_first() {
         let mut r = Raw::new(1, 1, true).unwrap();
-        assert_eq!(r.encode(&[10, 20, 30, 40], 0).unwrap()[0].data, [40, 10, 20, 30]);
+        assert_eq!(r.encode(&Pixels::Rgba(vec![10, 20, 30, 40]), 0).unwrap()[0].data, [40, 10, 20, 30]);
         let e = r.sample_entry();
         let CodecConfig::Unknown { raw, .. } = e.codec else { panic!("raw entry") };
         assert_eq!(raw.len(), 78);
@@ -127,6 +134,6 @@ mod tests {
     fn hostile_sizes_are_errors() {
         assert!(Raw::new(0, 1, false).is_err());
         assert!(Raw::new(70_000, 1, true).is_err());
-        assert!(Raw::new(2, 2, true).unwrap().encode(&[0; 4], 0).is_err());
+        assert!(Raw::new(2, 2, true).unwrap().encode(&Pixels::Rgba(vec![0; 4]), 0).is_err());
     }
 }

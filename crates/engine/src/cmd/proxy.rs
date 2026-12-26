@@ -202,7 +202,7 @@ fn create_proxy(s: &mut Session, p: &Value) -> Result<Value> {
         proj.render_queue.push(it);
         Ok(id)
     })?;
-    let path = s.project.render_queue.last().and_then(|i| s.resolve_output(i));
+    let path = s.project.render_queue.last().and_then(|i| s.render_output_path(i, &i.output));
     Ok(json!({"item": id, "comp": cid.0, "kind": if still { "still" } else { "movie" }, "output": path, "time": Tick::ZERO.seconds()}))
 }
 

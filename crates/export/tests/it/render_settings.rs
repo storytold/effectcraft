@@ -553,7 +553,13 @@ fn wav_and_aiff_keep_previous_audio_on_cancel_and_match_the_sink_on_success() {
 }
 
 #[test]
-fn strict_export_publishes_replacements_only_after_the_last_draw() {
+fn export_publishes_replacements_only_after_the_last_draw() {
+    for strict_footage in [false, true] {
+        check_replacement(strict_footage);
+    }
+}
+
+fn check_replacement(strict_footage: bool) {
     let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
     let settings = custom(0.0, 0.12);
     for (format, pattern, first, magic) in
@@ -575,7 +581,7 @@ fn strict_export_publishes_replacements_only_after_the_last_draw() {
             path: path.to_str().unwrap(),
             sink: None,
             nested_switches: true,
-            options: JobOptions { strict_footage: true, stop: Some(&stop), ..Default::default() },
+            options: JobOptions { strict_footage, stop: Some(&stop), ..Default::default() },
         };
         let result = export(&job, &mut |progress| {
             assert_eq!(std::fs::read(&prior).unwrap(), b"old");
@@ -600,6 +606,43 @@ fn strict_export_publishes_replacements_only_after_the_last_draw() {
         assert!(std::fs::read(&prior).unwrap().starts_with(magic));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), if format.is_sequence() { 3 } else { 1 });
     }
+}
+
+/// Several machines can render one sequence into a shared folder with Skip Existing Files: a
+/// second export that starts while the first holds the folder skips the finished frames.
+#[test]
+fn exports_that_skip_existing_frames_can_render_one_sequence_together() {
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    let settings = RenderSettings { skip_existing: true, ..custom(0.0, 0.12) };
+    let om = OutputModule::for_format(OutputFormat::PngSequence);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("clip_[#####].png");
+    let job = Job {
+        project: &p,
+        footage: &NoFootage,
+        expr: None,
+        accel: None,
+        comp: cid,
+        settings: &settings,
+        output: &om,
+        path: path.to_str().unwrap(),
+        sink: None,
+        nested_switches: true,
+        options: JobOptions::default(),
+    };
+    let mut second = None;
+    let first = export(&job, &mut |progress| {
+        if progress.done == 0 && second.is_none() {
+            // The first export has opened nothing yet; the second runs while it is under way.
+            second = Some(export(&job, &mut |_| true));
+        }
+        true
+    });
+    assert_eq!(first.unwrap().frames, 3);
+    assert_eq!(second.unwrap().unwrap().frames, 3);
+    let mut names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    assert_eq!(names, ["clip_00000.png", "clip_00001.png", "clip_00002.png"]);
 }
 
 #[test]
@@ -715,6 +758,42 @@ fn a_file_that_must_be_new_is_not_replaced() {
     }
 }
 
+/// The other render's file can also appear after a `new_file` job has opened its own, while it
+/// encodes: the job then fails when it publishes, and that file and its log stay.
+#[test]
+fn a_file_that_appears_during_a_new_file_job_is_not_replaced() {
+    let guard = tempfile::tempdir().unwrap();
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    let settings = custom(0.0, 0.2);
+    // (WebM opens its file before the first frame)
+    let om = OutputModule::for_format(OutputFormat::WebM);
+    let path = guard.path().join("clip_r1.webm");
+    let log = effectcraft_project::render_queue::log_path(path.to_str().unwrap());
+    let job = Job {
+        project: &p,
+        footage: &NoFootage,
+        expr: None,
+        accel: None,
+        comp: cid,
+        settings: &settings,
+        output: &om,
+        path: path.to_str().unwrap(),
+        sink: None,
+        nested_switches: true,
+        options: JobOptions { new_file: true, ..Default::default() },
+    };
+    let result = export(&job, &mut |progress| {
+        if progress.done > 0 && !path.exists() {
+            std::fs::write(&path, b"a later render").unwrap();
+            std::fs::write(&log, b"a later render's log").unwrap();
+        }
+        true
+    });
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"a later render");
+    assert_eq!(std::fs::read(&log).unwrap(), b"a later render's log");
+}
+
 /// #4142: an export that fails or panics part way leaves none of the files it opened, as a
 /// cancelled one already did, and keeps the files it did not open.
 #[test]
@@ -757,8 +836,15 @@ fn failed_or_panicked_export_removes_only_files_it_opened() {
         };
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             export(&job, &mut |_| {
-                // Stop the export by a panic once its output is on disk.
-                assert!(!(panics && first.exists()), "a stage panics part way");
+                // Stop only once the writer has created an on-disk output.
+                let on_disk = || {
+                    first.exists()
+                        || std::fs::read_dir(dir).unwrap().any(|entry| {
+                            let path = entry.unwrap().path();
+                            path.is_dir() && path != dir.join(blocked) && std::fs::read_dir(path).unwrap().next().is_some()
+                        })
+                };
+                assert!(!(panics && on_disk()), "a stage panics part way");
                 true
             })
         }));
@@ -776,6 +862,67 @@ fn failed_or_panicked_export_removes_only_files_it_opened() {
             assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"keep", "{name}");
         }
     }
+}
+
+#[test]
+fn new_movie_stays_private_and_never_clobbers_a_late_arrival() {
+    let (project, comp) = project(FrameRate::new(25, 1), |_, _| {});
+    for strict_footage in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.gif");
+        let job = Job {
+            project: &project,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp,
+            settings: &custom(0.0, 0.12),
+            output: &OutputModule::for_format(OutputFormat::Gif),
+            path: path.to_str().unwrap(),
+            sink: None,
+            nested_switches: true,
+            options: JobOptions { strict_footage, ..Default::default() },
+        };
+        let result = export(&job, &mut |progress| {
+            assert!(!path.exists(), "incomplete movie visible to a reader");
+            if progress.done == progress.total {
+                std::fs::write(&path, b"another job").unwrap();
+            }
+            true
+        });
+        assert!(result.unwrap_err().to_string().contains("clip.gif"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"another job");
+        assert!(std::fs::read_dir(dir.path()).unwrap().all(|e| e.unwrap().path().is_file()));
+    }
+}
+
+#[test]
+fn failed_sequence_preserves_prior_frames_and_reports_the_blocked_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let (project, comp) = project(FrameRate::new(25, 1), |_, _| {});
+    let path = dir.path().join("clip_[#####].png");
+    let first = dir.path().join("clip_00000.png");
+    let blocked = dir.path().join("clip_00020.png");
+    std::fs::write(&first, b"prior frame").unwrap();
+    std::fs::create_dir(&blocked).unwrap();
+    let job = Job {
+        project: &project,
+        footage: &NoFootage,
+        expr: None,
+        accel: None,
+        comp,
+        settings: &RenderSettings::default(),
+        output: &OutputModule::for_format(OutputFormat::PngSequence),
+        path: path.to_str().unwrap(),
+        sink: None,
+        nested_switches: true,
+        options: JobOptions::default(),
+    };
+    let error = export(&job, &mut |_| true).unwrap_err().to_string();
+    assert_eq!(std::fs::read(&first).unwrap(), b"prior frame");
+    assert!(error.contains("clip_00020.png"), "{error}");
+    assert!(blocked.is_dir());
+    assert!(!dir.path().join("clip_00001.png").exists());
 }
 
 /// Skip Existing keeps a frame that is already in the overflow folder the frame is placed in
@@ -1169,4 +1316,67 @@ fn budgeted_render_log_refusal_on_a_successful_render_is_reported() {
     let (result, files) = run_with(&p, cid, &settings, &output, path, opts, false);
     assert!(result.unwrap().log.is_some());
     assert_eq!(files.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn low_memory_limits_software_batches_before_the_first_cancel() {
+    let (p, cid) = project(FrameRate::FPS_25, |_, _| {});
+    let settings = custom(0., 0.4);
+    let output = OutputModule::for_format(OutputFormat::PngSequence);
+    let options = JobOptions { free_memory: Some(&|| Some(0)), ..Default::default() };
+    let (result, files) = run_with(&p, cid, &settings, &output, "low_[#####].png", options, true);
+    assert_eq!(result.unwrap_err(), "cancelled");
+    assert_eq!(files.lock().unwrap().len(), 1, "only the first frame should have been admitted");
+}
+
+#[test]
+fn memory_pressure_reduces_batch_size_without_changing_video_or_audio() {
+    let (p, cid) = project(FrameRate::FPS_25, |_, _| {});
+    let settings = custom(0., 0.2);
+    let mut alpha = OutputModule::for_format(OutputFormat::WebM);
+    alpha.channels = Channels::Rgba;
+    let mut av1 = OutputModule::for_format(OutputFormat::WebM);
+    av1.webm_codec = WebmVideoCodec::Av1;
+    for mut output in [
+        OutputModule::for_format(OutputFormat::Gif),
+        OutputModule::for_format(OutputFormat::Uncompressed),
+        OutputModule::for_format(OutputFormat::WebM),
+        alpha,
+        av1,
+    ] {
+        output.audio = AudioOutput::On;
+        let render = |free: u64| {
+            let bytes = Arc::new(Mutex::new(Vec::new()));
+            let saved = bytes.clone();
+            let sink = move |_: &str, data: Vec<u8>| *saved.lock().unwrap() = data;
+            let job = Job {
+                project: &p,
+                comp: cid,
+                footage: &NoFootage,
+                expr: None,
+                accel: None,
+                settings: &settings,
+                output: &output,
+                path: "movie",
+                sink: Some(&sink),
+                nested_switches: true,
+                options: JobOptions { free_memory: Some(&|| Some(free)), ..Default::default() },
+            };
+            let mut progress = Vec::new();
+            let report = export(&job, &mut |pr| {
+                progress.push(pr.done);
+                true
+            })
+            .unwrap();
+            assert_eq!(progress.last(), Some(&report.frames));
+            let data = std::mem::take(&mut *bytes.lock().unwrap());
+            assert!(!data.is_empty());
+            (progress, data)
+        };
+        let (normal, expected) = render(u64::MAX);
+        let (limited, data) = render(0);
+        assert!(limited.len() > normal.len(), "{:?}", output.format);
+        assert!(limited.windows(2).all(|p| p[1] == p[0] + 1));
+        assert!(data == expected, "{:?} changed when rendering one frame at a time", output.format);
+    }
 }

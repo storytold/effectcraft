@@ -1925,6 +1925,33 @@ fn the_queue_names_only_the_effects_on_layers_its_time_span_reaches() {
     assert_eq!(s.queued_missing_effects(), ["vendor.helper.gone"]);
 }
 
+#[test]
+fn queue_follows_both_mattes_with_a_duplicate_id_through_a_cycle() {
+    use effectcraft_project::{MatteKind, TrackMatte};
+    let (mut s, _, outer, _, _, wrapper) = queued_comp_with_missing_effect();
+    let user = s.execute("layer.newSolid", json!({"width": 64, "height": 64})).unwrap()["layer"].as_u64().unwrap();
+    let matte = |id| Some(TrackMatte { layer: LayerId(id), kind: MatteKind::Alpha });
+    let comp = std::sync::Arc::make_mut(&mut s.project).comp_mut(outer).unwrap();
+    let source = comp.layer_mut(LayerId(wrapper)).unwrap();
+    source.switches.video = false;
+    source.track_matte = matte(user);
+    let mut link = comp.layer(LayerId(user)).unwrap().clone();
+    link.id = LayerId(u64::MAX);
+    link.switches.video = false;
+    comp.layer_mut(LayerId(user)).unwrap().track_matte = matte(link.id.0);
+    comp.layers.push(link.clone());
+    comp.layers.push(link);
+    // Only one of the two layers with that ID leads back to the wrapper, each in turn, so
+    // following just the first or just the last of them misses the effect.
+    for mattes in [[wrapper, 0], [0, wrapper]] {
+        let comp = std::sync::Arc::make_mut(&mut s.project).comp_mut(outer).unwrap();
+        for (layer, target) in comp.layers.iter_mut().rev().zip(mattes) {
+            layer.track_matte = matte(target);
+        }
+        assert_eq!(s.queued_missing_effects(), ["vendor.helper.gone"], "duplicate mattes {mattes:?}");
+    }
+}
+
 /// The render draws only the layers its filter lets through: Video off, Solo (also the item's
 /// Solo Switches), Guide Layers. An effect on a layer that is not drawn never runs, unless a
 /// drawn layer reads that layer as its track matte (#4204).

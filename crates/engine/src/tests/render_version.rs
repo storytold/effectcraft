@@ -683,3 +683,90 @@ fn a_folder_that_may_not_be_read_gives_no_version_number() {
     assert!(error.contains("may be read"), "{error}");
     assert!(f.exported().is_empty());
 }
+
+/// [`Holding`] that reports a frame after its wait, where a pause takes effect.
+struct Pausable {
+    paths: std::sync::Mutex<Vec<String>>,
+    reached: std::sync::mpsc::Sender<()>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl crate::Exporter for Pausable {
+    fn formats(&self) -> Vec<effectcraft_project::render_queue::OutputFormat> {
+        effectcraft_project::render_queue::OutputFormat::ALL.to_vec()
+    }
+    fn export(&self, job: &crate::ExportJob, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<crate::ExportResult, String> {
+        std::fs::write(job.path, b"rendering").map_err(|e| e.to_string())?;
+        self.paths.lock().unwrap().push(job.path.to_string());
+        self.reached.send(()).map_err(|e| e.to_string())?;
+        self.release.lock().unwrap().recv_timeout(std::time::Duration::from_secs(60)).map_err(|e| e.to_string())?;
+        progress(1, 2);
+        Ok(crate::ExportResult { path: job.path.to_string(), ..Default::default() })
+    }
+}
+
+/// The queue check names the numbered files the next render writes, and a render that is paused
+/// and resumed writes those: while it is paused, its items still name them.
+#[test]
+fn the_check_and_a_paused_render_name_the_numbered_files() {
+    let mut f = Fixture::new("version-paused");
+    f.comp("Comp");
+    f.write("Comp_r1.mp4", EARLIER);
+    // the second one gets its own automatic number on the same name
+    let first = f.s.execute("renderQueue.add", json!({"versionNumber": true})).unwrap();
+    f.s.execute("renderQueue.duplicate", json!({"item": first["item"]})).unwrap();
+    let check = f.s.execute("renderQueue.preflight", json!({})).unwrap();
+    assert_eq!(check["ready"], true, "{check}");
+    let planned: Vec<String> = check["outputs"].as_array().unwrap().iter().map(|output| output["path"].as_str().unwrap().to_string()).collect();
+
+    let (reached, at_export) = std::sync::mpsc::channel();
+    let (let_go, release) = std::sync::mpsc::channel();
+    let exporter = std::sync::Arc::new(Pausable { paths: Default::default(), reached, release: release.into() });
+    f.s.exporter = Some(exporter.clone());
+    f.s.execute("renderQueue.render", json!({"wait": false})).unwrap();
+    at_export.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+    f.s.execute("renderQueue.pause", json!({})).unwrap();
+    let_go.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let progress = f.s.execute("renderQueue.progress", json!({})).unwrap();
+        if progress["stage"] == "Paused" {
+            assert_eq!(progress["output"].as_str(), Some(planned[0].as_str()), "{progress}");
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{progress}");
+        std::thread::yield_now();
+    }
+    let paused = f.s.execute("renderQueue.list", json!({})).unwrap();
+    for (item, path) in paused["items"].as_array().unwrap().iter().zip(&planned) {
+        assert_eq!(item["outputPath"].as_str(), Some(path.as_str()), "{paused}");
+        assert_eq!(item["last_outputs"][0]["path"].as_str(), Some(path.as_str()), "{paused}");
+    }
+
+    f.s.execute("renderQueue.resume", json!({})).unwrap();
+    at_export.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+    let_go.send(()).unwrap();
+    while f.s.render_job.is_some() {
+        assert!(std::time::Instant::now() < deadline);
+        f.s.poll_render();
+        std::thread::yield_now();
+    }
+    assert_eq!(*exporter.paths.lock().unwrap(), planned);
+    assert_eq!(f.read("Comp_r1.mp4"), EARLIER);
+}
+
+/// With a setting that changes file names, the automatic number is refused, by the queue check
+/// too, and the item is not listed under a name with the suffix.
+#[test]
+fn a_name_setting_leaves_the_listed_version_alone() {
+    let mut f = Fixture::new("version-listed-suffix");
+    f.comp("Comp");
+    f.s.execute("renderQueue.add", json!({"versionNumber": true})).unwrap();
+    f.s.execute("prefs.set", json!({"values": {"export.appendBitsToName": true}})).unwrap();
+    let check = f.s.execute("renderQueue.preflight", json!({})).unwrap();
+    assert_eq!(check["ready"], false, "{check}");
+    assert_eq!(check["problems"][0]["status"], json!(RenderStatus::Failed(NOT_WITH_NAME_SETTINGS.into())), "{check}");
+    let list = f.s.execute("renderQueue.list", json!({})).unwrap();
+    assert_eq!(list["items"][0]["versionNumber"], json!(version(&list["items"][0]["outputPath"])), "{list}");
+    assert!(version(&list["items"][0]["outputPath"]).is_some(), "{list}");
+}

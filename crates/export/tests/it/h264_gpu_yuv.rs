@@ -214,7 +214,8 @@ fn webm_cancellation_discards_one_batch_of_rendered_frames() {
     p.comp_mut(cid).unwrap().duration = Tick::from_seconds_f64(4.0);
     let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
     for codec in [WebmVideoCodec::Vp9, WebmVideoCodec::Av1] {
-        let output = OutputModule { webm_codec: codec, ..OutputModule::for_format(OutputFormat::WebM) };
+        // One GOP longer than the comp: a single stream, which renders one batch ahead.
+        let output = OutputModule { webm_codec: codec, keyframe_interval: 1000, ..OutputModule::for_format(OutputFormat::WebM) };
         let gpu = std::sync::Mutex::new(Some(effectcraft_render::Backend::Gpu));
         let accel = Fake::new(false, false, usize::MAX);
         let job = Job {

@@ -789,3 +789,37 @@ fn staged_timeline_movie_keeps_render_error_when_the_diagnostic_does_not_fit() {
     let err = exporter.staged_movie(&job, 8, &mut |_, _| true).unwrap_err();
     assert_eq!(err, "composition not found");
 }
+
+#[test]
+fn free_memory_readings_are_reused_until_they_expire() {
+    use std::time::{Duration, Instant};
+    let slot = std::sync::Mutex::new(None);
+    let ttl = Duration::from_secs(3);
+    let t0 = Instant::now();
+    let reads = std::cell::Cell::new(0);
+    let reads = &reads;
+    let read = |value| {
+        move || {
+            reads.set(reads.get() + 1);
+            value
+        }
+    };
+    assert_eq!(super::cached_reading(&slot, t0, ttl, read(Some(10))), Some(10));
+    assert_eq!(super::cached_reading(&slot, t0 + ttl - Duration::from_millis(1), ttl, read(Some(20))), Some(10), "still fresh");
+    assert_eq!(reads.get(), 1);
+    assert_eq!(super::cached_reading(&slot, t0 + ttl, ttl, read(None)), None, "expired: read again, and an unknown reading is kept too");
+    assert_eq!(super::cached_reading(&slot, t0 + ttl, ttl, read(Some(30))), None);
+    assert_eq!(reads.get(), 2);
+    assert_eq!(super::cached_reading(&slot, t0 + ttl * 2, ttl, read(Some(40))), Some(40));
+}
+
+#[test]
+fn a_zero_age_read_bypasses_a_fresh_reading_and_refreshes_it() {
+    use std::time::{Duration, Instant};
+    let slot = std::sync::Mutex::new(None);
+    let ttl = Duration::from_secs(3);
+    let t0 = Instant::now();
+    assert_eq!(super::cached_reading(&slot, t0, ttl, || Some(64)), Some(64), "admission's reading");
+    assert_eq!(super::cached_reading(&slot, t0, Duration::ZERO, || Some(4)), Some(4), "the CPU cap reads now, not admission's");
+    assert_eq!(super::cached_reading(&slot, t0, ttl, || Some(0)), Some(4), "the next job's admission gets the newer reading");
+}
