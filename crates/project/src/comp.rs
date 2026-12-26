@@ -448,13 +448,14 @@ impl Comp {
         // footage, the project or its precomp's source, or its layer's `index` (a layer added or
         // removed above shifts it). Its parent and the layers it picks in an effect are read
         // through `referenced_layers` below.
-        // ponytail: text heuristic; misses another layer reached through a variable from a call
-        // without those words. Upgrade: record reads in the expression host.
+        // Names can also be worked out at run time ([`reads_by_computed_name`]).
+        // ponytail: text heuristic; an expression written to hide what it reads can still get
+        // past it. Upgrade: record reads in the expression host.
         fn reads_outside(g: &PropGroup) -> bool {
             g.children.iter().any(|c| match c {
                 Node::Prop(p) => p.expr.as_ref().is_some_and(|e| {
                     let t = e.text.to_lowercase().replace("thislayer", "");
-                    ["comp", "layer", "footage", "project", "source", "index"].iter().any(|w| t.contains(w))
+                    ["comp", "layer", "footage", "project", "source", "index"].iter().any(|w| t.contains(w)) || reads_by_computed_name(&e.text)
                 }),
                 Node::Group(g) => reads_outside(g),
             })
@@ -606,4 +607,47 @@ impl Comp {
         }
         std::borrow::Cow::Owned(c)
     }
+}
+
+/// Whether `text` can reach a layer or comp by a name its words don't show: `eval` and the
+/// `Function` constructor, reflection, escaped names, a computed member (`a[b]`, `a?.["x" + y]`,
+/// `{[k]: v}`), or `thisLayer` / `this` handed on whole (aliased, passed or called).
+fn reads_by_computed_name(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    ["eval", "reflect", "object.", "constructor", "globalthis", "\\u", "\\x"].iter().any(|w| lower.contains(w))
+        || text.contains("Function(")
+        || has_computed_member(text)
+        || hands_on_whole(text)
+}
+
+/// Whether `thisLayer`, `this` or `thisProperty` appears without a `.member` after it.
+fn hands_on_whole(text: &str) -> bool {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    ["thisLayer", "thisProperty", "this"].iter().any(|name| {
+        text.match_indices(name).any(|(at, _)| {
+            let (before, rest) = text.split_at(at);
+            let after = rest.get(name.len()..).unwrap_or("");
+            let whole_word = !before.ends_with(is_word) && !after.starts_with(is_word);
+            let after = after.trim_start();
+            whole_word && !(after.starts_with('.') || after.starts_with("?.") && !after.starts_with("?.[") && !after.starts_with("?.("))
+        })
+    })
+}
+
+/// Whether `text` reads a member by a name it works out, as opposed to an array literal or a
+/// numbered element (`value[0]`).
+fn has_computed_member(text: &str) -> bool {
+    text.match_indices('[').any(|(at, _)| {
+        let (before, rest) = text.split_at(at);
+        let before = before.trim_end();
+        let before = before.strip_suffix("?.").unwrap_or(before).trim_end();
+        let member = before.ends_with([')', ']']) || {
+            let word = before.rsplit(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).next().unwrap_or("");
+            !word.is_empty() && word != "return"
+        };
+        let inside = rest.get(1..).and_then(|r| r.split(']').next()).unwrap_or("").trim();
+        // A computed key in a pattern: `{[k]: v} = thisLayer`.
+        let key = before.ends_with(['{', ',']) && rest.split_once(']').is_some_and(|(_, r)| r.trim_start().starts_with(':'));
+        (member || key) && !inside.chars().all(|c| c.is_ascii_digit())
+    })
 }
