@@ -812,6 +812,39 @@ fn a_drag_kept_on_an_axis_ends_on_it_whatever_follows_the_release_in_its_input()
     }
 }
 
+/// Shift let go or pressed after the button's release in the same input changes nothing: the drag's
+/// last step has it as it was at the release. Breaks if Shift is read as it is at the end of the input.
+#[test]
+fn a_free_drag_takes_its_last_step_with_shift_as_it_was_at_the_release() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    let shift = |on: bool| egui::Event::ModifiersChanged(if on { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE });
+    for whole_path in [false, true] {
+        h.state_mut().session.execute("prefs.set", json!({"key": "composition.moveEntireMotionPath", "value": whole_path})).unwrap();
+        // A free drag with Shift as `held` on the way, `after` following the release in its input.
+        let mut drag = |held: bool, after: Option<bool>| {
+            settle(&mut h);
+            let p0 = transform(&mut h, solid, "position");
+            let to = start_layer_drag(&mut h, solid, egui::PointerButton::Primary);
+            h.event(shift(held));
+            h.step();
+            h.input_mut().events.push(button_event(to, egui::PointerButton::Primary, false));
+            h.input_mut().events.extend(after.map(shift));
+            h.step();
+            h.event(shift(false));
+            h.run_steps(3);
+            let d: Vec<f64> = transform(&mut h, solid, "position").iter().zip(&p0).map(|(a, b)| a - b).collect();
+            h.state_mut().session.execute("prop.set", json!({"layer": solid, "path": "transform/position", "value": p0})).unwrap();
+            d
+        };
+        let held = drag(true, None);
+        assert!(held[0] > 10.0 && held[1] == 0.0, "Shift keeps the drag horizontal: {held:?}");
+        assert_eq!(drag(true, Some(false)), held, "Shift let go after the button, whole path {whole_path}");
+        let free = drag(false, None);
+        assert!(free[0] > 10.0 && free[1] > 10.0, "{free:?}");
+        assert_eq!(drag(false, Some(true)), free, "Shift pressed after the button, whole path {whole_path}");
+    }
+}
+
 /// Shift takes nothing off a drag an axis key holds: the layer goes as far along its axis as without
 /// it, also when the pointer goes further across the screen than along that axis.
 #[test]

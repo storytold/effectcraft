@@ -1946,6 +1946,12 @@ fn held_axis(app: &EffectcraftApp, ctx: &egui::Context) -> Option<usize> {
     ctx.data(|d| d.get_temp::<[DragKeys; 2]>(drag_keys_id())).and_then(|[_, of_drag]| of_drag.axis())
 }
 
+/// The modifiers as the left button's drag has them ([`note_drag_keys`]): in the frame of the button's
+/// release, as they were at that release.
+fn drag_modifiers(ctx: &egui::Context) -> Option<egui::Modifiers> {
+    ctx.data(|d| d.get_temp::<[DragKeys; 2]>(drag_keys_id())).map(|[_, of_drag]| of_drag.modifiers)
+}
+
 /// The layers of a drag kept on one axis: the axis, the drag's start (comp px), and per layer its
 /// id, start Position and weights along that axis.
 type AxisWeights = (usize, [f64; 2], Vec<MoveLayer>);
@@ -2073,6 +2079,8 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
             }
             Gesture::Move { layers, start, snap_src, on_arrow, applied_path } => {
                 let raw = [cpt[0] - start[0], cpt[1] - start[1]];
+                // Shift and snapping's modifiers, like X, Y and Z, count as they were at the release.
+                let mods = drag_modifiers(&ctx).unwrap_or(mods);
                 // A drag an axis key holds takes the pointer's whole way along that axis: Shift, which keeps
                 // a free drag to the screen's horizontal or vertical, would cut off a part of it. (A layer
                 // that keeps its free drag because its arrow is clipped away is then not held by Shift.)
