@@ -381,6 +381,9 @@ impl Session {
         });
         self.state = EditorState {
             view_layout: 1,
+            // (the Tools bar's Snapping is the person's way of working, not the project's)
+            snapping: self.state.snapping,
+            snap_features: self.state.snap_features,
             effect_clipboard: std::mem::take(&mut self.state.effect_clipboard),
             effect_clipboard_cleared_layer_references: self.state.effect_clipboard_cleared_layer_references,
             ..Default::default()
