@@ -1022,3 +1022,54 @@ fn french_levels_channel_aliases_cover_every_item() {
     // "Alpha" needs no alias: the same word in both languages.
     assert_eq!(popup_alias("alpha"), None);
 }
+
+/// CS6 `.aep` files can contain footage items whose `LIST Pin ` lacks an `opti` chunk. The
+/// fallback decoder keeps the footage item imported so layers referencing it stay in their parent
+/// composition instead of being dropped as "layer without a usable source".
+#[test]
+fn footage_without_opti_still_imports_and_stays_in_parent_comp() {
+    let (orig_project, orig_res) = run(SYNTHETIC, true);
+    let orig_layers: usize = orig_project.comps().map(|(_, c)| c.layers.len()).sum();
+    let orig_res = orig_res.unwrap();
+    let bytes = mutate(&mut |c| {
+        if c.is_list(b"Pin ")
+            && let Body::List { children, .. } = &mut c.body
+            && children.iter().any(|k| k.is(b"opti") && k.bytes().is_some_and(|d| d.get(..4) != Some(&b"Soli"[..])))
+        {
+            children.retain(|k| !k.is(b"opti"));
+        }
+    });
+    let (project, res) = run(&bytes, true);
+    let res = res.unwrap();
+    let damaged = losses(&res, LossCategory::DamagedData);
+    assert!(!damaged.iter().any(|d| d.contains("data unreadable, not imported")), "{damaged:?}");
+    let unsupported = losses(&res, LossCategory::UnsupportedLayers);
+    assert!(!unsupported.iter().any(|d| d.contains("without a usable source")), "{unsupported:?}");
+    let new_layers: usize = project.comps().map(|(_, c)| c.layers.len()).sum();
+    assert_eq!(new_layers, orig_layers, "all parent composition layers should remain attached");
+    assert_eq!(res.report.imported.footage, orig_res.report.imported.footage);
+}
+
+/// A solid whose `opti` is truncated before byte 26 (missing ARGB color data) must still be
+/// rejected and reported as damaged instead of silently importing as a black solid.
+#[test]
+fn truncated_solid_opti_still_reports_unreadable() {
+    let bytes = mutate(&mut |c| {
+        if c.is_list(b"Pin ")
+            && let Body::List { children, .. } = &mut c.body
+        {
+            for k in children.iter_mut() {
+                if k.is(b"opti")
+                    && let Body::Data(d) = &mut k.body
+                    && d.get(..4) == Some(&b"Soli"[..])
+                {
+                    d.to_mut().truncate(16);
+                }
+            }
+        }
+    });
+    let (_project, res) = run(&bytes, true);
+    let res = res.unwrap();
+    let damaged = losses(&res, LossCategory::DamagedData);
+    assert!(damaged.iter().any(|d| d.contains("data unreadable, not imported")), "{damaged:?}");
+}

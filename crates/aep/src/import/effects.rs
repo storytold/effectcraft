@@ -65,6 +65,29 @@ pub(crate) struct LayerCtx<'c> {
     pub tm: &'c TimeMap,
 }
 
+/// Whether `name` looks like a raw internal After Effects match name (`ADBE*`, `APC*`, `VISINF*`)
+/// rather than a human-readable display name. Cycore effects such as `"CC Bend It"` are excluded
+/// because their display name legitimately equals their match name.
+fn is_raw_match_name(name: &str) -> bool {
+    name.starts_with("ADBE ") || name.starts_with("APC ") || name.starts_with("VISINF ")
+}
+
+/// The display name of an effect instance: the file's display name (`tdsn` user rename or `fnam`)
+/// when present and not a raw internal match name (`ADBE*`/`APC*`/`VISINF*`), else EffectCraft's
+/// built-in name for mapped/bridged effects, else the raw fallback.
+pub(crate) fn effect_display_name(fx: &AepEffect<'_, '_>, spec: Option<&effectcraft_effects::EffectSpec>) -> String {
+    if let Some(shown) = fx.display_name()
+        && !shown.is_empty()
+        && !is_raw_match_name(&shown)
+    {
+        return shown;
+    }
+    if let Some(spec) = spec {
+        return spec.name.to_string();
+    }
+    fx.display_name().filter(|n| !n.is_empty()).unwrap_or_else(|| fx.match_name().to_string())
+}
+
 /// Imports the effects of `layer` into `target` (the layer's `effects` group) in stack order and
 /// reports the ones it cannot. `defs` is the file's effect definition index, built once per import.
 pub(crate) fn import_effects<'f, 'a>(
@@ -82,8 +105,10 @@ pub(crate) fn import_effects<'f, 'a>(
             crate::import::puppet::import_puppet(defs, &fx, cx, ids, target, col);
             continue;
         }
-        let shown = fx.display_name().unwrap_or_else(|| fx.match_name().to_string());
         let found = EFFECTS.iter().find(|m| m.match_name == fx.match_name()).and_then(|m| Some((m, effectcraft_effects::find(m.effect)?)));
+        let bridge_spec =
+            found.is_none().then(|| effectcraft_project::matchnames::effect_from_match(fx.match_name()).and_then(effectcraft_effects::find)).flatten();
+        let shown = effect_display_name(&fx, found.map(|(_, s)| s).or(bridge_spec));
         let lost = || format!("{}: '{}' has the effect '{shown}' ({})", cx.comp, cx.layer, fx.match_name());
         if defs.source(&fx) == DefinitionSource::Missing {
             match found {
@@ -105,6 +130,7 @@ pub(crate) fn import_effects<'f, 'a>(
         // Apply Color LUT carries its LUT in the instance's `sdat`: one that cannot be read leaves
         // the effect a placeholder, as an effect without a counterpart.
         let mut color_lut = None;
+        let mut force_placeholder = false;
         let found = match found {
             Some((map, _)) if map.extra == Extra::ColorLut => match crate::import::color_lut::read(&fx) {
                 Ok(lut) => {
@@ -113,12 +139,21 @@ pub(crate) fn import_effects<'f, 'a>(
                 }
                 Err(why) => {
                     col.lose_with(LossCategory::Effects, || format!("{}: {why}", lost()));
+                    force_placeholder = true;
                     None
                 }
             },
             other => other,
         };
         let Some((map, spec)) = found else {
+            // Try the compatibility bridge only for effects without an `effect_map` row; an
+            // explicit entry that failed (e.g. an unreadable Apply Color LUT profile) stays a
+            // non-rendering placeholder.
+            if !force_placeholder && let Some(group) = crate::import::bridge::try_import(&fx, &params, cx, &shown, ids, refs, col) {
+                col.imported.effects = col.imported.effects.saturating_add(1);
+                target.children.push(Node::Group(group));
+                continue;
+            }
             // No counterpart: kept as a placeholder that renders nothing, for expressions (#3087).
             let mut group = crate::import::placeholder::placeholder(&fx, &params, cx, &shown, ids, refs, col);
             set_enabled(&fx, &mut group, cx, &shown, col);
@@ -191,7 +226,7 @@ fn import_color_lut(lut: Option<crate::import::color_lut::ColorLut>, here: &str,
 }
 
 /// The effect's fx switch.
-fn set_enabled(fx: &AepEffect<'_, '_>, group: &mut PropGroup, cx: &LayerCtx<'_>, shown: &str, col: &mut Collector) {
+pub(crate) fn set_enabled(fx: &AepEffect<'_, '_>, group: &mut PropGroup, cx: &LayerCtx<'_>, shown: &str, col: &mut Collector) {
     match fx.enabled() {
         Some(on) => group.enabled = on,
         None => {
@@ -284,16 +319,22 @@ pub(crate) fn import_mapped(p: &EffectParam<'_, '_>, m: &ParamMap, cx: &LayerCtx
             import_layer_ref(p, m.target, own, cx, (here, label), ParamOut { group, refs, col });
             return;
         }
+        Conv::MaskRef => {
+            import_mask_ref(p, m.target, cx, (here, label), group, col);
+            return;
+        }
         _ => {}
     }
     let (w, h) = (f64::from(cx.size.0), f64::from(cx.size.1));
     let checked = |valid_max: f64, col: &mut Collector| {
         // The scale comes from the file: a slider whose valid maximum is not the one the table
-        // was verified with is not guessed at.
+        // was verified with (or an accepted alternate from another After Effects version) is not
+        // guessed at.
         let found = p.valid_max();
         // Within 1e-4 of it: older files store Glow's A & B Midpoint maximum 0.99 as 0.98999 where
         // After Effects 2026 writes 0.990005 (the 16.16 rounding differs); the scale is the same.
-        let ok = found.is_some_and(|v| (v - valid_max).abs() <= valid_max.abs() * 1e-4);
+        let matches = |expected: f64| found.is_some_and(|v| (v - expected).abs() <= expected.abs() * 1e-4);
+        let ok = matches(valid_max) || m.alt_max.iter().copied().any(matches);
         if !ok {
             col.lose_with(LossCategory::Effects, || format!("{here}: parameter {label} has the valid maximum {found:?}, expected {valid_max}; not imported"));
         }
@@ -320,7 +361,7 @@ pub(crate) fn import_mapped(p: &EffectParam<'_, '_>, m: &ParamMap, cx: &LayerCtx
         Conv::Popup { .. } => Kind::EffectPopup(u32::try_from(items.len()).unwrap_or(u32::MAX)),
         Conv::Checkbox => Kind::EffectBool,
         // Handled above.
-        Conv::LayerRef { .. } | Conv::Skip => return,
+        Conv::LayerRef { .. } | Conv::MaskRef | Conv::Skip => return,
         Conv::Percent { valid_max } | Conv::Plain { valid_max } | Conv::Factor { valid_max, .. } => {
             if !checked(valid_max, col) {
                 return;
@@ -362,11 +403,6 @@ pub(crate) fn import_mapped(p: &EffectParam<'_, '_>, m: &ParamMap, cx: &LayerCtx
         }
     }
     if p.is_animated() {
-        if kind == Kind::EffectBool {
-            // Keys on a checkbox are not sampled by the corpus.
-            col.lose_with(LossCategory::Effects, || format!("{here}: the keyframes of parameter {label} are not imported (not decoded), default used"));
-            return;
-        }
         if let Some(stored) = p.stored() {
             let before = prop.keys.len();
             import_keys(&stored, kind, cx.layer, &p.match_name, cx.tm, prop, col);
@@ -485,9 +521,50 @@ pub(crate) fn resolve_layer_refs(
     }
 }
 
+/// A mask path parameter (`ParamKind::Path`): 0 means None, 1+ is a 1-based mask index.
+pub(crate) fn import_mask_ref(p: &EffectParam<'_, '_>, target: &str, cx: &LayerCtx<'_>, names: (&str, &str), group: &mut PropGroup, col: &mut Collector) {
+    let (here, label) = names;
+    let Some(prop) = group.prop_mut(target) else {
+        col.lose_with(LossCategory::Effects, || format!("{here}: parameter {label} has no counterpart '{target}'"));
+        return;
+    };
+    if let Some(stored) = p.stored() {
+        import_expression(&stored, prop, col);
+    }
+    if p.is_animated() {
+        if let Some(stored) = p.stored() {
+            let before = prop.keys.len();
+            import_keys(&stored, Kind::EffectMask, cx.layer, &p.match_name, cx.tm, prop, col);
+            if prop.keys.len() == before {
+                col.lose_with(LossCategory::DamagedData, || format!("{here}: parameter {label} has no readable keyframe, default used"));
+            }
+        }
+        return;
+    }
+    let value = match p.stored() {
+        Some(stored) => match p.recorded_value().or_else(|| stored.static_value().and_then(|v| v.first().copied()).map(ParamValue::Number)) {
+            Some(v) => v,
+            None => {
+                col.lose_with(LossCategory::DamagedData, || format!("{here}: parameter {label} holds an unreadable value, default used"));
+                return;
+            }
+        },
+        None => match p.pard_default() {
+            Some(v) => v,
+            None => return,
+        },
+    };
+    match convert(value, Kind::EffectMask) {
+        Some(v) => prop.value = v,
+        None => {
+            col.lose_with(LossCategory::DamagedData, || format!("{here}: parameter {label} holds a mask index that is not valid ({value:?}), default used"))
+        }
+    }
+}
+
 /// The EffectCraft item of each file item (by name, ignoring case and separators, and a known
 /// non-English name for it, [`popup_alias`]); `None` when the parameter here is not a popup.
-fn popup_mapping(file_items: &[String], ui: &ParamUi) -> Option<Vec<Option<u32>>> {
+pub(crate) fn popup_mapping(file_items: &[String], ui: &ParamUi) -> Option<Vec<Option<u32>>> {
     let ParamUi::Popup { options } = ui else { return None };
     // The file's item count is not bounded (its `pdnm`), EffectCraft's options are: the options'
     // keys are built once, and each file item's once, so the cost is linear in the file's items.
@@ -511,7 +588,7 @@ fn popup_mapping(file_items: &[String], ui: &ParamUi) -> Option<Vec<Option<u32>>
 }
 
 /// Keys of a popup were imported as file indices (0-based); maps them to EffectCraft's items.
-fn remap_popup_keys(prop: &mut effectcraft_project::Property, map: &[Option<u32>], here: &str, label: &str, col: &mut Collector) {
+pub(crate) fn remap_popup_keys(prop: &mut effectcraft_project::Property, map: &[Option<u32>], here: &str, label: &str, col: &mut Collector) {
     let before = prop.keys.len();
     prop.keys.retain_mut(|k| match k.value {
         Value::Enum(i) => match usize::try_from(i).ok().and_then(|i| map.get(i).copied().flatten()) {
@@ -887,6 +964,8 @@ pub(crate) fn convert(value: ParamValue, kind: Kind) -> Option<Value> {
         (ParamValue::Number(n), Kind::EffectNumber(_)) => vec![n],
         (ParamValue::Index(i), Kind::EffectPopup(_)) => vec![f64::from(i)],
         (ParamValue::Bool(b), Kind::EffectBool) => vec![if b { 1.0 } else { 0.0 }],
+        (ParamValue::Number(n), Kind::EffectMask) => vec![n],
+        (ParamValue::Index(i), Kind::EffectMask) => vec![f64::from(i)],
         _ => return None,
     };
     kind.value(&raw)
