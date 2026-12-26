@@ -1025,6 +1025,119 @@ fn a_confined_autosave_folder_linked_outside_the_write_root_is_refused() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// #4364 follow-up: a session confined to read roots only has nowhere inside its roots to keep
+/// checkpoints, so `with_autosave` refuses it instead of writing to the settings folder.
+#[test]
+fn a_session_with_only_read_roots_is_refused_autosave() {
+    let dir = autosave_test_dir("read-only");
+    let (settings, read_root) = (dir.join("settings"), dir.join("read-root"));
+    for d in [&settings, &read_root] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let mut backend = Backend::headless(Session::default());
+    backend.confine(crate::confine::Confinement::new(std::slice::from_ref(&read_root), &[]).unwrap());
+    let refused = McpServer::new(backend).with_autosave(&settings);
+    assert!(matches!(refused, Err(crate::Error::BadArgs(ref m)) if m.contains("write root")), "{:?}", refused.err());
+    assert!(std::fs::read_dir(&settings).unwrap().next().is_none(), "nothing is written to the settings folder");
+    // The CLI lets a session without roots into its auto-save folder as a read root: there it
+    // still keeps checkpoints.
+    let granted = crate::autosave::base_folder(&settings, &Session::default().prefs);
+    std::fs::create_dir_all(&granted).unwrap();
+    let mut backend = Backend::headless(Session::default());
+    backend.confine(crate::confine::Confinement::new(std::slice::from_ref(&granted), &[]).unwrap());
+    let mut s = McpServer::new(backend).with_autosave(&settings).unwrap();
+    call_json(&mut s, "execute_command", json!({"command":"comp.new","params":{"name":"Granted"}}));
+    assert!(autosave_status(&mut s)["latestPath"].is_string(), "a checkpoint in the granted folder");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// CodeRabbit on #5388: a relative settings folder (`EFFECTCRAFT_CONFIG_DIR=./ec-config`) still keeps
+/// checkpoints in the auto-save folder the CLI grants it, which `Confinement::new` makes absolute.
+#[test]
+fn a_relative_settings_folder_keeps_its_checkpoints_in_the_granted_folder() {
+    let settings = std::path::PathBuf::from(format!("ec-mcp-relative-settings-{}", std::process::id()));
+    let granted = crate::autosave::base_folder(&settings, &Session::default().prefs);
+    std::fs::create_dir_all(&granted).unwrap();
+    let mut backend = Backend::headless(Session::default());
+    backend.confine(crate::confine::Confinement::new(std::slice::from_ref(&granted), &[]).unwrap());
+    let started = McpServer::new(backend).with_autosave(&settings);
+    let result = started.map(|mut s| {
+        call_json(&mut s, "execute_command", json!({"command":"comp.new","params":{"name":"Relative"}}));
+        autosave_status(&mut s)["latestPath"].is_string()
+    });
+    std::fs::remove_dir_all(&settings).unwrap();
+    assert!(matches!(result, Ok(true)), "a checkpoint in the granted folder: {:?}", result.err());
+}
+
+/// #4364 follow-up: an earlier session's manifest in the confined auto-save folder may name a file
+/// outside the roots; a confined session neither lists it nor its project.
+#[test]
+fn a_confined_session_lists_no_earlier_checkpoint_outside_its_roots() {
+    let dir = autosave_test_dir("confined-previous");
+    let (settings, write_root, outside) = (dir.join("settings"), dir.join("write-root"), dir.join("outside"));
+    for d in [&settings, &write_root, &outside] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let base = crate::autosave::confined_base_folder(&write_root);
+    let (inside_file, outside_file) = (write_root.join("kept.ecproj"), outside.join("secret.ecproj"));
+    for (folder, saved) in [("1-1-0", &inside_file), ("2-2-0", &outside_file)] {
+        std::fs::write(saved, "{}").unwrap();
+        std::fs::create_dir_all(base.join(folder)).unwrap();
+        let record = json!({"pid": 1, "project": saved, "autosave": saved, "dirty": true, "revision": 1, "ended": false});
+        std::fs::write(base.join(folder).join("session.json"), record.to_string()).unwrap();
+    }
+    let mut backend = Backend::headless(Session::default());
+    backend.confine(crate::confine::Confinement::new(&[], std::slice::from_ref(&write_root)).unwrap());
+    let mut s = McpServer::new(backend).with_autosave(&settings).unwrap();
+    let listed = autosave_status(&mut s)["previousSessions"].to_string();
+    assert!(listed.contains("kept.ecproj"), "a checkpoint inside the roots is listed: {listed}");
+    assert!(!listed.contains("secret.ecproj"), "a checkpoint outside the roots is not: {listed}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// #4364 follow-up: the session folder replaced by a link that leads outside the write root after
+/// the server started: the next checkpoint is refused, and nothing is written outside.
+#[cfg(unix)]
+#[test]
+fn a_session_folder_relinked_outside_the_write_root_is_refused_at_the_next_checkpoint() {
+    let dir = autosave_test_dir("confined-relinked");
+    let (settings, write_root, outside) = (dir.join("settings"), dir.join("write-root"), dir.join("outside"));
+    for d in [&settings, &write_root, &outside] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let mut backend = Backend::headless(Session::default());
+    backend.confine(crate::confine::Confinement::new(&[], std::slice::from_ref(&write_root)).unwrap());
+    let mut s = McpServer::new(backend).with_autosave(&settings).unwrap();
+    let folder = std::path::PathBuf::from(autosave_status(&mut s)["folder"].as_str().unwrap());
+    std::fs::remove_dir_all(&folder).unwrap();
+    std::os::unix::fs::symlink(&outside, &folder).unwrap();
+    let _ = call(&mut s, "execute_command", json!({"command":"comp.new","params":{"name":"Relinked"}}));
+    assert!(std::fs::read_dir(&outside).unwrap().next().is_none(), "nothing is written outside the write root");
+    assert!(autosave_status(&mut s)["error"].is_string(), "the refused checkpoint is reported");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// CodeRabbit on #5388: a manifest path written under a root but through a link that leads out is refused at the
+/// link, before anything past it is looked up; a link that stays inside the root is followed.
+#[cfg(unix)]
+#[test]
+fn a_path_through_a_link_that_leads_out_is_refused_at_the_link() {
+    let dir = autosave_test_dir("link-out");
+    let (root, outside) = (dir.join("root"), dir.join("outside"));
+    for d in [root.join("inner"), outside.clone()] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let (root, outside) = (std::fs::canonicalize(&root).unwrap(), std::fs::canonicalize(&outside).unwrap());
+    std::os::unix::fs::symlink(&outside, root.join("out")).unwrap();
+    std::os::unix::fs::symlink("inner", root.join("in")).unwrap();
+    let roots = [root.as_path()];
+    assert!(!crate::autosave::stays_inside(&root.join("out").join("project.ecproj"), &roots), "the link leads out");
+    assert!(crate::autosave::stays_inside(&root.join("in").join("project.ecproj"), &roots), "the link stays inside");
+    assert!(crate::autosave::stays_inside(&root.join("inner").join("project.ecproj"), &roots));
+    assert!(!crate::autosave::stays_inside(&outside.join("project.ecproj"), &roots), "written outside");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn autosave_non_utf8_path_returns_an_error_instead_of_panicking() {

@@ -6,12 +6,17 @@ use effectcraft_engine::config::{FileOps, StdFiles};
 use effectcraft_engine::{Session, autosave, prefs::Prefs};
 use serde_json::{Value, json};
 
+use crate::confine::{Access, Confinement};
+
 pub(crate) struct AutoSave {
     folder: PathBuf,
     latest: Option<String>,
     error: Option<String>,
     previous: Vec<Value>,
     manifest: Option<Value>,
+    /// The roots of a confined session: each checkpoint checks its folder against them again, and
+    /// earlier sessions are listed only with files inside them.
+    confinement: Option<Confinement>,
 }
 
 /// The folder every `mcp --autosave` session keeps its checkpoints in, one subfolder each, under
@@ -32,16 +37,16 @@ pub fn confined_base_folder(write_root: &Path) -> PathBuf {
 
 impl AutoSave {
     /// Checkpoints in a session folder of its own under `base` ([`base_folder`] or
-    /// [`confined_base_folder`]).
-    pub fn in_folder(base: &Path) -> std::io::Result<Self> {
+    /// [`confined_base_folder`]), held to `confinement` when the session has one.
+    pub fn in_folder(base: &Path, confinement: Option<&Confinement>) -> std::io::Result<Self> {
         let base = base.to_path_buf();
         if base.to_str().is_none() {
             return Err(std::io::Error::other("the MCP auto-save folder must be valid UTF-8; set EFFECTCRAFT_CONFIG_DIR to a UTF-8 path"));
         }
         std::fs::create_dir_all(&base)?;
-        let previous = previous_sessions(&base);
+        let previous = previous_sessions(&base, confinement);
         let folder = unique_folder(&base)?;
-        Ok(Self { folder, latest: None, error: None, previous, manifest: None })
+        Ok(Self { folder, latest: None, error: None, previous, manifest: None, confinement: confinement.cloned() })
     }
 
     pub fn folder(&self) -> &Path {
@@ -65,6 +70,15 @@ impl AutoSave {
     }
 
     fn write(&mut self, s: &mut Session, ended: bool) -> std::io::Result<()> {
+        // The folder was inside the write root when it was made; a link put in its place since
+        // would lead the checkpoint outside (#4364 follow-up), so it is checked before each write.
+        if let Some(c) = &self.confinement {
+            let folder = self.folder.to_str().ok_or_else(|| std::io::Error::other("the MCP auto-save folder is not UTF-8"))?;
+            // A session with write roots writes inside them; one with read roots alone was let into
+            // its auto-save folder by those (the CLI's own grant), so it stays inside them.
+            let access = if c.write_roots().is_empty() { Access::Read } else { Access::Write };
+            c.check(folder, access).map_err(|e| std::io::Error::other(e.to_string()))?;
+        }
         if s.is_dirty() && s.autosave.saved_revision != Some(s.revision) {
             s.autosave.background = false;
             s.autosave_now().map_err(std::io::Error::other)?;
@@ -107,7 +121,61 @@ fn unique_folder(base: &Path) -> std::io::Result<PathBuf> {
     Err(std::io::Error::other("cannot reserve a unique MCP auto-save folder"))
 }
 
-fn previous_sessions(base: &Path) -> Vec<Value> {
+/// Whether `path`, written under one of `roots`, stays under them link by link. Each link on the way under a root
+/// is read with `read_link`, which looks at the link alone, and its target must be written under a root as well
+/// before anything past it is looked up, so a link that leads out stops the walk there (CodeRabbit on #5388).
+/// A path that is not absolute, has `..`, or is not written under a root is refused as it is.
+pub(crate) fn stays_inside(path: &Path, roots: &[&Path]) -> bool {
+    use std::path::Component;
+    let under = |p: &Path| roots.iter().any(|root| p.starts_with(root));
+    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) || !under(path) {
+        return false;
+    }
+    let normal = |p: &Path| -> Vec<std::ffi::OsString> {
+        let mut parts = Vec::new();
+        for c in p.components() {
+            match c {
+                Component::Normal(n) => parts.push(n.to_os_string()),
+                Component::ParentDir => {
+                    parts.pop();
+                }
+                _ => {}
+            }
+        }
+        parts
+    };
+    let mut todo: Vec<std::ffi::OsString> = normal(path).into_iter().rev().collect();
+    let mut at = PathBuf::from("/");
+    let mut links = 0;
+    while let Some(name) = todo.pop() {
+        let next = at.join(&name);
+        if under(&next) && std::fs::symlink_metadata(&next).is_ok_and(|m| m.file_type().is_symlink()) {
+            links += 1;
+            let Ok(target) = std::fs::read_link(&next) else { return false };
+            let target: PathBuf = std::iter::once(std::ffi::OsString::from("/")).chain(normal(&at.join(target))).collect();
+            if links > 40 || !under(&target) {
+                return false;
+            }
+            todo.extend(normal(&target).into_iter().rev());
+            at = PathBuf::from("/");
+            continue;
+        }
+        at = next;
+    }
+    true
+}
+
+fn previous_sessions(base: &Path, confinement: Option<&Confinement>) -> Vec<Value> {
+    // A confined session lists only files inside its roots, and looks at no path outside them:
+    // a manifest may name any path, and even testing whether it exists would tell what is there.
+    // A path not written under one of the roots is refused as it is, before anything resolves it
+    // (CodeRabbit on #5388); one written under a root is still resolved, since a link inside may lead out.
+    let inside = |path: &str| {
+        confinement.is_none_or(|c| {
+            let roots: Vec<&Path> = c.read_roots().iter().chain(c.write_roots()).map(PathBuf::as_path).collect();
+            stays_inside(Path::new(path), &roots) && c.check(path, Access::Read).is_ok()
+        })
+    };
     // Scan directory metadata with bounded memory, then read only the newest 200 small
     // manifests. Limiting read_dir before sorting could hide a newly killed session once
     // older folders accumulated. Recovery is explicit, so running sessions are safe to list.
@@ -136,10 +204,10 @@ fn previous_sessions(base: &Path) -> Vec<Value> {
             }
             let record: Value = serde_json::from_slice(&bytes).ok()?;
             let saved = record.get("autosave")?.as_str()?;
-            if saved.len() > 4096 || record.get("dirty") != Some(&Value::Bool(true)) || !Path::new(saved).is_file() {
+            if saved.len() > 4096 || record.get("dirty") != Some(&Value::Bool(true)) || !inside(saved) || !Path::new(saved).is_file() {
                 return None;
             }
-            let project = record.get("project").and_then(Value::as_str).filter(|p| p.len() <= 4096);
+            let project = record.get("project").and_then(Value::as_str).filter(|p| p.len() <= 4096 && inside(p));
             Some(json!({"autosave": saved, "project": project, "dirty": true,
                 "ended": record.get("ended").and_then(Value::as_bool).unwrap_or(false),
                 "pid": record.get("pid").and_then(Value::as_u64),
