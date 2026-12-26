@@ -421,10 +421,15 @@ fn stroke_common(s: &mut PropGroup, g: &AepGroup<'_, '_>, cx: &mut Cx<'_, '_>) {
     paint_switches(s, g, cx);
 }
 
-/// The composite order of a fill or stroke `to`, and its blend mode (only the default, 1, is sampled).
+/// The composite order of a fill or stroke `to` (a gradient fill has none here), and its blend mode
+/// (only the default, 1, is sampled).
 fn paint_switches(to: &mut PropGroup, g: &AepGroup<'_, '_>, cx: &mut Cx<'_, '_>) {
     not_default(g, "ADBE Vector Blend Mode", "paint blend mode", cx);
-    set(to, "composite", g, "ADBE Vector Composite Order", Kind::EffectPopup(2), cx);
+    if to.get("composite").is_some() {
+        set(to, "composite", g, "ADBE Vector Composite Order", Kind::EffectPopup(2), cx);
+    } else {
+        not_default(g, "ADBE Vector Composite Order", "composite order", cx);
+    }
 }
 
 fn star(g: &AepGroup<'_, '_>, cx: &mut Cx<'_, '_>) -> PropGroup {
@@ -609,6 +614,21 @@ mod tests {
         assert_eq!(reported("ADBE Vector Shape Direction", 1, 2.0, not_default), 1);
         assert_eq!(reported("ADBE Vector Grad HiLite Length", 3, 5.0, not_zero), 0);
         assert_eq!(reported("ADBE Vector Grad HiLite Length", 1, 5.0, not_zero), 1);
+    }
+
+    /// A gradient fill has no composite order here, so a set one stays reported; a gradient stroke keeps it.
+    #[test]
+    fn a_gradient_fill_reports_its_composite_order() {
+        for (paint, composite, lost) in [("G-Fill", None, 1), ("G-Stroke", Some(Value::Enum(1)), 0)] {
+            let chunk = group_with("ADBE Vector Composite Order", 1, 2.0);
+            let g = AepGroup::from_chunk(&chunk).unwrap();
+            let tm = TimeMap { timescale: 30, frame_duration: 1, rate: crate::import::time::frame_rate(30, 1).unwrap() };
+            let (mut next, mut col) = (1, Collector::default());
+            let cx = &mut Cx { what: "L", tm: &tm, ids: &mut Ids(&mut next), col: &mut col };
+            let made = item(&format!("ADBE Vector Graphic - {paint}"), &g, 0, cx).unwrap();
+            assert_eq!(made.get("composite").map(|p| p.value.clone()), composite, "{paint}");
+            assert_eq!(col.finish().losses.len(), lost, "{paint}");
+        }
     }
 
     /// Path operations come with their settings and are no loss.
