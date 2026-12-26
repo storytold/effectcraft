@@ -274,7 +274,7 @@ fn unsavable(cmd: &str) -> EngineError {
 /// `view.savePreset`: save what the current 3D view shows as a preset. The view shown stays as
 /// it is (an Active Camera view keeps following the camera); saved over the preset it shows, it
 /// shows the new angle. A view on a preset that another running copy deleted goes on to show the
-/// preset saved.
+/// preset saved, also when an earlier command noticed the deletion.
 fn save_preset(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "view.savePreset";
     let cid = comp_id(s, p)?;
@@ -289,16 +289,15 @@ fn save_preset(s: &mut Session, p: &Value) -> Result<Value> {
     if !replace && list_saved_preset(s, &name, shown) {
         return Err(taken());
     }
-    // A session without a settings store holds none of a project's presets and drops none.
-    let held = matches!(shown, View3D::Preset(old) if find(s, old).is_some());
     reload_presets(s);
-    // The view's preset was deleted by another running copy.
-    let dropped = held && matches!(shown, View3D::Preset(old) if find(s, old).is_none());
+    // The view's preset was deleted by another running copy: a moved view stays on it. (A session
+    // without a settings store holds none of a project's presets and drops none.)
+    let dropped = s.config.is_some() && matches!(shown, View3D::Preset(old) if find(s, old).is_none());
     let existing = s.prefs.view_presets.iter().position(|v| v.name == name);
     if existing.is_some() && !replace {
         return Err(taken());
     }
-    let id = existing.map_or(s.prefs.view_preset_next_id, |i| s.prefs.view_presets[i].id);
+    let id = existing.map_or_else(|| new_id(s), |i| s.prefs.view_presets[i].id);
     // Checked before anything is written: a view that cannot be kept leaves the presets as they
     // were, also the one it would have replaced.
     let preset = preset_from_cam(id, &name, &cam, w, h);
@@ -410,12 +409,9 @@ fn forget_view(vs: &mut Views3D, v: View3D) {
     vs.preset_names.remove(&v);
 }
 
-/// The views a project file (or the web app's last session) gives back for a comp of `w` x `h` can
-/// name a preset that was deleted since, or that another machine's settings give to a different
-/// preset. A preset here is the one the views were saved with when it has that id and also their
-/// name for it or their angle; views of any other go to Default.
-pub(crate) fn drop_unknown_presets(vs: &mut Views3D, presets: &[ViewPreset], w: f64, h: f64) {
-    let named: BTreeSet<u32> = [vs.current, vs.last]
+/// The preset ids a comp's views name.
+fn named_ids(vs: &Views3D) -> BTreeSet<u32> {
+    [vs.current, vs.last]
         .into_iter()
         .chain(vs.panes.iter().copied())
         .chain(vs.cams.keys().chain(vs.bases.keys()).copied())
@@ -423,15 +419,51 @@ pub(crate) fn drop_unknown_presets(vs: &mut Views3D, presets: &[ViewPreset], w: 
             View3D::Preset(id) => Some(id),
             _ => None,
         })
-        .collect();
-    for id in named {
-        let v = View3D::Preset(id);
-        let known = presets
-            .iter()
-            .find(|p| p.id == id)
-            .is_some_and(|p| vs.preset_names.get(&v) == Some(&p.name) || vs.bases.get(&v).is_some_and(|b| same_angle(b, &preset_cam(p, w, h))));
-        if !known {
-            forget_view(vs, v);
+        .collect()
+}
+
+/// The id of the next new preset: past every id given before, and past every id the open project's
+/// views name (a session without a settings store holds none of the project's presets).
+fn new_id(s: &Session) -> u32 {
+    let named = s.state.views3d.values().chain(s.state.views3d_parked.values()).flat_map(named_ids).max();
+    s.prefs.view_preset_next_id.max(named.map_or(0, |id| id.saturating_add(1)))
+}
+
+/// Whether preset `p` is the one the views of a comp of `w` x `h` were saved with under its id:
+/// they also have its name for it, or its angle.
+fn is_same_preset(vs: &Views3D, p: &ViewPreset, w: f64, h: f64) -> bool {
+    let v = View3D::Preset(p.id);
+    vs.preset_names.get(&v) == Some(&p.name) || vs.bases.get(&v).is_some_and(|b| same_angle(b, &preset_cam(p, w, h)))
+}
+
+/// A session without a settings store has just read a project's views, which can name the id of a
+/// preset saved in this session before. That preset moves to a new id, so the views stay as the
+/// project has them.
+pub(crate) fn move_presets_off_named_ids(s: &mut Session) {
+    for i in 0..s.prefs.view_presets.len() {
+        let preset = &s.prefs.view_presets[i];
+        let taken = s.state.views3d.iter().any(|(cid, vs)| {
+            named_ids(vs).contains(&preset.id) && s.project.comp(*cid).is_some_and(|c| !is_same_preset(vs, preset, c.width as f64, c.height as f64))
+        });
+        if !taken {
+            continue;
+        }
+        let id = new_id(s);
+        let Some(next) = id.checked_add(1) else { return };
+        s.prefs.view_presets[i].id = id;
+        s.prefs.view_preset_next_id = next;
+        s.prefs_revision += 1;
+    }
+}
+
+/// The views a project file (or the web app's last session) gives back for a comp of `w` x `h` can
+/// name a preset that was deleted since, or that another machine's settings give to a different
+/// preset. A preset here is the one the views were saved with when it has that id and also their
+/// name for it or their angle; views of any other go to Default.
+pub(crate) fn drop_unknown_presets(vs: &mut Views3D, presets: &[ViewPreset], w: f64, h: f64) {
+    for id in named_ids(vs) {
+        if !presets.iter().find(|p| p.id == id).is_some_and(|p| is_same_preset(vs, p, w, h)) {
+            forget_view(vs, View3D::Preset(id));
         }
     }
 }

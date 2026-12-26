@@ -674,11 +674,12 @@ fn a_refused_save_leaves_the_angle_to_replace_with() {
     assert!(b.prefs.view_presets.iter().all(|p| p.id != hero), "the deleted preset is not made again");
 }
 
-/// Save as Preset on a view whose preset another copy deleted shows the new preset, moved or not:
-/// the angle saved stays on screen.
+/// Save as Preset on a view whose preset another copy deleted shows the new preset, moved or not,
+/// also when an earlier command already noticed the deletion: the angle saved stays on screen.
 #[test]
 fn saving_a_preset_deleted_by_another_copy_shows_the_new_one() {
-    for moved in [false, true] {
+    for (moved, noticed) in [(false, false), (true, false), (true, true)] {
+        let case = format!("moved: {moved}, noticed: {noticed}");
         let (mut b, _, mut shown) = shown_then_deleted_elsewhere();
         if moved {
             b.state.views3d.values_mut().for_each(|vs| {
@@ -688,9 +689,12 @@ fn saving_a_preset_deleted_by_another_copy_shows_the_new_one() {
             });
             shown = shown_cam(&b);
         }
+        if noticed {
+            assert!(b.execute("view.updatePreset", json!({})).is_err(), "{case}");
+        }
         let id = save(&mut b, "New");
-        assert_eq!(current(&b), View3D::Preset(id), "moved: {moved}");
-        assert!(same_cam(&shown_cam(&b), &shown), "moved: {moved}");
+        assert_eq!(current(&b), View3D::Preset(id), "{case}");
+        assert!(same_cam(&shown_cam(&b), &shown), "{case}");
     }
 }
 
@@ -767,6 +771,43 @@ fn a_project_opens_views_of_presets_it_does_not_know_at_default() {
     let snapshot = serde_json::to_value(&there.state).unwrap();
     none.restore_editor_state(serde_json::from_value(snapshot).unwrap());
     assert_eq!(none.state.views3d[&cid].current, View3D::Default);
+}
+
+/// A session with no settings store keeps a project's preset views also when it has presets of its
+/// own: a new one takes none of their ids, and one saved before the project was opened moves to
+/// another id.
+#[test]
+fn without_a_settings_store_a_preset_takes_no_id_a_projects_views_name() {
+    let mut there = session(640, 360);
+    there.execute("view.3d.default", json!({})).unwrap();
+    there.execute("camera.orbit", json!({"yaw": 30.0})).unwrap();
+    let hero = save(&mut there, "Hero");
+    there.execute("view.applyPreset", json!({"id": hero})).unwrap();
+    there.execute("view.setPaneView", json!({"pane": 1, "view": format!("preset{hero}")})).unwrap();
+    let cid = there.active_comp_id().unwrap();
+    let v = View3D::Preset(hero);
+    let angle = shown_cam(&there);
+    for saved_first in [false, true] {
+        let case = format!("saved first: {saved_first}");
+        let mut bare = session(640, 360);
+        let mut own = saved_first.then(|| save(&mut bare, "Plan"));
+        bare.replace_project((*there.project).clone(), None);
+        bare.restore_view(&there.saved_view());
+        if own.is_none() {
+            bare.execute("view.3d.top", json!({})).unwrap();
+            own = Some(save(&mut bare, "Plan"));
+        }
+        let list = bare.execute("view.presets", json!({})).unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 1, "{case}");
+        assert_ne!(list[0]["id"], json!(hero), "{case}");
+        if !saved_first {
+            assert_eq!(list[0]["id"], json!(own), "{case}");
+        }
+        let got = bare.state.views3d[&cid].clone();
+        assert_eq!(got.pane(0), v, "{case}");
+        assert_eq!(got.preset_names[&v], "Hero", "{case}");
+        assert!(same_cam(&got.cam(v, 640.0, 360.0), &angle), "{case}");
+    }
 }
 
 /// A rename is the name the views carry into the project file.

@@ -425,6 +425,9 @@ impl Session {
                 self.state.views3d.insert(*id, views);
             }
         }
+        if self.config.is_none() {
+            commands::view_presets::move_presets_off_named_ids(self);
+        }
         // A preset given a new angle since the file was saved shows it.
         commands::view_presets::fit_bases_to_comps(self);
         if let Some(n) = view.view_layout {
