@@ -47,8 +47,8 @@ pub struct Reading {
 pub struct Plan {
     /// What iOS lets the app use in all.
     pub allowance: u64,
-    /// The least Settings ▸ Memory & CPU ▸ RAM Reserved for Other Applications may be (GB). A
-    /// higher setting is the user's.
+    /// Settings ▸ Memory & CPU ▸ RAM Reserved for Other Applications (GB) as the app starts.
+    /// Until it quits the user can raise it, not lower it.
     pub reserved_gb: u32,
     /// Above this the caches give way to what the rest of the process uses.
     pub process: u64,

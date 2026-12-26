@@ -67,7 +67,7 @@ Performance is only meaningful in Release: Debug builds the interface unoptimise
 - **Memory.** iOS ends an app over its limit. The app asks iOS how much it may use and sets **RAM
   Reserved for Other Applications** and the GPU's viewer frames from it; the shares and why are in
   [`src/memory.rs`](../../apps/effectcraft-ios/src/memory.rs). It is the engine's one budget, not a
-  second one. When little is left, or iOS warns, the preview stops and the memory caches are cleared.
+  second one. The setting starts from there at every launch. When little is left, or iOS warns, the preview stops and the memory caches are cleared.
 - **Display.** UI Scale 100 % is 60 % of the desktop size. The menu and tool bars stay in the safe
   area; the panels also use half of the corner space on the side without the cutout.
 - **Keyboard.** Hardware keyboards use the macOS shortcuts (⌘S, ⌘Z, ⌥ …) by key position on the US

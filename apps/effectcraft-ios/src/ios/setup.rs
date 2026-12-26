@@ -59,8 +59,9 @@ fn session(plan: &Plan, documents: &Path) -> (Session, bool) {
         // Rendering ahead while nobody waits costs battery and heat.
         prefs.previews.cache_frames_when_idle = false;
     }
-    prefs.memory.ram_reserved_gb = prefs.memory.ram_reserved_gb.max(plan.reserved_gb);
-    // Set at every launch: the app's folder moves when iOS updates or reinstalls it.
+    // Both are set at every launch, over what is saved. The reserve is this launch's plan (a saved
+    // one can be an earlier plan's); the app's folder moves when iOS updates or reinstalls it.
+    prefs.memory.ram_reserved_gb = plan.reserved_gb;
     let exports = documents.join("Exports");
     if let Err(e) = std::fs::create_dir_all(&exports) {
         log::warn!("{}: {e}", exports.display());
