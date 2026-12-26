@@ -131,16 +131,15 @@ fn segment_ease(keys: &[Keyframe], i: usize, spatial: bool) -> Vec<Tangents> {
                 (cb[d] - ca[d], kf::side_ease(keys, i, d, false, true), kf::side_ease(keys, i + 1, d, false, false))
             } else {
                 // Paths, gradients: overall progress 0 → 1.
-                let side = |k: &Keyframe, out: bool| {
-                    let interp = if out { k.out_interp } else { k.in_interp };
-                    let list = if out { &k.out_ease } else { &k.in_ease };
+                let side = |j: usize, out: bool| {
+                    let interp = if out { a.out_interp } else { b.in_interp };
                     if interp == Interp::Bezier {
-                        list.first().copied().unwrap_or_default()
+                        kf::side_ease(keys, j, 0, false, out).unwrap_or_default()
                     } else {
                         Ease { speed: 1.0 / dur, influence: kf::LINEAR_SIDE_INFLUENCE }
                     }
                 };
-                (1.0, Some(side(a, true)), Some(side(b, false)))
+                (1.0, Some(side(i, true)), Some(side(i + 1, false)))
             };
             let lin = Ease { speed: dv / dur, influence: kf::LINEAR_SIDE_INFLUENCE };
             // Crossing time handles keep the independently specified influences.

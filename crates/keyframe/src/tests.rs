@@ -1023,3 +1023,24 @@ fn auto_bezier_end_keys_take_their_segment_slope() {
     near(at(&three, 0.5), 14.0625);
     near(at(&uneven, 0.1), 12.1966991);
 }
+
+/// Orientation and paths move evenly between automatic keys, however far apart: values of After Effects 2027.
+#[test]
+fn auto_bezier_orientation_and_paths_move_evenly() {
+    let keys = |values: [Value; 3]| {
+        let mut keys: Vec<Keyframe> = [0.0, 0.5, 2.0].into_iter().zip(values).map(|(t, v)| Keyframe::new(s(t), v).eased()).collect();
+        keys.iter_mut().for_each(|k| k.auto_bezier = true);
+        keys
+    };
+    let turn = keys([0.0, 30.0, 80.0].map(|y| Value::Vec3([0.0, y, 0.0])));
+    for (t, y) in [(0.1, 6.0), (0.4, 24.0), (0.6, 33.33333), (1.25, 55.0), (1.9, 76.66667)] {
+        let v = evaluate_orientation(&turn, s(t)).unwrap().as_vec3();
+        assert!((v[1] - y).abs() < 1e-4, "at {t}: {v:?}");
+    }
+    let grow = keys([100.0, 200.0, 400.0].map(|size| Value::Path(ShapePath::rect([0.0, 0.0], size, size))));
+    for (t, size) in [(0.1, 120.0), (0.4, 180.0), (0.6, 213.33333), (1.25, 300.0), (1.9, 386.66667)] {
+        let Some(Value::Path(p)) = evaluate(&grow, s(t), false) else { panic!("expected a path") };
+        let corner = p.vertices[0][0];
+        assert!((corner + size / 2.0).abs() < 1e-3, "at {t}: {corner}");
+    }
+}
