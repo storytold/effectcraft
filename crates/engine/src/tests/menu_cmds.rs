@@ -1269,6 +1269,37 @@ fn a_render_lists_the_missing_fonts_of_the_text_it_draws() {
     assert_eq!(queued(&mut s, 3.0), with_late);
 }
 
+/// An instance of a composition is checked with the fonts it overrides, each instance with its own
+/// and at every keyframe, and not with the font it replaces (#5651).
+#[test]
+fn missing_fonts_are_those_an_instance_overrides() {
+    let mut s = comp_640x360();
+    let inner = s.active_comp_id().unwrap();
+    let text = s.execute("layer.newText", json!({"text": "Aa", "font": "Gone Master"})).unwrap()["layer"].as_u64().unwrap();
+    let font = s.execute("essential.addProperty", json!({"layer": text, "path": "text/sourceText", "as": "font"})).unwrap()["controls"][0].as_u64().unwrap();
+    s.execute("comp.new", json!({"name": "Outer", "width": 640, "height": 360, "frameRate": 30, "duration": 4})).unwrap();
+    let missing = |s: &mut Session| -> std::collections::BTreeSet<String> {
+        let list = s.execute("text.missingFonts", json!({"time": 0})).unwrap();
+        list["fonts"].as_array().unwrap().iter().map(|f| f["font"].as_str().unwrap().to_string()).collect()
+    };
+    let instance = |s: &mut Session, name: &str| {
+        let layer = s.execute("layer.addItem", json!({"item": inner.0})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("essential.set", json!({"layer": layer, "control": font, "value": {"font": name}})).unwrap();
+        layer
+    };
+    let keyed = instance(&mut s, "Inter");
+    assert_eq!(missing(&mut s), [].into());
+    instance(&mut s, "Gone One");
+    assert_eq!(missing(&mut s), ["Gone One".to_string()].into());
+
+    let layer = s.active_comp().unwrap().layer(LayerId(keyed)).unwrap();
+    let path = format!("@{}", effectcraft_project::essential::overridden(layer)[0]);
+    for (time, name) in [(0.0, "Inter"), (1.0, "Gone Key"), (2.0, "Inter")] {
+        s.execute("prop.addKey", json!({"layer": keyed, "path": path, "time": time, "value": {"text": "Aa", "font": name}})).unwrap();
+    }
+    assert_eq!(missing(&mut s), ["Gone Key".to_string(), "Gone One".to_string()].into());
+}
+
 #[test]
 fn file_menu_project_ops() {
     let mut s = comp_640x360();

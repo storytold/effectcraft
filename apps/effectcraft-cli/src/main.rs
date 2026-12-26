@@ -1287,7 +1287,8 @@ fn wait_for_render(s: &mut Session, attempted: &std::collections::HashSet<u64>, 
 
 /// The warning for one entry of `text.missingFonts`. The text is still drawn, so the exit code stays 0.
 fn missing_font_warning(m: &Value) -> String {
-    let name = |key: &str| m[key].as_str().unwrap_or("?").to_string();
+    // A name from the project can hold line breaks or terminal control characters.
+    let name = |key: &str| m[key].as_str().unwrap_or("?").replace(char::is_control, " ");
     format!("warning: font '{}' is not installed, so layer '{}' in comp '{}' uses a substitute font", name("font"), name("layerName"), name("compName"))
 }
 

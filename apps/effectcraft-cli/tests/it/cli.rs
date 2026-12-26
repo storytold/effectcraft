@@ -1444,7 +1444,7 @@ fn renders_warn_about_fonts_that_are_not_installed() {
     for (font, missing) in [("NoSuchFont-Bold", true), ("Inter-Bold", false)] {
         let project = root.join(format!("{font}.ecproj"));
         let p = project.to_str().unwrap();
-        let text = format!(r#"{{"text":"HELLO","name":"Title","font":"{font}"}}"#);
+        let text = format!(r#"{{"text":"HELLO","name":"Title\n\u001b[2J","font":"{font}"}}"#);
         ok_json(&[
             "run",
             "comp.new",
@@ -1466,9 +1466,11 @@ fn renders_warn_about_fonts_that_are_not_installed() {
             let listed = v.pointer(result).unwrap().get("missingFonts");
             if missing {
                 let entry = &listed.unwrap_or_else(|| panic!("{}: no missingFonts: {v}", args[0]))[0];
-                assert_eq!((&entry["font"], &entry["layerName"], &entry["compName"]), (&font.into(), &"Title".into(), &"Card".into()), "{v}");
+                assert_eq!((&entry["font"], &entry["layerName"], &entry["compName"]), (&font.into(), &"Title\n\u{1b}[2J".into(), &"Card".into()), "{v}");
                 let warning = err.lines().find(|l| l.starts_with("warning:")).unwrap_or_else(|| panic!("{}: no warning: {err}", args[0]));
                 assert!([font, "Title", "Card"].iter().all(|name| warning.contains(name)), "{warning}");
+                // A line break or control character in a name does not reach the terminal.
+                assert!(warning.contains("substitute") && !warning.contains(char::is_control), "{warning:?}");
             } else {
                 assert!(listed.is_none() && !err.contains("warning:"), "{v} {err}");
             }

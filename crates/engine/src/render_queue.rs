@@ -10,6 +10,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use effectcraft_project::essential::{self, Override};
 use effectcraft_project::render_queue::{
     CurrentOrOff, EffectsMode, FrameSample, OutputFormat, OutputModule, PostRenderAction, ProxyUse, RenderQueueItem, RenderSettings, RenderStatus,
     RenderTiming, TemplateVars, expand_template,
@@ -665,6 +666,27 @@ impl Sampled<'_> {
     }
 }
 
+/// The Source Text and Font values that a composition layer's Essential Properties put into the
+/// composition it draws. A keyframed one shows one value at a time, so there is one set per
+/// keyframe; without overrides the only set is empty.
+fn text_overrides(layer: &Layer) -> Vec<Vec<Override>> {
+    let overridden = essential::overridden(layer);
+    let mut texts = Vec::new();
+    if let Some(group) = essential::group(layer) {
+        group.walk("", &mut |_, p| {
+            if overridden.contains(&p.uid)
+                && p.value.as_text().is_some()
+                && let Some(control) = essential::control_of(&p.match_id)
+            {
+                texts.push((control, p));
+            }
+        });
+    }
+    let sets = texts.iter().map(|(_, p)| p.keys.len()).max().unwrap_or(0).max(1);
+    let value = |p: &effectcraft_project::Property, set: usize| p.keys.get(set).or(p.keys.last()).map_or(&p.value, |k| &k.value).clone();
+    (0..sets).map(|set| texts.iter().map(|&(control, p)| Override { control, value: value(p, set), keys: vec![] }).collect()).collect()
+}
+
 /// The top-level composition times an item's output frames actually sample.
 struct QueuedSamples<'a> {
     settings: &'a RenderSettings,
@@ -944,19 +966,23 @@ impl Session {
     }
 
     /// Calls `visit` with each layer that a render of the compositions in `stack` draws or reads,
-    /// also in the compositions nested in them. A nested composition reached twice under the same
-    /// rules is visited once.
-    fn visit_drawn_layers(&self, mut stack: Vec<(ItemId, QueuedRules, Sampled)>, mut visit: impl FnMut(ItemId, &Layer, QueuedRules)) {
+    /// also in the compositions nested in them, with the text and fonts that their instances
+    /// override. A nested composition reached twice under the same rules and overrides is visited
+    /// once.
+    fn visit_drawn_layers(&self, start: Vec<(ItemId, QueuedRules, Sampled)>, mut visit: impl FnMut(ItemId, &Layer, QueuedRules)) {
+        let mut stack: Vec<_> = start.into_iter().map(|(id, rules, samples)| (id, rules, samples, Vec::new())).collect();
         let mut seen_nested = Vec::new();
-        while let Some((id, rules, samples)) = stack.pop() {
+        while let Some((id, rules, samples, overrides)) = stack.pop() {
             // Items of the same top-level comp can have different frame rates or field times.
             if matches!(samples, Sampled::Nested) {
-                if seen_nested.contains(&(id, rules)) {
+                let nested = (id, rules, overrides.clone());
+                if seen_nested.contains(&nested) {
                     continue;
                 }
-                seen_nested.push((id, rules));
+                seen_nested.push(nested);
             }
-            let Some(comp) = self.project.comp(id) else { continue };
+            let instance = if overrides.is_empty() { None } else { essential::with_overrides(&self.project, id, &overrides) };
+            let Some(comp) = instance.as_ref().unwrap_or(&self.project).comp(id) else { continue };
             let candidates: Vec<&Layer> = comp.layers.iter().filter(|layer| samples.includes(comp, layer)).collect();
             // The layers the renderer draws (the filter of `Accelerator::visible_layers`, with the
             // item's Solo Switches and Guide Layers; guide layers draw only in their own
@@ -988,7 +1014,8 @@ impl Session {
                     let proxied =
                         self.project.item(item).and_then(|it| it.proxy.as_deref()).is_some_and(|px| rules.proxy.uses(true, px.enabled) && px.footage.has_video);
                     if !proxied {
-                        stack.push((item, QueuedRules { guides: false, ..rules }, Sampled::Nested));
+                        let rules = QueuedRules { guides: false, ..rules };
+                        stack.extend(text_overrides(layer).into_iter().map(|overrides| (item, rules, Sampled::Nested, overrides)));
                     }
                 }
                 visit(id, layer, rules);
