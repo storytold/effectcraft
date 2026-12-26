@@ -305,8 +305,8 @@ impl EffectcraftApp {
         let reloads = self.session.footage_reloads.load(std::sync::atomic::Ordering::Relaxed);
         self.waveforms.observe(&self.session.project, ctx, self.session.script_ui.project_epoch, reloads);
         // Preview workers share the export's GPU, but are outside its in-flight limit. A render
-        // uses it until it has paused (`paused`, not `pause_requested`: the frame in progress
-        // finishes first), then not again until it resumes.
+        // uses it until it has paused (`paused`, not `pause_requested`: the frames in progress
+        // finish first), then not again until it resumes.
         let paused = self.session.render_progress().is_some_and(|p| p.paused);
         self.frames.suspend_background(self.session.is_rendering() && !paused);
         // The compositor exists before the first paint and while hidden (device-loss handling

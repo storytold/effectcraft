@@ -87,7 +87,7 @@ fn a_paused_render_leaves_the_other_views_their_frames() {
     until(&mut h, "one frame", |s| s.render_progress().is_some_and(|p| p.done == 1));
     assert_eq!(views_rendered_after_an_edit(&mut h, &asked, solid, 10.0), 1, "rendering: the active view only");
 
-    // Asked to pause, but the frame in progress is still being rendered.
+    // Asked to pause, but the frames in progress are still being rendered.
     h.state_mut().session.execute("renderQueue.pause", json!({})).unwrap();
     assert_eq!(views_rendered_after_an_edit(&mut h, &asked, solid, 20.0), 1, "not paused yet: the active view only");
 
