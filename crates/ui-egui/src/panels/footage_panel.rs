@@ -181,10 +181,11 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     let done: Shown = (pkey, tex);
                     ctx.data_mut(|d| d.remove::<Pending>(pid));
                     busy = false;
-                    // Playing, a frame read ahead waits for the clock.
+                    // Playing, every read waits in the read-ahead for the due-frame pick below, so
+                    // a frame due now isn't put up and then covered by an older one read ahead.
                     match &mut ahead {
-                        Some((_, frames)) if pkey != key => frames.push(done),
-                        _ => {
+                        Some((_, frames)) => frames.push(done),
+                        None => {
                             ctx.data_mut(|d| d.insert_temp(sid, done.clone()));
                             shown = Some(done);
                         }
