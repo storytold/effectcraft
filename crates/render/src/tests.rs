@@ -23,6 +23,7 @@ mod motion_blur;
 mod motion_tile;
 mod nested;
 mod paint;
+mod placement;
 mod plugin_params;
 mod proxy_cache;
 mod raster_clip;
