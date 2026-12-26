@@ -752,6 +752,22 @@ fn text_background_selected_reaches_every_selected_text_layer() {
     assert_eq!(count(&s), 2);
 }
 
+/// The layer the command names follows even when it is locked, as with `prop.set`: the reply
+/// never claims a change that did not happen.
+#[test]
+fn text_background_selected_reaches_a_locked_named_layer() {
+    let (mut s, a) = session();
+    let b = s.execute("layer.newText", json!({"text": "Second"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [a, b]})).unwrap();
+    s.execute("layer.setSwitch", json!({"layers": [a], "switch": "lock", "value": true})).unwrap();
+    let on = |s: &Session, id: u64| s.active_comp().unwrap().layer(LayerId(id)).unwrap().props.group("text/background").is_some();
+    let r = s.execute("layer.setTextBackground", json!({"layer": a, "enabled": true, "selected": true})).unwrap();
+    assert!(r["background"] == json!(true) && !r["group"].is_null(), "{r}");
+    assert!(on(&s, a) && on(&s, b));
+    s.execute("layer.setTextBackground", json!({"layer": a, "remove": true, "selected": true})).unwrap();
+    assert!(!on(&s, a) && !on(&s, b));
+}
+
 /// An animation preset with an animator and Background values brings the box to a text layer
 /// that never had one.
 #[test]

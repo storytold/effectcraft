@@ -310,8 +310,8 @@ fn text_background_not_drawn(s: &Session, cid: effectcraft_project::ItemId, lid:
 
 /// Layer ▸ a box behind the text that follows the text's laid-out size. The group is made the
 /// first time it is turned on; off keeps the group and its settings; `remove` takes it out of
-/// the layer (and so of the saved project). With `selected`, every selected text layer that
-/// isn't locked follows, in the same undo step.
+/// the layer (and so of the saved project). With `selected` and the named layer selected, every
+/// other selected text layer that isn't locked follows, in the same undo step.
 fn set_text_background(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "layer.setTextBackground";
     let (cid, lid) = layer_p(s, p, C)?;
@@ -321,11 +321,13 @@ fn set_text_background(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let group = layer.props.group("text/background").map(|g| g.uid);
     let cur = text_background_on(layer);
-    // With `selected` (the panel), a change to a selected layer reaches every selected text layer.
+    // The named layer, then with `selected` (the panel) the other selected, unlocked text layers,
+    // as `prop.set` does.
     let targets: Vec<LayerId> = if b_p(p, "selected") == Some(true) && s.state.selected_layers.contains(&lid) {
         let comp = s.project.comp(cid).ok_or_else(|| bad(C, "no such composition"))?;
-        let editable = |l: &&Layer| matches!(l.source, LayerSource::Text) && !l.switches.locked;
-        s.state.selected_layers.iter().filter_map(|id| comp.layer(*id)).filter(editable).map(|l| l.id).collect()
+        let editable = |l: &&Layer| l.id != lid && matches!(l.source, LayerSource::Text) && !l.switches.locked;
+        let others = s.state.selected_layers.iter().filter_map(|id| comp.layer(*id)).filter(editable).map(|l| l.id);
+        std::iter::once(lid).chain(others).collect()
     } else {
         vec![lid]
     };
