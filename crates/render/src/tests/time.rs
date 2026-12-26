@@ -319,4 +319,13 @@ fn time_effect_on_an_adjustment_layer_reads_the_comp_below() {
     p.comp_mut(cid).unwrap().layers.insert(0, adj);
     let a = alpha(&render(&p, cid, 0.4, None));
     assert!((a - 0.25).abs() < 0.01, "{a}");
+    // Also when the time it reads is before its own In point…
+    p.comp_mut(cid).unwrap().layers[0].in_point = Tick::from_seconds_f64(0.35);
+    let a = alpha(&render(&p, cid, 0.4, None));
+    assert!((a - 0.25).abs() < 0.01, "trimmed: {a}");
+    // …and in the viewer over a guide layer.
+    p.comp_mut(cid).unwrap().layers[1].switches.guide = true;
+    let opts = crate::RenderOpts { guides: true, ..Default::default() };
+    let a = alpha(&crate::Renderer::new(&p, &crate::NoFootage, opts).comp_frame(cid, Tick::from_seconds_f64(0.4)));
+    assert!((a - 0.25).abs() < 0.01, "guide: {a}");
 }

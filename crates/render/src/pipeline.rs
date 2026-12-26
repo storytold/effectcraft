@@ -984,7 +984,11 @@ impl<'a> Renderer<'a> {
         let comp = self.project.comp(ctx.comp_id)?;
         let (w, h) = frame_size(comp.width, comp.height, self.opts.scale);
         let visible = self.visible_layers(ctx);
-        let below = visible.iter().position(|l| l.id == layer.id)?;
+        // (the adjustment layer itself may be off at this time; `visible` keeps the stack's order)
+        let mut below = 0;
+        for l in comp.layers.iter().rev().take_while(|l| l.id != layer.id) {
+            below += usize::from(visible.get(below).is_some_and(|v| v.id == l.id));
+        }
         let mut canvas = Image::new(w, h);
         self.draw_layers(ctx, &visible[..below], &mut canvas, true);
         if let Some(c) = self.pipe.from_blend() {
