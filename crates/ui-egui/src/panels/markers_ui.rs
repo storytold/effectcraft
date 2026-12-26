@@ -334,7 +334,7 @@ fn marker(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, comp: 
         }
         return;
     }
-    if resp.clicked() && (if cfg!(target_os = "macos") { mods.mac_cmd || mods.command } else { mods.ctrl }) {
+    if resp.clicked() && (if cfg!(target_vendor = "apple") { mods.mac_cmd || mods.command } else { mods.ctrl }) {
         let _ = app.session.execute("markers.delete", r.params());
         return;
     }

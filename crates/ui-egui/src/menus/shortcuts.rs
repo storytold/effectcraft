@@ -4,9 +4,9 @@ use super::invoke::invoke;
 use super::{EffectcraftApp, PanelKind, Value, json};
 use crate::state::Tool;
 
-/// Shortcut text in this OS's notation (`⇧⌘K` on macOS, `Ctrl+Shift+K` elsewhere).
+/// Shortcut text in this OS's notation (`⇧⌘K` on macOS and iOS, `Ctrl+Shift+K` elsewhere).
 pub fn shortcut_text(s: &str) -> String {
-    if cfg!(target_os = "macos") {
+    if cfg!(target_vendor = "apple") {
         let mut out = String::new();
         let parts: Vec<&str> = match s.strip_suffix("++") {
             Some(head) => vec![head, "+"],
@@ -52,8 +52,8 @@ pub fn parse_shortcut(s: &str) -> Option<(egui::Modifiers, egui::Key)> {
         match p {
             "Cmd" => {
                 m.command = true;
-                m.mac_cmd = cfg!(target_os = "macos");
-                if !cfg!(target_os = "macos") {
+                m.mac_cmd = cfg!(target_vendor = "apple");
+                if !cfg!(target_vendor = "apple") {
                     m.ctrl = true;
                 }
             }
@@ -110,7 +110,7 @@ pub fn bindings(session: &effectcraft_engine::Session) -> Vec<Binding> {
         }
         // Off macOS `Cmd` is Ctrl, so a custom Ctrl+Cmd shortcut would
         // steal the plain Cmd one: such macOS-only shortcuts aren't bound there.
-        if !cfg!(target_os = "macos") && sc.split('+').any(|p| p == "Ctrl") && sc.split('+').any(|p| p == "Cmd") {
+        if !cfg!(target_vendor = "apple") && sc.split('+').any(|p| p == "Ctrl") && sc.split('+').any(|p| p == "Cmd") {
             continue;
         }
         if let Some((m, k)) = parse_shortcut(sc) {
@@ -127,7 +127,10 @@ pub fn bindings(session: &effectcraft_engine::Session) -> Vec<Binding> {
 }
 
 fn mods_match(want: egui::Modifiers, got: egui::Modifiers) -> bool {
-    want.command == got.command && want.shift == got.shift && want.alt == got.alt && (want.ctrl == got.ctrl || got.command && cfg!(not(target_os = "macos")))
+    want.command == got.command
+        && want.shift == got.shift
+        && want.alt == got.alt
+        && (want.ctrl == got.ctrl || got.command && cfg!(not(target_vendor = "apple")))
 }
 
 /// Whether the `key`+`mods` chord is the current binding of `command` in the active preset

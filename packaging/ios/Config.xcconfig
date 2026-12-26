@@ -1,0 +1,9 @@
+// The app's identity. Signing and local build options go in Local.xcconfig, which git ignores:
+//
+//   DEVELOPMENT_TEAM = <your team id>
+//   PRODUCT_BUNDLE_IDENTIFIER = <an identifier your team can sign>
+//   EFFECTCRAFT_CARGO_FEATURES = control
+//   EFFECTCRAFT_CARGO_CONFIG = packaging/ios/local-cargo.toml
+PRODUCT_BUNDLE_IDENTIFIER = com.artcraft.effectcraft.ios
+
+#include? "Local.xcconfig"

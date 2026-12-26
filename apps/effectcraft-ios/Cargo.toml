@@ -1,0 +1,40 @@
+[package]
+name = "effectcraft-ios"
+description = "EffectCraft for iPhone and iPad: the shared editor in a native UIKit and Metal host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+# The UIKit glue is iOS-only; on other targets the crate holds just the portable parts (layout,
+# key mapping, file staging, memory policy), unit-tested natively. See packaging/ios/README.md.
+[dependencies]
+effectcraft-engine = { workspace = true }
+effectcraft-ui-egui = { workspace = true }
+egui = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[features]
+# Development builds: the automation channel on the device's loopback address (`--control=PORT`).
+control = ["dep:effectcraft-automation", "dep:craft-automation"]
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+effectcraft-host = { workspace = true }
+cpal = { workspace = true }
+eframe = { workspace = true, features = ["default_fonts", "wgpu"] }
+log = { workspace = true }
+effectcraft-automation = { workspace = true, optional = true }
+craft-automation = { workspace = true, optional = true }
+# MIT; safe wrappers for UIKit's scene, notifications and pickers, GameController's keyboard and the
+# app's memory limit.
+cidre = { version = "=0.29.0", default-features = false, features = ["blocks", "gc", "ios_18_0", "ns", "ui", "ut"] }
+# MIT; the export picker, which cidre has no wrapper for.
+robius-file-picker = "=0.3.1"

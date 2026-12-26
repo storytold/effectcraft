@@ -583,6 +583,29 @@ fn file_dialogs_can_answer_on_a_later_frame() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A host that exports what commands write (iOS) hears of each answered dialog once its command
+/// is done: after the file is there, as a failure when it isn't, and not at all when cancelled.
+#[test]
+fn a_host_learns_whether_a_dialogs_file_was_written() {
+    use std::sync::{Arc, Mutex};
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    let ctx = egui::Context::default();
+    let pending: Arc<Mutex<Vec<crate::DialogDone>>> = Arc::default();
+    let queue = pending.clone();
+    app.hooks.file_dialog_async = Some(Box::new(move |_, done| queue.lock().unwrap().push(done)));
+    let told: Arc<Mutex<Vec<(bool, bool)>>> = Arc::default();
+    let tell = told.clone();
+    app.hooks.file_dialog_written = Some(Box::new(move |path, result| tell.lock().unwrap().push((std::path::Path::new(path).is_file(), result.is_ok()))));
+    let dir = tempfile::tempdir().unwrap();
+    for answer in [Some(dir.path().join("Saved.ecproj")), None, Some(dir.path().join("missing/Failed.ecproj"))] {
+        invoke(&mut app, &ctx, "file.saveAs", json!({})).unwrap();
+        let done = pending.lock().unwrap().pop().expect("a dialog was shown");
+        done(Ok(answer.iter().map(|p| p.to_string_lossy().into_owned()).collect()));
+        app.run_dialog_answers();
+    }
+    assert_eq!(*told.lock().unwrap(), [(true, true), (false, false)]);
+}
+
 /// While a command's OS file dialog is up, floating panels' OS windows are blocked, as for
 /// a modal dialog; a dialog that ends, answered or not, unblocks them, and Save As opens a
 /// dialog again. A macOS sheet can end without answering (its window went away): once one of

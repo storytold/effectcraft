@@ -659,16 +659,18 @@ impl EffectcraftApp {
             }
         }
         ui.painter().rect_filled(full, 0.0, t.app_bg);
+        let bars = self.hooks.chrome_bounds.map_or(full, |bounds| bounds.intersect(full));
         let mut top = full.min.y;
         if self.ui.show_menu_bar {
-            let mb = egui::Rect::from_min_size(full.min, egui::vec2(full.width(), 24.0));
+            let mb = egui::Rect::from_min_size(egui::pos2(bars.min.x, top), egui::vec2(bars.width(), 24.0));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(mb));
-            child.painter().rect_filled(mb, 0.0, t.header_bg);
+            ui.painter().rect_filled(egui::Rect::from_x_y_ranges(full.x_range(), mb.y_range()), 0.0, t.header_bg);
             menus::menu_bar(self, &mut child);
             top = mb.max.y;
         }
         let header_h = 40.0;
-        let header = egui::Rect::from_min_size(egui::pos2(full.min.x, top), egui::vec2(full.width(), header_h));
+        let header = egui::Rect::from_min_size(egui::pos2(bars.min.x, top), egui::vec2(bars.width(), header_h));
+        ui.painter().rect_filled(egui::Rect::from_x_y_ranges(full.x_range(), header.y_range()), 0.0, t.header_bg);
         header::show(self, ui, header);
         let body = egui::Rect::from_min_max(egui::pos2(full.min.x + 4.0, header.max.y + 2.0), egui::pos2(full.max.x - 4.0, full.max.y - 4.0));
         crate::color_picker::note_dialog(&ctx, self.dialog);

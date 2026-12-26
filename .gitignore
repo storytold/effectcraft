@@ -16,3 +16,8 @@ __pycache__/
 /.nightly-input
 /craft-i18n
 /craft-fonts
+
+# Xcode: per-user state, and the signing team and local options of the iOS app
+xcuserdata/
+/packaging/ios/Local.xcconfig
+/packaging/ios/local-cargo.toml

@@ -82,6 +82,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("effectcraft", 6),
     ("cli", 6),
     ("web", 6),
+    ("ios", 6),
 ];
 
 /// Allowed same-layer edges (from, to).

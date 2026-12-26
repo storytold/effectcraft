@@ -322,6 +322,28 @@ fn ui_scale_setting_sizes_the_interface() {
     assert_eq!(h2.ctx.zoom_factor(), 0.9);
 }
 
+/// A phone's host shows the desktop interface smaller and keeps its bars clear of the display's
+/// cutout: UI Scale is relative to the host's own, and the panels still use the width beside it.
+#[test]
+fn a_host_can_scale_the_interface_and_inset_its_bars() {
+    let rect = |h: &Harness<'_, EffectcraftApp>, id: &str| {
+        let [x, y, w, height] = h.state().auto.find(id).unwrap_or_else(|| panic!("no {id}")).rect;
+        egui::Rect::from_min_size(pos2(x, y), egui::vec2(w, height))
+    };
+    let mut h = harness();
+    let before = rect(&h, "menu.File");
+    let timeline = rect(&h, "panel.Timeline");
+    let bars = h.ctx.viewport_rect().shrink2(egui::vec2(120.0, 0.0));
+    h.state_mut().hooks.chrome_bounds = Some(bars);
+    h.run_steps(3);
+    assert!(before.left() < bars.left() && rect(&h, "menu.File").left() >= bars.left());
+    assert_eq!(rect(&h, "panel.Timeline"), timeline, "the panels keep the whole width");
+    h.state_mut().hooks.base_ui_scale = Some(0.5);
+    h.state_mut().set_pref("appearance.uiScale", json!(150)).unwrap();
+    h.run_steps(3);
+    assert_eq!(scale(&h), (150, 0.75));
+}
+
 /// Settings' Previous / Next / Cancel / OK stay whole and in view at 200 % in a 1600×1000
 /// window (they scrolled out of the dialog with its pages): the page scrolls under them, Cancel
 /// restores the settings and OK saves them.
