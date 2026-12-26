@@ -154,7 +154,7 @@ fn threads_drop_down(h: &Harness<'_, EffectcraftApp>) -> egui::Rect {
 fn the_render_threads_label_follows_a_long_translated_title() {
     let (h, _rendering) = rendering_queue(1600.0, "pl");
     let title = drawn(&h, "Bieżące renderowanie");
-    let label = drawn(&h, "Render Threads:");
+    let label = drawn(&h, effectcraft_ui_egui::i18n::tr("Render Threads:"));
     assert_eq!((title.len(), label.len()), (1, 1), "{title:?} {label:?}");
     assert!(label[0].1.min.x >= title[0].1.max.x, "the label is drawn over the title: {title:?} {label:?}");
 }
