@@ -57,7 +57,19 @@ pub const PARAM_ID_ALIASES: &[(&str, &str, &str)] = &[
     // Simulation: CC Ball Action's Instability State is treated as the control After Effects
     // 24.2 calls Scatter Motion (#3197; an assumption: 24.2 shows no Instability State).
     ("ec.sim.ccballaction", "instabilityState", "scatterMotion"),
+    // Stylize: Glow's Composite Original, whose values changed too ([`swap_glow_composite`]).
+    ("ec.stylize.glow", "operation", "compositeOriginal"),
 ];
+
+/// Glow's Composite Original was called `operation` and had On Top and Behind the wrong way round:
+/// a saved one keeps its look.
+pub fn swap_glow_composite(pr: &mut Property) {
+    for v in std::iter::once(&mut pr.value).chain(pr.keys.iter_mut().map(|k| &mut k.value)) {
+        if let Value::Enum(i @ (0 | 1)) = v {
+            *i = 1 - *i;
+        }
+    }
+}
 
 /// Popup option labels renamed since they were first saved:
 /// `(effect id, param id, old label, new label)`.
@@ -297,19 +309,11 @@ pub fn upgrade_instance(spec: &EffectSpec, g: &mut PropGroup, ids: &mut Ids, lay
         pr.keys.clear();
         pr.ui = ParamUi::Layer;
     }
-    // Glow's Composite Original was called `operation` and had On Top and Behind the wrong way
-    // round: each project keeps its look.
     if spec.id == "ec.stylize.glow"
         && let Some(pr) = g.get_mut("operation")
     {
         pr.match_id = "compositeOriginal".into();
-        let swap = |v: &mut Value| {
-            if let Value::Enum(i @ (0 | 1)) = v {
-                *i = 1 - *i;
-            }
-        };
-        swap(&mut pr.value);
-        pr.keys.iter_mut().for_each(|k| swap(&mut k.value));
+        swap_glow_composite(pr);
     }
     // Card Wipe's Y and Z jitter speeds are new: earlier projects moved every axis at the
     // single Jitter Speed, so the new speeds start from it, keyframes and expression included.

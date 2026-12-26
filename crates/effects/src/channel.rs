@@ -357,11 +357,13 @@ const SOLID_MODE_NAMES: [&str; 17] = [
 ];
 
 /// The Solid Composite modes in which After Effects 2027 fades the two colours by their opacity
-/// before it blends them: 1 towards black (Difference, Color Dodge), 2 towards white (Color Burn).
+/// before it blends them: 1 towards black (Color Dodge), 2 towards white (Color Burn), 3 towards
+/// black with results above the opacity kept (Difference, whose HDR colours are not an overshoot).
 pub fn solid_fades(mode: BlendMode) -> u32 {
     match mode {
-        BlendMode::Difference | BlendMode::ColorDodge => 1,
+        BlendMode::ColorDodge => 1,
         BlendMode::ColorBurn => 2,
+        BlendMode::Difference => 3,
         _ => 0,
     }
 }
@@ -382,7 +384,7 @@ fn solid_composite(ctx: &EffectCtx, mut b: Buf) -> Buf {
             let faded = |p: [f32; 4]| [0, 1, 2, 3].map(|i| if i < 3 { p[i] + white * (1.0 - p[3]) } else { 1.0 });
             let c = blend_pixel(mode, faded(solid), faded(src), 0.5);
             for i in 0..3 {
-                o[i] = (c[i] - white * (1.0 - o[3])).min(o[3]);
+                o[i] = (c[i] - white * (1.0 - o[3])).min(if fades == 3 { f32::INFINITY } else { o[3] });
             }
         }
         o[3] = o[3].clamp(0.0, 1.0);
@@ -768,6 +770,13 @@ mod tests {
 
     /// Color Burn, Color Dodge and Difference at 60 % and 60 %: After Effects 2027 fades both colours by
     /// their opacity first (premultiplied result, over nothing).
+    #[test]
+    fn solid_composite_difference_keeps_hdr() {
+        let set = [("color", Value::Color([0.0, 0.0, 0.0, 1.0])), ("blendingMode", Value::Enum(9))];
+        let px = [2.0, 0.5, 0.25, 1.0];
+        assert_eq!(run("ec.channel.solidcomposite", &set, Image::filled(1, 1, px)).get(0, 0), px);
+    }
+
     #[test]
     fn solid_composite_fades_the_colours_before_these_modes() {
         let red = |mode: u32| {

@@ -1082,9 +1082,10 @@ impl<'a> Renderer<'a> {
         };
         // The Invert after nothing but wipes, which change only alpha: it can bring the input's
         // colour back. After any other effect the input no longer lines up with the picture.
-        // Controls and unknown effects render nothing.
+        // Controls, audio effects and unknown effects render nothing.
         let after_wipes = on()
-            .filter(|(_, e)| !e.starts_with("ec.control.") && effectcraft_effects::find(e).is_some() && !ALPHA_WIPES.contains(e))
+            .filter(|(_, e)| !e.starts_with("ec.control.") && !effectcraft_effects::audio_fx::is_audio_effect(e))
+            .filter(|(_, e)| effectcraft_effects::find(e).is_some() && !ALPHA_WIPES.contains(e))
             .take(1)
             .find(|(i, e)| *e == "ec.channel.invert" && on().any(|(j, w)| j < *i && ALPHA_WIPES.contains(&w)))
             .map(|(i, _)| i);

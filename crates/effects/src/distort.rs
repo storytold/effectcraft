@@ -124,8 +124,9 @@ fn wave_shape(kind: u32, t: f64, seed: u32) -> f64 {
         // Uncircle: the concave gaps between half circles, meeting in cusps.
         6 => (1.0 - half((ph * 2.0).fract())).copysign(0.5 - ph),
         // Noise: 360 random levels per wave. Smooth Noise: 32 smaller ones with easing between them,
-        // as strong as After Effects 2027's. Both repeat with every wave.
-        7 => noise((ph * 360.0).floor(), 0x5eed),
+        // as strong as After Effects 2027's. Both repeat with every wave. The nudge puts a pixel that
+        // lies on a boundary in the same level in every wave, and in the GPU's f32.
+        7 => noise((ph * 360.0 + 1e-3).floor() % 360.0, 0x5eed),
         8 => {
             let u = ph * 32.0;
             let (i, f) = (u.floor(), u - u.floor());

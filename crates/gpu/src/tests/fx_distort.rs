@@ -31,6 +31,8 @@ fn twirl_bulge_ripple_wave_warp() {
             &[("height", n(6.0)), ("width", n(23.7)), ("direction", n(33.0)), ("waveType", Value::Enum(kind)), ("phase", n(50.0))],
         );
     }
+    // Noise with pixels on the boundaries between its levels.
+    effect_case("ec.distort.wavewarp", &[("height", n(10.0)), ("width", n(25.0)), ("direction", n(90.0)), ("speed", n(0.0)), ("waveType", Value::Enum(7))]);
     effect_case("ec.distort.wavewarp", &[("waveType", e(2)), ("pinning", e(1)), ("phase", n(400.0)), ("speed", n(-2.0))]);
     effect_case("ec.distort.wavewarp", &[("waveType", e(8)), ("pinning", e(2)), ("height", n(-5.0)), ("direction", n(200.0))]);
     effect_case("ec.distort.wavewarp", &[("waveType", e(4)), ("pinning", e(7)), ("width", n(33.0))]);

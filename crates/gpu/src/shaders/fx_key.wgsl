@@ -555,7 +555,8 @@ fn fxk_point(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // channel::solid_composite: both colours faded by their opacity, then blended.
                 let white = select(0.0, 1.0, u0.z == 2u);
                 let c1 = blend_pixel(u0.y, vec4<f32>(f0.xyz + white * (1.0 - f0.w), 1.0), vec4<f32>(top.xyz + white * (1.0 - top.w), 1.0), 0.5).xyz;
-                b = vec4<f32>(min(c1 - white * (1.0 - b.w), vec3<f32>(b.w)), b.w);
+                let c2 = c1 - white * (1.0 - b.w);
+                b = vec4<f32>(select(min(c2, vec3<f32>(b.w)), c2, u0.z == 3u), b.w);
             }
             b.w = clamp(b.w, 0.0, 1.0);
             o = vec4<f32>(max(b.xyz, vec3<f32>(0.0)), b.w);

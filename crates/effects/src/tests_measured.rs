@@ -91,14 +91,17 @@ fn wave_warp() {
 /// Noise is a level per 1/360 wave, Smooth Noise a calmer curve; both repeat every two Wave Widths.
 #[test]
 fn wave_warp_noise() {
-    let shift = |kind: u32| {
-        let set = [("waveType", Value::Enum(kind)), ("height", num(20.0)), ("width", num(100.0)), ("direction", num(90.0)), ("speed", num(0.0))];
+    let shift = |kind: u32, width: f64| {
+        let set = [("waveType", Value::Enum(kind)), ("height", num(20.0)), ("width", num(width)), ("direction", num(90.0)), ("speed", num(0.0))];
         let at: Vec<_> = (0..600).map(|x| (x, 150)).collect();
         seen("ec.distort.wavewarp", &set, &at).into_iter().map(|p| p.unwrap().1 - 150.0).collect::<Vec<_>>()
     };
     for (kind, spread, step) in [(7, 11.0, 13.0), (8, 3.1, 0.8)] {
-        let d = shift(kind);
+        let d = shift(kind, 100.0);
         assert!((0..400).all(|i| (d[i] - d[i + 200]).abs() < 0.1), "{kind} repeats");
+        // Narrower waves put pixels on the boundaries between levels.
+        let narrow = shift(kind, 50.0);
+        assert!((0..500).all(|i| (narrow[i] - narrow[i + 100]).abs() < 0.1), "{kind} repeats on level boundaries");
         let mean = d.iter().sum::<f64>() / 600.0;
         let sd = (d.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / 600.0).sqrt();
         let jump = d.windows(2).map(|w| (w[1] - w[0]).abs()).sum::<f64>() / 599.0;

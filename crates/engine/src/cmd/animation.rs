@@ -225,13 +225,17 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|a| {
             a.iter()
                 .filter_map(|v| {
-                    let path = upgrade_effect_path(v["path"].as_str()?);
+                    let saved = v["path"].as_str()?;
+                    let path = upgrade_effect_path(saved);
                     let value: KV = serde_json::from_value(v["value"].clone()).ok()?;
                     let keys: Vec<Keyframe> = serde_json::from_value(v["keys"].clone()).unwrap_or_default();
                     let expr = serde_json::from_value(v["expression"].clone()).ok().flatten();
                     let mut pr = Property::new(0, "", "", value);
                     pr.keys = keys;
                     pr.expr = expr;
+                    if saved.ends_with("/operation") && path.ends_with("/compositeOriginal") {
+                        effectcraft_effects::migrate::swap_glow_composite(&mut pr);
+                    }
                     let version = v["cineonVersion"].as_f64().or(legacy.then_some(1.0));
                     Some((path, pr, version))
                 })

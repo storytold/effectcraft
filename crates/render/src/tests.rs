@@ -1893,6 +1893,9 @@ fn invert_alpha_after_wipes_brings_the_colour_back() {
     let wipe = |v: f64| ("ec.transition.linearwipe", vec![("completion", Value::Scalar(v))]);
     let all = draw(&[wipe(100.0), ("ec.channel.invert", vec![alpha.clone()])]);
     assert!(all.get(100, 50)[0] > 0.99 && all.get(100, 50)[3] > 0.99, "{:?}", all.get(100, 50));
+    // An audio effect draws nothing, so it does not come between.
+    let audio = draw(&[("ec.audio.delay", vec![]), wipe(100.0), ("ec.channel.invert", vec![alpha.clone()])]);
+    assert_eq!(audio.get(100, 50), all.get(100, 50));
     let half = draw(&[wipe(50.0), ("ec.channel.invert", vec![alpha.clone()])]);
     let (l, r) = (half.get(20, 50), half.get(180, 50));
     assert!((l[3] - r[3]).abs() > 0.99 && (l[0] - r[0]).abs() > 0.99, "{l:?} {r:?}");

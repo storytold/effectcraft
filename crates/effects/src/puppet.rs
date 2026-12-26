@@ -524,11 +524,17 @@ fn render(ctx: &EffectCtx, buf: Buf) -> Buf {
     tris.sort_by(|a, b| a.2.0.total_cmp(&b.2.0).then(a.2.1.total_cmp(&b.2.1)));
     let tris: Vec<_> = tris.into_iter().map(|(r, d, _)| (r, d)).collect();
     let puppet = rasterize(&buf, &tris);
+    on_transparent(ctx, buf, puppet, |buf| rasterize(buf, &tris.iter().map(|(r, _)| (*r, *r)).collect::<Vec<_>>()))
+}
+
+/// The deformed `puppet` alone or over the rest of its layer `buf`, as On Transparent says. `still`
+/// draws the mesh undeformed.
+fn on_transparent(ctx: &EffectCtx, buf: Buf, puppet: Buf, still: impl FnOnce(&Buf) -> Buf) -> Buf {
     if ctx.params.get("onTransparent").is_none_or(Value::as_bool) {
         return puppet;
     }
     // Off: the parts of the layer outside the mesh stay, under the puppet.
-    let still = rasterize(&buf, &tris.iter().map(|(r, _)| (*r, *r)).collect::<Vec<_>>());
+    let still = still(&buf);
     over_the_rest(buf, &still, &puppet)
 }
 
@@ -545,7 +551,14 @@ fn over_the_rest(buf: Buf, cut: &Buf, top: &Buf) -> Buf {
         for (x, o) in line.iter_mut().enumerate() {
             let (x, y) = (x as i64, y as i64);
             let (own, cut, top) = (pixel(&buf, x, y), pixel(cut, x, y), pixel(top, x, y));
-            *o = std::array::from_fn(|i| top[i] + (own[i] - cut[i]).max(0.0) * (1.0 - top[3]));
+            // The share of the pixel outside the mesh, whose colour stays as it is.
+            let left = if own[3] > 0.0 { (1.0 - cut[3] / own[3]).clamp(0.0, 1.0) } else { 1.0 };
+            let mut seen = (1.0 - top[3]).max(0.0);
+            // On the mesh's edge the puppet covers the other share of the pixel first.
+            if left > 0.0 && left < 1.0 {
+                seen = (seen / (own[3] * left)).min(1.0);
+            }
+            *o = std::array::from_fn(|i| top[i] + own[i] * left * seen);
         }
     });
     Buf { img: out, offset: corner, scale: buf.scale }
