@@ -151,7 +151,10 @@ fn add_animator_prop(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "layer.addTextAnimatorProperty";
     let (cid, lid) = layer_p(s, p, C)?;
     let kinds = kinds_p(p);
-    if let Some(k) = kinds.iter().find(|k| !build::TEXT_ANIMATOR_KINDS.iter().any(|(id, _)| id == k)) {
+    if let Some(k) = kinds
+        .iter()
+        .find(|k| !matches!(k.as_str(), "rotationX" | "rotationY" | "skewAxis" | "trackingType") && !build::TEXT_ANIMATOR_KINDS.iter().any(|(id, _)| id == k))
+    {
         return Err(bad(C, format!("unknown animator property {k}")));
     }
     let layer = s.project.comp(cid).and_then(|c| c.layer(lid)).cloned().ok_or_else(|| bad(C, "no layer"))?;

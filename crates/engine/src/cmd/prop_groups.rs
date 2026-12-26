@@ -54,7 +54,16 @@ fn set_enabled(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn remove(s: &mut Session, p: &Value) -> Result<Value> {
-    let (cid, lid, uid) = group_ref(s, p, "prop.removeGroup", true)?;
+    const CMD: &str = "prop.removeGroup";
+    let (cid, lid) = layer_p(s, p, CMD)?;
+    // A text animator's own property is not a group, but it is removed the same way.
+    if let Some(uid) = p.get("prop").and_then(Value::as_u64)
+        && s.project.comp(cid).and_then(|c| c.layer(lid)).is_some_and(|l| is_animator_prop(l, uid))
+    {
+        delete_rows(s, cid, "Delete", &[(lid, uid, Deletion::Node)])?;
+        return Ok(Value::Null);
+    }
+    let (cid, lid, uid) = group_ref(s, p, CMD, true)?;
     remove_groups(s, cid, &[(lid, uid)], "Delete")?;
     Ok(Value::Null)
 }
@@ -121,6 +130,14 @@ impl Deletion {
         }
         Ok(())
     }
+}
+
+/// A property a text animator animates, such as its Position: added to it, so it can be removed.
+fn is_animator_prop(layer: &Layer, uid: Uid) -> bool {
+    layer.props.node_chain(uid).is_some_and(|c| match c.as_slice() {
+        [.., anim, props, prop] => anim.match_id() == "animator" && props.match_id() == "properties" && prop.as_group().is_none(),
+        _ => false,
+    })
 }
 
 fn has_node(layer: &Layer, uid: Uid) -> bool {

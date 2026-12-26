@@ -970,7 +970,11 @@ fn select_prop(s: &mut Session, p: &Value) -> Result<Value> {
         s.state.selected_keys.clear();
     }
     if !s.state.selected_layers.contains(&lid) {
-        s.state.selected_layers = vec![lid];
+        // Added to a selection, the property's layer joins the selected ones (as in AE).
+        if !add {
+            s.state.selected_layers.clear();
+        }
+        s.state.selected_layers.push(lid);
     }
     s.state.selected_props.push((lid, uid));
     // Selecting a mask (or its Mask Path, or a shape's Path) selects all its points, so the

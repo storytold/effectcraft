@@ -456,7 +456,8 @@ var system = { callSystem: function () { throw __err("scripts can't run system c
 var __attr = {
   get: function (t, k, r) {
     if (typeof k !== "string" || k in t || k.charAt(0) === "_" || k === "toJSON" || k === "then") return Reflect.get(t, k, r);
-    var c = t.property(k);
+    // `r`, not `t`: the child keeps the callable layer, so its `parentProperty` can be called too.
+    var c = r.property(k);
     return c === null ? undefined : c;
   },
 };
@@ -496,17 +497,14 @@ function KeyframeEase(speed, influence) {
 
 function Shape() {
   if (!(this instanceof Shape)) return new Shape();
-  this.vertices = [];
-  this.inTangents = [];
-  this.outTangents = [];
+  for (const k of ["vertices", "inTangents", "outTangents"]) __shapeList(this, k);
   this.closed = true;
-  this.featherSegLocs = [];
-  this.featherRelSegLocs = [];
-  this.featherRadii = [];
-  this.featherInterps = [];
-  this.featherTensions = [];
-  this.featherTypes = [];
-  this.featherRelCornerAngles = [];
+  for (const k of ["featherSegLocs", "featherRelSegLocs", "featherRadii", "featherInterps", "featherTensions", "featherTypes", "featherRelCornerAngles"]) __shapeList(this, k);
+}
+// A shape's lists are copied in and out, so two shapes never share points (scripts reuse one array for many keys).
+function __shapeList(shape, k) {
+  var list = [], copy = function (v) { return v instanceof Array ? v.map(function (e) { return e instanceof Array ? e.slice() : e; }) : v; };
+  Object.defineProperty(shape, k, { enumerable: true, configurable: true, get: function () { return copy(list); }, set: function (v) { list = copy(v); } });
 }
 
 function MarkerValue(comment, chapter, url, frameTarget, cuePointName, params) {
@@ -805,10 +803,37 @@ function PropertyGroup(layer, uid) {
 PropertyGroup.prototype = Object.create(PropertyBase.prototype);
 PropertyGroup.prototype.constructor = PropertyGroup;
 Object.defineProperty(PropertyGroup.prototype, "numProperties", { get: function () { return this.__info().numProperties; } });
+// An effect's Compositing Options. EffectCraft has no per-effect masks or opacity, so scripts read
+// what is true of every effect (no masks, 100 %) and get an error when they ask for more.
+function __effectOptions(fx) {
+  function leaf(name, matchName, more) {
+    return Object.assign({ name: name, matchName: matchName, numProperties: 0, property: function () { return null; } }, more);
+  }
+  var masks = leaf("Masks", "ADBE Effect Mask Parade", { addProperty: function () { throw __err("masks on a single effect are not supported"); } });
+  var opacity = leaf("Effect Opacity", "ADBE Effect Mask Opacity", {
+    value: 100, numKeys: 0, expression: "",
+    setValue: function (v) { if (Number(v) !== 100) throw __err("Effect Opacity other than 100 is not supported"); }
+  });
+  var kids = [masks, opacity];
+  return leaf("Compositing Options", "ADBE Effect Built In Params", {
+    numProperties: 2, propertyGroup: function () { return fx; },
+    property: function (k) { return (typeof k === "number" ? kids[k - 1] : kids.find(function (c) { return c.name === k || c.matchName === k; })) || null; }
+  });
+}
+// A camera's or light's Opacity: After Effects keeps it hidden in Transform, always 100 %.
+function __hiddenOpacity(transform) {
+  return {
+    name: "Opacity", matchName: "ADBE Opacity", value: 100, numKeys: 0, selectedKeys: [], expression: "", expressionEnabled: false, canSetExpression: false,
+    isTimeVarying: false, propertyValueType: PropertyValueType.OneD, propertyType: PropertyType.PROPERTY, propertyDepth: 2, parentProperty: transform,
+    valueAtTime: function () { return 100; }, setValue: function () { throw __err("\"Opacity\" can not be set: it is hidden on this layer"); }
+  };
+}
 PropertyGroup.prototype.property = function (key) {
   if (key === undefined || key === null) throw __err("property(): missing name or index");
   var k = typeof key === "number" ? key : String(key);
-  return __propOf(this.__layer, __get("child", { comp: this.__layer.__comp, layer: this.__layer.__id, uid: this.__uid, key: k }));
+  if ((k === "ADBE Effect Built In Params" || k === "Compositing Options") && this.isEffect) return __effectOptions(this);
+  var p = __propOf(this.__layer, __get("child", { comp: this.__layer.__comp, layer: this.__layer.__id, uid: this.__uid, key: k }));
+  return p === null && /^(ADBE )?opacity$/i.test(k) && this.matchName === "ADBE Transform Group" ? __hiddenOpacity(this) : p;
 };
 PropertyGroup.prototype.canAddProperty = function (name) {
   var r = __get("resolveAdd", { comp: this.__layer.__comp, layer: this.__layer.__id, uid: this.__uid, name: String(name) });
@@ -816,6 +841,8 @@ PropertyGroup.prototype.canAddProperty = function (name) {
 };
 PropertyGroup.prototype.addProperty = function (name) {
   var L = this.__layer;
+  // Skew Axis comes with Skew; scripts written for After Effects add both.
+  if (name === "ADBE Text Skew Axis" && this.property("ADBE Text Skew")) return this.property(name);
   var r = __get("resolveAdd", { comp: L.__comp, layer: L.__id, uid: this.__uid, name: String(name) });
   if (r.error) throw __err(r.error);
   var uid;
@@ -825,6 +852,13 @@ PropertyGroup.prototype.addProperty = function (name) {
     var p = { comp: L.__comp, layer: L.__id, kind: r.shape };
     if (r.group !== null && r.group !== undefined) p.group = r.group;
     uid = __call("layer.addShapeItem", p).uid;
+    if (r.shape === "repeater") {
+      // Added by a script it is one copy in place; three copies side by side is what the menu adds.
+      var rep = __propOf(L, __get("node", { comp: L.__comp, layer: L.__id, uid: uid }));
+      rep.property("ADBE Vector Repeater Copies").setValue(1);
+      rep.property("ADBE Vector Repeater Transform").property("ADBE Vector Repeater Position").setValue([0, 0]);
+      return rep;
+    }
   } else if (r.kind === "existing") {
     uid = r.uid;
   } else if (r.kind === "dash") {
@@ -923,6 +957,16 @@ Property.prototype.property = function () { return null; };
   def("separationLeader", function () { return this.isSeparationFollower ? this.parentProperty.property("ADBE Position") : null; });
   def("selectedKeys", function () { return this.__keys("selected"); });
   def("isDropdownEffect", function () { return false; });
+  // An Essential Property's original: a property inside the precomp, or the layer of a Media Replacement.
+  def("essentialPropertySource", function () {
+    var s = __get("essentialSource", { comp: this.__layer.__comp, layer: this.__layer.__id, uid: this.__uid });
+    return s ? (s.prop ? __propOf(__layer(s.comp, s.layer), s.prop) : __layer(s.comp, s.layer)) : null;
+  });
+  // A Dropdown Menu Control's menu items; returns the property, as in After Effects.
+  P.setPropertyParameters = function (items) {
+    __call("effect.editDropdown", this.__ref({ items: Array.prototype.map.call(items, String) }));
+    return this;
+  };
 
   // Essential Graphics: expose this property in `comp` (its own composition).
   P.canAddToMotionGraphicsTemplate = function (comp) {
@@ -972,7 +1016,7 @@ Property.prototype.property = function () { return null; };
       if (info.hidden) throw __err("\"" + info.name + "\" can not be set");
       return __str(v);
     }
-    if (info.type === "enum") return __num(v) - 1;
+    if (info.type === "enum") return __num(v) - (info.fromZero ? 0 : 1);
     if (info.type === "bool") return typeof v === "boolean" ? v : __num(v) !== 0;
     if (info.type === "color") {
       if (!(v instanceof Array) || v.length < 3) throw __err("value must be an array of 3 or 4 numbers");
@@ -981,16 +1025,19 @@ Property.prototype.property = function () { return null; };
     if (info.dims > 1) {
       if (!(v instanceof Array)) throw __err("value must be an array of " + info.dims + " numbers");
       // After Effects rejects an array of the wrong length instead of truncating or broadcasting it
-      // (#1936). Two values for a 3-D property stay legal, as they are in After Effects: z is 0.
+      // (#1936). Two values for a 3-D property stay legal, as they are in After Effects: z is 0, for Scale 100.
       if (v.length !== info.dims && !(info.dims === 3 && v.length === 2)) throw __err("Array is not of the correct dimension");
       var o = [];
-      for (var d = 0; d < info.dims; d++) o.push(d < v.length ? __num(v[d]) : 0);
+      for (var d = 0; d < info.dims; d++) o.push(d < v.length ? __num(v[d]) : info.matchName === "ADBE Scale" ? 100 : 0);
       return o;
     }
+    // After Effects takes a one-number array for a one-number property.
+    if (v instanceof Array && v.length === 1) v = v[0];
     if (v instanceof Array) throw __err("value must be a number, not an array");
-    return __num(v);
+    return __num(v) * (info.scale || 1);
   };
   P.__fromEngine = function (v, info) {
+    if (info.scale) return v / info.scale;
     if (info.valueType === "TEXT_DOCUMENT") return TextDocument.__from(v);
     if (info.valueType === "SHAPE") {
       var s = new Shape();
@@ -1008,16 +1055,23 @@ Property.prototype.property = function () { return null; };
     var v = __get("value", { comp: this.__layer.__comp, layer: this.__layer.__id, uid: this.__uid, time: __num(t, "time"), pre: !!preExpression });
     return this.__fromEngine(v, info);
   };
+  // A value or key on X or Y Rotation of a text animator turns the characters in 3D, as in After Effects; adding it does not.
+  P.__turn3D = function (info) {
+    if (/^ADBE Text Rotation [XY]$/.test(info.matchName)) __call("layer.enablePerChar3D", { comp: this.__layer.__comp, layer: this.__layer.__id });
+  };
   P.setValue = function (v) {
     var info = this.__info();
     if (info.numKeys > 0) throw __err("Can not use setValue on \"" + info.name + "\": it has keyframes (use setValueAtTime or setValueAtKey)");
-    if (info.hidden) throw __err("\"" + info.name + "\" can not be set");
+    // Path Direction has no control of its own (Reverse Path Direction flips it) but scripts set it, as in After Effects.
+    if (info.hidden && info.matchName !== "ADBE Vector Shape Direction") throw __err("\"" + info.name + "\" can not be set");
     __call("prop.set", this.__ref({ value: this.__toEngine(v, info) }));
+    this.__turn3D(info);
   };
   P.setValueAtTime = function (t, v) {
     var info = this.__info();
     t = __num(t, "time");
     __call("prop.addKey", this.__ref({ time: t, timeBase: "comp", snapToFrame: false, value: this.__toEngine(v, info, t) }));
+    this.__turn3D(info);
   };
   P.setValuesAtTimes = function (ts, vs) {
     if (!(ts instanceof Array) || !(vs instanceof Array) || ts.length !== vs.length) throw __err("setValuesAtTimes: times and values must be arrays of the same length");
@@ -1029,7 +1083,9 @@ Property.prototype.property = function () { return null; };
   };
   P.addKey = function (t) {
     t = __num(t, "time");
-    return __call("prop.addKey", this.__ref({ time: t, timeBase: "comp", snapToFrame: false })).index + 1;
+    var i = __call("prop.addKey", this.__ref({ time: t, timeBase: "comp", snapToFrame: false })).index + 1;
+    this.__turn3D(this.__info());
+    return i;
   };
   P.nearestKeyIndex = function (t) {
     var k = this.__keys("times"), best = 0, d = Infinity;
@@ -1074,12 +1130,13 @@ Property.prototype.property = function () { return null; };
     if (!__interpKey[inType] || !__interpKey[outType]) throw __err("Bad KeyframeInterpolationType");
     this.__keyCmd(i, "keys.interpolation", { "in": __interpKey[inType], out: __interpKey[outType] });
   };
-  P.keyInTemporalEase = function (i) { return this.__key(i).inEase.map(function (e) { return new KeyframeEase(e.speed, e.influence); }); };
-  P.keyOutTemporalEase = function (i) { return this.__key(i).outEase.map(function (e) { return new KeyframeEase(e.speed, e.influence); }); };
+  P.keyInTemporalEase = function (i) { var z = this.__info().scale || 1; return this.__key(i).inEase.map(function (e) { return new KeyframeEase(e.speed / z, e.influence); }); };
+  P.keyOutTemporalEase = function (i) { var z = this.__info().scale || 1; return this.__key(i).outEase.map(function (e) { return new KeyframeEase(e.speed / z, e.influence); }); };
   P.setTemporalEaseAtKey = function (i, inEase, outEase) {
     if (outEase === undefined) outEase = inEase;
     if (!(inEase instanceof Array) || !(outEase instanceof Array)) throw __err("setTemporalEaseAtKey: eases must be arrays of KeyframeEase");
-    function sp(a) { return a.map(function (e) { return __num(e.speed, "speed"); }); }
+    var z = this.__info().scale || 1;
+    function sp(a) { return a.map(function (e) { return __num(e.speed, "speed") * z; }); }
     function inf(a) {
       return a.map(function (e) {
         var x = __num(e.influence, "influence");
@@ -1142,9 +1199,32 @@ MarkerProperty.prototype = {
   get numKeys() { return this.__list().length; },
   get value() { return null; },
   get canSetExpression() { return false; },
+  // It takes no expression; scripts that go through every property read these.
+  get expression() { return ""; },
+  set expression(v) { throw __err("Can not set an expression on \"Marker\""); },
+  get expressionEnabled() { return false; },
+  get expressionError() { return ""; },
   get canVaryOverTime() { return true; },
   get isTimeVarying() { return this.numKeys > 0; },
   get parentProperty() { return this.__layerRef || null; },
+  // Markers are hold keys with no easing: what After Effects reports, so key-copying scripts can read them;
+  // setting the interpolation of a marker changes nothing.
+  keyInInterpolationType: function (i) { this.__at(i); return KeyframeInterpolationType.HOLD; },
+  keyOutInterpolationType: function (i) { this.__at(i); return KeyframeInterpolationType.HOLD; },
+  keyInTemporalEase: function (i) { this.__at(i); return [new KeyframeEase(0, 16.666667)]; },
+  keyOutTemporalEase: function (i) { this.__at(i); return [new KeyframeEase(0, 16.666667)]; },
+  keyTemporalContinuous: function (i) { this.__at(i); return false; },
+  keyTemporalAutoBezier: function (i) { this.__at(i); return false; },
+  keyRoving: function (i) { this.__at(i); return false; },
+  setInterpolationTypeAtKey: function (i) { this.__at(i); },
+  setTemporalEaseAtKey: function (i) { this.__at(i); },
+  setTemporalContinuousAtKey: function (i) { this.__at(i); },
+  setTemporalAutoBezierAtKey: function (i) { this.__at(i); },
+  setRovingAtKey: function (i) { this.__at(i); },
+  // shortcut: EffectCraft markers have no selection, so none is selected; keep one per marker if scripts need it.
+  get selectedKeys() { return []; },
+  keySelected: function (i) { this.__at(i); return false; },
+  setSelectedAtKey: function (i) { this.__at(i); },
   __at: function (i) {
     var l = this.__list();
     if (i < 1 || i > l.length) throw __err("marker index " + i + " is out of range 1.." + l.length);
@@ -1160,6 +1240,14 @@ MarkerProperty.prototype = {
     v.protectedRegion = m.protectedRegion;
     v.__params = m.params || [];
     return v;
+  },
+  // The marker at or before `t` (markers hold); before the first one, the first; with none, an empty marker.
+  valueAtTime: function (t) {
+    t = __num(t, "time");
+    var l = this.__list(), at = 0;
+    if (!l.length) return new MarkerValue("");
+    for (var i = 0; i < l.length; i++) if (l[i].time <= t + 1e-9) at = i;
+    return this.keyValue(at + 1);
   },
   nearestKeyIndex: function (t) {
     var l = this.__list(), best = 0, d = Infinity;
@@ -1338,13 +1426,30 @@ Layer.prototype = {
   applyPreset: function (f) { __call("anim.applyPreset", this.__p({ path: __str(f) })); },
 };
 
+// In After Effects a null layer has a solid source item; EffectCraft's nulls have none, so scripts get a
+// stand-in that keeps its name. shortcut: not listed in app.project.items; make nulls real items if scripts need that.
+var __nullSources = {};
+function __nullSource(comp, id, layerName) {
+  var key = comp + ":" + id;
+  if (!__nullSources[key]) {
+    var c = __item(comp);
+    __nullSources[key] = { name: layerName, typeName: "Footage", comment: "", label: 1, selected: false,
+      width: c.width, height: c.height, pixelAspect: c.pixelAspect, duration: 0, frameRate: 0, hasVideo: true, hasAudio: false,
+      usedIn: [c], parentFolder: app.project.rootFolder, mainSource: { isStill: true, color: [1, 1, 1] }, remove: function () {} };
+  }
+  return __nullSources[key];
+}
+
 function AVLayer(comp, id) { return this.__init(comp, id, "AVLayer"); }
 AVLayer.prototype = Object.create(Layer.prototype);
 AVLayer.prototype.constructor = AVLayer;
 (function () {
   var P = AVLayer.prototype;
   function def(name, get, set) { Object.defineProperty(P, name, { get: get, set: set }); }
-  def("source", function () { return __item(this.__info().source); });
+  def("source", function () {
+    var i = this.__info();
+    return i.source == null && i.nullLayer ? __nullSource(this.__comp, this.__id, i.name) : __item(i.source);
+  });
   // After Effects exposes the most common Transform properties directly on AVLayer.
   // Return the original Property object, not its current value: scripts can keyframe it.
   ["anchorPoint", "position", "scale", "rotation", "opacity"].forEach(function (name) {
@@ -1444,6 +1549,8 @@ CameraLayer.prototype.constructor = CameraLayer;
 ["pointOfInterest", "position", "orientation", "xRotation", "yRotation", "zRotation"].forEach(function (name) {
   Object.defineProperty(CameraLayer.prototype, name, { get: function () { return this.transform[name]; } });
 });
+// After Effects' own pick whip writes the group without its s.
+Object.defineProperty(CameraLayer.prototype, "cameraOption", { get: function () { return this.cameraOptions; } });
 ["zoom", "depthOfField", "focusDistance", "aperture", "blurLevel"].forEach(function (name) {
   Object.defineProperty(CameraLayer.prototype, name, { get: function () { return this.cameraOptions[name]; } });
 });
@@ -1711,10 +1818,11 @@ CompItem.prototype.constructor = CompItem;
   def("motionBlurAdaptiveSampleLimit", function () { return this.__info().motionBlurAdaptiveSampleLimit; }, function (v) { this.__settings({ adaptiveSampleLimit: Math.min(256, Math.max(16, Math.round(__num(v, "motionBlurAdaptiveSampleLimit")))) }); });
   def("preserveNestedFrameRate", function () { return this.__info().preserveNestedFrameRate; }, function (v) { this.__settings({ preserveFrameRate: !!v }); });
   def("preserveNestedResolution", function () { return this.__info().preserveNestedResolution; }, function (v) { this.__settings({ preserveResolution: !!v }); });
+  // "ADBE Advanced 3d" is After Effects' name for Classic 3D (docs/aep-format.md); "ADBE Calder" is Advanced 3D.
   def("renderer", function () { return this.__info().renderer; }, function (v) {
-    this.__settings({ renderer: String(v).toLowerCase().indexOf("advanced") >= 0 ? "advanced3D" : "classic3D" });
+    this.__settings({ renderer: String(v) === "ADBE Calder" ? "advanced3D" : "classic3D" });
   });
-  def("renderers", function () { return ["ADBE Classic 3D", "ADBE Advanced 3d"]; });
+  def("renderers", function () { return ["ADBE Advanced 3d", "ADBE Calder"]; });
   def("markerProperty", function () { return new MarkerProperty(this.__id, null); });
   def("hasVideo", function () { return true; });
   P.layer = function (a, b) {
@@ -1824,6 +1932,14 @@ FootageSource.prototype = {
   },
   toString: function () { return this.__info().kind === "solid" ? "[object SolidSource]" : "[object FileSource]"; },
 };
+// After Effects' source classes: `source instanceof SolidSource` tells a solid from a file.
+function FileSource() {}
+function SolidSource() {}
+function PlaceholderSource() {}
+[[FileSource, function (k) { return k !== "solid" && k !== "placeholder"; }], [SolidSource, function (k) { return k === "solid"; }],
+  [PlaceholderSource, function (k) { return k === "placeholder"; }]].forEach(function (c) {
+  Object.defineProperty(c[0], Symbol.hasInstance, { value: function (o) { return o instanceof FootageSource && c[1](o.__info().kind); } });
+});
 Object.defineProperty(FootageItem.prototype, "mainSource", {
   get: function () {
     if (!this.__mainSource) Object.defineProperty(this, "__mainSource", { value: new FootageSource(this) });
@@ -2187,3 +2303,19 @@ function __result(v) {
     return JSON.stringify(String(v));
   }
 }
+
+// `Object.prototype.toString` names the class, as in After Effects (`[object CompItem]`, `[object File]`):
+// scripts test types that way.
+(function () {
+  var classes = { File: File, Folder: Folder, Socket: Socket, KeyframeEase: KeyframeEase, Shape: Shape, MarkerValue: MarkerValue,
+    TextDocument: TextDocument, PropertyGroup: PropertyGroup, MaskPropertyGroup: MaskPropertyGroup, Property: Property,
+    AVLayer: AVLayer, TextLayer: TextLayer, ShapeLayer: ShapeLayer, CameraLayer: CameraLayer, LightLayer: LightLayer,
+    LayerCollection: LayerCollection, ItemCollection: ItemCollection, CompItem: CompItem, FootageItem: FootageItem,
+    FileSource: FileSource, SolidSource: SolidSource, PlaceholderSource: PlaceholderSource, FolderItem: FolderItem,
+    OutputModule: OutputModule, RenderQueueItem: RenderQueueItem, RQItemCollection: RQItemCollection,
+    RenderQueue: RenderQueue, ImportOptions: ImportOptions, Project: Project, BridgeTalk: BridgeTalk };
+  for (var k in classes) Object.defineProperty(classes[k].prototype, Symbol.toStringTag, { value: k, configurable: true });
+  // A marker property is a Property in After Effects.
+  Object.defineProperty(MarkerProperty.prototype, Symbol.toStringTag, { value: "Property", configurable: true });
+  Object.defineProperty(app, Symbol.toStringTag, { value: "Application", configurable: true });
+})();

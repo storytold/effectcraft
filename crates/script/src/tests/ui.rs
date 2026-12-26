@@ -511,3 +511,78 @@ fn file_dialog_filters_name_their_extensions() {
     assert!(filter_any("Audio:*.mp3,All files:*.*") && filter_any("Any|*"));
     assert!(!filter_any("*.jsx") && !filter_any(""));
 }
+
+#[test]
+fn text_properties_come_in_after_effects_order() {
+    let mut s = session();
+    s.execute("comp.new", json!({"name": "Main", "width": 320, "height": 180, "duration": 2})).unwrap();
+    let o = run_code(
+        &mut s,
+        r#"
+var t = app.project.activeItem.layers.addText("hi").property("ADBE Text Properties");
+var names = [];
+for (var i = 1; i <= t.numProperties; i++) names.push(t.property(i).matchName);
+var an = t.property(4).addProperty("ADBE Text Animator");
+an.property(1).addProperty("ADBE Text Selector");
+var adv = an.property(1).property(1).property(7);
+adv.property("ADBE Text Selector Smoothness").setValue(0);
+names.push(adv.matchName);
+names.join(",")
+"#,
+        "t.jsx",
+    );
+    assert_eq!(
+        o.result,
+        json!("ADBE Text Document,ADBE Text Path Options,ADBE Text More Options,ADBE Text Animators,ADBE Text Range Advanced"),
+        "{:?}",
+        o.error
+    );
+}
+
+#[test]
+fn source_kinds_marker_keys_class_names_and_essential_properties() {
+    let mut s = session();
+    s.execute("comp.new", json!({"name": "C", "width": 100, "height": 100, "duration": 1, "frameRate": 24})).unwrap();
+    let o = run_code(
+        &mut s,
+        "var sol = app.project.activeItem.layers.addSolid([1, 0, 0], 'S', 10, 10, 1), fx = sol.property('ADBE Effect Parade').addProperty('ADBE Dropdown Control'); fx.property(1).setPropertyParameters(['A', 'B']); \
+         [sol.source.mainSource instanceof SolidSource, sol.source.mainSource instanceof FileSource, (fx.property(1).setValue(2), fx.property(1).value)].join('|')",
+        "t.jsx",
+    );
+    assert_eq!(o.result, json!("true|false|2"), "{:?}", o.error);
+    // Marker keys read like hold keys.
+    let o = run_code(
+        &mut s,
+        "var m = app.project.activeItem.markerProperty; m.setValueAtTime(1, new MarkerValue('m')); [m.keyInInterpolationType(1) === KeyframeInterpolationType.HOLD, m.keyOutTemporalEase(1).length].join('|')",
+        "t.jsx",
+    );
+    assert_eq!(o.result, json!("true|1"), "{:?}", o.error);
+    // Class names through Object.prototype.toString (callable layers and properties too).
+    let o = run_code(
+        &mut s,
+        "var c = app.project.activeItem, L = c.layers.addNull(), t = function (v) { return Object.prototype.toString.call(v).slice(8, -1); }; \
+         [t(app), t(app.project), t(c), t(L), t(L.transform), t(L.transform.position), t(new File('a')), t(new Folder('a')), t(L.marker)].join('|')",
+        "t.jsx",
+    );
+    assert_eq!(o.result, json!("Application|Project|CompItem|AVLayer|PropertyGroup|Property|File|Folder|Property"), "{:?}", o.error);
+    // A precomp layer's Essential Properties: `essentialProperty` and "ADBE Layer Overrides" list the
+    // template's properties, which take values; a solid has the slot, empty.
+    let o = run_code(
+        &mut s,
+        "var inner = app.project.items.addComp('Inner', 100, 100, 1, 2, 25), sl = inner.layers.addSolid([1, 0, 0], 'S', 100, 100, 1); \
+         sl.transform.opacity.addToMotionGraphicsTemplateAs(inner, 'Op'); \
+         var outer = app.project.items.addComp('Outer', 100, 100, 1, 2, 25), L = outer.layers.add(inner), so = outer.layers.addSolid([0, 0, 1], 'B', 10, 10, 1); \
+         var g = L.essentialProperty, p = g.property(1); p.setValue(40); \
+         [g.matchName, g.numProperties, L.property('ADBE Layer Overrides').numProperties, p.name, p.value, so.essentialProperty.numProperties, \
+          p.essentialPropertySource.matchName, p.essentialPropertySource.propertyGroup(2).name, so.transform.opacity.essentialPropertySource].join('|')",
+        "t.jsx",
+    );
+    assert_eq!(o.result, json!("ADBE Layer Overrides|1|1|Op|40|0|ADBE Opacity|S|"), "{:?}", o.error);
+    // A null layer's source keeps a name, like the solid After Effects gives it.
+    let o = run_code(
+        &mut s,
+        "var n = app.project.activeItem.layers.addNull(); n.source.name = 'Ctrl'; [n.source.name, n.source.typeName, n.source.usedIn[0] === app.project.activeItem].join('|')",
+        "t.jsx",
+    );
+    assert_eq!(o.result, json!("Ctrl|Footage|true"), "{:?}", o.error);
+}
