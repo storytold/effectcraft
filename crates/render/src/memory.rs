@@ -107,6 +107,18 @@ pub fn preview_overage(budget: usize) -> usize {
 /// [`tick`]'s units (microseconds).
 const PROCESS_READ_EVERY: u64 = 250_000;
 
+/// What the system has left, as the accountant watches it ([`Accountant::set_system_room`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SystemRoom {
+    /// The memory the system can hand out now without swapping, in bytes.
+    pub available: u64,
+    /// How much of it the caches leave alone.
+    pub keep: u64,
+    /// What the caches may hold together however little is available (without any, a preview
+    /// would render every frame again).
+    pub floor: u64,
+}
+
 /// The process's memory as the accountant watches it ([`Accountant::set_process_memory`]).
 struct ProcessWatch {
     /// Reads the memory the process uses now, in bytes (`None`: unknown).
@@ -117,11 +129,16 @@ struct ProcessWatch {
     purge_at: u64,
     /// …and above this also the protected items go ([`Candidate::protected`]).
     hard_at: u64,
+    /// Reads what the system has left (`None`: not watched, [`Accountant::set_system_room`]).
+    room: Option<fn() -> Option<SystemRoom>>,
     /// When it was last read ([`tick`]'s units).
     read_at: Option<u64>,
-    /// What the caches freed for it since it was last under its purge limit: freed memory often
-    /// stays in the reading (the allocator keeps it), so it counts as freed; the caches give way
-    /// again only for memory that grew beyond that, and are never emptied for one reading.
+    /// The last reading, and what the caches held once they had given way for it.
+    last: Option<(u64, u64)>,
+    /// What the caches freed for it that the reading doesn't show yet: freed memory often stays
+    /// in it (the allocator keeps it), so it counts as freed; the caches give way again only for
+    /// memory that grew beyond that, and are never emptied for one reading. Forgotten once the
+    /// process is under the trim lines of its limits.
     credited: u64,
 }
 
@@ -202,7 +219,7 @@ impl Accountant {
             balancing: Mutex::new(None),
             requested: AtomicBool::new(false),
             clock,
-            process: Mutex::new(ProcessWatch { read: None, purge_at: u64::MAX, hard_at: u64::MAX, read_at: None, credited: 0 }),
+            process: Mutex::new(ProcessWatch { read: None, purge_at: u64::MAX, hard_at: u64::MAX, room: None, read_at: None, last: None, credited: 0 }),
         }
     }
 
@@ -219,10 +236,24 @@ impl Accountant {
         self.balance();
     }
 
+    /// Also hold the caches to what the system has left: the limits of
+    /// [`Accountant::set_process_memory`] come from the installed RAM, and other programs may have
+    /// taken more of it than was reserved. `room` is read together with the process's memory
+    /// (`process`, watched from now on even without limits of its own). Once less than
+    /// [`SystemRoom::keep`] is available the caches give way, down to [`SystemRoom::floor`], and
+    /// below half of `keep` also the frames a playing preview shows next. `None` stops it.
+    pub fn set_system_room(&self, process: fn() -> Option<u64>, room: Option<fn() -> Option<SystemRoom>>) {
+        let mut p = self.process.lock().unwrap_or_else(PoisonError::into_inner);
+        if room.is_some() {
+            p.read = Some(process);
+        }
+        p.room = room;
+    }
+
     /// What a balance at `now` must free beyond the budget for the process's memory, and whether
-    /// it is past the hard limit (a reading at most every [`PROCESS_READ_EVERY`]). What the caches
-    /// already freed for it counts as freed ([`ProcessWatch::credited`]).
-    fn process_excess(&self, now: u64) -> (u64, bool) {
+    /// it is past the hard limit (a reading at most every [`PROCESS_READ_EVERY`]); the caches hold
+    /// `total`. What the caches already freed for it counts as freed ([`ProcessWatch::credited`]).
+    fn process_excess(&self, now: u64, total: usize) -> (u64, bool) {
         let mut p = self.process.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(read) = p.read else { return (0, false) };
         if p.read_at.is_some_and(|at| now.saturating_sub(at) < PROCESS_READ_EVERY) {
@@ -230,20 +261,42 @@ impl Accountant {
         }
         p.read_at = Some(now);
         let Some(used) = read() else { return (0, false) };
-        if used <= p.purge_at {
-            p.credited = 0;
-            return (0, false);
+        let total = u64::try_from(total).unwrap_or(u64::MAX);
+        if let Some((used_then, total_then)) = p.last.replace((used, total)) {
+            // (the reading fell, or didn't rise with what the caches took in since: that much of
+            // what they freed was handed back or used again, and no longer hides in the reading)
+            let settled = used_then.saturating_add(total).saturating_sub(used.saturating_add(total_then));
+            p.credited = p.credited.saturating_sub(settled);
         }
-        let used = used.saturating_sub(p.credited);
-        // (down to the trim line under the purge limit, as for the budget)
-        let line = (p.purge_at as f64 * TRIM_TO) as u64;
-        (used.saturating_sub(line), used > p.hard_at)
+        let real = used.saturating_sub(p.credited);
+        // (down to the trim line under the limit, as for the budget)
+        let line = |limit: u64| (limit as f64 * TRIM_TO) as u64;
+        let over = |limit: u64| if used > limit { real.saturating_sub(line(limit)) } else { 0 };
+        let mut excess = over(p.purge_at);
+        let mut hard = used > p.purge_at && real > p.hard_at;
+        let mut calm = used <= line(p.purge_at);
+        if let Some(r) = p.room.and_then(|room| room()) {
+            // (the most the process may use and still leave `keep` available)
+            let reach = used.saturating_add(r.available);
+            let limit = reach.saturating_sub(r.keep);
+            excess = excess.max(over(limit).min(total.saturating_sub(r.floor)));
+            hard |= used > limit && real > reach.saturating_sub(r.keep / 2);
+            calm &= used <= line(limit);
+        }
+        if calm {
+            p.credited = 0;
+        }
+        (excess, hard)
     }
 
     /// The caches freed `bytes` for the process's memory.
     fn credit(&self, bytes: usize) {
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
         let mut p = self.process.lock().unwrap_or_else(PoisonError::into_inner);
-        p.credited = p.credited.saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
+        p.credited = p.credited.saturating_add(bytes);
+        if let Some((_, total)) = &mut p.last {
+            *total = total.saturating_sub(bytes);
+        }
     }
 
     /// The process's accountant.
@@ -381,7 +434,8 @@ impl Accountant {
     /// One pass of [`Accountant::balance`] with the budget in force now.
     ///
     /// Over the budget the caches are freed down to [`TRIM_TO`] of it; with the process's memory
-    /// over its purge limit ([`Accountant::set_process_memory`]) also by what that is over.
+    /// over its purge limit ([`Accountant::set_process_memory`]) or the system short of memory
+    /// ([`Accountant::set_system_room`]) also by what that is over.
     /// Protected items ([`Candidate::protected`]) go last, and only while the caches are more than
     /// [`preview_overage`] over the target (or the process is past its hard limit).
     fn balance_once(&self) {
@@ -391,9 +445,9 @@ impl Accountant {
         }
         self.grown.store(0, Ordering::Relaxed);
         let now = (self.clock)();
-        let (excess, hard) = self.process_excess(now);
         let holders = self.alive();
         let mut total: usize = holders.iter().map(|(h, _)| h.bytes()).fold(0, usize::saturating_add);
+        let (excess, hard) = self.process_excess(now, total);
         let excess = usize::try_from(excess).unwrap_or(usize::MAX);
         if total <= budget && excess == 0 {
             return;
@@ -915,6 +969,52 @@ mod tests {
         acc.balance();
         // (250 over the trim line, with nothing counted as freed: the 200 held go)
         assert_eq!(frames.held(), 0, "counted afresh");
+    }
+
+    static ROOM_AVAILABLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    fn room_now() -> Option<SystemRoom> {
+        Some(SystemRoom { available: ROOM_AVAILABLE.load(Ordering::SeqCst), keep: 300, floor: 200 })
+    }
+
+    /// Other programs may use more RAM than was reserved for them: the caches give way once the
+    /// system has too little left, though the process is far under its own limits. A system that
+    /// stays short because the freed memory isn't handed back yet doesn't drain them; one that is
+    /// short again after it was handed back does, down to what the caches may always hold.
+    #[test]
+    fn a_system_short_of_memory_trims_the_caches_under_the_process_limits() {
+        let _serial = PROCESS_SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let frames = Fake::new("frames", &[]);
+        for i in 0..100 {
+            frames.push(i * S, 10, 1_000);
+        }
+        let acc = Accountant::with_clock(10_000, process_clock);
+        let held = holder(&frames);
+        acc.register(&held);
+        let read = |used: u64, available: u64| {
+            PROCESS_NOW.store(used, Ordering::SeqCst);
+            ROOM_AVAILABLE.store(available, Ordering::SeqCst);
+            PROCESS_CLOCK.fetch_add(PROCESS_READ_EVERY, Ordering::SeqCst);
+            acc.balance();
+            frames.held()
+        };
+        acc.set_system_room(process_now, Some(room_now));
+        acc.set_process_memory(process_now, 20_000, 30_000);
+        assert_eq!(read(1_500, 5_000), 1_000, "room left: nothing goes");
+        let kept = read(1_500, 100);
+        assert!(kept <= 800, "at least the 200 missing are freed: {kept}");
+        assert!(kept > 200, "but not all the caches may give: {kept}");
+        for _ in 0..40 {
+            assert_eq!(read(1_500, 100), kept, "the same reading doesn't drain the caches");
+        }
+        // Handed back, and another program took it: the system is as short as before.
+        let used = 1_500 - (1_000 - kept) as u64;
+        let less = read(used, 100);
+        assert!(less < kept, "short again: the caches give way again: {less}");
+        for _ in 0..40 {
+            let used = PROCESS_NOW.load(Ordering::SeqCst) - 10;
+            assert!(read(used, 0) >= 200, "the floor stays");
+        }
+        assert_eq!(frames.held(), 200, "and no more than it while the system stays short");
     }
 
     /// #3301: frames a playing preview shows next (protected) keep the caches over the budget by

@@ -1647,6 +1647,9 @@ fn open_recent_increment_and_revert() {
 #[test]
 fn memory_tick_never_waits_for_the_system() {
     let mut s = Session::default();
+    // (the accountant is the process's: with this on, a busy machine would trim the caches of
+    // tests running beside this one)
+    s.prefs.memory.reduce_cache_when_low = false;
     let reading = crate::sysinfo::SysMemory { total: 8 << 30, available: 6 << 30 };
     let (release, held) = std::sync::mpsc::channel::<()>();
     s.memory_watch.poll_with("ec-test", move || {
