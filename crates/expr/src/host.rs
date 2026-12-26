@@ -294,7 +294,7 @@ fn node_resp(path: String, n: &Node, index: usize) -> Resp {
 }
 
 /// A top-level slot the layer has no node for, as group data: `@marker` (the markers, built by the
-/// prelude) or `@absent` (an empty group, as After Effects shows an unused slot).
+/// prelude) or `@absent8` (an empty group, as After Effects shows an unused slot, here number 8).
 fn slot_resp(path: &str, s: &ae_order::AeSlot, index: usize) -> Resp {
     Resp::List(vec![
         Resp::Str(path.into()),
@@ -452,7 +452,7 @@ impl<'a> Resolver<'a> {
             return Some(match ae_order::ae_child(l, i)? {
                 AeChild::Node(n) => node_resp(format!("@{}", n.uid()), n, i),
                 AeChild::Marker => slot_resp("@marker", &ae_order::MARKER, 1),
-                AeChild::Absent(s) => slot_resp("@absent", s, i),
+                AeChild::Absent(s) => slot_resp(&format!("@absent{i}"), s, i),
             });
         }
         let g = if group.is_empty() { &l.props } else { l.props.group(group)? };
