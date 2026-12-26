@@ -252,3 +252,41 @@ fn only_a_move_past_the_sample_limit_gets_a_smear() {
     // 200 px: the 128 samples land over one and a half pixels apart
     assert!(!smear(400.0, 128, 16).is_empty(), "a move past the limit is smeared");
 }
+
+/// A 600 x 320 white solid in the middle of a 640 x 360 comp whose scale goes from 100 % to
+/// `to` over 5 frames, drawn on frame 2.5 under an Adaptive Sample Limit of 16, with `style` if
+/// any. Where `to` is -100 % the scale passes through zero in the middle of the shutter, and stays
+/// within 10 % of it: the layer never leaves `30 x 16` px around the centre on a flipped axis.
+fn flip(to: [f64; 2], style: Option<&str>) -> Image {
+    let (mut p, cid) = scene_with(1, &[], 16, 16);
+    let comp = p.comp_mut(cid).unwrap();
+    (comp.width, comp.height) = (640, 360);
+    let comp = comp.clone();
+    let mut l = solid(&mut p, &comp, [1.0, 1.0, 1.0], 600, 320);
+    l.switches.motion_blur = true;
+    l.props.prop_mut("transform/position").unwrap().value = Value::Vec3([320.0, 180.0, 0.0]);
+    let scale = |at: f64, [x, y]: [f64; 2]| Keyframe::new(frame(at), Value::Vec3([x, y, 100.0]));
+    l.props.prop_mut("transform/scale").unwrap().keys = vec![scale(0.0, [100.0, 100.0]), scale(5.0, to)];
+    if let Some(style) = style {
+        effectcraft_project::styles::add_style(&mut l, &mut build::Ids(&mut p.next_id), style, &comp.global_light, true).unwrap();
+    }
+    p.comp_mut(cid).unwrap().layers = vec![l].into();
+    render(&p, cid, frame(2.5))
+}
+
+#[test]
+fn a_flipping_layer_lights_nothing_far_from_itself() {
+    for style in [None, Some("dropShadow")] {
+        // the flip in X leaves the layer's full height at most; in X and Y it is small both ways
+        for (to, reach_x, reach_y) in [([-100.0, 100.0], 46.0, 180.0), ([-100.0, -100.0], 46.0, 32.0)] {
+            let img = flip(to, style);
+            assert!(img.get(322, 182)[3] > 0.1, "{style:?} {to:?}: the layer shows");
+            let far = (0..360)
+                .flat_map(|y| (0..640).map(move |x| (x, y)))
+                .filter(|&(x, y)| (f64::from(x) - 320.0).abs() > reach_x || (f64::from(y) - 180.0).abs() > reach_y)
+                .filter(|&(x, y)| img.get(i64::from(x), i64::from(y))[3] > 0.5 / 255.0)
+                .count();
+            assert_eq!(far, 0, "{style:?} {to:?}: {far} pixels lit far from the layer");
+        }
+    }
+}

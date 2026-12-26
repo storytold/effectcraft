@@ -155,6 +155,17 @@ impl<'a> WarpSource<'a> {
 /// times further without gaps, so three cover moves of millions of pixels between samples.
 pub const MAX_SMEAR_PREFILTERS: usize = 3;
 
+/// The move a smear spreads along.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SmearMove {
+    /// Where a point goes from one motion-blur sample to the next (output pixel → output pixel).
+    pub by: Mat3,
+    /// The longest move (pixels) measured on the layer: no pixel's box is longer. `by` moves
+    /// pixels away from the layer further than any of the layer itself (by twice their distance
+    /// from its centre where it mirrors, as a scale passing through zero does).
+    pub longest: f64,
+}
+
 /// The longest move `step` makes over the `[x0, y0, x1, y1]` rectangle of output pixels,
 /// measured at its corners and centre (exact for an affine `step`): a smear there reads up to half
 /// of it away from each pixel (a little more after its prefilters, see [`accumulate_smear`]).
@@ -184,11 +195,11 @@ pub fn smear_prefilters(longest: f64, max_taps: usize) -> usize {
 }
 
 /// One pass of [`accumulate_smear`]: each `dst` pixel adds the mean of `src` over the box of
-/// `frac` times the move `step` makes at the output pixel `at` from it, centred on its pixel
-/// `read` from it in `src` (the trapezoid rule, at most `max_taps` + 1 taps). Where that box is
-/// a pixel long or less, it adds the `src` pixel as it is. Only the `dst` pixels of `window`
+/// `frac` times the move `step` makes at the output pixel `at` from it (the move at most
+/// [`SmearMove::longest`]), centred on its pixel `read` from it in `src` (the trapezoid rule, at
+/// most `max_taps` + 1 taps). Where that box is a pixel long or less, it adds the `src` pixel as it is. Only the `dst` pixels of `window`
 /// (`[x0, y0, x1, y1]`, half-open, inside `dst`) are worked on.
-fn smear_pass(dst: &mut Image, src: &Image, read: (f64, f64), at: (f64, f64), step: &Mat3, (frac, max_taps): (f64, usize), window: [usize; 4]) {
+fn smear_pass(dst: &mut Image, src: &Image, read: (f64, f64), at: (f64, f64), step: &SmearMove, (frac, max_taps): (f64, usize), window: [usize; 4]) {
     let w = dst.width.max(1) as usize;
     let [x0, y0, x1, y1] = window;
     if x0 >= x1 || y0 >= y1 {
@@ -198,8 +209,10 @@ fn smear_pass(dst: &mut Image, src: &Image, read: (f64, f64), at: (f64, f64), st
         for (x, d) in row.iter_mut().enumerate().take(x1).skip(x0) {
             let (cx, cy) = (x as f64 + 0.5, y as f64 + 0.5);
             let (px, py) = (cx + at.0, cy + at.1);
-            let to = step.apply(vec2(px, py));
-            let (gx, gy) = ((to.x - px) * frac, (to.y - py) * frac);
+            let to = step.by.apply(vec2(px, py));
+            let whole = (to.x - px).hypot(to.y - py);
+            let part = if whole > step.longest { frac * step.longest / whole } else { frac };
+            let (gx, gy) = ((to.x - px) * part, (to.y - py) * part);
             let length = gx.hypot(gy);
             let (sx, sy) = (cx + read.0, cy + read.1);
             let v = if length > 1.0 && length.is_finite() {
@@ -225,11 +238,10 @@ fn smear_pass(dst: &mut Image, src: &Image, read: (f64, f64), at: (f64, f64), st
     });
 }
 
-/// `dst += src` spread along the move `step` (output pixel → output pixel: where a point goes
-/// from one motion-blur sample to the next), for samples that land over a pixel apart. `dst`'s
+/// `dst += src` spread along the move `step` (see [`SmearMove`]), for samples that land over a pixel apart. `dst`'s
 /// pixel (0, 0) is `src`'s pixel `origin`, so `src` can hold what lands around `dst` too. Each
 /// pixel takes the mean of `src` over the way it moves between two samples, a box of that length
-/// centred on it (the trapezoid rule over at most `max_taps` + 1 taps), so the samples leave no
+/// (at most [`SmearMove::longest`]) centred on it (the trapezoid rule over at most `max_taps` + 1 taps), so the samples leave no
 /// gaps between them. Where the move is longer than `max_taps` pixels the taps land over a pixel
 /// apart, so `src` is first spread over the way between two taps the same way (`prefilters` times, each `max_taps` times shorter; see [`smear_prefilters`], which the caller
 /// takes over the whole frame so that a part of it is drawn the same). Where a pixel moves a pixel
@@ -237,7 +249,7 @@ fn smear_pass(dst: &mut Image, src: &Image, read: (f64, f64), at: (f64, f64), st
 ///
 /// Only `window` (`[x0, y0, x1, y1]`, `src` pixels, half-open) is worked on, so it must hold every
 /// pixel the spread `src` is not blank on: what `src` holds, and the way it moves around that.
-pub fn accumulate_smear(dst: &mut Image, src: &Image, origin: (i64, i64), step: &Mat3, max_taps: usize, prefilters: usize, window: [u32; 4]) {
+pub fn accumulate_smear(dst: &mut Image, src: &Image, origin: (i64, i64), step: &SmearMove, max_taps: usize, prefilters: usize, window: [u32; 4]) {
     let max_taps = max_taps.max(1);
     let o = (origin.0 as f64, origin.1 as f64);
     // the window in the pixels of an image whose pixel (0, 0) is `src`'s pixel `from`
@@ -916,7 +928,7 @@ mod tests {
         let step = Mat3::translate(vec2(128.0, 0.0));
         let mut dst = Image::new(1000, 1);
         let prefilters = smear_prefilters(smear_longest(&step, [0.0, 0.0, 1000.0, 1.0]), 64);
-        accumulate_smear(&mut dst, &column(), (0, 0), &step, 64, prefilters, [0, 0, 1000, 1]);
+        accumulate_smear(&mut dst, &column(), (0, 0), &SmearMove { by: step, longest: f64::MAX }, 64, prefilters, [0, 0, 1000, 1]);
         let inner: Vec<f32> = (440..=560).map(|x| dst.get(x, 0)[3]).collect();
         let (lo, hi) = inner.iter().fold((f32::MAX, 0.0f32), |(lo, hi), &v| (lo.min(v), hi.max(v)));
         assert!(lo > 0.0 && hi < 1.5 * lo, "the streak is uneven: {lo} to {hi}");
@@ -931,9 +943,9 @@ mod tests {
             let step = Mat3::translate(vec2(d, 0.0));
             let prefilters = smear_prefilters(smear_longest(&step, [0.0, 0.0, 1000.0, 1.0]), 64);
             let mut whole = Image::new(1000, 1);
-            accumulate_smear(&mut whole, &column(), (0, 0), &step, 64, prefilters, [0, 0, 1000, 1]);
+            accumulate_smear(&mut whole, &column(), (0, 0), &SmearMove { by: step, longest: f64::MAX }, 64, prefilters, [0, 0, 1000, 1]);
             let mut part = Image::new(60, 1);
-            accumulate_smear(&mut part, &column(), (470, 0), &step, 64, prefilters, [0, 0, 1000, 1]);
+            accumulate_smear(&mut part, &column(), (470, 0), &SmearMove { by: step, longest: f64::MAX }, 64, prefilters, [0, 0, 1000, 1]);
             for x in 0..60 {
                 let (a, b) = (part.get(x, 0)[3], whole.get(x + 470, 0)[3]);
                 assert!((a - b).abs() < 1e-6, "move {d}, pixel {}: {a} in the part, {b} in the whole", x + 470);

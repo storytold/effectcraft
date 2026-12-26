@@ -1,6 +1,7 @@
 use rayon::iter::IntoParallelIterator;
 use std::cell::RefCell;
 
+use effectcraft_raster::SmearMove;
 use effectcraft_raster::warp::WarpSource;
 
 use super::frames::adaptive_samples;
@@ -1027,7 +1028,7 @@ pub struct SmearRun {
     /// How many sub-samples, following the run before.
     pub samples: usize,
     /// The move the run is spread along, `None` when it is drawn as it is.
-    pub step: Option<Mat3>,
+    pub step: Option<SmearMove>,
 }
 
 /// Where a placement's smeared runs are drawn ([`Renderer::smear_area`]): a `width` x `height`
@@ -1065,7 +1066,7 @@ impl Placement {
 /// How far (pixels) around each pixel of `bounds` the runs of `smear` read, and the prefilter
 /// passes the longest of their moves needs.
 pub(crate) fn smear_reach(smear: &[SmearRun], bounds: [f64; 4]) -> (f64, usize) {
-    let longest = smear.iter().filter_map(|r| r.step).map(|s| effectcraft_raster::smear_longest(&s, bounds)).fold(0.0, f64::max);
+    let longest = smear.iter().filter_map(|r| r.step).map(|s| effectcraft_raster::smear_longest(&s.by, bounds).min(s.longest)).fold(0.0, f64::max);
     let prefilters = effectcraft_raster::smear_prefilters(longest, MAX_SMEAR_TAPS);
     // half the move, half of each prefilter's, and the bilinear taps' pixel
     let boxes: f64 = (0..=prefilters).map(|k| (MAX_SMEAR_TAPS as f64).powi(-(k as i32))).sum();
@@ -1103,7 +1104,7 @@ fn accumulate_run(
     batch: &mut Batch,
     source: &mut WarpSource<'_>,
     matrices: &[Mat3],
-    smear: &(Mat3, SmearArea),
+    smear: &(SmearMove, SmearArea),
     sampling: effectcraft_raster::Sampling,
     weight: f32,
 ) {
@@ -1129,8 +1130,8 @@ fn accumulate_run(
 /// Nor is a move of up to `gap` pixels (at least one).
 /// Each sample needs a spread as long as the longer move along a path to its neighbours. A run
 /// takes up to [`SMEAR_BATCH`] samples in a row whose needs are all over that, at most
-/// [`SMEAR_SPREAD`] apart, and is spread along the move of its neediest sample, so a layer that
-/// speeds up leaves no gaps; samples that need no spread are drawn as they are. A run ends where
+/// [`SMEAR_SPREAD`] apart, and is spread along the move of its neediest sample, no pixel further
+/// than that sample's need ([`SmearMove::longest`]), so a layer that speeds up leaves no gaps; samples that need no spread are drawn as they are. A run ends where
 /// the path turns ([`SMEAR_TURN`]), so no sample is spread across its own path; a path that goes
 /// back along itself can stay in one run.
 fn smear_runs(matrices: &[Mat3], mid: impl Fn(usize) -> Mat3, (w, h): (f64, f64), gap: f64) -> Vec<SmearRun> {
@@ -1173,7 +1174,10 @@ fn smear_runs(matrices: &[Mat3], mid: impl Fn(usize) -> Mat3, (w, h): (f64, f64)
     let mut runs: Vec<SmearRun> = Vec::new();
     // the open run: its length, least and most need, and the pair of samples of the most
     let mut open: Option<(usize, f64, f64, usize)> = None;
-    let close = |(n, _, most, pair): (usize, f64, f64, usize)| SmearRun { samples: n, step: if most > 1.0 { step(pair) } else { None } };
+    let close = |(n, _, most, pair): (usize, f64, f64, usize)| SmearRun {
+        samples: n,
+        step: if most > 1.0 { step(pair).map(|by| SmearMove { by, longest: most }) } else { None },
+    };
     for i in 0..matrices.len() {
         let (d, pair) = need(i);
         if let Some((n, least, most, p)) = open {
@@ -1209,7 +1213,7 @@ pub struct StackStep {
     pub samples: usize,
     /// The move the sub-samples are spread along and where they are drawn for that; `None` for
     /// one sub-sample drawn as it is.
-    pub smear: Option<(Mat3, SmearArea)>,
+    pub smear: Option<(SmearMove, SmearArea)>,
 }
 
 /// `buf` as it lands at `step`, composited onto `target`.

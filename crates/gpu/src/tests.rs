@@ -763,6 +763,51 @@ fn a_smear_of_a_small_layer_is_the_same_as_the_cpu() {
     }
 }
 
+/// A scale passing through zero mirrors the move from one sample to the next, which grows with
+/// the distance from the layer's centre; no pixel is spread further than the layer itself moves.
+#[test]
+fn a_flipping_layer_lights_nothing_far_from_itself_like_the_cpu() {
+    let Some(g) = gpu() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    for style in [None, Some("dropShadow")] {
+        // the flip in X leaves the layer's full height at most; in X and Y it is small both ways
+        for (to, reach_x, reach_y) in [([-100.0, 100.0], 46.0, 180.0), ([-100.0, -100.0], 46.0, 32.0)] {
+            // 600 x 320 px, flipping over 5 frames, drawn on frame 2.5 under a limit of 16: the
+            // scale stays within 10 % of zero on a flipped axis in the shutter
+            let mut s = Scene::new(BitDepth::Bpc32);
+            let comp = s.p.comp_mut(s.cid).unwrap();
+            (comp.width, comp.height, comp.frame_rate) = (640, 360, FrameRate::FPS_24);
+            (comp.enable_motion_blur, comp.motion_blur_adaptive_limit) = (true, 16);
+            s.comp = comp.clone();
+            let mut l = s.solid([1.0, 1.0, 1.0], 600, 320);
+            l.switches.motion_blur = true;
+            set(&mut l, "transform/position", v3(320.0, 180.0));
+            let frame = |n: f64| Tick::from_seconds_f64(n / 24.0);
+            let scale = |at: f64, [x, y]: [f64; 2]| Keyframe::new(frame(at), Value::Vec3([x, y, 100.0]));
+            l.props.prop_mut("transform/scale").unwrap().keys = vec![scale(0.0, [100.0, 100.0]), scale(5.0, to)];
+            if let Some(style) = style {
+                let light = s.comp.global_light.clone();
+                effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut s.p.next_id), style, &light, true).unwrap();
+            }
+            s.push(l);
+            let cpu = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Cpu, ..opts() }).comp_frame_cpu(s.cid, frame(2.5));
+            let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+            r.accel = Some(g);
+            let img = g.render(&r, s.cid, frame(2.5)).expect("the GPU renders the frame");
+            assert!(img.get(322, 182)[3] > 0.1, "{style:?} {to:?}: the layer shows");
+            let far = (0..360)
+                .flat_map(|y| (0..640).map(move |x| (x, y)))
+                .filter(|&(x, y)| (f64::from(x) - 320.0).abs() > reach_x || (f64::from(y) - 180.0).abs() > reach_y)
+                .filter(|&(x, y)| img.get(i64::from(x), i64::from(y))[3] > 0.5 / 255.0)
+                .count();
+            assert_eq!(far, 0, "{style:?} {to:?}: {far} pixels lit far from the layer");
+            check(&format!("a flip, {style:?} {to:?}"), Some(diff(&cpu, &img, tolerance(BitDepth::Bpc32))), 0.0);
+        }
+    }
+}
+
 /// A smear is drawn on a canvas wider than the frame. A device that holds the frame but not that
 /// canvas declines it (the CPU draws it) instead of asking for the texture.
 #[test]

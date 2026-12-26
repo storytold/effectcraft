@@ -84,9 +84,9 @@ fn store_warp(p: vec2<i32>, v: vec4<f32>) {
 }
 
 // One pass of raster::accumulate_smear (smear_pass): each pixel takes the mean of `src` over a box
-// of `frac` times the move `step` makes at the output pixel `at` from it (trapezoid rule, at most
-// the most pieces), centred `read` from it, plus `aux` when u[0].x is 1.
-// u[0].x = add aux; f[0..3] = step rows; f[3] = (most pieces, frac, read x, read y); f[4].xy = at
+// of `frac` times the move `step` makes at the output pixel `at` from it, that move at most
+// `longest` (trapezoid rule, at most the most pieces), centred `read` from it, plus `aux` when u[0].x is 1.
+// u[0].x = add aux; f[0..3] = step rows; f[3] = (most pieces, frac, read x, read y); f[4] = (at x, at y, longest, _)
 @compute @workgroup_size(16, 16)
 fn smear(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = out_dims();
@@ -102,7 +102,12 @@ fn smear(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (q.z != 1.0 && q.z != 0.0) {
         to = q.xy / q.z;
     }
-    let g = (to - at) * P.f[3].y;
+    var g = to - at;
+    let whole = length(g);
+    if (whole > P.f[4].z) {
+        g *= P.f[4].z / whole;
+    }
+    g *= P.f[3].y;
     let len = length(g);
     let s = c + P.f[3].zw;
     var v = sample_bilinear_clamped(src, s.x, s.y);

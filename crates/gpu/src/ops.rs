@@ -4,7 +4,7 @@
 use effectcraft_color::{BlendMode, Conversion};
 use effectcraft_geom::{Mat3, Rect};
 use effectcraft_project::MatteKind;
-use effectcraft_raster::Sampling;
+use effectcraft_raster::{Sampling, SmearMove};
 
 use crate::context::{Enc, GpuImage, Params};
 
@@ -119,17 +119,17 @@ fn warp_into(
 /// [`effectcraft_raster::accumulate_smear`]: `dst` plus `src` spread along the move `step`, in at
 /// most `max_taps` pieces a pixel after `prefilters` passes; `dst`'s pixel (0, 0) is `src`'s
 /// pixel `origin`.
-pub fn smear(e: &mut Enc, dst: &GpuImage, src: &GpuImage, origin: (i64, i64), step: &Mat3, max_taps: usize, prefilters: usize) -> GpuImage {
+pub fn smear(e: &mut Enc, dst: &GpuImage, src: &GpuImage, origin: (i64, i64), step: &SmearMove, max_taps: usize, prefilters: usize) -> GpuImage {
     let max_taps = max_taps.max(1);
     let o = [origin.0 as f32, origin.1 as f32];
     let pass = |e: &mut Enc, aux: Option<&GpuImage>, src: &GpuImage, read: [f32; 2], at: [f32; 2], frac: f64, (w, h): (u32, u32)| {
         let mut p = Params::default();
-        let r = rows(step);
+        let r = rows(&step.by);
         p.f[0] = r[0];
         p.f[1] = r[1];
         p.f[2] = r[2];
         p.f[3] = [max_taps as f32, frac as f32, read[0], read[1]];
-        p.f[4] = [at[0], at[1], 0.0, 0.0];
+        p.f[4] = [at[0], at[1], step.longest as f32, 0.0];
         p.u[0][0] = u32::from(aux.is_some());
         let out = e.scratch(w, h);
         e.pixels("smear", &p, src, aux, &out, None);

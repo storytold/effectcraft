@@ -23,8 +23,8 @@ pub use blur::{
 };
 pub use channels3d::AuxChannels;
 pub use warp::{
-    MAX_SMEAR_PREFILTERS, Sampling, WarpOpts, accumulate_smear, accumulate_warp, composite_warp, composite_warp_changed, composite_warp_reference, resample,
-    smear_longest, smear_prefilters,
+    MAX_SMEAR_PREFILTERS, Sampling, SmearMove, WarpOpts, accumulate_smear, accumulate_warp, composite_warp, composite_warp_changed, composite_warp_reference,
+    resample, smear_longest, smear_prefilters,
 };
 
 pub type Px = [f32; 4];

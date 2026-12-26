@@ -11,7 +11,7 @@ use effectcraft_color::BlendMode;
 use effectcraft_effects::Buf;
 use effectcraft_geom::{Mat3, vec2};
 use effectcraft_project::{ItemId, Layer, LayerSource, Quality};
-use effectcraft_raster::{Image, Sampling};
+use effectcraft_raster::{Image, Sampling, SmearMove};
 use effectcraft_render::{EvalCtx, Renderer, SmearArea, StackStep, styles};
 use effectcraft_time::Tick;
 
@@ -710,7 +710,7 @@ fn accumulate_run(
     acc: &GpuImage,
     src: (&GpuImage, &mut Vec<GpuImage>),
     matrices: &[Mat3],
-    smear: &(Mat3, SmearArea),
+    smear: &(SmearMove, SmearArea),
     sampling: Sampling,
     weight: f32,
 ) -> GpuImage {
