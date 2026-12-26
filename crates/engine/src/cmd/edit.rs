@@ -127,7 +127,7 @@ fn deselect_all(s: &mut Session, _: &Value) -> Result<Value> {
 
 /// Copied layers keep their parent and track matte: the copy of that layer when it was copied
 /// too, else the layer itself when it is in `comp`, else none. `map`: (original, copy).
-fn relink_copies(comp: &mut Comp, map: &[(LayerId, LayerId)]) {
+pub(crate) fn relink_copies(comp: &mut Comp, map: &[(LayerId, LayerId)]) {
     let present: Vec<LayerId> = comp.layers.iter().map(|l| l.id).collect();
     let link = |id: LayerId| map.iter().find(|(o, _)| *o == id).map(|(_, c)| *c).or(present.contains(&id).then_some(id));
     for l in comp.layers.iter_mut_where(|l| map.iter().any(|(_, c)| *c == l.id)) {
@@ -904,6 +904,7 @@ fn work_area_cut(s: &mut Session, p: &Value, extract: bool) -> Result<Value> {
             l.in_point += d;
             l.out_point += d;
         };
+        let mut tails = vec![];
         let mut i = 0;
         while i < c.layers.len() {
             if !ids.contains(&c.layers[i].id) || c.layers[i].switches.locked {
@@ -927,6 +928,7 @@ fn work_area_cut(s: &mut Session, p: &Value, extract: bool) -> Result<Value> {
                     shift(&mut tail, Tick::ZERO - gap);
                 }
                 c.layers[i].out_point = a;
+                tails.push((c.layers[i].id, tail.id));
                 c.layers.insert(i, tail);
                 i += 2;
             } else if lin < a {
@@ -940,6 +942,9 @@ fn work_area_cut(s: &mut Session, p: &Value, extract: bool) -> Result<Value> {
                 i += 1;
             }
         }
+        // A tail whose matte or parent was split too follows that layer's tail, as Split Layer
+        // does; links to layers not split stay as they were.
+        relink_copies(c, &tails);
         let alive: Vec<LayerId> = c.layers.iter().map(|l| l.id).collect();
         st.selected_layers.retain(|l| alive.contains(l));
         st.selected_props.retain(|(l, _)| !removed.contains(l));
