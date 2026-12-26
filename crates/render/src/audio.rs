@@ -333,6 +333,11 @@ impl MixEnv<'_, '_> {
     fn process_stepped(&self, l: &Layer, id: &str, g: &effectcraft_project::PropGroup, buf: &mut [f32], b0: i64) {
         let step = param_step(self.rate);
         let frames = buf.len() / 2;
+        let ends = [b0, b0.saturating_add(frames as i64)].map(|i| fx_clock(l, sample_tick(i, self.rate)));
+        let glides: [_; 5] = std::array::from_fn(|n| {
+            let p = g.get(&format!("frequency{}", n + 1)).filter(|_| audio_fx::generates_audio(id))?;
+            self.cycles_at_keys(l, p, ends).map(|keys| (p, keys))
+        });
         let mut k = 0usize;
         while k < frames {
             let i = b0.saturating_add(k as i64);
@@ -342,7 +347,7 @@ impl MixEnv<'_, '_> {
             if let Some(piece) = buf.get_mut(k * 2..end * 2) {
                 let params = self.params(l, g, t);
                 if audio_fx::generates_audio(id) {
-                    let ahead = std::array::from_fn(|n| g.get(&format!("frequency{}", n + 1)).map_or(0.0, |p| self.cycles_ahead(l, p, t)));
+                    let ahead = std::array::from_fn(|n| glides[n].as_ref().map_or(0.0, |(p, keys)| self.cycles_ahead(l, p, keys, t)));
                     audio_fx::tone(&params, piece, f64::from(self.rate), fx_clock(l, t), ahead);
                 } else {
                     audio_fx::process(id, &params, piece, self.rate, fx_clock(l, t));
@@ -352,27 +357,43 @@ impl MixEnv<'_, '_> {
         }
     }
 
-    /// The cycles frequency `p` has run at comp time `t`, over `frequency * time`: 0 while it
-    /// never glides. Computed from the keys alone, so it does not depend on where a block starts.
-    /// shortcut: an expression's frequency counts as not gliding; integrate it over the grid if one sweeps.
-    fn cycles_ahead(&self, l: &Layer, p: &effectcraft_project::Property, t: Tick) -> f64 {
+    /// The cycles frequency `p` runs from clock `from` to clock `to` (negative backwards), between
+    /// two keys.
+    fn cycles(&self, l: &Layer, p: &effectcraft_project::Property, from: f64, to: f64) -> f64 {
         const PIECES: u32 = 32;
-        if p.has_expression() || !p.keys.iter().rev().skip(1).any(|k| k.out_interp != Interp::Hold) {
-            return 0.0;
-        }
-        let now = fx_clock(l, t);
+        let d = (to - from) / f64::from(PIECES);
         let at = |s: f64| self.ctx(Tick(l.start_time.0.saturating_add(Tick::from_seconds_f64(s).0))).value(l, p).as_f64();
-        let mut edges: Vec<f64> = p.keys.iter().map(|k| fx_clock(l, l.comp_time(k.time)).clamp(0.0, now.max(0.0))).chain([0.0, now.max(0.0)]).collect();
-        edges.sort_by(f64::total_cmp);
-        let run: f64 = edges
-            .windows(2)
-            .filter(|w| w[1] > w[0])
-            .map(|w| {
-                let d = (w[1] - w[0]) / f64::from(PIECES);
-                (0..PIECES).map(|i| at(w[0] + (f64::from(i) + 0.5) * d) * d).sum::<f64>()
-            })
-            .sum();
-        run - self.ctx(t).value(l, p).as_f64() * now
+        (0..PIECES).map(|i| at(from + (f64::from(i) + 0.5) * d) * d).sum()
+    }
+
+    /// (clock, cycles run since clock 0) at clock 0 and at each key of frequency `p` between there
+    /// and `ends`, the clocks a block covers. `None` while the frequency never glides.
+    /// shortcut: an expression's frequency counts as not gliding; integrate it over the grid if one sweeps.
+    fn cycles_at_keys(&self, l: &Layer, p: &effectcraft_project::Property, ends: [f64; 2]) -> Option<Vec<(f64, f64)>> {
+        if p.has_expression() || !p.keys.iter().rev().skip(1).any(|k| k.out_interp != Interp::Hold) {
+            return None;
+        }
+        let mut out = vec![(0.0, 0.0)];
+        for side in [1.0, -1.0] {
+            let end = (ends[0] * side).max(ends[1] * side);
+            let mut clocks: Vec<f64> = p.keys.iter().map(|k| fx_clock(l, l.comp_time(k.time)) * side).filter(|c| *c > 0.0 && *c <= end).collect();
+            clocks.sort_by(f64::total_cmp);
+            let mut last = (0.0, 0.0);
+            for c in clocks {
+                last = (c * side, last.1 + self.cycles(l, p, last.0, c * side));
+                out.push(last);
+            }
+        }
+        Some(out)
+    }
+
+    /// The cycles frequency `p` has run at comp time `t`, over `frequency * time`. Computed from
+    /// the keys alone (`keys`: [`Self::cycles_at_keys`]), so it does not depend on where a block starts.
+    fn cycles_ahead(&self, l: &Layer, p: &effectcraft_project::Property, keys: &[(f64, f64)], t: Tick) -> f64 {
+        let now = fx_clock(l, t);
+        let passed = keys.iter().filter(|(c, _)| c * now >= 0.0 && c.abs() <= now.abs());
+        let (from, run) = passed.copied().max_by(|a, b| a.0.abs().total_cmp(&b.0.abs())).unwrap_or_default();
+        run + self.cycles(l, p, from, now) - self.ctx(t).value(l, p).as_f64() * now
     }
 
     /// Linear gains (left, right) of the layer's Audio Levels for comp samples `i0 .. i0 + n`.

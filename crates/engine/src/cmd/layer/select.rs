@@ -67,11 +67,13 @@ pub(crate) fn set_layers(st: &mut crate::EditorState, ids: Vec<LayerId>) {
 /// Make `ids` the layer selection and drop the selected property rows even when the set is the
 /// same: selecting a row also selects its layer, so after the commands that select layers (Select
 /// All, Select Next/Previous, `layer.select` with `add` or `toggle`) the row would still take
-/// the next Delete or Cut from the layers just selected.
+/// the next Delete or Cut from the layers just selected. A layer that leaves the selection takes
+/// its keyframes along, for the same reason.
 pub(crate) fn select_layers(st: &mut crate::EditorState, ids: Vec<LayerId>) {
     let rows = std::mem::take(&mut st.selected_props);
     st.selected_vertices.retain(|v| ids.contains(&v.layer) && !rows.iter().any(|(l, _)| *l == v.layer));
-    st.selected_layers = ids;
+    let before = std::mem::replace(&mut st.selected_layers, ids);
+    st.selected_keys.retain(|k| st.selected_layers.contains(&k.layer) || !before.contains(&k.layer));
 }
 
 // Return the existing anchor and the next selectable index (not the boundary fallback).

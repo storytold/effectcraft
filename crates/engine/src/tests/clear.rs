@@ -534,6 +534,12 @@ fn layer_select_toggle_with_keep_properties_keeps_the_selected_rows() {
     assert_eq!(s.state.selected_keys.len(), 1);
     s.execute("layer.select", json!({"layers": [a], "toggle": true, "keepProperties": true})).unwrap();
     assert!(s.state.selected_keys.is_empty(), "so do its keyframes");
+    // A Ctrl/Cmd-click in the timeline sends no keepProperties.
+    s.execute("prop.select", json!({"layer": a, "path": "transform/opacity", "selectKeys": true})).unwrap();
+    s.execute("layer.select", json!({"layers": [b], "toggle": true})).unwrap();
+    assert_eq!(s.state.selected_keys.len(), 1, "another layer clicked: the keyframe stays");
+    s.execute("layer.select", json!({"layers": [a], "toggle": true})).unwrap();
+    assert!(s.state.selected_keys.is_empty(), "its own layer clicked: it goes");
 }
 
 #[test]

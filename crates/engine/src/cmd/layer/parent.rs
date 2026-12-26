@@ -251,33 +251,6 @@ pub(crate) fn parent_fixes(s: &Session, cid: ItemId, ids: &[LayerId], parent: Op
         media_overrides: &[],
         reads: None,
     };
-    let space = |id: Option<LayerId>| -> effectcraft_geom::Mat3 {
-        // A 2D child of a 3D parent follows the parent's X/Y transform, without the camera.
-        id.and_then(|i| comp.layer(i)).map_or(effectcraft_geom::Mat3::IDENTITY, |l| {
-            let m = ectx.world_matrix(l).0;
-            effectcraft_geom::Mat3([[m[0][0], m[0][1], m[0][3]], [m[1][0], m[1][1], m[1][3]], [0.0, 0.0, 1.0]])
-        })
-    };
-    let decompose = |m: &effectcraft_geom::Mat3| {
-        let a = m.0;
-        let sx = (a[0][0] * a[0][0] + a[1][0] * a[1][0]).sqrt();
-        let det = a[0][0] * a[1][1] - a[0][1] * a[1][0];
-        (a[1][0].atan2(a[0][0]).to_degrees(), sx, if sx > 1e-12 { det / sx } else { 0.0 })
-    };
-    let new_m = space(parent);
-    let Some(inv) = new_m.inverse() else { return vec![] };
-    let (rn, sxn, syn) = decompose(&new_m);
-    let mut fixes: Vec<_> = comp
-        .layers
-        .iter()
-        .filter(|l| ids.contains(&l.id) && !l.is_3d() && l.parent != parent)
-        .map(|l| {
-            let old_m = space(l.parent);
-            let (ro, sxo, syo) = decompose(&old_m);
-            let scale = [if sxn.abs() > 1e-12 { sxo / sxn } else { 1.0 }, if syn.abs() > 1e-12 { syo / syn } else { 1.0 }];
-            ParentFix { layer: l.id, m: inv * old_m, rotation: ro - rn, scale, position_3d: None, pose_3d: None }
-        })
-        .collect();
     let space_3d = |id: Option<LayerId>| {
         id.and_then(|id| comp.layer(id)).map_or(effectcraft_geom::Mat4::IDENTITY, |layer| {
             // Parent transforms do not inherit the parent's source pixel-aspect stretch.
@@ -291,6 +264,32 @@ pub(crate) fn parent_fixes(s: &Session, cid: ItemId, ids: &[LayerId], parent: Op
                 * effectcraft_geom::Mat4::translate(-anchor)
         })
     };
+    // A 2D child of a 3D parent follows the parent's X/Y transform, without the camera.
+    let space = |id: Option<LayerId>| {
+        let m = space_3d(id).0;
+        effectcraft_geom::Mat3([[m[0][0], m[0][1], m[0][3]], [m[1][0], m[1][1], m[1][3]], [0.0, 0.0, 1.0]])
+    };
+    let decompose = |m: &effectcraft_geom::Mat3| {
+        let a = m.0;
+        let sx = (a[0][0] * a[0][0] + a[1][0] * a[1][0]).sqrt();
+        let det = a[0][0] * a[1][1] - a[0][1] * a[1][0];
+        (a[1][0].atan2(a[0][0]).to_degrees(), sx, if sx > 1e-12 { det / sx } else { 0.0 })
+    };
+    let new_m = space(parent);
+    let inv = new_m.inverse();
+    let (rn, sxn, syn) = decompose(&new_m);
+    let mut fixes: Vec<_> = comp
+        .layers
+        .iter()
+        .filter(|l| ids.contains(&l.id) && !l.is_3d() && l.parent != parent)
+        .filter_map(|l| {
+            let inv = inv?;
+            let old_m = space(l.parent);
+            let (ro, sxo, syo) = decompose(&old_m);
+            let scale = [if sxn.abs() > 1e-12 { sxo / sxn } else { 1.0 }, if syn.abs() > 1e-12 { syo / syn } else { 1.0 }];
+            Some(ParentFix { layer: l.id, m: inv * old_m, rotation: ro - rn, scale, position_3d: None, pose_3d: None })
+        })
+        .collect();
     if let Some(inv) = space_3d(parent).inverse().filter(|m| m.0.iter().flatten().all(|v| v.is_finite())) {
         for layer in comp.layers.iter().filter(|l| ids.contains(&l.id) && l.is_3d() && l.parent != parent) {
             let m = inv * space_3d(layer.parent);
@@ -530,6 +529,43 @@ mod parent_chain_tests {
         s.execute("layer.setParent", json!({"layers":[c],"parent":a})).unwrap();
         s.execute("edit.clear", json!({"layers":[a]})).unwrap();
         near(world(&s), scaled);
+    }
+    /// Children do not inherit a parent's pixel aspect, so it takes no part in what keeps them in place.
+    #[test]
+    fn a_wide_pixel_parent_leaves_its_flat_child_alone() {
+        let (mut s, _, _, c) = fixture();
+        let wide = s.execute("layer.newSolid", json!({"width":20,"height":20,"pixelAspect":2})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.setSwitch", json!({"layers":[wide],"switch":"threeD","value":true})).unwrap();
+        for path in ["transform/anchor", "transform/position"] {
+            s.execute("prop.set", json!({"layer":wide,"path":path,"value":[0,0,0]})).unwrap();
+        }
+        let read = |s: &Session, n: &str| s.active_comp().unwrap().layer(LayerId(c)).unwrap().transform().unwrap().get(n).unwrap().value.as_vec3();
+        let before = ["position", "scale"].map(|n| read(&s, n));
+        for parent in [json!(wide), json!(null)] {
+            s.execute("layer.setParent", json!({"layers":[c],"parent":parent})).unwrap();
+            for (n, was) in ["position", "scale"].iter().zip(before) {
+                assert!(read(&s, n).iter().zip(was).all(|(a, b)| (a - b).abs() < 1e-6), "{n}: {:?}, was {was:?}", read(&s, n));
+            }
+        }
+    }
+    /// A camera looking sideways has no X/Y transform to follow, but a 3D child still keeps its place.
+    #[test]
+    fn a_3d_child_of_a_sideways_camera_keeps_its_place() {
+        let (mut s, _, _, c) = fixture();
+        s.execute("layer.setSwitch", json!({"layers":[c],"switch":"threeD","value":true})).unwrap();
+        let cam = s.execute("layer.newCamera", json!({})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("prop.set", json!({"layer":cam,"path":"transform/position","value":[0,0,0]})).unwrap();
+        s.execute("prop.set", json!({"layer":cam,"path":"transform/poi","value":[1,0,0]})).unwrap();
+        let world = |s: &Session| {
+            let cid = s.active_comp_id().unwrap();
+            let comp = s.active_comp().unwrap();
+            effectcraft_render::EvalCtx::new(&s.project, cid, comp, s.time())
+                .world_matrix(comp.layer(LayerId(c)).unwrap())
+                .apply(effectcraft_geom::vec3(3.0, 4.0, 0.0))
+        };
+        let before = world(&s);
+        s.execute("layer.setParent", json!({"layers":[c],"parent":cam})).unwrap();
+        assert!((world(&s) - before).length() < 1e-6, "{:?}, was {before:?}", world(&s));
     }
     #[test]
     fn ancestor_and_lookup_work_budgets_fail_closed() {
