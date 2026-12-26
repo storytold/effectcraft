@@ -167,6 +167,11 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
                     s.project = project;
                     s.history = history;
                     s.state = state;
+                    // Snapping is also a setting, saved by the step that changed it.
+                    if s.prefs.snapping != s.state.snapping {
+                        s.prefs.snapping = s.state.snapping;
+                        s.save_prefs();
+                    }
                     s.events.truncate(event_mark);
                     s.sanitize_after_replacement(edited.as_ref());
                     s.ime_revision = s.ime_revision.max(interim_revision);

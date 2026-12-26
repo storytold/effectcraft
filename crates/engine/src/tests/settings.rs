@@ -297,6 +297,48 @@ fn effects_favorites_persist_across_sessions() {
     assert_eq!(reopen(&store).prefs.effects_favorites, ["ADBE Glo2", "ADBE Gaussian Blur 2"]);
 }
 
+/// Snapping starts off, the last choice comes back in the next session (checkbox and menu tick,
+/// with no composition open), and changing or resetting the setting applies at once.
+#[test]
+fn snapping_choice_is_remembered() {
+    let store = Arc::new(MemoryConfig::default());
+    let reopen = || {
+        let mut s = Session { config: Some(store.clone()), ..Default::default() };
+        s.load_settings();
+        s
+    };
+    let shown = |s: &Session| (s.state.snapping, crate::menus::checked(s, "view.snapping", &json!({})));
+    let mut s = reopen();
+    assert_eq!(shown(&s), (false, Some(false)), "first start");
+    s.execute("view.snapping", json!({})).unwrap();
+    let mut s = reopen();
+    assert_eq!(shown(&s), (true, Some(true)), "turned on stays on");
+    // The web app puts the last visit's editor state back after loading the settings.
+    s.restore_editor_state(crate::EditorState::default());
+    assert!(s.state.snapping, "an older editor state does not undo the choice");
+    s.execute("view.snapping", json!({})).unwrap();
+    assert_eq!(shown(&reopen()), (false, Some(false)), "turned off again stays off");
+    s.execute("prefs.set", json!({"key": "snapping", "value": true})).unwrap();
+    assert!(s.state.snapping, "prefs.set applies at once");
+    s.execute("prefs.reset", json!({})).unwrap();
+    assert!(!s.state.snapping, "Reset Settings turns it off");
+}
+
+/// A batch that rolls back leaves Snapping as it was, in the setting as well as in the checkbox.
+#[test]
+fn snapping_setting_rolls_back_with_a_failed_batch() {
+    let store = Arc::new(MemoryConfig::default());
+    let mut s = Session { config: Some(store.clone()), ..Default::default() };
+    let steps = json!([{"command": "view.snapping", "params": {"value": true}}, {"command": "no.such.command"}]);
+    assert!(s.execute_checked("engine.batch", json!({"steps": steps})).is_err());
+    let mut reopened = Session { config: Some(store), ..Default::default() };
+    reopened.load_settings();
+    assert!(!reopened.state.snapping, "the next start");
+    // Any later settings change applies the setting to the checkbox again.
+    s.prefs_changed();
+    assert!(!s.state.snapping, "this session");
+}
+
 /// Composition Settings presets the user saves live in the settings: they persist, a save with
 /// an existing name replaces it, they survive Reset All, and invalid ones (from a hand-edited
 /// settings file) are dropped on load.

@@ -352,6 +352,17 @@ fn snapping_options_command_sets_and_toggles() {
     assert!(s.execute("view.snappingOptions", json!({"toggle": "nope"})).is_err(), "nope");
 }
 
+#[test]
+fn snapping_stays_as_set_when_another_project_opens() {
+    for on in [true, false] {
+        let mut s = comp_640x360();
+        s.execute("view.snapping", json!({"value": on})).unwrap();
+        s.execute("view.snappingOptions", json!({"edgesExtended": false})).unwrap();
+        s.execute("file.newProject", json!({})).unwrap();
+        assert_eq!((s.state.snapping, s.state.snap_features.edges_extended), (on, false));
+    }
+}
+
 // ---------------------------------------------------------------- channels, exposure, snapshot
 
 /// The display pass on 8-bit frames (sRGB, no HDR step): Show Channel and exposure.

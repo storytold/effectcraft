@@ -27,6 +27,7 @@ impl Session {
     /// Settings changed: apply what the engine owns (cache budgets) and tell frontends.
     pub fn prefs_changed(&mut self) {
         self.prefs.normalize();
+        self.state.snapping = self.prefs.snapping;
         self.apply_cache_budgets();
         self.configure_disk_cache();
         self.footage.set_conform_folder(self.conformed_audio_folder());

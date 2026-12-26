@@ -110,6 +110,8 @@ pub struct LockedViewer {
 
 fn snapping(s: &mut Session, p: &Value) -> Result<Value> {
     s.state.snapping = b_p(p, "value").unwrap_or(!s.state.snapping);
+    s.prefs.snapping = s.state.snapping;
+    s.save_prefs();
     Ok(json!(s.state.snapping))
 }
 
