@@ -3,6 +3,7 @@
 //! place of its Glow, in the layout of the 1200 samples (After Effects 2026, docs/aep-format.md
 //! 3.7): the definitions are a subset in an order of our own, so a mapping by `parT` index fails.
 
+use crate::import::helpers::{find_glow_template, record};
 use effectcraft_aep::import::{ImportOptions, ImportResult, LossCategory, import};
 use effectcraft_aep::{Body, Chunk, parse, write};
 use effectcraft_keyframe::Value;
@@ -86,25 +87,6 @@ enum Rec {
     Data(Vec<u8>),
     /// A value record whose arbitrary data (`aRbs`) is missing.
     NoData,
-}
-
-/// A static value record after the one After Effects wrote for Glow's A & B Midpoint (its header,
-/// one component).
-fn record(template: &Chunk<'_>, tdsb: u32, v: f64) -> Chunk<'static> {
-    let mut kids = Vec::new();
-    for c in template.children() {
-        match &c.body {
-            Body::Data(_) if c.id == *b"tdsb" => kids.push(Chunk::data(*b"tdsb", tdsb.to_be_bytes().to_vec())),
-            Body::Data(d) if c.id == *b"tdb4" => kids.push(Chunk::data(c.id, d.to_vec())),
-            Body::Data(_) if c.id == *b"cdat" => {
-                let mut d = vec![0u8; 40];
-                d[..8].copy_from_slice(&v.to_be_bytes());
-                kids.push(Chunk::data(*b"cdat", d));
-            }
-            _ => {}
-        }
-    }
-    Chunk::list(*b"tdbs", kids)
 }
 
 /// The defaults of a fresh instance's data (1200 `lumetri-00-defaults`).
@@ -235,21 +217,6 @@ fn sspc(defs: &[(u16, Def)], recs: &[(u16, Rec)], template: &Chunk<'_>) -> Chunk
         }
     }
     Chunk::list(*b"sspc", vec![nested(*b"fnam", b"Lumetri Color"), Chunk::list(*b"parT", part), Chunk::list(*b"tdgp", values)])
-}
-
-fn find_glow_template<'a>(chunks: &'a [Chunk<'a>]) -> Option<Chunk<'a>> {
-    for c in chunks {
-        let kids = c.children();
-        if let Some(at) = kids.iter().position(|k| k.is(b"tdmn") && k.bytes().is_some_and(|b| b.starts_with(b"ADBE Glo2-0011\0")))
-            && let Some(record) = kids.get(at + 1).filter(|k| k.is_list(b"tdbs"))
-        {
-            return Some(record.clone());
-        }
-        if let Some(t) = find_glow_template(kids) {
-            return Some(t);
-        }
-    }
-    None
 }
 
 /// Puts the instance in place of the Glow effect (in the effect parade and the project's shared

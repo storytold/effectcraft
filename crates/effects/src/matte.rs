@@ -145,11 +145,34 @@ fn refine(ctx: &EffectCtx, mut b: Buf, hard: bool) -> Buf {
     if chatter > 0.0 {
         let prev = frame_at(ctx.time - 1.0 / fps);
         let next = frame_at(ctx.time + 1.0 / fps);
+        // Chatter Reduction: how many frames each side are averaged in (1 = previous and next).
+        // The window stops at the first frame outside the layer's frames.
+        let reach = pr.get("chatterReduction").map_or(1.0, Value::as_f64).round().clamp(1.0, 4.0) as usize;
+        let outer: Vec<(Plane, Plane)> = if prev.is_some() && next.is_some() {
+            (2..=reach).map_while(|k| Some((frame_at(ctx.time - k as f64 / fps)?, frame_at(ctx.time + k as f64 / fps)?))).collect()
+        } else {
+            vec![]
+        };
         if let (Some(p), Some(n)) = (&prev, &next) {
             na.data.par_iter_mut().enumerate().for_each(|(i, v)| {
-                let (c, a, z) = (*v, p.data[i], n.data[i]);
+                let (Some(&a), Some(&z)) = (p.data.get(i), n.data.get(i)) else { return };
+                let c = *v;
                 let steady = (1.0 - (a - z).abs() / 0.5).clamp(0.0, 1.0);
-                *v = c + ((a + c + z) / 3.0 - c) * chatter * steady;
+                // Outer frames count only as far as the matte stays put there: each is weighed
+                // by how well it agrees with the steady neighbours, and once one side moves the
+                // frames beyond it on that side are rejected too.
+                let still = |o: f32| (1.0 - (o - (a + z) * 0.5).abs() / 0.5).clamp(0.0, 1.0);
+                let (mut sum, mut weight) = (a + c + z, 3.0f32);
+                let (mut keep_prev, mut keep_next) = (1.0f32, 1.0f32);
+                for (op, on) in &outer {
+                    let (Some(&op), Some(&on)) = (op.data.get(i), on.data.get(i)) else { break };
+                    keep_prev *= still(op);
+                    keep_next *= still(on);
+                    sum += op * keep_prev + on * keep_next;
+                    weight += keep_prev + keep_next;
+                }
+                let mean = sum / weight;
+                *v = c + (mean - c) * chatter * steady;
             });
         }
     }
@@ -246,6 +269,7 @@ pub fn specs() -> Vec<EffectSpec> {
     // Reduce Chatter and the motion-blur settings.
     let temporal = || {
         vec![
+            p("chatterReduction", "Chatter Reduction", num(1.0), slider(1.0, 4.0, 1.0, 4.0, 0)),
             p("reduceChatter", "Reduce Chatter", num(0.0), pct0()),
             check("useMotionBlur", "Use Motion Blur", false),
             p("motionBlur/motionBlurSamples", "Motion Blur Samples", num(16.0), slider(1.0, 64.0, 1.0, 64.0, 0)),
@@ -279,7 +303,7 @@ pub fn specs() -> Vec<EffectSpec> {
         p("feather", "Feather", num(0.0), pct0()),
         p("choke", "Choke", num(0.0), slider(-100.0, 100.0, -100.0, 100.0, 0)),
     ];
-    hard_params.extend(temporal());
+    hard_params.extend(temporal().into_iter().filter(|p| p.id != "chatterReduction"));
     hard_params.push(check("decontaminate", "Decontaminate Edge Colors", true));
     hard_params.extend(decon(&["decontaminationAmount", "extendWhereSmoothed", "increaseDecontaminationRadius", "viewDecontaminationMap"]));
     // Our extras: the analysed edge band's radius, alpha contrast and inversion.
@@ -459,6 +483,42 @@ mod tests {
         let img = edge(10 + host.jitter * (f & 1) + host.speed * f);
         let env = crate::EffectEnv { host: Some(host), frame_rate: 10.0, ..Default::default() };
         crate::run_fx(id, over, img, t, env).img
+    }
+
+    /// The matte is still around frame 10 and moves away two frames either side of it.
+    struct MovesOutside;
+    impl crate::EffectHost for MovesOutside {
+        fn layer(&self, _: u64, _: bool) -> Option<crate::LayerPixels> {
+            None
+        }
+        fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
+            None
+        }
+        fn self_at(&self, t: f64, _: usize) -> Option<Buf> {
+            let f = (t * 10.0).round() as i64;
+            Some(Buf { img: edge(if (f - 10).abs() >= 2 { 22 } else { 10 }), offset: [0.0; 2], scale: 1.0 })
+        }
+    }
+
+    #[test]
+    fn chatter_reduction_rejects_motion_in_the_outer_frames() {
+        let host = MovesOutside;
+        let run_with = |reach: f64| {
+            let over = [
+                ("feather", num(0.0)),
+                ("smooth", num(0.0)),
+                ("decontaminate", Value::Bool(false)),
+                ("calculateEdgeDetails", Value::Bool(false)),
+                ("reduceChatter", num(100.0)),
+                ("chatterReduction", num(reach)),
+            ];
+            let env = crate::EffectEnv { host: Some(&host), frame_rate: 10.0, ..Default::default() };
+            crate::run_fx("ec.matte.refinesoft", &over, edge(10), 1.0, env).img
+        };
+        // The outer frames' motion must not bleed into the still matte.
+        let (near, wide) = (run_with(1.0), run_with(4.0));
+        let diff = near.data.iter().zip(&wide.data).map(|(p, q)| (p[3] - q[3]).abs()).fold(0.0f32, f32::max);
+        assert!(diff < 1e-5, "outer-frame motion leaked in: {diff}");
     }
 
     #[test]

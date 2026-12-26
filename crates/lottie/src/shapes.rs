@@ -381,13 +381,13 @@ pub(crate) fn export_items(ex: &mut Ex, contents: &PropGroup, label: &str) -> Ve
 
 // ---------------------------------------------------------------- import
 
-fn set(im: &Im, g: &mut PropGroup, m: &str, j: Option<&Animated>, conv: &dyn Fn(&Json) -> Option<Value>) {
+fn set(im: &mut Im, g: &mut PropGroup, m: &str, j: Option<&Animated>, conv: &dyn Fn(&Json) -> Option<Value>) {
     if let (Some(j), Some(p)) = (j, g.get_mut(m)) {
         import_prop(im, &j.0, p, conv);
     }
 }
 
-fn set_json(im: &Im, g: &mut PropGroup, m: &str, j: Option<&Json>, conv: &dyn Fn(&Json) -> Option<Value>) {
+fn set_json(im: &mut Im, g: &mut PropGroup, m: &str, j: Option<&Json>, conv: &dyn Fn(&Json) -> Option<Value>) {
     if let (Some(j), Some(p)) = (j, g.get_mut(m)) {
         import_prop(im, j, p, conv);
     }
@@ -427,7 +427,7 @@ struct StrokeIn<'a> {
     dashes: Option<&'a [Dash]>,
 }
 
-fn import_stroke(im: &Im, ids: &mut Ids, st: StrokeIn<'_>, g: &mut PropGroup) {
+fn import_stroke(im: &mut Im, ids: &mut Ids, st: StrokeIn<'_>, g: &mut PropGroup) {
     set(im, g, "width", st.width, &anim::to_scalar);
     if let Some(lc) = st.cap {
         set_enum(g, "cap", lc.saturating_sub(1).clamp(0, 2) as u32);
@@ -477,7 +477,7 @@ fn import_stroke(im: &Im, ids: &mut Ids, st: StrokeIn<'_>, g: &mut PropGroup) {
 }
 
 /// A `tr` (of a group or a repeater), looked up by its Lottie keys.
-fn import_shape_transform(im: &Im, get: &dyn Fn(&str) -> Option<Json>, tr: &mut PropGroup) {
+fn import_shape_transform(im: &mut Im, get: &dyn Fn(&str) -> Option<Json>, tr: &mut PropGroup) {
     for (k, m, conv) in [
         ("a", "anchor", anim::to_vec2 as fn(&Json) -> Option<Value>),
         ("p", "position", anim::to_vec2),
@@ -748,7 +748,7 @@ pub(crate) fn import_items(im: &mut Im, ids: &mut Ids, items: &mut dyn Iterator<
 /// The keys `gf` and `gs` share.
 #[allow(clippy::too_many_arguments)]
 fn gradient_common(
-    im: &Im,
+    im: &mut Im,
     g: &mut PropGroup,
     opacity: Option<&Animated>,
     start: Option<&Animated>,

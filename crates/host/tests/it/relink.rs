@@ -3,7 +3,9 @@
 
 use std::path::{Path, PathBuf};
 
-use effectcraft_engine::project::ItemKind;
+use effectcraft_engine::{Session, project::ItemKind, render::RenderOpts};
+use effectcraft_project::{ItemId, LayerSource};
+use effectcraft_time::Tick;
 use serde_json::json;
 
 fn icon() -> Vec<u8> {
@@ -53,4 +55,50 @@ fn replacing_a_missing_file_relinks_the_others_that_moved_with_it() {
     s.execute("edit.undo", json!({})).unwrap();
     assert_eq!(footage_paths(&s).iter().map(|(_, p, _)| p.clone()).collect::<Vec<_>>(), before.iter().map(|(_, p, _)| p.clone()).collect::<Vec<_>>());
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn replacing_a_glb_keeps_model_layers_renderable_after_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let original = temp.path().join("original.glb");
+    let replacement = temp.path().join("replacement.glb");
+    let model = include_bytes!("../../../model/tests/fixtures/quad.glb");
+    std::fs::write(&original, model).unwrap();
+    std::fs::write(&replacement, model).unwrap();
+
+    let mut s = effectcraft_host::session();
+    let imported = s.execute_checked("file.import", json!({"paths": [&original]})).unwrap();
+    let item = ItemId(imported["items"][0].as_u64().unwrap());
+    let comps = ["First", "Second"].map(|name| {
+        let comp = s.execute_checked("comp.new", json!({"name": name, "width": 160, "height": 96, "duration": 1})).unwrap();
+        s.execute_checked("layer.newModel", json!({"item": item.0})).unwrap();
+        ItemId(comp["comp"].as_u64().unwrap())
+    });
+    let assert_visible = |s: &Session| {
+        for comp in comps {
+            let frame = s.render(comp, Tick::ZERO, RenderOpts::default());
+            assert!(frame.data.iter().any(|pixel| pixel[3] > 0.0), "model disappeared from composition {comp:?}");
+            assert_eq!(s.project.comp(comp).unwrap().layers[0].source, LayerSource::Model { item });
+        }
+    };
+    assert_visible(&s);
+
+    let replace = |s: &mut Session, path: &Path| {
+        s.execute_checked("file.replaceFootage", json!({"item": item.0, "path": path})).unwrap();
+        assert_eq!(Path::new(&footage_paths(s)[0].1), path);
+        assert_visible(s);
+    };
+    replace(&mut s, &replacement);
+    assert!(s.undo());
+    assert_eq!(Path::new(&footage_paths(&s)[0].1), original);
+    assert_visible(&s);
+    assert!(s.redo());
+    assert_visible(&s);
+    replace(&mut s, &original);
+
+    let project = temp.path().join("models.ecproj");
+    s.execute_checked("file.saveAs", json!({"path": &project})).unwrap();
+    let mut reopened = effectcraft_host::session();
+    reopened.execute_checked("file.open", json!({"path": &project})).unwrap();
+    assert_visible(&reopened);
 }

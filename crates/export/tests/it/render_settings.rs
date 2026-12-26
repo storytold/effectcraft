@@ -3,7 +3,7 @@
 //! and premultiplied output, the solo and guide-layer overrides, the render log, storage
 //! overflow, PCM audio formats and the compositor a job renders on.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use effectcraft_color::Label;
@@ -288,6 +288,18 @@ fn render_logs() {
     assert!(log_of(&files).is_none());
 }
 
+/// Fixed room per volume: `primary` bytes in `/primary`, `overflow` bytes elsewhere.
+struct Volumes {
+    primary: u64,
+    overflow: u64,
+}
+
+impl StorageQuota for Volumes {
+    fn has_room(&self, path: &str, bytes: u64) -> bool {
+        bytes <= if std::path::Path::new(path).starts_with("/primary") { self.primary } else { self.overflow }
+    }
+}
+
 /// The primary folder holds `limit` bytes; overflow folders are unlimited.
 struct Quota {
     limit: u64,
@@ -340,6 +352,148 @@ fn storage_overflow_moves_files_to_the_overflow_folder() {
 }
 
 #[test]
+fn storage_overflow_estimates_streamed_outputs_before_creation() {
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    for (format, webm_codec) in [
+        (OutputFormat::Uncompressed, WebmVideoCodec::Vp9),
+        (OutputFormat::H264, WebmVideoCodec::Vp9),
+        (OutputFormat::WebM, WebmVideoCodec::Vp9),
+        (OutputFormat::WebM, WebmVideoCodec::Av1),
+        (OutputFormat::Gif, WebmVideoCodec::Vp9),
+    ] {
+        let om = OutputModule { webm_codec, ..OutputModule::for_format(format) };
+        let estimate = |end, limit| {
+            let q = Quota { limit, used: Mutex::new(0) };
+            let opts = JobOptions { storage: Some(&q), overflow: vec!["/overflow".into()], ..Default::default() };
+            let (r, files) = run_with(&p, cid, &custom(0.0, end), &om, "/primary/movie", opts, false);
+            let report = r.unwrap();
+            assert_eq!(files.lock().unwrap()[0].0, report.path);
+            (q.used.into_inner().unwrap(), report)
+        };
+        let (short, primary) = estimate(0.04, u64::MAX);
+        let (long, _) = estimate(0.12, u64::MAX);
+        assert!(long > short, "{format:?} {webm_codec:?}: {short} vs {long}");
+        assert!(primary.overflow.is_empty());
+        let (_, moved) = estimate(0.12, short);
+        assert!(std::path::Path::new(&moved.path).starts_with("/overflow"), "{format:?} {webm_codec:?}: {} short {short} long {long}", moved.path);
+        assert_eq!(moved.overflow, [moved.path]);
+        // A full output volume and an overflow folder with room for less than the estimate: the
+        // estimate may be generous, so the folder still beats the full volume.
+        let room = Volumes { primary: 0, overflow: long - 1 };
+        let opts = JobOptions { storage: Some(&room), overflow: vec!["/overflow".into()], ..Default::default() };
+        let (r, _) = run_with(&p, cid, &custom(0.0, 0.12), &om, "/primary/movie", opts, false);
+        let full = r.unwrap();
+        assert!(std::path::Path::new(&full.path).starts_with("/overflow"), "{format:?} {webm_codec:?}: {} long {long} short {short}", full.path);
+    }
+}
+
+/// Room for `limit` bytes in `primary`; any other folder has all it needs.
+struct PrimaryRoom {
+    primary: std::path::PathBuf,
+    limit: u64,
+}
+
+impl StorageQuota for PrimaryRoom {
+    fn has_room(&self, path: &str, bytes: u64) -> bool {
+        !std::path::Path::new(path).starts_with(&self.primary) || bytes <= self.limit
+    }
+}
+
+/// Re-rendering over an existing frame keeps a copy of the old bytes beside the new ones until it
+/// publishes, so Use Storage Overflow counts the old file's size toward the room it needs.
+#[test]
+fn storage_overflow_counts_the_file_a_render_replaces() {
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    let om = OutputModule::for_format(OutputFormat::PngSequence);
+    let settings = RenderSettings { storage_overflow: true, skip_existing: false, ..custom(0.0, 0.04) };
+    let tmp = tempfile::tempdir().unwrap();
+    let (primary, overflow) = (tmp.path().join("primary"), tmp.path().join("overflow"));
+    let frame = primary.join("clip_00000.png");
+    let render = |limit: u64| {
+        let room = PrimaryRoom { primary: primary.clone(), limit };
+        let pattern = primary.join("clip_[#####].png");
+        let job = Job {
+            project: &p,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp: cid,
+            settings: &settings,
+            output: &om,
+            path: pattern.to_str().unwrap(),
+            sink: None,
+            nested_switches: true,
+            options: JobOptions { storage: Some(&room), overflow: vec![overflow.to_str().unwrap().into()], strict_footage: true, ..Default::default() },
+        };
+        export(&job, &mut |_| true).unwrap()
+    };
+    std::fs::create_dir_all(&primary).unwrap();
+    assert!(render(u64::MAX).overflow.is_empty());
+    let size = std::fs::metadata(&frame).unwrap().len();
+    std::fs::remove_file(&frame).unwrap();
+    // Exactly enough room for a new frame: it stays.
+    assert!(render(size).overflow.is_empty(), "a new frame of {size} bytes fits");
+    let before = std::fs::read(&frame).unwrap();
+    // The same room does not hold the new frame and a copy of the one it replaces.
+    let again = render(size);
+    assert_eq!(again.overflow.len(), 1, "{again:?}");
+    assert!(std::path::Path::new(&again.overflow[0]).starts_with(&overflow));
+    assert_eq!(std::fs::read(&frame).unwrap(), before, "the old frame is left alone");
+    assert_eq!(std::fs::metadata(overflow.join("clip_00000.png")).unwrap().len(), size);
+    // With room for both, it replaces in place.
+    assert!(render(size * 2).overflow.is_empty());
+}
+
+/// A movie that passes the preflight but cannot be decoded fails a strict export with the footage
+/// refusal a queue item can offer to render anyway; a render that allows missing footage goes on.
+#[test]
+fn a_strict_export_that_cannot_decode_a_movie_fails_as_a_footage_refusal() {
+    use effectcraft_project::{Footage, FootageKind};
+    let rate = FrameRate::new(25, 1);
+    let mut p = Project::default();
+    let mut comp = Comp::new(W, H, rate, Tick::from_seconds_f64(1.0));
+    let movie = Footage {
+        path: "/gone/clip.mov".into(),
+        kind: FootageKind::Video,
+        width: 16,
+        height: 16,
+        frame_rate: rate,
+        duration: Tick::from_seconds_f64(1.0),
+        has_video: true,
+        ..Default::default()
+    };
+    let clip = p.add_item("clip", Label::Red, None, ItemKind::Footage(movie));
+    comp.layers.push(build::layer(&mut p, &comp, "clip", LayerSource::Footage { item: clip }, (16, 16), None));
+    let cid = p.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+    let om = OutputModule::for_format(OutputFormat::PngSequence);
+    let settings = custom(0.0, 0.04);
+    for strict_footage in [true, false] {
+        let sink: Box<Sink> = Box::new(|_: &str, _: Vec<u8>| {});
+        let job = Job {
+            project: &p,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp: cid,
+            settings: &settings,
+            output: &om,
+            path: "/o/clip_[#####].png",
+            sink: Some(&*sink),
+            nested_switches: true,
+            options: JobOptions { strict_footage, ..Default::default() },
+        };
+        let result = export(&job, &mut |_| true).map_err(|e| e.to_string());
+        if strict_footage {
+            let why = result.unwrap_err();
+            assert!(why.starts_with(RenderStatus::FOOTAGE_REFUSAL) && why.contains("/gone/clip.mov"), "{why}");
+            assert!(RenderStatus::Failed(why).footage_refused());
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
+#[test]
 fn wav_and_aiff_channels_and_formats() {
     let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
     let s = custom(0.0, 0.5);
@@ -384,6 +538,265 @@ fn wav_and_aiff_channels_and_formats() {
     let d = files.lock().unwrap()[0].1.clone();
     assert_eq!(&d[8..12], b"AIFF");
     assert_eq!(u16::from_be_bytes([d[26], d[27]]), 24, "sample size");
+}
+
+/// Every byte before the samples, for each container, format and channel count (an odd number of
+/// frames, so mono 24-bit also gets the pad byte).
+#[test]
+fn wav_and_aiff_headers_are_byte_exact() {
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    let s = custom(0.0, 0.5);
+    #[rustfmt::skip]
+    let cases = [
+        (false, AudioFormat::S16, 1, 22094, "524946464656000057415645666d742010000000010001002256000044ac0000020010006461746122560000"),
+        (false, AudioFormat::S16, 2, 44144, "5249464668ac000057415645666d742010000000010002002256000088580100040010006461746144ac0000"),
+        (false, AudioFormat::S24, 1, 33120, "524946465881000057415645666d742010000000010001002256000066020100030018006461746133810000"),
+        (false, AudioFormat::S24, 2, 66194, "524946468a02010057415645666d7420100000000100020022560000cc040200060018006461746166020100"),
+        (false, AudioFormat::F32, 1, 44144, "5249464668ac000057415645666d742010000000030001002256000088580100040020006461746144ac0000"),
+        (false, AudioFormat::F32, 2, 88244, "52494646ac58010057415645666d742010000000030002002256000010b10200080020006461746188580100"),
+        (true, AudioFormat::S16, 1, 22104, "464f524d0000565041494646434f4d4d00000012000100002b110010400dac4400000000000053534e440000562a0000000000000000"),
+        (true, AudioFormat::S16, 2, 44154, "464f524d0000ac7241494646434f4d4d00000012000200002b110010400dac4400000000000053534e440000ac4c0000000000000000"),
+        (true, AudioFormat::S24, 1, 33130, "464f524d0000816241494646434f4d4d00000012000100002b110018400dac4400000000000053534e440000813b0000000000000000"),
+        (true, AudioFormat::S24, 2, 66204, "464f524d0001029441494646434f4d4d00000012000200002b110018400dac4400000000000053534e440001026e0000000000000000"),
+        (true, AudioFormat::F32, 1, 44192, "464f524d0000ac98414946434656455200000004a2805140434f4d4d0000002c000100002b110020400dac44000000000000666c33321533322d62697420666c6f6174696e6720706f696e7453534e440000ac4c0000000000000000"),
+        (true, AudioFormat::F32, 2, 88292, "464f524d000158dc414946434656455200000004a2805140434f4d4d0000002c000200002b110020400dac44000000000000666c33321533322d62697420666c6f6174696e6720706f696e7453534e44000158900000000000000000"),
+    ];
+    for (aiff, format, channels, len, header) in cases {
+        let mut om = OutputModule::for_format(if aiff { OutputFormat::Aiff } else { OutputFormat::Wav });
+        (om.audio_format, om.audio_channels, om.audio_sample_rate) = (format, channels, 22_050);
+        let files = run(&p, cid, &s, &om, if aiff { "/w/h.aif" } else { "/w/h.wav" });
+        let d = files.lock().unwrap()[0].1.clone();
+        let hex: String = d[..header.len() / 2].iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!((hex.as_str(), d.len()), (header, len), "aiff {aiff}, {format:?}, {channels} ch");
+    }
+}
+
+#[test]
+fn strict_export_waits_for_success_before_delivering_files_to_a_sink() {
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    let count = Arc::new(AtomicUsize::new(0));
+    let delivered = count.clone();
+    let sink = move |_: &str, data: Vec<u8>| {
+        assert!(!data.is_empty());
+        delivered.fetch_add(1, Ordering::Relaxed);
+    };
+    for format in [OutputFormat::PngSequence, OutputFormat::Gif] {
+        let job = Job {
+            project: &p,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp: cid,
+            settings: &custom(0.0, 0.12),
+            output: &OutputModule::for_format(format),
+            path: "clip",
+            sink: Some(&sink),
+            nested_switches: true,
+            options: JobOptions { strict_footage: true, ..Default::default() },
+        };
+        let result = export(&job, &mut |progress| progress.done < progress.total);
+        assert!(matches!(result, Err(effectcraft_export::ExportError::Cancelled)));
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        let report = export(&job, &mut |_| {
+            assert_eq!(count.load(Ordering::Relaxed), 0);
+            true
+        })
+        .unwrap();
+        assert_eq!(report.frames, 3);
+        assert_eq!(count.swap(0, Ordering::Relaxed), if format.is_sequence() { 3 } else { 1 });
+    }
+}
+
+/// A strict sink job holds its module until it succeeds, so a host with little memory (the web
+/// app) caps what it holds: one byte past the cap fails the job, files still being encoded
+/// included, and nothing is delivered. Non-strict jobs deliver as they go and are not capped.
+#[test]
+fn strict_sink_budget_fails_a_module_that_would_hold_more_and_delivers_nothing() {
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    let delivered = Arc::new(Mutex::new(Vec::new()));
+    let got = delivered.clone();
+    let sink = move |path: &str, data: Vec<u8>| got.lock().unwrap().push((path.to_owned(), data.len() as u64));
+    let take_files = || {
+        let mut files = std::mem::take(&mut *delivered.lock().unwrap());
+        files.sort_unstable();
+        files
+    };
+    for format in [OutputFormat::PngSequence, OutputFormat::Gif, OutputFormat::H264, OutputFormat::Wav, OutputFormat::Aiff] {
+        let pcm = matches!(format, OutputFormat::Wav | OutputFormat::Aiff);
+        let settings = custom(0.0, if pcm { 1.5 } else { 0.12 });
+        let mut output = OutputModule::for_format(format);
+        if pcm {
+            // Two mix blocks and an odd byte count: include the final pad in the size check.
+            (output.audio_format, output.audio_channels, output.audio_sample_rate) = (AudioFormat::S24, 1, 22_050);
+        }
+        let job = |strict_footage, strict_sink_budget| Job {
+            project: &p,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp: cid,
+            settings: &settings,
+            output: &output,
+            path: "clip",
+            sink: Some(&sink),
+            nested_switches: true,
+            options: JobOptions { strict_footage, strict_sink_budget, ..Default::default() },
+        };
+        export(&job(true, None), &mut |_| true).unwrap();
+        let files = take_files();
+        let total: u64 = files.iter().map(|(_, n)| n).sum();
+        assert!(total > 1, "{format:?}");
+
+        let mut mixed = 0;
+        let result = export(&job(true, Some(total - 1)), &mut |p| {
+            mixed = p.done;
+            true
+        });
+        if pcm {
+            assert_eq!(mixed, 0, "{format:?}: the known PCM size exceeds the budget before mixing starts");
+        }
+        let Err(e) = result else { panic!("{format:?}: a module over the budget succeeded") };
+        assert!(e.to_string().contains("output module needs more than"), "{format:?}: {e}");
+        // The default Errors Only log is sent separately, even for failed jobs.
+        let failed = take_files();
+        assert_eq!(failed.len(), 1, "{format:?}: {failed:?}");
+        assert!(failed[0].0.ends_with("_RenderLog.txt"), "{format:?}: {failed:?}");
+
+        export(&job(true, Some(total)), &mut |_| true).unwrap();
+        assert_eq!(take_files(), files, "{format:?}: a module within the budget");
+
+        export(&job(false, Some(1)), &mut |_| true).unwrap();
+        assert_eq!(take_files(), files, "{format:?}: non-strict jobs are not capped");
+    }
+}
+
+#[test]
+fn wav_and_aiff_keep_previous_audio_on_cancel_and_match_the_sink_on_success() {
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    let settings = custom(0.0, 1.5);
+    let dir = tempfile::tempdir().unwrap();
+    for (format, name) in [(OutputFormat::Wav, "clip.wav"), (OutputFormat::Aiff, "clip.aif")] {
+        let mut output = OutputModule::for_format(format);
+        (output.audio_format, output.audio_channels, output.audio_sample_rate) = (AudioFormat::S24, 1, 22_050);
+        let path = dir.path().join(name);
+        let files = run(&p, cid, &settings, &output, name);
+        let expected = &files.lock().unwrap()[0].1;
+        for strict_footage in [false, true] {
+            std::fs::write(&path, b"previous").unwrap();
+            let job = Job {
+                project: &p,
+                footage: &NoFootage,
+                expr: None,
+                accel: None,
+                comp: cid,
+                settings: &settings,
+                output: &output,
+                path: path.to_str().unwrap(),
+                sink: None,
+                nested_switches: true,
+                options: JobOptions { strict_footage, ..Default::default() },
+            };
+            let cancelled = export(&job, &mut |progress| progress.done == 0);
+            assert!(matches!(cancelled, Err(effectcraft_export::ExportError::Cancelled)));
+            assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+            let report = export(&job, &mut |_| true).unwrap();
+            assert_eq!(report.bytes, expected.len() as u64);
+            assert_eq!(&std::fs::read(&path).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
+fn export_publishes_replacements_only_after_the_last_draw() {
+    for strict_footage in [false, true] {
+        check_replacement(strict_footage);
+    }
+}
+
+fn check_replacement(strict_footage: bool) {
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    let settings = custom(0.0, 0.12);
+    for (format, pattern, first, magic) in
+        [(OutputFormat::PngSequence, "clip_[#####].png", "clip_00000.png", &b"\x89PNG"[..]), (OutputFormat::Gif, "clip.gif", "clip.gif", &b"GIF"[..])]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(pattern);
+        let prior = dir.path().join(first);
+        let stop = AtomicBool::new(false);
+        std::fs::write(&prior, b"old").unwrap();
+        let job = Job {
+            project: &p,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp: cid,
+            settings: &settings,
+            output: &OutputModule::for_format(format),
+            path: path.to_str().unwrap(),
+            sink: None,
+            nested_switches: true,
+            options: JobOptions { strict_footage, stop: Some(&stop), ..Default::default() },
+        };
+        let result = export(&job, &mut |progress| {
+            assert_eq!(std::fs::read(&prior).unwrap(), b"old");
+            progress.done < progress.total
+        });
+        assert!(matches!(result, Err(effectcraft_export::ExportError::Cancelled)));
+        assert_eq!(std::fs::read(&prior).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        // The final callback already accepted the batch when Stop arrives.
+        let result = export(&job, &mut |progress| {
+            if progress.done == progress.total {
+                stop.store(true, Ordering::Relaxed);
+            }
+            true
+        });
+        assert!(matches!(result, Err(effectcraft_export::ExportError::Cancelled)), "{result:?}");
+        assert_eq!(std::fs::read(&prior).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        stop.store(false, Ordering::Relaxed);
+        let report = export(&job, &mut |_| true).unwrap();
+        assert_eq!(report.frames, 3);
+        assert!(std::fs::read(&prior).unwrap().starts_with(magic));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), if format.is_sequence() { 3 } else { 1 });
+    }
+}
+
+/// Several machines can render one sequence into a shared folder with Skip Existing Files: a
+/// second export that starts while the first holds the folder skips the finished frames.
+#[test]
+fn exports_that_skip_existing_frames_can_render_one_sequence_together() {
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    let settings = RenderSettings { skip_existing: true, ..custom(0.0, 0.12) };
+    let om = OutputModule::for_format(OutputFormat::PngSequence);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("clip_[#####].png");
+    let job = Job {
+        project: &p,
+        footage: &NoFootage,
+        expr: None,
+        accel: None,
+        comp: cid,
+        settings: &settings,
+        output: &om,
+        path: path.to_str().unwrap(),
+        sink: None,
+        nested_switches: true,
+        options: JobOptions::default(),
+    };
+    let mut second = None;
+    let first = export(&job, &mut |progress| {
+        if progress.done == 0 && second.is_none() {
+            // The first export has opened nothing yet; the second runs while it is under way.
+            second = Some(export(&job, &mut |_| true));
+        }
+        true
+    });
+    assert_eq!(first.unwrap().frames, 3);
+    assert_eq!(second.unwrap().unwrap().frames, 3);
+    let mut names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    assert_eq!(names, ["clip_00000.png", "clip_00001.png", "clip_00002.png"]);
 }
 
 #[test]
@@ -442,6 +855,137 @@ fn cancelled_export_removes_only_files_it_opened() {
         }
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// #4142: an export that fails or panics part way leaves none of the files it opened, as a
+/// cancelled one already did, and keeps the files it did not open.
+#[test]
+fn failed_or_panicked_export_removes_only_files_it_opened() {
+    use effectcraft_export::ExportError;
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    let settings = RenderSettings::default();
+    let decoys = ["clip.aep", "clip_99999.png", "clip.txt", "clip000.mp4"];
+    let listing = |dir: &std::path::Path| -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    };
+    // (`blocked` is a folder where a frame wants to go: writing that frame fails)
+    let blocked = "clip_00020.png";
+    for (format, panics) in [(OutputFormat::PngSequence, false), (OutputFormat::PngSequence, true), (OutputFormat::H264, true)] {
+        let guard = tempfile::tempdir().unwrap();
+        let dir = guard.path();
+        for name in decoys {
+            std::fs::write(dir.join(name), b"keep").unwrap();
+        }
+        std::fs::create_dir(dir.join(blocked)).unwrap();
+        let mut expected = listing(dir);
+        let om = OutputModule::for_format(format);
+        let (path, first) = if format.is_sequence() { ("clip_[#####].png", "clip_00000.png") } else { ("clip.mp4", "clip.mp4") };
+        let path = dir.join(path);
+        let first = dir.join(first);
+        let job = Job {
+            project: &p,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp: cid,
+            settings: &settings,
+            output: &om,
+            path: path.to_str().unwrap(),
+            sink: None,
+            nested_switches: true,
+            options: JobOptions::default(),
+        };
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            export(&job, &mut |_| {
+                // Stop only once the writer has created an on-disk output.
+                let on_disk = || {
+                    first.exists()
+                        || std::fs::read_dir(dir).unwrap().any(|entry| {
+                            let path = entry.unwrap().path();
+                            path.is_dir() && path != dir.join(blocked) && std::fs::read_dir(path).unwrap().next().is_some()
+                        })
+                };
+                assert!(!(panics && on_disk()), "a stage panics part way");
+                true
+            })
+        }));
+        if panics {
+            assert!(outcome.is_err(), "{format:?}: the panic reaches the caller");
+        } else {
+            let result = outcome.expect("a failure is an error, not a panic");
+            assert!(matches!(result, Err(ExportError::Io(_))), "{format:?}: the export's own error, {result:?}");
+            // The failure's render log stays next to the output: it is a report, not a render.
+            expected.push("clip_RenderLog.txt".into());
+            expected.sort();
+        }
+        assert_eq!(listing(dir), expected, "{format:?} (panics: {panics}): partial files remain");
+        for name in decoys {
+            assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"keep", "{name}");
+        }
+    }
+}
+
+#[test]
+fn new_movie_stays_private_and_never_clobbers_a_late_arrival() {
+    let (project, comp) = project(FrameRate::new(25, 1), |_, _| {});
+    for strict_footage in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.gif");
+        let job = Job {
+            project: &project,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp,
+            settings: &custom(0.0, 0.12),
+            output: &OutputModule::for_format(OutputFormat::Gif),
+            path: path.to_str().unwrap(),
+            sink: None,
+            nested_switches: true,
+            options: JobOptions { strict_footage, ..Default::default() },
+        };
+        let result = export(&job, &mut |progress| {
+            assert!(!path.exists(), "incomplete movie visible to a reader");
+            if progress.done == progress.total {
+                std::fs::write(&path, b"another job").unwrap();
+            }
+            true
+        });
+        assert!(result.unwrap_err().to_string().contains("clip.gif"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"another job");
+        assert!(std::fs::read_dir(dir.path()).unwrap().all(|e| e.unwrap().path().is_file()));
+    }
+}
+
+#[test]
+fn failed_sequence_preserves_prior_frames_and_reports_the_blocked_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let (project, comp) = project(FrameRate::new(25, 1), |_, _| {});
+    let path = dir.path().join("clip_[#####].png");
+    let first = dir.path().join("clip_00000.png");
+    let blocked = dir.path().join("clip_00020.png");
+    std::fs::write(&first, b"prior frame").unwrap();
+    std::fs::create_dir(&blocked).unwrap();
+    let job = Job {
+        project: &project,
+        footage: &NoFootage,
+        expr: None,
+        accel: None,
+        comp,
+        settings: &RenderSettings::default(),
+        output: &OutputModule::for_format(OutputFormat::PngSequence),
+        path: path.to_str().unwrap(),
+        sink: None,
+        nested_switches: true,
+        options: JobOptions::default(),
+    };
+    let error = export(&job, &mut |_| true).unwrap_err().to_string();
+    assert_eq!(std::fs::read(&first).unwrap(), b"prior frame");
+    assert!(error.contains("clip_00020.png"), "{error}");
+    assert!(blocked.is_dir());
+    assert!(!dir.path().join("clip_00001.png").exists());
 }
 
 /// Skip Existing keeps a frame that is already in the overflow folder the frame is placed in
@@ -640,11 +1184,11 @@ fn a_gpu_job_that_measures_no_faster_on_the_cpu_stays_on_the_gpu() {
     // A slow CPU (a large comp of eight rotating, translucent full-frame layers, composited
     // anew every frame) against a GPU that only fills the frame: every frame is the GPU's.
     let (mut p, cid) = project(FrameRate::new(25, 1), |p, comp| {
-        comp.width = 1920;
-        comp.height = 1080;
-        let big = p.add_item("Big", Label::Red, None, ItemKind::Solid(Solid { color: [0.2, 0.4, 0.6], width: 1920, height: 1080, pixel_aspect: 1.0 }));
+        comp.width = 960;
+        comp.height = 540;
+        let big = p.add_item("Big", Label::Red, None, ItemKind::Solid(Solid { color: [0.2, 0.4, 0.6], width: 960, height: 540, pixel_aspect: 1.0 }));
         for k in 0..8 {
-            let mut l = build::layer(p, comp, "Big", LayerSource::Solid { item: big }, (1920, 1080), None);
+            let mut l = build::layer(p, comp, "Big", LayerSource::Solid { item: big }, (960, 540), None);
             l.props.prop_mut("transform/rotation").unwrap().keys =
                 vec![Keyframe::new(Tick::ZERO, Value::Scalar(k as f64)), Keyframe::new(Tick::from_seconds_f64(1.0), Value::Scalar(90.0 + k as f64))];
             l.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(50.0);
@@ -695,4 +1239,207 @@ fn renderer_choice_follows_the_measurement() {
     assert_eq!(pick_renderer(None, None), JobRenderer::Gpu);
     assert_eq!(pick_renderer(Some(f64::NAN), Some(1.0)), JobRenderer::Gpu);
     assert_eq!(pick_renderer(None, Some(50.0)), JobRenderer::Cpu);
+}
+
+/// Quota for the audio placement tests: the configured overflow folder always has room, the
+/// primary only until `full` is set.
+struct Room {
+    overflow: std::path::PathBuf,
+    full: AtomicBool,
+}
+impl StorageQuota for Room {
+    fn has_room(&self, path: &str, _: u64) -> bool {
+        // (match the folder by components: a temp root such as `overflow-parent` is not it)
+        std::path::Path::new(path).starts_with(&self.overflow) || !self.full.load(Ordering::Relaxed)
+    }
+}
+
+/// Exports WAV to `primary` with Storage Overflow on; the quota fills once mixing reports progress.
+fn audio_filling_quota_during_mixing(strict: bool, root: &std::path::Path) -> (Report, std::path::PathBuf, std::path::PathBuf) {
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    let settings = RenderSettings { storage_overflow: true, ..custom(0.0, 1.5) };
+    let primary = root.join("audio.wav");
+    let overflow = root.join("overflow");
+    let room = Room { overflow: overflow.clone(), full: AtomicBool::new(false) };
+    let output = OutputModule::for_format(OutputFormat::Wav);
+    let job = Job {
+        project: &p,
+        footage: &NoFootage,
+        expr: None,
+        accel: None,
+        comp: cid,
+        settings: &settings,
+        output: &output,
+        path: primary.to_str().unwrap(),
+        sink: None,
+        nested_switches: true,
+        options: JobOptions { storage: Some(&room), overflow: vec![overflow.to_string_lossy().into_owned()], strict_footage: strict, ..Default::default() },
+    };
+    let report = export(&job, &mut |progress| {
+        if progress.done > 0 {
+            room.full.store(true, Ordering::Relaxed);
+        }
+        true
+    })
+    .unwrap();
+    (report, primary, overflow)
+}
+
+#[test]
+fn deferred_audio_chooses_storage_after_mixing() {
+    // (a temp root whose name contains "overflow" must not count as the overflow folder)
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path().join("overflow-parent");
+    std::fs::create_dir(&root).unwrap();
+    let (report, primary, overflow) = audio_filling_quota_during_mixing(false, &root);
+    assert!(!primary.exists());
+    assert!(overflow.join("audio.wav").is_file());
+    assert_eq!(report.overflow, [report.path]);
+}
+
+/// Strict audio streams into its file, so like a movie it chooses storage once, when the file is
+/// created: a quota that fills during mixing does not move it.
+#[test]
+fn strict_audio_chooses_storage_at_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (report, primary, overflow) = audio_filling_quota_during_mixing(true, dir.path());
+    assert!(primary.is_file());
+    assert!(!overflow.join("audio.wav").exists());
+    assert!(report.overflow.is_empty(), "{:?}", report.overflow);
+    assert_eq!(std::path::Path::new(&report.path), primary);
+}
+
+#[cfg(unix)]
+#[test]
+fn cancelling_a_staged_movie_keeps_the_file_now_occupying_its_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Layer.mov");
+    let (project, comp) = project(FrameRate::new(25, 1), |_, _| {});
+    let result = export(
+        &Job {
+            project: &project,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp,
+            settings: &RenderSettings::default(),
+            output: &OutputModule::for_format(OutputFormat::ProRes),
+            path: path.to_str().unwrap(),
+            sink: None,
+            nested_switches: true,
+            options: JobOptions { staged_timeline: true, ..Default::default() },
+        },
+        &mut |progress| {
+            if progress.done == 0 || !path.exists() {
+                return true;
+            }
+            std::fs::rename(&path, dir.path().join("moved.mov")).unwrap();
+            std::fs::write(&path, b"another project").unwrap();
+            false
+        },
+    );
+    assert!(matches!(result, Err(effectcraft_export::ExportError::Cancelled)), "{result:?}");
+    assert_eq!(std::fs::read(path).unwrap(), b"another project");
+}
+
+#[test]
+fn budgeted_render_log_does_not_replace_a_missing_composition_error() {
+    let p = Project::default();
+    let budget = effectcraft_export::SinkBudget::new(8);
+    let output = OutputModule::for_format(OutputFormat::ProRes);
+    let opts = JobOptions { sink_budget: Some(&budget), ..Default::default() };
+    let (result, files) = run_with(&p, ItemId(1), &custom(0.0, 0.1), &output, "/l/missing.mov", opts, false);
+    assert_eq!(result.unwrap_err(), "composition not found");
+    assert!(files.lock().unwrap().is_empty(), "no partial diagnostic was delivered");
+    assert!(!budget.exceeded(), "a diagnostic is not a failed media write");
+}
+
+#[test]
+fn budgeted_render_log_refusal_on_a_successful_render_is_reported() {
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    let settings = custom(0.0, 0.04);
+    let output = OutputModule::for_format(OutputFormat::PngSequence);
+    let path = "/l/limited_[#####].png";
+    let (result, files) = run_with(&p, cid, &settings, &output, path, JobOptions::default(), false);
+    assert_eq!(result.unwrap().frames, 1);
+    let completed = files.lock().unwrap().clone();
+    assert_eq!(completed.len(), 1);
+    let size = completed[0].1.len() as u64;
+
+    let budget = effectcraft_export::SinkBudget::new(size);
+    let opts = JobOptions { log: RenderLog::PlusSettings, sink_budget: Some(&budget), ..Default::default() };
+    let (result, files) = run_with(&p, cid, &settings, &output, path, opts, false);
+    let err = result.unwrap_err();
+    assert!(err.contains("render log") && err.contains("budget"), "{err}");
+    assert_eq!(*files.lock().unwrap(), completed, "the completed frame was delivered, not part of the refused log");
+    assert!(!budget.exceeded(), "the media fits exactly");
+
+    let room = effectcraft_export::SinkBudget::new(size + 4096);
+    let opts = JobOptions { log: RenderLog::PlusSettings, sink_budget: Some(&room), ..Default::default() };
+    let (result, files) = run_with(&p, cid, &settings, &output, path, opts, false);
+    assert!(result.unwrap().log.is_some());
+    assert_eq!(files.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn low_memory_limits_software_batches_before_the_first_cancel() {
+    let (p, cid) = project(FrameRate::FPS_25, |_, _| {});
+    let settings = custom(0., 0.4);
+    let output = OutputModule::for_format(OutputFormat::PngSequence);
+    let options = JobOptions { free_memory: Some(&|| Some(0)), ..Default::default() };
+    let (result, files) = run_with(&p, cid, &settings, &output, "low_[#####].png", options, true);
+    assert_eq!(result.unwrap_err(), "cancelled");
+    assert_eq!(files.lock().unwrap().len(), 1, "only the first frame should have been admitted");
+}
+
+#[test]
+fn memory_pressure_reduces_batch_size_without_changing_video_or_audio() {
+    let (p, cid) = project(FrameRate::FPS_25, |_, _| {});
+    let settings = custom(0., 0.2);
+    let mut alpha = OutputModule::for_format(OutputFormat::WebM);
+    alpha.channels = Channels::Rgba;
+    let mut av1 = OutputModule::for_format(OutputFormat::WebM);
+    av1.webm_codec = WebmVideoCodec::Av1;
+    for mut output in [
+        OutputModule::for_format(OutputFormat::Gif),
+        OutputModule::for_format(OutputFormat::Uncompressed),
+        OutputModule::for_format(OutputFormat::WebM),
+        alpha,
+        av1,
+    ] {
+        output.audio = AudioOutput::On;
+        let render = |free: u64| {
+            let bytes = Arc::new(Mutex::new(Vec::new()));
+            let saved = bytes.clone();
+            let sink = move |_: &str, data: Vec<u8>| *saved.lock().unwrap() = data;
+            let job = Job {
+                project: &p,
+                comp: cid,
+                footage: &NoFootage,
+                expr: None,
+                accel: None,
+                settings: &settings,
+                output: &output,
+                path: "movie",
+                sink: Some(&sink),
+                nested_switches: true,
+                options: JobOptions { free_memory: Some(&|| Some(free)), ..Default::default() },
+            };
+            let mut progress = Vec::new();
+            let report = export(&job, &mut |pr| {
+                progress.push(pr.done);
+                true
+            })
+            .unwrap();
+            assert_eq!(progress.last(), Some(&report.frames));
+            let data = std::mem::take(&mut *bytes.lock().unwrap());
+            assert!(!data.is_empty());
+            (progress, data)
+        };
+        let (normal, expected) = render(u64::MAX);
+        let (limited, data) = render(0);
+        assert!(limited.len() > normal.len(), "{:?}", output.format);
+        assert!(limited.windows(2).all(|p| p[1] == p[0] + 1));
+        assert!(data == expected, "{:?} changed when rendering one frame at a time", output.format);
+    }
 }

@@ -102,11 +102,48 @@ pub(crate) fn import_effects<'f, 'a>(
         }
         let params = defs.params(&fx);
         report_records_without_definition(&fx, &params, cx, &shown, col);
+        // Apply Color LUT carries its LUT in the instance's `sdat`: one that cannot be read leaves
+        // the effect a placeholder, as an effect without a counterpart.
+        let mut color_lut = None;
+        let found = match found {
+            Some((map, _)) if map.extra == Extra::ColorLut => match crate::import::color_lut::read(&fx) {
+                Ok(lut) => {
+                    color_lut = lut;
+                    found
+                }
+                Err(why) => {
+                    col.lose_with(LossCategory::Effects, || format!("{}: {why}", lost()));
+                    None
+                }
+            },
+            other => other,
+        };
         let Some((map, spec)) = found else {
             // No counterpart: kept as a placeholder that renders nothing, for expressions (#3087).
             let mut group = crate::import::placeholder::placeholder(&fx, &params, cx, &shown, ids, refs, col);
             set_enabled(&fx, &mut group, cx, &shown, col);
-            col.lose_unmapped_effect(fx.match_name(), || format!("{}, kept without rendering", lost()));
+            // A pseudo effect renders nothing in After Effects either: its controls are all it
+            // holds, so keeping them is no loss when they stay addressable, and it is not a
+            // plug-in to find. One that cannot answer every reference the original did (a
+            // twirl-down group's index, or a match name an expression uses) is a control-reference
+            // fidelity loss, so importing it takes the usual opt-in.
+            if crate::import::placeholder::is_pseudo(fx.match_name()) {
+                if !crate::import::placeholder::fully_addressable(&params) {
+                    // Named once per match name, in a group of its own (apart from missing
+                    // plug-ins), so many other losses cannot hide it (#3365).
+                    let key = format!("{} (kept flat)", fx.match_name());
+                    col.lose_unmapped_effect(&key, || {
+                        format!(
+                            "{}: '{}' pseudo effect '{shown}' ({}) kept flat: an expression addressing its controls by match name, or by a numeric index that counts twirl-down groups, can resolve differently",
+                            cx.comp,
+                            cx.layer,
+                            fx.match_name()
+                        )
+                    });
+                }
+            } else {
+                col.lose_unmapped_effect(fx.match_name(), || format!("{}, kept without rendering", lost()));
+            }
             col.imported.placeholder_effects = col.imported.placeholder_effects.saturating_add(1);
             target.children.push(Node::Group(group));
             continue;
@@ -118,6 +155,8 @@ pub(crate) fn import_effects<'f, 'a>(
             crate::import::lumetri::import_lumetri(&fx, &params, cx, &shown, ParamOut { group: &mut group, refs: &mut *refs, col: &mut *col });
         } else if map.extra == Extra::Cryptomatte {
             import_cryptomatte(&fx, &params, cx, &shown, &mut group, col);
+        } else if map.extra == Extra::ColorLut {
+            import_color_lut(color_lut, &lost(), &mut group, col);
         } else {
             for p in &params {
                 import_param(&fx, map, p, cx, &shown, ParamOut { group: &mut group, refs: &mut *refs, col: &mut *col });
@@ -134,6 +173,20 @@ pub(crate) fn import_effects<'f, 'a>(
         }
         col.imported.effects = col.imported.effects.saturating_add(1);
         target.children.push(Node::Group(group));
+    }
+}
+
+/// Apply Color LUT: the decoded LUT as the effect's inline `.cube` text (none set: the effect stays
+/// empty); `here` names the effect for the report.
+fn import_color_lut(lut: Option<crate::import::color_lut::ColorLut>, here: &str, group: &mut PropGroup, col: &mut Collector) {
+    let Some(lut) = lut else { return };
+    if let Some(why) = lut.approximate {
+        col.lose_with(LossCategory::Effects, || {
+            format!("{here}: {why}, so the LUT is sampled on a {0}x{0}x{0} grid and only approximates the original", lut.size)
+        });
+    }
+    if let Some(prop) = group.prop_mut("lut") {
+        prop.value = Value::Str(lut.cube);
     }
 }
 
@@ -596,7 +649,7 @@ fn import_extra(fx: &AepEffect<'_, '_>, extra: Extra, p: &EffectParam<'_, '_>, h
             },
             None => col.lose_with(LossCategory::Effects, || format!("{here}: the Channel Info data is not in the sampled layout, the object ID channel used")),
         },
-        Extra::None | Extra::Lumetri | Extra::Cryptomatte => {}
+        Extra::None | Extra::Lumetri | Extra::Cryptomatte | Extra::ColorLut => {}
     }
 }
 

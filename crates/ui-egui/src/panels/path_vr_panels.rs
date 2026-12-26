@@ -32,7 +32,7 @@ fn area(ui: &mut egui::Ui, rect: Rect) -> egui::Ui {
 }
 
 /// Window ▸ Create Nulls From Paths.
-pub fn create_nulls(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
+pub fn create_nulls(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 {
     let t = app.tokens;
     let ctx = ui.ctx().clone();
     let mut ui = area(ui, rect);
@@ -58,17 +58,18 @@ pub fn create_nulls(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     app.auto.add("createNulls.loop", r.rect, "Loop");
     ui.data_mut(|d| d.insert_temp(loop_id, looping));
     run(app, &ctx, acts);
+    ui.min_rect().max.y
 }
 
 /// Window ▸ VR Comp Editor.
-pub fn vr_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
+pub fn vr_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 {
     let t = app.tokens;
     let ctx = ui.ctx().clone();
     let mut ui = area(ui, rect);
     let envs = app.session.execute("comp.vr.environments", json!({})).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
     if envs.is_empty() {
         ui.label(RichText::new(tr("No VR environments yet. Create one with Composition ▸ VR ▸ Create VR Environment…")).color(t.text_faint));
-        return;
+        return ui.min_rect().max.y;
     }
     let sel_id = egui::Id::unique("vrEditor.selected");
     let active = app.session.state.active_comp.map(|c| c.0);
@@ -89,7 +90,7 @@ pub fn vr_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         }
     }
     ui.data_mut(|d| d.insert_temp(sel_id, sel));
-    let Some(env) = envs.iter().find(|e| e["output"] == sel) else { return };
+    let Some(env) = envs.iter().find(|e| e["output"] == sel) else { return ui.min_rect().max.y };
     ui.separator();
     ui.label(RichText::new(tr("360 View Orientation")).strong());
     let view: Vec<f64> = env["view"].as_array().map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
@@ -122,4 +123,5 @@ pub fn vr_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     });
     ui.label(RichText::new(tr("All six face cameras turn together; the scene is not changed.")).color(t.text_faint).small());
     run(app, &ctx, acts);
+    ui.min_rect().max.y
 }

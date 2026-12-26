@@ -3,6 +3,7 @@
 //! the arrow keys, Home / End, Enter and Space work the nodes, and the toolbar switches say whether
 //! they are on.
 
+use crate::support::key;
 use effectcraft_engine::Session;
 use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::dock::PanelKind;
@@ -28,19 +29,14 @@ fn sized(w: f32, hh: f32) -> Harness<'static, EffectcraftApp> {
     id(s.execute("comp.new", json!({"name": "Main", "width": 100, "height": 100, "duration": 2})).unwrap());
     s.execute("layer.addItem", json!({"item": mid})).unwrap();
     s.execute("layer.addItem", json!({"item": inner})).unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(w, hh)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(w, hh))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.state_mut().show_panel(PanelKind::Flowchart);
     h.state_mut().ui.maximized = Some(PanelKind::Flowchart);
     h.run_steps(4);
     h
-}
-
-fn key(h: &mut Harness<'_, EffectcraftApp>, key: Key, modifiers: Modifiers) {
-    for pressed in [true, false] {
-        h.input_mut().events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
-        h.step();
-    }
-    h.run_steps(3);
 }
 
 fn click_at(h: &mut Harness<'_, EffectcraftApp>, p: Pos2) {
@@ -108,7 +104,11 @@ fn the_toolbar_automation_labels_stay_english_in_another_language() {
     let mut s = Session::default();
     s.execute("comp.new", json!({"name": "Main", "width": 100, "height": 100, "duration": 2})).unwrap();
     s.prefs.general.language = "fr".into();
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).allow_missing_glyphs().build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .allow_missing_glyphs()
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.state_mut().show_panel(PanelKind::Flowchart);
     h.state_mut().ui.maximized = Some(PanelKind::Flowchart);
     h.run_steps(4);

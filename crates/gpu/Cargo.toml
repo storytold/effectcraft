@@ -24,11 +24,15 @@ log = { workspace = true }
 rayon = { workspace = true }
 web-time = { workspace = true }
 
+[dev-dependencies]
+# The HLG → SDR reference values the convert kernel is checked against.
+craft-color-transform = { workspace = true }
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 pollster = { workspace = true }
 
-[dev-dependencies]
-effectcraft-text = { workspace = true }
+[target.'cfg(windows)'.dependencies]
+windows-registry = "=0.6.1"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "=0.2.129"

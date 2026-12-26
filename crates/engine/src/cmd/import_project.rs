@@ -13,18 +13,20 @@ use crate::{EngineError, Result, Session, cmd};
 const C: &str = "file.importProject";
 
 /// Whether `path` names a project EffectCraft imports as a project (not as footage).
-pub(crate) fn is_project_path(path: &str) -> bool {
+pub fn is_project_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.ends_with(".ecproj") || lower.ends_with(".ecprojx")
 }
 
-/// Read a project file (JSON or its XML copy), as File ▸ Open does.
-fn read_project(s: &Session, path: &str) -> Result<(Project, Option<String>)> {
-    let bytes = s.services.read_file(path).map_err(|e| EngineError::Other(format!("cannot read {path}: {e}")))?;
+/// Read a project file (JSON or its XML copy), as File ▸ Open does, with the document its footage
+/// is resolved against: observed together with the bytes, so a link changed during the read can't
+/// give one project's bytes another project's folder.
+fn read_project(s: &Session, path: &str) -> Result<(Project, Option<String>, String)> {
+    let (bytes, document, _) = super::file::read_document(s, path, &format!("cannot read {path}"))?;
     let text = String::from_utf8(bytes).map_err(|_| bad(C, format!("{path} is not a text project file")))?;
     let text = if crate::xml_project::is_xml(&text) { crate::xml_project::from_xml(&text).map_err(EngineError::Other)? } else { text };
     let project = Project::from_json(&text).map_err(|e| bad(C, format!("{path} is not a project EffectCraft can open: {e}")))?;
-    Ok((project, effectcraft_project::saved_by(&text)))
+    Ok((project, effectcraft_project::saved_by(&text), document))
 }
 
 /// Footage paths stored in the imported project are resolved against its file
@@ -60,18 +62,24 @@ fn root_comps(project: &Project) -> Vec<ItemId> {
 
 fn import_project(s: &mut Session, p: &Value) -> Result<Value> {
     let path = str_p(p, "path").ok_or_else(|| bad(C, "missing `path` (.ecproj)"))?.to_string();
-    let (mut sub, saved_by) = read_project(s, &path)?;
+    let (mut sub, saved_by, document) = read_project(s, &path)?;
     // (channel selection can't be animated, as in After Effects: said with the import's warnings)
     let lost = crate::upgrade_effects(&mut sub);
-    let file = std::path::Path::new(&path);
-    let missing = resolve_footage(s, &mut sub, &path);
-    s.stored_paths.add(&sub, Some(&path));
-    // The imported project's own render queue stays behind (as for templates).
+    // Refuse before anything of the session changes (its stored footage paths included). The file
+    // itself loaded, so its counter is in range: it is the open project that has no room left.
     let base = s.project.next_id;
-    if sub.next_id.checked_add(base).is_none() {
-        return Err(bad(C, format!("{path} has ids out of range")));
+    if sub.next_id.checked_add(base).is_none_or(|n| n > effectcraft_project::limits::MAX_NEXT_ID) {
+        return Err(bad(C, format!("{path} can't be imported: the open project has no room left for its ids (they would go out of range)")));
     }
+    let file = std::path::Path::new(&path);
+    // Existing freezes can have been created with the stored path or its resolved form.
+    let mut freezes = crate::roto::imported_object_matte_freezes(&sub);
+    let missing = resolve_footage(s, &mut sub, &document);
+    s.stored_paths.add(&sub, Some(&document));
+    // The imported project's own render queue stays behind (as for templates).
+    freezes.extend(crate::roto::imported_object_matte_freezes(&sub));
     essential::offset_ids(&mut sub, base);
+    let preserved = crate::roto::rekey_imported_object_mattes(&mut sub, base, freezes, s.expr.as_deref(), s.services.as_ref(), &s.stored_paths);
     let roots: Vec<ItemId> = root_comps(&sub);
     let folder_name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Imported Project".into());
     let (folder, items) = s.edit("Import Project", None, |proj, st| {
@@ -89,6 +97,9 @@ fn import_project(s: &mut Session, p: &Value) -> Result<Value> {
         st.project_selection = vec![folder];
         Ok((folder, items))
     })?;
+    // The edit queues newly added effects. A still-valid imported freeze already has its mattes.
+    s.roto_pending
+        .retain(|&(comp, layer, uid)| !preserved.contains(&(comp, layer, uid)) || !crate::roto::imported_freeze_matches(&s.project, comp, layer, uid));
     let comps: Vec<Value> = s
         .project
         .comps()

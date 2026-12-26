@@ -1,9 +1,33 @@
 use super::*;
 
+/// The camera a side pane looks through: `view` is the 3D view camera (`None`: the comp's own
+/// camera), `camera` a camera layer picked for the pane (`None`: none picked).
+#[derive(Clone, Copy)]
+pub(crate) struct PaneLens {
+    pub(crate) view: Option<effectcraft_engine::render::three_d::CameraState>,
+    pub(crate) camera: Option<effectcraft_engine::project::LayerId>,
+}
+
 impl EffectcraftApp {
+    /// Frame Render Time: how long the frame on screen in the active viewer took to render, in
+    /// milliseconds (`None` when it wasn't timed). A frame read back from the disk cache is timed
+    /// as its read.
+    pub fn frame_render_ms(&self) -> Option<f64> {
+        let (_, shown) = self.viewer_shown.as_ref()?;
+        let (key, took) = self.viewer_shown_render_time.as_ref()?;
+        let active = self.session.active_comp_id()?;
+        (key == shown && shown.comp == active.0).then_some(took.as_secs_f64() * 1000.0)
+    }
+
+    /// The frame number on screen in the active viewer.
+    #[doc(hidden)]
+    pub fn shown_frame(&self) -> Option<i64> {
+        self.viewer_shown.as_ref().map(|(_, k)| k.frame)
+    }
+
     /// The size of the viewer frame's texture (CPU frames; fitted to the GPU's texture limit).
     pub fn viewer_texture_size(&self) -> Option<[usize; 2]> {
-        self.viewer_tex.as_ref().map(|(t, _, _)| t.size())
+        self.viewer_tex.as_ref().map(|t| t.handle.size())
     }
 
     /// The viewer's current pixels as 8-bit premultiplied RGBA, reading a GPU frame back the
@@ -62,10 +86,11 @@ impl EffectcraftApp {
         self.viewer_bake.id()
     }
 
-    /// The display pass's pipelines on egui-wgpu's device, made the first time (desktop; the
-    /// browser's viewer converts on the CPU for now). `None` without a device.
+    /// The display pass's pipelines on egui-wgpu's device, made the first time. `None` without a
+    /// device, and in the browser until the device has accepted them. (The browser runs only its
+    /// half-float frames through it, see `viewer_tools::draw_through_pass`.)
     pub(crate) fn display_gpu(&mut self) -> Option<Arc<crate::display_gpu::DisplayGpu>> {
-        if cfg!(target_arch = "wasm32") || self.display_gpu_failed {
+        if self.display_gpu_failed {
             return None;
         }
         if self.display_gpu.is_none() {
@@ -78,7 +103,16 @@ impl EffectcraftApp {
                 }
             }
         }
-        self.display_gpu.clone()
+        match self.display_gpu.as_ref()?.accepted() {
+            Some(true) => self.display_gpu.clone(),
+            Some(false) => {
+                self.display_gpu = None;
+                self.display_gpu_failed = true;
+                None
+            }
+            // (the CPU pass meanwhile)
+            None => None,
+        }
     }
 
     /// The viewer's Resolution: the active composition's (saved with the project).
@@ -98,6 +132,26 @@ impl EffectcraftApp {
         // play back, and frames cached by a preview stay on screen when it stops.
         let res = self.viewer_res();
         let full = res.scale(zoom, ppp);
+        let viewer = &self.ui.viewer;
+        let editing = viewer.interacting || viewer.property_interacting;
+        if res.is_auto() && self.session.active_comp_id().is_some_and(|comp| self.cpu_preview(comp, full)) {
+            if viewer.cpu_preview == craft_preview_policy::Mode::Accuracy {
+                return full;
+            }
+            // The existing Fast Previews switch controls adaptive drags, including Off.
+            let (_, factor) = self.session.state.viewer.fast_previews.render(editing);
+            let limit = viewer.cpu_preview.scale_limit(true, editing || self.playback.playing, editing && factor < 1.0);
+            if limit < 1.0 {
+                let reduced = full.min((full * limit).max(self.session.prefs.adaptive_limit()));
+                if viewer.cpu_preview == craft_preview_policy::Mode::Adaptive
+                    && self.playback.playing
+                    && let Some((scale, _)) = self.playback.adaptive
+                {
+                    return reduced.min(scale);
+                }
+                return reduced;
+            }
+        }
         // A preview that couldn't keep up stepped down (`step_down`).
         if self.playback.playing
             && res.is_auto()
@@ -121,6 +175,10 @@ impl EffectcraftApp {
     /// The key of frame 0 of `comp`'s viewer frames at `scale` (the content, view and render
     /// options are the same for every frame: loops compute this once).
     pub fn frame_series(&self, comp: ItemId, scale: f64) -> FrameKey {
+        self.series_with_opts(comp, scale, &self.frame_opts(comp, scale))
+    }
+
+    fn series_with_opts(&self, comp: ItemId, scale: f64, opts: &RenderOpts) -> FrameKey {
         FrameKey {
             revision: self.session.revision,
             content: self.frames.content_of(&self.session.project, self.session.revision, comp),
@@ -128,8 +186,56 @@ impl EffectcraftApp {
             frame: 0,
             scale: (scale * 1000.0).round() as u32,
             view: self.view_hash(comp),
-            opts: frames::opts_hash(&self.frame_opts(comp, scale)) ^ self.roto_model_stamp() ^ self.lut_stamp() ^ self.purge_stamp(),
+            // Native textures cannot satisfy a later CPU-only request.
+            opts: frames::opts_hash(opts) ^ self.key_stamps() ^ (u64::from(opts.backend == effectcraft_engine::render::Backend::Gpu) << 63),
         }
+    }
+
+    /// The parts of a viewer frame's key the project does not hold (the Roto Brush model in use,
+    /// LUT files changed on disk, purged caches): every frame key the viewers ask for carries them.
+    fn key_stamps(&self) -> u64 {
+        self.roto_model_stamp() ^ self.lut_stamp() ^ self.purge_stamp()
+    }
+
+    /// The frame the side pane at layout position `pos` of the view layout shows: frame `frame` of
+    /// `comp` at `scale` through the 3D view camera `view` (`None`: through the comp's own camera,
+    /// as an Active Camera pane or a 2D comp's panes show it; `camera`: a camera layer picked for
+    /// the pane, evaluated at each frame's own time), a draft of the whole frame. As a
+    /// passive viewer's: the cached frame, or while that renders (an edit, a drag) the newest
+    /// completed revision of the same frame after `drawn`, the frame the pane drew last, never
+    /// another time or view. Until the exact frame is cached it stays asked for, one queued frame
+    /// per pane (`Frames::request_pane`); a frame the pane has drawn is not asked for again. The
+    /// key of the exact frame comes back either way.
+    pub(crate) fn pane_frame(
+        &self,
+        comp: ItemId,
+        frame: i64,
+        scale: f64,
+        lens: PaneLens,
+        pos: usize,
+        drawn: Option<FrameKey>,
+    ) -> (FrameKey, Option<(FrameKey, frames::FrameImage)>) {
+        let opts = RenderOpts { view: lens.view, camera: lens.camera, draft: true, roi: None, ..self.frame_opts(comp, scale) };
+        let view_key = view_key(lens.view);
+        let key = FrameKey {
+            revision: self.session.revision,
+            content: self.frames.content_of(&self.session.project, self.session.revision, comp),
+            comp: comp.0,
+            frame,
+            scale: (scale * 1000.0).round() as u32,
+            view: view_key,
+            opts: frames::opts_hash(&opts) ^ self.key_stamps(),
+        };
+        if drawn == Some(key) {
+            return (key, None);
+        }
+        let got = self.frames.get_for_viewer(&key, drawn.as_ref());
+        if got.as_ref().is_none_or(|(k, _)| *k != key)
+            && let Some(c) = self.session.project.comp(comp)
+        {
+            self.frames.request_pane(&self.render_source(), key, comp, c.frame_rate.tick_of(frame), opts, pos);
+        }
+        (key, got)
     }
 
     /// Changes when the Roto Brush model in use does: a frame drawn with the classic fallback while the model loaded
@@ -182,14 +288,14 @@ impl EffectcraftApp {
         if let Some(r) = roi {
             r.map(f64::to_bits).hash(&mut h);
         }
-        let Some(cam) = self.session.view_camera(comp) else { return if roi.is_some() { h.finish() | 1 } else { 0 } };
-        for row in cam.view.0 {
-            for v in row {
-                v.to_bits().hash(&mut h);
-            }
+        // A picked camera layer is hashed by its id, not by the camera as it is at the playhead:
+        // the frames of the series look through it at their own times.
+        let picked = self.session.view_camera_layer(comp);
+        if let Some(id) = picked {
+            id.0.hash(&mut h);
         }
-        cam.zoom.to_bits().hash(&mut h);
-        cam.ortho.hash(&mut h);
+        let Some(cam) = self.session.view_override(comp) else { return if roi.is_some() || picked.is_some() { h.finish() | 1 } else { 0 } };
+        hash_camera(&cam, &mut h);
         h.finish() | 1
     }
 
@@ -218,23 +324,48 @@ impl EffectcraftApp {
         self.request_frame_with(comp, frame, scale, frames::Frames::request_background);
     }
 
+    /// Whether viewer frames are half floats now (32 bpc, see [`frames::f16_frames`]). Not while
+    /// the browser's viewer draws plainly ([`Self::gpu_display`]): its GPU compositor then keeps
+    /// frames on the GPU as 8-bit textures finished with the HDR step, and the frame workers send
+    /// 8-bit frames too, so playback there stays as fast as before. With exposure, a channel
+    /// view, a region of interest or the Extended Viewer the frames are half floats, so exposure
+    /// acts on the full range.
+    pub(crate) fn f16_viewer_frames(&self) -> bool {
+        frames::f16_frames(&self.session.project.settings) && !self.gpu_display()
+    }
+
     /// Render options of viewer frames of `comp` at `scale`.
     pub fn frame_opts(&self, comp: ItemId, scale: f64) -> RenderOpts {
+        let base = self.viewer_base_scale.filter(|(id, _)| *id == comp).map_or(scale, |(_, s)| s);
         let (draft, _) = self.session.state.viewer.fast_previews.render(self.ui.viewer.interacting || self.ui.viewer.property_interacting);
         let roi = self.viewer_region(comp);
         RenderOpts {
             scale,
             motion_blur: true,
             guides: true,
-            draft: self.ui.viewer.fast_preview || draft,
-            view: self.session.view_camera(comp),
+            draft: self.ui.viewer.fast_preview
+                || draft
+                || (self.ui.viewer.cpu_preview == craft_preview_policy::Mode::Performance
+                    && (self.cpu_preview(comp, scale) || (base != scale && self.cpu_preview(comp, base)))
+                    && (self.playback.playing || self.ui.viewer.interacting || self.ui.viewer.property_interacting)),
+            view: self.session.view_override(comp),
+            // A picked camera layer is not evaluated here: the renderer does it at each frame's
+            // own time, and the key stays the same for every frame of the series.
+            camera: self.session.view_camera_layer(comp),
             roi,
-            backend: effectcraft_engine::render::Backend::Auto,
+            // The desktop opt-in requests a resident chain. Auto benchmarks
+            // individual frames with a blocking GPU wait and may switch to CPU.
+            // The worker still retries in software if the GPU rejects a frame.
+            backend: if cfg!(not(target_arch = "wasm32")) && self.gpu_display_at(comp, scale) {
+                effectcraft_engine::render::Backend::Gpu
+            } else {
+                effectcraft_engine::render::Backend::Auto
+            },
             nested_switches: self.session.prefs.general.switches_affect_nested_comps,
             draft_shadows: self.session.prefs.three_d.realtime_shadows,
             // 32 bpc: half-float frames without the HDR step; the display pass applies it after
-            // the viewer's exposure (#2797).
-            skip_hdr_step: frames::f16_frames(&self.session.project.settings),
+            // the viewer's exposure (#2797, #3346).
+            skip_hdr_step: self.f16_viewer_frames(),
             proxy: Default::default(),
         }
     }
@@ -247,19 +378,53 @@ impl EffectcraftApp {
         request: fn(&frames::Frames, &frames::RenderSource, FrameKey, ItemId, Tick, RenderOpts),
     ) {
         let Some(c) = self.session.project.comp(comp) else { return };
-        let key = self.frame_key(comp, frame, scale);
         let t = c.frame_rate.tick_of(frame);
         let opts = self.frame_opts(comp, scale);
-        request(&self.frames, &self.render_source(), key, comp, t, opts);
+        // A worker can finish an Auto measurement between calls. Hash the exact
+        // options queued below instead of independently querying the picker twice.
+        let key = FrameKey { frame, ..self.series_with_opts(comp, scale, &opts) };
+        let mut source = self.render_source();
+        if cfg!(not(target_arch = "wasm32")) {
+            source.gpu_display = opts.backend == effectcraft_engine::render::Backend::Gpu;
+        }
+        request(&self.frames, &source, key, comp, t, opts);
     }
+}
+
+/// Hash a 3D view camera (its view matrix, zoom and projection) into `h`, for frame keys.
+/// The `view` of a frame key rendered through the 3D view camera `view` (0: through the comp's
+/// own camera). The viewer's own key carries the same hash while no region is shown
+/// ([`EffectcraftApp::view_hash`]).
+pub(crate) fn view_key(view: Option<effectcraft_engine::render::three_d::CameraState>) -> u64 {
+    view.map_or(0, |cam| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        hash_camera(&cam, &mut h);
+        std::hash::Hasher::finish(&h) | 1
+    })
+}
+
+fn hash_camera(cam: &effectcraft_engine::render::three_d::CameraState, h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    for row in cam.view.0 {
+        for v in row {
+            v.to_bits().hash(h);
+        }
+    }
+    cam.zoom.to_bits().hash(h);
+    cam.ortho.hash(h);
 }
 
 #[cfg(test)]
 mod tests {
+    /// The LUT generation is process-wide: a test that changes a LUT file moves it for every
+    /// viewer in the process, so the tests that read frame keys run one at a time.
+    static LUT_GENERATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// #3493: the viewer shows the frame again once the LUT file it was graded with changes,
     /// though its key was otherwise the same (same project revision, frame and options).
     #[test]
     fn the_viewer_shows_a_lut_file_changed_on_disk() {
+        let _serial = LUT_GENERATION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let lut = dir.path().join("viewer.cube");
         let write = |text: &str, secs: u64| {
@@ -273,7 +438,10 @@ mod tests {
         session.execute("layer.newSolid", serde_json::json!({"color": "#808080"})).unwrap();
         session.execute("effect.apply", serde_json::json!({"layer": 1, "effect": "Apply Color LUT"})).unwrap();
         session.execute("prop.set", serde_json::json!({"layer": 1, "path": "effects/#1/lut", "value": lut.to_string_lossy()})).unwrap();
-        let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_eframe(|_| crate::EffectcraftApp::new(session));
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .with_context_setup(crate::framework::install_headless)
+            .build_eframe(|_| crate::EffectcraftApp::new(session));
         let centre = |h: &egui_kittest::Harness<'_, crate::EffectcraftApp>| {
             h.state().viewer_image.as_ref().map(|img| img.pixels[img.pixels.len() / 2 + img.size[0] / 2].r())
         };
@@ -299,6 +467,7 @@ mod tests {
     /// frame having the key of the one on screen. A reload's purge gives the frames new keys, once.
     #[test]
     fn the_viewers_show_a_still_reloaded_at_the_same_size() {
+        let _serial = LUT_GENERATION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let png = dir.path().join("still.png");
         let save = |rgb: [u8; 3]| image::RgbaImage::from_pixel(64, 36, image::Rgba([rgb[0], rgb[1], rgb[2], 255])).save(&png).unwrap();
@@ -308,7 +477,10 @@ mod tests {
         let cid = session.active_comp_id().unwrap();
         let item = session.execute("file.import", serde_json::json!({"paths": [png.to_string_lossy()]})).unwrap()["items"][0].clone();
         session.execute("layer.addItem", serde_json::json!({"item": item})).unwrap();
-        let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_eframe(|_| crate::EffectcraftApp::new(session));
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .with_context_setup(crate::framework::install_headless)
+            .build_eframe(|_| crate::EffectcraftApp::new(session));
         let centre = |h: &egui_kittest::Harness<'_, crate::EffectcraftApp>| {
             h.state().viewer_image.as_ref().map(|img| img.pixels[img.pixels.len() / 2 + img.size[0] / 2].r())
         };

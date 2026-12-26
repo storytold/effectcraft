@@ -19,8 +19,12 @@
 //!     [--keyint FRAMES] [--webm-codec vp9|av1] [--audio-bitrate KBPS] [--opus-app audio|voice]
 //!     [--exr-compression none|rle|zips|zip|piz|pxr24|b44|b44a|dwaa|dwab] [--exr-depth half|float]
 //!     (a relative --out is relative to the working directory; --queue outputs follow the project's own settings)
-//!     [--progress]  report progress on stderr when it is not a terminal, up to four lines a second:
+//!     [--allow-missing]  render an item whose footage is missing or unreadable anyway (it fails otherwise, exit 1)
+//!     [--progress]  report queue progress on piped stderr up to four times a second, plus a final line on success:
 //!     `progress <frames done> <frames total> <seconds elapsed> <seconds left, or - when unknown>`
+//!     Counts frames once per output module across the queue. Elapsed time starts with the job.
+//!     Item descriptions start with `render: `. Line breaks in descriptions and diagnostics become spaces.
+//!     [--allow-missing-effects]  render although the project uses effects that are not installed (default: exit 1)
 //! effectcraft-cli render --template T.ectemplate [--values V.json] --out FILE
 //! effectcraft-cli render-frame --template T.ectemplate [--values V.json] [--time S] [--out F.png]
 //! effectcraft-cli render F.ecproj --queue                    render the project's Render Queue
@@ -32,13 +36,16 @@
 //!     (classical engine, MobileSAM and SAM 2.1 (any installed size) when installed; IoU, flicker, re-appearance, seconds per frame)
 //! effectcraft-cli script FILE.jsx [F.ecproj] | --eval CODE    run an After Effects-style script
 //! effectcraft-cli replay SCRIPT.jsonl [--keep-going]        replay a repro script (docs/agents.md)
-//! effectcraft-cli mcp [--autosave | --bridge PORT]            MCP server on stdio
+//! effectcraft-cli mcp [--headless] [--when-closed launch|headless|error] [--autosave]   MCP server on stdio
 //!
 //! Project:  --project F.ecproj (or a positional *.ecproj) | --demo | --empty   (default: demo; mcp: empty)
 //! Saving:   --save (back to --project) | --save-as F.ecproj
 //! GPU:      --gpu renders on the GPU compositor (GPU Acceleration) when an adapter exists;
 //!           the default is the CPU (Software Rendering)
-//! Bridge:   --bridge PORT drives a running `effectcraft --control PORT` instead of a headless session
+//! Bridge:   --bridge PORT drives a running `effectcraft --control PORT` instead of a headless session,
+//!           signed in with the token the app keeps for that port (`control/PORT.token` in the
+//!           settings folder, or EFFECTCRAFT_CONTROL_TOKEN)
+//!           (`mcp --bridge` is deprecated: plain `mcp` finds the open window by itself)
 //! Output:   --json for one compact JSON document on stdout (errors: {"error": …}, exit 1)
 //! ```
 //!
@@ -117,15 +124,24 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
          [--jpeg-quality N] [--bitrate KBPS] [--prores PROFILE] [--audio auto|on|off]
          [--profile main|main10] [--level auto|4.1] [--rate-control bitrate|quality] [--video-quality N]
          [--keyint FRAMES] [--webm-codec vp9|av1] [--audio-bitrate KBPS] [--opus-app audio|voice]
-         [--exr-compression C] [--exr-depth half|float] | --queue
+         [--exr-compression C] [--exr-depth half|float] [--allow-missing] | --queue
                                            (formats h264|hevc|av1|prores|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff;
-                                           --profile..--keyint: HEVC / AV1, --audio-bitrate/--opus-app: WebM Opus;
+                                           --profile..--video-quality: HEVC / AV1, --keyint: H.264 / HEVC / AV1 / WebM;
+                                           --audio-bitrate/--opus-app: WebM Opus only (MP4 AAC targets 160 kbps per channel);
                                            --exr-compression none|rle|zips|zip|piz|pxr24|b44|b44a|dwaa|dwab
                                            (default zip; pxr24 on float, b44/b44a on half and dwaa/dwab are lossy),
                                            --exr-depth (default float): OpenEXR)
                                            a relative --out is relative to the working directory
+                                           --allow-missing: render an item whose footage is missing or unreadable
+                                           anyway (it fails with exit 1 otherwise)
                                            --progress: progress lines on stderr when it is not a terminal
                                            (progress <frames done> <total> <seconds elapsed> <seconds left|->)
+                                           Counts frames per output across the queue and seconds since job start.
+                                           Prefixes item descriptions with `render: ` and replaces line breaks
+                                           in descriptions and diagnostics with spaces.
+                                           --allow-missing-effects: render although the project uses effects
+                                           that are not installed (default: exit 1 naming them; EFFECTCRAFT_HELPERS=1
+                                           starts the external effect helpers first)
   render/render-frame --template T.ectemplate [--values V.json]   render one template instance
   bench [--comp C] [--time S] [--scale K] [--n N] [--play N] [--gpu [--adv3d]]   per-layer/effect render timings;
                                            --play N renders N consecutive frames with/without the layer cache;
@@ -142,10 +158,18 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
   replay SCRIPT.jsonl [--keep-going]       replay a repro script headless (journal.export, crash repros):
                                            per-step ok/error and the first failure; exits 1 when a step
                                            fails, an expectation is not met or a command panics
-  mcp [--autosave | --bridge PORT]         MCP server (JSON-RPC over stdio); --autosave preserves unsaved headless work
+  mcp [--headless] [--when-closed launch|headless|error]
+                                           MCP server (JSON-RPC over stdio): the open EffectCraft window while the
+                                           ArtCraft Launcher's Settings > AI agents switch lets agents use it, else
+                                           a session without a window; when EffectCraft is closed, the choice in
+                                           Settings > AI Agents (or --when-closed); --headless never uses the window
+      [--autosave]                         headless only: preserves unsaved headless work
       [--automation-read-root DIR] [--automation-write-root DIR]
-                                           confine the agent's file access: reads under a read or write root,
-                                           writes under a write root (each repeatable); scripts are refused
+                                           the agent's file access: reads under a read or write root,
+                                           writes under a write root (repeatable; one write root unless
+                                           --headless); without a root, that direction is denied in a
+                                           session without a window; scripts are refused
+      [--bridge PORT]                      deprecated: drives `effectcraft --control PORT`
 options: --project F.ecproj | --demo | --empty   --save | --save-as F   --bridge PORT   --json   --gpu
 <comp>: id or name, '-' = active comp; <layer>: id, '#n' or name; <value>: JSON or bare string";
 
@@ -204,6 +228,7 @@ const VALUED: &[&str] = &[
     // mcp
     "--automation-read-root",
     "--automation-write-root",
+    "--when-closed",
 ];
 
 /// Options without a value. Any other `--option` is a usage error.
@@ -221,13 +246,16 @@ const FLAGS: &[&str] = &[
     "--transparent",
     "--work-area",
     "--queue",
+    "--allow-missing",
     "--ops",
     "--roto",
     "--small",
     "--adv3d",
     "--autosave",
+    "--headless",
     "--keep-going",
     "--progress",
+    "--allow-missing-effects",
 ];
 
 struct Args {
@@ -317,6 +345,16 @@ fn main() {
         Ok(raw) => raw,
         Err(e) => fail_usage(&e),
     };
+    // The Launcher's Nightly profile flags belong to the desktop app only. Refuse them before any
+    // argument is parsed, so no script can drive a profile outside the Launcher's control (exit 2).
+    // Written without a leading `--` in the literal so the option table stays the one place that
+    // declares options (`every_option_read_is_declared`).
+    const DESKTOP_PROFILE_FLAGS: [&str; 2] = ["launch-profile", "profile-root"];
+    if let Some(flag) =
+        raw.iter().find(|a| a.starts_with('-') && DESKTOP_PROFILE_FLAGS.iter().any(|name| a.trim_start_matches('-').split('=').next() == Some(*name)))
+    {
+        fail_usage(&format!("`{flag}` selects the desktop Nightly profile; effectcraft-cli has no launch profile"));
+    }
     if matches!(raw.first().map(String::as_str), Some("--version" | "-V" | "version")) {
         say!("effectcraft-cli {}", env!("CARGO_PKG_VERSION"));
         return;
@@ -334,15 +372,18 @@ fn main() {
         fail_usage("missing subcommand");
     }
     let cmd = args.pos.remove(0);
+    let progress = cmd == "render" && piped_progress(&args);
     match run(&cmd, &args, json_out) {
         Ok(()) if stdout_broken() => std::process::exit(1),
         Ok(()) => {}
-        Err(Failure::Usage(e)) => fail_usage(&e),
+        Err(Failure::Usage(e)) => fail_usage(&diagnostic(e, progress)),
         Err(Failure::Error(e)) => {
             if json_out {
                 say!("{}", json!({"error": e}));
             }
-            note!("effectcraft-cli {cmd}: {e}");
+            let e = diagnostic(e, progress);
+            let detail = e.strip_prefix(&format!("{cmd}: ")).unwrap_or(&e);
+            note!("effectcraft-cli {cmd}: {detail}");
             std::process::exit(1);
         }
     }
@@ -356,6 +397,14 @@ fn fail_usage(e: &str) -> ! {
 enum Failure {
     Usage(String),
     Error(String),
+}
+impl Failure {
+    /// The message, without the usage hint.
+    fn message(self) -> String {
+        match self {
+            Failure::Usage(m) | Failure::Error(m) => m,
+        }
+    }
 }
 impl From<effectcraft_automation::Error> for Failure {
     fn from(e: effectcraft_automation::Error) -> Self {
@@ -459,23 +508,39 @@ fn backend(args: &Args, default_demo: bool) -> Result<Backend, Failure> {
         if args.project.is_some() || args.flag("--demo") {
             return usage_err("--bridge drives the running app's project; use `exec file.open` to open another");
         }
-        return Ok(Backend::bridge(addr)?);
+        // The app keeps a per-launch token for its port (#2122); read again on every connection.
+        let sign_in = effectcraft_automation::SignIn::Control(effectcraft_automation::control_token::app(
+            effectcraft_host::config_dir,
+            effectcraft_host::app_dirs::current().mode == effectcraft_host::app_dirs::Mode::Platform,
+        ));
+        return Ok(Backend::bridge(addr, sign_in)?);
     }
     let mut b = Backend::headless(session(args)?);
+    open_start_project(&mut b, args, default_demo)?;
+    Ok(b)
+}
+
+/// Opens `--project`, or the demo project with `--demo` (or by default), through `b`'s checks.
+fn open_start_project(b: &mut Backend, args: &Args, default_demo: bool) -> Result<(), Failure> {
     if let Some(p) = &args.project {
         b.exec("file.open", json!({"path": p}))?;
     } else if args.flag("--demo") || (default_demo && !args.flag("--empty")) {
         b.exec("file.openDemoProject", json!({}))?;
     }
-    Ok(b)
+    Ok(())
 }
 
 /// A wired session whose caches share the budget of the installed RAM (#3941); `--gpu` attaches
 /// the GPU compositor (renders then follow the project's renderer setting, GPU Acceleration by
 /// default).
 fn session(args: &Args) -> Result<effectcraft_engine::Session, Failure> {
+    wired_session(args.flag("--autosave"), args.flag("--gpu"))
+}
+
+/// [`session`] for `--autosave` and `--gpu` as given.
+fn wired_session(autosave: bool, gpu: bool) -> Result<effectcraft_engine::Session, Failure> {
     let mut s = effectcraft_host::headless_session();
-    if args.flag("--autosave") {
+    if autosave {
         let dir = effectcraft_host::config_dir().ok_or_else(|| Failure::Error("--autosave: no config directory; set EFFECTCRAFT_CONFIG_DIR".into()))?;
         // Read only auto-save settings. Opting in must not change headless rendering or load
         // the desktop's models, shortcuts, disk cache or recovery sentinel.
@@ -486,11 +551,16 @@ fn session(args: &Args) -> Result<effectcraft_engine::Session, Failure> {
         }
         s.prefs.normalize();
     }
-    if args.flag("--gpu") {
+    if gpu {
         let g = effectcraft_gpu::Gpu::try_headless().map_err(|e| Failure::Error(format!("--gpu: no usable GPU adapter ({e})")))?;
         s.accel = Some(std::sync::Arc::new(g));
     } else {
         s.accel_note = Some("headless: renders on the CPU unless started with --gpu".into());
+    }
+    // `EFFECTCRAFT_HELPERS=1` starts the effect helpers as it does for the desktop app, so a
+    // project that uses their effects renders them without a scan command first.
+    for e in effectcraft_host::start_helpers_if_opted_in(&mut s) {
+        note!("effect helpers: {e}");
     }
     Ok(s)
 }
@@ -824,13 +894,7 @@ fn run(cmd: &str, args: &Args, json_out: bool) -> Result<(), Failure> {
             if args.flag("--autosave") && args.opt("--bridge").is_some() {
                 return usage_err("--autosave is for headless MCP; the bridged app owns its auto-saves");
             }
-            let mut b = backend(args, false)?;
-            let (read, write) = (args.opts("--automation-read-root"), args.opts("--automation-write-root"));
-            if !read.is_empty() || !write.is_empty() {
-                let roots = |r: Vec<&str>| r.into_iter().map(std::path::PathBuf::from).collect::<Vec<_>>();
-                b.confine(effectcraft_automation::confine::Confinement::new(&roots(read), &roots(write))?);
-            }
-            let server = McpServer::new(b);
+            let server = McpServer::new(mcp_backend(args)?);
             let mut server = if args.flag("--autosave") {
                 let root =
                     effectcraft_host::config_dir().ok_or_else(|| Failure::Error("--autosave: no config directory; set EFFECTCRAFT_CONFIG_DIR".into()))?;
@@ -847,6 +911,93 @@ fn run(cmd: &str, args: &Args, json_out: bool) -> Result<(), Failure> {
         other => return usage_err(&format!("unknown subcommand `{other}`")),
     }
     Ok(())
+}
+
+/// Where `mcp` runs its tools. Plain `mcp`: the open window while the ArtCraft Launcher's switch
+/// lets agents use EffectCraft, otherwise a session without a window, looked up before every call
+/// (`effectcraft_automation::agents`). `--headless`, `--autosave` and the project options (`--project`,
+/// `--demo`, `--empty`) always run headless; `--bridge PORT` (deprecated) drives one
+/// `effectcraft --control PORT`.
+fn mcp_backend(args: &Args) -> Result<Backend, Failure> {
+    use effectcraft_automation::agents::{self, LiveConfig};
+    let roots = |r: Vec<&str>| r.into_iter().map(std::path::PathBuf::from).collect::<Vec<_>>();
+    let (read, write) = (roots(args.opts("--automation-read-root")), roots(args.opts("--automation-write-root")));
+    let when_closed = match args.opt("--when-closed") {
+        Some(v) => Some(
+            craft_control::agents::WhenAppClosed::parse(v)
+                .ok_or_else(|| Failure::Usage(format!("--when-closed takes launch, headless or error, not `{v}`")))?,
+        ),
+        None => None,
+    };
+    let headless = args.flag("--headless") || args.flag("--autosave") || args.project.is_some() || args.flag("--demo") || args.flag("--empty");
+    if args.opt("--bridge").is_some() {
+        if args.flag("--headless") || when_closed.is_some() {
+            return usage_err("--bridge drives one running app: it can't be combined with --headless or --when-closed");
+        }
+        note!(
+            "effectcraft-cli: `mcp --bridge` is deprecated and will be removed: plain `mcp` finds the open EffectCraft window by itself while the ArtCraft Launcher's Settings > AI agents switch lets agents use EffectCraft"
+        );
+    } else if headless && when_closed.is_some() {
+        return usage_err("--when-closed is for a session that may use the open window: --headless, --autosave and the project options always run without it");
+    }
+    let config_dir = effectcraft_host::config_dir();
+    if config_dir.is_none() && when_closed.is_some_and(|w| w != craft_control::agents::WhenAppClosed::Headless) {
+        return Err(Failure::Error(
+            "--when-closed launch and error need EffectCraft's settings folder to find the open window, and there is none: set EFFECTCRAFT_CONFIG_DIR, or use --when-closed headless".into(),
+        ));
+    }
+    // With agents let in, a session that can't read the agent settings mustn't quietly run
+    // without their folders.
+    if config_dir.is_none() && args.opt("--bridge").is_none() && !headless && when_closed.is_none() && agents::allowed_now() {
+        return Err(Failure::Error(
+            "EffectCraft has no settings folder, so plain mcp can't read the agent settings: set EFFECTCRAFT_CONFIG_DIR, or use --headless with --automation-read-root / --automation-write-root".into(),
+        ));
+    }
+    let (true, Some(config_dir)) = (args.opt("--bridge").is_none() && !headless, config_dir) else {
+        if args.opt("--bridge").is_some() {
+            let mut b = backend(args, false)?;
+            // The deprecated bridge keeps its old rule (the app it drives decides), confined only
+            // when roots are given.
+            if !read.is_empty() || !write.is_empty() {
+                b.confine(effectcraft_automation::confine::Confinement::new(&read, &write)?);
+            }
+            return Ok(b);
+        }
+        // A headless session reaches only the automation roots, as in every Craft app's `mcp`: a
+        // direction without a root grants nothing. Confined before `--project` opens, so the
+        // start project must lie inside them too.
+        let mut b = Backend::headless(session(args)?);
+        {
+            let mut read = read;
+            // `--autosave` keeps its checkpoints in the write root when there is one (#4364),
+            // which the session may read already. Given only read roots it would have to write
+            // outside them, so that is refused. Without roots, it recovers from its checkpoints
+            // in the settings folder (open_project latestPath), so it may read them.
+            if args.flag("--autosave") && write.is_empty() && !read.is_empty() {
+                return usage_err("--autosave writes checkpoints: with --automation-read-root, give an --automation-write-root to keep them in");
+            }
+            if let (true, true, Some(root), Some(s)) = (args.flag("--autosave"), write.is_empty(), effectcraft_host::config_dir(), b.session()) {
+                let folder = effectcraft_automation::autosave_folder(&root, &s.prefs);
+                std::fs::create_dir_all(&folder).map_err(|e| Failure::Error(format!("MCP auto-save in {}: {e}", folder.display())))?;
+                read.push(folder);
+            }
+            b.confine(effectcraft_automation::confine::Confinement::new(&read, &write)?);
+        }
+        open_start_project(&mut b, args, false)?;
+        return Ok(b);
+    };
+    if write.len() > 1 {
+        return usage_err("plain mcp takes one --automation-write-root; several need --headless");
+    }
+    let gpu = args.flag("--gpu");
+    let headless_session: agents::HeadlessFn =
+        Box::new(move || Ok(Backend::headless(wired_session(false, gpu).map_err(|e| effectcraft_automation::Error::Other(e.message()))?)));
+    let mut cfg = LiveConfig::new(config_dir, headless_session);
+    cfg.when_closed = when_closed;
+    cfg.read_roots = read;
+    cfg.write_root = write.into_iter().next();
+    cfg.launch = std::env::current_exe().ok().and_then(|cli| craft_control::agents::launcher(&cli, agents::APP_EXE));
+    Ok(agents::live(cfg)?)
 }
 
 fn positional<const N: usize>(args: &Args, usage: &str) -> Result<[String; N], Failure> {
@@ -884,14 +1035,28 @@ fn from_cwd(path: &str) -> Result<String, Failure> {
     std::path::absolute(path).map(|p| p.to_string_lossy().into_owned()).map_err(|e| Failure::Error(format!("render: cannot resolve --out {path}: {e}")))
 }
 
+fn piped_progress(args: &Args) -> bool {
+    args.flag("--progress") && !std::io::IsTerminal::is_terminal(&std::io::stderr())
+}
+
+// Project names, paths and engine errors can span lines, including before a queue
+// starts. Keep them inside a single diagnostic on the progress stream only.
+fn diagnostic(text: String, progress: bool) -> String {
+    if progress { text.replace(['\r', '\n'], " ") } else { text }
+}
+
 /// `render`: queue `--comp` (or the active comp) with the given settings unless `--queue`, then
 /// render the queue with a progress line on stderr. Fails if any item fails.
 fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
     use effectcraft_engine::project::render_queue::{OutputFormat, RenderStatus};
+    let progress = piped_progress(args);
     if args.opt("--bridge").is_some() {
         return usage_err("render runs headless; use `exec renderQueue.add` / `renderQueue.render` with --bridge");
     }
     let mut s = session(args)?;
+    if let Some(gpu) = &s.accel {
+        note!("GPU adapter: {}", gpu.name());
+    }
     if args.opt("--template").is_some() {
         template::prepare(&mut s, args)?;
     } else if let Some(p) = &args.project {
@@ -899,7 +1064,12 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
     } else if args.flag("--demo") || !args.flag("--empty") {
         s.execute("file.openDemoProject", json!({})).map_err(|e| Failure::Error(e.to_string()))?;
     }
-    let err = |e: effectcraft_engine::EngineError| Failure::Error(e.to_string());
+    let err = |e: effectcraft_engine::EngineError| match e {
+        effectcraft_engine::EngineError::BadParams { cmd, msg } if cmd == "renderQueue.add" && msg.starts_with("format: ") => {
+            Failure::Error(format!("render: invalid parameters: {msg}"))
+        }
+        other => Failure::Error(other.to_string()),
+    };
     if !args.flag("--queue") {
         let Some(out) = args.opt("--out") else { return usage_err("render: --out FILE is required (or --queue)") };
         let out = &from_cwd(out)?;
@@ -965,7 +1135,7 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
             let _ = s.execute("renderQueue.setRender", json!({"index": k + 1, "render": false}));
         }
         let r = s.execute("renderQueue.add", p).map_err(err)?;
-        note!(
+        let description = format!(
             "{} → {} ({}×{}, {} frames, {})",
             r["compName"].as_str().unwrap_or("?"),
             r["outputPath"].as_str().unwrap_or("?"),
@@ -974,24 +1144,101 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
             r["frames"],
             r["outputModuleSummary"].as_str().unwrap_or("")
         );
+        if progress {
+            note!("render: {}", diagnostic(description, progress));
+        } else {
+            note!("{description}");
+        }
     }
+    refuse_missing_effects(&s, args)?;
     let attempted: std::collections::HashSet<u64> = s.project.render_queue.iter().filter(|i| i.is_queued()).map(|i| i.id).collect();
-    s.execute("renderQueue.render", json!({"wait": false})).map_err(err)?;
+    let started = std::time::Instant::now();
+    s.execute("renderQueue.render", json!({"wait": false, "allowMissing": args.flag("--allow-missing")})).map_err(err)?;
+    let total = wait_for_render(&mut s, &attempted, progress, started);
+    let mut results = vec![];
+    let mut failed = vec![];
+    for it in s.project.render_queue.iter().filter(|i| attempted.contains(&i.id)) {
+        let name = s.project.item(it.comp).map(|i| i.name.clone()).unwrap_or_else(|| "?".into());
+        match &it.status {
+            RenderStatus::Done => {
+                note!(
+                    "done: {}",
+                    diagnostic(format!("{name} → {} in {:.2}s", it.last_output.as_deref().unwrap_or("?"), it.render_time.unwrap_or(0.0)), progress)
+                );
+                if let Some(t) = &it.last_timing {
+                    note!("timing: {}", diagnostic(t.summary(), progress));
+                }
+                results.push(json!({"comp": name, "output": it.last_output, "seconds": it.render_time, "timing": it.last_timing, "timingSummary": it.last_timing.as_ref().map(|t| t.summary())}));
+            }
+            RenderStatus::Failed(e) => failed.push(format!("{name}: {e}")),
+            other => failed.push(format!("{name}: {}", other.label())),
+        }
+    }
+    if !failed.is_empty() {
+        return Err(Failure::Error(failed.join("; ")));
+    }
+    // Encoding or finalizing the file can still fail after the last frame callback.
+    if let Some(total) = total {
+        note!("progress {total} {total} {:.1} 0.0", started.elapsed().as_secs_f64());
+    }
+    if json_out {
+        emit(&json!({"rendered": results}), true);
+    }
+    Ok(())
+}
+
+fn output_frames(s: &Session, item: &effectcraft_engine::project::render_queue::RenderQueueItem) -> Option<u64> {
+    Some(item.settings.frame_count(s.project.comp(item.comp)?).saturating_mul(item.output_modules().count() as u64))
+}
+
+fn queue_frames_done(s: &Session, attempted: &std::collections::HashSet<u64>, p: &effectcraft_engine::JobState) -> Option<u64> {
+    use effectcraft_engine::project::render_queue::RenderStatus;
+    let current = p.current?;
+    // The worker accounts for segments that finished between polls. Only add
+    // earlier items whose success has reached the project.
+    let done = p.completed_output_frames.saturating_add(p.done);
+    s.project
+        .render_queue
+        .iter()
+        .take_while(|it| it.id != current)
+        .filter(|it| attempted.contains(&it.id) && matches!(it.status, RenderStatus::Done))
+        .try_fold(done, |done, it| Some(done.saturating_add(output_frames(s, it)?)))
+}
+
+// The worker estimates only its current segment, even for a single output module.
+fn queue_remaining(p: &effectcraft_engine::JobState, total: u64) -> Option<f64> {
+    p.remaining.filter(|_| p.completed_output_frames == 0 && p.total == total)
+}
+
+/// Poll the queue and return the count for a final piped update. The caller
+/// emits that update only after checking all item outcomes.
+fn wait_for_render(s: &mut Session, attempted: &std::collections::HashSet<u64>, lines: bool, started: std::time::Instant) -> Option<u64> {
     let tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
     // `--progress`: one line per update for a program reading stderr (a terminal gets the live line).
-    let lines = args.flag("--progress") && !tty;
-    let (mut last_line, mut last_done) = (std::time::Instant::now(), u64::MAX);
+    let mut total = 0u64;
+    if lines {
+        for it in s.project.render_queue.iter().filter(|i| attempted.contains(&i.id)) {
+            if let Some(frames) = output_frames(s, it) {
+                total = total.saturating_add(frames);
+            }
+        }
+    }
+    let (mut last_line, mut last_done) = (std::time::Instant::now(), None);
     while s.is_rendering() {
         std::thread::sleep(std::time::Duration::from_millis(100));
         if lines
             && last_line.elapsed() >= std::time::Duration::from_millis(250)
             && let Some(p) = s.render_progress()
-            && p.done != last_done
+            && let Some(done) = queue_frames_done(s, attempted, &p)
+            && p.total > 0
+            && done < total
+            && last_done.is_none_or(|last| done > last)
         {
             last_line = std::time::Instant::now();
-            last_done = p.done;
-            let left = p.remaining.map_or_else(|| "-".to_string(), |r| format!("{r:.1}"));
-            note!("progress {} {} {:.1} {left}", p.done, p.total, p.item_elapsed);
+            last_done = Some(done);
+            let remaining = queue_remaining(&p, total);
+            let left = remaining.map_or_else(|| "-".to_string(), |r| format!("{r:.1}"));
+            note!("progress {done} {total} {:.1} {left}", started.elapsed().as_secs_f64());
         }
         if tty && let Some(p) = s.render_progress() {
             let left = p.remaining.map(|r| format!(", ~{r:.1}s left")).unwrap_or_default();
@@ -1012,25 +1259,30 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
     if tty {
         note!();
     }
-    let mut results = vec![];
-    let mut failed = vec![];
-    for it in s.project.render_queue.iter().filter(|i| attempted.contains(&i.id)) {
-        let name = s.project.item(it.comp).map(|i| i.name.clone()).unwrap_or_else(|| "?".into());
-        match &it.status {
-            RenderStatus::Done => {
-                note!("done: {name} → {} in {:.2}s", it.last_output.as_deref().unwrap_or("?"), it.render_time.unwrap_or(0.0));
-                results.push(json!({"comp": name, "output": it.last_output, "seconds": it.render_time}));
-            }
-            RenderStatus::Failed(e) => failed.push(format!("{name}: {e}")),
-            other => failed.push(format!("{name}: {}", other.label())),
-        }
+    (lines && total > 0).then_some(total)
+}
+
+/// A render skips an effect nothing provides without an error: refuse that unless it is asked for.
+fn refuse_missing_effects(s: &effectcraft_engine::Session, args: &Args) -> Result<(), Failure> {
+    let missing = s.queued_missing_effects();
+    if missing.is_empty() {
+        return Ok(());
     }
-    if !failed.is_empty() {
-        return Err(Failure::Error(failed.join("; ")));
+    let list = missing.join(", ");
+    if !args.flag("--allow-missing-effects") {
+        // With the variable set, the helpers were already started: the reason an effect is still
+        // missing is in the "effect helpers:" lines above (a helper that failed to start, or a
+        // blocked effect).
+        let hint = if std::env::var_os("EFFECTCRAFT_HELPERS").is_some_and(|v| v == "1") {
+            "EFFECTCRAFT_HELPERS=1 is set, so the helpers were started: if they come from an external effect helper, it did not start or its effect is blocked (see the \"effect helpers:\" lines on stderr)"
+        } else {
+            "If they come from an external effect helper, set EFFECTCRAFT_HELPERS=1 to start the helpers"
+        };
+        return Err(Failure::Error(format!(
+            "render: the queued render would run effects that are not installed, so it would leave them out: {list}. {hint}. Effects that an After Effects import could not convert are listed here too. Pass --allow-missing-effects to render without them"
+        )));
     }
-    if json_out {
-        emit(&json!({"rendered": results}), true);
-    }
+    note!("warning: rendering without effects that are not installed: {}", diagnostic(list, piped_progress(args)));
     Ok(())
 }
 
@@ -1087,20 +1339,42 @@ fn bench_cmd(args: &Args) -> Result<(), Failure> {
 }
 
 /// The model a bench option asks for: the file named on the command line, where failing to read or
-/// build it is an error saying why (not "not installed"); else the installed file, where a file that
-/// cannot be used just leaves the model out.
+/// build it is an error saying why (not "not installed"); else the installed file, where a missing
+/// file is skipped silently and any other lookup, read or load error is noted on stderr, and the run
+/// goes on without the model. The flag is true when an installed file could not be checked or used, so
+/// the caller does not also report the model as "not installed".
 fn bench_weights<T>(
     flag: &str,
     named: Option<&str>,
-    installed: Option<std::path::PathBuf>,
+    installed: Result<Option<std::path::PathBuf>, (std::path::PathBuf, std::io::Error)>,
     build: impl Fn(&[u8]) -> Result<T, String>,
-) -> Result<Option<T>, Failure> {
+) -> Result<(Option<T>, bool), Failure> {
     match named {
         Some(path) => {
             let bytes = std::fs::read(path).map_err(|e| Failure::Error(format!("{flag} {path}: {e}")))?;
-            build(&bytes).map(Some).map_err(|e| Failure::Error(format!("{flag} {path}: {e}")))
+            build(&bytes).map(|m| (Some(m), false)).map_err(|e| Failure::Error(format!("{flag} {path}: {e}")))
         }
-        None => Ok(installed.and_then(|p| std::fs::read(p).ok()).and_then(|bytes| build(&bytes).ok())),
+        None => Ok(match installed {
+            Ok(None) => (None, false),
+            Err((p, e)) => {
+                note!("{flag}: installed model {}: {e}", p.display());
+                (None, true)
+            }
+            Ok(Some(p)) => match std::fs::read(&p) {
+                Ok(bytes) => match build(&bytes) {
+                    Ok(m) => (Some(m), false),
+                    Err(e) => {
+                        note!("{flag}: installed model {}: {e}", p.display());
+                        (None, true)
+                    }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, false),
+                Err(e) => {
+                    note!("{flag}: installed model {}: {e}", p.display());
+                    (None, true)
+                }
+            },
+        }),
     }
 }
 
@@ -1112,21 +1386,23 @@ fn bench_roto(args: &Args) -> Result<(), Failure> {
     let session = effectcraft_host::session();
     // `--mobilesam FILE` uses the weights at FILE (a file that cannot be used is an error);
     // otherwise the installed ones.
-    let mobilesam: Option<std::sync::Arc<dyn MaskModel>> = bench_weights("--mobilesam", args.opt("--mobilesam"), session.model_path(&MOBILE_SAM), |bytes| {
-        match effectcraft_segment::load(MOBILE_SAM.id, bytes)? {
-            Loaded::Mask(m) => Ok(m),
-            _ => Err("not a mask model".to_string()),
-        }
-    })?;
-    if mobilesam.is_none() {
+    let (mobilesam, mobilesam_unusable): (Option<std::sync::Arc<dyn MaskModel>>, bool) =
+        bench_weights("--mobilesam", args.opt("--mobilesam"), session.find_model(&MOBILE_SAM), |bytes| {
+            match effectcraft_segment::load(MOBILE_SAM.id, bytes)? {
+                Loaded::Mask(m) => Ok(m),
+                _ => Err("not a mask model".to_string()),
+            }
+        })?;
+    if mobilesam.is_none() && !mobilesam_unusable {
         note!("bench --roto: MobileSAM is not installed; comparing the classical engine only");
     }
     // `--sam2 FILE` uses the weights at FILE (a file that cannot be used is an error); otherwise
     // the installed ones.
-    let installed_sam2 = effectcraft_sam2::mask::SIZES.iter().find_map(|m| session.model_path(m));
-    let sam2: Option<std::sync::Arc<dyn MaskModel>> =
+    // The first size that is installed, or that cannot be checked.
+    let installed_sam2 = effectcraft_sam2::mask::SIZES.iter().find_map(|m| session.find_model(m).transpose()).transpose();
+    let (sam2, sam2_unusable): (Option<std::sync::Arc<dyn MaskModel>>, bool) =
         bench_weights("--sam2", args.opt("--sam2"), installed_sam2, |bytes| effectcraft_sam2::mask::load(bytes).map(|m| m as std::sync::Arc<dyn MaskModel>))?;
-    if sam2.is_none() {
+    if sam2.is_none() && !sam2_unusable {
         note!("bench --roto: no SAM 2.1 size is installed; no SAM 2 column");
     }
     // `--fixes`: count correction rounds before every frame reaches IoU 0.9 (up to 6 rounds, each up to two strokes).
@@ -1241,7 +1517,7 @@ fn bench_ops(args: &Args) -> Result<(), Failure> {
     Ok(())
 }
 
-// ---------------------------------------------------------------- benchmark helpers
+// benchmark helpers
 
 use effectcraft_engine::Session;
 use effectcraft_engine::project::ItemId;
@@ -1629,6 +1905,35 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Args, String> {
         Args::parse(args.iter().map(|a| a.to_string()).collect())
+    }
+
+    #[test]
+    fn queue_eta_only_covers_a_single_unsplit_output() {
+        let mut p = effectcraft_engine::JobState { total: 30, done: 10, remaining: Some(2.0), ..Default::default() };
+        assert_eq!(queue_remaining(&p, 30), Some(2.0));
+        assert_eq!(queue_remaining(&p, 60), None);
+        p.completed_output_frames = 30;
+        assert_eq!(queue_remaining(&p, 60), None);
+    }
+
+    #[test]
+    fn queue_progress_counts_unobserved_outputs_and_prior_successes() {
+        use effectcraft_engine::project::render_queue::RenderStatus;
+        let mut s = Session::default();
+        s.execute("comp.new", json!({"name":"Main","frameRate":10,"duration":1})).unwrap();
+        for name in ["first", "failed", "current"] {
+            s.execute("renderQueue.add", json!({"output":format!("{name}.gif")})).unwrap();
+            s.execute("render.addOutputModule", json!({"output":format!("{name}-extra.gif")})).unwrap();
+        }
+        let queue = &mut std::sync::Arc::make_mut(&mut s.project).render_queue;
+        let attempted = queue.iter().map(|it| it.id).collect();
+        queue[0].status = RenderStatus::Done;
+        queue[1].status = RenderStatus::Failed("refused".into());
+        // The first poll already sees the second output of the third item.
+        let mut p = effectcraft_engine::JobState { current: Some(queue[2].id), completed_output_frames: 10, done: 1, total: 10, ..Default::default() };
+        assert_eq!(queue_frames_done(&s, &attempted, &p), Some(31));
+        p.done += 1;
+        assert_eq!(queue_frames_done(&s, &attempted, &p), Some(32));
     }
 
     /// Unknown options are usage errors naming them, not ignored (#168).

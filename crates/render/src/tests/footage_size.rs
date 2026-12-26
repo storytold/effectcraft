@@ -8,7 +8,7 @@ use rayon::prelude::*;
 
 use effectcraft_color::Label;
 use effectcraft_project::build;
-use effectcraft_project::{AlphaMode, BitDepth, Comp, Footage, FootageKind, ItemId, ItemKind, LayerSource, Project};
+use effectcraft_project::{AlphaMode, BitDepth, Comp, Footage, FootageKind, ItemId, ItemKind, LayerSource, Project, Proxy};
 use effectcraft_time::{FrameRate, Tick};
 
 use crate::{FootageSource, Image, RenderOpts, Renderer};
@@ -66,7 +66,7 @@ fn project(depth: BitDepth, invert_alpha: bool) -> (Project, ItemId) {
 fn reduced_renders_take_footage_resampled_by_the_source() {
     for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
         let (p, cid) = project(depth, false);
-        for (scale, asked) in [(1.0, None), (0.75, None), (0.5, Some((48, 27))), (1.0 / 3.0, Some((32, 18))), (0.25, Some((24, 14)))] {
+        for (scale, asked) in [(0.75, None), (0.5, Some((48, 27))), (1.0 / 3.0, Some((32, 18))), (0.25, Some((24, 14)))] {
             let opts = RenderOpts { scale, ..Default::default() };
             let plain = Renderer::new(&p, &Clip { sizes: None }, opts).comp_frame(cid, Tick::ZERO);
             let sized = Clip { sizes: Some(Mutex::default()) };
@@ -211,13 +211,36 @@ fn a_footage_layer_read_by_rows_is_not_the_shared_picture() {
         f.kind = FootageKind::Still;
         f.path = "/still.exr".into();
     }
+    let mut edited = p.comp(cid).unwrap().clone();
+    let mut reader = build::layer(&mut p, &edited, "Reader", LayerSource::Null, (96, 54), None);
+    let mut ids = build::Ids(&mut p.next_id);
+    let mut effect = ids.group("effect", "Effect");
+    effect.kind = effectcraft_project::GroupKind::Effect { effect: "test".into() };
+    let mut inputs = ids.group("inputs", "Inputs");
+    inputs.children.push(ids.prop("source", "Source", effectcraft_keyframe::Value::Layer(Some(edited.layers[0].id.0))).into());
+    effect.children.push(inputs.into());
+    reader.props.sub_mut("effects").unwrap().children.push(effect.into());
+
     let comp = p.comp(cid).unwrap();
     let ctx = crate::EvalCtx::new(&p, cid, comp, Tick::ZERO);
     let whole = Renderer::new(&p, &Rows, RenderOpts::default());
     assert!(whole.footage_picture(&ctx, &comp.layers[0]).is_some(), "no region: the shared picture");
     let region = Renderer::new(&p, &Rows, RenderOpts { roi: Some([0.0, 0.0, 96.0, 10.0]), ..Default::default() });
     let Some(ItemKind::Footage(f)) = p.item(item).map(|it| &it.kind) else { panic!("footage") };
+    let lookup = crate::eval::FrameLookup::new(comp);
+    let region = Renderer { frame_lookup: Some(&lookup), ..region };
     assert!(region.footage_rows(&ctx, &comp.layers[0], f).is_some(), "read by rows");
+    // A different snapshot with the same item ID must not inherit permission to read partial rows.
+    edited.layers[0].props.prop_mut("transform/opacity").unwrap().expr = Some(effectcraft_project::Expression { text: "value".into(), enabled: true });
+    let changed = crate::EvalCtx { comp: &edited, ..ctx };
+    assert!(region.footage_rows(&changed, &edited.layers[0], f).is_none());
+    // A nested layer parameter on another layer also requires the whole frame.
+    edited.layers[0].props.prop_mut("transform/opacity").unwrap().expr = None;
+    edited.layers.push(reader);
+    let changed = crate::EvalCtx { comp: &edited, ..ctx };
+    let edited_lookup = crate::eval::FrameLookup::new(&edited);
+    let edited_region = Renderer { frame_lookup: Some(&edited_lookup), ..region };
+    assert!(edited_region.footage_rows(&changed, &edited.layers[0], f).is_none());
     assert!(region.footage_picture(&ctx, &comp.layers[0]).is_none(), "a part of the frame is never shared");
     // #3301 review: a caller that needs the whole layer (Layer panel, sampleImage, effect inputs)
     // reads the whole frame under a region too.
@@ -298,7 +321,7 @@ fn channel_reads_are_called_off_with_the_render() {
     }
     let inner = Channels::default();
     let cancel = Arc::new(AtomicBool::new(false));
-    let src = crate::CancellableFootage { inner: &inner, cancel: cancel.clone() };
+    let src = crate::CancellableFootage { inner: &inner, cancel: cancel.clone(), pictured: None };
     let f = Footage { width: 4, height: 2, ..Default::default() };
     let need = effectcraft_raster::channels3d::AuxNeed::Lookups(vec![]);
     assert!(src.aux_for(ItemId(1), &f, Tick::ZERO, &need).is_some());
@@ -322,7 +345,7 @@ impl FootageSource for Clip8 {
         });
         Some(Arc::new(img))
     }
-    fn frame8(&self, item: ItemId, f: &Footage, t: Tick, _: crate::FloatCurve) -> Option<Arc<crate::disk_cache::Frame8>> {
+    fn frame8(&self, item: ItemId, f: &Footage, t: Tick, _: Option<(u32, u32)>, _: crate::FloatCurve) -> Option<Arc<crate::disk_cache::Frame8>> {
         self.asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let img = self.frame(item, f, t)?;
         let rgba = img.data.iter().flat_map(|p| effectcraft_raster::quantize_px_u8(*p)).collect();
@@ -331,7 +354,8 @@ impl FootageSource for Clip8 {
 }
 
 /// An 8 bpc render at Full takes plain footage as 8-bit levels and renders the same pixels to
-/// the bit; other depths, reduced renders and interpreted pixels never ask for them.
+/// the bit; other depths and interpreted pixels never ask for them. (Reduced renders:
+/// [`reduced_renders_take_8_bit_levels_at_the_size_asked`].)
 #[test]
 fn footage_kept_as_8_bit_levels_renders_the_same_pixels() {
     struct Float(Clip8);
@@ -343,7 +367,6 @@ fn footage_kept_as_8_bit_levels_renders_the_same_pixels() {
     for (depth, invert, scale, used) in [
         (BitDepth::Bpc8, false, 1.0, true),
         (BitDepth::Bpc8, false, 0.75, true),
-        (BitDepth::Bpc8, false, 0.5, false),
         (BitDepth::Bpc8, true, 1.0, false),
         (BitDepth::Bpc16, false, 1.0, false),
         (BitDepth::Bpc32, false, 1.0, false),
@@ -355,6 +378,76 @@ fn footage_kept_as_8_bit_levels_renders_the_same_pixels() {
         let plain = Renderer::new(&p, &Float(Clip8 { asked: Default::default() }), opts).comp_frame(cid, Tick::ZERO);
         assert!(frame.data.iter().zip(&plain.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{depth:?} {invert} {scale}");
         assert_eq!(q8.asked.into_inner() > 0, used, "{depth:?} {invert} {scale}");
+    }
+}
+
+/// #4782: at Half, Third and Quarter an 8 bpc render takes the 8-bit levels of the frame the
+/// source resampled itself, at the size it asks for, and renders the same pixels to the bit as
+/// from the float frame (laid out at the render's scale, as that frame is: footage 98 wide is
+/// 33 at Third, which is not a third of it). Levels that come back at another size are not used,
+/// and a proxy's are never asked for at a reduced size.
+#[test]
+fn reduced_renders_take_8_bit_levels_at_the_size_asked() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    /// [`Clip8`]'s frames, resampled by the source; `levels`: none (`None`), at the size asked
+    /// (`Some(true)`) or always at full size (`Some(false)`). Counts the float frames it gives.
+    struct Sized8 {
+        levels: Option<bool>,
+        floats: AtomicUsize,
+    }
+    impl Sized8 {
+        fn image(&self, item: ItemId, f: &Footage, t: Tick, size: Option<(u32, u32)>) -> Option<Arc<Image>> {
+            let full = Clip8 { asked: Default::default() }.frame(item, f, t)?;
+            Some(match size {
+                Some((w, h)) => Arc::new(effectcraft_raster::resample(&full, w, h)),
+                None => full,
+            })
+        }
+    }
+    impl FootageSource for Sized8 {
+        fn frame(&self, item: ItemId, f: &Footage, t: Tick) -> Option<Arc<Image>> {
+            self.floats.fetch_add(1, Relaxed);
+            self.image(item, f, t, None)
+        }
+        fn frame_at_size(&self, item: ItemId, f: &Footage, t: Tick, w: u32, h: u32) -> Option<Arc<Image>> {
+            self.floats.fetch_add(1, Relaxed);
+            self.image(item, f, t, Some((w, h)))
+        }
+        fn frame8(&self, item: ItemId, f: &Footage, t: Tick, size: Option<(u32, u32)>, _: crate::FloatCurve) -> Option<Arc<crate::disk_cache::Frame8>> {
+            let sized = self.levels?;
+            let img = self.image(item, f, t, size.filter(|_| sized))?;
+            let rgba = img.data.iter().flat_map(|p| effectcraft_raster::quantize_px_u8(*p)).collect();
+            Some(Arc::new(crate::disk_cache::Frame8 { width: img.width, height: img.height, rgba }))
+        }
+    }
+    let (mut p, cid) = project(BitDepth::Bpc8, false);
+    let Some(LayerSource::Footage { item }) = p.comp(cid).map(|c| c.layers[0].source.clone()) else { panic!("footage layer") };
+    if let Some(ItemKind::Footage(f)) = p.item_mut(item).map(|it| &mut it.kind) {
+        f.width = 98;
+    }
+    for scale in [0.5, 1.0 / 3.0, 0.25] {
+        let opts = RenderOpts { scale, ..Default::default() };
+        let plain = Renderer::new(&p, &Sized8 { levels: None, floats: Default::default() }, opts).comp_frame(cid, Tick::ZERO);
+        for sized in [true, false] {
+            let src = Sized8 { levels: Some(sized), floats: Default::default() };
+            let frame = Renderer::new(&p, &src, opts).comp_frame(cid, Tick::ZERO);
+            assert!(frame.data.iter().zip(&plain.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{scale} sized levels {sized}");
+            assert_eq!(src.floats.into_inner() == 0, sized, "8-bit levels used at {scale} (sized levels {sized})");
+        }
+    }
+    // A proxy (64×36 here) is decoded at its own size and resampled by the renderer, so its
+    // levels are only ever asked at full size: levels of it at the original's reduced size
+    // would render other pixels.
+    let Some(ItemKind::Footage(f)) = p.item(item).map(|it| it.kind.clone()) else { panic!("footage item") };
+    let proxy = Footage { path: "proxy.mp4".into(), width: 64, height: 36, ..f };
+    if let Some(it) = p.item_mut(item) {
+        it.proxy = Some(Box::new(Proxy { footage: proxy, enabled: true }));
+    }
+    for scale in [0.5, 1.0 / 3.0, 0.25] {
+        let opts = RenderOpts { scale, ..Default::default() };
+        let plain = Renderer::new(&p, &Sized8 { levels: None, floats: Default::default() }, opts).comp_frame(cid, Tick::ZERO);
+        let frame = Renderer::new(&p, &Sized8 { levels: Some(true), floats: Default::default() }, opts).comp_frame(cid, Tick::ZERO);
+        assert!(frame.data.iter().zip(&plain.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "proxy at {scale}");
     }
 }
 
@@ -373,11 +466,11 @@ fn footage_kept_as_8_bit_levels_is_noted_as_read() {
         fn frame(&self, item: ItemId, f: &Footage, t: Tick) -> Option<Arc<Image>> {
             self.clip.frame(item, f, t)
         }
-        fn frame8(&self, item: ItemId, f: &Footage, t: Tick, float: crate::FloatCurve) -> Option<Arc<crate::disk_cache::Frame8>> {
+        fn frame8(&self, item: ItemId, f: &Footage, t: Tick, size: Option<(u32, u32)>, float: crate::FloatCurve) -> Option<Arc<crate::disk_cache::Frame8>> {
             if !self.recording.load(Ordering::SeqCst) {
                 self.outside.fetch_add(1, Ordering::SeqCst);
             }
-            self.clip.frame8(item, f, t, float)
+            self.clip.frame8(item, f, t, size, float)
         }
         // (as the media pool does: the files of what `f` reads go to `reads`)
         fn recording(&self, reads: &crate::reads::ReadLog, f: &mut dyn FnMut()) {

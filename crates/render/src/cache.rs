@@ -1,12 +1,13 @@
 //! Layer render cache.
 //!
-//! The processed pixels of a layer (source → masks → effects, in layer space) depend only on the
+//! The processed pixels of a layer (source → masks → effects) depend on the
 //! layer's non-transform properties, its source item, selected-layer dependencies and the render
 //! options. Its own transform is normally applied later; referenced layers' transforms can
-//! affect their sampled pixels. [`LayerCache`] keeps those buffers keyed
+//! affect their sampled pixels. Effected 2D shapes are processed in composition space, so their
+//! own and parent transforms also enter the key. [`LayerCache`] keeps those buffers keyed
 //! by a content hash of exactly those inputs, *evaluated at the frame time*, so:
 //!
-//! * a static layer (or one whose only animation is in Transform) renders once and is reused on
+//! * a static layer (or a raster layer whose only animation is in Transform) renders once and is reused on
 //!   every frame while scrubbing or playing;
 //! * editing one layer re-renders only that layer — every other layer's cached pixels stay valid
 //!   because their keys do not change;
@@ -79,6 +80,8 @@ struct Inner {
     /// ([`crate::memory::MemoryHolder::refills`]).
     evicted: std::collections::VecDeque<u64>,
     refills: u64,
+    /// Miss count through which recent refills suggest a scan larger than RAM.
+    scan_until: u64,
 }
 
 /// Keys of evicted buffers remembered to tell a refill (#3271).
@@ -88,6 +91,22 @@ impl Inner {
     /// The least recently used entry's key.
     fn oldest_key(&self) -> Option<u64> {
         self.order.first_key_value().map(|(_, k)| *k)
+    }
+
+    /// On a repeating scan, always evicting the oldest layer discards each one
+    /// just before it is needed again. Among a bounded window of old layers,
+    /// drop the cheapest to rebuild per byte, breaking ties against the newest
+    /// so equal-cost scans also retain reusable entries. Periodic LRU turnover
+    /// prevents a change of working set from pinning once-expensive old layers.
+    fn scan_victim(&self) -> Option<u64> {
+        const WINDOW: usize = 16;
+        if self.misses.is_multiple_of(WINDOW as u64) {
+            return self.oldest_key();
+        }
+        self.order.values().take(WINDOW).copied().reduce(|a, b| {
+            let (x, y) = (&self.map[&a], &self.map[&b]);
+            if u128::from(x.cost_us) * (y.bytes.max(1) as u128) < u128::from(y.cost_us) * (x.bytes.max(1) as u128) { a } else { b }
+        })
     }
 
     /// The least recently used entry nobody else holds (a render using its buffer): what the
@@ -176,6 +195,7 @@ impl LayerCache {
                 missed_at: HashMap::new(),
                 evicted: Default::default(),
                 refills: 0,
+                scan_until: 0,
             }),
             disk: Mutex::new(None),
             store: Mutex::new(None),
@@ -254,6 +274,8 @@ impl LayerCache {
                 if let Some(at) = g.evicted.iter().position(|k| *k == key) {
                     g.evicted.remove(at);
                     g.refills += 1;
+                    // Revert to normal LRU after one cacheful of unrelated misses.
+                    g.scan_until = g.misses.saturating_add(g.map.len().min(EVICTED_KEPT) as u64);
                 }
                 drop(g);
                 let store = self.persistent();
@@ -398,6 +420,14 @@ impl LayerCache {
         if self.made_before_a_drop(&files) {
             return (buf, files);
         }
+        if g.scan_until != 0 && g.misses <= g.scan_until {
+            // Make only the space needed. Publish afterwards so other workers
+            // can still share this render, even when it was cheap to produce.
+            while g.bytes > g.budget - bytes {
+                let Some(victim) = g.scan_victim() else { break };
+                g.evict(victim);
+            }
+        }
         g.put(key, Entry { buf: buf.clone(), files: files.clone(), bytes, last_use: now, used: crate::memory::tick(), cost_us });
         if g.bytes > g.budget {
             // Evict least-recently used entries down to 3/4 of the budget.
@@ -426,6 +456,8 @@ impl LayerCache {
         if let Ok(mut g) = self.inner.lock() {
             g.map.clear();
             g.order.clear();
+            g.evicted.clear();
+            g.scan_until = 0;
             g.bytes = 0;
         }
     }
@@ -663,6 +695,19 @@ fn hash_debug(h: &mut KeyHasher, v: &impl std::fmt::Debug) {
     Hasher::write_u8(h, 0xff);
 }
 
+/// A sufficient condition for identical shape/text keys across the shutter. Only
+/// transform keys may vary, and without effects they are applied after the source.
+pub(super) fn static_content(layer: &Layer) -> bool {
+    layer.effects().is_none_or(|g| g.children.is_empty())
+        && layer.masks().is_none_or(|g| g.children.is_empty())
+        && layer.props.children.iter().all(|node| match node {
+            Node::Group(g) if g.match_id == "transform" => !has_expression(g),
+            Node::Group(g) => !g.any_animated(),
+            Node::Prop(p) => !p.is_animated() && !p.has_expression(),
+        })
+        && !time_dependent(layer, false)
+}
+
 /// Time-based layer content: does any part of the source/effects read the clock directly
 /// (rather than through property values)?
 /// `effects: false` ignores the effects (a key of the source and masks only).
@@ -723,15 +768,22 @@ fn hash_blend_spans(h: &mut KeyHasher, ctx: &EvalCtx, layer: &Layer) {
 
 /// Feed every property of `g` that can change over time (keyframes or expression) as its value
 /// at the context time. The static structure is hashed separately.
-/// Mix the collapsed-instance overrides that target `id` into a cache key. They replace values
+/// Mix the collapsed-instance overrides that target `layer` into a cache key. They replace values
 /// without editing the layer, so a key without them would reuse another instance's buffer.
-fn hash_overrides(h: &mut KeyHasher, ctx: &EvalCtx, id: effectcraft_project::LayerId) {
-    for o in ctx.property_overrides.iter().filter(|o| o.layer == id) {
+fn hash_overrides(h: &mut KeyHasher, ctx: &EvalCtx, layer: &Layer) {
+    for o in ctx.property_overrides.iter().filter(|o| o.layer == layer.id) {
         o.prop.hash(h);
         o.font.hash(h);
         hash_debug(h, &o.value);
+        hash_debug(h, &o.keys);
+        // The stored value belongs to the outer context. The nested layer can be compared with
+        // its previous frame while that value stays fixed, so hash the effective value at the
+        // target layer's exact time as well.
+        if let Some(prop) = layer.props.find(o.prop) {
+            hash_debug(h, &o.value_at_layer_time(prop, layer.layer_time(ctx.time)));
+        }
     }
-    for m in ctx.media_overrides.iter().filter(|m| m.layer == id) {
+    for m in ctx.media_overrides.iter().filter(|m| m.layer == layer.id) {
         m.item.hash(h);
     }
 }
@@ -750,12 +802,19 @@ fn hash_values(h: &mut KeyHasher, ctx: &EvalCtx, layer: &Layer, g: &PropGroup) {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static LAYER_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Cache key for the processed (source → masks → effects) buffer of `layer` at the context
 /// time, or `None` when the layer must not be cached (movie footage, precomps, cameras, adjustment
 /// layers…).
 pub fn layer_key(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool) -> Option<u64> {
-    // Time effects (and CC Particle World's Birth Rate history) see property values at other
-    // times. Keyframes are part of the hashed structure (and the layer time is folded in), but
+    #[cfg(test)]
+    LAYER_KEYS.with(|n| n.set(n.get() + 1));
+    // Time effects (and stepped particle systems' Birth Rate and producer history) see property
+    // values at other times. Keyframes are part of the hashed structure (and the layer time is folded in), but
     // expressions may read other layers at those times, which the key cannot see: such layers
     // are not cached.
     if history_unkeyable(layer, None) {
@@ -778,8 +837,8 @@ pub fn input_key(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bo
 }
 
 /// Does the layer run (among its first `effects` effects, all when `None`) an effect that reads
-/// the layer at other times (Echo, Timewarp…) or its own parameters' history (CC Particle
-/// World's Birth Rate, #1373)?
+/// the layer at other times (Echo, Timewarp…) or its own parameters' history (stepped particle
+/// systems' Birth Rate and producer position, #1373)?
 fn reads_other_times(layer: &Layer, effects: Option<usize>) -> bool {
     layer.switches.effects
         && layer.effects().is_some_and(|fx| {
@@ -818,8 +877,10 @@ fn cached_footage(ctx: &EvalCtx, item: effectcraft_project::ItemId) -> bool {
 }
 
 /// Does the layer have an animated mask that motion blur may draw at other times (Layer ▸ Mask ▸
-/// Motion Blur On, or Same As Layer with the layer blurred)?
-fn mask_motion_blur(ctx: &EvalCtx, layer: &Layer, blur: bool) -> bool {
+/// Motion Blur On, or Same As Layer with the layer blurred)? Not gated by the comp's own Enable
+/// Motion Blur switch: a nested comp may follow the switch of the comp it is rendered in
+/// (`Renderer::comp_motion_blur`), which this key does not see, so it stays conservative.
+fn mask_motion_blur(layer: &Layer, blur: bool) -> bool {
     use effectcraft_project::{GroupKind, MaskMotionBlur};
     fn animated(g: &PropGroup) -> bool {
         g.children.iter().any(|c| match c {
@@ -827,18 +888,15 @@ fn mask_motion_blur(ctx: &EvalCtx, layer: &Layer, blur: bool) -> bool {
             Node::Group(sub) => animated(sub),
         })
     }
-    ctx.comp.enable_motion_blur
-        && layer.masks().is_some_and(|m| {
-            m.groups().any(|g| match g.kind {
-                GroupKind::Mask { motion_blur, .. } => {
-                    (motion_blur == MaskMotionBlur::On || (motion_blur == MaskMotionBlur::SameAsLayer && blur)) && animated(g)
-                }
-                _ => false,
-            })
+    layer.masks().is_some_and(|m| {
+        m.groups().any(|g| match g.kind {
+            GroupKind::Mask { motion_blur, .. } => (motion_blur == MaskMotionBlur::On || (motion_blur == MaskMotionBlur::SameAsLayer && blur)) && animated(g),
+            _ => false,
         })
+    })
 }
 
-fn has_expression(g: &PropGroup) -> bool {
+pub(crate) fn has_expression(g: &PropGroup) -> bool {
     g.children.iter().any(|c| match c {
         Node::Prop(p) => p.has_expression(),
         Node::Group(sub) => has_expression(sub),
@@ -873,6 +931,56 @@ fn key_with(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, f
         return None;
     }
     key_any(ctx, layer, scale, draft, blur, footage, EffectScope::All)
+}
+
+// Keep the same Debug representation as cloning the group and removing later effects.
+// Direct properties belong to every prefix, even after the last retained group.
+fn effect_prefix(g: &PropGroup, n: usize) -> PropGroup {
+    let mut seen = 0;
+    let children = g
+        .children
+        .iter()
+        .filter(|node| {
+            if matches!(node, Node::Prop(_)) {
+                return true;
+            }
+            seen += 1;
+            seen <= n
+        })
+        .cloned()
+        .collect();
+    PropGroup {
+        uid: g.uid,
+        match_id: g.match_id.clone(),
+        name: g.name.clone(),
+        kind: g.kind.clone(),
+        enabled: g.enabled,
+        label: g.label,
+        polystar_created_as_star: g.polystar_created_as_star,
+        merge_created_as_add: g.merge_created_as_add,
+        children,
+    }
+}
+
+#[test]
+fn effect_prefix_preserves_debug_key_material() {
+    let mut stack = PropGroup::new(1, "effects", "Stack");
+    stack.enabled = false;
+    let mut disabled = PropGroup::new(2, "first", "First");
+    disabled.enabled = false;
+    stack.children.push(disabled.into());
+    stack.children.push(effectcraft_project::Property::new(3, "direct", "Direct", effectcraft_keyframe::Value::Scalar(-0.0)).into());
+    stack.children.push(PropGroup::new(4, "second", "Second").into());
+    for n in [0, 1, 2, usize::MAX] {
+        let mut expected = stack.clone();
+        if n < 2 {
+            expected.children.remove(2);
+        }
+        if n == 0 {
+            expected.children.remove(0);
+        }
+        assert_eq!(format!("{:?}", effect_prefix(&stack, n)), format!("{expected:?}"));
+    }
 }
 
 /// `blur`: the layer is motion blurred in this render (`Renderer::mb_on`). `effects`: how far
@@ -924,13 +1032,19 @@ fn key_any(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, fo
     ctx.comp_id.hash(&mut h);
     ctx.comp.width.hash(&mut h);
     ctx.comp.height.hash(&mut h);
+    if effects != EffectScope::Footprint && ctx.effects_in_comp(layer) {
+        // Shape pixels enter the effect stack after the layer and parent transforms.
+        // The tag also separates these buffers from persistent layer-space entries.
+        0x7368_6170_6566_7831_u64.hash(&mut h);
+        hash_debug(&mut h, &ctx.world_matrix(layer));
+    }
     scale.to_bits().hash(&mut h);
     draft.hash(&mut h);
     layer.id.hash(&mut h);
     // Collapsed-instance overrides replace values without editing the nested layer, so mix them
     // into the key: a Font override, effect parameter or any other source-affecting override
     // must not reuse another instance's processed buffer.
-    hash_overrides(&mut h, ctx, layer.id);
+    hash_overrides(&mut h, ctx, layer);
     hash_debug(&mut h, &layer.source);
     // (Audio, Lock and Shy don't change pixels.)
     hash_debug(&mut h, &layer.switches.pixels());
@@ -962,15 +1076,7 @@ fn key_any(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, fo
                 continue;
             }
             if let EffectScope::First(n) = effects {
-                let mut first = g.clone();
-                let mut seen = 0;
-                first.children.retain(|e| match e {
-                    Node::Prop(_) => true,
-                    Node::Group(_) => {
-                        seen += 1;
-                        seen <= n
-                    }
-                });
+                let first = effect_prefix(g, n);
                 hash_debug(&mut h, &first);
                 hash_values(&mut h, ctx, layer, &first);
                 continue;
@@ -995,7 +1101,7 @@ fn key_any(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, fo
     }
     // Mask motion blur draws animated masks at the shutter's other times too: their values at
     // this time don't tell two frames apart (a hold before a move).
-    if mask_motion_blur(ctx, layer, blur) {
+    if mask_motion_blur(layer, blur) {
         layer.layer_time(ctx.time).0.hash(&mut h);
     }
     if time_dependent(layer, effects != EffectScope::Footprint) {
@@ -1038,11 +1144,13 @@ fn reads_comp_scene(layer: &Layer) -> bool {
         })
 }
 
-/// Cache key for the styled layer (content key + the Layer Styles group: structure, eye
+/// Cache key for the styled layer (content key + the layer's blend mode, which decides whether
+/// the outside of a Stroke is in the body or a pass + the Layer Styles group: structure, eye
 /// switches, values, keyframes, expressions and their values at the context time — Global Light
 /// included, as every layer mirrors it in its Blending Options).
 pub fn styles_key(ctx: &EvalCtx, layer: &Layer, content_key: u64) -> u64 {
     let mut h = KeyHasher(content_key ^ 0x9e37_79b9_7f4a_7c15);
+    layer.blend_mode.hash(&mut h);
     if let Some(g) = layer.layer_styles() {
         hash_debug(&mut h, g);
         hash_values(&mut h, ctx, layer, g);
@@ -1093,6 +1201,56 @@ mod shared_insert_tests {
     use effectcraft_effects::Buf;
     use effectcraft_raster::Image;
 
+    #[test]
+    fn a_repeated_layer_scan_over_budget_keeps_reusable_pixels() {
+        let bytes = 4 * 4 * std::mem::size_of::<effectcraft_raster::Px>();
+        let cache = LayerCache::new(16 * bytes);
+        for pass in 0..3 {
+            let before = cache.stats().hits;
+            for layer in 0..40 {
+                let key = if pass == 2 && layer == 39 { 100 } else { layer };
+                let (buf, _) = cache.get(key).unwrap_or_else(|| {
+                    let mut img = Image::new(4, 4);
+                    img.set(0, 0, [key as f32, 0.0, 0.0, 1.0]);
+                    let buf = Arc::new(Buf { img, offset: [0.0; 2], scale: 1.0 });
+                    cache.insert_mem(key, buf, Default::default(), Some(std::time::Duration::from_micros(20)))
+                });
+                assert_eq!(buf.img.data[0][0], key as f32);
+                assert!(cache.stats().bytes <= cache.budget());
+            }
+            if pass > 0 {
+                assert!(cache.stats().hits - before >= 8, "at least half a cacheful survives a scan");
+            }
+        }
+        cache.set_budget(4 * bytes);
+        assert!(cache.stats().bytes <= 4 * bytes);
+        cache.clear();
+        assert_eq!(cache.stats().entries, 0);
+        assert_eq!(cache.inner.lock().unwrap().scan_until, 0);
+    }
+
+    #[test]
+    fn scan_eviction_prefers_expensive_layers_and_returns_to_lru() {
+        let bytes = 4 * 4 * std::mem::size_of::<effectcraft_raster::Px>();
+        let cache = LayerCache::new(4 * bytes);
+        let put = |key, micros| {
+            assert!(cache.get(key).is_none());
+            let buf = Arc::new(Buf { img: Image::new(4, 4), offset: [0.0; 2], scale: 1.0 });
+            cache.insert_mem(key, buf, Default::default(), Some(std::time::Duration::from_micros(micros)));
+        };
+        // Overflow to three entries. A refill of 1 signals a scan.
+        for key in 1..=5 {
+            put(key, if key == 3 { 1000 } else { 1 });
+        }
+        put(1, 1);
+        put(2, 1);
+        assert!(cache.holds(3), "the oldest, expensive layer survives the refill");
+        for key in 6..=15 {
+            put(key, 1);
+        }
+        assert!(!cache.holds(3), "the old working set gives way to new layers");
+    }
+
     /// #3301 review: the memory accountant is offered only buffers nobody else holds; dropping
     /// one a render still holds would free nothing, and its bytes would be counted as freed.
     #[test]
@@ -1111,14 +1269,14 @@ mod shared_insert_tests {
         assert!(cache.drop_oldest() > 0, "let go: offered");
     }
 
-    /// Two renders of one layer kept under one key: both use the buffer kept first.
+    /// Two renders of one layer kept under one key: the buffer kept first stays in the cache.
     #[test]
-    fn the_buffer_kept_first_is_shared() {
+    fn the_later_insert_does_not_replace_the_stored_buffer() {
         let cache = LayerCache::default();
         let buf = || Arc::new(Buf { img: Image::new(4, 4), offset: [0.0; 2], scale: 1.0 });
         let (a, b) = (buf(), buf());
-        assert!(Arc::ptr_eq(&cache.insert(3, a.clone(), Default::default()).0, &a));
-        assert!(Arc::ptr_eq(&cache.insert(3, b, Default::default()).0, &a), "the later render gets the first buffer");
+        cache.insert(3, a.clone(), Default::default());
+        cache.insert(3, b, Default::default());
         assert!(Arc::ptr_eq(&cache.get(3).unwrap().0, &a));
     }
 

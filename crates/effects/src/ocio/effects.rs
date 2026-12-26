@@ -3,7 +3,7 @@ use super::lut::load_file;
 use super::space::{ACES_CCT, ACES_CG, ACES2065_1, D65, IDENTITY, P3, REC709, REC2020, SPACES, Space, Tf, Xform, matrix, sp, space_names};
 use super::{Buf, ColorSpace, EffectCtx, EffectSpec, IntoParallelRefMutIterator, ParallelIterator, Value, invert, mul, mul_vec, p, popup, unpremul};
 
-// ---------------------------------------------------------------- displays, views and looks
+// displays, views and looks
 
 /// Displays of the built-in config: (name, display primaries/white, encoding).
 pub const DISPLAYS: &[(&str, [[f64; 2]; 3], Tf)] =
@@ -74,7 +74,7 @@ pub fn display_xform(input: &Space, display: usize, view: usize, inverse: bool) 
     }
 }
 
-// ---------------------------------------------------------------- effects
+// effects
 
 pub(super) fn spec(id: &'static str, name: &'static str, cat: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
     EffectSpec { id, name, category: cat, params, render, gpu: false, float: true }
@@ -195,7 +195,17 @@ pub(super) fn ocio_cst(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
+/// The CDL the effect applies: the correction the File names (the one with CCC ID in a
+/// collection, else the first), or the Slope / Offset / Power / Saturation controls.
 pub(super) fn cdl_from_params(pr: &crate::Params) -> Cdl {
+    if let Some(x) = load_file(pr.s("file"))
+        && let super::lut::FileXform::Cdl(list) = &*x
+    {
+        let id = pr.s("cccId").trim();
+        if let Some((_, c)) = list.iter().find(|(i, _)| !id.is_empty() && i == id).or(list.first()) {
+            return *c;
+        }
+    }
     Cdl {
         slope: [pr.f("slopeRed"), pr.f("slopeGreen"), pr.f("slopeBlue")],
         offset: [pr.f("offsetRed"), pr.f("offsetGreen"), pr.f("offsetBlue")],
@@ -288,7 +298,7 @@ pub(super) fn ocio_look(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---- Color Profile Converter (Utility)
+// Color Profile Converter (Utility)
 
 pub const PROFILES: &[&str] = &["Project Working Space", "sRGB IEC61966-2.1", "HDTV (Rec. 709)", "Rec. 2020", "Display P3", "ACEScg", "ACES2065-1"];
 
@@ -358,8 +368,6 @@ pub(super) fn profile_converter(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---- Color Stabilizer
-
 /// Mean straight colour of Color Stabilizer's sampled area for layer point `pt`, as After Effects
 /// 2026 samples it (#3125): a square `size` layer pixels wide (Sample Size is the full width)
 /// centred on the middle of the pixel the point names, i.e. half a pixel right of and below the
@@ -393,11 +401,10 @@ fn sample_mean(b: &Buf, pt: [f64; 2], size: f64) -> [f64; 3] {
     [acc[0] / acc[3], acc[1] / acc[3], acc[2] / acc[3]]
 }
 
-/// Monotone piecewise-quadratic curve through (0,0), three samples and (1,1) (linear between
-/// them is enough for a stabiliser and stays monotone).
-fn curve3(xs: [f64; 3], ys: [f64; 3], v: f64) -> f64 {
-    let mut pts = vec![(0.0, 0.0)];
-    let mut pairs: Vec<(f64, f64)> = xs.iter().cloned().zip(ys.iter().cloned()).collect();
+/// Piecewise-linear correction with fixed endpoints. For coincident samples keep the first.
+fn stabilizer_curve(mut pairs: [(f64, f64); 3]) -> Vec<(f64, f64)> {
+    let mut pts = Vec::with_capacity(5);
+    pts.push((0.0, 0.0));
     pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
     for (x, y) in pairs {
         if pts.last().is_some_and(|l| x > l.0 + 1e-4) && x < 1.0 - 1e-4 {
@@ -405,6 +412,10 @@ fn curve3(xs: [f64; 3], ys: [f64; 3], v: f64) -> f64 {
         }
     }
     pts.push((1.0, 1.0));
+    pts
+}
+
+fn apply_curve(pts: &[(f64, f64)], v: f64) -> f64 {
     let i = pts.partition_point(|p| p.0 < v).clamp(1, pts.len() - 1);
     let (a, c) = (pts[i - 1], pts[i]);
     a.1 + (c.1 - a.1) * (v - a.0) / (c.0 - a.0).max(1e-9)
@@ -458,18 +469,7 @@ pub fn color_stabilizer_maps(ctx: &EffectCtx, b: &Buf) -> Option<[Vec<(f64, f64)
                     vec![(c1, r1), (c0, r0)]
                 }
             }
-            _ => {
-                let mut v = vec![(0.0, 0.0)];
-                let mut pairs: Vec<(f64, f64)> = (0..3).map(|i| (cur[i][k], refv[i][k])).collect();
-                pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-                for (x, y) in pairs {
-                    if v.last().is_some_and(|l| x > l.0 + 1e-4) && x < 1.0 - 1e-4 {
-                        v.push((x, y));
-                    }
-                }
-                v.push((1.0, 1.0));
-                v
-            }
+            _ => stabilizer_curve([0, 1, 2].map(|i| (cur[i][k], refv[i][k]))),
         }
     }))
 }
@@ -477,19 +477,21 @@ pub fn color_stabilizer_maps(ctx: &EffectCtx, b: &Buf) -> Option<[Vec<(f64, f64)
 pub(super) fn color_stabilizer(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let Some((cur, refv)) = stabilizer_samples(ctx, &b) else { return b };
     let mode = ctx.params.e("stabilize");
+    if mode >= 2 {
+        let curves = [0, 1, 2].map(|k| stabilizer_curve([0, 1, 2].map(|i| (cur[i][k], refv[i][k]))));
+        map_px(&mut b, |c| [0, 1, 2].map(|k| apply_curve(&curves[k], c[k] as f64) as f32));
+        return b;
+    }
     map_px(&mut b, |c| {
         [0, 1, 2].map(|k| {
             let v = c[k] as f64;
-            let o = match mode {
+            let o = if mode == 0 {
                 // Brightness: one sample (black point) — offset each channel.
-                0 => v + refv[0][k] - cur[0][k],
+                v + refv[0][k] - cur[0][k]
+            } else {
                 // Levels: black and white samples — linear map per channel.
-                1 => {
-                    let (c0, c1, r0, r1) = (cur[0][k], cur[2][k], refv[0][k], refv[2][k]);
-                    if (c1 - c0).abs() < 1e-6 { v + r0 - c0 } else { r0 + (v - c0) * (r1 - r0) / (c1 - c0) }
-                }
-                // Curves: three samples — a curve through them per channel.
-                _ => curve3([cur[0][k], cur[1][k], cur[2][k]], [refv[0][k], refv[1][k], refv[2][k]], v),
+                let (c0, c1, r0, r1) = (cur[0][k], cur[2][k], refv[0][k], refv[2][k]);
+                if (c1 - c0).abs() < 1e-6 { v + r0 - c0 } else { r0 + (v - c0) * (r1 - r0) / (c1 - c0) }
             };
             o as f32
         })
