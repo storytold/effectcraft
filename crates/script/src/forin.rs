@@ -17,12 +17,12 @@ enum Tok {
 #[derive(Default)]
 struct Scan {
     toks: Vec<(Tok, usize)>, // token and its start byte
-    /// Block comments and template literals (start, end): text that can span lines.
+    /// Block comments and strings (start, end): text that can span lines.
     blocks: Vec<(usize, usize)>,
     template: bool,
 }
 
-/// The block comments and template literals of `code` (start and end bytes).
+/// The block comments and strings of `code` (start and end bytes).
 pub(crate) fn blocks(code: &str) -> Vec<(usize, usize)> {
     scan(code).blocks
 }
@@ -52,10 +52,8 @@ fn scan(code: &str) -> Scan {
             b'"' | b'\'' | b'`' => {
                 i = skip_string(b, i, c);
                 toks.push((Tok::Value, start));
-                if c == b'`' {
-                    template = true;
-                    blocks.push((start, i));
-                }
+                template |= c == b'`';
+                blocks.push((start, i));
             }
             _ if c.is_ascii_digit() => {
                 while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'.') {
@@ -153,7 +151,7 @@ fn skip_string(b: &[u8], mut i: usize, q: u8) -> usize {
     i += 1;
     while i < b.len() && b[i] != q {
         if b[i] == b'\\' {
-            i += 1;
+            i += if b[i + 1..].starts_with(b"\r\n") { 2 } else { 1 };
         } else if b[i] == b'\n' && q != b'`' {
             return i; // unterminated: let the parser report it
         }

@@ -59,6 +59,12 @@ fn eval_file_evaluates_relative_to_the_calling_script() {
     write(&dir.join("main.jsx"), "$.evalFile('off.jsx')");
     let o = run_file(&mut s, &dir.join("main.jsx"));
     assert_eq!(o.result, json!(42), "{:?}", o.error);
+    // So is one inside a string that goes on after a `\`, with either line ending.
+    for nl in ["\n", "\r\n"] {
+        write(&dir.join("off.jsx"), &["var t = \"start\\", "#include 'missing.jsx'\\", "end\";", "#include 'lib/b.jsx'", "t.length + fromB"].join(nl));
+        let o = run_file(&mut s, &dir.join("main.jsx"));
+        assert_eq!(o.result, json!(50), "{:?}", o.error);
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

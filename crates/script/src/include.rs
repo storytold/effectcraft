@@ -5,7 +5,7 @@
 //! are dropped. Each file is inlined once (which also breaks include cycles), nesting is limited
 //! to [`MAX_DEPTH`], files and their total size are capped, and reads follow the scripts' file
 //! gate ([`crate::scriptfile::check_read`]). Directives are recognised on lines of their own,
-//! outside block comments.
+//! outside block comments and strings.
 //!
 //! Errors in the expanded code are mapped back to the file and line they came from.
 
