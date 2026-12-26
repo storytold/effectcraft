@@ -321,7 +321,7 @@ ScriptUIImage.prototype.toString = function () { return "[object ScriptUIImage]"
 function __uiPictureSize(img) {
   if (!img.__size) {
     var b = img.data;
-    if (b === null && img.src) { try { b = __file("readBinary", String(img.src)); } catch (e) { b = null; } }
+    if (b === null && img.src) { try { b = JSON.parse(__file("readBinary", String(img.src))); } catch (e) { b = null; } }
     img.__size = __uiImageSize(b || "");
   }
   return __dim(img.__size[0], img.__size[1]);
@@ -347,8 +347,13 @@ function ListItem() {}
 // A tree node's children: add("item" | "node", text) on a node, as on the treeview itself.
 ListItem.prototype.add = function (t, text) {
   if (this.type !== "node") throw __err("add(): only a treeview node has items");
+  var tree = this;
+  while (tree && tree.type === "node") tree = tree.parent;
+  var picked = tree && tree.__sel.length ? tree.selection : null;
   var it = __uiProto().__addItem.call(this, text, String(t).toLowerCase() === "node");
   it.parent = this;
+  // The selection counts shown rows, and this adds one in the middle.
+  if (picked) tree.selection = picked;
   return it;
 };
 // The rows a list shows: a treeview's items depth first, every node open.
@@ -574,7 +579,8 @@ function __uiProto() {
           own.minvalue = Number(props) || 0;
           own.maxvalue = arguments[4] === undefined ? 100 : __num(arguments[4]);
         }
-        return own;
+        // The class scripts patch, whatever control it is made as.
+        return Object.setPrototypeOf(own, Custom.prototype);
       }
       var ctor = __uiTypes[t];
       if (!ctor || t === "window") throw __err("add(): unknown control type " + type);
@@ -615,11 +621,13 @@ function __uiProto() {
       var list = __uiLists[this.type] ? this.items : this.children;
       var i = typeof what === "number" ? what : list.indexOf(what);
       if (i < 0 || i >= list.length) return;
+      var picked = this.type === "treeview" ? this.selection : null;
       list.splice(i, 1);
       if (__uiLists[this.type]) {
         for (var k = 0; k < this.items.length; k++) this.items[k].index = k;
         // A tree's selection counts shown rows, which removing a node with children reshuffles.
-        this.__sel = this.type === "treeview" ? [] : this.__sel.filter(function (s) { return s !== i; }).map(function (s) { return s > i ? s - 1 : s; });
+        if (this.type === "treeview") this.selection = picked;
+        else this.__sel = this.__sel.filter(function (s) { return s !== i; }).map(function (s) { return s > i ? s - 1 : s; });
       }
     },
     removeAll: function () {
@@ -653,8 +661,10 @@ function __uiProto() {
       }
       this.__shown = true;
       this.__closed = false;
+      if (!__uiWin(this.__wid)) __uiWins.push(this);  // closed before: the host has forgotten it
       this.__fire("onShow");
       if (this.__kind === "dialog") {
+        if (this.__closed) return this.__result;
         this.__modal = true;
         var r = __uiModal(this.__wid);
         this.__modal = false;
@@ -729,7 +739,7 @@ function __uiProto() {
 
 (function () {
   var all = ["Window", "Panel", "Group", "Button", "IconButton", "StaticText", "EditText", "Checkbox", "RadioButton", "Slider",
-    "Scrollbar", "Progressbar", "DropDownList", "ListBox", "TreeView", "TabbedPanel", "Tab", "ScriptUIImage"];
+    "Scrollbar", "Progressbar", "DropDownList", "ListBox", "TreeView", "TabbedPanel", "Tab", "ScriptUIImage", "Custom"];
   for (const elem of all) {
     var C = __ecGlobal[elem];
     var p = __uiProto();
@@ -816,6 +826,7 @@ function __uiProto() {
         var i = idx(v);
         this.__sel = i >= 0 && i < list.length ? [i] : [];
       }
+      if (this.type === "treeview") this.__sel = this.__sel.slice(0, 1);
       if (__uiLists[this.type]) for (var k = 0; k < list.length; k++) list[k].selected = this.__sel.indexOf(k) >= 0;
     },
     configurable: true

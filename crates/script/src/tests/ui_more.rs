@@ -510,6 +510,66 @@ fn a_window_names_its_kind_and_takes_custom_controls() {
     assert_eq!(o.result, json!(["palette", "dialog", "window", 5, 1, 9, 40, 20, 1]));
 }
 
+/// Custom.prototype reaches the controls a script draws itself.
+#[test]
+fn custom_controls_take_methods_from_their_class() {
+    let code = r#"Custom.prototype.refresh = function () { return this.type; };
+        var w = new Window("palette", "C"); [w.add("customView").refresh(), w.add("customButton").refresh(), w.add("customBoundedValue").refresh(), w.add("button").refresh].join("|")"#;
+    let o = run_code(&mut session(), code, "class.jsx");
+    assert_eq!(o.result, json!("image|iconbutton|image|"), "{:?}", o.error);
+}
+
+/// A picture file is as large as its header says, like embedded bytes.
+#[test]
+fn a_picture_file_has_its_size() {
+    let mut s = session();
+    s.prefs.scripting.allow_scripts_write_files = true;
+    let f = std::env::temp_dir().join(format!("ec-size-{}.png", std::process::id()));
+    std::fs::write(&f, b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x01\x2c\0\0\0\x04").unwrap();
+    let o = run_code(&mut s, &format!("String(ScriptUI.newImage(new File({})).size)", json!(f.to_string_lossy())), "file.jsx");
+    let _ = std::fs::remove_file(&f);
+    assert_eq!(o.result, json!("300,4"), "{:?}", o.error);
+}
+
+/// A tree keeps the item that is selected while rows come and go, and selects one at most.
+#[test]
+fn a_tree_keeps_its_selected_item() {
+    let code = r#"var t = new Window("palette", "T").add("treeview"), n = t.add("node", "N"), b = t.add("item", "B"), c = t.add("item", "C"), o = [];
+        t.selection = b; n.add("item", "child"); o.push(t.selection === b, b.selected);
+        t.remove(c); o.push(t.selection === b); t.remove(n); o.push(t.selection === b);
+        t.remove(b); o.push(t.selection === null);
+        var x = t.add("item", "X"), y = t.add("item", "Y"); t.selection = [0, 1]; o.push(x.selected, y.selected); o.join()"#;
+    let o = run_code(&mut session(), code, "tree.jsx");
+    assert_eq!(o.result, json!("true,true,true,true,true,true,false"), "{:?}", o.error);
+}
+
+/// A window another one hides and shows again, in separate clicks, comes back.
+#[test]
+fn a_hidden_window_can_be_shown_again_later() {
+    let mut s = session();
+    let code = r#"var a = new Window("palette", "A"), b = new Window("palette", "B");
+        a.add("button", undefined, "hide").onClick = function () { b.visible = false; };
+        a.add("button", undefined, "show").onClick = function () { b.visible = true; };
+        a.show(); b.show();"#;
+    assert!(run_code(&mut s, code, "two.jsx").error.is_none());
+    let titles = |s: &Session| s.script_ui.windows.iter().filter(|w| w.visible).map(|w| w.title.clone()).collect::<Vec<_>>().join("");
+    for (button, left) in [("hide", "A"), ("show", "AB"), ("hide", "A"), ("show", "AB")] {
+        s.execute("scriptui.click", json!({"window": "A", "widget": button})).unwrap();
+        assert_eq!(titles(&s), left, "after {button}");
+    }
+}
+
+/// A dialog that closes itself in `onShow` does not wait for the user.
+#[test]
+fn a_dialog_closed_while_it_opens_returns() {
+    let mut s = session();
+    let code = r#"var d = new Window("dialog", "D"), r = [];
+        d.onShow = function () { d.visible = false; }; r.push(d.show()); d.onShow = function () { d.close(7); }; r.push(d.show()); r.join()"#;
+    let o = run_code(&mut s, code, "onshow.jsx");
+    assert!(!o.waiting && s.script_ui.windows.is_empty(), "{o:?}");
+    assert_eq!(o.result, json!("2,7"), "{:?}", o.error);
+}
+
 // Measured in After Effects 2027: a window says it is visible only while it is open, and setting `visible` opens and closes it.
 #[test]
 fn a_window_is_visible_while_it_is_open() {
