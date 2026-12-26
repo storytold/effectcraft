@@ -106,7 +106,7 @@ const MORE_OPTIONS: &[(&str, &str, Kind)] = &[
     ("ADBE Text Render Order", "fillStroke", Kind::EffectPopup(3)),
 ];
 
-/// Path Options but the path itself, a mask number `report_text_extras` reports.
+/// Path Options but the path itself, a mask number.
 const PATH_OPTIONS: &[(&str, &str, Kind)] = &[
     ("ADBE Text Reverse Path", "reversePath", Kind::EffectBool),
     ("ADBE Text Perpendicular To Path", "perpendicular", Kind::EffectBool),
@@ -125,19 +125,15 @@ struct Cx<'c, 'i> {
 /// Imports the text layer's animators and supported More Options properties.
 pub(crate) fn import_animation(text: &AepGroup<'_, '_>, what: &str, tm: &TimeMap, ids: &mut Ids<'_>, target: &mut PropGroup, col: &mut Collector) {
     let mut cx = Cx { what, tm, ids, col };
-    if let Some(PropNode::Group(options)) = text.get("ADBE Text More Options") {
-        if let Some(target) = target.sub_mut("moreOptions") {
-            let here = format!("{what}: More Options");
-            import_properties(&options, target, MORE_OPTIONS, &here, &mut cx);
-        } else if has_stored(&options, 0) {
-            cx.col.lose(LossCategory::TextLayers, format!("{what}: More Options are not imported"));
-        }
-    }
-    if let Some(PropNode::Group(options)) = text.get("ADBE Text Path Options")
-        && let Some(target) = target.sub_mut("pathOptions")
+    for (stored, id, name, specs) in
+        [("ADBE Text More Options", "moreOptions", "More Options", MORE_OPTIONS), ("ADBE Text Path Options", "pathOptions", "Path Options", PATH_OPTIONS)]
     {
-        // What is lost of them is reported once, by `report_text_extras`.
-        import_properties(&options, target, PATH_OPTIONS, what, &mut Cx { what, tm, ids: cx.ids, col: &mut Collector::default() });
+        let Some(PropNode::Group(options)) = text.get(stored) else { continue };
+        if let Some(target) = target.sub_mut(id) {
+            import_properties(&options, target, specs, &format!("{what}: {name}"), &mut cx);
+        } else if has_stored(&options, 0) {
+            cx.col.lose(LossCategory::TextLayers, format!("{what}: {name} are not imported"));
+        }
     }
     let Some(PropNode::Group(animators)) = text.get("ADBE Text Animators") else { return };
     if animators.entries().is_empty() {
@@ -220,6 +216,13 @@ fn animator(g: &AepGroup<'_, '_>, index: usize, cx: &mut Cx<'_, '_>) -> Option<P
     if let (Some(p), Some(target)) = (&aep_props, a.sub_mut("properties")) {
         for (m, _, id, kind) in PROPS {
             set(target, id, p, m, *kind, &here, cx);
+        }
+        // Before (2): EffectCraft also moves the line by the tracking before its first letter.
+        if target.get("trackingType").is_some()
+            && let Some(PropNode::Property(t)) = p.get("ADBE Text Track Type")
+            && (t.is_animated() || t.static_value().and_then(|v| v.first().copied()) == Some(2.0))
+        {
+            cx.col.lose(LossCategory::TextLayers, format!("{here}: Tracking Type Before also moves the start of the line, unlike in After Effects"));
         }
         // Character Alignment has a place only beside the properties that bring it.
         if target.get("characterAlignment").is_none()

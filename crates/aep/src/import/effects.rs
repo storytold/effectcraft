@@ -46,7 +46,7 @@ use effectcraft_keyframe::Value;
 use effectcraft_project::build::Ids;
 use effectcraft_project::{Node, ParamUi, PropGroup};
 
-use crate::import::props::{Kind, import_expression, import_keys};
+use crate::import::props::{Kind, LIMIT, import_expression, import_keys};
 use crate::import::report::{Collector, LossCategory};
 use crate::import::time::TimeMap;
 
@@ -550,10 +550,11 @@ fn import_extra(fx: &AepEffect<'_, '_>, extra: Extra, p: &EffectParam<'_, '_>, h
         return;
     };
     let mut set = |id: &str, v: f64| {
-        if let Some(prop) = group.prop_mut(id)
-            && v.is_finite()
-        {
+        let Some(prop) = group.prop_mut(id) else { return };
+        if v.abs() <= LIMIT {
             prop.value = Value::Scalar(v);
+        } else {
+            col.lose_with(LossCategory::DamagedData, || format!("{here}: {id} holds a value that is not valid, default used"));
         }
     };
     match extra {
@@ -562,10 +563,8 @@ fn import_extra(fx: &AepEffect<'_, '_>, extra: Extra, p: &EffectParam<'_, '_>, h
                 for (id, v) in HUE_SATURATION_MASTER.iter().zip(d.master) {
                     set(id, f64::from(v));
                 }
-                // Then 28 bytes a range: its four points in degrees, hue, saturation, lightness.
-                for ((range, centre), v) in HUE_SATURATION_RANGES.iter().zip((0..6).map(|i| f64::from(i) * 60.0)).zip(data.get(12..).unwrap_or_default().as_chunks::<28>().0) {
-                    let v: Vec<f64> = v.as_chunks::<4>().0.iter().map(|b| f64::from(i32::from_be_bytes(*b))).collect();
-                    let [a, b, c, d, hue, saturation, lightness] = v[..] else { continue };
+                for ((range, centre), (points, adjustment)) in HUE_SATURATION_RANGES.iter().zip((0..6).map(|i| f64::from(i) * 60.0)).zip(d.ranges) {
+                    let ([a, b, c, d], [hue, saturation, lightness]) = (points.map(f64::from), adjustment.map(f64::from));
                     // The points around the range's centre: Reds start at 345, which is -15.
                     let near = |x: f64| centre + (x - centre + 180.0).rem_euclid(360.0) - 180.0;
                     set(&format!("{range}RangeStart"), near(b));
@@ -583,6 +582,10 @@ fn import_extra(fx: &AepEffect<'_, '_>, extra: Extra, p: &EffectParam<'_, '_>, h
             Some(d) => {
                 for (id, v) in LEVELS_VALUES.iter().zip(d.channels.iter().flatten()) {
                     set(id, f64::from(*v));
+                }
+                let changed = |c: &[f32; 5]| *c != LevelsData::DEFAULT_CHANNEL;
+                if changed(&d.channels[0]) && d.channels[1..4].iter().any(changed) {
+                    col.lose_with(LossCategory::Effects, || format!("{here}: RGB values are applied before the Red, Green and Blue ones, After Effects applies them after"));
                 }
             }
             None => col.lose_with(LossCategory::DamagedData, || format!("{here}: the Levels data is unreadable, defaults used")),

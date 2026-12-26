@@ -368,12 +368,6 @@ pub(crate) fn report_text_extras(layer: &AepLayer<'_, '_>, what: &str, col: &mut
     {
         col.lose(LossCategory::TextLayers, format!("{what}: Source Text keyframes are not imported (the first text document is)"));
     }
-    let Some(PropNode::Group(text)) = layer.properties().and_then(|p| p.get("ADBE Text Properties")) else { return };
-    if let Some(PropNode::Group(path)) = text.get("ADBE Text Path Options")
-        && has_stored(&path, 0)
-    {
-        col.lose(LossCategory::TextLayers, format!("{what}: Path Options are not imported"));
-    }
 }
 
 #[cfg(test)]
