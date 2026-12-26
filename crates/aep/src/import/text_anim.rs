@@ -250,6 +250,10 @@ fn animator(g: &AepGroup<'_, '_>, index: usize, cx: &mut Cx<'_, '_>) -> Option<P
                     PropNode::Group(sg) if e.match_name == "ADBE Text Wiggly Selector" => {
                         let name = sg.user_name().filter(|n| !n.is_empty()).unwrap_or_else(|| format!("Wiggly Selector {}", i.saturating_add(1)));
                         let mut w = build::wiggly_selector(cx.ids, &name);
+                        // After Effects leaves an untouched Mode out of the file, and that one is Add.
+                        if let Some(mode) = w.get_mut("mode") {
+                            mode.value = Value::Enum(0);
+                        }
                         import_properties(&sg, &mut w, WIGGLY_SELECTOR, &format!("{here} '{name}'"), cx);
                         sels.children.push(Node::Group(w));
                     }

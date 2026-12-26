@@ -221,6 +221,31 @@ fn character_alignment_is_imported() {
     assert_eq!(stroke.prop("properties/characterAlignment").map(|p| p.value.clone()), Some(Value::Enum(2)), "Right or Bottom");
 }
 
+/// A wiggly selector whose Mode is not in the file is on Add; a stored Mode is kept.
+#[test]
+fn a_wiggly_selector_is_imported() {
+    for (stored, mode) in [(None, 0), (Some(3.0), 2)] {
+        let mut file = parse(TEXT_SYNTHETIC).expect("parse");
+        visit(&mut file.chunks, &mut |c| {
+            let Body::List { children, .. } = &mut c.body else { return };
+            if let Some(at) = children.windows(2).position(|pair| pair[0].bytes() == tdmn("ADBE Text Selectors").bytes() && pair[1].is_list(b"tdgp"))
+                && let Body::List { children: group, .. } = &mut children[at + 1].body
+            {
+                let records = [("ADBE Text Selector Mode", stored), ("ADBE Text Temporal Freq", Some(4.0))];
+                let mut wiggly: Vec<_> = records.into_iter().filter_map(|(name, v)| Some([tdmn(name), text_property(&[v?], None)])).flatten().collect();
+                wiggly.push(tdmn("ADBE Group End"));
+                let closing = group.len().saturating_sub(1);
+                group.splice(closing..closing, [tdmn("ADBE Text Wiggly Selector"), Chunk::list(*b"tdgp", wiggly)]);
+            }
+        });
+        let (p, r) = run(&write(&file).expect("write"));
+        let selectors = animator(layer(&p, &r, "T"), "Stroke").sub("selectors").expect("selectors");
+        let wiggly = selectors.sub("wigglySelector").expect("Wiggly Selector");
+        assert_eq!(wiggly.get("mode").map(|p| p.value.clone()), Some(Value::Enum(mode)));
+        assert_eq!(wiggly.get("wigglesPerSecond").map(|p| p.value.clone()), Some(Value::Scalar(4.0)));
+    }
+}
+
 /// A synthetic static `tdbs` property, with an optional disabled expression.
 fn text_property(values: &[f64], expression: Option<&str>) -> Chunk<'static> {
     let mut header = vec![0; 124];
