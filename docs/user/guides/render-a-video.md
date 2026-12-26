@@ -43,18 +43,6 @@ The **Output Module:** menu lists the formats your build can export:
 
 To keep transparency, choose **Channels: RGB + Alpha** in the **Output Module:** menu. It appears for formats that can store alpha, such as QuickTime (ProRes), QuickTime (Uncompressed) and PNG Sequence. H.264, HEVC, AV1 and JPEG Sequence cannot.
 
-## Add a version number to the file name
-
-To keep every render of a composition, click the menu next to **Output To** and choose **Version Number**. The file name then ends in `_r` and a number, such as `Comp 1_r2.mp4`. Each render takes the next free number: one more than the highest version of that name in the output folder. A file with the plain name, such as `Comp 1.mp4`, counts as version 1. A render never writes over a file because of this number, and the file before stays as it is. Adding the composition to the queue again after it has rendered continues with the next number. Finished items ticked again and duplicated items that render together take one number each, in queue order; until that render starts, two of them can show the same number. A composition added twice before it has rendered gets its own name for the second item (`Comp 1_1_r1`).
-
-The name template shows the number as `[versionNumber]`, for example `[compName]_r[versionNumber].[fileExtension]`. To use a number of your own, Alt-click the file name and type it in place of `[versionNumber]`, such as `[compName]_r5.[fileExtension]`. Choose **Version Number** again to take the ending off. Choosing another name template or another file keeps the version number on, also for each of several selected items that has it.
-
-To give every composition you add to the Render Queue a version number, turn on **Add Version Number to File Name** in **Edit ▸ Preferences ▸ Export...** (where the app has its own menu: **EffectCraft ▸ Settings... ▸ Export...**). Pre-render, Create Proxy and Save Frame As keep their own names.
-
-In the web app, where renders become downloads and there is no output folder to read, each render takes a number above the last render of the Render Queue's items and above every file rendered since the app was opened, for each output module. A render that fails or is stopped part way still uses up its numbers: the files it finished before that are already downloads.
-
-Image sequences number their own files and take no version number; choosing it for several selected items leaves the sequences among them as they are. Version Number cannot be used together with **Append Bit Depth to File Name** or segmented files: such an item fails with a message before anything is written. An earlier EffectCraft that has no Version Number reads `[versionNumber]` as plain text: it writes a file with that text in its name, and the next render there writes over it.
-
 ## Render only part of a composition
 
 Click **Render Settings:** and choose **Time Span: Work Area Only** or **Time Span: Length of Comp**. The same menu sets **Quality: Best** or **Quality: Draft** and the resolution (**Resolution: Full**, **Half**, **Third** or **Quarter**).
