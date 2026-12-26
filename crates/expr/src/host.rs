@@ -11,8 +11,8 @@ use effectcraft_effects::migrate::PARAM_ID_ALIASES;
 use effectcraft_geom::{Mat3, Mat4};
 use effectcraft_keyframe::Value;
 use effectcraft_project::ae_order::{self, AeChild};
-use effectcraft_project::matchnames;
 use effectcraft_project::{Comp, GroupKind, ItemId, ItemKind, Layer, LayerId, LayerSource, Node, PropGroup, Property};
+use effectcraft_project::{essential, matchnames};
 use effectcraft_render::EvalCtx;
 use effectcraft_time::Tick;
 
@@ -254,7 +254,8 @@ fn node_resp(path: String, n: &Node, index: usize) -> Resp {
         Resp::Str(path),
         Resp::Bool(n.as_group().is_some()),
         Resp::Str(n.name().into()),
-        Resp::Str(n.match_id().into()),
+        // Essential Properties answer to one name, whether the layer has any or not (`slot_resp`).
+        Resp::Str(if n.match_id() == essential::GROUP { "ADBE Layer Overrides" } else { n.match_id() }.into()),
         Resp::Num(n.as_group().map_or(0, |g| g.children.len()) as f64),
         Resp::Num(index as f64),
         // For a mask, whether it is inverted (`mask("Mask 1").invert`); null for everything else.

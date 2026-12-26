@@ -60,7 +60,7 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(uid) = p.get("prop").and_then(Value::as_u64)
         && s.project.comp(cid).and_then(|c| c.layer(lid)).is_some_and(|l| is_animator_prop(l, uid))
     {
-        delete_rows(s, cid, "Delete", &[(lid, uid, Deletion::Node)])?;
+        remove_groups(s, cid, &[(lid, uid)], "Delete")?;
         return Ok(Value::Null);
     }
     let (cid, lid, uid) = group_ref(s, p, CMD, true)?;

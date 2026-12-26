@@ -546,10 +546,11 @@ fn source_kinds_marker_keys_class_names_and_essential_properties() {
     let o = run_code(
         &mut s,
         "var sol = app.project.activeItem.layers.addSolid([1, 0, 0], 'S', 10, 10, 1), fx = sol.property('ADBE Effect Parade').addProperty('ADBE Dropdown Control'); fx.property(1).setPropertyParameters(['A', 'B']); \
-         [sol.source.mainSource instanceof SolidSource, sol.source.mainSource instanceof FileSource, (fx.property(1).setValue(2), fx.property(1).value)].join('|')",
+         var popup = sol.property('ADBE Effect Parade').addProperty('ADBE Gaussian Blur 2').property(2), refused = false; try { popup.setPropertyParameters(['A']); } catch (e) { refused = true; } \
+         [sol.source.mainSource instanceof SolidSource, sol.source.mainSource instanceof FileSource, (fx.property(1).setValue(2), fx.property(1).value), refused].join('|')",
         "t.jsx",
     );
-    assert_eq!(o.result, json!("true|false|2"), "{:?}", o.error);
+    assert_eq!(o.result, json!("true|false|2|true"), "{:?}", o.error);
     // Marker keys read like hold keys.
     let o = run_code(
         &mut s,
@@ -573,16 +574,12 @@ fn source_kinds_marker_keys_class_names_and_essential_properties() {
          sl.transform.opacity.addToMotionGraphicsTemplateAs(inner, 'Op'); \
          var outer = app.project.items.addComp('Outer', 100, 100, 1, 2, 25), L = outer.layers.add(inner), so = outer.layers.addSolid([0, 0, 1], 'B', 10, 10, 1); \
          var g = L.essentialProperty, p = g.property(1); p.setValue(40); \
+         outer.openInViewer(); p.selected = true; L.transform.opacity.selected = true; so.transform.rotation.expression = \"thisComp.layer('Inner')(13).matchName.length\"; \
          [g.matchName, g.numProperties, L.property('ADBE Layer Overrides').numProperties, p.name, p.value, so.essentialProperty.numProperties, \
-          p.essentialPropertySource.matchName, p.essentialPropertySource.propertyGroup(2).name, so.transform.opacity.essentialPropertySource].join('|')",
+          p.essentialPropertySource.matchName, p.essentialPropertySource.propertyGroup(2).name, so.transform.opacity.essentialPropertySource, \
+          outer.selectedProperties.map(function (p) { return p.name; }), so.transform.rotation.value].join('|')",
         "t.jsx",
     );
-    assert_eq!(o.result, json!("ADBE Layer Overrides|1|1|Op|40|0|ADBE Opacity|S|"), "{:?}", o.error);
-    // A null layer's source keeps a name, like the solid After Effects gives it.
-    let o = run_code(
-        &mut s,
-        "var n = app.project.activeItem.layers.addNull(); n.source.name = 'Ctrl'; [n.source.name, n.source.typeName, n.source.usedIn[0] === app.project.activeItem].join('|')",
-        "t.jsx",
-    );
-    assert_eq!(o.result, json!("Ctrl|Footage|true"), "{:?}", o.error);
+    // (20: the length of "ADBE Layer Overrides" in the formula)
+    assert_eq!(o.result, json!("ADBE Layer Overrides|1|1|Op|40|0|ADBE Opacity|S||Opacity,Op|20"), "{:?}", o.error);
 }

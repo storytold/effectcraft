@@ -2321,6 +2321,45 @@ fn text_animator_x_and_y_rotation_are_added_on_their_own() {
     assert_eq!(o.result, json!([["ADBE Text Rotation X", "ADBE Text Rotation Y", 2, 30], 2, "ADBE Text Rotation Y", "ADBE Text Track Type", 3, false, true]));
 }
 
+/// Per-character 3D adds only the axis that is missing: a Y Rotation set before it keeps its value.
+#[test]
+fn per_character_3d_keeps_a_y_rotation() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var t = app.project.items.addComp("Turn", 640, 360, 1, 5, 30).layers.addText("Abc");
+        var g = t.property("ADBE Text Properties").property("ADBE Text Animators").addProperty("ADBE Text Animator").property("ADBE Text Animator Properties");
+        g.addProperty("ADBE Text Rotation");
+        g.addProperty("ADBE Text Rotation Y").setValue(30);
+        var names = [];
+        for (var i = 1; i <= g.numProperties; i++) names.push(g.property(i).matchName);
+        [names.sort().join(), g.property("ADBE Text Rotation Y").value]
+        "#,
+    );
+    assert_eq!(o.result, json!(["ADBE Text Rotation,ADBE Text Rotation X,ADBE Text Rotation Y", 30]));
+}
+
+/// Removing an animator's property leaves what is selected in another composition.
+#[test]
+fn removing_an_animator_property_keeps_other_selections() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var t = app.project.items.addComp("Back", 64, 64, 1, 1, 10).layers.addText("Abc");
+        var g = t.property("ADBE Text Properties").property("ADBE Text Animators").addProperty("ADBE Text Animator").property("ADBE Text Animator Properties");
+        var x = g.addProperty("ADBE Text Opacity");
+        var front = app.project.items.addComp("Front", 64, 64, 1, 1, 10);
+        front.openInViewer();
+        front.layers.addSolid([1, 0, 0], "S", 8, 8, 1).transform.opacity.selected = true;
+        x.remove();
+        [g.numProperties, front.selectedProperties.length]
+        "#,
+    );
+    assert_eq!(o.result, json!([0, 1]));
+}
+
 /// A one-number property takes a one-number array, by value and by key; a longer array stays an error.
 #[test]
 fn a_one_number_property_takes_a_one_number_array() {
@@ -2769,10 +2808,13 @@ fn range_selector_has_index_start_and_end() {
         adv.property("ADBE Text Range Units").setValue(2);
         sel.property(4).setValue(6);
         sel.property(5).setValue(12);
-        [sel.numProperties, sel.property(7).matchName, adv.propertyIndex, sel.property("ADBE Text Index Start").value, sel.property("ADBE Text Index End").value]
+        var all = [];
+        for (var i = 1; i <= 6; i++) all.push(sel.property(i).propertyIndex + sel.property(i).matchName.slice(9));
+        [sel.numProperties, sel.property(7).matchName, adv.propertyIndex, sel.property("ADBE Text Index Start").value, sel.property("ADBE Text Index End").value, all.join()]
         "#,
     );
-    assert_eq!(o.result, json!([7, "ADBE Text Range Advanced", 7, 6, 12]));
+    let all = "1 Percent Start,2 Percent End,3 Percent Offset,4 Index Start,5 Index End,6 Index Offset";
+    assert_eq!(o.result, json!([7, "ADBE Text Range Advanced", 7, 6, 12, all]));
 }
 
 #[test]

@@ -147,7 +147,9 @@ fn selected_props(s: &Session, cid: ItemId, c: &effectcraft_project::Comp) -> Ve
         v.sort_by_cached_key(|&(l, p)| {
             let mut uids = vec![];
             if let Some(l) = c.layer(LayerId(l)) {
-                tree_order(&l.props, &mut uids);
+                let mut top: Vec<&Node> = l.props.children.iter().collect();
+                top.sort_by_key(|n| ae_order::ae_index(l, n.match_id()).unwrap_or(usize::MAX));
+                top.into_iter().for_each(|n| tree_order(n, &mut uids));
             }
             (layers.iter().position(|id| *id == l).unwrap_or(usize::MAX), uids.iter().position(|u| *u == p).unwrap_or(usize::MAX))
         });
@@ -155,13 +157,11 @@ fn selected_props(s: &Session, cid: ItemId, c: &effectcraft_project::Comp) -> Ve
     v.into_iter().map(|(l, p)| json!([l, p])).collect()
 }
 
-/// The uids of everything in `g`, from top to bottom.
-fn tree_order(g: &PropGroup, out: &mut Vec<u64>) {
-    for n in &g.children {
-        out.push(n.uid());
-        if let Some(g) = n.as_group() {
-            tree_order(g, out);
-        }
+/// The uids of `n` and everything in it, from top to bottom.
+fn tree_order(n: &Node, out: &mut Vec<u64>) {
+    out.push(n.uid());
+    if let Some(g) = n.as_group() {
+        g.children.iter().for_each(|n| tree_order(n, out));
     }
 }
 
@@ -463,7 +463,8 @@ fn node_json(c: &Comp, l: &Layer, uid: u64) -> R {
 
 fn node(s: &Session, a: &J) -> R {
     let (_, c, l) = layer_of(s, a)?;
-    node_json(c, l, u(a, "uid").unwrap_or(0))
+    let slot = u(a, "slot").and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+    Ok(at_slot(node_json(c, l, u(a, "uid").unwrap_or(0))?, slot))
 }
 
 /// What an Essential Property of a precomp layer was made from: the property inside the precomp, or
@@ -543,6 +544,7 @@ fn layer_style(parent: &str, id: &str) -> Option<String> {
         ("blendingOptions", "globalLightAngle") => Some(sm::GLOBAL_ANGLE.into()),
         ("blendingOptions", "globalLightAltitude") => Some(sm::GLOBAL_ALTITUDE.into()),
         ("blendingOptions", "advancedBlending") => Some(sm::ADV_BLEND.into()),
+        ("advancedBlending", _) => sm::ADVANCED_BLENDING.iter().find(|p| p.ec == id).map(|p| p.ae.into()),
         _ => style(parent).and_then(|s| s.params.iter().find(|p| p.ec == id).map(|p| s.param_name(p))),
     }
 }
@@ -587,8 +589,7 @@ fn ae_children(g: &PropGroup) -> impl Iterator<Item = &Node> {
 }
 
 /// A text Range Selector's children as After Effects numbers them: Start, End and Offset twice (in
-/// percent, then as an index), then Advanced. Here one Start serves both units.
-/// shortcut: 4 to 6 report the percent match names, until a script tells them apart by those.
+/// percent, then as an index), then Advanced. Here one Start serves both units (see [`at_slot`]).
 fn range_selector_children(g: &PropGroup) -> Option<Vec<u64>> {
     if g.match_id != "rangeSelector" {
         return None;
@@ -598,31 +599,29 @@ fn range_selector_children(g: &PropGroup) -> Option<Vec<u64>> {
     Some([values, values, rest].concat())
 }
 
+/// The match names of a Range Selector's numbers 4 to 6, whose values are those of 1 to 3.
+const RANGE_INDEX: [&str; 3] = ["ADBE Text Index Start", "ADBE Text Index End", "ADBE Text Index Offset"];
+
+/// A Range Selector's property `o` as its number `slot`: 4 to 6 keep their own number and match name.
+fn at_slot(mut o: J, slot: usize) -> J {
+    if let Some(name) = slot.checked_sub(4).and_then(|i| RANGE_INDEX.get(i)) {
+        o["matchName"] = json!(name);
+        o["index"] = json!(slot);
+        o["slot"] = json!(slot);
+    }
+    o
+}
+
 fn child(s: &Session, a: &J) -> R {
     let (_, c, l) = layer_of(s, a)?;
     let uid = u(a, "uid").unwrap_or(0);
     let key = a.get("key").cloned().unwrap_or(J::Null);
-    // A Range Selector's children as After Effects numbers them.
-    let child_of = |kids: Vec<u64>| -> R {
-        let found = match &key {
-            J::Number(n) => n.as_u64().and_then(|i| kids.get(usize::try_from(i).ok()?.checked_sub(1)?).copied()),
-            J::String(k) => kids
-                .into_iter()
-                .find(|&k2| node_json(c, l, k2).is_ok_and(|j| j["matchName"] == *k || j["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(k)))),
-            _ => None,
-        };
-        found.map_or(Ok(J::Null), |k| node_json(c, l, k))
-    };
-    if let Some(g) = l.props.find_group(uid)
-        && let Some(kids) = range_selector_children(g)
+    let index = RANGE_INDEX.iter().position(|n| key.as_str() == Some(n)).map(|i| i + 4);
+    if let Some(slot) = key.as_u64().and_then(|n| usize::try_from(n).ok()).or(index)
+        && let Some(kids) = l.props.find_group(uid).and_then(range_selector_children)
     {
-        let index = ["ADBE Text Index Start", "ADBE Text Index End", "ADBE Text Index Offset"].iter().position(|n| key.as_str() == Some(n));
-        if let Some(i) = index {
-            return node_json(c, l, kids[i]);
-        }
-        if key.is_number() {
-            return child_of(kids);
-        }
+        let kid = slot.checked_sub(1).and_then(|i| kids.get(i));
+        return kid.map_or(Ok(J::Null), |k| Ok(at_slot(node_json(c, l, *k)?, slot)));
     }
     let g: &PropGroup = if uid == 0 || uid == l.props.uid { &l.props } else { l.props.find_group(uid).ok_or("not a property group")? };
     // A layer's numbers and match names are After Effects' (Marker is 1, unused groups keep their
@@ -646,9 +645,6 @@ fn child(s: &Session, a: &J) -> R {
         };
     }
     let found = match &key {
-        // AE's range selector has Index Start/End/Offset at 4-6 and Advanced at 7.
-        // shortcut: EffectCraft keeps no Index values, so 4-6 find nothing; add them if a script reads them.
-        J::Number(n) if g.match_id == "rangeSelector" && n.as_u64() == Some(7) => g.children.iter().find(|c| c.match_id() == "advanced"),
         J::Number(n) => n.as_u64().and_then(|i| ae_children(g).nth((i as usize).checked_sub(1)?)),
         J::String(k) => find_child(l, g, k, NESTED_CHILD_DEPTH),
         _ => None,

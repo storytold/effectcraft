@@ -696,7 +696,7 @@ function __propOf(layer, info) {
   if (info.marker) return layer.marker;
   if (info.absent) return __absentGroup(layer, info);
   if (info.kind === "group") return info.isMask ? new MaskPropertyGroup(layer, info.uid) : new PropertyGroup(layer, info.uid);
-  return new Property(layer, info.uid);
+  return new Property(layer, info.uid, info.slot);
 }
 
 // A top-level slot After Effects always has and this layer does not use yet (Layer Styles before
@@ -735,7 +735,7 @@ function __absentGroup(layer, info) {
 
 function PropertyBase() {}
 PropertyBase.prototype = {
-  __info: function () { return __get("node", { comp: this.__layer.__comp, layer: this.__layer.__id, uid: this.__uid }); },
+  __info: function () { return __get("node", { comp: this.__layer.__comp, layer: this.__layer.__id, uid: this.__uid, slot: this.__slot }); },
   __ref: function (p) {
     p = p || {};
     p.comp = this.__layer.__comp;
@@ -913,9 +913,10 @@ MaskPropertyGroup.prototype.constructor = MaskPropertyGroup;
   MaskPropertyGroup.prototype.remove = function () { __call("layer.mask.remove", mask(this)); };
 })();
 
-function Property(layer, uid) {
+function Property(layer, uid, slot) {
   this.__layer = layer;
   this.__uid = uid;
+  this.__slot = slot;
   this.__kind = "Property";
   return __callable(this);
 }
@@ -956,7 +957,7 @@ Property.prototype.property = function () { return null; };
   def("separationDimension", function () { var m = this.__info().matchId; return m === "positionY" ? 1 : m === "positionZ" ? 2 : 0; });
   def("separationLeader", function () { return this.isSeparationFollower ? this.parentProperty.property("ADBE Position") : null; });
   def("selectedKeys", function () { return this.__keys("selected"); });
-  def("isDropdownEffect", function () { return false; });
+  def("isDropdownEffect", function () { var i = this.__info(); return i.matchId === "menu" && this.parentProperty.matchName === "ADBE Dropdown Control"; });
   // An Essential Property's original: a property inside the precomp, or the layer of a Media Replacement.
   def("essentialPropertySource", function () {
     var s = __get("essentialSource", { comp: this.__layer.__comp, layer: this.__layer.__id, uid: this.__uid });
@@ -964,6 +965,7 @@ Property.prototype.property = function () { return null; };
   });
   // A Dropdown Menu Control's menu items; returns the property, as in After Effects.
   P.setPropertyParameters = function (items) {
+    if (!this.isDropdownEffect) throw __err("\"" + this.name + "\" is not the menu of a Dropdown Menu Control");
     __call("effect.editDropdown", this.__ref({ items: Array.prototype.map.call(items, String) }));
     return this;
   };
@@ -1426,30 +1428,13 @@ Layer.prototype = {
   applyPreset: function (f) { __call("anim.applyPreset", this.__p({ path: __str(f) })); },
 };
 
-// In After Effects a null layer has a solid source item; EffectCraft's nulls have none, so scripts get a
-// stand-in that keeps its name. shortcut: not listed in app.project.items; make nulls real items if scripts need that.
-var __nullSources = {};
-function __nullSource(comp, id, layerName) {
-  var key = comp + ":" + id;
-  if (!__nullSources[key]) {
-    var c = __item(comp);
-    __nullSources[key] = { name: layerName, typeName: "Footage", comment: "", label: 1, selected: false,
-      width: c.width, height: c.height, pixelAspect: c.pixelAspect, duration: 0, frameRate: 0, hasVideo: true, hasAudio: false,
-      usedIn: [c], parentFolder: app.project.rootFolder, mainSource: { isStill: true, color: [1, 1, 1] }, remove: function () {} };
-  }
-  return __nullSources[key];
-}
-
 function AVLayer(comp, id) { return this.__init(comp, id, "AVLayer"); }
 AVLayer.prototype = Object.create(Layer.prototype);
 AVLayer.prototype.constructor = AVLayer;
 (function () {
   var P = AVLayer.prototype;
   function def(name, get, set) { Object.defineProperty(P, name, { get: get, set: set }); }
-  def("source", function () {
-    var i = this.__info();
-    return i.source == null && i.nullLayer ? __nullSource(this.__comp, this.__id, i.name) : __item(i.source);
-  });
+  def("source", function () { return __item(this.__info().source); });
   // After Effects exposes the most common Transform properties directly on AVLayer.
   // Return the original Property object, not its current value: scripts can keyframe it.
   ["anchorPoint", "position", "scale", "rotation", "opacity"].forEach(function (name) {

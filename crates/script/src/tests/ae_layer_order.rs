@@ -119,8 +119,9 @@ fn layer_styles_answer_to_their_after_effects_names() {
         d.property("dropShadow/localLightingAngle").setValue(30);
         d.property("dropShadow/chokeMatte").setValue(4);
         d.property("dropShadow/blur").setValue(45);
-        [d.name, d.property("Angle").value, d.property("Spread").value, d.property("Size").value, d.property("dropShadow/nothing")]
+        var fill = l.property("ADBE Layer Styles").property("ADBE Blend Options Group").property("ADBE Adv Blend Group").property("ADBE Layer Fill Opacity2");
+        [d.name, d.property("Angle").value, d.property("Spread").value, d.property("Size").value, d.property("dropShadow/nothing"), fill.value]
         "#,
     );
-    assert_eq!(o.result, json!(["Drop Shadow", 30, 4, 45, null]));
+    assert_eq!(o.result, json!(["Drop Shadow", 30, 4, 45, null, 100]));
 }

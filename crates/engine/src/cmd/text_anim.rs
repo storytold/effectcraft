@@ -237,12 +237,12 @@ pub(super) fn set_animator_3d(ids: &mut Ids, a: &mut PropGroup, on: bool) {
         }
     }
     let has_rot = props.get("rotation").is_some();
-    if on && has_rot && props.get("rotationX").is_none() {
-        let at = props.children.iter().position(|c| c.match_id() == "rotation").unwrap_or(0);
-        let rx = ids.prop("rotationX", "X Rotation", KV::Scalar(0.0)).with_ui(effectcraft_project::ParamUi::Angle);
-        let ry = ids.prop("rotationY", "Y Rotation", KV::Scalar(0.0)).with_ui(effectcraft_project::ParamUi::Angle);
-        props.children.insert(at, ry.into());
-        props.children.insert(at, rx.into());
+    for (id, name, below) in [("rotationX", "X Rotation", &["rotationY", "rotation"][..]), ("rotationY", "Y Rotation", &["rotation"])] {
+        if on && has_rot && props.get(id).is_none() {
+            let at = props.children.iter().position(|c| below.contains(&c.match_id())).unwrap_or(0);
+            let axis = ids.prop(id, name, KV::Scalar(0.0)).with_ui(effectcraft_project::ParamUi::Angle);
+            props.children.insert(at, axis.into());
+        }
     }
     if let Some(r) = props.get_mut("rotation") {
         r.name = if on { "Z Rotation".into() } else { "Rotation".into() };
