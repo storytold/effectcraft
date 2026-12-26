@@ -870,9 +870,10 @@ fn dirty_spans_match_layers_across_stack_edits() {
     c.layers.push(second);
     let dirty = |q: &Project| q.dirty_spans(&p, id, &p.heard_layers().union(&q.heard_layers()), false);
 
+    // A reorder reaches only where the swapped layers both draw: the second layer's span.
     let mut q = p.clone();
     q.comp_mut(id).unwrap().layers.swap(0, 1);
-    assert_eq!(dirty(&q), None);
+    assert_eq!(dirty(&q).map(covered), Some(vec![(split, end)]));
 
     let mut q = p.clone();
     q.comp_mut(id).unwrap().layers.remove(1);
@@ -896,6 +897,100 @@ fn dirty_spans_match_layers_across_stack_edits() {
     repeated.comp_mut(id).unwrap().layers.push(duplicate);
     let c = repeated.comp(id).unwrap();
     assert_eq!(c.changed_spans(c, false, &|_| false, false, &[]), Some(vec![(split, end)]));
+}
+
+/// The time `spans` cover, overlapping and touching spans merged: what is dirty, not how it is cut.
+fn covered(mut spans: Vec<(Tick, Tick)>) -> Vec<(Tick, Tick)> {
+    spans.sort_unstable();
+    let mut out: Vec<(Tick, Tick)> = Vec::new();
+    for (s, e) in spans {
+        match out.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => out.push((s, e)),
+        }
+    }
+    out
+}
+
+fn secs(s: f64) -> Tick {
+    Tick::from_seconds_f64(s)
+}
+
+/// A comp of solids spanning `spans` (seconds, top first) without a shutter.
+fn stack(spans: &[(f64, f64)]) -> (Project, crate::ItemId) {
+    let (mut p, id) = project_with_layer();
+    let base = p.comp(id).unwrap().layers[0].clone();
+    let layers: Vec<_> = spans
+        .iter()
+        .map(|&(s, e)| {
+            let mut l = base.clone();
+            l.id = crate::LayerId(p.alloc());
+            (l.in_point, l.out_point) = (secs(s), secs(e));
+            l
+        })
+        .collect();
+    let c = p.comp_mut(id).unwrap();
+    c.shutter_angle = 0.0;
+    c.shutter_phase = 0.0;
+    c.layers = layers.into();
+    (p, id)
+}
+
+fn stack_dirty(q: &Project, p: &Project, id: crate::ItemId) -> Option<Vec<(Tick, Tick)>> {
+    q.dirty_spans(p, id, &p.heard_layers().union(&q.heard_layers()), false).map(covered)
+}
+
+/// A reorder reaches only where the moved layer passes over or under another: not where the
+/// layers don't overlap, and not the time of a layer it did not cross.
+#[test]
+fn a_reorder_dirties_only_where_crossed_layers_overlap() {
+    let (p, id) = stack(&[(0.0, 3.0), (5.0, 10.0)]);
+    let mut q = p.clone();
+    q.comp_mut(id).unwrap().layers.swap(0, 1);
+    assert_eq!(stack_dirty(&q, &p, id), Some(vec![]), "apart in time");
+
+    // `moved` goes below `crossed` only; `under` and `late` keep their place below it.
+    let (moved, crossed) = ((2.0, 6.0), (1.0, 3.0));
+    let (p, id) = stack(&[moved, crossed, (0.0, 10.0), (8.0, 10.0)]);
+    let mut q = p.clone();
+    q.comp_mut(id).unwrap().layers.swap(0, 1);
+    let overlap = (secs(moved.0.max(crossed.0)), secs(moved.1.min(crossed.1)));
+    assert_eq!(stack_dirty(&q, &p, id), Some(vec![overlap]));
+}
+
+/// `wiggle`, `random` and `seedRandom` seed from the layer's index: a layer with an expression
+/// whose index changes (reordered, or a layer added above) may draw differently over its whole
+/// span, even where nothing else draws. Without an expression its index doesn't matter.
+#[test]
+fn an_expression_layer_whose_index_shifts_is_dirty_over_its_span() {
+    let wiggler = (5.0, 10.0);
+    let span = (secs(wiggler.0), secs(wiggler.1));
+    let covers = |spans: &[(Tick, Tick)]| spans.iter().any(|&(s, e)| s <= span.0 && e >= span.1);
+    let touches = |spans: &[(Tick, Tick)]| spans.iter().any(|&(s, e)| s < span.1 && e > span.0);
+    for expression in [true, false] {
+        let (mut p, id) = stack(&[(0.0, 3.0), (0.0, 3.0), wiggler]);
+        if expression {
+            let position = p.comp_mut(id).unwrap().layers[2].props.prop_mut("transform/position").unwrap();
+            position.expr = Some(crate::Expression { text: "wiggle(2, 50)".into(), enabled: true });
+        }
+        // Moved to the top: it passes over no layer that draws at its time.
+        let mut moved = p.clone();
+        moved.comp_mut(id).unwrap().layers.rotate_right(1);
+        let moved = stack_dirty(&moved, &p, id);
+        // A layer added above it.
+        let mut added = p.clone();
+        let mut top = p.comp(id).unwrap().layers[0].clone();
+        top.id = crate::LayerId(added.alloc());
+        added.comp_mut(id).unwrap().layers.insert(0, top);
+        let added = stack_dirty(&added, &p, id).expect("an added layer reaches its own span");
+        if expression {
+            assert!(covers(&added), "added: {added:?}");
+            assert!(moved.as_deref().is_some_and(covers), "moved: {moved:?}");
+        } else {
+            assert!(!touches(&added), "added without an expression: {added:?}");
+            assert_eq!(moved, Some(vec![]), "moved without an expression");
+        }
+    }
 }
 
 #[test]

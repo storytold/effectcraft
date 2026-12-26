@@ -432,10 +432,12 @@ impl Comp {
     /// track matte, a layer it picks in an effect or tracker) draws differently wherever it is
     /// active, and so does a layer with an expression that may read other layers or items when anything
     /// changed: here or, `elsewhere`, outside these layers (markers, layers that draw nothing,
-    /// other comps and items). `None` when the edit can reach any frame: a comp setting, a layer
-    /// reorder, Solo turning on or off, an environment layer. A layer's audio counts when `heard`
-    /// says something draws it, a layer's markers when `with_markers`. `touched` layers draw differently in spans the caller adds (a
-    /// precomp whose comp changed): they reach the layers that read them, not their own frames.
+    /// other comps and items). A reorder reaches where the active layers' order differs.
+    /// `None` when the edit can reach any frame: a comp setting, Solo turning on or off, an
+    /// environment layer. A layer's audio counts when `heard` says something draws it, a layer's
+    /// markers when `with_markers`. `touched` layers draw differently in spans the caller adds (a
+    /// precomp whose comp changed, an expression whose index shifted): they reach the layers that
+    /// read them, not their own frames.
     pub fn changed_spans(
         &self,
         o: &Comp,
@@ -474,9 +476,7 @@ impl Comp {
         let old = o.layer_indices();
         let new_common = self.layers.iter().map(|l| l.id).filter(|id| old.contains_key(id));
         let old_common = o.layers.iter().map(|l| l.id).filter(|id| new.contains_key(id));
-        if new_common.ne(old_common) {
-            return None;
-        }
+        let reordered = new_common.ne(old_common);
         // Changed, added or removed layers (each from both sides: its old and its new span), and
         // those that draw the same apart from their span (a trim or split). Ids count: they seed
         // randomness (noise, text randomisers), so a split's copy may draw differently.
@@ -512,10 +512,15 @@ impl Comp {
             changed.push(l.id);
             cuts.extend([l.in_point, l.out_point]);
         }
-        // The layers the change reaches besides: expressions, then whatever reads a reached layer.
+        // A reorder: windows where the order of the active layers differs.
+        // ponytail: O(n) cuts, each window lists its active layers: O(n²) on a reorder.
         let both = || self.layers.iter().chain(&o.layers);
+        if reordered {
+            cuts.extend(both().flat_map(|l| [l.in_point, l.out_point]));
+        }
+        // The layers the change reaches besides: expressions, then whatever reads a reached layer.
         let mut reached: Vec<LayerId> = Vec::new();
-        if !changed.is_empty() || elsewhere || !touched.is_empty() {
+        if reordered || !changed.is_empty() || elsewhere || !touched.is_empty() {
             reached.extend(both().filter(|l| reads_outside(&l.props)).map(|l| l.id));
         }
         // (each pass adds a layer or stops: at most one pass per layer)
