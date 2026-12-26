@@ -324,6 +324,21 @@ fn snapping_choice_is_remembered() {
     assert!(!s.state.snapping, "Reset Settings turns it off");
 }
 
+/// A batch that rolls back leaves Snapping as it was, in the setting as well as in the checkbox.
+#[test]
+fn snapping_setting_rolls_back_with_a_failed_batch() {
+    let store = Arc::new(MemoryConfig::default());
+    let mut s = Session { config: Some(store.clone()), ..Default::default() };
+    let steps = json!([{"command": "view.snapping", "params": {"value": true}}, {"command": "no.such.command"}]);
+    assert!(s.execute_checked("engine.batch", json!({"steps": steps})).is_err());
+    let mut reopened = Session { config: Some(store), ..Default::default() };
+    reopened.load_settings();
+    assert!(!reopened.state.snapping, "the next start");
+    // Any later settings change applies the setting to the checkbox again.
+    s.prefs_changed();
+    assert!(!s.state.snapping, "this session");
+}
+
 /// Composition Settings presets the user saves live in the settings: they persist, a save with
 /// an existing name replaces it, they survive Reset All, and invalid ones (from a hand-edited
 /// settings file) are dropped on load.
