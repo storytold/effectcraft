@@ -125,6 +125,12 @@ pub enum Dialog {
     CompSettings,
     SolidSettings,
     CommandPalette,
+    /// The floating Quick Launcher (Ctrl+Space / Cmd+Space).
+    QuickLauncher,
+    /// The Quick Launcher snapshot gallery.
+    QuickGallery,
+    /// Quick Launcher Settings: activation shortcut and favorite shortcuts.
+    QuickLauncherSettings,
     /// Settings (Preferences) on `dialog_state.settings_page`.
     Settings,
     /// Empty the caches? (`panels::purge_confirm`).
@@ -570,6 +576,8 @@ pub struct EffectcraftApp {
     /// Key presses the Composition Mini-Flowchart held back from the window runtime and egui in
     /// `raw_input_hook`; the next pass gets them first (`menus::return_held_keys`).
     pub(crate) held_keys: Vec<egui::Event>,
+    /// Whether a Super/Windows key is held (egui-winit reports it as a key, not as a modifier).
+    pub(crate) super_held: bool,
     /// Tab or Shift+Tab has been moving the keyboard focus since the last pointer press: Tab stays
     /// traversal, not the Mini-Flowchart.
     pub(crate) tab_traversal: bool,

@@ -9,6 +9,7 @@ use super::*;
 const CONTROL_BUDGET: std::time::Duration = std::time::Duration::from_millis(100);
 
 mod clipboard;
+pub(crate) use clipboard::copy_image;
 mod files;
 mod frame;
 mod gpu;
@@ -146,6 +147,7 @@ impl EffectcraftApp {
             recovery: None,
             dock_rects: vec![],
             held_keys: vec![],
+            super_held: false,
             tab_traversal: false,
             native_viewports: vec![],
             unpublished_viewports: vec![],

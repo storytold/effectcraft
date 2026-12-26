@@ -35,6 +35,7 @@ mod journal;
 mod key_labels;
 mod key_transform;
 mod keys_more;
+mod launcher;
 mod layer;
 mod layer_menu;
 mod layer_time;
@@ -177,6 +178,7 @@ pub(crate) use params::{
 pub use params::{inexact_decimal_hint, match_path_of, whole_i64, whole_u64};
 pub use prop::key_comp_time;
 pub use schema::{accepted_params, check_params, params_schema};
+pub(crate) use text_anim::apply_with_merge as apply_text_preset_with_merge;
 
 pub fn command_specs() -> &'static [CommandSpec] {
     static SPECS: OnceLock<Vec<CommandSpec>> = OnceLock::new();
@@ -238,6 +240,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(path_nulls::specs());
         v.extend(vr_editor::specs());
         v.extend(frontend::specs());
+        v.extend(launcher::specs());
         v.extend(track::specs());
         v.extend(mask_interp::specs());
         v.extend(warp_cmds::specs());

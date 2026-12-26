@@ -3025,6 +3025,275 @@ fn bridged_multi_step_undo_is_one_guarded_request() {
 }
 
 #[test]
+fn confined_quick_launcher_target_resolution_checks_the_clients_read_roots() {
+    use crate::confine::Confinement;
+    use effectcraft_engine::launcher::{Favorite, Target};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let mut b = Backend::headless(Session::default());
+    b.with_session(|s| {
+        s.execute("comp.new", json!({"name": "Main", "width": 64, "height": 36})).unwrap();
+        let layer = s.execute("layer.newSolid", json!({"name": "Box", "color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.select", json!({"layers": [layer]})).unwrap();
+        s.launcher.favorites.push(Favorite { target: Target::UserPreset("../outside.ecpreset".into()), shortcut: String::new() });
+        s.launcher.favorites.push(Favorite { target: Target::Effect("ec.blur.gaussian".into()), shortcut: String::new() });
+    })
+    .unwrap();
+    b.confine(Confinement::new(std::slice::from_ref(&root), &[]).unwrap());
+    // A favorite that resolves to a user preset outside the client's roots is refused without
+    // disclosing the path (the headless session's gate enforces this at execution).
+    let err = b.exec("quickLauncher.apply", json!({"favorite": 0})).unwrap_err().to_string();
+    assert!(!err.contains("outside.ecpreset"), "the resolved path is not disclosed: {err}");
+    // A query skips the hidden preset and applies the allowed favorite instead.
+    assert_eq!(b.exec("quickLauncher.apply", json!({"query": ""})).unwrap()["name"], "Gaussian Blur");
+    assert!(b.exec("app.quickLauncher", json!({"favorite": 0})).is_err(), "the outside favorite is hidden/refused");
+    assert_eq!(b.exec("app.quickLauncher", json!({"favorite": 1})).unwrap(), Value::Null, "an allowed favorite still applies");
+    // Search hides the host preset outside the roots, and it cannot be bound to a favorite or
+    // given a shortcut a person could later trigger.
+    let search = b.exec("quickLauncher.search", json!({"query": ""})).unwrap();
+    let hits = search["hits"].as_array().cloned().unwrap_or_default();
+    assert!(!hits.is_empty() && hits.iter().all(|hit| hit["target"]["type"] != "userPreset"), "{search}");
+    let settings = b.exec("quickLauncher.settings", json!({})).unwrap();
+    assert_eq!(settings["favorites"].as_array().map(Vec::len), Some(1), "settings hide the outside favorite: {settings}");
+    assert_eq!(settings["favorites"][0]["index"], 1, "remaining favorites keep their index: {settings}");
+    assert!(settings["settings"]["favorites"].as_array().is_none_or(|f| f.iter().all(|f| f["target"]["type"] != "userPreset")), "{settings}");
+    for (id, params) in [
+        ("quickLauncher.apply", json!({"query": "outside"})),
+        ("quickLauncher.favorite", json!({"query": "outside", "value": true})),
+        ("quickLauncher.setFavoriteShortcut", json!({"index": 0, "keys": "Alt+Shift+8"})),
+        ("quickLauncher.setFavoriteShortcut", json!({"index": 0, "keys": ""})),
+    ] {
+        let err = b.exec(id, params).unwrap_err().to_string();
+        assert!(!err.contains("../outside.ecpreset"), "{id} must not disclose the preset path: {err}");
+    }
+    assert!(
+        b.exec("quickLauncher.favorite", json!({"target": {"type": "userPreset", "id": "../outside.ecpreset"}})).is_err(),
+        "an explicit relative favorite target is refused too"
+    );
+    assert!(
+        b.exec("quickLauncher.favorite", json!({"userPreset": "../outside.ecpreset", "value": true})).is_err(),
+        "the named relative userPreset favorite selector is refused too"
+    );
+    assert!(b.exec("quickLauncher.setSettings", json!({"reset": true})).is_err(), "a confined reset can't remove hidden favorites");
+    // A favorite wins over a competing query: only the checked favorite target is applied.
+    assert_eq!(b.exec("quickLauncher.apply", json!({"favorite": 1, "query": "outside"})).unwrap()["name"], "Gaussian Blur");
+    // Client visibility filtering runs before the requested result limit.
+    let limited = b.exec("quickLauncher.search", json!({"query": "", "limit": 1})).unwrap();
+    assert_eq!(limited["hits"].as_array().map(Vec::len), Some(1), "{limited}");
+    assert_eq!(limited["hits"][0]["target"]["type"], "effect", "{limited}");
+    // setSettings returns the same filtered settings shape as settings.
+    let set = b.exec("quickLauncher.setSettings", json!({})).unwrap();
+    assert!(set["settings"]["favorites"].as_array().is_none_or(|f| f.iter().all(|f| f["target"]["type"] != "userPreset")), "{set}");
+    // Nested batch steps get the same authorization and response filtering.
+    assert!(
+        b.exec("engine.batch", json!({"steps": [{"command": "quickLauncher.setFavoriteShortcut", "params": {"index": 0, "keys": "Alt+Shift+8"}}]})).is_err(),
+        "a batch can't bind a shortcut to a preset outside the roots"
+    );
+    assert!(
+        b.exec("engine.batch", json!({"steps": [{"command": "quickLauncher.favorite", "params": {"query": "outside", "value": true}}]})).is_err(),
+        "a batch can't favorite a preset outside the roots"
+    );
+    // A $N favorite index resolves at the step's execution boundary against the filtered settings.
+    let resolved = b
+        .exec(
+            "engine.batch",
+            json!({"steps": [
+                {"command": "quickLauncher.settings"},
+                {"command": "quickLauncher.apply", "params": {"favorite": "$1.favorites.0.index"}}
+            ]}),
+        )
+        .unwrap();
+    assert_eq!(resolved["results"][1]["name"], "Gaussian Blur", "{resolved}");
+    let batch = b
+        .exec(
+            "engine.batch",
+            json!({"steps": [
+                {"command": "quickLauncher.apply", "params": {"favorite": 1, "query": "outside"}},
+                {"command": "quickLauncher.search", "params": {"query": "", "limit": 1}},
+                {"command": "quickLauncher.settings"}
+            ]}),
+        )
+        .unwrap();
+    assert_eq!(batch["results"][0]["name"], "Gaussian Blur", "{batch}");
+    assert_eq!(batch["results"][1]["hits"].as_array().map(Vec::len), Some(1), "{batch}");
+    assert_eq!(batch["results"][1]["hits"][0]["target"]["type"], "effect", "{batch}");
+    assert_eq!(batch["results"][2]["favorites"].as_array().map(Vec::len), Some(1), "{batch}");
+    // Ordinary favorites and queries still resolve and apply inside the roots.
+    assert_eq!(b.exec("quickLauncher.apply", json!({"favorite": 1})).unwrap()["name"], "Gaussian Blur");
+    assert_eq!(b.exec("quickLauncher.apply", json!({"query": "gaussian blur"})).unwrap()["name"], "Gaussian Blur");
+    assert_eq!(b.exec("quickLauncher.favorite", json!({"query": "gaussian blur", "value": true})).unwrap()["favorite"], true);
+}
+
+#[test]
+fn confined_headless_batch_resolves_launcher_selectors_at_execution() {
+    use crate::confine::Confinement;
+    use effectcraft_engine::launcher::{Favorite, Target};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let mut b = Backend::headless(Session::default());
+    let solid = b
+        .with_session(|s| {
+            s.execute("comp.new", json!({"name": "Main", "width": 64, "height": 36})).unwrap();
+            s.execute("layer.newSolid", json!({"name": "Box", "color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap()
+        })
+        .unwrap();
+    b.confine(Confinement::new(std::slice::from_ref(&root), &[]).unwrap());
+    // No layer is selected before the batch: the selection step runs first, then the query
+    // resolves against that step's state (not the pre-batch selection).
+    let r = b
+        .exec(
+            "engine.batch",
+            json!({"steps": [
+                {"command": "layer.select", "params": {"layers": [solid]}},
+                {"command": "quickLauncher.apply", "params": {"query": "gaussian blur"}}
+            ]}),
+        )
+        .unwrap();
+    assert_eq!(r["results"][1]["name"], "Gaussian Blur", "{r}");
+    // An earlier favorite removal shifts the outside preset to index 0: the shortcut assignment
+    // is authorized against the favorite actually at that index when the step runs.
+    b.with_session(|s| {
+        s.launcher.favorites.clear();
+        s.launcher.favorites.push(Favorite { target: Target::Effect("ec.blur.gaussian".into()), shortcut: String::new() });
+        s.launcher.favorites.push(Favorite { target: Target::UserPreset("../outside.ecpreset".into()), shortcut: String::new() });
+    })
+    .unwrap();
+    let err = b
+        .exec(
+            "engine.batch",
+            json!({"steps": [
+                {"command": "quickLauncher.favorite", "params": {"effect": "ec.blur.gaussian", "value": false}},
+                {"command": "quickLauncher.setFavoriteShortcut", "params": {"index": 0, "keys": "Alt+Shift+8"}}
+            ]}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains("outside.ecpreset"), "the preset path is not disclosed: {err}");
+    // A settings change earlier in the batch sets the search limit in effect at the search step.
+    let r = b
+        .exec(
+            "engine.batch",
+            json!({"steps": [
+                {"command": "quickLauncher.setSettings", "params": {"maxResults": 5}},
+                {"command": "quickLauncher.search", "params": {"query": "color"}}
+            ]}),
+        )
+        .unwrap();
+    let hits = r["results"][1]["hits"].as_array().cloned().unwrap_or_default();
+    assert!(!hits.is_empty() && hits.len() <= 5, "the search uses the new maxResults: {r}");
+    // A favorite reference (not just a numeric literal) is refused for app.quickLauncher in a batch.
+    assert!(
+        b.exec(
+            "engine.batch",
+            json!({"steps": [
+                {"command": "quickLauncher.settings"},
+                {"command": "app.quickLauncher", "params": {"favorite": "$1.favorites.0.index"}}
+            ]})
+        )
+        .is_err(),
+        "a referenced favorite can't bypass the batch refusal"
+    );
+    // Gallery deletion is an irreversible disk effect an atomic rollback cannot undo.
+    assert!(
+        b.exec("engine.batch", json!({"steps": [{"command": "quickLauncher.deleteCaptures", "params": {"name": "x.png"}}]})).is_err(),
+        "gallery deletion can't run in a batch"
+    );
+    // A bad reference error must not format the intermediate result (which could hold preset paths).
+    let err = b
+        .exec(
+            "engine.batch",
+            json!({"steps": [
+                {"command": "quickLauncher.setSettings", "params": {}},
+                {"command": "quickLauncher.apply", "params": {"favorite": "$1.settings.favorites.999999"}}
+            ]}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains("outside.ecpreset"), "the reference error discloses no preset path: {err}");
+    // setSettings also filters favorites at the engine gate before batch substitution can read them.
+    let err = b
+        .exec(
+            "engine.batch",
+            json!({"steps": [
+                {"command": "quickLauncher.setSettings", "params": {}},
+                {"command": "quickLauncher.setActivation", "params": {"keys": "$1.settings.favorites.0.target.id"}}
+            ]}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains("outside.ecpreset"), "intermediate setSettings output discloses no preset path: {err}");
+    // The engine result itself must not name the hidden preset at any favorites index.
+    b.with_session(|s| {
+        let v = s.execute("quickLauncher.setSettings", json!({})).unwrap();
+        assert!(!v.to_string().contains("outside.ecpreset"), "setSettings discloses no hidden preset path: {v}");
+    })
+    .unwrap();
+}
+
+#[test]
+fn confined_bridge_search_filters_before_offset_and_preserves_candidates() {
+    use crate::confine::Confinement;
+    use effectcraft_engine::launcher::{Favorite, Target};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let mut session = Session::default();
+    session.execute("comp.new", json!({"name": "Main", "width": 64, "height": 36})).unwrap();
+    let solid = session.execute("layer.newSolid", json!({"name": "Box", "color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    session.execute("layer.select", json!({"layers": [solid]})).unwrap();
+    session.launcher.favorites = vec![
+        Favorite { target: Target::UserPreset("../outside.ecpreset".into()), shortcut: String::new() },
+        Favorite { target: Target::Effect("ec.blur.gaussian".into()), shortcut: String::new() },
+        Favorite { target: Target::Effect("ec.blur.fastbox".into()), shortcut: String::new() },
+    ];
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut out = stream.try_clone().unwrap();
+        for line in BufReader::new(stream).lines() {
+            let msg: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            let p = &msg["params"];
+            let reply = if msg["method"] == "engine.execute" {
+                match session.execute(p["command"].as_str().unwrap(), p["params"].clone()) {
+                    Ok(v) => json!({"ok": true, "result": v}),
+                    Err(e) => json!({"ok": false, "error": e.to_string()}),
+                }
+            } else {
+                json!({"ok": true, "result": null})
+            };
+            let mut reply = reply;
+            reply["id"] = msg["id"].clone();
+            writeln!(out, "{reply}").unwrap();
+        }
+    });
+    let mut b = Backend::bridge(&port.to_string(), crate::SignIn::None).unwrap();
+    b.confine(Confinement::new(std::slice::from_ref(&root), &[]).unwrap());
+    // The desktop sees the outside favorite first; the client filters it before applying offset.
+    let first = b.exec("quickLauncher.search", json!({"query": "", "limit": 1})).unwrap();
+    assert_eq!(first["hits"][0]["target"]["id"], "ec.blur.gaussian", "{first}");
+    let second = b.exec("quickLauncher.search", json!({"query": "", "limit": 1, "offset": 1})).unwrap();
+    assert_eq!(second["hits"][0]["target"]["id"], "ec.blur.fastbox", "offset applies to visible hits: {second}");
+    assert_eq!(second["candidates"].as_array().map(Vec::len), Some(1), "offset-only requests preserve filtered candidates: {second}");
+    assert!(second["candidates"][0]["target"]["id"] != "../outside.ecpreset", "{second}");
+    let wide = b.exec("quickLauncher.search", json!({"query": "", "limit": 1, "candidateLimit": 3})).unwrap();
+    assert_eq!(wide["hits"].as_array().map(Vec::len), Some(1), "{wide}");
+    let candidates = wide["candidates"].as_array().cloned().unwrap_or_default();
+    assert_eq!(candidates.len(), 2, "only the two visible favorites remain: {wide}");
+    assert!(candidates.iter().all(|c| c["target"]["id"] != "../outside.ecpreset"), "{wide}");
+    // A malformed primary selector must not let the engine fall back to the favorite alias
+    // without this client's check, and a confined reset can't wipe hidden favorites.
+    assert!(
+        b.exec("quickLauncher.setFavoriteShortcut", json!({"index": "bad", "favorite": 0, "keys": ""})).is_err(),
+        "the alias selector clear is still authorized against the client's roots"
+    );
+    assert!(b.exec("quickLauncher.setSettings", json!({"reset": true})).is_err(), "bridge reset is refused while confined");
+    assert!(b.exec("quickLauncher.favorite", json!({"userPreset": "../outside.ecpreset", "value": true})).is_err());
+}
+
+#[test]
 fn closing_the_input_of_a_paused_render_stops_the_worker() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("paused.mp4");

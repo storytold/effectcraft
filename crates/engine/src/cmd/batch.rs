@@ -30,6 +30,11 @@ const NOT_IN_BATCH: &[&str] = &[
     "file.revert",
     "file.openRecent",
     "templates.create",
+    // Gallery commands whose disk effects (a created/exported/deleted snapshot) an atomic
+    // rollback cannot undo.
+    "quickLauncher.capture",
+    "quickLauncher.exportCapture",
+    "quickLauncher.deleteCaptures",
 ];
 
 /// Whether `id` can't run inside a batch: [`NOT_IN_BATCH`] or a script runner. `batch` refuses
@@ -62,7 +67,7 @@ fn reference(s: &str, results: &[Value]) -> Option<Result<Value>> {
         };
         match next {
             Some(x) => v = x,
-            None => return Some(Err(bad("engine.batch", format!("`{s}`: step {n} returned {v}, which has no `{p}`")))),
+            None => return Some(Err(bad("engine.batch", format!("`{s}`: step {n}'s result has no `{p}`")))),
         }
     }
     Some(Ok(v.clone()))
@@ -101,6 +106,8 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let label = str_p(p, "label").unwrap_or("Batch").to_string();
     let atomic = p.get("atomic").and_then(Value::as_bool).unwrap_or(true);
     let (project, history, state) = (s.project.clone(), s.history.clone(), s.state.clone());
+    let launcher_settings = crate::launcher::latest(s);
+    let mut launcher_touched = (false, false, false);
     let (saved, saved_generation) = (s.saved_project.clone(), s.saved_baseline_generation);
     // The state `fold` looks for in the undo stack: the one before the batch's first undo step. A
     // step that replaces the project without an undo step (a plug-in load upgrading the project's
@@ -138,10 +145,18 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
             }
             s.execute_checked(id, params)
         };
+        let persisted_before = crate::launcher::latest(s);
         // A panic in a step (or in the dispatch around it) becomes the step's error, so the
         // rollback or `close_batch` below still ends the transaction (`batch_depth`).
         match crate::guard::guarded("engine.batch step", || run(s, &results)) {
             Ok(r) => {
+                // Only a persisted change counts: a read-only settings refresh updates the
+                // session copy but leaves disk untouched and must not be rolled back over
+                // another session's later edit.
+                let persisted_after = crate::launcher::latest(s);
+                launcher_touched.0 |= persisted_after.activation != persisted_before.activation;
+                launcher_touched.1 |= persisted_after.favorites != persisted_before.favorites;
+                launcher_touched.2 |= persisted_after.max_results != persisted_before.max_results;
                 results.push(r);
                 if undo_top(s) == top_before {
                     snap = s.project.clone();
@@ -167,12 +182,38 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
                     s.project = project;
                     s.history = history;
                     s.state = state;
+                    // Launcher settings are persisted by their commands, not by the project
+                    // undo stack: restore only the fields this batch changed, merged over the
+                    // latest file so another session's different fields survive.
+                    let mut restore_failure = None;
+                    if launcher_touched.0 || launcher_touched.1 || launcher_touched.2 {
+                        let latest = crate::launcher::latest(s);
+                        let mut merged = latest.clone();
+                        if launcher_touched.0 {
+                            merged.activation = launcher_settings.activation.clone();
+                        }
+                        if launcher_touched.1 {
+                            merged.favorites = launcher_settings.favorites.clone();
+                        }
+                        if launcher_touched.2 {
+                            merged.max_results = launcher_settings.max_results;
+                        }
+                        s.launcher = merged.clone();
+                        if merged != latest
+                            && let Err(e) = crate::launcher::store(s)
+                        {
+                            restore_failure = Some(e.to_string());
+                        }
+                    }
                     s.events.truncate(event_mark);
                     s.sanitize_after_replacement(edited.as_ref());
                     s.ime_revision = s.ime_revision.max(interim_revision);
                     s.plugin_instances_stale();
                     s.bump();
-                    "; the batch was rolled back (nothing changed)".to_string()
+                    match restore_failure {
+                        Some(e) => format!("; the batch was rolled back, but launcher settings could not be saved back: {e}"),
+                        None => "; the batch was rolled back (nothing changed)".to_string(),
+                    }
                 } else {
                     finish(s, &snap);
                     // The failing command can have partial effects (a multi-layer command that
