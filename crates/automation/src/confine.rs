@@ -625,7 +625,8 @@ impl Confinement {
         }
         // Save with a `path` writes there, checked above; with anything else (an array, which it
         // ignores) it writes the open project's file.
-        if IMPLICIT_WRITES.contains(&id) && !(gave_a_file && id == "file.save") {
+        // Dry runs also inspect output paths. Apply the same grants as dispatch.
+        if (IMPLICIT_WRITES.contains(&id) || id == "renderQueue.preflight") && !(gave_a_file && id == "file.save") {
             lookups.push(if id == "file.save" || id == "file.incrementAndSave" { Lookup::ProjectFile } else { Lookup::RenderOutputs });
         }
         // Revert reads the open project's file again, wherever it is.
@@ -1726,6 +1727,8 @@ mod tests {
         std::os::unix::fs::symlink(outside.join("victim"), write.join("frames_00001.png")).unwrap();
         assert!(c.check_command("renderQueue.add", &add).is_err());
         assert!(c.check_command("render.preRender", &add).is_err());
+        let checks = c.check_command("renderQueue.preflight", &serde_json::json!({})).unwrap();
+        assert!(checks.iter().any(|lookup| c.check_lookup(lookup, &queue).is_err()));
         let e = c.check_lookup(&Lookup::RenderOutputs, &queue).unwrap_err().to_string();
         assert!(e.contains("frames_00001.png"), "{e}");
         let _ = std::fs::remove_dir_all(&base);

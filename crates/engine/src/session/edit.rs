@@ -64,6 +64,9 @@ impl Session {
         effectcraft_project::essential::sync_project(&before, &mut p);
         // Every template instance has an identity, so a caller can tell when its instance is gone.
         effectcraft_project::essential::assign_instance_ids(&mut p);
+        // A comp this edit made is a new comp, also when undo rewound the ids and it got the id of
+        // a comp that is gone.
+        effectcraft_project::assign_comp_ids(Some(&before), &mut p);
         // Warp Stabilizer analyses made from other frames are cleared (and queued again).
         for w in warp::invalidate(&before, &mut p) {
             if !self.warp_pending.contains(&w) {
@@ -99,6 +102,10 @@ impl Session {
             self.history.renew_current();
         }
         self.history.merge_key = merge.map(str::to_string);
+        // A new comp starts at the default 3D views; the views of the comp that had its id are
+        // set aside for when the history brings that comp back.
+        st.bind_views3d(&p);
+        st.release_views3d(&self.history, &p);
         self.project = Arc::new(p);
         self.state = st;
         self.bump();
@@ -307,6 +314,20 @@ impl Session {
         self.roto_pending.clear();
         self.drop_project_tasks();
         self.script_ui.project_epoch = self.script_ui.project_epoch.wrapping_add(1);
+        // A saved project can contain a live render snapshot. Its worker and
+        // staged files don't belong to the new session. Preserve completed outputs.
+        for item in &mut p.render_queue {
+            use effectcraft_project::render_queue::{OutputState, RenderStatus};
+            if item.status == RenderStatus::Rendering {
+                let reason = "Render interrupted. Queue the item again to restart.".to_owned();
+                item.status = RenderStatus::Failed(reason.clone());
+                for output in &mut item.last_outputs {
+                    if matches!(output.state, OutputState::Rendering | OutputState::Paused) {
+                        output.state = OutputState::Failed(reason.clone());
+                    }
+                }
+            }
+        }
         p.fix_next_id();
         let lost = upgrade_effects(&mut p);
         // The instances of the new project have identities of their own: no caller holds one yet.
@@ -314,6 +335,7 @@ impl Session {
         // none outlives the replacement.
         p.instance_ids = Default::default();
         effectcraft_project::essential::assign_instance_ids(&mut p);
+        effectcraft_project::assign_comp_ids(None, &mut p);
         // Let go of what the closed project's footage and proxies decoded (frames, decoders,
         // models), and of what the new project's files decoded under an earlier project: the
         // media layer keys them by path, and the files may have changed since (#1070).
@@ -363,6 +385,7 @@ impl Session {
             effect_clipboard_cleared_layer_references: self.state.effect_clipboard_cleared_layer_references,
             ..Default::default()
         };
+        self.state.bind_views3d(&self.project);
         self.path = path;
         // The stamp is installed by the caller that actually read the file (file.open), from
         // the stamp observed with those bytes. New/demo projects have no file stamp.

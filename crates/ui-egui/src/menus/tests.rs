@@ -810,6 +810,32 @@ fn importing_without_a_form_shows_immediate_file_errors() {
     std::fs::remove_dir_all(folder).unwrap();
 }
 
+/// The rig's warning shows wherever the command was picked, not only in its panel (#5261).
+#[test]
+fn points_follow_nulls_shows_its_warning() {
+    let ctx = egui::Context::default();
+    let mut app = EffectcraftApp::new(effectcraft_host::session());
+    let s = &mut app.session;
+    s.execute("comp.new", json!({"name": "Long", "duration": 60, "frameRate": 10})).unwrap();
+    let l = s.execute("layer.newShape", json!({"kind": "none", "name": "Shape"})).unwrap()["layer"].clone();
+    let group = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "group"})).unwrap();
+    let item = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "path", "group": group["uid"]})).unwrap();
+    let path = format!("{}/path", item["path"].as_str().unwrap());
+    let line = json!({"vertices": [[0, 0], [30, 0]], "in_tangents": [[0, 0], [0, 0]], "out_tangents": [[0, 0], [0, 0]], "closed": false});
+    s.execute("prop.set", json!({"layer": l, "path": path, "value": line})).unwrap();
+    let position = format!("{}/transform/position", group["path"].as_str().unwrap());
+    s.execute("prop.setExpression", json!({"layer": l, "path": position, "expression": "[time, 0]"})).unwrap();
+    // From the panel, and as Layer ▸ Create ▸ Null Controllers for Path Points.
+    for (id, params) in [("paths.pointsFollowNulls", json!({})), ("layer.create", json!({"op": "nullsPathPoints"}))] {
+        app.ui.status.clear();
+        let mut params = params;
+        (params["layer"], params["path"]) = (l.clone(), json!(path));
+        invoke(&mut app, &ctx, id, params).unwrap();
+        assert!(app.ui.status.contains("not every frame"), "{id}: {}", app.ui.status);
+        app.session.undo();
+    }
+}
+
 /// Cmd+W with the Render Queue focused closes the queue; the composition next to it stays
 /// open (it used to be closed, and the queue stayed).
 #[test]

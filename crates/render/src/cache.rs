@@ -695,6 +695,19 @@ fn hash_debug(h: &mut KeyHasher, v: &impl std::fmt::Debug) {
     Hasher::write_u8(h, 0xff);
 }
 
+/// A sufficient condition for identical shape/text keys across the shutter. Only
+/// transform keys may vary, and without effects they are applied after the source.
+pub(super) fn static_content(layer: &Layer) -> bool {
+    layer.effects().is_none_or(|g| g.children.is_empty())
+        && layer.masks().is_none_or(|g| g.children.is_empty())
+        && layer.props.children.iter().all(|node| match node {
+            Node::Group(g) if g.match_id == "transform" => !has_expression(g),
+            Node::Group(g) => !g.any_animated(),
+            Node::Prop(p) => !p.is_animated() && !p.has_expression(),
+        })
+        && !time_dependent(layer, false)
+}
+
 /// Time-based layer content: does any part of the source/effects read the clock directly
 /// (rather than through property values)?
 /// `effects: false` ignores the effects (a key of the source and masks only).
@@ -789,10 +802,17 @@ fn hash_values(h: &mut KeyHasher, ctx: &EvalCtx, layer: &Layer, g: &PropGroup) {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static LAYER_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Cache key for the processed (source → masks → effects) buffer of `layer` at the context
 /// time, or `None` when the layer must not be cached (movie footage, precomps, cameras, adjustment
 /// layers…).
 pub fn layer_key(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool) -> Option<u64> {
+    #[cfg(test)]
+    LAYER_KEYS.with(|n| n.set(n.get() + 1));
     // Time effects (and stepped particle systems' Birth Rate and producer history) see property
     // values at other times. Keyframes are part of the hashed structure (and the layer time is folded in), but
     // expressions may read other layers at those times, which the key cannot see: such layers
@@ -876,7 +896,7 @@ fn mask_motion_blur(layer: &Layer, blur: bool) -> bool {
     })
 }
 
-fn has_expression(g: &PropGroup) -> bool {
+pub(crate) fn has_expression(g: &PropGroup) -> bool {
     g.children.iter().any(|c| match c {
         Node::Prop(p) => p.has_expression(),
         Node::Group(sub) => has_expression(sub),
@@ -911,6 +931,56 @@ fn key_with(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, f
         return None;
     }
     key_any(ctx, layer, scale, draft, blur, footage, EffectScope::All)
+}
+
+// Keep the same Debug representation as cloning the group and removing later effects.
+// Direct properties belong to every prefix, even after the last retained group.
+fn effect_prefix(g: &PropGroup, n: usize) -> PropGroup {
+    let mut seen = 0;
+    let children = g
+        .children
+        .iter()
+        .filter(|node| {
+            if matches!(node, Node::Prop(_)) {
+                return true;
+            }
+            seen += 1;
+            seen <= n
+        })
+        .cloned()
+        .collect();
+    PropGroup {
+        uid: g.uid,
+        match_id: g.match_id.clone(),
+        name: g.name.clone(),
+        kind: g.kind.clone(),
+        enabled: g.enabled,
+        label: g.label,
+        polystar_created_as_star: g.polystar_created_as_star,
+        merge_created_as_add: g.merge_created_as_add,
+        children,
+    }
+}
+
+#[test]
+fn effect_prefix_preserves_debug_key_material() {
+    let mut stack = PropGroup::new(1, "effects", "Stack");
+    stack.enabled = false;
+    let mut disabled = PropGroup::new(2, "first", "First");
+    disabled.enabled = false;
+    stack.children.push(disabled.into());
+    stack.children.push(effectcraft_project::Property::new(3, "direct", "Direct", effectcraft_keyframe::Value::Scalar(-0.0)).into());
+    stack.children.push(PropGroup::new(4, "second", "Second").into());
+    for n in [0, 1, 2, usize::MAX] {
+        let mut expected = stack.clone();
+        if n < 2 {
+            expected.children.remove(2);
+        }
+        if n == 0 {
+            expected.children.remove(0);
+        }
+        assert_eq!(format!("{:?}", effect_prefix(&stack, n)), format!("{expected:?}"));
+    }
 }
 
 /// `blur`: the layer is motion blurred in this render (`Renderer::mb_on`). `effects`: how far
@@ -1006,15 +1076,7 @@ fn key_any(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, fo
                 continue;
             }
             if let EffectScope::First(n) = effects {
-                let mut first = g.clone();
-                let mut seen = 0;
-                first.children.retain(|e| match e {
-                    Node::Prop(_) => true,
-                    Node::Group(_) => {
-                        seen += 1;
-                        seen <= n
-                    }
-                });
+                let first = effect_prefix(g, n);
                 hash_debug(&mut h, &first);
                 hash_values(&mut h, ctx, layer, &first);
                 continue;

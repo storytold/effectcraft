@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use effectcraft_keyframe::ShapePath;
-use effectcraft_project::render_queue::{ProxyUse, RenderQueueItem, RenderStatus};
+use effectcraft_project::render_queue::{ProxyUse, RenderStatus};
 use effectcraft_project::tracking::TrackerSettings;
 use effectcraft_project::{ItemId, ItemKind, LayerId, Project, PropGroup, Uid};
 use effectcraft_render::{Accelerator, Backend, RenderOpts};
@@ -54,7 +54,7 @@ use crate::{Event, Session};
 #[serde(rename_all = "camelCase")]
 pub struct WorkerRequest {
     pub id: u64,
-    /// The project ([`Project::to_json`]).
+    /// The project ([`Project::to_json_compact`]).
     pub project: String,
     /// Footage files the job reads; the host ships their bytes before the request.
     pub files: Vec<String>,
@@ -64,12 +64,11 @@ pub struct WorkerRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum WorkerJob {
-    /// Render Queue: per item, one (item with that output module, resolved output path) per
-    /// output module.
+    /// Render Queue: one dispatch per output module and segment.
     Render {
         #[serde(default)]
         strict_footage: bool,
-        items: Vec<Vec<(RenderQueueItem, String)>>,
+        items: Vec<Vec<crate::render_queue::PlannedOutput>>,
     },
     Warp {
         comp: ItemId,
@@ -326,12 +325,18 @@ pub(crate) fn files_with_proxies(p: &Project, modes: &[ProxyUse]) -> Vec<String>
             v.extend(f.sequence.iter().cloned());
         }
     };
+    // Only these two flags affect proxy selection. Scan on demand so a
+    // short-circuiting first mode stays cheap even for a long queue.
+    let mut decisions = [[None; 2]; 2];
+    let mut uses_proxy = |comp: bool, enabled: bool| {
+        *decisions[usize::from(comp)][usize::from(enabled)].get_or_insert_with(|| modes.iter().any(|mode| mode.uses(comp, enabled)))
+    };
     for item in p.items.values() {
         if let ItemKind::Footage(f) = &item.kind {
             add(f);
         }
         if let Some(proxy) = &item.proxy
-            && modes.iter().any(|mode| mode.uses(matches!(item.kind, ItemKind::Comp(_)), proxy.enabled))
+            && uses_proxy(matches!(item.kind, ItemKind::Comp(_)), proxy.enabled)
         {
             add(&proxy.footage);
         }
@@ -776,7 +781,7 @@ impl Session {
                 Some(crate::roto::Started::of(&self.project, comp, l, uid, g))
             })
             .flatten();
-        let req = WorkerRequest { id, project: self.project.to_json(), files: footage_files(&self.project), job };
+        let req = WorkerRequest { id, project: self.project.to_json_compact(), files: footage_files(&self.project), job };
         off.start(req, inbox.clone())?;
         self.offloaded.push(OffloadedJob {
             id,

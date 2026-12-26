@@ -3292,3 +3292,40 @@ fn confined_bridge_search_filters_before_offset_and_preserves_candidates() {
     assert!(b.exec("quickLauncher.setSettings", json!({"reset": true})).is_err(), "bridge reset is refused while confined");
     assert!(b.exec("quickLauncher.favorite", json!({"userPreset": "../outside.ecpreset", "value": true})).is_err());
 }
+
+#[test]
+fn closing_the_input_of_a_paused_render_stops_the_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("paused.mp4");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (in_r, mut in_w) = std::io::pipe().unwrap();
+    let (out_r, out_w) = std::io::pipe().unwrap();
+    let server = std::thread::spawn(move || {
+        let session = Session { exporter: Some(std::sync::Arc::new(SlowExporter { steps: 3, gate: Some(std::sync::Mutex::new(rx)) })), ..Default::default() };
+        McpServer::new(Backend::headless(session)).serve(BufReader::new(in_r), out_w).unwrap();
+    });
+    let mut lines = BufReader::new(out_r).lines();
+    let mut next = || -> Value { serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap() };
+    for (id, command, params) in [
+        (1, "comp.new", json!({"width":16,"height":16})),
+        (2, "renderQueue.add", json!({"output":path})),
+        (3, "renderQueue.render", json!({})),
+        (4, "renderQueue.pause", json!({})),
+    ] {
+        let call = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"command_run","arguments":{"id":command,"params":params}}});
+        writeln!(in_w, "{call}").unwrap();
+        if id != 3 {
+            let reply = next();
+            assert_eq!(reply["id"], id, "{reply}");
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+        }
+    }
+    drop(in_w);
+    // The worker can pause either before opening the file or at a callback.
+    let _ = tx.send(());
+    let reply = next();
+    assert_eq!(reply["id"], 3);
+    assert!(reply.to_string().contains("UserStopped"), "{reply}");
+    assert!(!path.exists());
+    server.join().unwrap();
+}

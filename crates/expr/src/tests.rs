@@ -1860,6 +1860,22 @@ fn syntax_error_reports_line() {
 }
 
 #[test]
+fn syntax_checks_follow_edits_and_reverts() {
+    let valid = "value + [1, 2]";
+    let deep = "(".repeat(crate::rewrite::MAX_NESTING + 1);
+    let invalid = "value + [1, 2";
+    let syntax_error = check_syntax(invalid).unwrap_err();
+    let nesting_error = check_syntax(&deep).unwrap_err();
+    for _ in 0..2 {
+        assert!(check_syntax(valid).is_ok());
+        assert_eq!(check_syntax(invalid), Err(syntax_error.clone()));
+        assert_eq!(check_syntax(&deep), Err(nesting_error.clone()));
+    }
+    let huge = " ".repeat(crate::rewrite::MAX_REWRITTEN_BYTES + 1);
+    assert!(check_syntax(&huge).unwrap_err().contains("rewrite limit"));
+}
+
+#[test]
 fn runtime_error_reports_line() {
     let f = fx();
     let e = f.err("var a = 1;\nfoo.bar + a");
@@ -2042,6 +2058,32 @@ fn sample_image_reads_rendered_pixels() {
     // The result has four values; outside the layer it's transparent.
     assert_close!(f.num("thisComp.layer(\"B\").sampleImage([20, 20]).length", 0.0), 4.0);
     assert_close!(f.num(&code("thisComp.layer(\"B\").sampleImage([-50, -50])"), 0.0), 0.0);
+}
+
+/// Looking for a cycle in a project that may be taken back leaves no sampled pixels behind, though
+/// they depend on more than the sampled layer (here on how many layers there are).
+#[test]
+fn a_cycle_check_keeps_its_samples_to_itself() {
+    use effectcraft_render::ExprHost;
+    let mut f = fx();
+    let mask = f.layer_mut(f.a).props.sub_mut("masks").unwrap().children[0].as_group_mut().unwrap();
+    mask.prop_mut("opacity").unwrap().expr = Some(Expression { text: "thisComp.numLayers * 20".into(), enabled: true });
+    f.set_expr(f.b, ROT, "thisComp.layer(\"A\").sampleImage([10, 10])[3]");
+    let checked = |f: &Fx| {
+        let comp = f.p.comp(f.cid).unwrap();
+        let layer = comp.layer(f.b).unwrap();
+        Expressions.cycles_through(&EvalCtx::new(&f.p, f.cid, comp, Tick::ZERO), layer, layer.props.prop(ROT).unwrap(), 0)
+    };
+    let alpha = |f: &Fx| {
+        let comp = f.p.comp(f.cid).unwrap();
+        let layer = comp.layer(f.b).unwrap();
+        let ctx = EvalCtx::new(&f.p, f.cid, comp, Tick::ZERO);
+        Expressions.eval(&ctx, layer, layer.props.prop(ROT).unwrap(), &Value::Scalar(0.0)).unwrap().as_f64()
+    };
+    assert_eq!(checked(&f), Some(false));
+    let removed = f.p.comp_mut(f.cid).unwrap().layers.pop();
+    assert!(removed.is_some());
+    assert!((alpha(&f) - 0.6).abs() < 0.01, "three layers: {}", alpha(&f));
 }
 
 #[test]
