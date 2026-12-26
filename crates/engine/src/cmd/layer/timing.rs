@@ -361,6 +361,7 @@ fn unprecompose_warnings(comp: &effectcraft_project::Comp, layer: &Layer, nested
         why.push("a property of another layer refers to it (that reference is cleared)".to_string());
     }
     why.extend(expression_warnings(comp, layer, nested.layers.len()));
+    why.extend(nested_expression_warnings(comp, layer, nested));
     if layer.blend_mode != effectcraft_color::BlendMode::default() {
         why.push("the layer has a blending mode".to_string());
     }
@@ -473,14 +474,75 @@ fn expression_warnings(comp: &effectcraft_project::Comp, layer: &Layer, added: u
     out
 }
 
+/// One warning per property of a nested layer whose expression would find a different layer once
+/// the copies are in `comp`: one naming, in quotes, a nested layer that is renamed because another
+/// layer of `comp` or an earlier copy has its name (see [`copy_names`]; another comp's
+/// `comp("…").layer("…")` is not renamed), or one naming a nested layer by an index that moves
+/// because the pre-comp layer is not the first. Detection is by text, as in
+/// [`expression_warnings`]; the expressions are left as they are.
+fn nested_expression_warnings(comp: &effectcraft_project::Comp, layer: &Layer, nested: &effectcraft_project::Comp) -> Vec<String> {
+    let names = copy_names(comp, layer.id, nested);
+    let renamed: Vec<&str> = nested.layers.iter().zip(&names).filter(|(l, n)| l.name != **n).map(|(l, _)| l.name.as_str()).collect();
+    let moved = comp.layers.iter().position(|l| l.id == layer.id).is_some_and(|at| at > 0);
+    let len = nested.layers.len();
+    let mut out = vec![];
+    for n in &nested.layers {
+        n.props.walk("", &mut |_, p| {
+            let Some(e) = &p.expr else { return };
+            if let Some(name) = renamed.iter().find(|r| names_layer(&e.text, r)) {
+                out.push(format!("layer “{}” {} has an expression that names “{name}”, which is renamed (it would find this comp's “{name}”)", n.name, p.name));
+            }
+            if moved && indexed_layers(&e.text).iter().any(|i| (1..=len).contains(i)) {
+                out.push(format!("layer “{}” {} has an expression that names a layer by number, and the nested layers are renumbered", n.name, p.name));
+            }
+        });
+    }
+    out
+}
+
+/// The names the copies of `nested`'s layers get in `comp` once its layer `lid` is gone: each
+/// copy, in order, takes the comp's next free name, so an earlier copy can take a later one's.
+fn copy_names(comp: &effectcraft_project::Comp, lid: LayerId, nested: &effectcraft_project::Comp) -> Vec<String> {
+    let mut scratch = comp.clone();
+    scratch.layers.retain(|l| l.id != lid);
+    nested
+        .layers
+        .iter()
+        .map(|l| {
+            let mut copy = l.clone();
+            copy.name = scratch.unique_layer_name(&l.name);
+            let name = copy.name.clone();
+            scratch.layers.push(copy);
+            name
+        })
+        .collect()
+}
+
+/// Whether expression `text` names layer `name` in quotes anywhere but as the argument of another
+/// comp's `layer(…)` (see [`on_this_comp`]).
+fn names_layer(text: &str, name: &str) -> bool {
+    ['"', '\''].iter().any(|q| {
+        text.match_indices(&format!("{q}{name}{q}")).any(|(at, _)| {
+            let before = text.get(..at).unwrap_or("").trim_end();
+            before.strip_suffix("layer(").is_none_or(on_this_comp)
+        })
+    })
+}
+
+/// Whether a `layer(` call that `before` leads up to is on this comp: bare or
+/// `thisComp.layer(…)`, not `comp("Other").layer(…)` or `thisLayer(…)`.
+fn on_this_comp(before: &str) -> bool {
+    let on_other = before.ends_with(").") || before.chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_');
+    !on_other || before.ends_with("thisComp.")
+}
+
 /// The indexes expression `text` calls `layer(<index>)` with (spaces allowed) on this comp: bare,
 /// `thisComp.layer(…)`, not `comp("Other").layer(…)` or `thisLayer(…)`.
 fn indexed_layers(text: &str) -> Vec<usize> {
     text.match_indices("layer(")
         .filter_map(|(at, _)| {
             let before = text.get(..at).unwrap_or("");
-            let on_other = before.ends_with(").") || before.chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_');
-            if on_other && !before.ends_with("thisComp.") {
+            if !on_this_comp(before) {
                 return None;
             }
             let rest = text.get(at + "layer(".len()..).unwrap_or("").trim_start();
@@ -597,6 +659,7 @@ pub(super) fn unprecompose(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let (dx, dy) = placement_offset(&layer);
     let shown = (layer.in_point.max(layer.start_time), layer.out_point.min(layer.start_time + nested.duration));
+    let names = copy_names(&comp, lid, &nested);
     let new = s.edit("Un-precompose", None, |proj, st| {
         let mut next = proj.next_id;
         let mut copies: Vec<Layer> = nested.layers.iter().cloned().collect();
@@ -626,8 +689,8 @@ pub(super) fn unprecompose(s: &mut Session, p: &Value) -> Result<Value> {
         let at = target.layers.iter().position(|l| l.id == lid).unwrap_or(0);
         target.layers.retain(|l| l.id != lid);
         let mut made = vec![];
-        for (k, mut l) in copies.into_iter().enumerate() {
-            l.name = target.unique_layer_name(&l.name);
+        for (k, (mut l, name)) in copies.into_iter().zip(names.iter().cloned()).enumerate() {
+            l.name = name;
             made.push(l.id);
             target.layers.insert((at + k).min(target.layers.len()), l);
         }

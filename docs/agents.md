@@ -364,7 +364,10 @@ build real projects through these interfaces; they are worked examples of everyt
   3D, collapsing or soloed layer, or a layer with a blending mode or Preserve Transparency, preserves
   a frame rate other than the comp's, has a motion-blur shutter other than the comp's (with motion
   blur layers), or has an unparented layer with a Position expression while the pre-comp layer's
-  Position differs from its Anchor Point (the move is added to stored values only). Without
+  Position differs from its Anchor Point (the move is added to stored values only), or an
+  expression inside it names a nested layer that is renamed because this comp or an earlier copy
+  has a layer of that name (not another comp's `comp("…").layer("…")`), or names one by `layer(<index>)` while the pre-comp layer is not the first (it would find
+  another layer; the expression is left as written). Without
   `force` such a call is an error listing every reason and nothing changes; `dryRun: true` returns
   `{dryRun, warnings}` without changing anything. With `force: true` it unpacks anyway and returns
   `{layers, warnings}`: what the pre-comp layer itself carried (effects, masks, styles, transform
