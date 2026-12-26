@@ -688,14 +688,9 @@ fn a_move_past_the_sample_limit_is_one_smear_like_the_cpu() {
     check("past the sample limit", Some(diff(&cpu, &img, tolerance(BitDepth::Bpc32))), 0.0);
 }
 
-#[test]
-fn a_move_past_the_most_smear_pieces_is_one_smear_like_the_cpu() {
-    let Some(g) = gpu() else {
-        eprintln!("no GPU adapter; skipping");
-        return;
-    };
-    // a one-pixel column moving 3840 px a frame under a limit of 16: the 16 samples land 128 px
-    // apart, on pixels 0, 128 … 1920, twice the most pieces a smear takes
+/// A one-pixel column moving 3840 px a frame under a limit of 16: the 16 samples land 128 px
+/// apart, on pixels 0, 128 … 1920, twice the most pieces a smear takes.
+fn far_move(style: Option<&str>) -> (Scene, Tick) {
     let mut s = Scene::new(BitDepth::Bpc32);
     let comp = s.p.comp_mut(s.cid).unwrap();
     (comp.width, comp.height, comp.frame_rate) = (1920, 8, FrameRate::FPS_24);
@@ -706,15 +701,48 @@ fn a_move_past_the_most_smear_pieces_is_one_smear_like_the_cpu() {
     let frame = |n: f64| Tick::from_seconds_f64(n / 24.0);
     let pos = l.props.prop_mut("transform/position").unwrap();
     pos.keys = vec![Keyframe::new(frame(0.0), v3(960.5 - 3840.0, 4.0)), Keyframe::new(frame(2.0), v3(960.5 + 3840.0, 4.0))];
+    if let Some(style) = style {
+        let light = s.comp.global_light.clone();
+        effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut s.p.next_id), style, &light, true).unwrap();
+    }
     s.push(l);
-    let cpu = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Cpu, ..opts() }).comp_frame_cpu(s.cid, frame(1.0));
-    let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
-    r.accel = Some(g);
-    let img = g.render(&r, s.cid, frame(1.0)).expect("the GPU renders the frame");
-    // the sample on pixel 1920, just past the frame, is spread into it too
-    let dark = (64..=1856).filter(|&x| img.get(x, 4)[3] <= 1e-6).count();
-    assert_eq!(dark, 0, "{dark} dark pixels inside the streak");
-    check("past the most smear pieces", Some(diff(&cpu, &img, tolerance(BitDepth::Bpc32))), 0.0);
+    (s, frame(1.0))
+}
+
+#[test]
+fn a_move_past_the_most_smear_pieces_is_one_smear_like_the_cpu() {
+    let Some(g) = gpu() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    // plain, and with a layer style (composited sub-sample by sub-sample)
+    for style in [None, Some("dropShadow")] {
+        let (s, t) = far_move(style);
+        let cpu = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Cpu, ..opts() }).comp_frame_cpu(s.cid, t);
+        let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+        r.accel = Some(g);
+        let img = g.render(&r, s.cid, t).expect("the GPU renders the frame");
+        // the sample on pixel 1920, just past the frame, is spread into it too
+        let dark = (64..=1856).filter(|&x| img.get(x, 4)[3] <= 1e-6).count();
+        assert_eq!(dark, 0, "{style:?}: {dark} dark pixels inside the streak");
+        check(&format!("past the most smear pieces, {style:?}"), Some(diff(&cpu, &img, tolerance(BitDepth::Bpc32))), 0.0);
+    }
+}
+
+/// A smear is drawn on a canvas wider than the frame. A device that holds the frame but not that
+/// canvas declines it (the CPU draws it) instead of asking for the texture.
+#[test]
+fn a_smear_canvas_the_device_cannot_hold_is_declined() {
+    hold_gpu_lock();
+    let Some(mut ctx) = require_gpu("smear texture limit", pollster::block_on(crate::context::GpuContext::request())) else { return };
+    // as wide as the comp
+    ctx.max_dim = 1920;
+    for style in [None, Some("dropShadow")] {
+        let (s, t) = far_move(style);
+        let r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+        let mut e = crate::context::Enc::new(&ctx);
+        assert!(crate::walk::render(&mut e, &r, s.cid, t).is_none(), "{style:?}");
+    }
 }
 
 #[test]

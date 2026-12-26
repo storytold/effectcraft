@@ -104,7 +104,8 @@ fn a_jump_at_a_hold_key_stays_two_places_without_a_smear() {
     let (p, cid) = scene(1, false, &[(0.0, 480.5, true), (1.0, 1440.5, true)]);
     let alpha = row(&render(&p, cid, frame(1.0)));
     assert!(alpha[480] > 0.3 && alpha[1440] > 0.3, "both places show: {} and {}", alpha[480], alpha[1440]);
-    let between = (482..1439).filter(|&x| alpha[x] > 1e-4).count();
+    // (a smear of the one sample next to the jump would be faint)
+    let between = (482..1439).filter(|&x| alpha[x] > 1e-7).count();
     assert_eq!(between, 0, "{between} pixels lit between the two places");
 }
 
@@ -126,12 +127,38 @@ fn far_move() -> (Project, ItemId) {
 #[test]
 fn a_move_past_the_most_smear_pieces_leaves_no_gaps() {
     let (p, cid) = far_move();
-    let alpha = row(&render(&p, cid, frame(1.0)));
+    even_streak(&render(&p, cid, frame(1.0)));
+}
+
+/// The streak of [`far_move`] is lit all along the frame, without gaps or peaks.
+fn even_streak(img: &Image) {
+    let alpha = row(img);
     let inner = &alpha[64..=1856];
     let (lo, hi) = inner.iter().fold((f32::MAX, 0.0f32), |(lo, hi), &v| (lo.min(v), hi.max(v)));
     let dark = inner.iter().filter(|&&v| v <= 1e-6).count();
     assert_eq!(dark, 0, "{dark} dark pixels inside the streak");
     assert!(hi < 1.5 * lo, "the streak is uneven: {lo} to {hi}");
+}
+
+/// `p` with a Drop Shadow on the comp's layer.
+fn with_drop_shadow((mut p, cid): (Project, ItemId)) -> (Project, ItemId) {
+    let light = p.comp(cid).unwrap().global_light.clone();
+    let mut l = p.comp(cid).unwrap().layers[0].clone();
+    effectcraft_project::styles::add_style(&mut l, &mut build::Ids(&mut p.next_id), "dropShadow", &light, true).unwrap();
+    p.comp_mut(cid).unwrap().layers[0] = l;
+    (p, cid)
+}
+
+#[test]
+fn a_styled_layer_past_the_sample_limit_is_one_smear() {
+    let (p, cid) = with_drop_shadow(far_move());
+    even_streak(&render(&p, cid, frame(1.0)));
+
+    // a move that starts and ends inside the frame, on pixels 480 and 1440 in steps of 64: the
+    // streak reaches half a step past both, beyond where the stack's buffers themselves land
+    let (p, cid) = with_drop_shadow(scene_with(1, &[(0.0, 960.5 - 1920.0, false), (2.0, 960.5 + 1920.0, false)], 16, 16));
+    let alpha = row(&render(&p, cid, frame(1.0)));
+    assert!(alpha[455] > 0.0 && alpha[1465] > 0.0, "the streak's ends are cut off: {} and {}", alpha[455], alpha[1465]);
 }
 
 #[test]
@@ -166,4 +193,56 @@ fn a_small_jump_at_a_hold_key_with_two_samples_is_not_smeared() {
     let alpha = row(&render(&p, cid, frame(1.0)));
     assert!(alpha[480] > 0.4 && alpha[482] > 0.4, "both places show: {} and {}", alpha[480], alpha[482]);
     assert!(alpha[481] < 1e-6, "pixel 481 between them is lit: {}", alpha[481]);
+}
+
+/// A 4 px square through `points` (its centre at the shutter's start, middle and end) under a
+/// limit of 21 samples, which then land 32 px apart. The turn is on sample 10, inside a batch.
+fn path_frame(points: [(f64, f64); 3]) -> Image {
+    let (mut p, cid) = scene_with(1, &[], 21, 21);
+    let comp = p.comp_mut(cid).unwrap();
+    comp.height = 400;
+    let comp = comp.clone();
+    let mut l = solid(&mut p, &comp, [1.0, 1.0, 1.0], 4, 4);
+    l.switches.motion_blur = true;
+    let straight = |at: f64, (x, y): (f64, f64)| {
+        let mut k = Keyframe::new(frame(at), Value::Vec3([x, y, 0.0]));
+        k.spatial_auto = false;
+        k
+    };
+    l.props.prop_mut("transform/position").unwrap().keys = [0.75, 1.0, 1.25].into_iter().zip(points).map(|(at, to)| straight(at, to)).collect();
+    p.comp_mut(cid).unwrap().layers = vec![l].into();
+    render(&p, cid, frame(1.0))
+}
+
+#[test]
+fn a_move_round_a_corner_is_smeared_along_each_leg() {
+    let img = path_frame([(42.0, 42.0), (362.0, 42.0), (362.0, 362.0)]);
+    let lit = |x: i64, y: i64| img.get(x, y)[3] > 1e-4;
+    // both legs, but for half a step next to the corner: the corner's own sample follows one leg
+    assert!((42..340).all(|x| lit(x, 42)), "a gap on the first leg");
+    assert!((60..=362).all(|y| lit(362, y)), "a gap on the second leg");
+    // below the corner sample's reach there is only the second leg
+    for y in 64..400 {
+        for x in 0..450 {
+            assert!((356..368).contains(&x) || !lit(x, y), "light off the path at {x}, {y}");
+        }
+    }
+}
+
+#[test]
+fn only_a_move_past_the_sample_limit_gets_a_smear() {
+    // the smeared runs of a column moving `px` a frame (half of it in the shutter)
+    let smear = |px: f64, limit: u32, per_frame: u32| {
+        let (p, cid) = scene_with(1, &[(0.0, 960.5 - px, false), (2.0, 960.5 + px, false)], limit, per_frame);
+        let r = Renderer::new(&p, &Stripes, RenderOpts { motion_blur: true, ..Default::default() });
+        let ctx = r.eval_ctx(cid, frame(1.0)).unwrap();
+        let layer = &p.comp(cid).unwrap().layers[0];
+        r.placement(&ctx, layer, &r.content_buf(&ctx, layer).unwrap()).smear
+    };
+    // 127.5 px in the shutter: all 128 samples, a little over a pixel apart
+    assert!(smear(255.0, 128, 16).is_empty(), "a move the samples cover is only averaged");
+    // 1.5 px with two Samples Per Frame: 1.5 px apart, far below the limit
+    assert!(smear(3.0, 128, 2).is_empty(), "a short move is only averaged");
+    // 200 px: the 128 samples land over one and a half pixels apart
+    assert!(!smear(400.0, 128, 16).is_empty(), "a move past the limit is smeared");
 }
