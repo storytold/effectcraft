@@ -173,6 +173,13 @@ pub struct Session {
     pub render_job: Option<render_queue::RenderJob>,
     /// Latest Render Queue outcome in this open project.
     pub last_render_item: Option<render_queue::LastRenderItem>,
+    /// The items of the running render that have not ended, by id: each as it was at the Render
+    /// press, with the run's updates on it.
+    pub render_pending: std::collections::HashMap<u64, effectcraft_project::render_queue::RenderQueueItem>,
+    /// How each queue item's last render of the open project ended (or why it was refused), by
+    /// id, with the history boundary of that moment: the states made before it have smaller ids.
+    /// Undo and redo read it (`keep_render_results`).
+    pub render_results: std::collections::HashMap<u64, (u64, effectcraft_project::render_queue::RenderQueueItem)>,
     /// The running (or finished, not yet polled) track analysis.
     pub track_job: Option<tracking::TrackJob>,
     /// The running (or finished, not yet polled) mask track.
@@ -484,6 +491,8 @@ impl Default for Session {
             storage_quota: None,
             render_job: None,
             last_render_item: None,
+            render_pending: Default::default(),
+            render_results: Default::default(),
             track_job: None,
             mask_job: None,
             warp_job: None,

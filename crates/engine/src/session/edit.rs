@@ -1,5 +1,7 @@
 use std::collections::HashSet;
 
+use effectcraft_project::render_queue::RenderStatus;
+
 use super::{Arc, EditorState, EngineError, Event, ItemId, Project, Result, Session, camera_track, commands, roto, warp};
 
 impl Session {
@@ -155,9 +157,11 @@ impl Session {
         Ok(())
     }
 
-    /// Keep what lives outside the undo history (each comp's Resolution) as it is in `from`, the
-    /// project before undo, redo or a history jump restored another state.
+    /// Keep what lives outside the undo history after undo, redo or a history jump restored
+    /// another state: each comp's Resolution as it is in `from`, the project before that, and how
+    /// each queue item's render ended.
     pub(crate) fn keep_view_settings(&mut self, from: &Project) {
+        self.keep_render_results();
         let keep: Vec<(ItemId, effectcraft_project::Resolution)> =
             self.project.comps().filter_map(|(id, c)| from.comp(*id).map(|f| (*id, f.resolution)).filter(|(_, r)| *r != c.resolution)).collect();
         if keep.is_empty() {
@@ -167,6 +171,64 @@ impl Session {
             for (id, r) in keep {
                 if let Some(c) = p.comp_mut(id) {
                     c.resolution = r;
+                }
+            }
+        });
+    }
+
+    /// The restored state can hold a queue item from before a render of it ended. The item takes
+    /// that result if the render finished (Done), the state is older than it and has the settings
+    /// and outputs that were rendered: a state made afterwards, such as one with the item ticked
+    /// again, keeps its own. A failed, stopped or refused render is not put over an older state,
+    /// so Render takes the item as it did there. An item of the running render is left to that
+    /// render. Any other item restored as Rendering takes its last outcome, whatever it is, or
+    /// becomes User Stopped when there is none: nothing else would end it.
+    fn keep_render_results(&mut self) {
+        let state = self.history.current_id;
+        let mut changed = std::collections::HashMap::new();
+        // A project can hold two items with one id. A render updates the first, so only that one
+        // takes a result.
+        let mut seen = HashSet::new();
+        for item in &self.project.render_queue {
+            if !seen.insert(item.id) || self.render_pending.contains_key(&item.id) {
+                continue;
+            }
+            let rendering = item.status == RenderStatus::Rendering;
+            let mut new = item.clone();
+            match self.render_results.get(&item.id).filter(|(_, r)| r.comp == item.comp) {
+                Some((end, r))
+                    if rendering
+                        || (state < *end
+                            && r.status == RenderStatus::Done
+                            && r.settings == item.settings
+                            && r.output == item.output
+                            && r.extra_outputs == item.extra_outputs) =>
+                {
+                    new.status = r.status.clone();
+                    if r.status == RenderStatus::Done {
+                        new.render = false;
+                    }
+                    new.started = r.started;
+                    new.render_time = r.render_time;
+                    new.last_output = r.last_output.clone();
+                    new.last_timing = r.last_timing.clone();
+                    new.last_outputs = r.last_outputs.clone();
+                }
+                _ if rendering => new.status = RenderStatus::UserStopped,
+                _ => continue,
+            }
+            if new != *item {
+                changed.insert(new.id, new);
+            }
+        }
+        if changed.is_empty() {
+            return;
+        }
+        self.edit_without_undo(|p| {
+            for item in &mut p.render_queue {
+                // `remove` gives it to the first item with the id.
+                if let Some(new) = changed.remove(&item.id) {
+                    *item = new;
                 }
             }
         });
@@ -298,6 +360,8 @@ impl Session {
         }
         self.render_job = None;
         self.last_render_item = None;
+        self.render_pending.clear();
+        self.render_results.clear();
         self.stored_paths = Default::default();
         self.stop_track();
         self.track_job = None;

@@ -629,3 +629,460 @@ fn undo_during_a_repeated_background_render_does_not_bring_back_the_earlier_outc
     let states: Vec<_> = s.project.render_queue[0].last_outputs.iter().map(|o| o.state.clone()).collect();
     assert_eq!(states, vec![OutputState::Done, OutputState::UserStopped, OutputState::NotRun]);
 }
+
+/// Renders `frames` frames per item, each one when the test sends a token.
+struct Stepped {
+    frames: u64,
+    tokens: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Exporter for Stepped {
+    fn formats(&self) -> Vec<OutputFormat> {
+        OutputFormat::ALL.to_vec()
+    }
+    fn export(&self, job: &ExportJob, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String> {
+        for k in 1..=self.frames {
+            let token = self.tokens.lock().unwrap().recv_timeout(std::time::Duration::from_secs(20));
+            if token.is_err() || !progress(k, self.frames) {
+                return Err(CANCELLED.into());
+            }
+        }
+        Ok(ExportResult { path: job.path.to_string(), frames: self.frames, ..Default::default() })
+    }
+}
+
+fn stepped(frames: u64) -> (Session, std::sync::mpsc::Sender<()>) {
+    let mut s = demo();
+    let (tx, rx) = std::sync::mpsc::channel();
+    s.exporter = Some(Arc::new(Stepped { frames, tokens: Mutex::new(rx) }));
+    (s, tx)
+}
+
+fn feed(tx: &std::sync::mpsc::Sender<()>, frames: u64) {
+    for _ in 0..frames {
+        tx.send(()).unwrap();
+    }
+}
+
+fn rq_list(s: &mut Session) -> serde_json::Value {
+    s.execute("renderQueue.list", json!({})).unwrap()
+}
+
+/// Poll `renderQueue.list` until `ok` says yes; the list as it is after that.
+fn wait_for(s: &mut Session, what: &str, ok: impl Fn(&serde_json::Value) -> bool) {
+    let t0 = std::time::Instant::now();
+    while !ok(&rq_list(s)) {
+        assert!(t0.elapsed().as_secs() < 20, "timed out waiting for {what}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    rq_list(s);
+}
+
+fn add_out(s: &mut Session, name: &str) -> u64 {
+    let comp = s.active_comp_id().unwrap().0;
+    let a = s.execute("renderQueue.add", json!({"comp": comp, "output": crate::tests::stubs::tmp_out(&format!("rq/{name}.mp4"))})).unwrap();
+    a["item"].as_u64().unwrap()
+}
+
+/// An edit that has nothing to do with the render queue.
+fn add_solid(s: &mut Session) {
+    s.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap();
+}
+
+/// Start a background render and wait until it holds its first item with one frame done.
+fn render_one_frame(s: &mut Session, tx: &std::sync::mpsc::Sender<()>) {
+    s.execute("renderQueue.render", json!({"wait": false})).unwrap();
+    feed(tx, 1);
+    wait_for(s, "one frame", |l| l["progress"]["done"] == 1);
+}
+
+fn end_render(s: &mut Session, tx: &std::sync::mpsc::Sender<()>, frames: u64) {
+    feed(tx, frames);
+    wait_for(s, "the end", |l| l["rendering"] == false);
+}
+
+/// Status and Render box of each item.
+fn queue_state(s: &Session) -> Vec<(RenderStatus, bool)> {
+    s.project.render_queue.iter().map(|i| (i.status.clone(), i.render)).collect()
+}
+
+const DONE: (RenderStatus, bool) = (RenderStatus::Done, false);
+const QUEUED: (RenderStatus, bool) = (RenderStatus::Queued, true);
+
+#[test]
+fn undo_after_a_render_does_not_leave_its_item_rendering() {
+    let (mut s, tx) = stepped(2);
+    add_out(&mut s, "ended");
+    render_one_frame(&mut s, &tx);
+    // The state before this edit holds the item as Rendering.
+    add_solid(&mut s);
+    end_render(&mut s, &tx, 1);
+    let rendered = s.project.render_queue[0].clone();
+    assert!(s.undo());
+    assert_eq!(s.project.render_queue[0], rendered, "undo takes back the solid, not the render");
+    assert!(s.redo());
+    assert_eq!(s.project.render_queue[0], rendered);
+}
+
+#[test]
+fn undo_after_a_render_does_not_queue_a_finished_item_that_was_waiting() {
+    let (mut s, tx) = stepped(2);
+    add_out(&mut s, "waited_a");
+    add_out(&mut s, "waited_b");
+    render_one_frame(&mut s, &tx);
+    // The state before this edit holds the second item as waiting.
+    add_solid(&mut s);
+    end_render(&mut s, &tx, 3);
+    assert!(s.undo());
+    assert_eq!(queue_state(&s), [DONE, DONE]);
+    assert!(s.project.render_queue[1].last_output.is_some());
+    assert!(s.execute("renderQueue.render", json!({})).is_err(), "nothing is rendered a second time");
+}
+
+#[test]
+fn undo_during_a_render_keeps_the_running_item_and_finishes_the_ended_one() {
+    let (mut s, tx) = stepped(2);
+    add_out(&mut s, "running_a");
+    add_out(&mut s, "running_b");
+    render_one_frame(&mut s, &tx);
+    add_solid(&mut s);
+    add_solid(&mut s);
+    // The first item is Rendering in both states before these edits.
+    assert!(s.undo());
+    assert_eq!(s.project.render_queue[0].status, RenderStatus::Rendering, "the render still holds it");
+    assert!(s.redo());
+    feed(&tx, 2);
+    wait_for(&mut s, "the second item", |l| l["progress"]["items_done"] == 1 && l["progress"]["done"] == 1);
+    assert!(s.undo());
+    assert_eq!(s.project.render_queue[0].status, RenderStatus::Done, "the running render has finished it");
+    end_render(&mut s, &tx, 1);
+    assert_eq!(queue_state(&s), [DONE, DONE]);
+}
+
+#[test]
+fn an_item_ticked_again_on_purpose_stays_queued_across_undo_and_redo() {
+    let (mut s, tx) = stepped(1);
+    let a = add_out(&mut s, "ticked_again");
+    feed(&tx, 1);
+    s.execute("renderQueue.render", json!({})).unwrap();
+    s.execute("renderQueue.setRender", json!({"item": a, "render": true})).unwrap();
+    add_solid(&mut s);
+    assert!(s.undo());
+    assert_eq!(queue_state(&s), [QUEUED]);
+    assert!(s.undo(), "takes back the tick");
+    assert_eq!(queue_state(&s), [DONE]);
+    assert!(s.redo());
+    assert_eq!(queue_state(&s), [QUEUED]);
+}
+
+#[test]
+fn a_state_between_two_renders_takes_the_later_result() {
+    let (mut s, tx) = stepped(1);
+    let a = add_out(&mut s, "twice");
+    feed(&tx, 1);
+    s.execute("renderQueue.render", json!({})).unwrap();
+    s.execute("renderQueue.setRender", json!({"item": a, "render": true})).unwrap();
+    add_solid(&mut s);
+    // Both renders can start within the same second.
+    feed(&tx, 1);
+    s.execute("renderQueue.render", json!({})).unwrap();
+    assert!(s.undo());
+    assert_eq!(queue_state(&s), [DONE]);
+}
+
+#[test]
+fn an_item_restored_with_other_settings_than_it_was_rendered_with_stays_queued() {
+    let (mut s, tx) = stepped(1);
+    let a = add_out(&mut s, "other_settings");
+    s.execute("renderQueue.setRenderSettings", json!({"item": a, "resolution": "half"})).unwrap();
+    feed(&tx, 1);
+    s.execute("renderQueue.render", json!({})).unwrap();
+    assert!(s.undo(), "takes back the settings");
+    assert_eq!(queue_state(&s), [QUEUED]);
+}
+
+#[test]
+fn redo_of_an_add_undone_during_its_render_brings_back_the_result() {
+    let (mut s, tx) = stepped(2);
+    add_out(&mut s, "redo_ended");
+    render_one_frame(&mut s, &tx);
+    assert!(s.undo());
+    assert!(s.project.render_queue.is_empty());
+    end_render(&mut s, &tx, 1);
+    assert!(s.redo());
+    assert_eq!(queue_state(&s), [DONE]);
+    let item = &s.project.render_queue[0];
+    assert!(item.last_output.is_some() && item.render_time.is_some());
+}
+
+/// An undo during the render puts back a copy of the item from before it started. How the render
+/// ended, and when it started, stay through later undo and redo all the same.
+#[test]
+fn an_item_finished_after_an_undo_during_its_render_stays_done() {
+    for undos in [1, 2] {
+        let (mut s, tx) = stepped(2);
+        add_out(&mut s, &format!("undone_mid_{undos}"));
+        add_solid(&mut s);
+        add_solid(&mut s);
+        render_one_frame(&mut s, &tx);
+        for _ in 0..undos {
+            assert!(s.undo());
+        }
+        end_render(&mut s, &tx, 1);
+        assert!(s.project.render_queue[0].started.is_some(), "{undos}");
+        // One more step back, or forward again after two.
+        assert!(if undos == 1 { s.undo() } else { s.redo() });
+        assert_eq!(queue_state(&s), [DONE], "{undos}");
+        assert!(s.project.render_queue[0].started.is_some(), "{undos}");
+    }
+}
+
+/// A removed item's id goes to a new item of another composition, whose render then replaces the
+/// kept result. A state from during the first render must not stay Rendering.
+#[test]
+fn an_item_no_render_holds_does_not_come_back_as_rendering() {
+    let (mut s, tx) = stepped(2);
+    let a = add_out(&mut s, "no_result_a");
+    render_one_frame(&mut s, &tx);
+    add_solid(&mut s);
+    end_render(&mut s, &tx, 1);
+    s.execute("renderQueue.remove", json!({"item": a})).unwrap();
+    s.execute("comp.new", json!({"name": "Other"})).unwrap();
+    assert_eq!(add_out(&mut s, "no_result_b"), a, "the queue hands the freed id out again");
+    feed(&tx, 2);
+    s.execute("renderQueue.render", json!({})).unwrap();
+    for _ in 0..4 {
+        assert!(s.undo());
+    }
+    assert_eq!(queue_state(&s), [(RenderStatus::UserStopped, true)]);
+}
+
+/// An exporter whose every render fails.
+struct Failing;
+
+impl Exporter for Failing {
+    fn formats(&self) -> Vec<OutputFormat> {
+        OutputFormat::ALL.to_vec()
+    }
+    fn export(&self, _: &ExportJob, _: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String> {
+        Err("boom".into())
+    }
+}
+
+/// An exporter that can write nothing: every item is refused.
+struct NoFormats;
+
+impl Exporter for NoFormats {
+    fn formats(&self) -> Vec<OutputFormat> {
+        vec![]
+    }
+    fn export(&self, _: &ExportJob, _: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String> {
+        Err("no format".into())
+    }
+}
+
+#[test]
+fn undo_takes_back_the_tick_of_an_item_whose_render_then_failed() {
+    let mut s = demo();
+    s.exporter = Some(Arc::new(Failing));
+    let a = add_out(&mut s, "failed_tick");
+    s.execute("renderQueue.setRender", json!({"item": a, "render": false})).unwrap();
+    s.execute("renderQueue.setRender", json!({"item": a, "render": true})).unwrap();
+    s.execute("renderQueue.render", json!({})).unwrap();
+    assert!(s.undo());
+    assert_eq!(queue_state(&s), [(RenderStatus::Unqueued, false)]);
+    assert!(s.redo());
+    assert!(matches!(queue_state(&s)[..], [(RenderStatus::Failed(_), true)]));
+}
+
+#[test]
+fn a_render_stopped_before_an_items_turn_keeps_its_earlier_result() {
+    let (mut s, tx) = stepped(2);
+    let a = add_out(&mut s, "stopped_first");
+    let b = add_out(&mut s, "stopped_second");
+    s.execute("renderQueue.setRender", json!({"item": a, "render": false})).unwrap();
+    add_solid(&mut s);
+    feed(&tx, 2);
+    s.execute("renderQueue.render", json!({})).unwrap();
+    let done = s.project.render_queue[1].clone();
+    s.execute("renderQueue.setRender", json!({"item": a, "render": true})).unwrap();
+    s.execute("renderQueue.setRender", json!({"item": b, "render": true})).unwrap();
+    render_one_frame(&mut s, &tx);
+    s.execute("renderQueue.stop", json!({})).unwrap();
+    end_render(&mut s, &tx, 1);
+    assert!(s.undo(), "takes back the second item's tick");
+    assert_eq!(s.project.render_queue[1], done);
+    assert!(s.undo());
+    assert!(s.undo(), "the state before the solid, older than the first render");
+    assert_eq!(queue_state(&s)[1], DONE);
+}
+
+#[test]
+fn a_refused_item_does_not_get_an_older_result_back() {
+    let (mut s, tx) = stepped(1);
+    let a = add_out(&mut s, "refused");
+    add_solid(&mut s);
+    feed(&tx, 1);
+    s.execute("renderQueue.render", json!({})).unwrap();
+    s.execute("renderQueue.setRender", json!({"item": a, "render": true})).unwrap();
+    s.exporter = Some(Arc::new(NoFormats));
+    assert!(s.execute("renderQueue.render", json!({})).is_err());
+    let refused = queue_state(&s);
+    assert!(matches!(refused[..], [(RenderStatus::Failed(_), true)]));
+    add_solid(&mut s);
+    assert!(s.undo());
+    assert_eq!(queue_state(&s), refused);
+    assert!(s.undo(), "takes back the tick");
+    assert!(s.undo(), "the state before the first solid, older than both");
+    assert_eq!(queue_state(&s), [QUEUED], "as it was there: neither the older Done nor the refusal");
+}
+
+/// The item's times are empty in the state with the settings set again, unlike in its render
+/// result. The order of the state and the render decides, not the times.
+#[test]
+fn an_item_ticked_again_after_its_settings_were_undone_and_set_again_stays_queued() {
+    let (mut s, tx) = stepped(1);
+    let a = add_out(&mut s, "set_again");
+    s.execute("renderQueue.setRenderSettings", json!({"item": a, "resolution": "half"})).unwrap();
+    feed(&tx, 1);
+    s.execute("renderQueue.render", json!({})).unwrap();
+    assert!(s.undo());
+    s.execute("renderQueue.setRenderSettings", json!({"item": a, "resolution": "half"})).unwrap();
+    s.execute("renderQueue.setRender", json!({"item": a, "render": false})).unwrap();
+    s.execute("renderQueue.setRender", json!({"item": a, "render": true})).unwrap();
+    add_solid(&mut s);
+    assert!(s.undo());
+    assert_eq!(queue_state(&s), [QUEUED]);
+}
+
+#[test]
+fn an_item_rendering_again_does_not_take_its_older_result() {
+    let (mut s, tx) = stepped(2);
+    let a = add_out(&mut s, "again");
+    add_solid(&mut s);
+    feed(&tx, 2);
+    s.execute("renderQueue.render", json!({})).unwrap();
+    s.execute("renderQueue.setRender", json!({"item": a, "render": true})).unwrap();
+    render_one_frame(&mut s, &tx);
+    assert!(s.undo(), "takes back the tick");
+    assert!(s.undo(), "the state before the solid, older than the first render");
+    assert_eq!(queue_state(&s), [QUEUED], "the running render has not finished it");
+    end_render(&mut s, &tx, 1);
+    assert_eq!(queue_state(&s), [DONE]);
+}
+
+#[test]
+fn another_project_does_not_get_the_results_of_the_closed_one() {
+    let (mut s, tx) = stepped(1);
+    add_out(&mut s, "closed");
+    let before = (*s.project).clone();
+    feed(&tx, 1);
+    s.execute("renderQueue.render", json!({})).unwrap();
+    s.replace_project(before, None);
+    add_solid(&mut s);
+    assert!(s.undo());
+    assert_eq!(queue_state(&s), [QUEUED]);
+}
+
+#[test]
+fn a_new_item_does_not_get_the_result_of_a_removed_one_with_its_id() {
+    let (mut s, tx) = stepped(1);
+    let a = add_out(&mut s, "same_id");
+    feed(&tx, 1);
+    s.execute("renderQueue.render", json!({})).unwrap();
+    s.execute("renderQueue.remove", json!({"item": a})).unwrap();
+    assert_eq!(add_out(&mut s, "same_id"), a, "the queue hands the freed id out again");
+    add_solid(&mut s);
+    assert!(s.undo());
+    assert_eq!(queue_state(&s), [QUEUED]);
+}
+
+/// Fails while the composition has more layers than this.
+struct MaxLayers(usize);
+
+impl Exporter for MaxLayers {
+    fn formats(&self) -> Vec<OutputFormat> {
+        OutputFormat::ALL.to_vec()
+    }
+    fn export(&self, job: &ExportJob, _: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String> {
+        if job.project.comp(job.item.comp).is_none_or(|c| c.layers.len() > self.0) {
+            return Err("too many layers".into());
+        }
+        Ok(ExportResult { path: job.path.to_string(), frames: 1, ..Default::default() })
+    }
+}
+
+#[test]
+fn undo_of_what_made_a_render_fail_leaves_the_item_queued() {
+    let mut s = demo();
+    s.exporter = Some(Arc::new(MaxLayers(s.active_comp().unwrap().layers.len())));
+    add_out(&mut s, "fail_cause");
+    add_solid(&mut s);
+    s.execute("renderQueue.render", json!({})).unwrap();
+    assert!(matches!(queue_state(&s)[..], [(RenderStatus::Failed(_), true)]));
+    assert!(s.undo(), "takes back the layer that made it fail");
+    assert_eq!(queue_state(&s), [QUEUED]);
+    s.execute("renderQueue.render", json!({})).unwrap();
+    assert_eq!(queue_state(&s), [DONE]);
+}
+
+#[test]
+fn undo_after_a_stopped_render_leaves_the_item_queued() {
+    let (mut s, tx) = stepped(2);
+    add_out(&mut s, "stop_undo");
+    add_solid(&mut s);
+    render_one_frame(&mut s, &tx);
+    s.execute("renderQueue.stop", json!({})).unwrap();
+    end_render(&mut s, &tx, 1);
+    assert!(s.undo());
+    assert_eq!(queue_state(&s), [QUEUED]);
+    feed(&tx, 2);
+    s.execute("renderQueue.render", json!({})).unwrap();
+    assert_eq!(queue_state(&s), [DONE]);
+}
+
+/// A project file can hold two items with one id. A render updates the first one.
+#[test]
+fn undo_after_a_render_keeps_two_items_with_one_id_apart() {
+    // The edit that is undone comes before the render, or while the first item renders.
+    for during in [false, true] {
+        let (mut s, tx) = stepped(2);
+        let a = add_out(&mut s, &format!("one_id_first_{during}"));
+        add_out(&mut s, &format!("one_id_second_{during}"));
+        Arc::make_mut(&mut s.project).render_queue[1].id = a;
+        let outputs = |s: &Session| s.project.render_queue.iter().map(|i| i.output.output.clone()).collect::<Vec<_>>();
+        let before = outputs(&s);
+        if !during {
+            add_solid(&mut s);
+        }
+        render_one_frame(&mut s, &tx);
+        if during {
+            add_solid(&mut s);
+        }
+        end_render(&mut s, &tx, 3);
+        assert!(s.undo());
+        assert_eq!(outputs(&s), before, "{during}");
+        assert_eq!(queue_state(&s), [DONE, QUEUED], "{during}");
+    }
+}
+
+/// The second item has the same composition, settings and output, so only its place says that
+/// the render was not its own.
+#[test]
+fn undo_does_not_copy_a_twin_with_the_same_id_over_the_rendered_item() {
+    use effectcraft_project::render_queue::PostRenderAction;
+    let (mut s, tx) = stepped(1);
+    add_out(&mut s, "twin");
+    let queue = &mut Arc::make_mut(&mut s.project).render_queue;
+    let mut twin = queue[0].clone();
+    twin.render = false;
+    twin.post_render = PostRenderAction::SetProxy;
+    queue.push(twin.clone());
+    add_solid(&mut s);
+    feed(&tx, 1);
+    s.execute("renderQueue.render", json!({})).unwrap();
+    assert!(s.undo());
+    assert_eq!(queue_state(&s)[0], DONE);
+    assert_eq!(s.project.render_queue[0].post_render, PostRenderAction::None);
+    assert_eq!(s.project.render_queue[1], twin);
+}
