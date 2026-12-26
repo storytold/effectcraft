@@ -75,7 +75,7 @@ pub(super) fn aux_views(
         let frame = app.ui.viewer.pane_frames.get(pos).copied().unwrap_or_default();
         let (map, _) = multiview::fit_map(inner, [cw, ch], frame, app.ui.viewer.fit_up_to_100, ppp);
         let cr = Rect::from_min_size(map.origin, vec2(cw * map.zoom, ch * map.zoom));
-        let scale = pane_scale(map.zoom * ppp);
+        let scale = pane_scale_in(comp.resolution, map.zoom * ppp);
         // The Active Camera pane looks through the camera layer picked for it, else the comp's own
         // camera; the others through their view camera. A picked layer goes to the renderer
         // (`RenderOpts::camera`), which evaluates it at each frame's own time; `cam` is its state
@@ -249,6 +249,15 @@ fn pane_scale(pixels: f32) -> f64 {
     let eighths = (f64::from(pixels) * 8.0).ceil();
     // (a hostile magnification, NaN too, renders the smallest frame)
     if eighths.is_nan() { 1.0 / 8.0 } else { eighths.clamp(1.0, 8.0) / 8.0 }
+}
+
+/// The render scale of a side pane of a comp at Resolution `res`: the pane's magnification rounded
+/// up to the next eighth (`pane_scale`), and when `res` is not Auto never more than `res`. So a
+/// large pane of a comp at Half renders at half size, as the active pane, and at Full a small pane
+/// renders as with Auto.
+fn pane_scale_in(res: effectcraft_engine::project::Resolution, pixels: f32) -> f64 {
+    let needed = pane_scale(pixels);
+    if res.is_auto() { needed } else { needed.min(res.scale(1.0, 1.0)) }
 }
 
 /// What a side pane drew last: the frame's key and its texture, and the key of a frame it could
@@ -499,6 +508,22 @@ mod pane_tests {
     fn a_pane_renders_in_eighths_between_an_eighth_and_full_size() {
         assert_eq!([0.337, 0.79, 1.0, 5.0].map(pane_scale), [0.375, 0.875, 1.0, 1.0]);
         assert_eq!([0.0, -1.0, f32::NAN, f32::NEG_INFINITY].map(pane_scale), [0.125; 4]);
+    }
+
+    /// A side pane renders at its magnification, rounded up to the next eighth, and never above the
+    /// comp's Resolution: a large pane of a comp at Half, Third or Quarter renders at that
+    /// Resolution, as its active pane does; Auto follows the magnification.
+    #[test]
+    fn side_panes_follow_the_comps_resolution() {
+        use effectcraft_engine::project::Resolution;
+        for res in [Resolution::Half, Resolution::Third, Resolution::Quarter, Resolution::Custom(5), Resolution::Full] {
+            let most = 1.0 / f64::from(res.factor().unwrap_or(1));
+            assert_eq!(pane_scale_in(res, 3.0), most);
+            assert_eq!(pane_scale_in(res, 0.1), pane_scale(0.1).min(most));
+        }
+        assert!(pane_scale_in(Resolution::Full, 0.1) < 1.0, "at Full a small pane renders below full size");
+        assert_eq!(pane_scale_in(Resolution::Auto, 0.337), pane_scale(0.337));
+        assert!(pane_scale_in(Resolution::Half, 0.9) < pane_scale_in(Resolution::Auto, 0.9));
     }
 
     #[test]
