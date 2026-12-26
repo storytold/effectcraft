@@ -8,6 +8,10 @@ use egui::{CursorIcon, Event, Modifiers, Pos2, pos2, vec2};
 use egui_kittest::Harness;
 use serde_json::json;
 
+/// Command (Ctrl) as winit reports it: Ctrl off macOS (`command` is Ctrl there), Cmd on macOS.
+const MAC: bool = cfg!(target_os = "macos");
+const CMD: Modifiers = Modifiers { alt: false, ctrl: !MAC, shift: false, mac_cmd: MAC, command: true };
+
 /// A comp with a comp marker and a solid layer with a layer marker; returns the layer's id.
 fn harness(lock: bool) -> (Harness<'static, EffectcraftApp>, u64) {
     let mut s = Session::default();
@@ -160,7 +164,7 @@ fn on_cti(t: f64) -> bool {
 #[test]
 fn command_inverts_snapping_for_a_marker_drag() {
     for snapping in [true, false] {
-        for mods in [Modifiers::NONE, Modifiers::COMMAND] {
+        for mods in [Modifiers::NONE, CMD] {
             for case in ["comp", "layer", "bin"] {
                 let (mut h, layer) = harness(false);
                 h.state_mut().session.execute("view.snapping", json!({"value": snapping})).unwrap();
@@ -188,7 +192,7 @@ fn command_pressed_or_released_during_a_marker_drag_takes_effect() {
     h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
     let to = drag_near_cti(&mut h, layer, "timeline.marker.0", Modifiers::NONE);
     assert!(on_cti(times(&h, None)[0]), "snapped {:?}", times(&h, None));
-    modifiers(&mut h, Modifiers::COMMAND);
+    modifiers(&mut h, CMD);
     h.run_steps(2);
     assert!(!on_cti(times(&h, None)[0]), "Command pressed: free {:?}", times(&h, None));
     modifiers(&mut h, Modifiers::NONE);
@@ -201,12 +205,12 @@ fn command_pressed_or_released_during_a_marker_drag_takes_effect() {
 fn a_command_click_without_a_drag_still_deletes_the_marker() {
     let (mut h, _) = harness(false);
     let at = centre(&h, "timeline.marker.0");
-    modifiers(&mut h, Modifiers::COMMAND);
+    modifiers(&mut h, CMD);
     h.event(Event::PointerMoved(at));
     h.step();
-    h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::COMMAND });
+    h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: CMD });
     h.step();
-    release(&mut h, at, Modifiers::COMMAND);
+    release(&mut h, at, CMD);
     assert!(times(&h, None).is_empty(), "{:?}", times(&h, None));
 }
 
@@ -226,14 +230,14 @@ fn a_short_command_drag_moves_the_marker_and_keeps_it() {
         // pressed right of the middle, so a few points take the pointer off the marker
         let from = centre(&h, &id) + vec2(3.0, 0.0);
         let to = from + vec2(4.0, 0.0);
-        modifiers(&mut h, Modifiers::COMMAND);
+        modifiers(&mut h, CMD);
         h.event(Event::PointerMoved(from));
         h.step();
-        h.event(Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::COMMAND });
+        h.event(Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: CMD });
         h.step();
         h.event(Event::PointerMoved(to));
         h.step();
-        release(&mut h, to, Modifiers::COMMAND);
+        release(&mut h, to, CMD);
         let all = times(&h, owner);
         assert_eq!(all.len(), 1, "{case}: the drag deleted the marker");
         assert!(all[0] > start, "{case}: the marker moved off the current time {all:?}");
@@ -247,9 +251,9 @@ fn a_bin_drop_reads_the_keys_held_when_the_button_came_up() {
     for snapping in [true, false] {
         let (mut h, layer) = harness(false);
         h.state_mut().session.execute("view.snapping", json!({"value": snapping})).unwrap();
-        let to = drag_near_cti(&mut h, layer, "timeline.markerBin", Modifiers::COMMAND);
+        let to = drag_near_cti(&mut h, layer, "timeline.markerBin", CMD);
         // Both in one frame (`event` would give each a frame of its own).
-        h.input_mut().events.push(Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::COMMAND });
+        h.input_mut().events.push(Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: CMD });
         h.input_mut().events.push(Event::ModifiersChanged(Modifiers::NONE));
         h.step();
         h.run_steps(2);
