@@ -823,11 +823,8 @@ fn texture_for(ctx: &egui::Context, path: &std::path::Path, mode: &str, max_w: u
         return Some(tex.clone());
     }
     let bytes = std::fs::read(path).ok()?;
-    let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    let img = effectcraft_engine::launcher::gallery::decode_png(&bytes).ok()?;
     let (w, h) = img.dimensions();
-    if w == 0 || h == 0 {
-        return None;
-    }
     let scale = (max_w as f32 / w as f32).min(max_h as f32 / h as f32).min(1.0);
     let tex = if scale < 1.0 {
         let tw = ((w as f32 * scale).round() as u32).max(1);

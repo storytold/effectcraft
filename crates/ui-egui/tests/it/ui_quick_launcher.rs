@@ -357,3 +357,49 @@ fn keyboard_navigation_scrolls_an_offscreen_gallery_row_into_view() {
     assert!(h.state().auto.find("launcher.gallery.item.1").is_some(), "the selected row scrolled into view");
     assert!(h.state().auto.find("launcher.gallery.item.11").is_none(), "the list scrolled back up away from the end");
 }
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// A PNG header claiming a huge RGBA image with no pixel data.
+fn oversized_png(width: u32, height: u32) -> Vec<u8> {
+    let mut ihdr = Vec::from(&b"IHDR"[..]);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    png.extend_from_slice(&13u32.to_be_bytes());
+    png.extend_from_slice(&ihdr);
+    png.extend_from_slice(&crc32(&ihdr).to_be_bytes());
+    png.extend_from_slice(&0u32.to_be_bytes());
+    png.extend_from_slice(b"IEND");
+    png.extend_from_slice(&crc32(b"IEND").to_be_bytes());
+    png
+}
+
+#[test]
+fn an_oversized_snapshot_is_refused_by_the_gallery_preview_before_decoding() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = harness(Some(dir.path()), false);
+    let cap = h.state_mut().session.execute("quickLauncher.capture", json!({})).unwrap();
+    let file = cap["capture"]["file"].as_str().unwrap().to_string();
+    let folder = std::path::PathBuf::from(cap["folder"].as_str().unwrap());
+    std::fs::write(folder.join(&file), oversized_png(20_000, 20_000)).unwrap();
+    h.run_steps(2);
+    key(&mut h, Key::Space, Modifiers::COMMAND);
+    click(&mut h, "launcher.gallery");
+    assert_eq!(h.state().dialog, Some(Dialog::QuickGallery));
+    assert!(h.state().auto.find("launcher.gallery.item.0").is_some(), "the entry stays listed");
+    h.run_steps(5);
+    assert_eq!(h.state().dialog, Some(Dialog::QuickGallery), "the oversized preview is refused without failing the gallery");
+    click(&mut h, "launcher.gallery.close");
+}

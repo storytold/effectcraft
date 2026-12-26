@@ -17,8 +17,8 @@ pub const FOLDER_NAME: &str = "Snapshots";
 const INDEX_FILE: &str = ".index.json";
 /// Longest snapshot file name accepted from a command or produced by `unique_file`.
 pub const MAX_NAME_BYTES: usize = 255;
-/// Largest decoded capture copied to the clipboard.
-const MAX_COPY_BYTES: usize = 512 << 20;
+/// Largest decoded snapshot accepted for clipboard copy or the gallery preview (RGBA8 bytes).
+pub const MAX_DECODED_BYTES: usize = 512 << 20;
 
 /// One snapshot in the gallery.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -309,6 +309,37 @@ pub fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"deleted": deleted, "alreadyGone": already_gone, "count": index.captures.len()}))
 }
 
+fn rgba_buffer_len(width: u32, height: u32) -> Option<usize> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let bytes = usize::try_from(width).ok()?.checked_mul(usize::try_from(height).ok()?)?.checked_mul(4)?;
+    (bytes <= MAX_DECODED_BYTES).then_some(bytes)
+}
+
+/// Decode snapshot PNG bytes into RGBA8, refusing an oversized image from its PNG header before
+/// decoding or allocating any pixel buffer. Used by clipboard copy and the gallery preview.
+pub fn decode_png(bytes: &[u8]) -> std::result::Result<image::RgbaImage, String> {
+    const SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    // Read dimensions from the IHDR chunk without constructing or running a decoder.
+    if bytes.len() < 33 || bytes[..8] != SIGNATURE || bytes[8..12] != 13u32.to_be_bytes() || &bytes[12..16] != b"IHDR" {
+        return Err("not a PNG file with an IHDR header".into());
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    let expected = rgba_buffer_len(width, height)
+        .ok_or_else(|| format!("the {width}×{height} image is empty or exceeds the {MAX_DECODED_BYTES}-byte decoded snapshot budget"))?;
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(u64::try_from(MAX_DECODED_BYTES).unwrap_or(u64::MAX));
+    reader.limits(limits);
+    let img = reader.decode().map_err(|e| format!("not a readable PNG: {e}"))?.to_rgba8();
+    if img.dimensions() != (width, height) || img.as_raw().len() != expected {
+        return Err(format!("the decoded image does not match its {width}×{height} header or size budget"));
+    }
+    Ok(img)
+}
+
 /// Export capture `name` to `path`, copying the PNG bytes unchanged.
 pub fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let name = p.get("name").and_then(Value::as_str).ok_or_else(|| EngineError::Other("quickLauncher.exportCapture: missing `name`".into()))?;
@@ -331,14 +362,8 @@ pub fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     let name = p.get("name").and_then(Value::as_str).ok_or_else(|| EngineError::Other("quickLauncher.copyCapture: missing `name`".into()))?;
     let (src, cap) = resolve(s, name).map_err(EngineError::Other)?;
     let bytes = std::fs::read(&src).map_err(|e| EngineError::Other(format!("cannot read snapshot `{name}`: {e}")))?;
-    let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
-        .map_err(|e| EngineError::Other(format!("snapshot `{name}` is not a readable PNG: {e}")))?
-        .to_rgba8();
+    let img = decode_png(&bytes).map_err(|e| EngineError::Other(format!("cannot copy snapshot `{name}`: {e}")))?;
     let (width, height) = img.dimensions();
-    let expected = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4));
-    if width == 0 || height == 0 || expected != Some(img.as_raw().len()) || expected.is_some_and(|n| n > MAX_COPY_BYTES) {
-        return Err(EngineError::Other(format!("cannot copy the {width}×{height} snapshot: it is empty or too large")));
-    }
     s.events.push(crate::Event::CopyImage { width, height, rgba: img.into_raw() });
     s.toast(format!("Copied snapshot to the clipboard ({}×{})", cap.width, cap.height));
     Ok(json!({"name": name, "width": width, "height": height, "time": cap.time}))

@@ -380,6 +380,52 @@ fn deleting_an_already_deleted_snapshot_continues_the_remaining_names() {
     assert!(launcher::gallery::captures(&s).unwrap().is_empty());
 }
 
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// A syntactically valid PNG header for a huge RGBA image, with no pixel payload: enough for the
+/// header dimension check and far too large to decode within the snapshot budget.
+fn oversized_png(width: u32, height: u32) -> Vec<u8> {
+    let mut ihdr = Vec::from(&b"IHDR"[..]);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    png.extend_from_slice(&13u32.to_be_bytes());
+    png.extend_from_slice(&ihdr);
+    png.extend_from_slice(&crc32(&ihdr).to_be_bytes());
+    png.extend_from_slice(&0u32.to_be_bytes());
+    png.extend_from_slice(b"IEND");
+    png.extend_from_slice(&crc32(b"IEND").to_be_bytes());
+    png
+}
+
+#[test]
+fn oversized_snapshot_png_is_refused_before_decoding() {
+    let png = oversized_png(20_000, 20_000);
+    let err = launcher::gallery::decode_png(&png).unwrap_err();
+    assert!(err.contains("budget"), "the header size budget refuses it: {err}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = session(Some(dir.path()));
+    s.execute("layer.newSolid", json!({"name": "Red", "color": "#ff0000"})).unwrap();
+    let file = s.execute("quickLauncher.capture", json!({})).unwrap()["capture"]["file"].as_str().unwrap().to_string();
+    std::fs::write(launcher::gallery::folder(&s).join(&file), &png).unwrap();
+    s.drain_events();
+    let err = s.execute("quickLauncher.copyCapture", json!({"name": file})).unwrap_err().to_string();
+    assert!(err.contains("budget"), "clipboard copy refuses it before decoding: {err}");
+    assert!(s.drain_events().iter().all(|e| !matches!(e, Event::CopyImage { .. })), "no clip event is published");
+}
+
 #[test]
 fn snapshot_names_cannot_escape_the_gallery_folder() {
     let dir = tempfile::tempdir().unwrap();
