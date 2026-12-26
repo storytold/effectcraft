@@ -1067,24 +1067,26 @@ fn native_2d_roi_matches_cpu_and_full_crop() {
     }
 }
 
+/// Verify that out-of-bounds ROIs and 2D/3D layer modes (adjustment, 3D, wireframe, stencil,
+/// preserve transparency) all stay on the GPU natively and match the CPU ROI result.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn native_2d_roi_declines_unsupported_frames_before_cpu_fallback() {
+fn native_2d_roi_matches_cpu_across_modes_and_bounds() {
     let Some(g) = gpu() else { return };
-    let fallback = |s: &Scene, rect| {
+    let check_roi = |s: &Scene, rect| {
         let opts = RenderOpts { backend: Backend::Gpu, roi: Some(rect), ..Default::default() };
         let mut r = Renderer::new(&s.p, &Pattern, opts);
         r.accel = Some(g);
-        assert!(g.render(&r, s.cid, Tick::ZERO).is_none());
-        let got = r.comp_frame_scoped(s.cid, Tick::ZERO, |a| Ok::<_, ()>(a.comp_frame(&r, s.cid, Tick::ZERO))).unwrap();
+        let got = g.render(&r, s.cid, Tick::ZERO).expect("native GPU ROI should render without CPU fallback");
         let cpu = r.with_accel(None).comp_frame_cpu(s.cid, Tick::ZERO);
-        assert_eq!(diff(&cpu, &got, 0.0).over, 0);
+        let d = diff(&cpu, &got, tolerance(BitDepth::Bpc8));
+        assert_eq!(d.over, 0, "native GPU ROI mismatch for {rect:?}: {d:?}");
     };
     let mut s = Scene::new(BitDepth::Bpc8);
     let layer = s.solid([0.5, 0.3, 0.1], 97, 61);
     s.push(layer.clone());
-    fallback(&s, [-2.0, 0.0, 30.0, 20.0]);
-    fallback(&s, [70.0, 30.0, 30.0, 20.0]);
+    check_roi(&s, [-2.0, 0.0, 30.0, 20.0]);
+    check_roi(&s, [70.0, 30.0, 30.0, 20.0]);
     for change in [
         (|l: &mut Layer| l.switches.adjustment = true) as fn(&mut Layer),
         |l| l.switches.three_d = true,
@@ -1095,7 +1097,7 @@ fn native_2d_roi_declines_unsupported_frames_before_cpu_fallback() {
         let mut altered = layer.clone();
         change(&mut altered);
         s.p.comp_mut(s.cid).unwrap().layers[0] = altered;
-        fallback(&s, [14.0, 8.0, 52.0, 34.0]);
+        check_roi(&s, [14.0, 8.0, 52.0, 34.0]);
     }
 }
 

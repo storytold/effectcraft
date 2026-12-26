@@ -889,7 +889,7 @@ pub fn roi_margin(id: &str, params: &Params) -> Option<f64> {
             Some(if r <= 0.0 { 0.0 } else { (r * 4.0).ceil() + 6.0 })
         }
         "ec.blur.cameralens" if !params.b("repeatEdge") && params.get("blurMap/layer").and_then(Value::as_layer).is_none() => {
-            let r = params.f("blurRadius").max(0.0).min(CAMERA_LENS_MAX_RADIUS);
+            let r = params.f("blurRadius").clamp(0.0, CAMERA_LENS_MAX_RADIUS);
             let aspect = params.f("irisProperties/irisAspectRatio").max(1.0);
             Some(if r <= 0.0 { 0.0 } else { (r * aspect).ceil() + 4.0 })
         }
