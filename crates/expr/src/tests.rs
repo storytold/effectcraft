@@ -1142,6 +1142,9 @@ fn presets_written_for_after_effects_evaluate() {
         ("new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 }).format(1.25)", "1.25"),
         ("new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 }).format(0.005)", "0.01"),
         ("new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 }).format(999.995)", "1,000"),
+        ("new Intl.NumberFormat('en-US', { maximumFractionDigits: 7 }).format(1.5e-7)", "0.0000002"),
+        ("new Intl.NumberFormat('en-US').format(-1.5e-7)", "-0"),
+        ("new Intl.NumberFormat('en-US').format(1.25e21)", "1,250,000,000,000,000,000,000"),
     ] {
         assert_eq!(f.text(call, 0.0), want, "{call}");
     }

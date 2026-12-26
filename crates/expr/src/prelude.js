@@ -1362,8 +1362,9 @@ var Intl = {
     this.format = function (n) {
       n = Number(__v(n));
       // The number as written is rounded (1.005 is 1.01), not its binary value as `toFixed` does.
-      var neg = n < 0 || Object.is(n, -0), a = Math.abs(n), s = String(a), d = (s.indexOf('e') < 0 ? s : a.toFixed(max)).split('.');
-      var i = d[0], f = d[1] || '';
+      var neg = n < 0 || Object.is(n, -0), s = String(Math.abs(n)), e = /^(\d)\.?(\d*)e(.+)$/.exec(s);
+      if (e) s = e[3] < 0 ? '0.' + '0'.repeat(-e[3] - 1) + e[1] + e[2] : (e[1] + e[2]).padEnd(Number(e[3]) + 1, '0');
+      var d = s.split('.'), i = d[0], f = d[1] || '';
       if (f.length > max) {
         i = String(Math.round(Number(s + 'e' + max)));
         while (i.length <= max) i = '0' + i;
