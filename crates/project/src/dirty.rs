@@ -14,7 +14,8 @@ impl Project {
     /// The comp-time spans of `comp` where `self` may draw other pixels than `old` (the project
     /// before an edit): [`Comp::changed_spans`] of its layers, and for a precomp whose comp
     /// changed, the spans that comp changed in, where the precomp shows them (#1641). Layers that
-    /// can't change the picture ([`Project::silent_layers`]) don't count, nor does the audio of
+    /// can't change the picture ([`Project::silent_layers`]) don't count, except for the index they
+    /// shift (an expression's `wiggle` and `random` seed from it), nor does the audio of
     /// layers no effect draws it from (`heard`, best of both states). Expressions can read
     /// anything, so any change (`outside` these comps too: another comp, an item's name) reaches
     /// the layers that have one. `None` when the edit can reach any frame.
@@ -66,6 +67,16 @@ impl Project {
         if Arc::ptr_eq(&new_c, &old_c) && touched.is_empty() && !reads_elsewhere {
             return Some(vec![]);
         }
+        // `wiggle` and `random` seed from the layer's index in the whole comp, silent layers
+        // included: a layer with an expression whose index shifted draws differently all along.
+        let (before, after) = new_c.shutter_margin();
+        let old_at = old_indices.get_or_insert_with(|| old_c.layer_indices());
+        for (i, l) in new_c.layers.iter().enumerate() {
+            if !quiet.contains(&l.id) && old_at.get(&l.id).is_some_and(|&j| j != i) && l.props.any_prop(&mut |p| p.has_expression()) {
+                touched.push(l.id);
+                nested.push((l.in_point - before, l.out_point + after));
+            }
+        }
         let picture = |p: &Project, c: &Comp| {
             let mut c = c.clone();
             let quiet = p.silent_layers(comp, &c, heard);
@@ -108,7 +119,7 @@ fn shown(l: &Layer, outer: &Comp, n: &Comp, inner: Option<Vec<(Tick, Tick)>>) ->
 
 /// Some effect of `l` reads the layer at other times ([`reads_other_frames`]) or picks the layer
 /// itself (a layer parameter set to its own layer).
-fn reads_itself_elsewhen(l: &Layer) -> bool {
+pub(crate) fn reads_itself_elsewhen(l: &Layer) -> bool {
     let time_fx = |c: &Node| matches!(c, Node::Group(f) if matches!(&f.kind, GroupKind::Effect { effect } if reads_other_frames(effect)));
     l.picked_layers().contains(&l.id) || l.props.group("effects").is_some_and(|e| e.children.iter().any(time_fx))
 }

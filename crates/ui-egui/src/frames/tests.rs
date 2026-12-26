@@ -2325,12 +2325,13 @@ fn half_float_frames_survive_in_the_disk_cache() {
 }
 
 /// The oracle for [`Comp::changed_spans`]: every frame an edit keeps renders the same in the edited
-/// project. Moves, trims, splits, deletes and duplicates of moving clips, under adjustment
-/// layers, with seeded noise, motion blur, mattes, parents and effects that read other times.
+/// project. Moves, trims, splits, deletes, duplicates and reorders of moving clips, under
+/// adjustment layers, with seeded noise, motion blur, mattes, parents, 3D, wiggle and effects that
+/// read other times.
 #[test]
 fn kept_frames_render_the_same() {
     use effectcraft_engine::Session;
-    use effectcraft_engine::render::render_frame;
+    use effectcraft_engine::render::NoFootage;
     use serde_json::{Value as Json, json};
     fn run(s: &mut Session, cmd: &str, p: Json) -> Json {
         s.execute(cmd, p).unwrap_or_else(|e| panic!("{cmd}: {e}"))
@@ -2480,7 +2481,82 @@ fn kept_frames_render_the_same() {
             |s, c, l| timing(s, c, l[1], 21, 21, 41),
             Keep::Part,
         ),
+        // A reorder reaches only the frames where the order of the layers drawn changes.
+        ("reorder", |s, c, l| timing(s, c, l[1], 10, 10, 40), |s, _, l| _ = run(s, "layer.arrange", json!({"layers": [l[0]], "to": "front"})), Keep::Part),
+        (
+            "reorder across an adjustment",
+            |s, c, l| l.push(adjustment(s, c, "Invert")),
+            |s, _, l| _ = run(s, "layer.arrange", json!({"layers": [l[0]], "to": "front"})),
+            Keep::Part,
+        ),
+        (
+            "reorder a matted clip",
+            |s, c, l| {
+                timing(s, c, l[1], 10, 10, 40);
+                let m = solid(s, "#808080");
+                timing(s, c, m, 0, 0, 45);
+                run(s, "layer.setTrackMatte", json!({"layer": l[1], "matte": m}));
+            },
+            |s, _, l| _ = run(s, "layer.arrange", json!({"layers": [l[1]], "to": "back"})),
+            Keep::Part,
+        ),
+        (
+            "reorder 3D layers",
+            |s, c, l| {
+                timing(s, c, l[1], 10, 10, 40);
+                run(s, "layer.setSwitch", json!({"layers": [l[0], l[1]], "switch": "threeD", "value": true}));
+            },
+            |s, _, l| _ = run(s, "layer.arrange", json!({"layers": [l[0]], "to": "front"})),
+            Keep::Part,
+        ),
+        (
+            "reorder a 2D layer between 3D layers",
+            |s, c, l| {
+                timing(s, c, l[1], 10, 10, 40);
+                run(s, "layer.setSwitch", json!({"layers": [l[0], l[1]], "switch": "threeD", "value": true}));
+                let flat = solid(s, "#0000ff");
+                timing(s, c, flat, 15, 15, 45);
+                l.push(flat);
+            },
+            |s, _, l| _ = run(s, "layer.arrange", json!({"layers": [l[2]], "index": 2})),
+            Keep::Part,
+        ),
+        // Wiggle seeds from the layer's index: a reorder that moves it re-renders the wiggling
+        // clip, though the layers drawn with it keep their order.
+        (
+            "reorder past a wiggling clip",
+            |s, c, l| {
+                run(s, "prop.setExpression", json!({"layer": l[0], "path": "transform/position", "expression": "wiggle(2, 4)"}));
+                let late = solid(s, "#0000ff");
+                timing(s, c, late, 41, 41, 45);
+                l.push(late);
+            },
+            |s, _, l| _ = run(s, "layer.arrange", json!({"layers": [l[2]], "to": "back"})),
+            Keep::Part,
+        ),
+        // A layer that draws nothing still counts in the index a wiggle seeds from: moving a
+        // hidden solid from below the wiggling clip to above it re-renders that clip.
+        (
+            "move a hidden solid above a wiggling clip",
+            |s, _, l| {
+                run(s, "prop.setExpression", json!({"layer": l[0], "path": "transform/position", "expression": "wiggle(2, 4)"}));
+                let hidden = solid(s, "#0000ff");
+                run(s, "layer.setSwitch", json!({"layers": [hidden], "switch": "video", "value": false}));
+                run(s, "layer.arrange", json!({"layers": [hidden], "to": "back"}));
+                l.push(hidden);
+            },
+            |s, _, l| _ = run(s, "layer.arrange", json!({"layers": [l[2]], "to": "front"})),
+            Keep::Part,
+        ),
+        // So does music added above it.
+        (
+            "add music above a wiggling clip",
+            |s, _, l| _ = run(s, "prop.setExpression", json!({"layer": l[0], "path": "transform/position", "expression": "wiggle(2, 4)"})),
+            |s, c, _| _ = music(s, c),
+            Keep::Part,
+        ),
     ];
+    let expr = effectcraft_host::session().expr.expect("an expression engine");
     for (name, setup, edit, expect) in scenarios {
         let mut s = Session::default();
         let cid = ItemId(run(&mut s, "comp.new", json!({"name": "A", "width": 16, "height": 16, "duration": 1.5}))["comp"].as_u64().unwrap());
@@ -2504,8 +2580,14 @@ fn kept_frames_render_the_same() {
             _ => Keep::Part,
         };
         assert_eq!(got, expect, "{name}: dirty {dirty:?}");
+        // (with expressions, which `render_frame` leaves out)
+        let render = |p: &Project, f: i64| {
+            let mut r = Renderer::new(p, &NoFootage, RenderOpts::default());
+            r.expr = Some(&*expr);
+            r.comp_frame(cid, fr.tick_of(f))
+        };
         for f in kept {
-            let (a, b) = (render_frame(&p0, cid, fr.tick_of(f), 1.0), render_frame(&p1, cid, fr.tick_of(f), 1.0));
+            let (a, b) = (render(&p0, f), render(&p1, f));
             assert!(a.data == b.data, "{name}: kept frame {f} renders differently after the edit");
         }
     }
