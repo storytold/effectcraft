@@ -5,15 +5,17 @@
 use std::io::Write;
 
 use craft_media::isobmff::{Brand, CodecConfig, ColorInfo, FieldInfo, FourCc, Mp4Writer, PcmConfig, SampleEntry, TrackConfig, WriteSample, WriterOptions};
+use craft_video::prores::{ChromaFormat, Frame};
 use effectcraft_project::render_queue::{AudioFormat, Channels, FieldRender, H264Preset, OutputFormat, OutputModule, ProResProfile, ResizeQuality};
-use effectcraft_project::{Comp, ProjectSettings};
+use effectcraft_project::{BitDepth, Comp, ProjectSettings};
 use effectcraft_time::{FrameRate, Tick};
 use rayon::prelude::*;
 use web_time::Instant;
 
+use crate::hevc_av1::Planes;
 use crate::pipeline::{Beside, Stage};
 use crate::reuse::Reuse;
-use crate::{Cx, ExportError, Report, Result, State, batch_size, wants_audio};
+use crate::{Cx, ExportError, Report, Result, State, wants_audio};
 
 fn enc(e: impl std::fmt::Display) -> ExportError {
     ExportError::Encode(e.to_string())
@@ -68,11 +70,39 @@ pub(crate) struct Packet {
     pub(crate) cto: i32,
 }
 
-/// A frame for the movie encoder: 8-bit RGBA, or 8-bit 4:2:0 planes already converted on the
-/// render threads (for encoders whose [`VideoEncoder::takes_yuv420`] is true).
+/// Negotiate once per job. Only deep renders going to a 10- or 12-bit encoder bypass
+/// RGBA8. Keep 8-bpc renders byte-compatible even with a Main 10 profile.
+#[derive(Clone, Copy)]
+pub(crate) enum Input {
+    Rgba8,
+    Yuv420,
+    Main10,
+    ProRes(ChromaFormat),
+}
+
+pub(crate) fn encode_gop_frame(enc: &mut dyn VideoEncoder, px: &Pixels, k: u64) -> Result<(Vec<Packet>, usize)> {
+    let packets = enc.encode(px, k)?;
+    let bytes = packets.capacity() * size_of::<Packet>() + packets.iter().map(|p| p.data.capacity()).sum::<usize>();
+    Ok((packets, bytes))
+}
+
 pub(crate) enum Pixels {
     Rgba(Vec<u8>),
     Yuv420(Yuv420),
+    Main10(Planes),
+    ProRes(craft_video::prores::Result<Frame>),
+}
+
+impl Input {
+    pub(crate) fn pack(self, job: &Cx, comp: &Comp, img: &effectcraft_raster::Image, channels: Channels, w: u32, h: u32) -> Pixels {
+        let source = crate::deep::Source { img, channels, mode: job.output.alpha_mode, bg: comp.background };
+        match self {
+            Self::Rgba8 => Pixels::Rgba(job.pixels(img, comp, channels, w, h)),
+            Self::Yuv420 => Pixels::Yuv420(Yuv420::from_rgba(&job.pixels(img, comp, channels, w, h), w as usize, h as usize)),
+            Self::Main10 => Pixels::Main10(Planes::main10(&source, w as usize, h as usize)),
+            Self::ProRes(chroma) => Pixels::ProRes(source.prores(w, h, chroma)),
+        }
+    }
 }
 
 /// BT.709 limited-range 8-bit 4:2:0 planes ([`rgba_to_yuv420`], or Y then U and V from the
@@ -103,14 +133,8 @@ impl Yuv420 {
 
 pub(crate) trait VideoEncoder: Send {
     fn sample_entry(&self) -> SampleEntry;
-    fn encode(&mut self, rgba: &[u8], index: u64) -> Result<Vec<Packet>>;
-    /// Whether frames should come as [`Pixels::Yuv420`] (converted while other frames render).
-    fn takes_yuv420(&self) -> bool {
-        false
-    }
-    fn encode_yuv420(&mut self, _frame: &Yuv420, _index: u64) -> Result<Vec<Packet>> {
-        Err(ExportError::Unsupported("this encoder takes RGBA frames".into()))
-    }
+    fn input(&self, depth: BitDepth) -> Input;
+    fn encode(&mut self, pixels: &Pixels, index: u64) -> Result<Vec<Packet>>;
     fn flush(&mut self) -> Result<Vec<Packet>>;
     /// Edit-list media start (B-frame delay) in the track timescale.
     fn media_start(&self) -> Option<i64> {
@@ -124,16 +148,13 @@ struct H264 {
     h: u32,
     rate: FrameRate,
     codes: Codes,
-    y: Vec<u8>,
-    u: Vec<u8>,
-    v: Vec<u8>,
 }
 
 fn h264_config(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes, threads: Option<usize>) -> craft_video::h264::EncoderConfig {
     let mut cfg = craft_video::h264::EncoderConfig::new(w, h, rate.num as u32, rate.den as u32);
     cfg.format = craft_video::h264::PacketFormat::LengthPrefixed;
     cfg.aud = false;
-    cfg.keyint = (rate.as_f64() * 2.0).round().max(1.0) as u32;
+    cfg.keyint = om.keyint(rate.as_f64());
     let kbps = om.bitrate_kbps.max(100);
     cfg.rate = craft_video::h264::RateControl::Vbr { target_kbps: kbps, max_kbps: kbps.saturating_add(kbps / 2) };
     cfg.color = craft_video::h264::ColorConfig { primaries: codes.primaries, transfer: codes.transfer, matrix: codes.matrix, full_range: false };
@@ -161,7 +182,7 @@ impl H264 {
     fn new(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes, beside: &Beside) -> Result<H264> {
         let cfg = h264_config(w, h, rate, om, codes, beside.encoder_threads());
         let enc = craft_video::h264::Encoder::new(cfg).map_err(enc)?;
-        Ok(H264 { enc, w, h, rate, codes, y: vec![], u: vec![], v: vec![] })
+        Ok(H264 { enc, w, h, rate, codes })
     }
     fn packets(&self, ps: Vec<craft_video::h264::Packet>) -> Vec<Packet> {
         ps.into_iter().map(|p| Packet { data: p.data, key: p.keyframe, cto: (p.pts - p.dts) as i32 }).collect()
@@ -178,20 +199,13 @@ impl VideoEncoder for H264 {
         tag_nclx_limited(&mut entry, self.codes);
         entry
     }
-    fn encode(&mut self, rgba: &[u8], index: u64) -> Result<Vec<Packet>> {
-        let (mut y, mut u, mut v) = (std::mem::take(&mut self.y), std::mem::take(&mut self.u), std::mem::take(&mut self.v));
-        rgba_to_yuv420(rgba, self.w as usize, self.h as usize, &mut y, &mut u, &mut v);
-        let planes = Yuv420::Planes { y, u, v };
-        let r = self.encode_yuv420(&planes, index);
-        if let Yuv420::Planes { y, u, v } = planes {
-            (self.y, self.u, self.v) = (y, u, v);
-        }
-        r
+    fn input(&self, _: BitDepth) -> Input {
+        Input::Yuv420
     }
-    fn takes_yuv420(&self) -> bool {
-        true
-    }
-    fn encode_yuv420(&mut self, p: &Yuv420, index: u64) -> Result<Vec<Packet>> {
+    fn encode(&mut self, pixels: &Pixels, index: u64) -> Result<Vec<Packet>> {
+        let Pixels::Yuv420(p) = pixels else {
+            return Err(enc("H.264 requires 8-bit 4:2:0 planes"));
+        };
         let (w, cw) = (self.w as usize, (self.w as usize).div_ceil(2));
         let (y, u, v) = p.slices(w, self.h as usize);
         let frame = craft_video::h264::YuvFrame { y, u, v, y_stride: w, uv_stride: cw };
@@ -264,8 +278,6 @@ fn prores_profile(p: ProResProfile) -> craft_video::prores::Profile {
 
 impl ProRes {
     fn new(w: u32, h: u32, profile: ProResProfile, channels: Channels, colr: ColorInfo) -> ProRes {
-        // Alpha needs a 4444 flavour.
-        let profile = if channels == Channels::Rgba && !profile.is_4444() { ProResProfile::P4444 } else { profile };
         let profile = prores_profile(profile);
         let alpha = channels == Channels::Rgba;
         let mut cfg = craft_video::prores::EncoderConfig::new(profile, w, h);
@@ -278,8 +290,23 @@ impl ProRes {
         }
         ProRes { enc: craft_video::prores::Encoder::with_config(cfg), profile, w, h, alpha, colr }
     }
-    fn is_444(&self) -> bool {
-        matches!(self.profile, craft_video::prores::Profile::P4444 | craft_video::prores::Profile::P4444Xq)
+    fn chroma(&self) -> ChromaFormat {
+        match self.profile {
+            craft_video::prores::Profile::P4444 | craft_video::prores::Profile::P4444Xq => ChromaFormat::Yuv444,
+            _ => ChromaFormat::Yuv422,
+        }
+    }
+
+    fn pack_rgba8(&self, rgba: &[u8]) -> Result<Frame> {
+        let chroma = self.chroma();
+        let mut fr = Frame::new(self.w, self.h, chroma, 10, self.alpha).map_err(enc)?;
+        rgba_to_yuv_10(rgba, self.w as usize, self.h as usize, chroma == ChromaFormat::Yuv444, &mut fr.y, &mut fr.cb, &mut fr.cr);
+        if let Some(a) = fr.alpha.as_mut() {
+            for (d, s) in a.iter_mut().zip(rgba.as_chunks::<4>().0.iter()) {
+                *d = ((s[3] as u32 * 1023 + 127) / 255) as u16;
+            }
+        }
+        Ok(fr)
     }
 }
 
@@ -291,16 +318,20 @@ impl VideoEncoder for ProRes {
         }
         entry
     }
-    fn encode(&mut self, rgba: &[u8], _index: u64) -> Result<Vec<Packet>> {
-        let chroma = if self.is_444() { craft_video::prores::ChromaFormat::Yuv444 } else { craft_video::prores::ChromaFormat::Yuv422 };
-        let mut fr = craft_video::prores::Frame::new(self.w, self.h, chroma, 10, self.alpha).map_err(enc)?;
-        rgba_to_yuv_10(rgba, self.w as usize, self.h as usize, self.is_444(), &mut fr.y, &mut fr.cb, &mut fr.cr);
-        if let Some(a) = fr.alpha.as_mut() {
-            for (d, s) in a.iter_mut().zip(rgba.as_chunks::<4>().0.iter()) {
-                *d = ((s[3] as u32 * 1023 + 127) / 255) as u16;
+    fn input(&self, depth: BitDepth) -> Input {
+        if depth == BitDepth::Bpc8 { Input::Rgba8 } else { Input::ProRes(self.chroma()) }
+    }
+    fn encode(&mut self, pixels: &Pixels, _index: u64) -> Result<Vec<Packet>> {
+        let converted;
+        let frame = match pixels {
+            Pixels::ProRes(frame) => frame.as_ref().map_err(enc)?,
+            Pixels::Rgba(rgba) => {
+                converted = self.pack_rgba8(rgba)?;
+                &converted
             }
-        }
-        let data = self.enc.encode(&fr).map_err(enc)?;
+            _ => return Err(enc("unexpected ProRes input")),
+        };
+        let data = self.enc.encode(frame).map_err(enc)?;
         Ok(vec![Packet { data, key: true, cto: 0 }])
     }
     fn flush(&mut self) -> Result<Vec<Packet>> {
@@ -438,17 +469,10 @@ fn window_cap(workers: usize, batch: usize, cpu_cap: Option<usize>) -> Option<us
     cpu_cap.filter(|&n| n < batch.saturating_add(workers)).map(|_| 1)
 }
 
-fn encode_pixels(venc: &mut dyn VideoEncoder, px: &Pixels, index: u64) -> Result<Vec<Packet>> {
-    match px {
-        Pixels::Rgba(rgba) => venc.encode(rgba, index),
-        Pixels::Yuv420(planes) => venc.encode_yuv420(planes, index),
-    }
-}
-
 // Indexed collect preserves frame order, including which error the writer encounters first.
 fn encode_window(encoders: &mut [Box<dyn VideoEncoder + '_>], frames: &[Pixels], start: u64) -> Vec<Result<Vec<Packet>>> {
     debug_assert!(frames.len() <= encoders.len());
-    encoders.par_iter_mut().zip(frames).enumerate().map(|(k, (v, px))| encode_pixels(v.as_mut(), px, start + k as u64)).collect()
+    encoders.par_iter_mut().zip(frames).enumerate().map(|(k, (v, px))| v.encode(px, start + k as u64)).collect()
 }
 
 // Packets reach `emit` in frame order. A window holds at most one frame per encoder and no more
@@ -467,7 +491,7 @@ fn encode_batch(
         let t = Instant::now();
         if let [px] = window {
             // Stateful MP4 encoders always use this serial path.
-            let packets = encode_pixels(encoders[0].as_mut(), px, index);
+            let packets = encoders[0].encode(px, index);
             encoded(t);
             emit(packets?)?;
         } else {
@@ -490,38 +514,43 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     };
     let codes = output_codes(&job.project.settings, channels);
     let total = st.total;
-    let batch = batch_size();
-    let beside = if total > batch && !job.deferred() { Beside::shared() } else { &Beside::SERIAL };
+    let window = crate::admission::admit(job, comp, st.total);
+    let beside = if total > window.frames && !job.deferred() { Beside::shared() } else { &Beside::SERIAL };
     let make_encoder = || -> Result<Box<dyn VideoEncoder + '_>> {
         Ok(match fmt {
             OutputFormat::H264 => Box::new(H264::new(w, h, rate, job.output, codes, beside)?),
             OutputFormat::Hevc => Box::new(crate::hevc_av1::Hevc::new(w, h, rate, job.output, codes, total, job.job.options.stop)?),
             OutputFormat::Av1 => Box::new(crate::hevc_av1::Av1::new(w, h, rate, job.output, codes)?),
             OutputFormat::Uncompressed => Box::new(crate::uncompressed::Raw::new(w, h, channels == Channels::Rgba)?),
-            _ => Box::new(ProRes::new(w, h, job.output.prores_profile, if channels == Channels::Alpha { Channels::Rgb } else { channels }, prores_colr(codes))),
+            _ => Box::new(ProRes::new(w, h, job.output.effective_prores_profile(), channels, prores_colr(codes))),
         })
     };
     let brand = if matches!(fmt, OutputFormat::ProRes | OutputFormat::Uncompressed) { Brand::Mov } else { Brand::Mp4 };
-    let prores = (fmt == OutputFormat::ProRes).then_some(job.output.prores_profile);
+    let prores = (fmt == OutputFormat::ProRes).then_some(job.output.effective_prores_profile());
     // Frame reuse compares each frame with the previous one, so its frames encode one at a time.
-    let mut reuse = Reuse::<Packet>::new(job, w, h, total);
-    let workers =
-        if brand == Brand::Mov && reuse.is_none() { mov_workers(w, h, prores, channels == Channels::Rgba).min(st.total.clamp(1, batch) as usize) } else { 1 };
-    let mut encoders = (0..workers).map(|_| make_encoder()).collect::<Result<Vec<_>>>()?;
-    let yuv = encoders[0].takes_yuv420();
-    let render = |_: u64, img: effectcraft_raster::Image| -> Pixels {
-        let px = job.pixels(&img, comp, channels, w, h);
-        if yuv { Pixels::Yuv420(Yuv420::from_rgba(&px, w as usize, h as usize)) } else { Pixels::Rgba(px) }
+    let mut reuse = Reuse::<Packet>::new(job, w, h, total, window.frames);
+    let workers = if brand == Brand::Mov && reuse.is_none() {
+        mov_workers(w, h, prores, channels == Channels::Rgba).min(st.total.clamp(1, window.frames) as usize)
+    } else {
+        1
     };
+    // MP4 takes whole closed GOPs in turn where it can ([`crate::gop`]); MOV frames are independent.
+    let mut gops = if brand == Brand::Mov {
+        crate::gop::Gops::serial((0..workers).map(|_| make_encoder()).collect::<Result<Vec<_>>>()?)
+    } else {
+        crate::gop::Gops::new(job, job.output.keyint(rate.as_f64()), w, h, total, make_encoder)?
+    };
+    let input = gops.first().input(job.project.settings.bit_depth);
+    let render = |_: u64, img: effectcraft_raster::Image| input.pack(job, comp, &img, channels, w, h);
     // H.264 frames the accelerator can convert itself come back as planes (12 MB instead of
     // 133 MB of RGBA f32 read back at 4K); everything else renders and converts as before.
     // Deferred readbacks (a browser worker) keep their pass-based path: no blocking there.
-    let gpu_yuv = yuv && channels == Channels::Rgb && !job.deferred();
+    let gpu_yuv = matches!(input, Input::Yuv420) && channels == Channels::Rgb && !job.deferred();
     let batch_frames = async |ks: Vec<u64>| -> Vec<Pixels> {
         if gpu_yuv { job.h264_frames(comp, ks, w, h, |p| Pixels::Yuv420(Yuv420::Packed(p)), render) } else { job.frames(comp, ks, render).await }
     };
     // Read as each batch is encoded: Auto's CPU cap settles only once frames have rendered.
-    let encode_cap = || if workers > 1 { window_cap(workers, batch as usize, job.cpu_cap()) } else { None };
+    let encode_cap = || if workers > 1 { window_cap(workers, window.frames as usize, job.cpu_cap()) } else { None };
     let encoded = |t| job.add_time(Stage::Encode, t);
 
     // Only overlapping batches need a separate render budget. Create the
@@ -532,43 +561,50 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     };
 
     // Encode the first batch before creating tracks: encoders finalise their config on frame 1.
-    // Each batch encodes while the next one renders.
-    let first_end = batch.min(total);
-    let mut first: Vec<Pixels> = batch_frames((0..first_end).collect()).await;
-    let next_end = (first_end + batch).min(total);
-    let cap = encode_cap();
-    let (pending, mut ready) = job
-        .beside(beside, next_frames((first_end..next_end).collect()), || -> Result<Vec<Packet>> {
-            let mut pending = Vec::new();
-            encode_batch(&mut encoders, &first, 0, cap, encoded, |ps| {
-                // This closure is the slot's only user and runs batches sequentially,
-                // whatever pool it lands in; admission already required one render worker.
-                if reuse.is_some() && !independent_sample(&ps) {
-                    reuse = None;
-                }
-                pending.extend(ps);
-                Ok(())
-            })?;
-            Ok(pending)
-        })
-        .await?;
-    let mut pending = pending?;
-    // Keep only the last input until its sample is written. Reject oversized
-    // pairs now so they never extend an input's lifetime through track setup.
-    let seed = reuse.as_ref().and_then(|_| {
-        let Pixels::Rgba(rgba) = first.pop()? else { return None };
-        Reuse::<Packet>::fits(rgba.capacity(), pending.last()?.data.capacity()).then_some(rgba)
-    });
-    drop(first);
-    st.advance(first_end)?;
+    // Single-stream encoders overlap each batch with the next render.
+    let first_end = window.movie_end(0, total);
+    let cq = |enc: &mut Box<dyn VideoEncoder + '_>, px: &Pixels, k| encode_gop_frame(enc.as_mut(), px, k);
+    let (mut pending, mut ready, seed) = if gops.parallel() {
+        let packets = gops.batch(job, comp, 0..first_end, render, cq, |n| st.advance(n)).await?;
+        (packets.into_iter().flatten().collect(), Vec::new(), None)
+    } else {
+        let mut first: Vec<Pixels> = batch_frames((0..first_end).collect()).await;
+        let next_end = window.movie_end(first_end, total);
+        let cap = encode_cap();
+        let (pending, ready) = job
+            .beside(beside, next_frames((first_end..next_end).collect()), || -> Result<Vec<Packet>> {
+                let mut pending = Vec::new();
+                encode_batch(gops.encoders(), &first, 0, cap, encoded, |ps| {
+                    // This closure is the slot's only user and runs batches sequentially,
+                    // whatever pool it lands in; admission already required one render worker.
+                    if reuse.is_some() && !independent_sample(&ps) {
+                        reuse = None;
+                    }
+                    pending.extend(ps);
+                    Ok(())
+                })?;
+                Ok(pending)
+            })
+            .await?;
+        let pending = pending?;
+        // Keep only the last input until its sample is written. Reject oversized
+        // pairs now so they never extend an input's lifetime through track setup.
+        let seed = reuse.as_ref().and_then(|_| {
+            let Pixels::Rgba(rgba) = first.pop()? else { return None };
+            Reuse::<Packet>::fits(rgba.capacity(), pending.last()?.data.capacity()).then_some(rgba)
+        });
+        drop(first);
+        st.advance(first_end)?;
+        (pending, ready, seed)
+    };
 
-    let path = job.place(job.path, 1);
-    let mut file = job.timed(Stage::Write, || job.create(&path))?;
     let sr = job.output.audio_sample_rate.clamp(8_000, 192_000);
     let (span_start, span_end) = job.settings.span(comp);
     let mut cursor = span_start.to_units_floor(i64::from(sr));
     let samples = span_end.to_units_floor(i64::from(sr)) - cursor;
     let with_audio = wants_audio(job) && (brand != Brand::Mp4 || samples > 0);
+    let path = job.place_stream(w, h, total, rate.as_f64(), with_audio);
+    let mut file = job.timed(Stage::Write, || job.create(&path))?;
     let mut opts = WriterOptions::new(brand);
     if brand == Brand::Mp4 && with_audio {
         // A common clock keeps both sample and frame boundaries exact. If an unusual
@@ -581,7 +617,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let mux = Mp4Writer::new(&mut file, opts).map_err(mux_err);
     job.add_time(Stage::Write, t);
     let mut mux: Writer = mux?;
-    let mut entry = encoders[0].sample_entry();
+    let mut entry = gops.first().sample_entry();
     if brand == Brand::Mov && job.settings.field_render != FieldRender::Off {
         let (fw, fh) = job.settings.output_size(comp);
         let (top, left, bottom, right) = job.output.crop.edges(fw, fh, job.settings.effective_scale(comp));
@@ -596,7 +632,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         }
     }
     let mut vcfg = TrackConfig::new(entry, rate.num as u32);
-    if let Some(start) = encoders[0].media_start() {
+    if let Some(start) = gops.first().media_start() {
         // An explicit edit: the convenience `media_start` edit would subtract the B-frame delay
         // from the media duration and drop the last frame.
         let frames_ts = st.total as i128 * rate.den as i128;
@@ -609,7 +645,8 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let mut audio = None;
     if with_audio {
         let (a, entry, start) = if brand == Brand::Mp4 {
-            let e = craft_audio::aac::Encoder::new(craft_audio::aac::EncoderConfig::cbr(sr, chans as usize, 160_000 * chans)).map_err(enc)?;
+            let e =
+                craft_audio::aac::Encoder::new(craft_audio::aac::EncoderConfig::cbr(sr, chans as usize, job.output.aac_target_kbps() * 1000)).map_err(enc)?;
             let entry = SampleEntry::aac(e.audio_specific_config(), chans, sr);
             let priming = e.priming_samples() as i64;
             (Audio::Aac(Box::new(e)), entry, Some(priming))
@@ -661,7 +698,13 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
             })
         })
     };
-    let frame_end_time = |k: u64| -> Tick { if k >= total { span_end } else { job.settings.frame_time(comp, k) } };
+    let mut audio_after = |mux: &mut Writer, end: u64, cursor: &mut i64| {
+        if window.ends_group(end, total) {
+            let until = if end == total { span_end } else { job.settings.frame_time(comp, end) };
+            audio_until(mux, until, cursor)?;
+        }
+        Ok(())
+    };
     job.timed(Stage::Write, || write_video(&mut mux, &pending))?;
     reuse = match (reuse, seed) {
         (Some(slot), Some(rgba)) => pending.pop().and_then(|packet| {
@@ -671,48 +714,56 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         _ => None,
     };
     drop(pending);
-    audio_until(&mut mux, frame_end_time(first_end), &mut cursor)?;
+    audio_after(&mut mux, first_end, &mut cursor)?;
     let mut i = first_end;
     while i < total {
-        let end = (i + batch).min(total);
-        let next_end = (end + batch).min(total);
-        let mut frames = std::mem::take(&mut ready);
-        let cap = encode_cap();
-        let (done, next) = job
-            .beside(beside, next_frames((end..next_end).collect()), || -> Result<()> {
-                if reuse.is_some() {
-                    for (k, px) in frames.iter_mut().enumerate() {
-                        if let (Some(slot), Pixels::Rgba(rgba)) = (&mut reuse, &*px)
-                            && let Some(packet) = job.timed(Stage::Encode, || slot.lookup(rgba))
-                        {
-                            job.timed(Stage::Write, || write_video(&mut mux, std::slice::from_ref(packet)))?;
-                            slot.hit();
-                            continue;
+        let end = window.movie_end(i, total);
+        if gops.parallel() {
+            let packets = gops.batch(job, comp, i..end, render, cq, |n| st.advance(n)).await?;
+            for ps in packets {
+                job.timed(Stage::Write, || write_video(&mut mux, &ps))?;
+            }
+            audio_after(&mut mux, end, &mut cursor)?;
+        } else {
+            let next_end = window.movie_end(end, total);
+            let mut frames = std::mem::take(&mut ready);
+            let cap = encode_cap();
+            let (done, next) = job
+                .beside(beside, next_frames((end..next_end).collect()), || -> Result<()> {
+                    if reuse.is_some() {
+                        for (k, px) in frames.iter_mut().enumerate() {
+                            if let (Some(slot), Pixels::Rgba(rgba)) = (&mut reuse, &*px)
+                                && let Some(packet) = job.timed(Stage::Encode, || slot.lookup(rgba))
+                            {
+                                job.timed(Stage::Write, || write_video(&mut mux, std::slice::from_ref(packet)))?;
+                                slot.hit();
+                                continue;
+                            }
+                            let mut ps = job.timed(Stage::Encode, || gops.first().encode(px, i + k as u64))?;
+                            job.timed(Stage::Write, || write_video(&mut mux, &ps))?;
+                            if let Some(slot) = &reuse {
+                                reuse = match (px, ps.as_slice()) {
+                                    (Pixels::Rgba(rgba), [packet]) if independent_sample(&ps) => {
+                                        let capacity = packet.data.capacity();
+                                        ps.pop().and_then(|p| slot.replacement(std::mem::take(rgba), p, capacity))
+                                    }
+                                    _ => None,
+                                };
+                            }
                         }
-                        let mut ps = job.timed(Stage::Encode, || encode_pixels(encoders[0].as_mut(), px, i + k as u64))?;
-                        job.timed(Stage::Write, || write_video(&mut mux, &ps))?;
-                        if let Some(slot) = &reuse {
-                            reuse = match (px, ps.as_slice()) {
-                                (Pixels::Rgba(rgba), [packet]) if independent_sample(&ps) => {
-                                    let capacity = packet.data.capacity();
-                                    ps.pop().and_then(|p| slot.replacement(std::mem::take(rgba), p, capacity))
-                                }
-                                _ => None,
-                            };
-                        }
+                    } else {
+                        encode_batch(gops.encoders(), &frames, i, cap, encoded, |ps| job.timed(Stage::Write, || write_video(&mut mux, &ps)))?;
                     }
-                } else {
-                    encode_batch(&mut encoders, &frames, i, cap, encoded, |ps| job.timed(Stage::Write, || write_video(&mut mux, &ps)))?;
-                }
-                audio_until(&mut mux, frame_end_time(end), &mut cursor)
-            })
-            .await?;
-        done?;
-        ready = next;
-        st.advance(end - i)?;
+                    audio_after(&mut mux, end, &mut cursor)
+                })
+                .await?;
+            done?;
+            ready = next;
+            st.advance(end - i)?;
+        }
         i = end;
     }
-    let tail = job.timed(Stage::Encode, || encoders[0].flush())?;
+    let tail = job.timed(Stage::Encode, || gops.first().flush())?;
     job.timed(Stage::Write, || write_video(&mut mux, &tail))?;
     drop(tail);
     audio_until(&mut mux, span_end, &mut cursor)?;
@@ -811,7 +862,7 @@ mod tests {
             let packets = encode_window(&mut workers, &frames, 0);
             assert_eq!(packets.len(), frames.len());
             for (k, actual) in packets.into_iter().enumerate() {
-                let expected = encode_pixels(serial.as_mut(), &frames[k], k as u64).unwrap();
+                let expected = serial.encode(&frames[k], k as u64).unwrap();
                 let actual = actual.unwrap();
                 assert_eq!(actual.len(), expected.len());
                 assert_eq!((&actual[0].data, actual[0].key, actual[0].cto), (&expected[0].data, expected[0].key, expected[0].cto));
@@ -842,7 +893,10 @@ mod tests {
         fn sample_entry(&self) -> SampleEntry {
             SampleEntry::prores(FourCc(*b"apcn"), 1, 1)
         }
-        fn encode(&mut self, _rgba: &[u8], index: u64) -> Result<Vec<Packet>> {
+        fn input(&self, _: BitDepth) -> Input {
+            Input::Rgba8
+        }
+        fn encode(&mut self, _: &Pixels, index: u64) -> Result<Vec<Packet>> {
             Ok(vec![Packet { data: vec![self.0, index as u8], key: true, cto: 0 }])
         }
         fn flush(&mut self) -> Result<Vec<Packet>> {
@@ -966,6 +1020,28 @@ mod tests {
         let (mut y, mut u, mut v) = (vec![], vec![], vec![]);
         rgba_to_yuv420(&grey, 512, 1, &mut y, &mut u, &mut v);
         assert_eq!((y, u, v), yuv420_reference(&grey, 512, 1));
+    }
+
+    #[test]
+    fn direct_ten_bit_packing_matches_byte_input_at_exact_byte_colours() {
+        use effectcraft_project::render_queue::AlphaMode;
+        // All four kinds of 4:2:0 cell (full, right, bottom, corner) have
+        // different colours. 4:2:2 also has an unpaired pixel in every row.
+        let mut img = effectcraft_raster::Image::new(3, 3);
+        for (i, p) in img.data.iter_mut().enumerate() {
+            *p = [(i * 27) as f32 / 255.0, (i % 2) as f32, (i * 11) as f32 / 255.0, 1.0];
+        }
+        let src = crate::deep::Source { img: &img, channels: Channels::Rgb, mode: AlphaMode::Straight, bg: [0.0; 3] };
+        let rgba = img.to_rgba8_over_dithered(src.bg);
+        let (mut y, mut u, mut v) = (vec![0; 9], vec![0; 6], vec![0; 6]);
+        rgba_to_yuv_10(&rgba, 3, 3, false, &mut y, &mut u, &mut v);
+        let frame = src.prores(3, 3, ChromaFormat::Yuv422).unwrap();
+        assert_eq!((&frame.y, &frame.cb, &frame.cr), (&y, &u, &v));
+
+        crate::hevc_av1::rgba_to_yuv420_bits(&rgba, 3, 3, 10, &mut y, &mut u, &mut v);
+        let (mut luma, mut cb, mut cr) = ([0; 9], [0; 4], [0; 4]);
+        src.pack::<2, 2>(3, &mut luma, &mut cb, &mut cr);
+        assert_eq!((luma.as_slice(), cb.as_slice(), cr.as_slice()), (y.as_slice(), u.as_slice(), v.as_slice()));
     }
 
     #[test]

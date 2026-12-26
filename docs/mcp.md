@@ -128,9 +128,15 @@ space can change during a render. A new item's default output name is numbered (
 
 A render of a composition whose footage is missing, or that the session may not read (outside
 `--automation-read-root`), would otherwise write a file without that footage and report success.
-`renderQueue.render` over MCP and the CLI (`exec`, `run`, `render`) therefore fails such an item
-before anything is written, naming the files, and renders the rest of the queue. It checks the
-footage the item's composition uses, nested compositions included, as the render reads it (a
+By default the desktop app's Render button and menu, MCP and the CLI (`exec`, `run`, `render`)
+refuse that item before writing its output, name the files and render the rest of the queue.
+In the desktop app, the Render Queue panel then shows **Render Anyway**: it queues the items
+refused for footage again and renders them with `allowMissing: true`.
+The same refusal covers a movie or picture that passes preflight but cannot be decoded when
+the export runs; its message starts with the same words, so **Render Anyway** is offered for
+it too. The browser's Render button keeps the engine default and renders with a placeholder, because a
+strict render there holds each segment in memory (see the limit below).
+Preflight checks the footage the item's composition uses, nested compositions included (a
 proxy where Proxy Use selects it, the original for the sound of an output with audio, an
 instance's replacement media in place of the footage it replaces, every frame of an image
 sequence).
@@ -147,17 +153,33 @@ renderer. A document parse error alone still permits the ordinary fallback. Duri
 a strict export, if a continuous vector draw and its fallback both fail, the item
 fails and the exporter removes the partial files for that output module.
 
-On Unix, strict exports must be able to open each output directory for reading
-and lock it exclusively, even for new files. If another export holds the lock,
-wait for it to finish. If the directory cannot be read or the filesystem does
-not support locking, choose a readable destination that supports file locks.
+On Unix, exports open each output directory for reading and share it with other
+exports as long as they only create new files, so renders and Save Current Preview
+with different file names can run side by side. An export that replaces an existing
+file, or updates an existing render log in place, requests an exclusive lock on that
+directory instead. If another export holds the directory, a replacement fails with
+"another export is writing to" and leaves the file as it was, so wait for the other
+export to finish. An existing render log that cannot get the lock is skipped with a
+warning; a new log needs no exclusive lock. An image sequence rendered with **Skip Existing
+Files** only creates files, so several machines can render one sequence into one
+folder. On filesystems without directory locking, the exporter still checks
+individual files and locks replacements.
 
-On disk, strict exports reserve a private `.effectcraft-cleanup-*` directory in each
-folder before creating its first new output. Frames in that folder share the
-directory so cleanup need not create one after a disk fills up. If preparation
-fails, the exporter stops before creating the new file. On Unix, cleanup uses
-the open directory handle even if the directory moves. If it cannot take a
-frame without replacing a recovery file, it leaves the frame and reports it.
+On disk, the exporter stages new files in a private `.effectcraft-cleanup-*`
+directory inside each output folder, including overflow folders. Each frame of an
+image sequence takes its real name as soon as it is complete, only if the name is
+still free, so after a crash the finished frames are there for Skip Existing Files
+to find. Any other new file, such as a movie, is published after rendering
+succeeds, so a crash part-way leaves it in the private directory, which nothing
+removes: delete leftover `.effectcraft-cleanup-*` directories once no export runs.
+If another writer claimed a name in the meantime, publication fails and the exporter
+cleans up the files it still owns. Where the filesystem has no exclusive
+rename (NFS, some macOS volumes), the exporter first claims the name with an
+empty placeholder and then moves the file over it, so a name another writer took
+is still never replaced. Timeline pre-renders already write inside a private
+folder and reserve no cleanup directory. On Unix, cleanup uses the open directory
+handle even if the directory moves. If it cannot take a frame without
+replacing a recovery file, it leaves the frame and reports it.
 On macOS and Linux, final cleanup moves an empty reservation to a fresh name
 and verifies its identity again before removal. For shared output folders,
 it prefers the system temporary folder on the same filesystem. On a separate
@@ -167,10 +189,29 @@ If another entry took its name and cannot be put back, the warning gives
 the full path where that entry was retained. On Windows, final cleanup
 requests deletion through the original directory handle. A replacement
 at the same path is left alone.
-Strict exports stage replacements privately until rendering succeeds, then
-write to the original files in place to preserve their permissions and ACLs.
+
+A sequence rendered with **Skip Existing Files** publishes each frame as soon as
+it is complete, so another machine never sees a partial frame and a frame
+finished before a crash is skipped on the next run. A frame whose name another
+export took first is discarded and counted as skipped. A failed or stopped
+render removes only the frames it wrote itself.
+
+The exporter stages replacements privately on the destination volume. After
+rendering succeeds, it saves the original bytes in a recovery file and writes
+each replacement in place to preserve permissions and ACLs.
 Existing outputs must be readable and writable regular files, not symbolic links.
-Allow temporary space for both the replacements and the original contents.
+Allow temporary space for both the replacements and the original contents. On
+Unix, a render checks the free space of the output volume before it stages a
+file it replaces, and fails with a message naming the file when the copy of the old
+file (and, for a frame, the new bytes) do not fit. An image sequence checks the
+copies of all the frames it replaces before it renders the first one. A movie's
+new size is only an estimate, so only its old file is checked. Other systems, and
+volumes that do not report free space, are not checked ahead; the write then fails
+if it does not fit. With Use Storage Overflow, on a host that sets a storage
+quota and an overflow folder, the size of the file being replaced also counts
+toward the room the output folder needs, so a full volume sends the output to an
+overflow folder; a sequence then checks each frame as it is written instead of all
+of them before the first one.
 Readers can see updates in progress. If publication fails or the queue detects
 a stop through the end of the last file copy, the exporter tries to restore
 earlier writes in that output module. A stop may take until the current copy
@@ -180,10 +221,16 @@ and reports the conflict. Before restoring a fully published file it also
 checks that the contents still match what it wrote. Avoid editing destinations
 during export. On Unix, applications that ignore file locks can still write
 during a copy. The exporter reports each file it could not restore or remove.
-If restoration fails, the error gives a temporary recovery file and each
-original's byte offset and length. Copy those ranges to separate files before
-the system cleans the temporary folder. Verify the copies before deleting the
-recovery file.
+If restoration fails, the error gives each original's byte offset and length
+and identifies the recovery file for that output folder. If the recovery
+file moved, search for the reported filename. Copy the ranges to separate
+files and verify them before deleting any recovery file.
+
+Publication covers one output module or segment at a time. A later failure
+leaves completed modules and segments in place. A forced quit during an
+in-place copy can interrupt rollback and leave a damaged destination. Keep
+any `effectcraft-recovery-*` files in or beside the output folder until you
+have checked the output.
 
 Check every reported path, including any moved output folder. Before retrying
 with **Skip Existing Files**, restore each damaged destination from its saved
@@ -216,22 +263,22 @@ continuous draw has an unknown scale and whose selected proxy has already failed
 to decode. Give it a separate output path to try the draw. Duplicate destinations
 among the remaining items still stop the queue before it writes any output.
 
-`allowMissing` must be true or false when given. MCP and the CLI treat a missing or `null` value as false, for `renderQueue.preflight` too, and a
-batch step must write its `renderQueue.render` params out rather than take them from a `$N`
+`allowMissing` must be true or false when given. MCP and the CLI treat a missing or `null` value as
+false, for `renderQueue.preflight` too, and so do the desktop app's Render button and menu when it
+is missing. A batch step must write its `renderQueue.render` params out rather than take them from a `$N`
 reference. `allowMissing: true` (`--allow-missing` for `render`) renders
-the item anyway. A failed item stays failed: queue it again with `renderQueue.setRender
-{"item": id, "render": true}`. The app's own Render button and scripts keep rendering with a
-placeholder, as After Effects does. `render_frame` and `render_preview` still return the frame
+the item anyway. Queue a failed item again with `renderQueue.setRender
+{"item": id, "render": true}`. Scripts using the engine default can still render with a
+placeholder. `render_frame` and `render_preview` still return the frame
 with that footage left out.
 
 A strict render also fails when a movie needed for a visible picture cannot be
 opened or decoded. This includes a selected movie proxy. It leaves the previous
 output in place. Use `allowMissing` only if a missing picture is acceptable.
 
-A strict render stages a replacement and does not write through links. It fails an item whose
-existing output is a symbolic link, is not a regular file, or has other hard links, and leaves
-that output as it was. Point the item's Output To at the real file, or remove the link. With
-`allowMissing: true` the output is written as before.
+Every disk render protects existing outputs, including with `allowMissing: true`.
+It refuses symbolic links, non-regular files and files with other hard links.
+Point the item's Output To at a regular file with a single name or choose a new path.
 
 ## Checking a render before starting
 

@@ -343,6 +343,10 @@ pub struct RenderSettings {
     pub field_render: FieldRender,
     /// 3:2 Pulldown phase (with field rendering).
     pub pulldown: Pulldown,
+    /// For a split render only, the original span start and the number of output frames
+    /// preceding this segment. The film grid and cadence both start at the original span.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub pulldown_origin: Option<(Tick, u64)>,
     /// Effects: Current Settings / All On / All Off.
     pub effects: EffectsMode,
     /// Solo Switches: Current Settings / All Off.
@@ -374,6 +378,7 @@ impl Default for RenderSettings {
             frame_blending: SwitchOverride::Current,
             field_render: FieldRender::Off,
             pulldown: Pulldown::Off,
+            pulldown_origin: None,
             effects: EffectsMode::Current,
             solo: CurrentOrOff::Current,
             guide_layers: CurrentOrOff::AllOff,
@@ -398,10 +403,12 @@ impl RenderSettings {
             FieldRender::LowerFirst => false,
         };
         let r = self.rate(comp);
-        if let Some((a, b)) = self.pulldown.fields(i) {
+        let offset = self.pulldown_origin.map_or(0, |(_, offset)| offset);
+        if let Some((a, b)) = self.pulldown.fields(offset.saturating_add(i)) {
             // Film frames at 4/5 of the output rate, from the first one starting in the span.
             let film = FilmGrid::new(r);
-            let f0 = film.ceil_frame(self.span(comp).0);
+            let start = self.pulldown_origin.map_or_else(|| self.span(comp).0, |(start, _)| start);
+            let f0 = film.ceil_frame(start);
             return FrameSample::Fields { first: film.tick_of(f0.saturating_add(a)), second: film.tick_of(f0.saturating_add(b)), upper_first };
         }
         let f = self.first_frame(comp).saturating_add(i64::try_from(i).unwrap_or(i64::MAX));
@@ -571,7 +578,7 @@ pub enum OutputFormat {
     PngSequence,
     JpegSequence,
     TiffSequence,
-    /// OpenEXR sequence (32-bit float, linear light).
+    /// OpenEXR sequence (half or full float, linear light).
     ExrSequence,
     /// Targa sequence: uncompressed 24-bit RGB or 32-bit RGB + Alpha (8 alpha bits), top-left
     /// origin.
@@ -580,9 +587,9 @@ pub enum OutputFormat {
     Gif,
     /// WebM: VP9 video (alpha with RGB + Alpha) + Opus audio.
     WebM,
-    /// Audio only: WAV (16-bit PCM).
+    /// Audio only: WAV (integer or float PCM).
     Wav,
-    /// Audio only: AIFF (16-bit PCM).
+    /// Audio only: AIFF (integer PCM) or AIFF-C (float).
     Aiff,
     /// HEVC (H.265) video (+ AAC audio) in MP4 (`hvc1`).
     Hevc,
@@ -611,6 +618,20 @@ impl OutputFormat {
         OutputFormat::Wav,
         OutputFormat::Aiff,
     ];
+
+    /// Stored colour depths across this format's codecs, or sample widths for audio-only files.
+    /// WebM reaches 10 bits only with AV1. These are independent of render precision.
+    pub fn bit_depths(self) -> &'static [u32] {
+        use OutputFormat::*;
+        match self {
+            Hevc | Av1 | WebM => &[8, 10],
+            PngSequence | TiffSequence => &[8, 16],
+            ProRes => &[10, 12],
+            ExrSequence => &[16, 32],
+            Wav | Aiff => &[16, 24, 32],
+            H264 | Uncompressed | JpegSequence | TargaSequence | Gif => &[8],
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -777,6 +798,12 @@ pub enum AlphaMode {
     Premultiplied,
 }
 
+/// WebM's Opus encoder and track clock both run at this sample rate.
+pub const OPUS_RATE: u32 = 48_000;
+
+/// Fixed target for MP4's AAC encoder, in kilobits per second per channel.
+pub const AAC_KBPS_PER_CHANNEL: u32 = 160;
+
 /// Output Module ▸ Audio Output.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AudioOutput {
@@ -793,7 +820,7 @@ pub enum AudioFormat {
     #[default]
     S16,
     S24,
-    /// 32-bit float (WAV, QuickTime; AIFF writes 24-bit).
+    /// 32-bit float (WAV, QuickTime or AIFF-C).
     F32,
 }
 
@@ -1256,6 +1283,15 @@ impl OpusApplication {
     }
 }
 
+/// Integer sample width in PNG and TIFF sequences. Existing modules keep their
+/// dithered 8-bit output even when the render depth is higher.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StillBitDepth {
+    #[default]
+    Bpc8,
+    Bpc16,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OutputModule {
@@ -1282,6 +1318,7 @@ pub struct OutputModule {
     pub exr_compression: ExrCompression,
     /// OpenEXR sequence: half or 32-bit float samples.
     pub exr_bit_depth: ExrBitDepth,
+    pub still_bit_depth: StillBitDepth,
     pub crop: Crop,
     pub resize: Resize,
     pub audio: AudioOutput,
@@ -1298,8 +1335,8 @@ pub struct OutputModule {
     /// WebM Opus audio bitrate (stereo total), kbit/s.
     pub opus_bitrate_kbps: u32,
     pub opus_application: OpusApplication,
-    /// Include Project Link: kept for parity; EffectCraft's writers have no place to store a
-    /// link back to the project, so it changes nothing in the file.
+    /// Legacy field. No writer embeds a project link, even for older projects that saved it as on.
+    #[serde(skip_deserializing)]
     pub include_project_link: bool,
 }
 
@@ -1328,6 +1365,7 @@ impl Default for OutputModule {
             prores_profile: ProResProfile::Hq,
             exr_compression: ExrCompression::Zip,
             exr_bit_depth: ExrBitDepth::Float,
+            still_bit_depth: StillBitDepth::default(),
             crop: Crop::default(),
             resize: Resize::default(),
             audio: AudioOutput::Auto,
@@ -1339,12 +1377,48 @@ impl Default for OutputModule {
             webm_codec: WebmVideoCodec::Vp9,
             opus_bitrate_kbps: 192,
             opus_application: OpusApplication::Audio,
-            include_project_link: true,
+            include_project_link: false,
         }
     }
 }
 
 impl OutputModule {
+    /// Total AAC target for the mono or stereo track written to MP4.
+    pub fn aac_target_kbps(&self) -> u32 {
+        AAC_KBPS_PER_CHANNEL * if self.audio_channels == 1 { 1 } else { 2 }
+    }
+
+    /// Only the 4444 profiles can store RGB + Alpha. Keep an explicit XQ selection.
+    pub fn effective_prores_profile(&self) -> ProResProfile {
+        if self.channels == Channels::Rgba && !self.prores_profile.is_4444() { ProResProfile::P4444 } else { self.prores_profile }
+    }
+
+    /// Bits per colour channel (or per audio-only sample) written by this specific module.
+    pub fn output_bits(&self) -> u32 {
+        match self.format {
+            OutputFormat::PngSequence | OutputFormat::TiffSequence => match self.still_bit_depth {
+                StillBitDepth::Bpc8 => 8,
+                StillBitDepth::Bpc16 => 16,
+            },
+            OutputFormat::ExrSequence => self.exr_bit_depth.bits(),
+            OutputFormat::Wav | OutputFormat::Aiff => match self.audio_format {
+                AudioFormat::S16 => 16,
+                AudioFormat::S24 => 24,
+                AudioFormat::F32 => 32,
+            },
+            OutputFormat::ProRes => {
+                if self.effective_prores_profile().is_4444() {
+                    12
+                } else {
+                    10
+                }
+            }
+            OutputFormat::WebM if self.webm_codec == WebmVideoCodec::Vp9 => 8,
+            OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::WebM => self.codec.profile.bit_depth().into(),
+            fixed => fixed.bit_depths()[0],
+        }
+    }
+
     /// The size of the frames this module writes for frames rendered at `w`×`h` with render
     /// scale `scale`: after Crop and Resize (before codec rounding).
     pub fn frame_size(&self, w: u32, h: u32, scale: f64) -> (u32, u32) {
@@ -1374,10 +1448,13 @@ impl OutputModule {
     pub fn describe(&self) -> Vec<(&'static str, String)> {
         let mut v = vec![
             ("Template", if self.name.is_empty() { "Custom".into() } else { self.name.clone() }),
-            ("Format", self.format.label().into()),
+            ("Format", if self.format == OutputFormat::WebM { format!("WebM ({} + Opus)", self.webm_codec.label()) } else { self.format.label().into() }),
             ("Channels", self.channels.label().into()),
             ("Output To", self.output.clone()),
         ];
+        if self.format != OutputFormat::ExrSequence && !self.format.is_audio_only() {
+            v.push(("Bit Depth", format!("{} bpc", self.output_bits())));
+        }
         if self.channels == Channels::Rgba {
             v.insert(3, ("Color", format!("{:?}", self.alpha_mode)));
         }
@@ -1388,7 +1465,7 @@ impl OutputModule {
                     v.push(("Encoder Preset", format!("{:?}", self.h264_preset)));
                 }
             }
-            OutputFormat::ProRes => v.push(("Codec", self.prores_profile.label().into())),
+            OutputFormat::ProRes => v.push(("Codec", self.effective_prores_profile().label().into())),
             OutputFormat::ExrSequence => {
                 v.push(("Compression", self.exr_compression_label()));
                 v.push(("Bit Depth", self.exr_bit_depth.label().into()));
@@ -1409,18 +1486,23 @@ impl OutputModule {
             v.push(("Resize", format!("{}×{} ({:?} quality{})", r.width, r.height, r.quality, if r.lock_aspect { ", aspect locked" } else { "" })));
         }
         if self.format.supports_audio() {
+            let codec = match self.format {
+                OutputFormat::WebM => format!("Opus {} kbps", self.opus_bitrate_kbps.clamp(6, 510)),
+                OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1 => format!("AAC target {} kbps (fixed)", self.aac_target_kbps()),
+                _ => self.audio_format.label().to_string(),
+            };
             v.push((
                 "Audio Output",
                 format!(
                     "{:?} · {} Hz · {} · {}",
                     self.audio,
-                    self.audio_sample_rate,
+                    if self.format == OutputFormat::WebM { OPUS_RATE } else { self.audio_sample_rate },
                     if self.audio_channels == 1 { "Mono" } else { "Stereo" },
-                    self.audio_format.label()
+                    codec
                 ),
             ));
         }
-        v.push(("Include Project Link", if self.include_project_link { "On" } else { "Off" }.into()));
+        v.push(("Include Project Link", "Unsupported".into()));
         v
     }
     pub fn for_format(format: OutputFormat) -> OutputModule {
@@ -1491,11 +1573,11 @@ impl OutputModule {
         let ch = self.channels.label();
         match self.format {
             OutputFormat::H264 => format!("H.264 · {} kbps", self.bitrate_kbps),
-            OutputFormat::ProRes => format!(
-                "{} · {ch}",
-                if self.channels == Channels::Rgba && !self.prores_profile.is_4444() { "Apple ProRes 4444" } else { self.prores_profile.label() }
-            ),
+            OutputFormat::ProRes => format!("{} · {ch}", self.effective_prores_profile().label()),
             OutputFormat::Hevc | OutputFormat::Av1 => format!("{} · {}", self.format.label(), self.codec_summary()),
+            OutputFormat::PngSequence | OutputFormat::TiffSequence if self.still_bit_depth == StillBitDepth::Bpc16 => {
+                format!("{} · 16 bpc · {ch}", self.format.label())
+            }
             OutputFormat::ExrSequence => format!("{} · {} · {} · {ch}", self.format.label(), self.exr_compression_label(), self.exr_bit_depth.label()),
             OutputFormat::WebM if self.webm_codec == WebmVideoCodec::Av1 => {
                 format!("WebM (AV1 + Opus {} kbps) · {}", self.opus_bitrate_kbps, self.codec_summary())
@@ -1520,6 +1602,16 @@ pub enum RenderStatus {
 }
 
 impl RenderStatus {
+    /// What the reason of an item starts with when the render preflight refused it for footage
+    /// that cannot be read.
+    pub const FOOTAGE_REFUSAL: &'static str = "Footage cannot be read:";
+
+    /// Whether the item was refused for footage that cannot be read, so rendering it anyway
+    /// (`allowMissing`) is an option.
+    pub fn footage_refused(&self) -> bool {
+        matches!(self, RenderStatus::Failed(why) if why.starts_with(Self::FOOTAGE_REFUSAL))
+    }
+
     pub fn label(&self) -> &str {
         match self {
             RenderStatus::Unqueued => "Unqueued",
@@ -1743,6 +1835,80 @@ pub fn log_path(output: &str) -> String {
         Some(d) => d.join(name).to_string_lossy().to_string(),
         None => name,
     }
+}
+
+/// Estimated bytes per output frame, excluding any accompanying audio track.
+pub fn bytes_per_frame(om: &OutputModule, w: u32, h: u32, fps: f64) -> f64 {
+    payload_bytes_per_frame(om, w, h, fps, false)
+}
+
+/// Estimated payload for segmentation and quota selection. Use the written dimensions
+/// and the active rate control. Quality modes have no target, so scale a nominal
+/// 8 Mbps at 1080p by pixel count. PCM-only outputs always include audio.
+pub fn payload_bytes_per_frame(om: &OutputModule, w: u32, h: u32, fps: f64, with_audio: bool) -> f64 {
+    use ProResProfile::*;
+    let fps = fps.max(crate::limits::MIN_FPS);
+    let per_frame = |kbps: u32| f64::from(kbps) * 125.0 / fps;
+    let px = (w as f64 * h as f64) / (1920.0 * 1080.0);
+    let video = match om.format {
+        OutputFormat::H264 => per_frame(om.bitrate_kbps.max(100)),
+        OutputFormat::WebM if om.webm_codec == WebmVideoCodec::Vp9 => {
+            let color = if om.webm_bitrate { per_frame(om.bitrate_kbps.max(50)) } else { per_frame(8000) * px };
+            if om.channels == Channels::Rgba { color * 2.0 } else { color }
+        }
+        OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::WebM => match om.codec.rate_control {
+            RateControlMode::Bitrate => per_frame(om.bitrate_kbps.max(50)),
+            RateControlMode::Quality => per_frame(8000) * px,
+        },
+        OutputFormat::ProRes => {
+            // Published ProRes target rates at 1080p29.97, scaled by frame size.
+            // The encoder promotes alpha modules to 4444; estimate that profile.
+            let profile = if om.channels == Channels::Rgba && !om.prores_profile.is_4444() { P4444 } else { om.prores_profile };
+            let rate = match profile {
+                Proxy => 45.0,
+                Lt => 102.0,
+                Standard => 147.0,
+                Hq => 220.0,
+                P4444 => 330.0,
+                P4444Xq => 500.0,
+            };
+            rate * 125_000.0 * px / 29.97
+        }
+        // 24-bit RGB rows padded to even bytes, or 32-bit ARGB.
+        OutputFormat::Uncompressed => {
+            let bpp = if om.channels == Channels::Rgba { 4 } else { 3 };
+            ((w as u64 * bpp).next_multiple_of(2) * h as u64) as f64
+        }
+        // An 18-byte header and 24-bit BGR, 32-bit BGRA or 8-bit grey (Alpha) pixels, uncompressed.
+        OutputFormat::TargaSequence => {
+            let bpp = match om.channels {
+                Channels::Rgb => 3,
+                Channels::Rgba => 4,
+                Channels::Alpha => 1,
+            };
+            (18 + w as u64 * h as u64 * bpp) as f64
+        }
+        OutputFormat::Gif => w as f64 * h as f64 * 0.5,
+        OutputFormat::Wav | OutputFormat::Aiff => 0.0,
+        _ => w as f64 * h as f64 * 3.0,
+    };
+    if !(om.format.is_audio_only() || with_audio && om.format.is_movie()) {
+        return video;
+    }
+    let audio = match om.format {
+        OutputFormat::WebM => per_frame(om.opus_bitrate_kbps.clamp(6, 510)),
+        OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1 => per_frame(om.aac_target_kbps()),
+        _ => {
+            let channels = if om.audio_channels == 1 { 1.0 } else { 2.0 };
+            let bytes = match om.audio_format {
+                AudioFormat::S16 => 2.0,
+                AudioFormat::S24 => 3.0,
+                AudioFormat::F32 => 4.0,
+            };
+            f64::from(om.audio_sample_rate.clamp(8_000, 192_000)) * channels * bytes / fps
+        }
+    };
+    video + audio
 }
 
 /// Storage hook (Render Settings ▸ Use Storage Overflow): whether `bytes` more fit on the volume
@@ -2368,6 +2534,22 @@ mod tests {
     }
 
     #[test]
+    fn prores_colour_depth_follows_the_profile_that_writes_the_frame() {
+        let mut om = OutputModule::for_format(OutputFormat::ProRes);
+        assert_eq!(om.output_bits(), 10);
+        om.channels = Channels::Rgba;
+        assert_eq!(om.output_bits(), 12);
+        assert!(om.describe().iter().any(|(k, v)| *k == "Codec" && v == ProResProfile::P4444.label()));
+        om.prores_profile = ProResProfile::P4444Xq;
+        assert!(om.summary().contains("4444 XQ"));
+        om.channels = Channels::Rgb;
+        assert_eq!(om.output_bits(), 12);
+        om.prores_profile = ProResProfile::Hq;
+        om.channels = Channels::Alpha;
+        assert_eq!(om.output_bits(), 10);
+    }
+
+    #[test]
     fn hevc_av1_codec_options() {
         assert_eq!(OutputFormat::Hevc.coded_size(33, 17), (32, 16));
         assert_eq!(OutputFormat::Av1.coded_size(33, 17), (33, 17));
@@ -2390,6 +2572,8 @@ mod tests {
         m.webm_codec = WebmVideoCodec::Av1;
         assert!(!m.supports_alpha());
         assert!(m.summary().starts_with("WebM (AV1 + Opus 192 kbps)"), "{}", m.summary());
+        m.codec.profile = CodecProfile::Main10;
+        assert!(m.describe().iter().any(|(k, v)| *k == "Format" && v.contains("AV1")));
         let mut h = OutputModule::for_format(OutputFormat::Hevc);
         assert_eq!(h.keyint(29.97), 60);
         h.keyframe_interval = 1;
