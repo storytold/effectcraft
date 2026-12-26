@@ -415,18 +415,21 @@ fn a_shape_drag_into_a_shape_layer_follows_the_panes_view() {
     let id = s.execute("layer.newShape", json!({"kind": "rect", "size": [100, 100], "position": [320, 180]})).unwrap()["layer"].as_u64().unwrap();
     s.execute("layer.setSwitch", json!({"layer": id, "switch": "threeD", "value": true})).unwrap();
     s.execute("layer.select", json!({"layers": [id]})).unwrap();
-    s.execute("view.3d.custom1", json!({})).unwrap();
     let mut h = Harness::builder()
         .with_size(egui::vec2(1600.0, 1000.0))
         .with_context_setup(effectcraft_ui_egui::framework::install_headless)
         .build_eframe(|_| EffectcraftApp::new(s));
+    h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
     h.state_mut().ui.tool = Tool::Rectangle;
     settle(&mut h);
-    drag_picture(&mut h, [290.0, 160.0], [350.0, 200.0]);
+    let session = &h.state().session;
+    assert!(session.view_camera(session.active_comp_id().unwrap()).is_some(), "a custom view");
+    // Away from the middle of the comp, where the custom view and the camera agree.
+    drag_picture(&mut h, [380.0, 200.0], [440.0, 240.0]);
     let (position, groups) = top_group(&h, id);
     assert_eq!(groups, 2);
     let at = on_screen(&h, id, [position[0], position[1]]);
-    let middle = effectcraft_ui_egui::panels::viewer::comp_to_screen(&h.ctx, [320.0, 180.0]).unwrap();
+    let middle = effectcraft_ui_egui::panels::viewer::comp_to_screen(&h.ctx, [410.0, 220.0]).unwrap();
     assert!(at.distance(middle) < 2.0, "under the middle of the drag: {at:?} {middle:?}");
 
     h.state_mut().session.execute("view.3d.front", json!({})).unwrap();

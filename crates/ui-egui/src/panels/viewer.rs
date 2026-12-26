@@ -1644,7 +1644,12 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                     start_pos: ectx.v3(layer, tr, "position", [0.0; 3]),
                     // From where the button went down (the drag starts a few points later).
                     start: map.to_comp(press),
-                    inv: l2c.inverse().unwrap_or(Mat3::IDENTITY),
+                    // A layer scaled to nothing has no inverse and keeps the anchor drag in comp
+                    // pixels; one seen edge-on starts none.
+                    inv: match l2c.inverse() {
+                        Some(_) => drag_inverse(&l2c)?,
+                        None => Mat3::IDENTITY,
+                    },
                     l2p,
                     own: effectcraft_engine::viewer::layer_targets(ectx, layer, false, app.session.state.snap_features),
                     anchor_only: mods.alt,
