@@ -3063,6 +3063,52 @@ fn unprecompose_warns_about_nested_expressions_that_would_find_another_layer() {
     warned_then_forced(&mut s, pre, "the nested layers are renumbered");
 }
 
+/// Copies are renamed in order, so an earlier copy can take a later nested layer's name: with
+/// “A” in the parent comp, nested “A” becomes “A 2” and nested “A 2” becomes “A 3”, and an
+/// expression naming “A 2” would find the first copy: a warning, though “A 2” is free in the parent.
+#[test]
+fn unprecompose_warns_when_an_earlier_copy_takes_a_named_nested_layers_name() {
+    let (mut s, outer, inner, pre) = unprecompose_scene();
+    s.execute("comp.open", json!({"comp": inner})).unwrap();
+    let [a, b] = [0, 1].map(|i| s.active_comp().unwrap().layers[i].id.0);
+    s.execute("layer.rename", json!({"layer": a, "name": "A"})).unwrap();
+    s.execute("layer.rename", json!({"layer": b, "name": "A 2"})).unwrap();
+    let text = "thisComp.layer(\"A 2\").transform.opacity";
+    s.execute("prop.setExpression", json!({"layer": a, "path": "transform/rotation", "expression": text})).unwrap();
+    s.execute("comp.open", json!({"comp": outer.0})).unwrap();
+    let d = solid(&mut s, "#ffff00");
+    s.execute("layer.rename", json!({"layer": d, "name": "A"})).unwrap();
+    let what = "names “A 2”, which is renamed";
+    let e = s.execute("layer.unprecompose", json!({"layers": [pre]})).expect_err(what).to_string();
+    assert!(e.contains(what) && e.contains("force"), "{e}");
+    let dry = s.execute("layer.unprecompose", json!({"layers": [pre], "dryRun": true})).unwrap();
+    assert!(dry["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains(what)), "{dry}");
+}
+
+/// `comp("Other").layer("A")` reads another comp's “A”, which the expansion does not rename: no
+/// warning, and the layer is unpacked without `force`. A reference to this comp's “A” in the same
+/// expression is still a warning.
+#[test]
+fn unprecompose_ignores_nested_expressions_naming_another_comps_layer() {
+    let nested_expression = |text: &str| {
+        let (mut s, outer, inner, pre) = unprecompose_scene();
+        s.execute("comp.open", json!({"comp": inner})).unwrap();
+        let b = id_named(&s, "B");
+        s.execute("prop.setExpression", json!({"layer": b, "path": "transform/rotation", "expression": text})).unwrap();
+        s.execute("comp.open", json!({"comp": outer.0})).unwrap();
+        let d = solid(&mut s, "#ffff00");
+        s.execute("layer.rename", json!({"layer": d, "name": "A"})).unwrap();
+        (s, pre)
+    };
+    let (mut s, pre) = nested_expression("comp(\"Other\").layer(\"A\").transform.rotation");
+    let dry = s.execute("layer.unprecompose", json!({"layers": [pre], "dryRun": true})).unwrap();
+    assert_eq!(dry["warnings"], json!([]), "another comp's “A” is not renamed");
+    s.execute("layer.unprecompose", json!({"layers": [pre]})).expect("unpacked without `force`");
+
+    let (mut s, pre) = nested_expression("comp(\"Other\").layer(\"A\").transform.rotation + layer(\"A\").transform.rotation");
+    warned_then_forced(&mut s, pre, "names “A”, which is renamed");
+}
+
 /// A nested comp that preserves its own frame rate (10 fps in a 30 fps comp) samples its layers on
 /// its own frames; expanded, they would change on every frame of the parent: a warning. Without
 /// Preserve Frame Rate the nested layers are sampled at the parent's times already: no warning.
