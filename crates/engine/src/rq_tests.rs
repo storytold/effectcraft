@@ -629,3 +629,53 @@ fn undo_during_a_repeated_background_render_does_not_bring_back_the_earlier_outc
     let states: Vec<_> = s.project.render_queue[0].last_outputs.iter().map(|o| o.state.clone()).collect();
     assert_eq!(states, vec![OutputState::Done, OutputState::UserStopped, OutputState::NotRun]);
 }
+
+#[test]
+fn the_render_threads_setting_reaches_every_job_and_follows_a_change_mid_run() {
+    // Reads the limit its job was given, waits to be let go, reads it again.
+    struct Seen(Mutex<Vec<usize>>, Mutex<std::sync::mpsc::Receiver<()>>);
+    impl Exporter for Seen {
+        fn formats(&self) -> Vec<OutputFormat> {
+            OutputFormat::ALL.to_vec()
+        }
+        fn export(&self, job: &ExportJob, _: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String> {
+            let read = || job.render_threads.map_or(usize::MAX, |n| n.load(std::sync::atomic::Ordering::SeqCst));
+            self.0.lock().unwrap().push(read());
+            self.1.lock().unwrap().recv().map_err(|e| e.to_string())?;
+            self.0.lock().unwrap().push(read());
+            Ok(ExportResult { path: job.path.to_string(), ..Default::default() })
+        }
+    }
+    let mut s = demo();
+    let (go, wait) = std::sync::mpsc::channel();
+    let ex = Arc::new(Seen(Mutex::default(), Mutex::new(wait)));
+    s.exporter = Some(ex.clone());
+    let set = |s: &mut Session, n: usize| {
+        s.execute("prefs.set", json!({"key": "memory.renderThreads", "value": n})).unwrap();
+    };
+    let add = |s: &mut Session, name: &str| {
+        s.execute("renderQueue.add", json!({"output": crate::tests::stubs::tmp_out(name)})).unwrap();
+    };
+    // A render that blocks starts with the setting.
+    set(&mut s, 3);
+    add(&mut s, "rq/threads_a.mp4");
+    go.send(()).unwrap();
+    s.execute("renderQueue.render", json!({})).unwrap();
+    assert_eq!(std::mem::take(&mut *ex.0.lock().unwrap()), [3, 3]);
+    // Changed while a background render runs: its job sees the new value without a poll.
+    set(&mut s, 2);
+    add(&mut s, "rq/threads_b.mp4");
+    s.execute("renderQueue.render", json!({"wait": false})).unwrap();
+    let t0 = std::time::Instant::now();
+    while ex.0.lock().unwrap().is_empty() {
+        assert!(t0.elapsed().as_secs() < 60, "the render did not start");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    set(&mut s, 5);
+    go.send(()).unwrap();
+    while s.is_rendering() {
+        assert!(t0.elapsed().as_secs() < 60, "the render did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(*ex.0.lock().unwrap(), [2, 5]);
+}

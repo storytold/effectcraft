@@ -708,6 +708,7 @@ fn staged_timeline_movie_fits_its_exact_size_and_fails_one_byte_under() {
         renderer: None,
         object_matte_warning: None,
         gpu_frames: None,
+        render_threads: None,
         cache_budget: None,
     };
     let exporter = super::FileExporter::default();
@@ -746,6 +747,7 @@ fn staged_timeline_movie_keeps_render_error_when_the_diagnostic_does_not_fit() {
         renderer: None,
         object_matte_warning: None,
         gpu_frames: None,
+        render_threads: None,
         cache_budget: None,
     };
     let exporter = super::FileExporter::default();

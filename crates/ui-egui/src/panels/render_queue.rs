@@ -5,7 +5,8 @@
 //!
 //! Every control dispatches an engine `renderQueue.*` command (so agents can do the same) and
 //! registers an automation id: `renderQueue.render`, `renderQueue.stop`, `renderQueue.notify`,
-//! `renderQueue.item.<n>.{row,twirl,render,renderSettings,outputModule,outputTo,outputPath,log}`.
+//! `renderQueue.threads` (the Render Threads drop-down, which sets `memory.renderThreads` with
+//! `prefs.set`), `renderQueue.item.<n>.{row,twirl,render,renderSettings,outputModule,outputTo,outputPath,log}`.
 //!
 //! Click selects an item, Shift-click the items from the last one clicked, Ctrl/⌘-click adds or
 //! removes one. With several selected, a change to one of them (its Render checkbox, Render
@@ -608,13 +609,53 @@ fn live_times(ctx: &egui::Context, pr: &effectcraft_engine::render_queue::JobSta
     (pr.item_elapsed + dt, pr.remaining.map(|r| (r - dt).max(0.0)))
 }
 
+/// The threads the machine has, read once: the standard library reads them again on every call.
+fn machine_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+}
+
+/// Settings ▸ Memory & CPU ▸ Render Threads as a drop-down left at `at` (its vertical centre):
+/// All, or 1 up to one less than the threads there are. Returns its right edge.
+fn render_threads(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, at: egui::Pos2, actions: &mut Vec<Action>) -> f32 {
+    let t = app.tokens;
+    let cores = machine_threads();
+    let set = app.session.prefs.memory.render_threads();
+    let label = tr("Render Threads:");
+    let labelled = p.text(at, Align2::LEFT_CENTER, label, Tokens::ui(11.5), t.text_dim);
+    let dd = Rect::from_min_size(pos2(labelled.max.x + 6.0, at.y - 10.0), vec2(64.0, 20.0));
+    let all = tr("All");
+    let limit = (set > 0 && set < cores).then_some(set);
+    let value = limit.map_or_else(|| all.to_string(), |n| n.to_string());
+    let id = egui::Id::unique("rq-threads");
+    let tip = tr(
+        "Limits the threads that render frames and prepare animated GIF colors. Video encoding and reading footage use their own threads. Not an exact share of the processor.",
+    );
+    let resp = widgets::dropdown_tip(ui, dd, &value, Some(tip), &t, id);
+    a11y::combo_box(&resp, label.trim_end_matches([':', '：']), &value, true);
+    if resp.clicked() {
+        widgets::open_popup(ui, id);
+    }
+    let options: Vec<String> = std::iter::once(all.to_string()).chain((1..cores).map(|n| n.to_string())).collect();
+    if let Some(i) = widgets::popup_menu(ui, id, dd.left_bottom(), &options, Some(limit.unwrap_or(0))) {
+        if widgets::by_keyboard(ui) {
+            resp.request_focus();
+        }
+        actions.push(("prefs.set", json!({"key": "memory.renderThreads", "value": i})));
+    }
+    app.auto.add("renderQueue.threads", dd, &value);
+    dd.max.x
+}
+
 /// The Current Render strip inside `top`: title, elapsed / remaining time, Render, Stop, Notify
 /// and the progress bar.
 fn current_render_strip(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, top: Rect, rq: &RqView, actions: &mut Vec<Action>) {
     let t = app.tokens;
     let RqView { queue, progress, rendering, available } = *rq;
     let x0 = top.min.x + 12.0;
-    p.text(pos2(x0, top.min.y + 16.0), Align2::LEFT_CENTER, tr("Current Render"), Tokens::semibold(12.5), t.text);
+    let title = p.text(pos2(x0, top.min.y + 16.0), Align2::LEFT_CENTER, tr("Current Render"), Tokens::semibold(12.5), t.text);
+    // (after the title as drawn: its translations differ widely in length)
+    let threads_right = render_threads(app, ui, p, pos2(title.max.x + 16.0, top.min.y + 16.0), actions);
     let cur_item = progress.as_ref().and_then(|p| p.current).and_then(|id| queue.iter().find(|i| i.id == id));
     let cur_name = cur_item.and_then(|i| app.session.project.item(i.comp)).map(|i| i.name.clone());
     if let Some(pr) = &progress {
@@ -623,13 +664,15 @@ fn current_render_strip(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::P
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
         }
         let rem = remaining.map(hms).unwrap_or_else(|| "–".into());
-        p.text(
-            pos2(top.max.x - 12.0, top.min.y + 16.0),
-            Align2::RIGHT_CENTER,
-            format!("Elapsed: {}     Est. Remain: {rem}", hms(elapsed)),
-            Tokens::ui(11.5),
-            t.text_dim,
-        );
+        // A panel too narrow for both times beside the drop-down leaves out the elapsed one, then
+        // both: never part of a number.
+        let remain = format!("Est. Remain: {rem}");
+        let both = format!("Elapsed: {}     {remain}", hms(elapsed));
+        let room = top.max.x - 12.0 - (threads_right + 8.0);
+        let fits = |s: &String| p.layout_no_wrap(s.clone(), Tokens::ui(11.5), t.text_dim).size().x <= room;
+        if let Some(times) = [both, remain].into_iter().find(fits) {
+            p.text(pos2(top.max.x - 12.0, top.min.y + 16.0), Align2::RIGHT_CENTER, times, Tokens::ui(11.5), t.text_dim);
+        }
     }
     let bw = 76.0;
     let render_b = Rect::from_min_size(pos2(top.max.x - 12.0 - bw, top.min.y + 34.0), vec2(bw, 26.0));
