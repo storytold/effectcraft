@@ -255,8 +255,10 @@ impl Beside {
 /// A job being exported: the job, the project with the Render Settings overrides applied, the
 /// job's layer cache and per-frame timing for the render log.
 pub(crate) struct Cx<'a> {
+    pub vector_failure: std::sync::OnceLock<String>,
     pub job: &'a Job<'a>,
     pub project: Project,
+    object_matte_warning: std::sync::Once,
     /// Processed layer buffers shared by the job's frames, as the viewer's layer cache: static
     /// and transform-only layers render once per job (the GPU compositor then uploads them
     /// once). One per compositor; the job's own (dropped with it) or a Render Queue run's.
@@ -277,7 +279,8 @@ pub(crate) struct Cx<'a> {
     pub frame_times: Option<Mutex<Vec<(u64, f64)>>>,
     /// Files written to an overflow folder.
     pub overflowed: Mutex<Vec<String>>,
-    written: Mutex<Vec<String>>,
+    written: Mutex<out::Written>,
+    pending: out::Pending,
     /// Busy time per stage, for the log's timing line (#3713).
     phases: Phases,
 }
@@ -401,8 +404,10 @@ impl<'a> Cx<'a> {
             caches.of(r).set_gate(job.accel.and_then(|a| a.miss_gate()));
         }
         let cx = Cx {
+            vector_failure: Default::default(),
             job,
             project,
+            object_matte_warning: std::sync::Once::new(),
             caches,
             choice: Mutex::new(None),
             gpu_frames: Mutex::new(None),
@@ -411,7 +416,8 @@ impl<'a> Cx<'a> {
             cpu_frames: Mutex::new(None),
             frame_times,
             overflowed: Mutex::new(vec![]),
-            written: Mutex::new(vec![]),
+            written: Mutex::default(),
+            pending: out::Pending::new(job.options.strict_sink_budget),
             phases: Phases::default(),
         };
         if let Some(c) = cx.fixed_choice(std::env::var(RENDERER_ENV).ok().as_deref()) {
@@ -566,6 +572,7 @@ impl<'a> Cx<'a> {
             draft: s.quality == RenderQuality::Draft,
             // Output renders always look through the comp's active camera.
             view: None,
+            camera: None,
             backend,
             roi: None,
             nested_switches: self.job.nested_switches,
@@ -575,9 +582,13 @@ impl<'a> Cx<'a> {
             proxy: s.proxy_use,
         };
         let mut r = Renderer::new(&self.project, self.job.footage, opts);
+        if self.job.options.strict_footage {
+            r.vector_failure = Some(&self.vector_failure);
+        }
         r.expr = self.job.expr;
         r.accel = self.job.accel;
         r.cache = Some(self.caches.of(on));
+        r.object_matte_warning = self.job.options.object_matte_warning.or(Some(&self.object_matte_warning));
         r
     }
 
@@ -862,7 +873,7 @@ impl<'a> Cx<'a> {
                     (a, lost)
                 } else {
                     let (b, lost_b) = self.render_at(second, on).await;
-                    (interleave(&a, &b, upper_first), lost || lost_b)
+                    (interleave(a, &b, upper_first), lost || lost_b)
                 }
             }
         };
@@ -1004,26 +1015,53 @@ impl<'a> Cx<'a> {
     /// Open a file and remember ownership for the cleanup of an export that does not finish
     /// (including overflow paths).
     pub fn create(&self, path: &str) -> crate::Result<out::Out<'_>> {
-        let file = out::create(self.sink, path)?;
-        if self.sink.is_none() {
-            self.written.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(path.to_owned());
+        if self.sink.is_some() {
+            if self.job.options.strict_footage {
+                return Ok(out::Out::Mem {
+                    path: path.to_owned(),
+                    cur: Default::default(),
+                    delivery: out::Delivery::AfterSuccess(&self.pending),
+                    budget: self.job.options.sink_budget,
+                });
+            }
+            return out::create(self.sink, self.job.options.sink_budget, path);
         }
-        Ok(file)
+        self.written().stream(path, self.job.options.strict_footage)
     }
 
-    /// Remove every file [`Cx::create`] opened: an export that did not finish leaves none of
-    /// them behind (a file already gone is fine). Returns the first file that could not be
-    /// removed, with why (`"<path>: <error>"`).
-    pub fn remove_written_outputs(&self) -> Option<String> {
-        let mut failure = None;
-        for path in self.written.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
-            if let Err(e) = std::fs::remove_file(path)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                failure.get_or_insert_with(|| format!("{path}: {e}"));
+    fn written(&self) -> std::sync::MutexGuard<'_, out::Written> {
+        self.written.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn write_frame(&self, path: &str, data: &[u8]) -> crate::Result<u64> {
+        use std::io::Write;
+        let mut file = if self.sink.is_some() {
+            self.create(path)?
+        } else {
+            match self.written().frame(path, self.job.options.strict_footage, data)? {
+                Some(file) => file,
+                None => return Ok(data.len() as u64),
+            }
+        };
+        file.write_all(data).map_err(crate::io)?;
+        file.finish()
+    }
+
+    /// All writers have closed and even the last frame passed strict checks.
+    pub fn publish_replacements(&self) -> crate::Result<()> {
+        self.written().publish(self.job.options.stop)?;
+        if let Some(sink) = self.sink {
+            // A receiver cannot recall a download. Commit the entire module
+            // after the final stop check and release the lock before callbacks.
+            for (path, bytes) in self.pending.take() {
+                sink(&path, bytes);
             }
         }
-        failure
+        Ok(())
+    }
+
+    pub fn remove_written_outputs(&self) -> Option<String> {
+        self.written().remove()
     }
 
     /// Whether Skip Existing finds `path` already written: at its own place or, with Use Storage
@@ -1059,11 +1097,13 @@ impl<'a> Cx<'a> {
     }
 
     /// Write the render log next to the output, as the Log setting asks. Returns its path.
-    pub fn write_log(&self, result: &Result<crate::Report, crate::ExportError>, seconds: f64, timing: Option<&RenderTiming>) -> Option<String> {
+    /// A requested sink log must fit a successful job's budget; a failed job's
+    /// diagnostic is best effort and must not replace the render failure.
+    pub fn write_log(&self, result: &Result<crate::Report, crate::ExportError>, seconds: f64, timing: Option<&RenderTiming>) -> crate::Result<Option<String>> {
         let level = self.job.options.log;
         // Errors Only: a log for failures (a user stop is not an error).
         if level == RenderLog::ErrorsOnly && matches!(result, Ok(_) | Err(crate::ExportError::Cancelled)) {
-            return None;
+            return Ok(None);
         }
         let comp = self.comp();
         let path = log_path(self.job.path);
@@ -1115,10 +1155,26 @@ impl<'a> Cx<'a> {
                 s.push_str(&format!("  Frame {} ({:.3} s): rendered in {:.1} ms\n", f0 + i as i64, t.seconds(), secs * 1000.0));
             }
         }
-        let mut f = self.create(&path).ok()?;
-        std::io::Write::write_all(&mut f, s.as_bytes()).ok()?;
-        f.finish().ok()?;
-        Some(path)
+        if let (Some(sink), Some(budget)) = (self.sink, self.job.options.sink_budget) {
+            return match budget.reserve_log(s.len() as u64) {
+                Ok(()) => {
+                    sink(&path, s.into_bytes());
+                    Ok(Some(path))
+                }
+                Err(_) if result.is_err() => Ok(None),
+                Err(e) => Err(crate::io(format!("cannot write render log {path}: {e}"))),
+            };
+        }
+        // A diagnostic log is independent of the render, even on failure.
+        #[cfg(unix)]
+        if self.sink.is_none() && !self.written().reserve_log(&path, self.job.options.strict_footage) {
+            return Ok(None);
+        }
+        if let Err(error) = out::write_diagnostic(self.sink, &path, s.as_bytes()) {
+            log::warn!(target: "effectcraft_export", "Skipped render log {path}: {error}");
+            return Ok(None);
+        }
+        Ok(Some(path))
     }
 }
 
@@ -1165,8 +1221,8 @@ pub(crate) fn describe_choice(c: &Choice) -> String {
 }
 
 /// Weave two fields: the dominant field's lines (even lines when `upper_first`) from `first`.
-pub(crate) fn interleave(first: &Image, second: &Image, upper_first: bool) -> Image {
-    let mut out = first.clone();
+pub(crate) fn interleave(first: Image, second: &Image, upper_first: bool) -> Image {
+    let mut out = first;
     let w = out.width as usize;
     for y in 0..out.height as usize {
         let from_first = (y % 2 == 0) == upper_first;
@@ -1205,20 +1261,7 @@ fn bicubic(src: &Image, w: u32, h: u32) -> Image {
         let mid = effectcraft_raster::warp::resample(src, w * 2, h * 2);
         return bicubic(&mid, w, h);
     }
-    let mut out = Image::new(w, h);
-    let (sx, sy) = (src.width as f64 / w as f64, src.height as f64 / h as f64);
-    for y in 0..h {
-        for x in 0..w {
-            let o = out.idx(x, y);
-            // Clamp to the edge so borders stay opaque.
-            let fx = ((x as f64 + 0.5) * sx).clamp(0.5, src.width as f64 - 0.5);
-            let fy = ((y as f64 + 0.5) * sy).clamp(0.5, src.height as f64 - 0.5);
-            let mut p = src.sample_bicubic(fx, fy);
-            p[3] = p[3].min(1.0);
-            out.data[o] = p;
-        }
-    }
-    out
+    src.resize_bicubic(w, h)
 }
 
 /// Premultiplied 8-bit RGBA (colour matted with black), the colour dithered when `dither`.
@@ -1244,6 +1287,27 @@ mod tests {
     use super::*;
     use rayon::prelude::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn weave_reuses_the_first_field_and_keeps_rows_the_second_cannot_supply() {
+        for upper_first in [true, false] {
+            for (w, h) in [(2, 5), (2, 3), (1, 5)] {
+                let first = Image::filled(2, 5, [1.0; 4]);
+                let storage = first.data.as_ptr();
+                let mut second = Image::new(w, h);
+                for (i, p) in second.data.iter_mut().enumerate() {
+                    *p = [i as f32 + 2.0; 4];
+                }
+                let out = interleave(first, &second, upper_first);
+                assert_eq!(out.data.as_ptr(), storage);
+                for (i, p) in out.data.iter().enumerate() {
+                    let y = i / 2;
+                    let replace = (y % 2 == 1) == upper_first && w == 2 && y < h as usize;
+                    assert_eq!(*p, if replace { second.data[i] } else { [1.0; 4] });
+                }
+            }
+        }
+    }
 
     fn overridden(vars: &[&str]) -> bool {
         let Some(var) = vars.iter().find(|v| std::env::var_os(v).is_some()) else { return false };
@@ -2179,6 +2243,37 @@ mod tests {
             options: Default::default(),
         };
         Cx::new(&job).crop_resize(img)
+    }
+
+    #[test]
+    fn high_quality_resize_matches_individual_samples_bit_for_bit() {
+        // Include an odd border, hard coverage edges, negative and HDR colour,
+        // and reductions on either side of the two-axis prefilter threshold.
+        for (sw, sh, w, h) in [(1, 1, 3, 5), (9, 7, 17, 11), (16, 12, 8, 6), (17, 12, 8, 6), (17, 13, 8, 6)] {
+            let mut src = Image::new(sw, sh);
+            for (i, p) in src.data.iter_mut().enumerate() {
+                *p = [i as f32 / 23.0 - 0.4, (i % 7) as f32 / 3.0, 0.123, if i % 5 < 2 { 0.0 } else { 1.0 }];
+            }
+            let actual = bicubic(&src, w, h);
+            let filtered;
+            let input = if sw > w * 2 && sh > h * 2 {
+                filtered = effectcraft_raster::warp::resample(&src, w * 2, h * 2);
+                &filtered
+            } else {
+                &src
+            };
+            let sx = input.width as f64 / w as f64;
+            let sy = input.height as f64 / h as f64;
+            for y in 0..h {
+                for x in 0..w {
+                    let fx = ((x as f64 + 0.5) * sx).clamp(0.5, input.width as f64 - 0.5);
+                    let fy = ((y as f64 + 0.5) * sy).clamp(0.5, input.height as f64 - 0.5);
+                    let mut expected = input.sample_bicubic(fx, fy);
+                    expected[3] = expected[3].min(1.0);
+                    assert_eq!(actual.data[actual.idx(x, y)].map(f32::to_bits), expected.map(f32::to_bits));
+                }
+            }
+        }
     }
 
     /// Match predicted dimensions across crop, padding, ROI scale, aspect locks and resize qualities.

@@ -265,10 +265,15 @@ pub fn collapse_runs(paths: &[String]) -> Vec<Vec<String>> {
 /// `rate`, showing gaps in its numbering as placeholders, as in After Effects (in Force
 /// Alphabetical Order the files play one after another).
 pub fn probe(importer: &dyn Importer, src: &Source, rate: FrameRate) -> Result<Footage, String> {
-    let Source::Sequence { files, alphabetical } = src else { return importer.probe(src.path()) };
-    let mut f = importer.probe(src.path())?;
+    Ok(as_source(importer, src, rate, importer.probe(src.path())?))
+}
+
+/// What `src` makes from `f`, its first file's footage however it was read
+/// (a scoped request reads it from the policy's checked handle).
+pub(crate) fn as_source(importer: &dyn Importer, src: &Source, rate: FrameRate, mut f: Footage) -> Footage {
+    let Source::Sequence { files, alphabetical } = src else { return f };
     if f.kind != FootageKind::Still {
-        return Ok(f);
+        return f;
     }
     f.kind = FootageKind::Sequence;
     f.sequence = files.clone();
@@ -277,7 +282,7 @@ pub fn probe(importer: &dyn Importer, src: &Source, rate: FrameRate) -> Result<F
     f.native_rate = None;
     f.sync_sequence_duration();
     importer.add_frames(files.get(1..).unwrap_or_default());
-    Ok(f)
+    f
 }
 
 /// Probe one path the way it imports by default: a numbered still with numbered siblings
@@ -294,7 +299,7 @@ pub fn source_of(services: &dyn Services, path: &str, opts: SequenceOptions) -> 
 impl crate::Session {
     /// Image sequences' frame rate on import: Settings ▸ Import ▸ Sequence Footage.
     pub fn sequence_rate(&self) -> FrameRate {
-        FrameRate::from_f64(self.prefs.import.sequence_fps)
+        effectcraft_project::limits::decimal_rate(self.prefs.import.sequence_fps)
     }
 
     /// Probe `path` as footage the way it imports by default ([`probe_path`]).

@@ -171,7 +171,11 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
                                 }
                                 Kind::Choice(opts) => {
                                     let curv = v.as_str().map_or_else(|| v.to_string(), str::to_string);
-                                    let shown = opts.iter().find(|o| o.1 == curv).map(|o| o.0).unwrap_or(curv.as_str()).to_string();
+                                    let mut shown = opts.iter().find(|o| o.1 == curv).map(|o| o.0).unwrap_or(curv.as_str()).to_string();
+                                    if key == "general.language" {
+                                        // The stored choice stays; a Hindi one that cannot be shown says so.
+                                        shown = crate::i18n::language_choice_text(&curv, &shown, cfg!(target_arch = "wasm32")).to_string();
+                                    }
                                     value_text = tr(&shown).to_string();
                                     egui::ComboBox::from_id_salt(("settings", key))
                                         .selected_text(tr(&shown))
@@ -179,8 +183,8 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
                                         .show_ui(ui, |ui| {
                                             for (l, val) in opts {
                                                 if key == "general.language"
-                                                    && *val == "ar"
-                                                    && (cfg!(target_arch = "wasm32") || !crate::i18n::has_arabic_catalog())
+                                                    && ((*val == "ar" && (cfg!(target_arch = "wasm32") || !crate::i18n::has_arabic_catalog()))
+                                                        || (*val == "hi" && crate::i18n::hindi_unavailable(cfg!(target_arch = "wasm32"))))
                                                 {
                                                     continue;
                                                 }
@@ -1269,7 +1273,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 if cmd.starts_with("prefs.") {
                     app.dialog_state.prefs_snapshot = Some(app.session.prefs.clone());
                 }
-                if app.dialog != Some(Dialog::Settings) && app.dialog != Some(Dialog::Info) {
+                if app.dialog != Some(Dialog::Settings) && !super::forms::opens_over_settings(app.dialog) {
                     app.dialog = Some(Dialog::Settings);
                 }
             }

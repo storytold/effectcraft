@@ -102,6 +102,12 @@ page!(Previews {
     adaptive_playback: bool = true,
     show_internal_wireframes: bool = false,
     cache_frames_when_idle: bool = true,
+    /// Only Cache Active Composition: render background and prefetch frames only for the active
+    /// composition. Switching tabs keeps cached frames, drops the previous tab's queued
+    /// non-urgent frames (background and prefetch), and calls off its running non-urgent local
+    /// renders. Off: switching tabs lets already-queued renders finish and passive viewers keep
+    /// updating during playback.
+    only_cache_active_comp: bool = true,
     fast_previews: bool = false,
     /// Hold property readouts during preview; active controls still read live values.
     freeze_property_values_during_playback: bool = false,
@@ -247,6 +253,10 @@ page!(Video {
     output_during_playback: bool = true,
     mirror_on_monitor: bool = true,
     disable_when_background: bool = false,
+    /// Where the Video Preview window last was: its outer top-left `[x, y]` in points on the
+    /// desktop (negative left of or above the main display), so it reopens on that monitor
+    /// (#3839). Empty: where the system puts a new window.
+    window_position: Vec<f32> = Vec::new(),
 });
 
 page!(ThreeD {

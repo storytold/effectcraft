@@ -6,6 +6,7 @@
 //! keyframe navigator, scrubbable values). Right: time navigator, ruler with work area and cache
 //! bar, layer duration bars, keyframes, the CTI, and the value graph editor.
 
+use effectcraft_engine::KeyRef;
 use effectcraft_engine::color::BlendMode;
 use effectcraft_engine::keyframe::{Interp, Value};
 use effectcraft_engine::project::{
@@ -140,6 +141,24 @@ fn expr_buf_id(prop: u64) -> egui::Id {
     egui::Id::unique(("expr-buf", prop))
 }
 
+/// Match PropGroup::find's first depth-first hit, even when it has no expression.
+/// Only requested UIDs are indexed, and traversal stops once all are resolved, so a
+/// sparsely expanded layer never pays to index its closed tail.
+fn index_properties<'a>(group: &'a PropGroup, wanted: &std::collections::HashSet<u64>, index: &mut std::collections::HashMap<u64, &'a Property>) {
+    for node in &group.children {
+        if index.len() == wanted.len() {
+            return;
+        }
+        match node {
+            Node::Group(g) => index_properties(g, wanted, index),
+            Node::Prop(p) if wanted.contains(&p.uid) => {
+                index.entry(p.uid).or_insert(p);
+            }
+            Node::Prop(_) => {}
+        }
+    }
+}
+
 /// Insert an expression editor row after every property that has an expression: as many lines
 /// as its text (the text being edited, so it grows while typing), up to 8, or the height its
 /// bottom edge was dragged to.
@@ -148,8 +167,18 @@ fn with_expr_rows(rows: Vec<Row>, comp: &Comp, tl: &crate::state::TimelineState,
     // Rows come grouped by layer: look each layer up once (a linear search per property row
     // made twirling open many layers of a big comp quadratic).
     // build_rows emits a subsequence of comp order, including for shy and filtered layers.
+    // Requested UIDs per layer, so a bounded index never walks a closed tail.
+    let mut wanted: std::collections::HashMap<u64, std::collections::HashSet<u64>> = std::collections::HashMap::new();
+    for r in &rows {
+        if let RowKind::Prop { uid } = r.kind
+            && !tl.expr_closed.contains(&uid)
+        {
+            wanted.entry(r.layer.0).or_default().insert(uid);
+        }
+    }
     let mut layers = comp.layers.iter();
     let mut cur: Option<&Layer> = None;
+    let mut index = None;
     for r in rows {
         let mut extra = None;
         if let RowKind::Prop { uid } = r.kind
@@ -157,8 +186,21 @@ fn with_expr_rows(rows: Vec<Row>, comp: &Comp, tl: &crate::state::TimelineState,
         {
             if cur.is_none_or(|l| l.id != r.layer) {
                 cur = layers.find(|l| l.id == r.layer);
+                index = None;
             }
-            extra = cur.and_then(|l| l.props.find(uid)).and_then(|p| p.expr.as_ref()).map(|e| {
+            let prop = cur.and_then(|l| {
+                // Avoid indexing a layer for a few revealed properties.
+                let Some(want) = wanted.get(&r.layer.0).filter(|w| w.len() >= 32) else {
+                    return l.props.find(uid);
+                };
+                let props = index.get_or_insert_with(|| {
+                    let mut props = std::collections::HashMap::with_capacity(want.len());
+                    index_properties(&l.props, want, &mut props);
+                    props
+                });
+                props.get(&uid).copied()
+            });
+            extra = prop.and_then(|p| p.expr.as_ref()).map(|e| {
                 let lines = tl.expr_lines.get(&uid).copied().unwrap_or_else(|| {
                     let edited = ctx.data(|d| d.get_temp::<String>(expr_buf_id(uid)));
                     edited.as_deref().unwrap_or(&e.text).split('\n').count().min(EXPR_AUTO_LINES)
@@ -440,6 +482,8 @@ const PROPERTY_WHIP_SIZE: f32 = 15.0;
 const PROPERTY_NAME_OFFSET: f32 = 12.0;
 const PROPERTY_NAME_MIN_WIDTH: f32 = 36.0;
 const PROPERTY_VALUE_GAP: f32 = 4.0;
+/// The space between the end of a property's name and the start of its value.
+const PROPERTY_NAME_VALUE_GAP: f32 = 6.0;
 const PROPERTY_POPUP_W: f32 = 150.0;
 const PROPERTY_VECTOR_LINK_W: f32 = 18.0;
 const PROPERTY_VECTOR_SEPARATOR_W: f32 = 8.0;
@@ -1136,14 +1180,32 @@ fn reveal_matches(p: &Property, path_matches: &[&str], kind: &str) -> bool {
     }
 }
 
-/// The name shown for a layer: its name, or its source's name (Source Name column).
-fn display_name(app: &EffectcraftApp, l: &Layer) -> String {
-    if app.ui.timeline.source_name
-        && let Some(item) = l.source.item().and_then(|i| app.session.project.item(i))
-    {
-        return item.name.clone();
+/// The name shown for a layer: its name, or its source's name (Source Name column). A text
+/// layer's source is its text, as in After Effects: the column shows what the text says, whatever
+/// the layer is called (#5009). The Source Text is read through `ectx`: the Timeline's display
+/// context, so the freeze-values-during-playback preference holds the clock and caches the
+/// expression as it does for the property values.
+fn display_name(app: &EffectcraftApp, l: &Layer, ectx: Option<&EvalCtx<'_>>) -> String {
+    if app.ui.timeline.source_name {
+        if let Some(item) = l.source.item().and_then(|i| app.session.project.item(i)) {
+            return item.name.clone();
+        }
+        // The Source Text as the viewer shows it: its expression, when one is on, runs.
+        if let Some(ectx) = ectx
+            && let Some(source_text) = l.props.prop("text/sourceText")
+            && let Some(text) = l.text_source_name(&ectx.value(l, source_text))
+        {
+            return text;
+        }
     }
     l.name.clone()
+}
+
+/// The session's own evaluation context for `comp` at the current time, for the callers that have
+/// no Timeline display context (no panel is being drawn). `None` without an active comp.
+fn session_eval_ctx<'a>(app: &'a EffectcraftApp, comp: &'a Comp) -> Option<EvalCtx<'a>> {
+    let cid = app.session.active_comp_id()?;
+    Some(EvalCtx { expr: app.session.expr.as_deref(), ..EvalCtx::new(&app.session.project, cid, comp, app.session.time()) })
 }
 
 /// The timeline search (After Effects' search field): rows for the properties and groups of a
@@ -1225,6 +1287,7 @@ fn reveal_targets(kind: &str) -> Option<(&'static str, &'static [&'static str])>
         "maskOpacity" => ("masks", &["opacity"]),
         "levels" => ("audio", &["levels"]),
         "timeRemap" => ("", &["timeRemap"]),
+        "sourceText" => ("text", &["sourceText"]),
         "animated" | "expressions" => ("", &[]),
         _ => return None,
     })
@@ -1255,7 +1318,7 @@ struct RowProjection {
     rows: Arc<Vec<Row>>,
 }
 
-fn timeline_rows(app: &EffectcraftApp, comp: &Arc<Comp>, ctx: &egui::Context) -> Arc<Vec<Row>> {
+fn timeline_rows(app: &EffectcraftApp, comp: &Arc<Comp>, ctx: &egui::Context, ectx: Option<&EvalCtx<'_>>) -> Arc<Vec<Row>> {
     let tl = &app.ui.timeline;
     let id = egui::Id::unique("timeline-row-projection");
     let project = Arc::downgrade(&app.session.project);
@@ -1273,7 +1336,7 @@ fn timeline_rows(app: &EffectcraftApp, comp: &Arc<Comp>, ctx: &egui::Context) ->
     {
         return prev.rows.clone();
     }
-    let rows = Arc::new(with_expr_rows(build_rows(app, comp), comp, tl, ctx));
+    let rows = Arc::new(with_expr_rows(build_rows_in(app, comp, ectx), comp, tl, ctx));
     // Text buffers can resize editors before a project edit. Selection-based reveals and
     // plug-in availability also change independently of the project.
     if eligible && !rows.iter().any(|r| matches!(r.kind, RowKind::Expr { .. })) && tl.layer_reveal.values().flatten().all(|kind| reveal_targets(kind).is_some())
@@ -1303,24 +1366,66 @@ fn timeline_rows_reuse_and_invalidation() {
     let comp = app.session.active_comp_arc().unwrap();
     let lid = comp.layers[0].id.0;
     app.ui.timeline.open_layers.clear();
-    let collapsed = timeline_rows(&app, &comp, &ctx);
+    let collapsed = timeline_rows(&app, &comp, &ctx, None);
     app.ui.timeline.scroll_y = 32.0;
-    assert!(Arc::ptr_eq(&collapsed, &timeline_rows(&app, &comp, &ctx)));
+    assert!(Arc::ptr_eq(&collapsed, &timeline_rows(&app, &comp, &ctx, None)));
     app.ui.timeline.open_layers.insert(lid);
     app.ui.timeline.layer_reveal.insert(lid, vec!["opacity".into()]);
-    let revealed = timeline_rows(&app, &comp, &ctx);
+    let revealed = timeline_rows(&app, &comp, &ctx, None);
     assert_eq!(revealed.len(), 2);
-    assert!(Arc::ptr_eq(&revealed, &timeline_rows(&app, &comp, &ctx)));
+    assert!(Arc::ptr_eq(&revealed, &timeline_rows(&app, &comp, &ctx, None)));
     app.ui.timeline.search = "no-such-property".into();
-    assert!(timeline_rows(&app, &comp, &ctx).is_empty());
+    assert!(timeline_rows(&app, &comp, &ctx, None).is_empty());
     app.ui.timeline.search.clear();
     app.session.execute("layer.newSolid", json!({"name":"Second","color":"#e04020","width":80,"height":80})).unwrap();
     let changed = app.session.active_comp_arc().unwrap();
-    assert_eq!(timeline_rows(&app, &changed, &ctx).len(), 3);
+    assert_eq!(timeline_rows(&app, &changed, &ctx, None).len(), 3);
+}
+
+#[test]
+fn expression_rows_on_large_layers_follow_first_match_and_live_text() {
+    use effectcraft_engine::project::{Expression, build};
+    use effectcraft_engine::time::FrameRate;
+
+    let mut comp = Comp::new(64, 64, FrameRate::FPS_30, Tick::from_seconds_f64(1.0));
+    let mut layer = build::layer(&mut Project::default(), &comp, "Layer", LayerSource::Null, (64, 64), None);
+    let id = layer.id;
+    let prop = |uid| Property::new(uid, "amount", "Amount", Value::Scalar(0.0));
+    let mut group = PropGroup::new(100, "effects", "Effects");
+    let mut rows = Vec::new();
+    for uid in 101..2101 {
+        group.children.push(prop(uid).into());
+        rows.push(Row { layer: id, depth: 1, kind: RowKind::Prop { uid } });
+    }
+    // The first matching property has no expression, even though a later duplicate does.
+    let mut duplicate = prop(2100);
+    duplicate.expr = Some(Expression { text: "value".into(), enabled: true });
+    layer.props = PropGroup::new(1, "layer", "Layer").with(group).with(duplicate);
+    rows.push(Row { layer: id, depth: 1, kind: RowKind::Prop { uid: 9999 } });
+    comp.layers.push(layer);
+    let before = comp.clone();
+    let uid = 2099;
+    comp.layers[0].props.find_mut(uid).unwrap().expr = Some(Expression { text: "value".into(), enabled: false });
+    let ctx = egui::Context::default();
+    let mut tl = crate::state::TimelineState::default();
+    let project = |comp: &Comp, tl: &crate::state::TimelineState| with_expr_rows(rows.clone(), comp, tl, &ctx);
+    let first = project(&comp, &tl);
+    assert_eq!(first.len(), rows.len() + 1);
+    let editor = first.iter().position(|r| r.kind == RowKind::Expr { uid, lines: 1 }).unwrap();
+    ctx.data_mut(|d| d.insert_temp(expr_buf_id(uid), "value\n+ 1".to_owned()));
+    assert_eq!(project(&comp, &tl)[editor].kind, RowKind::Expr { uid, lines: 2 });
+    assert_eq!(project(&before, &tl), rows);
+    tl.expr_closed.insert(uid);
+    assert_eq!(project(&comp, &tl), rows);
 }
 
 /// Project the property tree into Timeline rows; explicit search takes precedence over collapse and shortcut reveals.
 fn build_rows(app: &EffectcraftApp, comp: &Comp) -> Vec<Row> {
+    build_rows_in(app, comp, session_eval_ctx(app, comp).as_ref())
+}
+
+/// [`build_rows`] with the context the search reads a text layer's Source Name through.
+fn build_rows_in(app: &EffectcraftApp, comp: &Comp, ectx: Option<&EvalCtx<'_>>) -> Vec<Row> {
     let tl = &app.ui.timeline;
     let search = tl.search.trim().to_lowercase();
     let mut rows = Vec::new();
@@ -1331,7 +1436,7 @@ fn build_rows(app: &EffectcraftApp, comp: &Comp) -> Vec<Row> {
         if !search.is_empty() {
             // Layers whose name or properties match; matching properties are revealed.
             let matches = search_rows(l, &search);
-            if matches.is_empty() && !display_name(app, l).to_lowercase().contains(&search) {
+            if matches.is_empty() && !display_name(app, l, ectx).to_lowercase().contains(&search) {
                 continue;
             }
             rows.push(Row { layer: l.id, depth: 0, kind: RowKind::Layer });
@@ -1529,7 +1634,7 @@ fn reveal_rows(app: &EffectcraftApp, l: &Layer, kinds: &[String], rows: &mut Vec
         }
         wanted.extend(picked.iter().copied());
     }
-    revealed_rows(rows, l, &wanted, &shown_groups, &tl.open_groups, tl.full_groups.get(&l.id.0));
+    revealed_rows(rows, l, &wanted, &shown_groups, &tl.open_groups, tl.full_groups.get(&l.id.0), has("shapeContents"));
     if has("waveform")
         && let Some(item) = super::waveform::audio_item(&app.session.project, l)
     {
@@ -1539,9 +1644,9 @@ fn reveal_rows(app: &EffectcraftApp, l: &Layer, kinds: &[String], rows: &mut Vec
 
 /// Rows for the revealed properties `shown` of `l`, in tree order. Those inside an effect show
 /// under the effect and its groups, as in After Effects (Puppet ▸ Mesh 1 ▸ Deform ▸ Puppet
-/// Pin 1 ▸ Position: every pin's Position is told apart, #273); the others (Transform, masks…)
-/// on their own. Groups in `skip` already show with their contents; those in `full` (twirled
-/// open by hand since the reveal) show all of theirs.
+/// Pin 1 ▸ Position: every pin's Position is told apart, #273). UU also keeps the shape Contents
+/// hierarchy. Other properties (Transform, masks…) appear on their own. Groups in `skip` already
+/// show with their contents; those in `full` (twirled open by hand since the reveal) show all of theirs.
 fn revealed_rows(
     rows: &mut Vec<Row>,
     l: &Layer,
@@ -1549,39 +1654,42 @@ fn revealed_rows(
     skip: &[u64],
     open: &std::collections::BTreeSet<u64>,
     full: Option<&std::collections::BTreeSet<u64>>,
+    show_shape_groups: bool,
 ) {
     struct Tree<'a> {
         l: &'a Layer,
         wanted: &'a dyn Fn(&Property) -> bool,
+        matching_groups: std::collections::BTreeSet<u64>,
         skip: &'a [u64],
         open: &'a std::collections::BTreeSet<u64>,
         full: Option<&'a std::collections::BTreeSet<u64>>,
     }
-    fn holds(g: &PropGroup, wanted: &dyn Fn(&Property) -> bool) -> bool {
-        g.children.iter().any(|c| match c {
-            Node::Prop(p) => wanted(p),
-            Node::Group(sg) => holds(sg, wanted),
-        })
-    }
     // A group holding revealed properties (twirled as the user left it), then those inside.
-    fn group(rows: &mut Vec<Row>, t: &Tree<'_>, g: &PropGroup, depth: usize) {
-        if t.skip.contains(&g.uid) || !holds(g, t.wanted) {
+    fn group(rows: &mut Vec<Row>, t: &Tree<'_>, g: &PropGroup, depth: usize, shape_parent: Option<&PropGroup>) {
+        if t.skip.contains(&g.uid) || !t.matching_groups.contains(&g.uid) {
             return;
         }
-        let o = t.open.contains(&g.uid);
-        let fx = matches!(g.kind, GroupKind::Effect { .. }).then_some(g.enabled);
-        rows.push(Row { layer: t.l.id, depth, kind: RowKind::Group { uid: g.uid, name: g.name.clone(), open: o, has_children: true, fx, eye: None } });
-        if !o {
-            return;
-        }
-        if t.full.is_some_and(|f| f.contains(&g.uid)) {
-            push_group(rows, t.l, g, depth + 1, t.open);
-            return;
-        }
+        // A shape group's inner Contents is transparent, just as when twirled open by hand.
+        let child_depth = if g.match_id == "contents" && shape_parent.is_some_and(|p| p.match_id == "group") {
+            depth
+        } else {
+            let open = t.open.contains(&g.uid);
+            let fx = matches!(g.kind, GroupKind::Effect { .. }).then_some(g.enabled);
+            let eye = shape_parent.and_then(|p| eye_of(p, g));
+            rows.push(Row { layer: t.l.id, depth, kind: RowKind::Group { uid: g.uid, name: g.name.clone(), open, has_children: true, fx, eye } });
+            if !open {
+                return;
+            }
+            if t.full.is_some_and(|f| f.contains(&g.uid)) {
+                push_group(rows, t.l, g, depth + 1, t.open);
+                return;
+            }
+            depth + 1
+        };
         for c in &g.children {
             match c {
-                Node::Prop(p) if (t.wanted)(p) => rows.push(Row { layer: t.l.id, depth: depth + 1, kind: RowKind::Prop { uid: p.uid } }),
-                Node::Group(sg) => group(rows, t, sg, depth + 1),
+                Node::Prop(p) if (t.wanted)(p) => rows.push(Row { layer: t.l.id, depth: child_depth, kind: RowKind::Prop { uid: p.uid } }),
+                Node::Group(sg) => group(rows, t, sg, child_depth, shape_parent.map(|_| g)),
                 Node::Prop(_) => {}
             }
         }
@@ -1600,14 +1708,16 @@ fn revealed_rows(
         }
     }
     let wanted = |p: &Property| shown.contains(&p.uid) && prop_visible(p, l);
-    let tree = Tree { l, wanted: &wanted, skip, open, full };
+    let matching_groups = reveal_group_paths(l, show_shape_groups, skip, None, |n| matches!(n, Node::Prop(p) if wanted(p)));
+    let tree = Tree { l, wanted: &wanted, matching_groups, skip, open, full };
     for c in &l.props.children {
         match c {
             Node::Group(fx) if fx.match_id == "effects" => {
                 for e in fx.groups() {
-                    group(rows, &tree, e, 1);
+                    group(rows, &tree, e, 1, None);
                 }
             }
+            Node::Group(g) if show_shape_groups && g.match_id == "contents" => group(rows, &tree, g, 1, Some(&l.props)),
             Node::Group(g) => props(rows, &tree, g),
             Node::Prop(p) if wanted(p) => rows.push(Row { layer: l.id, depth: 1, kind: RowKind::Prop { uid: p.uid } }),
             Node::Prop(_) => {}
@@ -1615,27 +1725,53 @@ fn revealed_rows(
     }
 }
 
-/// Uids of the groups that hold property `uid` of `l`, outermost first.
-fn enclosing_groups(l: &Layer, uid: u64) -> Vec<u64> {
-    let path = l.props.path_of(uid).unwrap_or_default();
-    let mut ids: Vec<u64> = path.split('/').filter_map(|s| s.strip_prefix('@')?.parse().ok()).collect();
-    ids.pop();
-    ids
-}
-
-/// Twirl open the groups holding `props` of `layer` that sit inside effects, so their rows show
-/// (a U reveal, an EE reveal, a puppet pin placed or moved in the viewer).
-pub(crate) fn open_effect_paths(app: &mut EffectcraftApp, layer: u64, props: &[u64]) {
-    let Some(l) = app.session.active_comp().and_then(|c| c.layer(LayerId(layer))) else { return };
-    let Some(fx) = l.effects().map(|g| g.uid) else { return };
-    let mut open = vec![];
-    for p in props {
-        let path = enclosing_groups(l, *p);
-        if path.first() == Some(&fx) {
-            open.extend(path);
+/// Ancestors of matching nodes inside effects and (for UU) shape Contents. When replacing
+/// this layer's previous picks, evict its node IDs in the same walk. Groups already shown
+/// in full own their rows, so their leaves must not open an empty parent after a viewer pick.
+pub(crate) fn reveal_group_paths(
+    l: &Layer,
+    modified: bool,
+    skip: &[u64],
+    mut previous: Option<&mut std::collections::BTreeSet<u64>>,
+    picked: impl Fn(&Node) -> bool,
+) -> std::collections::BTreeSet<u64> {
+    let mut groups = std::collections::BTreeSet::new();
+    if let Some(old) = &mut previous {
+        old.remove(&l.props.uid);
+    }
+    for root in &l.props.children {
+        if let Some(old) = &mut previous {
+            old.remove(&root.uid());
+        }
+        let Node::Group(g) = root else { continue };
+        let nested = g.match_id == "effects" || (modified && g.match_id == "contents");
+        if !nested && previous.as_ref().is_none_or(|old| old.is_empty()) {
+            continue;
+        }
+        let mut path = vec![(g, g.children.iter())];
+        while let Some((_, children)) = path.last_mut() {
+            let Some(node) = children.next() else {
+                path.pop();
+                continue;
+            };
+            if let Some(old) = &mut previous {
+                old.remove(&node.uid());
+            }
+            if nested && picked(node) {
+                for (ancestor, _) in path.iter().rev() {
+                    if !groups.insert(ancestor.uid) {
+                        break; // Its ancestors already have a match.
+                    }
+                }
+            }
+            if let Node::Group(child) = node
+                && !skip.contains(&child.uid)
+            {
+                path.push((child, child.children.iter()));
+            }
         }
     }
-    app.ui.timeline.open_groups.extend(open);
+    groups
 }
 
 /// After a reveal shortcut that picks properties by state (EE expressions): those inside effects
@@ -1644,9 +1780,8 @@ pub(crate) fn open_revealed(app: &mut EffectcraftApp, layers: &[u64], kinds: &[S
     for kind in kinds.iter().filter(|k| matches!(k.as_str(), "animated" | "expressions")) {
         for id in layers {
             let Some(l) = app.session.active_comp().and_then(|c| c.layer(LayerId(*id))) else { continue };
-            let mut found = vec![];
-            collect_props(&l.props, &mut found, &|p| prop_visible(p, l) && reveal_matches(p, &[], kind));
-            open_effect_paths(app, *id, &found);
+            let groups = reveal_group_paths(l, false, &[], None, |n| matches!(n, Node::Prop(p) if prop_visible(p, l) && reveal_matches(p, &[], kind)));
+            app.ui.timeline.open_groups.extend(groups);
         }
     }
 }
@@ -1658,7 +1793,9 @@ pub fn keep_in_view(app: &mut EffectcraftApp, layer: LayerId, prop: u64) {
     if !app.ui.timeline.open_layers.contains(&layer.0) {
         return;
     }
-    open_effect_paths(app, layer.0, &[prop]);
+    if let Some(l) = app.session.active_comp().and_then(|c| c.layer(layer)) {
+        app.ui.timeline.open_groups.extend(reveal_group_paths(l, false, &[], None, |n| n.uid() == prop));
+    }
     let tl = &mut app.ui.timeline;
     if tl.layer_reveal.get(&layer.0).is_some_and(|k| k.iter().any(|k| k == "props")) {
         tl.reveal_props.insert(prop);
@@ -2056,6 +2193,27 @@ struct Tl {
     actions: Vec<(String, serde_json::Value)>,
 }
 
+/// Keep the snapshot ordered for Quick Offset. Index it only if a row or curve
+/// actually queries a large selection, after any marquee preview has replaced it.
+pub(super) struct KeySelection<T> {
+    keys: T,
+    index: std::cell::OnceCell<std::collections::HashSet<KeyRef>>,
+}
+
+impl<T: AsRef<[KeyRef]>> KeySelection<T> {
+    pub(super) fn new(keys: T) -> Self {
+        Self { keys, index: Default::default() }
+    }
+
+    pub(super) fn contains(&self, key: &KeyRef) -> bool {
+        let keys = self.keys.as_ref();
+        if keys.len() <= 16 {
+            return keys.contains(key);
+        }
+        self.index.get_or_init(|| keys.iter().copied().collect()).contains(key)
+    }
+}
+
 /// [`Tl`] plus what the layer rows and the interactions after them share.
 struct Rw {
     tl: Tl,
@@ -2070,7 +2228,7 @@ struct Rw {
     outline_empty: egui::Response,
     /// The selection the rows show: the engine's, or a box's preview while one is dragged.
     selected: Vec<LayerId>,
-    sel_keys: Vec<effectcraft_engine::KeyRef>,
+    sel_keys: KeySelection<Vec<KeyRef>>,
     sel_props: Vec<(LayerId, u64)>,
     ui_actions: Vec<UiAct>,
     hit_rows: Vec<(Rect, Row)>,
@@ -2378,7 +2536,7 @@ fn begin_rows(app: &mut EffectcraftApp, ui: &mut egui::Ui, tl: Tl) -> Rw {
         empty,
         outline_empty,
         selected: app.session.state.selected_layers.clone(),
-        sel_keys: app.session.state.selected_keys.clone(),
+        sel_keys: KeySelection::new(app.session.state.selected_keys.clone()),
         sel_props: app.session.state.selected_props.clone(),
         ui_actions: Vec::new(),
         hit_rows: Vec::new(),
@@ -2419,7 +2577,22 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     ruler_scrub(app, ui, g);
     column_header_icons(app, g);
     column_header_interact(app, ui, g);
-    let rows = timeline_rows(app, &comp, &g.ctx);
+    // One display context for the rows' values and the Source Name column: with the
+    // freeze-values-during-playback preference on, both read the held clock and cached results.
+    let snap_project = app.session.project.clone();
+    let display = crate::property_display::PropertyDisplay::new(app, ui, g.rows_rect, g.time);
+    let ectx = EvalCtx {
+        project: &snap_project,
+        comp_id: cid,
+        comp: &comp,
+        time: display.time,
+        expr: display.expr(),
+        footage: None,
+        property_overrides: &[],
+        media_overrides: &[],
+        reads: None,
+    };
+    let rows = timeline_rows(app, &comp, &g.ctx, Some(&ectx));
     // Only property, group and expression rows need room for values; the next frame's outline
     // keeps it while there are any.
     let has_values = rows.iter().any(|r| !matches!(r.kind, RowKind::Layer));
@@ -2434,19 +2607,6 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     g.max_scroll = (total_h - g.rows_rect.height() + g.rh).max(0.0);
     g.rows = rows;
     reveal_scroll(app, g);
-    let snap_project = app.session.project.clone();
-    let display = crate::property_display::PropertyDisplay::new(app, ui, g.rows_rect, g.time);
-    let ectx = EvalCtx {
-        project: &snap_project,
-        comp_id: cid,
-        comp: &comp,
-        time: display.time,
-        expr: display.expr(),
-        footage: None,
-        property_overrides: &[],
-        media_overrides: &[],
-        reads: None,
-    };
     let mut rw = begin_rows(app, ui, tl);
     let g = &mut rw;
     marquee::prepare(app, ui, g);
@@ -2608,7 +2768,7 @@ fn draw_rows(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, ectx: &Eva
             indent: cw_name + 6.0 + 14.0 * row.depth as f32,
         };
         match &row.kind {
-            RowKind::Layer => layer_row(app, ui, g, &rc),
+            RowKind::Layer => layer_row(app, ui, g, &rc, ectx),
             RowKind::Group { .. } => group_row(app, ui, g, &rc),
             RowKind::Waveform { .. } => waveform_row(app, g, &rc),
             RowKind::Expr { .. } => expr_row(app, ui, g, &rc),
@@ -2618,13 +2778,13 @@ fn draw_rows(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, ectx: &Eva
 }
 
 /// A layer row: switches, label, name, cells and the layer bar.
-fn layer_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>) {
+fn layer_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>, ectx: &EvalCtx<'_>) {
     layer_row_background(g, rc);
     layer_av_switches(app, ui, g, rc);
     layer_label_swatch(app, ui, g, rc);
     layer_number_and_cells(app, ui, g, rc);
     let (row_resp, name_x) = layer_twirl_and_icon(app, ui, g, rc);
-    layer_name(app, ui, g, rc, name_x);
+    layer_name(app, ui, g, rc, name_x, ectx);
     layer_row_actions(app, ui, g, rc, &row_resp);
     layer_switches(app, ui, g, rc);
     if app.ui.timeline.show_modes && rc.layer.source.is_av() {
@@ -3650,6 +3810,81 @@ fn reveal_scroll(app: &mut EffectcraftApp, g: &Tl) {
     }
 }
 
+/// egui's scroll action timeouts (private in its `wheel_state.rs`): how long after its last event a
+/// wheel gesture is over when no `End` came. A finger resting on a trackpad mid-gesture sends
+/// nothing, so it gets longer.
+const SCROLL_ACTION_TIMEOUT: f64 = 0.150;
+const RESTING_FINGER_TIMEOUT: f64 = 1.0;
+
+/// The wheel gesture in progress, as of its last event.
+#[derive(Clone, Copy)]
+struct WheelLatch {
+    modifiers: egui::Modifiers,
+    /// Between a trackpad's `Start` and `End`.
+    in_touch: bool,
+    source: egui::MouseWheelSource,
+    time: f64,
+}
+
+impl WheelLatch {
+    fn timed_out(&self, now: f64) -> bool {
+        let timeout = if self.in_touch && self.source == egui::MouseWheelSource::Trackpad { RESTING_FINGER_TIMEOUT } else { SCROLL_ACTION_TIMEOUT };
+        now - self.time > timeout
+    }
+}
+
+/// The wheel gesture after `events` (its `MouseWheel` phases, modifiers and sources, in order, all
+/// read in the pass at `now`), given the one in progress before. This mirrors egui's own latching: a
+/// trackpad gesture (`Start`, then `Move`s) keeps its start modifiers and only adds newly pressed
+/// ones, so letting go of Alt mid-gesture does not change it; a `Move` with no touch in progress (a
+/// discrete wheel) takes the event's modifiers; `End` and `Cancel` clear them. A gesture that timed
+/// out is over before the next event is read, so a lost `End` cannot pass its modifiers on.
+fn latch_wheel_modifiers(
+    mut state: Option<WheelLatch>,
+    now: f64,
+    events: impl IntoIterator<Item = (egui::TouchPhase, egui::Modifiers, egui::MouseWheelSource)>,
+) -> Option<WheelLatch> {
+    for (phase, m, source) in events {
+        let latch = |modifiers, in_touch| Some(WheelLatch { modifiers, in_touch, source, time: now });
+        state = match (phase, state.filter(|s| !s.timed_out(now))) {
+            (egui::TouchPhase::Start, _) => latch(m, true),
+            (egui::TouchPhase::Move, Some(held)) if held.in_touch => latch(held.modifiers | m, true),
+            (egui::TouchPhase::Move, _) => latch(m, false),
+            (egui::TouchPhase::End | egui::TouchPhase::Cancel, _) => None,
+        };
+    }
+    state
+}
+
+/// The modifiers of the wheel gesture in progress. egui keeps the modifiers each (smoothed)
+/// wheel gesture started with; using the live keys instead would turn the tail of an Alt+wheel
+/// into a graph pan as soon as Alt is released while the wheel is still settling.
+fn wheel_modifiers(ui: &egui::Ui) -> Option<egui::Modifiers> {
+    let id = egui::Id::unique("timeline-wheel-modifiers");
+    let held = if ui.input(|i| i.is_scrolling()) { ui.ctx().data(|d| d.get_temp::<WheelLatch>(id)) } else { None };
+    let (now, events) = ui.input(|i| {
+        let events = i
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                egui::Event::MouseWheel { modifiers, phase, source, .. } => Some((*phase, *modifiers, *source)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        (i.time, events)
+    });
+    let state = latch_wheel_modifiers(held, now, events);
+    ui.ctx().data_mut(|d| match state {
+        Some(s) => {
+            d.insert_temp(id, s);
+        }
+        None => {
+            d.remove::<WheelLatch>(id);
+        }
+    });
+    state.map(|s| s.modifiers)
+}
+
 /// Mouse wheel and pinch over the rows: zoom time or scroll.
 fn wheel_zoom_scroll(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Tl) {
     let overflow = g.overflow;
@@ -3660,15 +3895,33 @@ fn wheel_zoom_scroll(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Tl) {
     let rows_rect = g.rows_rect;
     let max_scroll = g.max_scroll;
     let comp = g.comp.clone();
+    let wheel_mods = wheel_modifiers(ui);
     if ui.rect_contains_pointer(rows_rect) {
-        let (dy, dx, zoom) = ui.input(|i| (i.smooth_scroll_delta.y, i.smooth_scroll_delta.x, i.modifiers.alt));
-        // Ctrl/Cmd+wheel and a trackpad pinch reach egui as a zoom factor rather than a scroll
-        // (#428); like Alt+wheel they zoom time.
+        let (dy, dx) = ui.input(|i| (i.smooth_scroll_delta.y, i.smooth_scroll_delta.x));
+        let alt = wheel_mods.map_or_else(|| ui.input(|i| i.modifiers.alt), |m| m.alt);
+        // Over the Graph Editor's plot the wheel belongs to the value axis: Ctrl/Cmd+wheel (or a
+        // pinch) zooms it and a plain wheel pans it (graph.rs::wheel_nav). Leave Alt+wheel to the
+        // time zoom below, and let a horizontal wheel/Shift+wheel pan time.
+        if app.ui.timeline.graph_editor {
+            let graph_area = Rect::from_min_max(pos2(graph_x0, rows_rect.min.y), rows_rect.max);
+            let plot = super::graph::plot_rect(graph_area);
+            if !alt && ui.rect_contains_pointer(plot) {
+                super::graph::wheel_nav(app, ui, plot);
+                if dx.abs() > 0.0 && app.ui.timeline.pps.is_some() {
+                    app.ui.timeline.start = (app.ui.timeline.start - dx as f64 / pps).max(0.0);
+                }
+                return;
+            }
+        }
+        // Outside the Graph Editor's plot (the layer outline, or any row when the Graph Editor
+        // is closed), Ctrl/Cmd+wheel and a trackpad pinch reach egui as a zoom factor rather
+        // than a scroll (#428); like Alt+wheel they zoom time. Over the plot a pinch zooms the
+        // value axis instead (handled above); only Alt+wheel zooms time there.
         let pinch = ui.input(|i| i.zoom_delta()) as f64;
         let at_x = ui.input(|i| i.pointer.hover_pos()).map(|p| p.x).unwrap_or(graph_x0);
         if (pinch - 1.0).abs() > 1e-4 {
             set_zoom(&mut app.ui.timeline, &comp, tm.pps * pinch, fit_pps, tm.t(at_x), (at_x - tm.x0) as f64);
-        } else if zoom && dy.abs() > 0.0 {
+        } else if alt && dy.abs() > 0.0 {
             // Alt+wheel zooms around the pointer, out until the whole comp shows.
             set_zoom(&mut app.ui.timeline, &comp, tm.pps * (dy as f64 / 200.0).exp(), fit_pps, tm.t(at_x), (at_x - tm.x0) as f64);
         } else {
@@ -3849,7 +4102,7 @@ fn layer_twirl_and_icon(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw,
 /// The layer name: the rename field or the (selected) name cell.
 /// Reserve space for source warnings so selection backgrounds and inline renaming cannot
 /// obscure the marker or its recovery tooltip.
-fn layer_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>, name_x: f32) {
+fn layer_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>, name_x: f32, ectx: &EvalCtx<'_>) {
     let t = g.tl.t;
     let ctx = g.tl.ctx.clone();
     let cw = &g.tl.cw;
@@ -3896,8 +4149,10 @@ fn layer_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowC
     } else {
         // The selected layer's name sits in a light cell with dark text.
         let name_col = if is_sel { Color32::from_gray(0x16) } else { t.text };
+        // Evaluated once: a Source Text expression runs per call.
+        let name = display_name(app, layer, Some(ectx));
         if is_sel {
-            let g = lp.layout_no_wrap(display_name(app, layer), Tokens::ui(12.0), name_col);
+            let g = lp.layout_no_wrap(name.clone(), Tokens::ui(12.0), name_col);
             let cell = Rect::from_min_max(
                 pos2(name_rect.min.x - 3.0, r.min.y + 1.0),
                 pos2((name_rect.min.x + g.size().x + 4.0).max(name_rect.max.x).min(name_rect.max.x + 2.0), r.max.y - 1.0),
@@ -3905,7 +4160,7 @@ fn layer_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowC
             lp.rect_filled(cell, 0.0, SELECTED_NAME_BG);
         }
         let lpn = lp.with_clip_rect(name_rect.intersect(lp.clip_rect()));
-        lpn.text(pos2(name_rect.min.x, cy), Align2::LEFT_CENTER, display_name(app, layer), Tokens::ui(12.0), name_col);
+        lpn.text(pos2(name_rect.min.x, cy), Align2::LEFT_CENTER, name, Tokens::ui(12.0), name_col);
     }
 }
 
@@ -4122,7 +4377,8 @@ fn layer_parent_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc
         },
     );
     let pr_rect = Rect::from_min_size(pos2(cw.parent + 20.0, cy - 9.0), vec2(94.0, 18.0));
-    let plabel = layer.parent.and_then(|p| comp.layer(p)).map(|l| format!("{}. {}", comp.index_of(l.id).unwrap_or(0), l.name)).unwrap_or_else(|| "None".into());
+    let none = crate::i18n::tr("None");
+    let plabel = layer.parent.and_then(|p| comp.layer(p)).map(|l| format!("{}. {}", comp.index_of(l.id).unwrap_or(0), l.name)).unwrap_or_else(|| none.into());
     let presp = widgets::dropdown(ui, pr_rect, &plabel, &t, egui::Id::unique(("parent", layer.id.0)));
     app.auto.add(&format!("timeline.layer.{}.parent", layer.id.0), pr_rect, "Parent");
     let pop = egui::Id::unique(("par-pop", layer.id.0));
@@ -4130,7 +4386,7 @@ fn layer_parent_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc
         widgets::open_popup(ui, pop);
     }
     let mut cands: Vec<&Layer> = vec![];
-    let mut popts = vec!["None".to_string(), "-".to_string()];
+    let mut popts = vec![none.to_string(), "-".to_string()];
     if widgets::popup_is_open(ui, pop) {
         for (i, l) in comp.layers.iter().enumerate().filter(|(_, l)| l.id != layer.id) {
             popts.push(format!("{}. {}", i + 1, l.name));
@@ -5082,12 +5338,17 @@ fn prop_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCt
     let is_tr_rot = layer.transform().and_then(|t| t.get("rotation")).is_some_and(|r| r.uid == prop.uid);
     let base = if is_tr_rot && prop.name == "Rotation" && layer.is_3d() { "Z Rotation".to_string() } else { prop.name.clone() };
     let shown = if base == prop.name { shown_name(prop) } else { tr(&base) };
-    let pname = if prop.has_expression() { format!("{shown}  =") } else { shown.to_string() };
-    let name_right = navigator.map_or(cw.value_x - 2.0, |rect| (cw.value_x - 2.0).min(rect.min.x - PROPERTY_VALUE_GAP).max(name_x));
+    // The name ends 6 points before its value starts.
+    let name_end = prop_value_x(cw, indent) - PROPERTY_NAME_VALUE_GAP;
+    let name_right = navigator.map_or(name_end, |rect| name_end.min(rect.min.x - PROPERTY_VALUE_GAP)).max(name_x);
     let name_rect = Rect::from_min_max(pos2(name_x, r.min.y), pos2(name_right, r.max.y));
-    let name_painter = if navigator.is_some() { lp.with_clip_rect(name_rect) } else { lp };
+    let name_painter = lp.with_clip_rect(name_rect);
+    let (pname, cut) = fit_prop_name(&name_painter, shown, if prop.has_expression() { "  =" } else { "" }, name_right - name_x);
     name_painter.text(pos2(name_x, cy), Align2::LEFT_CENTER, &pname, Tokens::ui(12.0), if prop.has_expression() { t.expr_text } else { t.text });
-    let name_resp = ui.interact(name_rect, egui::Id::unique(("pname", uid)), Sense::click_and_drag());
+    let mut name_resp = ui.interact(name_rect, egui::Id::unique(("pname", uid)), Sense::click_and_drag());
+    if cut {
+        name_resp = name_resp.on_hover_text(shown);
+    }
     app.auto.add(&format!("timeline.prop.{uid}.name"), name_rect, &prop.name);
     if name_resp.drag_started() {
         // Drop on the Essential Graphics panel to expose the property.
@@ -5121,6 +5382,30 @@ fn prop_context_menu(
     }
 }
 
+/// `name` and then `mark` as they fit in `width`: a name too long is cut short with an ellipsis. Also says whether it
+/// was cut.
+fn fit_prop_name(p: &egui::Painter, name: &str, mark: &str, width: f32) -> (String, bool) {
+    let fits = |s: &str| p.layout_no_wrap(s.to_owned(), Tokens::ui(12.0), Color32::WHITE).size().x <= width;
+    let whole = format!("{name}{mark}");
+    if fits(&whole) {
+        return (whole, false);
+    }
+    let mut short = name.to_owned();
+    while short.pop().is_some() {
+        let cut = format!("{}…{mark}", short.trim_end());
+        if fits(&cut) {
+            return (cut, true);
+        }
+    }
+    (format!("…{mark}"), true)
+}
+
+/// Where the value of a property row indented by `indent` starts: right of the value column, and at least 120 points
+/// right of its name's start in a deeply nested row. The name ends before it.
+fn prop_value_x(cw: &Cols, indent: f32) -> f32 {
+    (cw.value_x + PROPERTY_VALUE_GAP).max(indent + PROPERTY_NAME_OFFSET + 120.0)
+}
+
 /// The value editors and the property pick whip.
 fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>, ectx: &EvalCtx<'_>, prop: &Property, navigator: Option<Rect>) {
     let vis = g.tl.vis;
@@ -5132,8 +5417,9 @@ fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: 
     let cy = rc.cy;
     let uid = &prop.uid;
 
-    let value = ectx.value(layer, prop);
-    let start_x = (cw.value_x + PROPERTY_VALUE_GAP).max(rc.indent + PROPERTY_NAME_OFFSET + 120.0);
+    let global = effectcraft_engine::render::styles::global_light_value(ectx, layer, *uid);
+    let value = global.clone().unwrap_or_else(|| ectx.value(layer, prop));
+    let start_x = prop_value_x(cw, rc.indent);
     let mut vx = start_x;
     let whip = (vis.parent && !prop.static_only)
         .then(|| Rect::from_center_size(pos2(cw.parent + PROPERTY_WHIP_CENTER, cy), vec2(PROPERTY_WHIP_SIZE, PROPERTY_WHIP_SIZE)));
@@ -5173,8 +5459,23 @@ fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: 
     }
     g.value_rooms.push((*uid, room));
 
-    let ve = ValueEdit::new(ui, &lp, layer, prop, pos2(vx, cy), ectx.time);
-    let dims = value_editor(app, ui, &ve, &value, &mut *actions);
+    let mut ve = ValueEdit::new(ui, &lp, layer, prop, pos2(vx, cy), ectx.time);
+    let dims = if global.is_some() {
+        // The value shown is the Global Light's: its expression colours it, not the hidden own one.
+        ve.expression = effectcraft_engine::project::styles::global_light_link(layer, *uid).and_then(|link| link.global).is_some_and(|g| g.has_expression());
+        let mut cell = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()).disabled());
+        let dims = widgets::with_follows_other_value(ui.ctx(), || value_editor(app, &mut cell, &ve, &value, &mut *actions));
+        // The tooltip goes on the degrees and on the revolutions of an angle, both disabled.
+        let tip = crate::i18n::tr(super::layer_styles_dialog::FOLLOWS_GLOBAL_LIGHT);
+        for id in [value_id(*uid, 0), value_id(*uid, 0).with("rev")] {
+            if let Some(r) = ui.ctx().read_response(id) {
+                r.on_disabled_hover_text(tip);
+            }
+        }
+        dims
+    } else {
+        value_editor(app, ui, &ve, &value, &mut *actions)
+    };
     if !dims.is_empty() {
         dim_hits.push((*uid, dims));
     }
@@ -5350,7 +5651,7 @@ fn key_drag_begin(app: &mut EffectcraftApp, g: &Rw, kh: &KeyHit<'_>) {
     let KeyHit { ct, ks, mods, ref kresp, .. } = *kh;
     let ctx = g.tl.ctx.clone();
     let comp = g.tl.comp.clone();
-    let sel_keys = &g.sel_keys;
+    let sel_keys = &g.sel_keys.keys;
     // Alt-drag the first or last key of a selected group: scale the group in time.
     if kresp.drag_started()
         && mods.alt
@@ -5972,13 +6273,14 @@ fn footer_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Rw) -> Rect {
     if tresp.clicked() {
         app.ui.timeline.show_modes = !app.ui.timeline.show_modes;
     }
-    let ms = app.frames.last_ms.lock().map(|v| *v).unwrap_or(0.0);
-    let text = crate::i18n::tr_args("Frame Render Time  {}ms", &[&format!("{ms:.0}")]);
-    let galley = p.layout_no_wrap(text.to_string(), Tokens::ui(11.0), t.text_faint);
-    // Only where it clears the zoom controls: the zoom-in button reaches 24 points past the slider.
-    let clear = zoom_track(rect, graph_x0, row).max.x + 24.0 + 8.0;
-    if let Some(x) = render_time_x(graph_x1 - 6.0, galley.size().x, clear) {
-        p.galley(pos2(x, row.center().y - galley.size().y / 2.0), galley, t.text_faint);
+    if let Some(ms) = app.frame_render_ms() {
+        let text = crate::i18n::tr_args("Frame Render Time  {}ms", &[&format!("{ms:.0}")]);
+        let galley = p.layout_no_wrap(text.to_string(), Tokens::ui(11.0), t.text_faint);
+        // Only where it clears the zoom controls: the zoom-in button reaches 24 points past the slider.
+        let clear = zoom_track(rect, graph_x0, row).max.x + 24.0 + 8.0;
+        if let Some(x) = render_time_x(graph_x1 - 6.0, galley.size().x, clear) {
+            p.galley(pos2(x, row.center().y - galley.size().y / 2.0), galley, t.text_faint);
+        }
     }
     row
 }
@@ -6079,7 +6381,25 @@ fn hand_tool_pan(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Rw) {
     }
     if pan {
         let delta = ui.input(|i| i.pointer.delta());
-        app.ui.timeline.scroll_y = (app.ui.timeline.scroll_y - delta.y).clamp(0.0, max_scroll);
+        // A pan that began on the Graph Editor's plot moves its value axis, not the layer
+        // outline (the outline keeps its own scroll wheel). The time axis pans either way. Only
+        // vertical movement is value navigation: a click or a time pan leaves Auto-zoom on.
+        let graph_area = Rect::from_min_max(pos2(graph_x0, rows_rect.min.y), rows_rect.max);
+        let plot = super::graph::plot_rect(graph_area);
+        let over_graph = app.ui.timeline.graph_editor && ui.input(|i| i.pointer.press_origin()).is_some_and(|p| plot.contains(p));
+        if over_graph {
+            let (lo, hi) = app.ui.timeline.graph_range.unwrap_or((0.0, 100.0));
+            let span = (hi - lo).max(1e-9);
+            let dv = delta.y as f64 / plot.height().max(1.0) as f64 * span;
+            if delta.y != 0.0
+                && let Some(range) = super::graph::pan_range((lo, hi), dv)
+            {
+                app.ui.timeline.graph_auto_zoom = false;
+                app.ui.timeline.graph_range = Some(range);
+            }
+        } else {
+            app.ui.timeline.scroll_y = (app.ui.timeline.scroll_y - delta.y).clamp(0.0, max_scroll);
+        }
         if app.ui.timeline.pps.is_some() {
             let start = app.ui.timeline.start;
             let last = (comp.duration.seconds() - (tm.t(graph_x1) - tm.start)).max(start).max(0.0);
@@ -6857,6 +7177,10 @@ fn effects_submenu(ui: &mut egui::Ui, layers: &[u64], item: &mut dyn FnMut(&mut 
     });
 }
 
+fn value_id(uid: u64, d: usize) -> egui::Id {
+    egui::Id::unique(("v", uid, d))
+}
+
 fn fmt_num(v: f64, d: usize) -> String {
     format!("{v:.d$}")
 }
@@ -6872,6 +7196,9 @@ struct ValueEdit<'a> {
     merge: String,
     scrub: bool,
     proportional: bool,
+    /// Whether the value shown is driven by an expression: the property's own, or the Global
+    /// Light value a linked Angle shows.
+    expression: bool,
     /// The composition time of the value shown.
     time: Tick,
 }
@@ -6886,7 +7213,7 @@ impl<'a> ValueEdit<'a> {
         // Proportional Scrubbing (After Effects 26.2): Ctrl+Alt (Cmd+Opt) spreads the change over the
         // selected layers by selection order, the first unchanged and the last by all of it.
         let proportional = scrub && ui.input(|i| widgets::proportional_scrub(i.modifiers));
-        Self { p, layer, prop, at, uid, merge: format!("scrub-{uid}"), scrub, proportional, time }
+        Self { p, layer, prop, at, uid, merge: format!("scrub-{uid}"), scrub, proportional, expression: prop.has_expression(), time }
     }
 
     /// Queues the `prop.set` of one edit; consecutive edits of the property (a scrub) are one undo step.
@@ -6903,7 +7230,7 @@ impl<'a> ValueEdit<'a> {
     fn push(&self, actions: &mut Vec<(String, serde_json::Value)>, v: serde_json::Value, merge: Option<&str>) {
         actions.push((
             "prop.set".into(),
-            json!({"layer": self.layer.id.0, "prop": self.uid, "value": v, "merge": merge, "selected": true, "offset": self.scrub, "proportional": self.proportional}),
+            json!({"layer": self.layer.id.0, "prop": self.uid, "value": v, "merge": merge, "selected": true, "offset": self.scrub, "editAllSelected": self.scrub, "proportional": self.proportional}),
         ))
     }
 }
@@ -6988,9 +7315,7 @@ fn value_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>,
         Value::Enum(_) => enum_editor(app, ui, ve, actions, value),
         Value::Layer(_) => layer_editor(app, ui, ve, actions, value),
         Value::Gradient(_) => gradient_editor(app, ui, ve, actions),
-        Value::Path(_) => {
-            ve.p.text(pos2(ve.at.x, ve.at.y), Align2::LEFT_CENTER, crate::i18n::tr("Shape…"), Tokens::ui(12.0), app.tokens.hot_text);
-        }
+        Value::Path(_) => mask_shape_link(app, ui, ve, actions),
         Value::Text(_) => {}
         Value::Str(s) => {
             ve.p.text(pos2(ve.at.x, ve.at.y), Align2::LEFT_CENTER, s.chars().take(30).collect::<String>(), Tokens::ui(12.0), app.tokens.text_dim);
@@ -7003,16 +7328,16 @@ fn value_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>,
 fn scalar_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>, actions: &mut Vec<(String, serde_json::Value)>, value: &Value) {
     let Value::Scalar(v) = value else { return };
     let (layer, prop, at, uid) = (ve.layer, ve.prop, ve.at, ve.uid);
-    // The values themselves: red while an expression drives the property (#1306).
-    let vt = app.tokens.for_value(prop.has_expression());
     let (x, y) = (at.x, at.y - 9.0);
+    // The values themselves: red while an expression drives the property (#1306).
+    let vt = app.tokens.for_value(ve.expression);
     let (min, max, dec, speed) = match &prop.ui {
         ParamUi::Slider { min, max, decimals, .. } => (*min, *max, *decimals as usize, widgets::slider_scrub_speed(&prop.ui)),
         ParamUi::Percent => (-1e6, 1e6, 1, 0.5),
         _ => (-1e9, 1e9, 1, 1.0),
     };
     if matches!(prop.ui, ParamUi::Angle) {
-        let (rr, dr, nv, step) = super::fx_widgets::angle_field_step(ui, pos2(x, y), egui::Id::unique(("v", uid, 0)), *v, 1, &vt);
+        let (rr, dr, nv, step) = super::fx_widgets::angle_field_step(ui, pos2(x, y), value_id(uid, 0), *v, 1, &vt);
         app.auto.add(&format!("timeline.prop.{uid}.value"), dr, &prop.name);
         app.auto.add(&format!("timeline.prop.{uid}.revolutions"), rr, &prop.name);
         if let Some(nv) = nv {
@@ -7024,7 +7349,7 @@ fn scalar_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>
         let (r, nv, _, step) = widgets::hot_number_step_at(
             ui,
             pos2(x, y),
-            egui::Id::unique(("v", uid, 0)),
+            value_id(uid, 0),
             *v,
             &widgets::HotSpec { speed, range: (min, max), decimals: dec.max(1), suffix },
             &vt,
@@ -7066,7 +7391,7 @@ fn vector_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>
         let (r, nv, _, step) = widgets::hot_number_step_at(
             ui,
             pos2(x, y),
-            egui::Id::unique(("v", uid, d)),
+            value_id(uid, d),
             c[d],
             &widgets::HotSpec { speed: if pct { 0.5 } else { 1.0 }, range, decimals: 1, suffix },
             &vt,
@@ -7225,6 +7550,22 @@ fn layer_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>,
         ve.set_step(actions, chosen.map(|id| json!(id)).unwrap_or(serde_json::Value::Null));
     }
     app.auto.add(&format!("timeline.prop.{uid}.value"), r, &prop.name);
+}
+
+fn mask_shape_link(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>, actions: &mut Vec<(String, serde_json::Value)>) {
+    let (layer, prop, uid) = (ve.layer, ve.prop, ve.uid);
+    let r = ve.p.text(pos2(ve.at.x, ve.at.y), Align2::LEFT_CENTER, crate::i18n::tr("Shape…"), Tokens::ui(12.0), app.tokens.hot_text);
+    let Some(mask) = layer.masks().and_then(|m| m.groups().find(|g| g.get("path").is_some_and(|pr| pr.uid == uid))).map(|g| g.uid) else { return };
+    let resp = ui.interact(r.expand(2.0), egui::Id::unique(("mask-shape", uid)), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::i18n::tr("Shape…")));
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    widgets::focus_outline(ui, &resp, &app.tokens);
+    app.auto.add(&format!("timeline.prop.{uid}.value"), r, &prop.name);
+    if resp.clicked() {
+        actions.push(("layer.mask.shape".into(), json!({"layer": layer.id.0, "mask": mask})));
+    }
 }
 
 /// Opens the Gradient Editor at the current time (#612).

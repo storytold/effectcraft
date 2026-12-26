@@ -721,6 +721,24 @@ fn mute_round_trips_and_survives_value_replacement() {
     assert_eq!(keys[0].value, Value::Scalar(2.0));
 }
 
+#[test]
+fn feather_after_insert_survives_extreme_segment_index() {
+    let mut p = ShapePath::polygon(&[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]], true);
+    let point = |segment| FeatherPoint { segment, t: 0.9, radius: 1.0, tension: 0.0 };
+    // A vertex inserted before the point moves it one segment on, stopping at usize::MAX.
+    for segment in [usize::MAX, usize::MAX - 1] {
+        p.feather = vec![point(segment)];
+        p.feather_after_insert(0, None);
+        assert_eq!(p.feather[0].segment, usize::MAX);
+        assert_eq!(p.feather[0].t, 0.9);
+    }
+    // Splitting the point's own segment at t = 0.5 moves a point at t = 0.9 into the second half.
+    p.feather = vec![point(usize::MAX - 1)];
+    p.feather_after_insert(usize::MAX, Some(0.5));
+    assert_eq!(p.feather[0].segment, usize::MAX);
+    assert!((p.feather[0].t - 0.8).abs() < 1e-12, "t = {}", p.feather[0].t);
+}
+
 /// The position segment 0 → 1 through the arc-length table, whatever shortcut `segment_value` takes.
 fn table_position(keys: &[Keyframe], x: f64) -> [f64; 3] {
     let (p0, p3) = (v3(&keys[0].value), v3(&keys[1].value));
@@ -934,4 +952,42 @@ fn text_and_layer_values_reject_tagged_values_of_another_kind() {
     assert_eq!(layer.coerce_json(&serde_json::json!(7)), Some(Value::Layer(Some(7))));
     assert_eq!(layer.coerce_json(&serde_json::json!(null)), Some(Value::Layer(None)));
     assert_eq!(layer.coerce_json(&serde_json::json!({"t": "Scalar", "v": 3})), None);
+}
+
+#[test]
+fn path_lerp_uses_destination_closure_at_endpoint() {
+    let points = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]];
+    let open = Value::Path(ShapePath::polygon(&points, false));
+    let closed = Value::Path(ShapePath::polygon(&points, true));
+
+    for (from, to, start_segments, end_segments) in [(&open, &closed, 2, 3), (&closed, &open, 3, 2)] {
+        let mid = from.lerp(to, 0.5);
+        assert_eq!(mid.as_path().unwrap().segment_count(), start_segments);
+        let end = from.lerp(to, 1.0);
+        assert_eq!(end.as_path().unwrap().segment_count(), end_segments);
+    }
+}
+
+#[test]
+fn path_discrete_parts_wait_for_the_destination_key_when_eased_progress_overshoots() {
+    let points = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]];
+    let open = Value::Path(ShapePath::polygon(&points, false));
+    let closed = Value::Path(ShapePath::polygon(&points, true));
+    let shorter = Value::Path(ShapePath::polygon(&points[..2], false));
+    for (from, to) in [(&open, &closed), (&closed, &open), (&open, &shorter)] {
+        let mut a = Keyframe::new(s(0.0), from.clone());
+        let mut b = Keyframe::new(s(1.0), to.clone());
+        a.out_interp = Interp::Bezier;
+        b.in_interp = Interp::Bezier;
+        a.out_ease = vec![Ease { speed: 8.0, influence: 0.5 }];
+        b.in_ease = vec![Ease { speed: 8.0, influence: 0.5 }];
+        // Eased progress is 1.28125 at 0.296875 s (above 1) and 0.5 at 0.5 s.
+        for time in [0.25, 0.296875, 0.4, 0.5] {
+            let value = evaluate(&[a.clone(), b.clone()], s(time), false).unwrap();
+            let (got, src) = (value.as_path().unwrap(), from.as_path().unwrap());
+            assert_eq!((got.closed, got.len()), (src.closed, src.len()), "{time}");
+        }
+    }
+    // Direct calls keep the endpoint behaviour.
+    assert_eq!(open.lerp(&closed, 1.0).as_path().unwrap().segment_count(), 3);
 }

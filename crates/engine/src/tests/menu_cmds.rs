@@ -2,7 +2,7 @@
 //! View menus), including undo.
 
 use effectcraft_keyframe::Value as KV;
-use effectcraft_project::{ItemKind, MatteKind, Sampling};
+use effectcraft_project::{ItemKind, LayerId, MatteKind, Sampling};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
@@ -31,6 +31,28 @@ fn frontend_events(s: &mut Session) -> Vec<(String, Value)> {
             _ => None,
         })
         .collect()
+}
+
+#[test]
+fn large_selection_keeps_order_and_uses_the_first_matching_lock() {
+    let mut s = comp_640x360();
+    let locked = LayerId(solid(&mut s, "#ff0000"));
+    let a = LayerId(solid(&mut s, "#00ff00"));
+    let b = LayerId(solid(&mut s, "#0000ff"));
+    let cid = s.active_comp_id().unwrap();
+    let c = std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap();
+    let duplicate = c.layer(locked).unwrap().clone();
+    c.layer_mut(locked).unwrap().switches.locked = true;
+    for _ in 0..32 {
+        c.layers.push(duplicate.clone());
+    }
+    let missing = LayerId(u64::MAX);
+    let fallback = [a, missing, locked, b, a].repeat(32);
+    let (_, ids) = crate::cmd::layers_or(&s, &json!({}), &fallback).unwrap();
+    assert_eq!(ids, [a, locked, b, a].repeat(32));
+    assert_eq!(crate::cmd::unlocked(&s, cid, ids, "test").unwrap(), [a, b, a].repeat(32));
+    assert!(crate::cmd::unlocked(&s, cid, vec![locked; 32], "test").is_err());
+    assert!(crate::cmd::layers_or(&s, &json!({"layers": [missing.0]}), &fallback).is_err());
 }
 
 #[test]
@@ -413,6 +435,363 @@ fn mask_menu_on_existing_masks() {
     assert_eq!(masks(&s).len(), 1);
 }
 
+fn mask_path(s: &Session, layer_id: u64, mask: u64) -> effectcraft_keyframe::ShapePath {
+    layer(s, layer_id).masks().unwrap().find_group(mask).unwrap().get("path").unwrap().value_at(Tick::ZERO).as_path().unwrap().clone()
+}
+
+fn mask_bounds(s: &mut Session, layer_id: u64, mask: u64) -> [f64; 4] {
+    let b = s.execute("layer.mask.bounds", json!({"layer": layer_id, "mask": mask})).unwrap();
+    ["left", "top", "right", "bottom"].map(|k| b[k].as_f64().unwrap())
+}
+
+#[test]
+fn mask_shape_keep_fits_a_custom_path_into_new_bounds() {
+    let mut s = comp_640x360();
+    let a = solid(&mut s, "#ff0000");
+    let vertices = [[20.0, 10.0], [90.0, 5.0], [150.0, 40.0], [110.0, 90.0], [30.0, 70.0]];
+    let r = s.execute("mask.new", json!({"layer": a, "vertices": vertices, "outTangents": [[20, -5], [0, 0], [0, 15], [-10, 5], [0, 0]], "closed": true}));
+    let m = r.unwrap()["mask"].as_u64().unwrap();
+    for t in [0.25, 0.75] {
+        s.execute("mask.featherPoint.add", json!({"layer": a, "mask": m, "segment": 1, "t": t, "radius": 6})).unwrap();
+    }
+    let before = mask_path(&s, a, m);
+    let want = [40.0, 25.0, 180.0, 95.0];
+    let undo = s.history.undo.len();
+    s.execute("layer.mask.shape", json!({"layer": a, "mask": m, "bounds": want, "shape": "keep"})).unwrap();
+    let got = mask_bounds(&mut s, a, m);
+    assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6 * 140.0), "the path fills the new box: {got:?}");
+    let after = mask_path(&s, a, m);
+    assert_eq!((after.vertices.len(), after.feather.len(), after.closed), (before.vertices.len(), before.feather.len(), before.closed));
+    for i in 0..before.vertices.len() {
+        for j in 0..before.vertices.len() {
+            for k in 0..2 {
+                assert_eq!(
+                    before.vertices[i][k] < before.vertices[j][k],
+                    after.vertices[i][k] < after.vertices[j][k],
+                    "points keep their order ({i}, {j}, axis {k})"
+                );
+            }
+        }
+    }
+    assert_eq!(s.history.undo.len(), undo + 1, "one undo step");
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(mask_path(&s, a, m), before);
+}
+
+#[test]
+fn mask_shape_refuses_a_vertex_count_change_on_a_keyed_path() {
+    let mut s = comp_640x360();
+    let a = solid(&mut s, "#ff0000");
+    let keyed = |s: &mut Session, vertices: Value| {
+        let m = s.execute("mask.new", json!({"layer": a, "vertices": vertices, "closed": true})).unwrap()["mask"].as_u64().unwrap();
+        let path = layer(s, a).masks().unwrap().find_group(m).unwrap().get("path").unwrap().uid;
+        s.execute("prop.addKey", json!({"layer": a, "prop": path, "time": 0.0})).unwrap();
+        s.execute("prop.addKey", json!({"layer": a, "prop": path, "time": 1.0})).unwrap();
+        m
+    };
+    let six = keyed(&mut s, json!([[10, 10], [50, 0], [90, 10], [90, 60], [50, 70], [10, 60]]));
+    let before = mask_path(&s, a, six);
+    let r = s.execute("layer.mask.shape", json!({"layer": a, "mask": six, "bounds": [0, 0, 100, 80], "shape": "ellipse"}));
+    assert!(r.is_err_and(|e| e.to_string().contains("keyed")), "a 4-point ellipse would break the keys");
+    assert_eq!(mask_path(&s, a, six), before);
+    let four = keyed(&mut s, json!([[10, 10], [90, 10], [90, 60], [10, 60]]));
+    s.execute("layer.mask.shape", json!({"layer": a, "mask": four, "bounds": [0, 0, 100, 80], "shape": "ellipse"})).unwrap();
+    let path = layer(&s, a).masks().unwrap().find_group(four).unwrap().get("path").unwrap().clone();
+    assert_eq!(path.keys.len(), 2, "the key at the current time changed, none was added");
+    assert_ne!(path.keys[0].value.as_path().unwrap().in_tangents[0], [0.0, 0.0], "an ellipse");
+    assert_eq!(path.keys[1].value.as_path().unwrap().in_tangents[0], [0.0, 0.0], "the other key keeps its shape");
+}
+
+#[test]
+fn mask_shape_with_a_mask_changes_only_that_mask() {
+    let mut s = comp_640x360();
+    let a = solid(&mut s, "#ff0000");
+    let one = s.execute("layer.addMask", json!({})).unwrap()["mask"].as_u64().unwrap();
+    let two = s.execute("layer.addMask", json!({"shape": "ellipse"})).unwrap()["mask"].as_u64().unwrap();
+    let other = mask_path(&s, a, one);
+    s.execute("layer.mask.shape", json!({"layer": a, "mask": two, "bounds": [5, 5, 60, 40], "shape": "rect"})).unwrap();
+    assert_eq!(mask_path(&s, a, one), other);
+    assert!(mask_bounds(&mut s, a, two).iter().zip([5.0, 5.0, 60.0, 40.0]).all(|(g, w)| (g - w).abs() < 1e-9));
+}
+
+#[test]
+fn mask_shape_deleted_target_cannot_fall_back_to_a_positional_match() {
+    let mut s = comp_640x360();
+    let cid = s.active_comp_id().unwrap();
+    let a = solid(&mut s, "#ff0000");
+    let add = |s: &mut Session| s.execute("layer.addMask", json!({"layer": a})).unwrap()["mask"].as_u64().unwrap();
+    let original = add(&mut s);
+    let handle = s.track_mask_target(cid, effectcraft_project::LayerId(a), original);
+    for _ in 0..original {
+        add(&mut s);
+    }
+    s.execute("mask.remove", json!({"layer": a, "mask": original})).unwrap();
+    let by_position = s.execute("layer.mask.bounds", json!({"layer": a, "mask": original})).unwrap();
+    assert_ne!(by_position["mask"], original);
+    assert!(!s.tracks_mask(&handle));
+}
+
+#[test]
+fn mask_shape_target_expires_when_undo_or_a_history_jump_reuses_a_mask_id() {
+    let mut s = comp_640x360();
+    let cid = s.active_comp_id().unwrap();
+    let a = solid(&mut s, "#ff0000");
+    let add = |s: &mut Session| s.execute("layer.addMask", json!({"layer": a})).unwrap()["mask"].as_u64().unwrap();
+    let original = add(&mut s);
+    let first = s.history_tree().into_iter().find(|n| n.current).unwrap().id;
+    let handle = s.track_mask_target(cid, effectcraft_project::LayerId(a), original);
+    s.execute("layer.mask.set", json!({"layer": a, "mask": original, "field": "opacity", "value": 40})).unwrap();
+    assert!(s.undo());
+    assert!(s.tracks_mask(&handle));
+    assert!(s.undo());
+    assert_eq!(add(&mut s), original);
+    assert!(!s.tracks_mask(&handle));
+    let second = s.track_mask_target(cid, effectcraft_project::LayerId(a), original);
+    assert!(s.goto_history(&first));
+    assert!(!s.tracks_mask(&second));
+}
+
+#[test]
+fn mask_shape_explicit_layer_takes_priority_over_another_layers_selected_mask() {
+    let mut s = comp_640x360();
+    let a = solid(&mut s, "#ff0000");
+    let ma = s.execute("layer.addMask", json!({"layer": a})).unwrap()["mask"].as_u64().unwrap();
+    let b = solid(&mut s, "#00ff00");
+    let mb = s.execute("layer.addMask", json!({"layer": b})).unwrap()["mask"].as_u64().unwrap();
+    let original = mask_path(&s, a, ma);
+    s.state.selected_props = vec![(effectcraft_project::LayerId(a), ma)];
+    let query = s.execute("layer.mask.bounds", json!({"layer": b})).unwrap();
+    assert_eq!(query["mask"], mb);
+    s.execute("layer.mask.shape", json!({"layers": [b], "bounds": [3, 4, 90, 80]})).unwrap();
+    assert_eq!(mask_path(&s, a, ma), original);
+    assert_eq!(mask_bounds(&mut s, b, mb), [3.0, 4.0, 90.0, 80.0]);
+}
+
+#[test]
+fn mask_shape_moving_a_keyed_rectangle_preserves_corresponding_corners() {
+    let mut s = comp_640x360();
+    let a = solid(&mut s, "#ff0000");
+    let m = s.execute("layer.addMask", json!({"layer": a, "rect": [100, 100, 100, 100]})).unwrap()["mask"].as_u64().unwrap();
+    let path = layer(&s, a).masks().unwrap().find_group(m).unwrap().get("path").unwrap().uid;
+    s.execute("prop.addKey", json!({"layer": a, "prop": path, "time": 0})).unwrap();
+    s.set_time(Tick::from_seconds_f64(1.0));
+    s.execute("layer.mask.shape", json!({"layer": a, "mask": m, "shape": "rect", "bounds": [0, 0, 100, 100]})).unwrap();
+    s.set_time(Tick::from_seconds_f64(0.5));
+    assert_eq!(mask_bounds(&mut s, a, m), [50.0, 50.0, 150.0, 150.0]);
+}
+
+#[test]
+fn mask_set_keys_the_target_compositions_playhead() {
+    let mut s = comp_640x360();
+    let cid = s.active_comp_id().unwrap();
+    let a = solid(&mut s, "#ff0000");
+    let m = s.execute("layer.addMask", json!({"layer": a})).unwrap()["mask"].as_u64().unwrap();
+    let opacity = layer(&s, a).masks().unwrap().find_group(m).unwrap().get("opacity").unwrap().uid;
+    s.execute("prop.addKey", json!({"layer": a, "prop": opacity, "time": 0})).unwrap();
+    let target_time = Tick::from_seconds_f64(1.0);
+    s.set_time(target_time);
+    s.execute("comp.new", json!({"name": "Other", "duration": 5})).unwrap();
+    s.set_time(Tick::ZERO);
+    s.execute("layer.mask.set", json!({"comp": cid.0, "layer": a, "mask": m, "field": "opacity", "value": 40})).unwrap();
+    let target = s.project.comp(cid).unwrap().layer(effectcraft_project::LayerId(a)).unwrap();
+    let pr = target.props.find(opacity).unwrap();
+    assert_eq!(pr.value_at(Tick::ZERO).as_f64(), 100.0);
+    assert_eq!(pr.value_at(target_time).as_f64(), 40.0);
+}
+
+#[test]
+fn mask_shape_preview_renders_the_edit_without_changing_the_saved_project() {
+    let mut s = comp_640x360();
+    let cid = s.active_comp_id().unwrap();
+    let a = solid(&mut s, "#ff0000");
+    let mask = s.execute("layer.addMask", json!({"layer": a})).unwrap()["mask"].as_u64().unwrap();
+    let params = json!({"layer": a, "mask": mask, "shape": "keep", "bounds": [0, 0, 40, 40]});
+    let undo = s.history.undo.len();
+    let before = s.project.clone();
+    let draft = crate::commands::mask_shape_preview(&s, &params).unwrap();
+    let render = |p: &effectcraft_project::Project| effectcraft_render::Renderer::new(p, s.footage.as_ref(), Default::default()).comp_frame(cid, Tick::ZERO);
+    assert!(render(&draft).get(320, 180)[3] < 0.1);
+    assert!(render(&s.project).get(320, 180)[3] > 0.9);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.project));
+    assert_eq!(s.history.undo.len(), undo);
+    s.execute("layer.mask.shape", params).unwrap();
+    assert!(s.project.same_content(&draft));
+    assert_eq!(s.history.undo.len(), undo + 1);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(s.project.same_content(&before));
+}
+
+#[test]
+fn mask_shape_refuses_a_missing_mask_before_preview_or_commit() {
+    let mut s = comp_640x360();
+    let a = solid(&mut s, "#ff0000");
+    s.execute("layer.addMask", json!({})).unwrap();
+    let p = json!({"layer": a, "mask": "Removed mask", "bounds": [0, 0, 50, 50]});
+    let undo = s.history.undo.len();
+    let check = crate::commands::mask_shape_check(&s, &p).unwrap_err();
+    let apply = s.execute("layer.mask.shape", p).unwrap_err();
+    assert_eq!(check.to_string(), apply.to_string());
+    assert_eq!(s.history.undo.len(), undo);
+}
+
+#[test]
+fn mask_shape_uses_the_target_compositions_playhead_for_bounds_validation_and_edits() {
+    let mut s = comp_640x360();
+    let cid = s.active_comp_id().unwrap();
+    let a = solid(&mut s, "#ff0000");
+    let m = s.execute("mask.new", json!({"layer": a, "vertices": [[0, 5], [20, 5], [40, 5], [60, 5]], "closed": true})).unwrap()["mask"].as_u64().unwrap();
+    let path = layer(&s, a).masks().unwrap().find_group(m).unwrap().get("path").unwrap().uid;
+    for time in [0, 1] {
+        s.execute("prop.addKey", json!({"layer": a, "prop": path, "time": time})).unwrap();
+    }
+    let first = mask_path(&s, a, m);
+    s.set_time(Tick::from_seconds_f64(1.0));
+    s.execute("layer.mask.shape", json!({"layer": a, "mask": m, "bounds": [10, 20, 60, 80]})).unwrap();
+    s.execute("comp.new", json!({"name": "Other", "duration": 5})).unwrap();
+    s.set_time(Tick::ZERO);
+    assert_ne!(s.active_comp_id(), Some(cid));
+    let mut p = json!({"comp": cid.0, "layer": a, "mask": m});
+    let b = s.execute("layer.mask.bounds", p.clone()).unwrap();
+    assert_eq!(b["top"].as_f64(), Some(20.0));
+    p["shape"] = json!("keep");
+    p["bounds"] = json!([0, 5, 80, 5]);
+    assert!(crate::commands::mask_shape_check(&s, &p).is_err());
+    p["bounds"] = json!([0, 30, 80, 90]);
+    s.execute("layer.mask.shape", p).unwrap();
+    s.execute("comp.open", json!({"comp": cid.0})).unwrap();
+    assert_eq!(mask_path(&s, a, m), first);
+    assert_eq!(mask_bounds(&mut s, a, m), [0.0, 30.0, 80.0, 90.0]);
+}
+
+#[test]
+fn mask_shape_names_what_is_wrong_with_the_box() {
+    let mut s = comp_640x360();
+    let a = solid(&mut s, "#ff0000");
+    let m = s.execute("layer.addMask", json!({})).unwrap()["mask"].as_u64().unwrap();
+    let err = |s: &mut Session, p: Value| s.execute("layer.mask.shape", p).unwrap_err().to_string();
+    assert!(err(&mut s, json!({"layer": a, "mask": m, "bounds": [50, 0, 40, 30]})).contains("Right"));
+    assert!(err(&mut s, json!({"layer": a, "mask": m, "bounds": [0, 50, 40, 30]})).contains("Bottom"));
+    assert!(err(&mut s, json!({"layer": a, "mask": m, "bounds": [0, 0, 40, 30], "rect": [0, 0, 40, 30]})).contains("not both"));
+    s.execute("layer.mask.shape", json!({"layer": a, "mask": m, "rect": [10, 20, 30, 40]})).unwrap();
+    assert!(mask_bounds(&mut s, a, m).iter().zip([10.0, 20.0, 40.0, 60.0]).all(|(g, w)| (g - w).abs() < 1e-9), "`rect` still takes a width and height");
+}
+
+#[test]
+fn mask_shape_refuses_a_malformed_box_or_shape_before_editing() {
+    let mut s = comp_640x360();
+    let a = solid(&mut s, "#ff0000");
+    let m = s.execute("layer.addMask", json!({})).unwrap()["mask"].as_u64().unwrap();
+    let before = mask_path(&s, a, m);
+    let err = |s: &mut Session, p: Value| s.execute("layer.mask.shape", p).unwrap_err().to_string();
+    assert!(
+        err(&mut s, json!({"layer": a, "mask": m, "bounds": [0, 0, 40], "rect": [10, 20, 30, 40]})).contains("bounds"),
+        "a wrong-length `bounds` is not ignored"
+    );
+    assert!(err(&mut s, json!({"layer": a, "mask": m, "bounds": "0,0,40,30"})).contains("bounds"), "a `bounds` that is not a list");
+    assert!(err(&mut s, json!({"layer": a, "mask": m, "rect": [0, 0, 40, 30], "shape": 3})).contains("shape"), "a `shape` that is not text");
+    assert!(err(&mut s, json!({"layer": a, "mask": m, "rect": [0, 0, 40, 30], "shape": ["rect"]})).contains("shape"), "a `shape` that is a list");
+    assert_eq!(mask_path(&s, a, m), before, "nothing changes when the request is refused");
+}
+
+#[test]
+fn mask_shape_names_a_rect_whose_far_edge_overflows_as_too_large() {
+    let mut s = comp_640x360();
+    let a = solid(&mut s, "#ff0000");
+    let m = s.execute("layer.addMask", json!({})).unwrap()["mask"].as_u64().unwrap();
+    let e = s.execute("layer.mask.shape", json!({"layer": a, "mask": m, "rect": [1e308, 0, 1e308, 1]})).unwrap_err().to_string();
+    assert!(!e.contains("four numbers"), "the four numbers are finite; only their sum overflows: {e}");
+    assert!(e.contains("too large"), "{e}");
+}
+
+#[test]
+fn mask_shape_keep_refuses_a_source_whose_width_overflows() {
+    let mut s = comp_640x360();
+    let a = solid(&mut s, "#ff0000");
+    let m = s.execute("mask.new", json!({"layer": a, "vertices": [[-1e308, 0], [1e308, 50]], "closed": false})).unwrap()["mask"].as_u64().unwrap();
+    let before = mask_path(&s, a, m);
+    let r = s.execute("layer.mask.shape", json!({"layer": a, "mask": m, "bounds": [0, 0, 100, 50], "shape": "keep"}));
+    assert!(r.is_err(), "the source is too wide to scale without losing its shape");
+    assert_eq!(mask_path(&s, a, m), before);
+}
+
+#[test]
+fn a_single_vertex_mask_has_its_point_as_its_box_and_keep_places_the_point() {
+    let mut s = comp_640x360();
+    let a = solid(&mut s, "#ff0000");
+    let m = s.execute("mask.new", json!({"layer": a, "vertices": [[30, 40]], "closed": false})).unwrap()["mask"].as_u64().unwrap();
+    assert_eq!(mask_bounds(&mut s, a, m), [30.0, 40.0, 30.0, 40.0], "its box is the point, not the origin");
+    let want = [100.0, 100.0, 200.0, 160.0];
+    s.execute("layer.mask.shape", json!({"layer": a, "mask": m, "bounds": want, "shape": "keep"})).unwrap();
+    let [x, y] = mask_path(&s, a, m).vertices[0];
+    let inside = x >= want[0] && x <= want[2] && y >= want[1] && y <= want[3];
+    assert!(inside, "the point lands inside the box: {x}, {y}");
+    let centre = [(want[0] + want[2]) / 2.0, (want[1] + want[3]) / 2.0];
+    assert!((x - centre[0]).abs() < 1e-9 && (y - centre[1]).abs() < 1e-9, "at the box centre, not shifted by it: {x}, {y}");
+}
+
+#[test]
+fn mask_shape_keep_moves_a_flat_mask_along_its_long_axis() {
+    let mut s = comp_640x360();
+    let a = solid(&mut s, "#ff0000");
+    let new_mask = |s: &mut Session, v: Value| s.execute("mask.new", json!({"layer": a, "vertices": v, "closed": false})).unwrap()["mask"].as_u64().unwrap();
+    let shape = |s: &mut Session, m: u64, b: [f64; 4], shape: &str| s.execute("layer.mask.shape", json!({"layer": a, "mask": m, "bounds": b, "shape": shape}));
+    let flat_x = new_mask(&mut s, json!([[40, 100], [200, 100]]));
+    shape(&mut s, flat_x, [20.0, 100.0, 260.0, 100.0], "keep").unwrap();
+    assert_eq!(mask_path(&s, a, flat_x).vertices, vec![[20.0, 100.0], [260.0, 100.0]], "a horizontal mask keeps Top equal to Bottom");
+    let flat_y = new_mask(&mut s, json!([[100, 40], [100, 200]]));
+    shape(&mut s, flat_y, [100.0, 10.0, 100.0, 300.0], "keep").unwrap();
+    assert_eq!(mask_path(&s, a, flat_y).vertices, vec![[100.0, 10.0], [100.0, 300.0]], "a vertical mask keeps Left equal to Right");
+    let before = mask_path(&s, a, flat_x);
+    assert!(shape(&mut s, flat_x, [50.0, 100.0, 50.0, 100.0], "keep").unwrap_err().to_string().contains("Right"), "its long axis still needs a length");
+    for kind in ["rect", "ellipse"] {
+        assert!(shape(&mut s, flat_x, [20.0, 100.0, 260.0, 100.0], kind).unwrap_err().to_string().contains("Bottom"), "{kind} needs a height");
+    }
+    assert_eq!(mask_path(&s, a, flat_x), before);
+}
+
+#[test]
+fn mask_shape_refuses_a_locked_layer_or_mask() {
+    let mut s = comp_640x360();
+    let a = solid(&mut s, "#ff0000");
+    let m = s.execute("layer.addMask", json!({})).unwrap()["mask"].as_u64().unwrap();
+    let before = mask_path(&s, a, m);
+    let reshape = |s: &mut Session| s.execute("layer.mask.shape", json!({"layer": a, "mask": m, "bounds": [10, 20, 30, 40], "shape": "keep"}));
+    s.execute("layer.setSwitch", json!({"layers": [a], "switch": "locked", "value": true})).unwrap();
+    assert!(reshape(&mut s).unwrap_err().to_string().contains("locked"), "a locked layer");
+    s.execute("layer.setSwitch", json!({"layers": [a], "switch": "locked", "value": false})).unwrap();
+    s.execute("layer.mask.lock", json!({"layer": a, "mask": m, "value": true})).unwrap();
+    assert!(reshape(&mut s).unwrap_err().to_string().contains("locked"), "a locked mask");
+    assert_eq!(mask_path(&s, a, m), before);
+    s.execute("layer.mask.lock", json!({"layer": a, "mask": m, "value": false})).unwrap();
+    reshape(&mut s).unwrap();
+}
+
+#[test]
+fn mask_shape_takes_bounds_or_rect_through_checked_params() {
+    let mut s = comp_640x360();
+    let a = solid(&mut s, "#ff0000");
+    let m = s.execute("layer.addMask", json!({})).unwrap()["mask"].as_u64().unwrap();
+    s.execute_checked("layer.mask.shape", json!({"layer": a, "mask": m, "rect": [10, 20, 30, 40]})).unwrap();
+    s.execute_checked("layer.mask.shape", json!({"layer": a, "mask": m, "bounds": [10, 20, 30, 40], "shape": "keep"})).unwrap();
+    assert!(s.execute_checked("layer.mask.shape", json!({"layer": a, "mask": m, "box": [10, 20, 30, 40]})).is_err(), "an unknown key is still refused");
+    let b = s.execute_checked("layer.mask.bounds", json!({"layer": a, "mask": m})).unwrap();
+    assert_eq!(b["comp"].as_u64(), s.active_comp_id().map(|c| c.0), "the query names the comp it read");
+}
+
+#[test]
+fn mask_shape_refuses_a_box_beyond_the_range_of_numbers() {
+    let mut s = comp_640x360();
+    let a = solid(&mut s, "#ff0000");
+    let m = s.execute("layer.addMask", json!({})).unwrap()["mask"].as_u64().unwrap();
+    let before = mask_path(&s, a, m);
+    let undo = s.history.undo.len();
+    for shape in ["keep", "rect", "ellipse"] {
+        let e = s.execute("layer.mask.shape", json!({"layer": a, "mask": m, "bounds": [-1e308, -1e308, 1e308, 1e308], "shape": shape}));
+        assert!(e.unwrap_err().to_string().contains("too large"), "{shape}");
+    }
+    assert_eq!((mask_path(&s, a, m), s.history.undo.len()), (before, undo), "nothing changed");
+}
+
 #[test]
 fn layer_markers_lock_and_delete() {
     let mut s = comp_640x360();
@@ -433,6 +812,27 @@ fn layer_markers_lock_and_delete() {
 }
 
 #[test]
+fn show_and_unlock_all_share_unchanged_layers_with_undo() {
+    let mut s = comp_640x360();
+    let unchanged = LayerId(solid(&mut s, "#ff0000"));
+    let changed = solid(&mut s, "#00ff00");
+    s.execute("layer.setSwitch", json!({"layers": [changed], "switch": "video", "value": false})).unwrap();
+    s.execute("layer.setSwitch", json!({"layers": [changed], "switch": "locked", "value": true})).unwrap();
+    let before = s.active_comp_arc().unwrap();
+    for command in ["layer.showAllVideo", "layer.unlockAll"] {
+        s.execute(command, json!({})).unwrap();
+        assert!(std::ptr::eq(before.layer(unchanged).unwrap(), s.active_comp().unwrap().layer(unchanged).unwrap()));
+        s.execute(command, json!({})).unwrap();
+    }
+    assert!(layer(&s, changed).switches.video);
+    assert!(!layer(&s, changed).switches.locked);
+    assert!(s.undo());
+    assert!(layer(&s, changed).switches.locked);
+    assert!(s.undo());
+    assert!(!layer(&s, changed).switches.video);
+}
+
+#[test]
 fn track_matte_menu() {
     let mut s = comp_640x360();
     let below = solid(&mut s, "#ff0000");
@@ -441,6 +841,8 @@ fn track_matte_menu() {
     s.execute("layer.trackMatte", json!({"op": "luma"})).unwrap();
     let m = layer(&s, below).track_matte.unwrap();
     assert_eq!((m.layer.0, m.kind), (top, MatteKind::Luma));
+    assert!(!layer(&s, top).switches.video);
+    s.execute("layer.showAllVideo", json!({})).unwrap();
     assert!(!layer(&s, top).switches.video);
     s.execute("layer.trackMatte", json!({"op": "none"})).unwrap();
     assert!(layer(&s, below).track_matte.is_none());
@@ -574,6 +976,74 @@ fn lift_and_extract_work_area() {
     let mut spans: Vec<(f64, f64)> = c.layers.iter().map(|l| (l.in_point.seconds(), l.out_point.seconds())).collect();
     spans.sort_by(|x, y| x.0.total_cmp(&y.0));
     assert!((spans[1].0 - 2.0).abs() < 1e-6 && (spans[1].1 - 8.0).abs() < 1e-6, "{spans:?}");
+}
+
+#[test]
+fn work_area_cut_unparents_both_halves_in_place() {
+    for cmd in ["edit.liftWorkArea", "edit.extractWorkArea"] {
+        let mut s = comp_640x360();
+        let child = solid(&mut s, "#ff0000");
+        let parent = solid(&mut s, "#ffffff");
+        let position = "transform/position";
+        s.execute("prop.set", json!({"layer": child, "path": position, "value": [105, 40]})).unwrap();
+        s.execute("layer.setParent", json!({"layers": [child], "parent": parent})).unwrap();
+        s.execute("layer.setTrackMatte", json!({"layer": child, "matte": parent, "kind": "alpha"})).unwrap();
+        s.execute("layer.timing", json!({"layers": [parent], "in": 2, "out": 4})).unwrap();
+        s.execute("comp.workArea", json!({"start": 2, "end": 4})).unwrap();
+        s.execute("layer.select", json!({"layers": [child, parent]})).unwrap();
+        // Parenting preserved the original world position but changed the local coordinates.
+        assert_ne!(layer(&s, child).props.prop(position).unwrap().value.as_vec2(), [105.0, 40.0]);
+        s.execute(cmd, json!({})).unwrap();
+        let comp = s.active_comp().unwrap();
+        assert!(comp.layer(LayerId(parent)).is_none());
+        assert_eq!(comp.layers.len(), 2);
+        for half in &comp.layers {
+            assert!(half.parent.is_none());
+            assert!(half.track_matte.is_none());
+            assert_eq!(half.props.prop(position).unwrap().value.as_vec2(), [105.0, 40.0]);
+        }
+        assert_eq!(s.state.selected_layers, [LayerId(child)]);
+        s.undo();
+        assert!(s.active_comp().unwrap().layer(LayerId(parent)).is_some());
+        assert_eq!(layer(&s, child).parent, Some(LayerId(parent)));
+        assert_eq!(layer(&s, child).track_matte.unwrap().layer, LayerId(parent));
+    }
+}
+
+#[test]
+fn work_area_cut_clears_unselected_light_source_and_keys() {
+    for cmd in ["edit.liftWorkArea", "edit.extractWorkArea"] {
+        let mut s = comp_640x360();
+        let sky = solid(&mut s, "#ffffff");
+        let env = s.execute("layer.newLight", json!({"kind": "Environment"})).unwrap()["layer"].as_u64().unwrap();
+        let path = "lightOptions/source";
+        s.execute("prop.set", json!({"layer": env, "path": path, "value": sky})).unwrap();
+        s.execute("prop.addKey", json!({"layer": env, "path": path, "time": 1})).unwrap();
+        s.execute("layer.timing", json!({"layers": [sky], "in": 2, "out": 4})).unwrap();
+        s.execute("comp.workArea", json!({"start": 2, "end": 4})).unwrap();
+        s.execute("prop.addKey", json!({"layer": sky, "path": "transform/opacity", "time": 3})).unwrap();
+        s.state.selected_props.clear();
+        s.state.selected_keys.clear();
+        for (id, property) in [(sky, "transform/opacity"), (env, path)] {
+            let l = layer(&s, id);
+            let prop = l.props.prop(property).unwrap();
+            s.state.selected_props.push((l.id, prop.uid));
+            s.state.selected_keys.push(crate::KeyRef { layer: l.id, prop: prop.uid, time: prop.keys[0].time });
+        }
+        s.execute(cmd, json!({"layers": [sky]})).unwrap();
+        let light = layer(&s, env);
+        let source = light.props.prop(path).unwrap();
+        assert_eq!(s.state.selected_props, [(light.id, source.uid)]);
+        assert_eq!(s.state.selected_keys.len(), 1);
+        assert_eq!(s.state.selected_keys[0].layer, light.id);
+        assert_eq!(source.value, KV::Layer(None));
+        assert_eq!(source.keys[0].value, KV::Layer(None));
+        s.undo();
+        let light = layer(&s, env);
+        let source = light.props.prop(path).unwrap();
+        assert_eq!(source.value, KV::Layer(Some(sky)));
+        assert_eq!(source.keys[0].value, KV::Layer(Some(sky)));
+    }
 }
 
 /// A project saved with an inverted work area (by an older build) is edited without a panic:
@@ -1498,6 +1968,36 @@ fn select_equal_previous_and_following_keyframes() {
     pick(&mut s, 1.0);
     s.execute("keys.selectFollowing", json!({})).unwrap();
     assert_eq!(times(&s), vec![1.0, 2.0, 3.0]);
+}
+
+#[test]
+fn related_keys_keep_the_original_picks_and_append_each_property_time_once() {
+    use effectcraft_keyframe::{Ease, Keyframe};
+
+    let mut s = comp_640x360();
+    let layer = LayerId(solid(&mut s, "#ff0000"));
+    let cid = s.state.active_comp.unwrap();
+    let props = &mut std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().layer_mut(layer).unwrap().props;
+    let mut uids = ["transform/opacity", "transform/rotation"].map(|path| {
+        let pr = props.prop_mut(path).unwrap();
+        pr.keys = [1, 1, 2, 3].map(|t| Keyframe::new(Tick(t), KV::Scalar(20.0))).to_vec();
+        pr.keys[2].out_ease.push(Ease::EASY);
+        pr.uid
+    });
+    uids.sort();
+    let [a, b] = uids;
+    let key = |prop, t| crate::KeyRef { layer, prop, time: Tick(t) };
+    // A stale pick must not set the boundary for Previous.
+    let picked = [key(b, 2), key(a, 2), key(a, 0), key(b, 2)];
+    for (command, extra) in [
+        ("keys.selectPrevious", vec![key(a, 1), key(b, 1)]),
+        ("keys.selectFollowing", vec![key(a, 3), key(b, 3)]),
+        ("keys.selectEqual", vec![key(a, 1), key(a, 3), key(b, 1), key(b, 3)]),
+    ] {
+        s.state.selected_keys = picked.to_vec();
+        s.execute(command, json!({})).unwrap();
+        assert_eq!(s.state.selected_keys, [picked.as_slice(), &extra].concat(), "{command}");
+    }
 }
 
 #[test]

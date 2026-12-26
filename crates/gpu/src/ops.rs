@@ -2,7 +2,7 @@
 //! `effectcraft-render` and returns a new image (GPU images are immutable).
 
 use effectcraft_color::{BlendMode, Conversion};
-use effectcraft_geom::{Mat3, Rect, vec2};
+use effectcraft_geom::{Mat3, Rect};
 use effectcraft_project::MatteKind;
 use effectcraft_raster::Sampling;
 
@@ -48,31 +48,56 @@ pub fn warp(e: &mut Enc, dst: &GpuImage, src: &GpuImage, m: &Mat3, opts: WarpOpt
 /// [`warp`], clamping and quantising the result to `levels` (8/16 bpc: the comp after a layer,
 /// in the same pass).
 pub fn warp_q(e: &mut Enc, dst: &GpuImage, src: &GpuImage, m: &Mat3, opts: WarpOptions, accumulate: Option<f32>, levels: Option<f32>) -> GpuImage {
+    // A stencil that lands on no pixel (empty source, singular transform, footprint off the
+    // canvas) covers nothing, so nothing below it shows through: clear, as the CPU warp does.
+    let stencil_miss = accumulate.is_none() && opts.opacity > 0.0 && matches!(opts.mode, BlendMode::StencilAlpha | BlendMode::StencilLuma);
+    warp_into(e, dst, (src, &mut Vec::new()), m, opts, accumulate, levels)
+        .unwrap_or_else(|| if stencil_miss { e.zeros(dst.width, dst.height) } else { dst.clone() })
+}
+
+/// Accumulate a shutter's transforms, each times `weight`. `reduced` holds the reduced images of
+/// `src`, shared only within one placement.
+pub(crate) fn accumulate_warps(
+    e: &mut Enc,
+    mut acc: GpuImage,
+    (src, reduced): (&GpuImage, &mut Vec<GpuImage>),
+    matrices: &[Mat3],
+    sampling: Sampling,
+    weight: f32,
+) -> GpuImage {
+    for m in matrices {
+        let opts = WarpOptions { sampling, mode: BlendMode::Normal, opacity: 1.0, seed: 0 };
+        if let Some(next) = warp_into(e, &acc, (src, &mut *reduced), m, opts, Some(weight), None) {
+            acc = next;
+        }
+    }
+    acc
+}
+
+fn warp_into(
+    e: &mut Enc,
+    dst: &GpuImage,
+    (src, reduced): (&GpuImage, &mut Vec<GpuImage>),
+    m: &Mat3,
+    opts: WarpOptions,
+    accumulate: Option<f32>,
+    levels: Option<f32>,
+) -> Option<GpuImage> {
     let WarpOptions { sampling, mode, opacity, seed } = opts;
     if src.width == 0 || src.height == 0 || opacity <= 0.0 {
-        return dst.clone();
+        return None;
     }
-    let Some(inv0) = m.inverse() else { return dst.clone() };
-    // Minification: pick a pre-filtered level so sampling doesn't alias.
-    let scale = m.mean_scale();
-    let mut img = src.clone();
-    let mut inv = inv0;
-    if scale < 0.5 && m.is_affine() {
-        let mut s = scale * 2.0;
-        let mut f = 0.5;
-        img = half(e, src);
-        while s < 0.5 && img.width > 1 && img.height > 1 {
-            img = half(e, &img);
-            f *= 0.5;
-            s *= 2.0;
-        }
-        inv = Mat3::scale(vec2(f, f)) * inv;
-    }
+    let mut inv = m.inverse()?;
     let bounds = m.map_rect(&Rect::from_size(src.width as f64, src.height as f64)).inflate(1.0).round_out();
     let area = bounds.intersect(&Rect::from_size(dst.width as f64, dst.height as f64));
     if area.is_empty() {
-        return dst.clone();
+        return None;
     }
+    let depth = effectcraft_raster::warp::warp_level(m, &mut inv, src.width, src.height);
+    while reduced.len() < depth {
+        reduced.push(half(e, reduced.last().unwrap_or(src)));
+    }
+    let img = if depth == 0 { src } else { &reduced[depth - 1] };
     let (x0, x1) = (area.x0.max(0.0) as u32, area.x1.min(dst.width as f64) as u32);
     let (y0, y1) = (area.y0.max(0.0) as u32, area.y1.min(dst.height as f64) as u32);
     let mut p = Params::default();
@@ -86,9 +111,9 @@ pub fn warp_q(e: &mut Enc, dst: &GpuImage, src: &GpuImage, m: &Mat3, opts: WarpO
     p.f[3] = [opacity, accumulate.unwrap_or(1.0), levels.unwrap_or(0.0), levels.map_or(0.0, |v| 1.0 / v)];
     p.f[4] = [x0 as f32, y0 as f32, x1 as f32, y1 as f32];
     let mut out = e.scratch(dst.width, dst.height);
-    e.pixels("warp_blend", &p, &img, Some(dst), &out, None);
+    e.pixels("warp_blend", &p, img, Some(dst), &out, None);
     out.levels = levels;
-    out
+    Some(out)
 }
 
 /// [`effectcraft_raster::accumulate_smear`]: `dst` plus `src` spread along the move `step`, in at
@@ -158,6 +183,17 @@ pub fn knockout(e: &mut Enc, canvas: &GpuImage, shape: &GpuImage) -> GpuImage {
     out
 }
 
+/// `styles::blend_beside_body`: the placed body and outside-Stroke ring shares, each blended
+/// against `backdrop` in its own mode and combined where they share a pixel.
+pub fn blend_beside(e: &mut Enc, backdrop: &GpuImage, body: &GpuImage, ring: &GpuImage, body_mode: BlendMode, ring_mode: BlendMode, seed: u32) -> GpuImage {
+    let (rows, stride) = e.image_rows(backdrop);
+    let mut p = Params::default();
+    p.u[0] = [mode_id(body_mode), mode_id(ring_mode), seed, stride];
+    let out = e.scratch(backdrop.width, backdrop.height);
+    e.pixels("blend_beside", &p, body, Some(ring), &out, Some(&rows));
+    out
+}
+
 /// Styled-layer finish: move `canvas` toward `tmp` by `opacity` on the enabled channels.
 pub fn channel_mix(e: &mut Enc, canvas: &GpuImage, tmp: &GpuImage, channels: [bool; 3], opacity: f32) -> GpuImage {
     let mut p = Params::default();
@@ -208,11 +244,15 @@ pub(crate) fn curve_id(s: Option<effectcraft_color::ColorSpace>) -> u32 {
 /// Colour conversion on straight colour (`render::color::convert`).
 pub fn convert(e: &mut Enc, img: &GpuImage, c: &Conversion) -> GpuImage {
     let mut p = Params::default();
-    p.u[0] = [curve_id(c.decode), c.matrix.is_some() as u32, curve_id(c.encode), 0];
+    p.u[0] = [curve_id(c.decode), c.matrix.is_some() as u32, curve_id(c.encode), c.hlg_ootf.is_some() as u32];
     if let Some(m) = c.matrix {
         for i in 0..3 {
             p.f[i] = [m[i][0], m[i][1], m[i][2], 0.0];
         }
+    }
+    if let Some(ootf) = &c.hlg_ootf {
+        let [r, g, b] = ootf.weights();
+        p.f[3] = [r, g, b, ootf.exponent()];
     }
     let out = e.scratch(img.width, img.height);
     e.pixels("convert", &p, img, None, &out, None);

@@ -752,6 +752,10 @@ impl ProjectStatus {
     }
 }
 
+/// How long after a numeric-keypad digit the next one still adds to the same layer number
+/// (seconds).
+pub const LAYER_NUMBER_WINDOW: f64 = 0.8;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UiState {
     pub tool: Tool,
@@ -801,6 +805,10 @@ pub struct UiState {
     pub theme: crate::theme::ThemeKind,
     pub show_menu_bar: bool,
     pub status: String,
+    /// The layer number being typed on the numeric keypad and when its last digit came
+    /// (`menus::invoke`, [`LAYER_NUMBER_WINDOW`]).
+    #[serde(skip)]
+    pub layer_number: Option<(String, f64)>,
     /// Effects & Presets search text.
     pub effects_search: String,
     pub effects_open: BTreeSet<String>,
@@ -872,6 +880,10 @@ pub struct UiState {
     pub align_to_selection: bool,
     /// Composition ▸ Preview ▸ Cache Frames When Idle.
     pub cache_when_idle: bool,
+    /// Settings ▸ Previews ▸ Only Cache Active Composition: non-urgent frames of inactive comps
+    /// are dropped and called off when switching tabs or playing; switching tabs keeps what is
+    /// already cached.
+    pub only_cache_active_comp: bool,
     /// Tracker panel ▸ Motion Source chosen without a tracker yet (layer id).
     #[serde(default)]
     pub tracker_source: Option<u64>,
@@ -928,6 +940,7 @@ impl Default for UiState {
             theme: Default::default(),
             show_menu_bar: true,
             status: String::new(),
+            layer_number: None,
             effects_search: String::new(),
             effects_open: BTreeSet::new(),
             project_search: String::new(),
@@ -955,6 +968,7 @@ impl Default for UiState {
             home_templates: false,
             align_to_selection: false,
             cache_when_idle: true,
+            only_cache_active_comp: true,
             tracker_source: None,
             layer_panel: None,
             layer_view: None,

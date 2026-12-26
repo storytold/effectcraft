@@ -7,16 +7,18 @@
 //! To, Move, Apply Template and Log also take `items` (ids): one change to all of them, one undo
 //! step.
 
+use std::collections::HashMap;
+
 use effectcraft_project::render_queue::{
     AlphaMode, AudioFormat, AudioOutput, Channels, ColorDepth, CurrentOrOff, DEFAULT_SEQUENCE_TEMPLATE, DEFAULT_TEMPLATE, EffectsMode, ExrBitDepth,
     ExrCompression, FieldRender, OutputFormat, OutputModule, PostRenderAction, ProResProfile, Pulldown, RESIZE_PRESETS, RenderLog, RenderQuality,
     RenderQueueItem, RenderSettings, RenderStatus, ResizeQuality, SwitchOverride, TimeSpan, post_render_parse, without_project_extension,
 };
 use effectcraft_project::render_templates::{RenderTemplates, TemplateKind, TemplateSlot};
-use effectcraft_time::{FrameRate, Tick};
+use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, b_p, bad, comp_id, f_p, has_comp, str_p};
+use super::{CommandSpec, always, b_p, bad, comp_id, f_p, fit, has_comp, int_p, str_p, uint_fit, uint_of, uint_p};
 use crate::{EngineError, Result, Session, cmd, query};
 
 fn can_add(s: &Session) -> std::result::Result<(), String> {
@@ -44,11 +46,11 @@ fn rendering(s: &Session) -> std::result::Result<(), String> {
 /// Index of the item named by `item` (id) or `index` (1-based).
 fn item_index(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
     let q = &s.project.render_queue;
-    if let Some(id) = p.get("item").and_then(Value::as_u64) {
+    if let Some(id) = uint_p(p, "item")? {
         return q.iter().position(|i| i.id == id).ok_or_else(|| bad(cmd, format!("no render queue item {id}")));
     }
-    if let Some(n) = p.get("index").and_then(Value::as_u64) {
-        return (n as usize).checked_sub(1).filter(|i| *i < q.len()).ok_or_else(|| bad(cmd, format!("no render queue item #{n}")));
+    if let Some(n) = uint_p(p, "index")? {
+        return n.checked_sub(1).and_then(|i| usize::try_from(i).ok()).filter(|i| *i < q.len()).ok_or_else(|| bad(cmd, format!("no render queue item #{n}")));
     }
     if q.len() == 1 {
         return Ok(0);
@@ -61,19 +63,37 @@ fn item_index(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
 fn item_indices(s: &Session, p: &Value, cmd: &str) -> Result<Vec<usize>> {
     let Some(v) = p.get("items") else { return Ok(vec![item_index(s, p, cmd)?]) };
     let ids = v.as_array().ok_or_else(|| bad(cmd, "items: [id, …]"))?;
-    let q = &s.project.render_queue;
-    let mut out: Vec<usize> = Vec::with_capacity(ids.len().min(q.len()));
-    for id in ids {
-        let id = id.as_u64().ok_or_else(|| bad(cmd, "items: [id, …]"))?;
-        let i = q.iter().position(|it| it.id == id).ok_or_else(|| bad(cmd, format!("no render queue item {id}")))?;
-        if !out.contains(&i) {
-            out.push(i);
-        }
-    }
-    if out.is_empty() {
+    if ids.is_empty() {
         return Err(bad(cmd, "items: name at least one item"));
     }
-    out.sort_unstable();
+    let q = &s.project.render_queue;
+    let mut out = Vec::with_capacity(ids.len().min(q.len()));
+    let parse = |id| uint_of(Some(id), "items")?.ok_or_else(|| bad(cmd, "items: [id, …]"));
+    let missing = |id| bad(cmd, format!("no render queue item {id}"));
+    if ids.len() <= 32 || q.len() <= 16 {
+        for id in ids {
+            let id = parse(id)?;
+            let i = q.iter().position(|it| it.id == id).ok_or_else(|| missing(id))?;
+            if !out.contains(&i) {
+                out.push(i);
+            }
+        }
+        out.sort_unstable();
+    } else {
+        // Match position() even for duplicate stored IDs. Validate in request order,
+        // then emit each selected position once in queue order.
+        let mut first = HashMap::with_capacity(q.len());
+        for (i, item) in q.iter().enumerate() {
+            first.entry(item.id).or_insert(i);
+        }
+        let mut selected = vec![false; q.len()];
+        for id in ids {
+            let id = parse(id)?;
+            let &i = first.get(&id).ok_or_else(|| missing(id))?;
+            selected[i] = true;
+        }
+        out.extend(selected.into_iter().enumerate().filter_map(|(i, picked)| picked.then_some(i)));
+    }
     Ok(out)
 }
 
@@ -176,7 +196,7 @@ fn apply_settings(rs: &mut RenderSettings, templates: &RenderTemplates, p: &Valu
         }
         Some(v) => {
             let f = v.as_f64().filter(|f| *f > 0.0 && *f <= 1000.0).ok_or_else(|| bad(cmd, "frameRate: fps > 0 or null (comp rate)"))?;
-            rs.frame_rate = Some(FrameRate::from_f64(f));
+            rs.frame_rate = Some(effectcraft_project::limits::decimal_rate(f));
         }
         None => {}
     }
@@ -278,10 +298,10 @@ fn apply_channels_and_alpha(om: &mut OutputModule, p: &Value, cmd: &str) -> Resu
 fn apply_crop(om: &mut OutputModule, roi: Option<[f64; 4]>, p: &Value, cmd: &str) -> Result<()> {
     match p.get("crop") {
         Some(Value::Bool(b)) => om.crop.enabled = *b,
-        Some(Value::Object(c)) => {
+        Some(c @ Value::Object(_)) => {
             om.crop.enabled = c.get("enabled").and_then(Value::as_bool).unwrap_or(true);
             for (k, v) in [("top", &mut om.crop.top), ("left", &mut om.crop.left), ("bottom", &mut om.crop.bottom), ("right", &mut om.crop.right)] {
-                if let Some(n) = c.get(k).and_then(Value::as_i64) {
+                if let Some(n) = int_p(c, k)? {
                     *v = n.clamp(-20_000, 20_000) as i32;
                 }
             }
@@ -333,11 +353,11 @@ fn apply_resize(om: &mut OutputModule, p: &Value, cmd: &str) -> Result<()> {
             if let Some(l) = r.get("lockAspect").and_then(Value::as_bool) {
                 om.resize.lock_aspect = l;
             }
-            if let Some(w) = r.get("width").and_then(Value::as_u64) {
-                om.resize.width = (w as u32).clamp(1, 30_000);
+            if let Some(w) = uint_of(r.get("width"), "width")? {
+                om.resize.width = fit::<u32>(w, "width")?.clamp(1, 30_000);
             }
-            if let Some(h) = r.get("height").and_then(Value::as_u64) {
-                om.resize.height = (h as u32).clamp(1, 30_000);
+            if let Some(h) = uint_of(r.get("height"), "height")? {
+                om.resize.height = fit::<u32>(h, "height")?.clamp(1, 30_000);
             }
             if let Some(q) = r.get("quality").and_then(Value::as_str) {
                 om.resize.quality = match q.to_ascii_lowercase().as_str() {
@@ -391,7 +411,7 @@ fn apply_output(om: &mut OutputModule, templates: &RenderTemplates, roi: Option<
     if let Some(b) = b_p(p, "webmBitrate") {
         om.webm_bitrate = b;
     }
-    if let Some(k) = p.get("keyframeInterval").and_then(Value::as_u64) {
+    if let Some(k) = uint_p(p, "keyframeInterval")? {
         om.keyframe_interval = k.min(100_000) as u32;
     }
     if let Some(pp) = str_p(p, "proresProfile") {
@@ -413,11 +433,17 @@ fn apply_output(om: &mut OutputModule, templates: &RenderTemplates, roi: Option<
             _ => return Err(bad(cmd, "audio: auto|on|off")),
         };
     }
-    if let Some(r) = p.get("sampleRate").and_then(Value::as_u64) {
-        om.audio_sample_rate = (r as u32).clamp(8_000, 192_000);
+    if let Some(r) = uint_fit::<u32>(p, "sampleRate")? {
+        om.audio_sample_rate = r.clamp(8_000, 192_000);
     }
     match p.get("audioChannels") {
-        Some(Value::Number(n)) => om.audio_channels = if n.as_u64() == Some(1) { 1 } else { 2 },
+        Some(v @ Value::Number(_)) => {
+            om.audio_channels = match super::whole_u64(v) {
+                Some(1) => 1,
+                Some(2) => 2,
+                _ => return Err(bad(cmd, "audioChannels: mono|stereo")),
+            }
+        }
         Some(Value::String(c)) => {
             om.audio_channels = match c.to_ascii_lowercase().as_str() {
                 "mono" | "1" => 1,
@@ -525,7 +551,7 @@ fn apply_codec_options(om: &mut OutputModule, p: &Value, cmd: &str) -> Result<bo
 
 /// `module` (1-based; 1 = the first output module).
 fn module_p(s: &Session, i: usize, p: &Value, cmd: &str) -> Result<usize> {
-    let n = p.get("module").and_then(Value::as_u64).unwrap_or(1) as usize;
+    let n = uint_fit::<usize>(p, "module")?.unwrap_or(1);
     let have = s.project.render_queue[i].extra_outputs.len() + 1;
     if n == 0 || n > have {
         return Err(bad(cmd, format!("module must be 1..={have}")));
@@ -563,21 +589,17 @@ fn item_json(s: &Session, it: &RenderQueueItem, index: usize) -> Value {
         o.insert("outputPath".into(), json!(s.resolve_output(it)));
         o.insert("renderSettingsSummary".into(), json!(it.settings.summary()));
         o.insert("outputModuleSummary".into(), json!(it.output.summary()));
-        let extra: Vec<Value> = it
-            .extra_outputs
-            .iter()
-            .map(|om| {
-                let mut c = it.clone();
-                c.output = om.clone();
-                json!({"summary": om.summary(), "outputPath": s.resolve_output(&c)})
-            })
-            .collect();
+        let extra: Vec<Value> = it.extra_outputs.iter().map(|om| json!({"summary": om.summary(), "outputPath": s.resolve_module_output(it, om)})).collect();
         o.insert("outputModules".into(), json!(it.extra_outputs.len() + 1));
-        o.insert("extraOutputs".into(), json!(extra));
+        o.insert("extraOutputs".into(), Value::Array(extra));
         o.insert("postRenderAction".into(), json!(it.post_render.label()));
         o.insert("logLabel".into(), json!(it.log.label()));
+        // Errors Only writes its log only when the render fails, so it is shown once it exists.
         if let Some(p) = s.resolve_output(it) {
-            o.insert("logPath".into(), json!(effectcraft_project::render_queue::log_path(&p)));
+            let log = effectcraft_project::render_queue::log_path(&p);
+            if it.log != RenderLog::ErrorsOnly || s.services.exists(&log) {
+                o.insert("logPath".into(), json!(log));
+            }
         }
         o.insert("width".into(), json!(w));
         o.insert("height".into(), json!(h));
@@ -657,8 +679,17 @@ fn add_one(s: &mut Session, cid: effectcraft_project::ItemId, p: &Value) -> Resu
 fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     let ix = item_indices(s, p, "renderQueue.remove")?;
     s.edit("Remove from Render Queue", None, |proj, _| {
-        for i in ix.iter().rev() {
+        if let [i] = ix.as_slice() {
             proj.render_queue.remove(*i);
+        } else {
+            // item_indices returns sorted, unique positions. Compact the queue just once.
+            let mut remove = ix.iter().copied().peekable();
+            let mut index = 0;
+            proj.render_queue.retain(|_| {
+                let keep = remove.next_if_eq(&index).is_none();
+                index += 1;
+                keep
+            });
         }
         Ok(())
     })?;
@@ -799,7 +830,7 @@ fn set_output(s: &mut Session, p: &Value) -> Result<Value> {
 /// moved item takes.
 fn move_item(s: &mut Session, p: &Value) -> Result<Value> {
     let ix = item_indices(s, p, "renderQueue.move")?;
-    let to = p.get("to").and_then(Value::as_u64).ok_or_else(|| bad("renderQueue.move", "pass `to` (1-based position)"))?;
+    let to = uint_p(p, "to")?.ok_or_else(|| bad("renderQueue.move", "pass `to` (1-based position)"))?;
     let rest = s.project.render_queue.len().saturating_sub(ix.len());
     let at = usize::try_from(to).unwrap_or(usize::MAX).clamp(1, rest + 1) - 1;
     s.edit("Reorder Render Queue", None, |proj, _| {
@@ -863,7 +894,9 @@ fn render(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|(_, i)| ids.contains(&i.id) || (queued.contains(&i.id) && matches!(i.status, RenderStatus::Failed(_))))
         .map(|(k, i)| item_json(s, i, k))
         .collect();
-    Ok(json!({"rendering": s.is_rendering(), "items": items}))
+    let mut reply = json!({"rendering": s.is_rendering()});
+    reply["items"] = Value::Array(items);
+    Ok(reply)
 }
 
 fn stop(s: &mut Session, _: &Value) -> Result<Value> {
@@ -883,7 +916,9 @@ fn poll_render_query(s: &mut Session) {
 fn list(s: &mut Session, _: &Value) -> Result<Value> {
     poll_render_query(s);
     let items: Vec<Value> = s.project.render_queue.iter().enumerate().map(|(k, i)| item_json(s, i, k)).collect();
-    Ok(json!({"items": items, "rendering": s.is_rendering(), "progress": s.render_progress()}))
+    let mut reply = json!({"rendering": s.is_rendering(), "progress": s.render_progress()});
+    reply["items"] = Value::Array(items);
+    Ok(reply)
 }
 
 fn progress(s: &mut Session, _: &Value) -> Result<Value> {
@@ -897,7 +932,7 @@ fn progress(s: &mut Session, _: &Value) -> Result<Value> {
             "framesDone": p.done,
             "framesTotal": p.total,
             "percent": p.frame_fraction() * 100.0,
-            "fps": (p.total > 0 && p.done > 0 && p.output_elapsed > 0.0).then(|| p.done as f64 / p.output_elapsed),
+            "fps": (p.total > 0 && p.done > 0 && p.output_elapsed > 0.0).then_some(p.done as f64 / p.output_elapsed),
             "elapsed": p.elapsed,
             "itemElapsed": p.item_elapsed,
             "remaining": p.remaining,
@@ -1021,9 +1056,12 @@ fn save_current_preview(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Other(refusal.reason.clone()));
     }
     let job = crate::ExportJob {
+        strict_footage: false,
+        stop: None,
         project: &s.project,
         footage: s.footage.as_ref(),
         expr: s.expr.as_deref(),
+        staged_timeline: false,
         accel: s.accel.as_deref(),
         item: &item,
         path: &path,
@@ -1033,6 +1071,7 @@ fn save_current_preview(s: &mut Session, p: &Value) -> Result<Value> {
 
         caches: None,
         renderer: None,
+        object_matte_warning: None,
         gpu_frames: s.prefs.memory.gpu_frames(),
         cache_budget: Some(s.export_cache_budget()),
     };

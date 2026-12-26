@@ -136,7 +136,7 @@ fn colour_swatches(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painte
 /// channels, duration, erase mode and the Clone Stamp options. Every change is sent as a
 /// `paint.options` command. Mode and Channels are disabled for the Eraser; Erase is enabled
 /// only for it. The Clone Options heading is dimmed for other tools, but its controls stay enabled.
-pub fn paint(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
+pub fn paint(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 {
     let t = app.tokens;
     let p = ui.painter().with_clip_rect(rect);
     let o = app.session.state.paint.clone();
@@ -297,6 +297,7 @@ pub fn paint(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         set(app, json!({"overlayDifference": !o.overlay_difference}));
     }
     app.auto.add("paint.overlayDifference", dr, "Difference mode overlay");
+    dr.max.y
 }
 
 /// Draw a brush tip preview in `r`.
@@ -325,7 +326,7 @@ fn tip_preview(p: &egui::Painter, r: Rect, diameter: f64, angle: f64, roundness:
 /// The Brushes panel: a grid of built-in brush presets (each runs `paint.brushPreset`), a tip
 /// preview, diameter/angle/roundness/hardness/spacing fields and the size/opacity/flow pressure
 /// options. Values are sent as `paint.options` commands and failures land in `app.ui.status`.
-pub fn brushes(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
+pub fn brushes(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 {
     let t = app.tokens;
     let p = ui.painter().with_clip_rect(rect);
     let o = app.session.state.paint.clone();
@@ -414,4 +415,5 @@ pub fn brushes(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             y += 26.0;
         }
     }
+    y
 }

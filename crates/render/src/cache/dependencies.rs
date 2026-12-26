@@ -48,7 +48,14 @@ impl Dependencies<'_> {
         for node in &g.children {
             match node {
                 Node::Prop(p) => {
-                    if let Some(id) = ctx.value(layer, p).as_layer() {
+                    // Avoid cloning large static paths just to check for a layer reference.
+                    // Position may combine separated axes even without keys.
+                    let selected = if !p.is_animated() && !p.has_expression() && ctx.property_overrides.is_empty() && p.match_id != "position" {
+                        p.value.as_layer()
+                    } else {
+                        ctx.value(layer, p).as_layer()
+                    };
+                    if let Some(id) = selected {
                         p.uid.hash(self.h);
                         id.hash(self.h);
                         let other = ctx.layer(LayerId(id));
@@ -59,6 +66,18 @@ impl Dependencies<'_> {
                                 // key already covers its source and mask properties.
                                 hash_debug(self.h, &ctx.world_matrix(other));
                             } else {
+                                if crate::fx_host::channels_in_comp_space(&g.kind, other) {
+                                    // The placement of a 3D text or shape source also changes
+                                    // with the camera, independently of its world transform.
+                                    hash_debug(self.h, &ctx.layer_to_comp(other).0);
+                                    hash_debug(self.h, &ctx.effect_to_comp(layer));
+                                    // An owner that reads other times places the source through
+                                    // the parents and camera as they were then.
+                                    if self.other_times {
+                                        self.scene_animation(ctx, other)?;
+                                        self.scene_animation(ctx, layer)?;
+                                    }
+                                }
                                 self.layer(ctx, other)?;
                             }
                         }
