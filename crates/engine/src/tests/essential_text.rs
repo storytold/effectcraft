@@ -171,6 +171,33 @@ fn setting_the_masters_old_value_keeps_it_as_the_instances_own() {
     assert_eq!((own.text.as_str(), own.fill, own.size), ("Mine", [0.0, 0.0, 1.0, 1.0], 70.0));
 }
 
+/// The animated counterpart of [`setting_the_masters_old_value_keeps_it_as_the_instances_own`]:
+/// a keyed instance key owns red over a blue base, the master turns green, then `prop.set`
+/// sets that key back to blue. Blue is what was set, so it stays; it used to be taken for
+/// following the old base and turn green in the same edit.
+#[test]
+fn setting_a_key_to_the_masters_old_value_keeps_it_as_the_keys_own() {
+    let red = [1.0, 0.0, 0.0, 1.0];
+    let blue = [0.0, 0.0, 1.0, 1.0];
+    let (mut s, bubble, text, _body, main, inst, uid) = two_keys(|d| TextDoc { text: "Mine".into(), fill: red, ..d }, |d| TextDoc { text: "Mine".into(), ..d });
+    s.execute("layer.setText", json!({"comp": bubble.0, "layer": text, "fill": "#00ff00", "size": 60})).unwrap();
+    let k = key_docs(&s, main, inst, uid);
+    assert_eq!((k[0].1.fill, k[0].1.size), (red, 60.0), "the first key keeps its own red");
+    assert_eq!((k[1].1.fill, k[1].1.size), ([0.0, 1.0, 0.0, 1.0], 60.0), "the second key follows the master");
+
+    let mut blue_doc = k[0].1.clone();
+    blue_doc.fill = blue;
+    s.execute("prop.set", json!({"layer": inst, "prop": uid, "time": 0.0, "value": serde_json::to_value(&blue_doc).unwrap()})).unwrap();
+    let k = key_docs(&s, main, inst, uid);
+    assert_eq!(k[0].1.fill, blue, "the blue just set stays");
+    assert_eq!(k[0].1.size, 60.0);
+
+    s.execute("layer.setText", json!({"comp": bubble.0, "layer": text, "fill": "#ff0000", "size": 70})).unwrap();
+    let k = key_docs(&s, main, inst, uid);
+    assert_eq!((k[0].1.fill, k[0].1.size), (blue, 70.0), "the set blue stays its own; the size follows");
+    assert_eq!((k[1].1.fill, k[1].1.size), (red, 70.0), "the following key takes the new master fill");
+}
+
 /// A keyframed override: each key merges with the master on its own. One key owns its fill, the
 /// other follows; both follow the size.
 #[test]

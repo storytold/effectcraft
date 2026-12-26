@@ -746,7 +746,8 @@ fn propagate_mirrors(before: &Project, after: &mut Project) {
 
 /// Master properties the user changed in this edit (`before` → `after`) become overridden. An
 /// overridden Source Text the edit changed gets its base rebased ([`TextDoc::rebase`]): what the
-/// user set stays the instance's own.
+/// user set stays the instance's own. A keyed override rebases the changed key against the
+/// current master using the previous key value, preserving its carried base.
 fn mark_overrides(before: &Project, after: &mut Project) {
     let ids: Vec<ItemId> = after.comps().map(|(i, _)| *i).collect();
     for cid in ids {
@@ -754,6 +755,7 @@ fn mark_overrides(before: &Project, after: &mut Project) {
         let Some(old_comp) = before.comp(cid) else { continue };
         let mut changes: Vec<(LayerId, Vec<Uid>)> = vec![];
         let mut rebases: Vec<(LayerId, Uid, TextDoc)> = vec![];
+        let mut key_rebases: Vec<(LayerId, Uid, Tick, TextDoc)> = vec![];
         for l in &comp.layers {
             let Some(g) = group(l) else { continue };
             let Some(ol) = old_comp.layer(l.id) else { continue };
@@ -769,6 +771,7 @@ fn mark_overrides(before: &Project, after: &mut Project) {
             over.extend(overridden(ol));
             let mut add = vec![];
             let mut set = vec![];
+            let mut key_sets: Vec<(Uid, Vec<Keyframe>, Vec<Keyframe>)> = vec![];
             g.walk("", &mut |_, p| {
                 if over.contains(&p.uid) {
                     if now_over.contains(&p.uid)
@@ -779,6 +782,15 @@ fn mark_overrides(before: &Project, after: &mut Project) {
                         && was != now
                     {
                         set.push((p.uid, was.clone(), now.clone()));
+                    }
+                    // A keyed override's keys change without its static value: prop.set
+                    // replaces a key via set_value_at. Rebase each changed key below.
+                    if now_over.contains(&p.uid)
+                        && let Some(op) = og.find(p.uid)
+                        && !p.keys.is_empty()
+                        && op.keys != p.keys
+                    {
+                        key_sets.push((p.uid, p.keys.clone(), op.keys.clone()));
                     }
                     return;
                 }
@@ -791,7 +803,7 @@ fn mark_overrides(before: &Project, after: &mut Project) {
             if !add.is_empty() {
                 changes.push((l.id, add));
             }
-            if !set.is_empty()
+            if (!set.is_empty() || !key_sets.is_empty())
                 && let LayerSource::Comp { item } = l.source
                 && let Some(eg) = after.comp(item).and_then(|c| c.essential.as_ref())
                 && let GroupKind::Essential { bases, .. } = &g.kind
@@ -804,9 +816,29 @@ fn mark_overrides(before: &Project, after: &mut Project) {
                     TextDoc::rebase(&mut rebased, &was, &now, &master);
                     rebases.push((l.id, uid, rebased));
                 }
+                // Changed keys: rebase the key's own base against the current master
+                // from the previous key value, preserving the carried base. A key
+                // with no recorded base starts from the property base.
+                for (uid, now_keys, was_keys) in &key_sets {
+                    let Some(base) = bases.iter().find(|b| b.prop == *uid) else { continue };
+                    let Some(ctl) = g.find(*uid).and_then(|p| control_of(&p.match_id)).and_then(|id| eg.find(id)) else { continue };
+                    let Some(master) = master_text(after, item, ctl) else { continue };
+                    let picks = key_bases(now_keys, &base.keys);
+                    for (now_key, pick) in now_keys.iter().zip(picks) {
+                        let Some(was_key) = was_keys.iter().find(|k| k.time == now_key.time) else { continue };
+                        let (Value::Text(was), Value::Text(now)) = (&was_key.value, &now_key.value) else { continue };
+                        if was == now {
+                            continue;
+                        }
+                        let carried = pick.and_then(|j| base.keys.get(j)).map(|kb| (*kb.doc).clone()).unwrap_or_else(|| (*base.doc).clone());
+                        let mut rebased = carried;
+                        TextDoc::rebase(&mut rebased, was, now, &master);
+                        key_rebases.push((l.id, *uid, now_key.time, rebased));
+                    }
+                }
             }
         }
-        if changes.is_empty() && rebases.is_empty() {
+        if changes.is_empty() && rebases.is_empty() && key_rebases.is_empty() {
             continue;
         }
         let Some(c) = after.comp_mut(cid) else { continue };
@@ -823,6 +855,15 @@ fn mark_overrides(before: &Project, after: &mut Project) {
                 && let Some(b) = bases.iter_mut().find(|b| b.prop == uid)
             {
                 *b.doc = rebased;
+            }
+        }
+        for (lid, uid, time, rebased) in key_rebases {
+            if let Some(g) = c.layer_mut(lid).and_then(|l| l.props.sub_mut(GROUP))
+                && let GroupKind::Essential { bases, .. } = &mut g.kind
+                && let Some(b) = bases.iter_mut().find(|b| b.prop == uid)
+                && let Some(kb) = b.keys.iter_mut().find(|kb| kb.time == time)
+            {
+                *kb.doc = rebased;
             }
         }
     }
