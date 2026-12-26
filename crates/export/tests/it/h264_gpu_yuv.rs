@@ -2,8 +2,10 @@
 //! (`Accelerator::comp_frame_yuv420`): the file is the same as the CPU conversion's, and frames
 //! the accelerator can't take (odd sizes, crop) fall back to the RGBA path.
 
+use std::collections::HashSet;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::support::out_dir;
 use effectcraft_color::Label;
@@ -241,4 +243,111 @@ fn webm_cancellation_discards_one_batch_of_rendered_frames() {
         // Only the written batch counts as progress. Its successor has rendered, but no more.
         assert_eq!(accel.frame_ends.load(Ordering::SeqCst) as u64, 2 * done, "{codec:?}");
     }
+}
+
+thread_local! {
+    /// Whether an [`Accelerator::attempt`] of [`Cramped`] runs on this thread, and has failed.
+    static ATTEMPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// A device with memory for one frame at a time (`fits`) or for none. Running out fails the
+/// attempt it happens in; outside one it stops the device for good, as an uncaught error does.
+struct Cramped {
+    fits: bool,
+    stopped: AtomicBool,
+    in_flight: AtomicUsize,
+    most_in_flight: AtomicUsize,
+    /// The frame times asked for and those rendered.
+    asked: Mutex<Vec<Tick>>,
+    rendered: Mutex<HashSet<Tick>>,
+}
+
+impl Cramped {
+    fn new(fits: bool) -> Self {
+        Cramped {
+            fits,
+            stopped: AtomicBool::new(false),
+            in_flight: AtomicUsize::new(0),
+            most_in_flight: AtomicUsize::new(0),
+            asked: Default::default(),
+            rendered: Default::default(),
+        }
+    }
+}
+
+impl Accelerator for Cramped {
+    fn name(&self) -> String {
+        "cramped".into()
+    }
+    fn comp_frame(&self, _r: &Renderer, _comp: ItemId, _t: Tick) -> Option<Image> {
+        None
+    }
+    fn comp_frame_yuv420(&self, r: &Renderer, comp: ItemId, t: Tick, bg: [f32; 3]) -> Option<Vec<u8>> {
+        if !self.available() {
+            return None;
+        }
+        self.asked.lock().unwrap().push(t);
+        self.most_in_flight.fetch_max(self.in_flight.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let beside = self.in_flight.load(Ordering::SeqCst) > 1;
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        if beside || !self.fits {
+            match ATTEMPT.get() {
+                Some(_) => ATTEMPT.set(Some(true)),
+                None => self.stopped.store(true, Ordering::SeqCst),
+            }
+            return None;
+        }
+        self.rendered.lock().unwrap().insert(t);
+        Some(effectcraft_raster::yuv::yuv420_over(&r.comp_frame_cpu(comp, t), bg))
+    }
+    fn attempt(&self, f: &mut dyn FnMut()) -> Result<(), String> {
+        let outer = ATTEMPT.replace(Some(false));
+        f();
+        if ATTEMPT.replace(outer) == Some(true) { Err("out of memory".into()) } else { Ok(()) }
+    }
+    fn frame_memory(&self) -> Option<effectcraft_render::FrameMemory> {
+        Some(effectcraft_render::FrameMemory { budget: 4 << 30, peak: 1 << 28, frame: 1 << 28, reserve: 0 })
+    }
+    fn available(&self) -> bool {
+        !self.stopped.load(Ordering::SeqCst)
+    }
+    fn supports_effect(&self, _id: &str) -> bool {
+        false
+    }
+    fn effects(&self, _chain: &[effectcraft_render::FxStep], _buf: &effectcraft_effects::Buf, _levels: Option<f32>) -> Option<effectcraft_effects::Buf> {
+        None
+    }
+}
+
+/// #897: one frame that ran out of GPU memory sent every later frame of the export to the CPU.
+#[test]
+fn frames_that_run_out_of_gpu_memory_together_render_on_the_gpu_one_at_a_time() {
+    let d = out_dir("h264-gpu-out-of-memory");
+    let (mut p, cid) = project();
+    p.comp_mut(cid).unwrap().duration = Tick::from_seconds_f64(4.0);
+    let s = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+    let gpu = Cramped::new(true);
+    let a = run(&p, cid, Some(&gpu), &s, &d.join("gpu.mp4"));
+    assert!(gpu.most_in_flight.load(Ordering::SeqCst) > 1, "frames never ran out of memory together");
+    let rendered = gpu.rendered.lock().unwrap();
+    let on_cpu: Vec<u64> = (0..40).filter(|&k| !rendered.contains(&FrameRate::new(10, 1).tick_of(k as i64))).collect();
+    assert!(on_cpu.is_empty(), "frames {on_cpu:?} left the GPU");
+    assert!(a == run(&p, cid, None, &s, &d.join("cpu.mp4")), "the files differ");
+}
+
+/// A frame too large for the device even alone renders on the CPU, and an export of such frames
+/// stops trying them all on the GPU first.
+#[test]
+fn an_export_that_never_fits_the_gpu_ends_on_the_cpu() {
+    let d = out_dir("h264-gpu-never-fits");
+    let (mut p, cid) = project();
+    p.comp_mut(cid).unwrap().duration = Tick::from_seconds_f64(4.0);
+    let s = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+    let gpu = Cramped::new(false);
+    let a = run(&p, cid, Some(&gpu), &s, &d.join("gpu.mp4"));
+    let asked = gpu.asked.lock().unwrap();
+    assert!(asked.len() > 1 && !asked.contains(&FrameRate::new(10, 1).tick_of(39)), "asked for {} frames", asked.len());
+    assert!(a == run(&p, cid, None, &s, &d.join("cpu.mp4")), "the files differ");
 }

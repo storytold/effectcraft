@@ -822,6 +822,22 @@ impl<'a> Renderer<'a> {
         (img, lost.get())
     }
 
+    /// [`Self::comp_frame_noting_gpu_loss`] with the accelerator's part run as an
+    /// [`Accelerator::attempt`]: `Err` (nothing rendered on the CPU) when the attempt failed on
+    /// an accelerator that still works.
+    pub fn try_comp_frame(&self, comp_id: ItemId, t: Tick) -> Result<(Image, bool), String> {
+        let checks = CycleChecks::default();
+        let renderer = Renderer { cycle_checks: self.cycle_checks.or(Some(&checks)), ..*self };
+        let lost = std::cell::Cell::new(false);
+        let img = renderer.comp_frame_with(comp_id, t, false, |a| {
+            let mut img = None;
+            a.attempt(&mut || img = a.comp_frame(&renderer, comp_id, t))?;
+            lost.set(img.is_none() && !a.available());
+            Ok::<_, String>(img)
+        })?;
+        Ok((img, lost.get()))
+    }
+
     /// Render a frame, validating the accelerated attempt before starting any CPU fallback.
     /// The caller's scope must run only the accelerator, not this whole method: a GPU fault
     /// must release failed resources before a potentially large CPU render (#3357).
