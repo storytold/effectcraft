@@ -432,7 +432,8 @@ impl Comp {
     /// track matte, a layer it picks in an effect or tracker) draws differently wherever it is
     /// active, and so does a layer with an expression that may read other layers or items when anything
     /// changed: here or, `elsewhere`, outside these layers (markers, layers that draw nothing,
-    /// other comps and items). A reorder reaches where the active layers' order differs.
+    /// other comps and items). A reorder reaches where the active layers' order differs, and all of a
+    /// layer whose effects read it at other times.
     /// `None` when the edit can reach any frame: a comp setting, Solo turning on or off, an
     /// environment layer. A layer's audio counts when `heard` says something draws it, a layer's
     /// markers when `with_markers`. `touched` layers draw differently in spans the caller adds (a
@@ -522,6 +523,10 @@ impl Comp {
         let mut reached: Vec<LayerId> = Vec::new();
         if reordered || !changed.is_empty() || elsewhere || !touched.is_empty() {
             reached.extend(both().filter(|l| reads_outside(&l.props)).map(|l| l.id));
+        }
+        // (an effect that reads its layer at other times, Echo, shows what a reorder changed then)
+        if reordered {
+            reached.extend(both().filter(|l| super::dirty::reads_itself_elsewhen(l)).map(|l| l.id));
         }
         // (each pass adds a layer or stops: at most one pass per layer)
         loop {

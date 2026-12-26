@@ -993,6 +993,23 @@ fn an_expression_layer_whose_index_shifts_is_dirty_over_its_span() {
     }
 }
 
+/// An effect that reads its layer at other times (Echo) shows what a reorder changed there, such
+/// as which of two swapped lights shines on it: a reorder reaches all of that layer.
+#[test]
+fn a_reorder_reaches_all_of_a_layer_reading_other_times() {
+    for echo in [true, false] {
+        let (mut p, id) = stack(&[(0.0, 1.0), (0.0, 1.0), (0.0, 5.0)]);
+        if echo {
+            add_effect(&mut p.comp_mut(id).unwrap().layers[2], effect(&mut Ids(&mut 10_000), "ec.time.echo", vec![]));
+        }
+        let mut q = p.clone();
+        q.comp_mut(id).unwrap().layers.swap(0, 1);
+        let dirty = stack_dirty(&q, &p, id).expect("a reorder keeps some frames");
+        let reaches_later = dirty.iter().any(|&(s, e)| s < secs(5.0) && e > secs(1.0));
+        assert_eq!(reaches_later, echo, "echo {echo}: {dirty:?}");
+    }
+}
+
 #[test]
 fn dirty_spans_reach_shared_children_and_matte_users() {
     use crate::{LayerId, MatteKind, TrackMatte};
