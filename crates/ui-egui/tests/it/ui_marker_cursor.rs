@@ -1,5 +1,6 @@
-//! The pointer over a timeline marker shows a grab hand, a closed hand while the marker is dragged, and the
-//! not-allowed cursor over a marker of a layer whose markers are locked.
+//! Timeline marker gestures. The pointer over a marker shows a grab hand, a closed hand while the marker is
+//! dragged, and the not-allowed cursor over a marker of a layer whose markers are locked. Command (Ctrl) held
+//! during a marker drag turns snapping the other way.
 
 use effectcraft_engine::Session;
 use effectcraft_ui_egui::{EffectcraftApp, panels::timeline, theme};
@@ -107,4 +108,104 @@ fn dragging_a_locked_layer_marker_shows_neither_grabbing_nor_no_drop() {
     h.run_steps(3);
     let drag = h.ctx.data(|d| d.get_temp::<(Option<u64>, usize, bool)>(egui::Id::unique("marker-drag")));
     assert_eq!(drag, None, "releasing the marker ends the drag");
+}
+
+fn modifiers(h: &mut Harness<'_, EffectcraftApp>, mods: Modifiers) {
+    h.event(Event::ModifiersChanged(mods));
+    h.step();
+}
+
+/// With the CTI at 5 s: presses the drag source `id` and drags it, `mods` held, to just short of
+/// snapping distance (6 points) right of the CTI. The button stays down.
+fn drag_near_cti(h: &mut Harness<'_, EffectcraftApp>, layer: u64, id: &str, mods: Modifiers) -> Pos2 {
+    h.state_mut().session.execute("time.set", json!({"time": 5.0})).unwrap();
+    h.run_steps(2);
+    let (two, four) = (centre(h, "timeline.marker.0").x, centre(h, &format!("timeline.layer.{layer}.marker.0")).x);
+    let from = centre(h, id);
+    // the bin is dropped on the ruler's marker strip, a marker along its own row
+    let y = if id == "timeline.markerBin" { centre(h, "timeline.marker.0").y } else { from.y };
+    let to = pos2(two + (four - two) * 1.5 + 6.0, y);
+    modifiers(h, mods);
+    h.event(Event::PointerMoved(from));
+    h.event(Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: mods });
+    h.step();
+    for k in 1..=8 {
+        h.event(Event::PointerMoved(from + (to - from) * (k as f32 / 8.0)));
+        h.step();
+    }
+    to
+}
+
+fn release(h: &mut Harness<'_, EffectcraftApp>, p: Pos2, mods: Modifiers) {
+    h.event(Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: mods });
+    h.run_steps(3);
+}
+
+/// The times (s) of the comp's markers, or of `layer`'s.
+fn times(h: &Harness<'_, EffectcraftApp>, layer: Option<u64>) -> Vec<f64> {
+    let c = h.state().session.active_comp().unwrap();
+    let markers = match layer {
+        Some(l) => &c.layer(effectcraft_engine::project::LayerId(l)).unwrap().markers,
+        None => &c.markers,
+    };
+    markers.iter().map(|m| m.time.seconds()).collect()
+}
+
+fn on_cti(t: f64) -> bool {
+    (t - 5.0).abs() < 1e-6
+}
+
+/// Command (Ctrl) held during a marker drag turns snapping the other way, as for a layer drag in
+/// the viewer: comp markers, layer markers and a marker dragged out of the bin.
+#[test]
+fn command_inverts_snapping_for_a_marker_drag() {
+    for snapping in [true, false] {
+        for mods in [Modifiers::NONE, Modifiers::COMMAND] {
+            for case in ["comp", "layer", "bin"] {
+                let (mut h, layer) = harness(false);
+                h.state_mut().session.execute("view.snapping", json!({"value": snapping})).unwrap();
+                let id = match case {
+                    "comp" => "timeline.marker.0".to_string(),
+                    "layer" => format!("timeline.layer.{layer}.marker.0"),
+                    _ => "timeline.markerBin".to_string(),
+                };
+                let to = drag_near_cti(&mut h, layer, &id, mods);
+                release(&mut h, to, mods);
+                let all = times(&h, (case == "layer").then_some(layer));
+                assert_eq!(all.len(), if case == "bin" { 2 } else { 1 }, "{case} {mods:?}: a drag adds or moves, never deletes {all:?}");
+                let landed = *all.last().unwrap();
+                assert!((landed - 5.0).abs() < 0.2, "{case} {mods:?}: the marker went to the CTI {landed}");
+                assert_eq!(on_cti(landed), snapping != mods.command, "{case} snapping {snapping} {mods:?}: {landed}");
+            }
+        }
+    }
+}
+
+/// The key is read during the drag: pressing or releasing it takes effect without moving.
+#[test]
+fn command_pressed_or_released_during_a_marker_drag_takes_effect() {
+    let (mut h, layer) = harness(false);
+    h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
+    let to = drag_near_cti(&mut h, layer, "timeline.marker.0", Modifiers::NONE);
+    assert!(on_cti(times(&h, None)[0]), "snapped {:?}", times(&h, None));
+    modifiers(&mut h, Modifiers::COMMAND);
+    h.run_steps(2);
+    assert!(!on_cti(times(&h, None)[0]), "Command pressed: free {:?}", times(&h, None));
+    modifiers(&mut h, Modifiers::NONE);
+    h.run_steps(2);
+    assert!(on_cti(times(&h, None)[0]), "Command released: snapped {:?}", times(&h, None));
+    release(&mut h, to, Modifiers::NONE);
+}
+
+#[test]
+fn a_command_click_without_a_drag_still_deletes_the_marker() {
+    let (mut h, _) = harness(false);
+    let at = centre(&h, "timeline.marker.0");
+    modifiers(&mut h, Modifiers::COMMAND);
+    h.event(Event::PointerMoved(at));
+    h.step();
+    h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::COMMAND });
+    h.step();
+    release(&mut h, at, Modifiers::COMMAND);
+    assert!(times(&h, None).is_empty(), "{:?}", times(&h, None));
 }

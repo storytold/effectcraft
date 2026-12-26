@@ -29,7 +29,7 @@ fn snap_id() -> egui::Id {
     egui::Id::unique("viewer-snap")
 }
 
-/// Layer snapping is on: the Snapping checkbox (View ▸ Snapping), inverted while Cmd/Ctrl is held.
+/// Snapping is on for a layer or marker drag: the Snapping checkbox (View ▸ Snapping), inverted while Cmd/Ctrl is held.
 pub(crate) fn snapping_on(app: &EffectcraftApp, mods: egui::Modifiers) -> bool {
     app.session.state.snapping != mods.command
 }

@@ -6,7 +6,8 @@
 //! deletes it, double-click opens the Marker dialog, right-click offers Settings / Convert /
 //! Delete. Protected regions (Responsive Design) shade the timeline. A marker dragged out of the
 //! composition marker bin, at the right end of the time ruler, adds a composition marker where it
-//! is dropped. Every change is an engine command, so it is undoable and agent-drivable.
+//! is dropped. Cmd (Ctrl elsewhere) held during either drag turns snapping the other way, as for a
+//! layer drag in the viewer. Every change is an engine command, so it is undoable and agent-drivable.
 
 use crate::i18n::tr;
 use effectcraft_engine::project::{Comp, Layer, LayerId, Marker};
@@ -249,11 +250,12 @@ fn drag_state_id() -> egui::Id {
     egui::Id::unique("marker-drag")
 }
 
-/// Snap `t` (comp seconds) to the CTI, the work area and other marker times within 8 px.
-fn snap(app: &EffectcraftApp, comp: &Comp, tm: TMap, t: f64, skip: MarkerRef) -> f64 {
+/// Snap `t` (comp seconds) to the CTI, the work area and other marker times within 8 px, when
+/// snapping is on for the keys held now (`mods`).
+fn snap(app: &EffectcraftApp, mods: egui::Modifiers, comp: &Comp, tm: TMap, t: f64, skip: MarkerRef) -> f64 {
     let fr = comp.frame_rate;
     let mut t = fr.snap_nearest(Tick::from_seconds_f64(t.max(0.0))).seconds();
-    if !app.session.state.snapping {
+    if !super::viewer_tools::snapping_on(app, mods) {
         return t;
     }
     let mut cands = vec![app.session.time().seconds(), comp.work_area.0.seconds(), comp.work_area.1.seconds()];
@@ -349,7 +351,7 @@ fn marker(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, comp: 
         let merge = format!("marker-drag-{layer:?}");
         let mut params = cur.params();
         params["merge"] = json!(merge);
-        let tt = snap(app, comp, tm, tm.t(pt.x), cur);
+        let tt = snap(app, mods, comp, tm, tm.t(pt.x), cur);
         if alt {
             params["duration"] = json!((tt - comp_t).max(0.0));
         } else {
@@ -470,7 +472,8 @@ pub(crate) fn marker_bin(app: &mut EffectcraftApp, ui: &mut egui::Ui, comp: &Com
     });
     let pointer = if resp.drag_stopped() { released_at.or(resp.interact_pointer_pos()) } else { resp.interact_pointer_pos() };
     let at = pointer.filter(|p| p.x >= strip.min.x && p.x < strip.max.x).map(|p| {
-        let snapped = snap(app, comp, tm, tm.t(p.x), MarkerRef { layer: None, index: usize::MAX });
+        let mods = ui.input(|i| i.modifiers);
+        let snapped = snap(app, mods, comp, tm, tm.t(p.x), MarkerRef { layer: None, index: usize::MAX });
         snapped.min(comp.duration.seconds())
     });
     let Some(at) = at else { return };
