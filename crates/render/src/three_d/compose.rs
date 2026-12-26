@@ -13,12 +13,13 @@
 //! alpha-shaped and coloured shadows through Light Transmission); Shadow Diffusion softens them
 //! with a penumbra that grows with the distance between caster and receiver.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use effectcraft_color::{BlendMode, blend_pixel};
 use effectcraft_effects::Buf;
 use effectcraft_geom::{Mat3, Mat4, Vec3, vec3};
-use effectcraft_project::{Layer, LightKind, MatteKind, limits};
+use effectcraft_project::{Layer, LayerId, LightKind, MatteKind, limits};
 use effectcraft_raster::{Image, Px, hash_noise};
 use effectcraft_time::Tick;
 use rayon::prelude::*;
@@ -51,6 +52,7 @@ pub(crate) struct Item<'a> {
     buf: Arc<Buf>,
     bicubic: bool,
     geos: Vec<Geo>,
+    repeat_texel: bool,
     /// Motion-blur sub-samples requested (≥ `geos.len()`): a sub-sample with no geometry (the
     /// plane off the frame, edge-on or behind the camera then) is dropped from `geos` but still
     /// counts, so the samples that remain keep their share instead of filling in for it.
@@ -150,6 +152,18 @@ fn buf_bounds(buf: &Buf) -> [f64; 4] {
     [-buf.offset[0] / s, -buf.offset[1] / s, (buf.img.width as f64 - buf.offset[0]) / s, (buf.img.height as f64 - buf.offset[1]) / s]
 }
 
+/// Compare exactly the inputs to unproject. Lit samples also depend on the world
+/// transform, normal and viewer, so only unlit fragments can reuse a texel.
+fn same_projection(geos: &[Geo]) -> bool {
+    let [first, rest @ ..] = geos else { return false };
+    !rest.is_empty()
+        && rest.iter().all(|g| {
+            g.cam.ortho == first.cam.ortho
+                && g.depth.map(f64::to_bits) == first.depth.map(f64::to_bits)
+                && g.hinv.0.map(|row| row.map(f64::to_bits)) == first.hinv.0.map(|row| row.map(f64::to_bits))
+        })
+}
+
 /// Inverse-map an output pixel centre onto a plane: (u, v, camera depth).
 #[inline]
 fn unproject(g: &Geo, sx: f64, sy: f64) -> Option<(f64, f64, f64)> {
@@ -206,7 +220,7 @@ pub(crate) fn visible_clip(r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> Option
     let comp = view_size(r, ctx);
     let s = r.opts.scale;
     let outer = r.collapse3d.map_or(Mat4::IDENTITY, |c| c.world);
-    let world = outer * ctx.world_matrix(layer);
+    let world = outer * r.world_matrix(ctx, layer);
     let (off, w, h) = match r.roi_offset() {
         Some((x, y, w, h)) => ((x, y), w as f64, h as f64),
         None => ((0.0, 0.0), (comp.0 * s).round(), (comp.1 * s).round()),
@@ -243,42 +257,44 @@ fn mb_samples(r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> usize {
     if r.mb_on(ctx, layer) { if r.opts.draft { 4 } else { ctx.comp.motion_blur_samples.clamp(2, 64) as usize } } else { 1 }
 }
 
-/// Prepare a layer (buffer, geometry, material). `None` when it shows nothing.
-pub(crate) fn prepare<'a>(r: &Renderer, ctx: &EvalCtx<'_>, layer: &'a Layer, order: usize, out: (u32, u32), in_run: bool) -> Option<Item<'a>> {
-    let buf = r.blend_layer_buf(ctx, layer)?;
-    prepare_with(r, ctx, layer, order, out, in_run, PlaneInput { buf, local: Mat4::IDENTITY })
-}
-
 /// Prepare a layer as planes: one per character for per-character 3D text, else one.
-pub(crate) fn prepare_all<'a>(r: &Renderer, ctx: &EvalCtx<'_>, layer: &'a Layer, order: usize, out: (u32, u32), in_run: bool) -> Vec<Item<'a>> {
+fn prepare_all<'a>(
+    r: &Renderer,
+    ctx: &EvalCtx<'_>,
+    layer: &'a Layer,
+    order: usize,
+    out: (u32, u32),
+    in_run: bool,
+    fixed_cam: Option<&CameraState>,
+) -> Vec<Item<'a>> {
+    let prepare = |buf, local| prepare_with(r, ctx, layer, order, out, in_run, PlaneInput { buf, local, fixed_cam });
     if crate::text::per_char_3d(ctx, layer) {
         return crate::text::per_char_planes(&r.with_reads(ctx), layer, r.opts.scale)
             .into_iter()
-            .filter_map(|(buf, m)| {
-                prepare_with(r, ctx, layer, order, out, in_run, PlaneInput { buf: r.to_blend(Arc::new(buf), None, &Arc::default()), local: m })
-            })
+            .filter_map(|(buf, m)| prepare(r.to_blend(Arc::new(buf), None, &Arc::default()), m))
             .collect();
     }
-    prepare(r, ctx, layer, order, out, in_run).into_iter().collect()
+    r.blend_layer_buf(ctx, layer).and_then(|buf| prepare(buf, Mat4::IDENTITY)).into_iter().collect()
 }
 
 /// A processed plane and its mapping into the layer's coordinate system.
-struct PlaneInput {
+struct PlaneInput<'a> {
+    fixed_cam: Option<&'a CameraState>,
     buf: Arc<Buf>,
     local: Mat4,
 }
 
 /// Prepare the plane's geometry, motion samples and material.
-fn prepare_with<'a>(r: &Renderer, ctx: &EvalCtx<'_>, layer: &'a Layer, order: usize, out: (u32, u32), in_run: bool, plane: PlaneInput) -> Option<Item<'a>> {
-    let PlaneInput { mut buf, local } = plane;
+fn prepare_with<'a>(r: &Renderer, ctx: &EvalCtx<'_>, layer: &'a Layer, order: usize, out: (u32, u32), in_run: bool, plane: PlaneInput<'_>) -> Option<Item<'a>> {
+    let PlaneInput { mut buf, local, fixed_cam } = plane;
     if buf.img.is_empty() {
         return None;
     }
     let comp = view_size(r, ctx);
     let s = r.opts.scale;
-    let cam = camera_for(r, ctx);
+    let cam = fixed_cam.copied().unwrap_or_else(|| camera_for(r, ctx));
     let outer = r.collapse3d.map_or(Mat4::IDENTITY, |c| c.world);
-    let world = outer * ctx.world_matrix(layer) * local;
+    let world = outer * r.world_matrix(ctx, layer) * local;
     // Depth of field: a bokeh blur by each buffer pixel's circle of confusion (constant for a
     // layer facing the camera, progressive for a tilted one).
     let mut plane_dof = None;
@@ -306,8 +322,8 @@ fn prepare_with<'a>(r: &Renderer, ctx: &EvalCtx<'_>, layer: &'a Layer, order: us
             .filter_map(|i| {
                 let f = phase + angle * i as f64 / (n - 1) as f64;
                 let sub = ctx.at(ctx.time + Tick::from_seconds_f64(f * fd));
-                let c = camera_for(r, &sub);
-                geo(&c, outer * sub.world_matrix(layer) * local, bounds, comp, s, out, r.out_offset())
+                let c = fixed_cam.copied().unwrap_or_else(|| camera_for(r, &sub));
+                geo(&c, outer * r.world_matrix(&sub, layer) * local, bounds, comp, s, out, r.out_offset())
             })
             .collect()
     };
@@ -324,6 +340,7 @@ fn prepare_with<'a>(r: &Renderer, ctx: &EvalCtx<'_>, layer: &'a Layer, order: us
         order,
         bicubic: matches!(r.sampling(layer), effectcraft_raster::Sampling::Bicubic),
         buf,
+        repeat_texel: !r.defer_dof && mat.accepts_shadows != 2 && same_projection(&geos),
         geos,
         samples: n,
         opacity: ctx.opacity(layer) as f32 * r.opacity_mul(),
@@ -471,7 +488,7 @@ fn matte_for(r: &Renderer, ctx: &EvalCtx, layer: &Layer, out: (u32, u32)) -> Opt
             solo.track_matte = None;
             solo.preserve_transparency = false;
             solo.blend_mode = BlendMode::Normal;
-            let its = prepare_all(r, ctx, &solo, 0, out, true);
+            let its = prepare_all(r, ctx, &solo, 0, out, true, None);
             if !its.is_empty() {
                 let lights = scene_lights(ctx);
                 composite(&mut img, &its, &lights, &[], m.id.0 as u32);
@@ -546,6 +563,10 @@ struct Gathered<'a> {
 }
 
 fn gather<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, run: &[&'a Layer], out: (u32, u32)) -> Gathered<'a> {
+    // Only the absence of *any* camera rules out a cut during the shutter. Keep this
+    // shortcut local to the run so nested comps still select their own cameras.
+    let fixed_cam = (r.collapse3d.is_none() && r.opts.view.is_none() && r.opts.camera.is_none() && !ctx.comp.layers.iter().any(Layer::is_camera))
+        .then(|| super::default_camera(ctx.comp.width as f64, ctx.comp.height as f64));
     // A collapsed precomp's 3D layers are lit by the outer comp's lights.
     let lights = scene_lights(&r.collapse3d.map_or(*ctx, |c| c.parent));
     let mut items: Vec<Item> = run
@@ -558,7 +579,7 @@ fn gather<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, run: &[&'a Layer], out: (u32,
             if let Some(collapsed) = r.collapsed(ctx, l) {
                 return collapsed_items(r, ctx, l, &collapsed, i, out);
             }
-            let mut its = prepare_all(r, ctx, l, i, out, true);
+            let mut its = prepare_all(r, ctx, l, i, out, true, fixed_cam.as_ref());
             if !its.is_empty() {
                 let m = matte_for(r, ctx, l, out);
                 for it in &mut its {
@@ -571,15 +592,26 @@ fn gather<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, run: &[&'a Layer], out: (u32,
     // Shadow casters outside this run (other 3D layers of the comp).
     let mut extra: Vec<Item> = vec![];
     if lights.iter().any(|l| l.casts_shadows && l.kind != LightKind::Ambient) {
-        let in_run: Vec<_> = run.iter().map(|l| l.id).collect();
+        // Linear scans are cheaper for short runs. Index only membership, keeping
+        // both the draw order and the order of external casters intact.
+        enum RunIds {
+            Small(Vec<LayerId>),
+            Large(HashSet<LayerId>),
+        }
+        let ids = run.iter().map(|l| l.id);
+        let ids = if run.len() < 256 { RunIds::Small(ids.collect()) } else { RunIds::Large(ids.collect()) };
+        let in_run = |id| match &ids {
+            RunIds::Small(v) => v.contains(id),
+            RunIds::Large(set) => set.contains(id),
+        };
         extra = ctx
             .comp
             .layers
             .as_arcs()
             .par_iter()
-            .filter(|l| l.switches.three_d && l.has_video() && l.is_active_at(ctx.time) && !in_run.contains(&l.id) && !l.switches.adjustment)
+            .filter(|l| l.switches.three_d && l.has_video() && l.is_active_at(ctx.time) && !in_run(&l.id) && !l.switches.adjustment)
             .filter(|l| Material::of(ctx, l).casts_shadows != 0)
-            .flat_map_iter(|l| prepare_all(r, ctx, l, 0, out, false))
+            .flat_map_iter(|l| prepare_all(r, ctx, l, 0, out, false, fixed_cam.as_ref()))
             .collect();
     }
     items.sort_by_key(|i| i.order);
@@ -593,6 +625,8 @@ fn gather<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, run: &[&'a Layer], out: (u32,
 fn collapsed_items<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, layer: &'a Layer, collapsed: &crate::Collapsed, order: usize, out: (u32, u32)) -> Vec<Item<'a>> {
     let op = ctx.opacity(layer) as f32 * r.opacity_mul();
     let Some((sub, nctx)) = r.collapse_into(ctx, layer, collapsed, op) else { return vec![] };
+    let lookup = crate::eval::FrameLookup::new(nctx.comp);
+    let sub = Renderer { frame_lookup: Some(&lookup), ..sub };
     let t = nctx.time;
     let Some(nc) = r.project.comp(collapsed.item) else { return vec![] };
     let any_solo = nc.any_solo();
@@ -607,7 +641,7 @@ fn collapsed_items<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, layer: &'a Layer, co
         if nctx.opacity(l) <= 0.0 {
             continue;
         }
-        let mut its = prepare_all(&sub, &nctx, l, order + 1 + k.min(1022), out, true);
+        let mut its = prepare_all(&sub, &nctx, l, order + 1 + k.min(1022), out, true, None);
         if !its.is_empty() {
             let m = matte_for(&sub, &nctx, l, out);
             for it in &mut its {
@@ -731,16 +765,31 @@ fn fragment(it: &Item, sx: f64, sy: f64, lights: &[LightState], casters: &[&Item
     let n = it.samples.max(it.geos.len());
     let mut acc = [0.0f32; 4];
     let mut depth = None;
-    for g in &it.geos {
-        let Some((u, v, z)) = unproject(g, sx, sy) else { continue };
+    if it.repeat_texel && lights.is_empty() {
+        let (u, v, z) = unproject(it.geos.first()?, sx, sy)?;
         let t = it.texel(u, v);
         if t[3] <= 1e-6 {
-            continue;
+            return None;
         }
-        depth.get_or_insert(z);
-        let px = shade_texel(it, g, u, v, t, lights, casters);
-        for c in 0..4 {
-            acc[c] += px[c];
+        depth = Some(z);
+        // Repeat additions for surviving geometries only. Multiplication rounds differently.
+        for _ in 0..it.geos.len() {
+            for c in 0..4 {
+                acc[c] += t[c];
+            }
+        }
+    } else {
+        for g in &it.geos {
+            let Some((u, v, z)) = unproject(g, sx, sy) else { continue };
+            let t = it.texel(u, v);
+            if t[3] <= 1e-6 {
+                continue;
+            }
+            depth.get_or_insert(z);
+            let px = shade_texel(it, g, u, v, t, lights, casters);
+            for c in 0..4 {
+                acc[c] += px[c];
+            }
         }
     }
     let depth = depth?;
@@ -997,7 +1046,7 @@ pub(crate) fn aux_pass(r: &Renderer, ctx: &EvalCtx) -> effectcraft_raster::AuxCh
     let plane_z = cam.depth(vec3(ctx.comp.width as f64 * 0.5, ctx.comp.height as f64 * 0.5, 0.0)) as f32;
     for g in groups.iter().rev() {
         if g[0].is_3d() {
-            let items: Vec<Item> = g.iter().enumerate().flat_map(|(k, l)| prepare_all(r, ctx, l, k, out, true)).collect();
+            let items: Vec<Item> = g.iter().enumerate().flat_map(|(k, l)| prepare_all(r, ctx, l, k, out, true, None)).collect();
             let meta: Vec<(f32, f32, u32, u32, [f32; 3], [f64; 2])> = items
                 .iter()
                 .map(|it| {
