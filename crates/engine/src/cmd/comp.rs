@@ -104,7 +104,7 @@ fn apply_settings(c: &mut Comp, p: &Value, start: Option<Tick>) -> Result<()> {
 
 /// A resized composition keeps its place in the layers that show it, as in After Effects: their
 /// Anchor Point, mask paths and effect points (every key) scale with it, `k` per axis.
-fn scale_layers_of(proj: &mut Project, cid: ItemId, k: [f64; 2]) {
+pub(super) fn scale_layers_of(proj: &mut Project, cid: ItemId, k: [f64; 2]) {
     let point = |a: &mut [f64; 2]| *a = [a[0] * k[0], a[1] * k[1]];
     let value = |v: &mut KV| match v {
         KV::Vec2(a) => point(a),
@@ -112,13 +112,29 @@ fn scale_layers_of(proj: &mut Project, cid: ItemId, k: [f64; 2]) {
         KV::Path(sp) => sp.vertices.iter_mut().chain(&mut sp.in_tangents).chain(&mut sp.out_tangents).for_each(point),
         _ => {}
     };
+    let lengths = |pr: &Property| -> Vec<f64> { (1..pr.keys.len()).map(|i| effectcraft_keyframe::spatial_segment_length(&pr.keys, i - 1)).collect() };
     let prop = |pr: &mut Property| {
         value(&mut pr.value);
+        let before = if pr.spatial { lengths(pr) } else { vec![] };
         for key in &mut pr.keys {
             value(&mut key.value);
             for t in [&mut key.spatial_in, &mut key.spatial_out] {
                 *t = [t[0] * k[0], t[1] * k[1], t[2]];
             }
+            if !pr.spatial && !matches!(key.value, KV::Path(_)) {
+                for list in [&mut key.in_ease, &mut key.out_ease] {
+                    // A shorter list lends its first ease to the other axis: give each its own.
+                    if let Some(&first) = list.first() {
+                        list.resize(list.len().max(2), first);
+                    }
+                    list.iter_mut().zip(k).for_each(|(e, k)| e.speed *= k);
+                }
+            }
+        }
+        // A speed along the path follows the length of its segment, so the ease keeps its shape.
+        for (i, (old, new)) in before.iter().zip(lengths(pr)).enumerate().filter(|(_, (old, _))| **old > 0.0) {
+            pr.keys[i].out_ease.iter_mut().for_each(|e| e.speed *= new / old);
+            pr.keys[i + 1].in_ease.iter_mut().for_each(|e| e.speed *= new / old);
         }
     };
     let uses = |l: &Layer| matches!(l.source, LayerSource::Comp { item } if item == cid);

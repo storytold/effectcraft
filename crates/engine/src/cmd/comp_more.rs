@@ -224,6 +224,7 @@ fn scale_comp(s: &mut Session, p: &Value) -> Result<Value> {
         if active && let Some(r) = &mut st.region_of_interest {
             *r = r.map(|v| v * f);
         }
+        super::comp::scale_layers_of(proj, cid, [f64::from(w) / ow, f64::from(h) / oh]);
         Ok(())
     })?;
     Ok(json!({"width": w, "height": h, "factor": f}))
