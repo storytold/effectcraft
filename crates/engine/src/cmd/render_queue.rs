@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 
+use effectcraft_project::output_version::{MAX_TYPED, NO_SEQUENCES, VERSION_TOKEN, Version, set_version, split, version_of_template};
 use effectcraft_project::render_queue::{
     AAC_KBPS_PER_CHANNEL, AlphaMode, AudioFormat, AudioOutput, Channels, ColorDepth, CurrentOrOff, DEFAULT_SEQUENCE_TEMPLATE, DEFAULT_TEMPLATE, EffectsMode,
     ExrBitDepth, ExrCompression, FieldRender, OPUS_RATE, OutputFormat, OutputModule, PostRenderAction, ProResProfile, Pulldown, RESIZE_PRESETS, RenderLog,
@@ -630,6 +631,36 @@ fn apply_codec_options(om: &mut OutputModule, p: &Value, cmd: &str) -> Result<bo
     Ok(any)
 }
 
+/// `versionNumber`: `true` (automatic: each render takes the next free number), `false` (no
+/// version ending) or a number from 1 to 9999.
+fn version_p(p: &Value, cmd: &str) -> Result<Option<Version>> {
+    match p.get("versionNumber") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(true)) => Ok(Some(Version::Automatic)),
+        Some(Value::Bool(false)) => Ok(Some(Version::Off)),
+        Some(v) => match v.as_u64().filter(|n| (1..=u64::from(MAX_TYPED)).contains(n)) {
+            Some(n) => Ok(Some(Version::Number(n as u32))),
+            None => Err(bad(cmd, "versionNumber: true, false or a whole number from 1 to 9999")),
+        },
+    }
+}
+
+/// Version Number: set, replace or take out the version ending of a module's Output To.
+fn apply_version(om: &mut OutputModule, version: Version, cmd: &str) -> Result<()> {
+    if om.format.is_sequence() {
+        if version != Version::Off {
+            return Err(bad(cmd, NO_SEQUENCES));
+        }
+        // A token a sequence was given goes, as on a change to a sequence format.
+        if om.output.contains(VERSION_TOKEN) {
+            om.set_format(om.format);
+        }
+        return Ok(());
+    }
+    om.output = set_version(&om.output, version);
+    Ok(())
+}
+
 /// `module` (1-based; 1 = the first output module).
 fn module_p(s: &Session, i: usize, p: &Value, cmd: &str) -> Result<usize> {
     let n = uint_fit::<usize>(p, "module")?.unwrap_or(1);
@@ -677,7 +708,19 @@ fn item_json(s: &Session, it: &RenderQueueItem, index: usize) -> Value {
         o.insert("index".into(), json!(index + 1));
         o.insert("compName".into(), json!(name));
         o.insert("statusLabel".into(), json!(it.status.label()));
-        let output_path = s.render_output_path(it, &it.output);
+        let output_path = s.listed_output(it, &it.output);
+        // Version Number: the number the next render writes (for an item in the running render,
+        // the one it writes), and whether it is the automatic one.
+        let (number, automatic) = match version_of_template(&it.output.output) {
+            Version::Automatic => {
+                let stem = output_path.as_deref().and_then(|path| std::path::Path::new(path).file_stem()).and_then(|stem| stem.to_str());
+                (stem.and_then(|stem| split(stem).1).map(|ending| ending.number), true)
+            }
+            Version::Number(number) => (Some(number), false),
+            Version::Off => (None, false),
+        };
+        o.insert("versionNumber".into(), json!(number));
+        o.insert("versionAutomatic".into(), json!(automatic));
         o.insert("outputPath".into(), json!(output_path));
         o.insert("renderBits".into(), json!(it.settings.color_depth.resolve(s.project.settings.bit_depth).bits()));
         o.insert("outputBits".into(), json!(it.output.output_bits()));
@@ -691,18 +734,17 @@ fn item_json(s: &Session, it: &RenderQueueItem, index: usize) -> Value {
                 report_audio(om, module);
             }
         }
-        let extra: Vec<Value> = it
-            .extra_outputs
-            .iter()
-            .map(|om| json!({"summary": om.summary(), "outputPath": s.render_output_path(it, om), "outputBits": om.output_bits()}))
-            .collect();
+        let extra: Vec<Value> =
+            it.extra_outputs.iter().map(|om| json!({"summary": om.summary(), "outputPath": s.listed_output(it, om), "outputBits": om.output_bits()})).collect();
         o.insert("outputModules".into(), json!(it.extra_outputs.len() + 1));
         o.insert("extraOutputs".into(), Value::Array(extra));
         o.insert("postRenderAction".into(), json!(it.post_render.label()));
         o.insert("logLabel".into(), json!(it.log.label()));
         // Errors Only writes its log only when the render fails, so it is shown once it exists.
-        if let Some(p) = output_path {
-            let log = effectcraft_project::render_queue::log_path(&p);
+        // With the automatic Version Number this is the log of the file shown, the next render's;
+        // after a render has ended, that render's log is not named here.
+        if let Some(p) = &output_path {
+            let log = effectcraft_project::render_queue::log_path(p);
             if it.log != RenderLog::ErrorsOnly || s.services.exists(&log) {
                 o.insert("logPath".into(), json!(log));
             }
@@ -764,8 +806,30 @@ fn add_one(s: &mut Session, cid: effectcraft_project::ItemId, p: &Value) -> Resu
         object.remove("template");
     }
     apply_output(&mut it.output, &templates, s.state.region_of_interest, &output_params, "renderQueue.add", None)?;
-    if str_p(p, "output").or(str_p(p, "path")).is_none() {
+    let named = str_p(p, "output").or(str_p(p, "path")).is_some();
+    let version = version_p(p, "renderQueue.add")?;
+    match version {
+        Some(version) => apply_version(&mut it.output, version, "renderQueue.add")?,
+        // Settings ▸ Export ▸ Add Version Number to File Name: for a name the app picks. An
+        // image sequence numbers its own files and is left as it is.
+        None if s.prefs.export.version_number && !named && !it.output.format.is_sequence() => {
+            it.output.output = set_version(&it.output.output, Version::Automatic);
+        }
+        None => {}
+    }
+    if !named {
+        let chosen = it.output.output.clone();
         s.avoid_sources(&mut it);
+        // A typed number names one file. Stepping aside with `_1` would put text after the
+        // number (`Comp_r5_1` is no version), so it is refused.
+        if matches!(version, Some(Version::Number(_))) && it.output.output != chosen {
+            it.output.output = chosen;
+            let name = s
+                .resolve_output(&it)
+                .and_then(|path| std::path::Path::new(&path).file_name().map(|name| name.to_string_lossy().into_owned()))
+                .unwrap_or_default();
+            return Err(bad("renderQueue.add", format!("another render queue item or a file the project uses has the name {name}; choose another number")));
+        }
     }
     if let Some(l) = enum_p(p, "log", "renderQueue.add", RenderLog::parse, "errorsOnly|plusSettings|plusPerFrameInfo")? {
         it.log = l;
@@ -915,21 +979,43 @@ fn output_module_change(s: &Session, i: usize, m: usize, p: &Value, skips: Optio
 fn set_output(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "renderQueue.setOutput";
     let ix = item_indices(s, p, C)?;
+    // `"keep"`: each item keeps the automatic number it has (the panel's choice for a selection).
+    let keep = p.get("versionNumber").and_then(Value::as_str) == Some("keep");
+    let version = if keep { None } else { version_p(p, C)? };
     let path = str_p(p, "path").or(str_p(p, "output"));
     let folder = str_p(p, "folder").map(str::trim).filter(|f| !f.is_empty());
-    if path.is_none() && folder.is_none() {
-        return Err(bad(C, "pass `path` (file path or template) or `folder`"));
+    if path.is_none() && folder.is_none() && version.is_none() {
+        return Err(bad(C, "pass `path` (file path or template), `folder` or `versionNumber`"));
     }
+    // Version Number on a selection passes over its image sequences, which number their own files.
+    // A selection of only sequences is refused.
+    let single_files = ix.iter().any(|i| {
+        let it = &s.project.render_queue[*i];
+        module_p(s, *i, p, C).is_ok_and(|m| !module_ref(it, m).format.is_sequence())
+    });
     let mut modules = Vec::with_capacity(ix.len());
     for i in &ix {
         let m = module_p(s, *i, p, C)?;
         let mut om = module_ref(&s.project.render_queue[*i], m).clone();
+        let automatic = version_of_template(&om.output) == Version::Automatic;
         let out = match (folder, path) {
-            (Some(f), _) => in_folder(&om.output, f),
-            (None, Some(path)) => path.to_string(),
-            (None, None) => return Err(bad(C, "pass `path` (file path or template) or `folder`")),
+            (Some(f), _) => Some(in_folder(&om.output, f)),
+            (None, Some(path)) => Some(path.to_string()),
+            (None, None) => None,
         };
-        apply_output(&mut om, &s.project.render_templates, None, &json!({"output": out}), C, None)?;
+        if let Some(out) = out {
+            apply_output(&mut om, &s.project.render_templates, None, &json!({"output": out}), C, None)?;
+        }
+        // After the path: a picked `Comp_r3.mp4` with `versionNumber: true` keeps one ending.
+        // An image sequence numbers its own files and keeps none.
+        let version = match version {
+            _ if keep => (automatic && !om.format.is_sequence()).then_some(Version::Automatic),
+            Some(v) if v != Version::Off && om.format.is_sequence() && single_files => None,
+            v => v,
+        };
+        if let Some(version) = version {
+            apply_version(&mut om, version, C)?;
+        }
         modules.push((*i, m, om));
     }
     s.edit("Output To", None, |proj, _| {
@@ -1177,10 +1263,15 @@ fn add_output_module(s: &mut Session, p: &Value) -> Result<Value> {
         om = OutputModule::for_format(f);
     }
     if str_p(p, "output").is_none() && str_p(p, "path").is_none() {
-        // Same name with a module suffix so the files don't collide.
-        om.output = match om.output.rfind('.') {
-            Some(dot) => format!("{}_{n}{}", &om.output[..dot], &om.output[dot..]),
-            None => format!("{}_{n}", om.output),
+        // Same name with a module suffix so the files don't collide. With Version Number the
+        // suffix goes before the version ending: the name must still end in it.
+        om.output = if om.output.contains(effectcraft_project::output_version::VERSION_TOKEN) {
+            effectcraft_project::render_queue::numbered_template(&om.output, n as u32)
+        } else {
+            match om.output.rfind('.') {
+                Some(dot) => format!("{}_{n}{}", &om.output[..dot], &om.output[dot..]),
+                None => format!("{}_{n}", om.output),
+            }
         };
     }
     apply_output(&mut om, &s.project.render_templates, s.state.region_of_interest, p, "render.addOutputModule", None)?;
@@ -1463,7 +1554,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Render Queue",
             ["Composition"],
             ["Cmd+M", "Cmd+Shift+/"],
-            "{comp?: id|name, comps?: [id|name, …] (one item each, one undo step), template?: Render Settings template, format?: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff, output?: path|template, log?: errorsOnly|plusSettings|plusPerFrameInfo, quality?: best|draft|1-100 (jpeg, webm), resolution?: full|half|third|quarter|scale, proxyUse?, effects?, solo?, guideLayers?, colorDepth?, frameBlending?, fieldRender?, pulldown?, motionBlur?, timeSpan?: workArea|comp|custom, start?: s, end?: s, duration?: s, frameRate?: fps|null, skipExisting?: bool, storageOverflow?: bool, channels?: rgb|rgba|alpha, color?, bitrate?: kbps, h264Preset?: speed|balanced|quality, webmBitrate?, keyframeInterval?, proresProfile?, exrCompression?, stillBitDepth?, exrBitDepth?, profile?, level?, rateControl?, webmCodec?, audioBitrate?: WebM Opus kbps, opusApplication?, crop?, resize?, audio?: auto|on|off, sampleRate?: Hz (WebM fixed at 48000), audioChannels?, audioFormat?, loop?: bool (values as in setRenderSettings / setOutputModule)}",
+            "{comp?: id|name, comps?: [id|name, …] (one item each, one undo step), template?: Render Settings template, format?: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff, output?: path|template, versionNumber?: true|false|1-9999 (version ending on the file name; true: each render takes the next free number), log?: errorsOnly|plusSettings|plusPerFrameInfo, quality?: best|draft|1-100 (jpeg, webm), resolution?: full|half|third|quarter|scale, proxyUse?, effects?, solo?, guideLayers?, colorDepth?, frameBlending?, fieldRender?, pulldown?, motionBlur?, timeSpan?: workArea|comp|custom, start?: s, end?: s, duration?: s, frameRate?: fps|null, skipExisting?: bool, storageOverflow?: bool, channels?: rgb|rgba|alpha, color?, bitrate?: kbps, h264Preset?: speed|balanced|quality, webmBitrate?, keyframeInterval?, proresProfile?, exrCompression?, stillBitDepth?, exrBitDepth?, profile?, level?, rateControl?, webmCodec?, audioBitrate?: WebM Opus kbps, opusApplication?, crop?, resize?, audio?: auto|on|off, sampleRate?: Hz (WebM fixed at 48000), audioChannels?, audioFormat?, loop?: bool (values as in setRenderSettings / setOutputModule)}",
             can_add,
             add
         ),
@@ -1500,7 +1591,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Output To...",
             [],
             None,
-            "{item?|index?|items?: [id, …], module?: n, path?: file path or template like [compName].[fileExtension], folder?: folder (each output keeps its file name)}",
+            "{item?|index?|items?: [id, …], module?: n, path?: file path or template like [compName].[fileExtension], folder?: folder (each output keeps its file name), versionNumber?: true|false|1-9999 (version ending on the file name, as in Name_r2; true: each render takes the next free number; \"keep\" with path: each item on the automatic number stays on it; image sequences among several items are passed over)}",
             has_items,
             set_output
         ),

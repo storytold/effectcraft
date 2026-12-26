@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use effectcraft_project::output_version::{self, VERSION_TOKEN};
 pub use effectcraft_project::render_queue::bytes_per_frame;
 use effectcraft_project::render_queue::{
     AudioOutput, CurrentOrOff, EffectsMode, FrameSample, OutputFormat, OutputModule, OutputOutcome, OutputState, PostRenderAction, ProxyUse, RenderQueueItem,
@@ -22,6 +23,7 @@ use effectcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::output_guard::Writes;
 use crate::{Event, Session};
 
 /// Stack size of the render-queue worker. A template render that evaluates expressions looking up
@@ -136,6 +138,13 @@ pub trait Exporter: Send + Sync {
     /// The check must cover the final destination for these settings, including any overflow.
     fn supports_skip_existing(&self, _settings: &effectcraft_project::render_queue::RenderSettings) -> bool {
         false
+    }
+    /// Whether finished files are written to the file system, where Version Number reads the
+    /// output folder for the next free number. An exporter that hands them on instead (a memory
+    /// sink: the web app's downloads) has no folder: the number then follows the files the queue's
+    /// items last rendered.
+    fn writes_files(&self) -> bool {
+        true
     }
     /// Render and write one item (blocking). When `progress(done, total)` returns `false`,
     /// return `Err("cancelled")` and clean up the output. For a staged timeline movie,
@@ -270,6 +279,9 @@ pub struct JobShared {
     /// Each item's latest terminal status for this run, in finishing order. Polls drain
     /// `updates` before the job ends, so the completion message reads these instead.
     outcomes: Mutex<Vec<(u64, RenderStatus)>>,
+    /// The files this run writes for outputs on the automatic Version Number: item, output
+    /// module and path, as chosen when the run started.
+    held: Mutex<Vec<(u64, OutputModule, String)>>,
     /// Each dispatched item's output outcomes for this run, by item id. History changes
     /// (undo, redo) can replace the project's copy while the job runs, so updates are
     /// applied here and the whole list is written back to the item.
@@ -297,6 +309,20 @@ fn interrupted(status: &RenderStatus) -> Option<OutputState> {
 }
 
 impl JobShared {
+    /// Keep the paths of the run's outputs that are on the automatic Version Number.
+    fn hold_versions(&self, items: &[Vec<PlannedOutput>]) {
+        let versioned = items.iter().flatten().filter(|o| o.item.output.output.contains(VERSION_TOKEN));
+        *lock(&self.held) = versioned.map(|o| (o.item.id, o.item.output.clone(), o.path.clone())).collect();
+    }
+
+    /// The file this run writes for `module` of item `id`, until the item has ended.
+    fn held_output(&self, id: u64, module: &OutputModule) -> Option<String> {
+        if self.ended(id) {
+            return None;
+        }
+        lock(&self.held).iter().find(|(item, om, _)| *item == id && om == module).map(|(_, _, path)| path.clone())
+    }
+
     /// Wake a paused worker as well as signalling the exporter.
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
@@ -586,6 +612,70 @@ pub(crate) fn default_output_base(home: Option<std::path::PathBuf>) -> Option<st
     let home = home.filter(|h| !h.as_os_str().is_empty())?;
     let movies = home.join("Movies");
     Some(if movies.is_dir() { movies } else { home })
+}
+
+/// The files renders handed on instead of writing them ([`Exporter::writes_files`] is false: the
+/// web app's downloads) since the session started, of every output module and every item, also
+/// one removed from the queue since. With no folder to read, Version Number counts these, so no
+/// render is handed a name an earlier one had ([`Session::versioned_output`]).
+#[derive(Default)]
+pub struct HandedOn {
+    /// Of items whose render started.
+    taken: Vec<String>,
+    /// Of the running render's items that have not started yet, by item.
+    waiting: Vec<(u64, String)>,
+}
+
+impl HandedOn {
+    fn names(&self) -> impl Iterator<Item = &str> {
+        self.taken.iter().map(String::as_str).chain(self.waiting.iter().map(|(_, path)| path.as_str()))
+    }
+
+    /// Item `id` of the running render started: its names stay taken whatever the outcome, as
+    /// each output module's file is handed on when that module is done, so a later module that
+    /// fails or is stopped leaves the earlier ones handed on.
+    fn start(&mut self, id: u64) {
+        let (of_item, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.waiting).into_iter().partition(|(item, _)| *item == id);
+        self.waiting = others;
+        self.taken.extend(of_item.into_iter().map(|(_, path)| path));
+    }
+
+    /// Item `id` of the running render finished: one that never started (stopped before its
+    /// turn) handed nothing on and gives its names back.
+    fn finish(&mut self, id: u64) {
+        self.waiting.retain(|(item, _)| *item != id);
+    }
+}
+
+/// The most steps from the counted version number to a name no file has.
+const MAX_VERSION_STEPS: u32 = 10_000;
+
+/// [`output_version::next_number`] for `name`.`extension` over every name in `folder`: names
+/// only, nothing below the folder, no file is opened and no link is followed. A folder that is
+/// not there yet holds no version. One that cannot be read, or not to its end, is an error, so the
+/// number never comes from part of the folder.
+fn next_in_folder(folder: &std::path::Path, name: &str, extension: &str) -> Result<u32, String> {
+    let unreadable = |e: std::io::Error| format!("cannot read the output folder {}: {e}", folder.display());
+    let mut next = output_version::next_number([], name, extension);
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(next),
+        Err(e) => return Err(unreadable(e)),
+    };
+    // One name at a time: a large folder is counted whole without keeping its names.
+    for entry in entries {
+        // A name that is not Unicode is no version of one that is.
+        if let Ok(file) = entry.map_err(unreadable)?.file_name().into_string() {
+            next = next.max(output_version::next_number([file.as_str()], name, extension));
+        }
+    }
+    Ok(next)
+}
+
+/// Whether nothing on disk has the name `path`: not a file, a folder or a link (also one that
+/// points nowhere, so the link is not looked through).
+fn is_free(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Depth for a format's default module. Render depth does not select a file sample type.
@@ -896,24 +986,169 @@ impl Session {
     /// extension exactly once ([`OutputFormat::with_extension`]), relative paths resolved against
     /// the project's folder (an unsaved project's against ~/Movies or home). `None` when the comp is gone or the
     /// output is empty ("Needs Output").
+    ///
+    /// With the Version Number token (`_r[versionNumber]`) this is the file the next render
+    /// writes ([`Session::versioned_output`]); a token that cannot be filled in is left as it is
+    /// (rendering the item then fails with the reason).
     pub fn resolve_output(&self, item: &RenderQueueItem) -> Option<String> {
         self.resolve_module(item, &item.output)
     }
 
     /// The path used for rendering and command results, before splitting into segments.
     /// Keep the editable Output To name free of preference-derived suffixes.
+    ///
+    /// The automatic Version Number gets no suffix: the render chose that whole name, and fails
+    /// with the reason when a setting would change it.
     pub(crate) fn render_output_path(&self, item: &RenderQueueItem, module: &OutputModule) -> Option<String> {
         let path = self.resolve_module(item, module)?;
+        if module.output.contains(VERSION_TOKEN) {
+            return Some(path);
+        }
         Some(self.prefs.output_name(&path, module.output_bits()))
     }
 
     fn resolve_module(&self, item: &RenderQueueItem, module: &OutputModule) -> Option<String> {
-        let comp = self.project.comp(item.comp)?;
-        let name = self.project.item(item.comp).map(|i| i.name.clone()).unwrap_or_default();
         let tpl = module.output.trim();
         if tpl.is_empty() {
             return None;
         }
+        if tpl.contains(VERSION_TOKEN)
+            && let Ok(path) = self.versioned_output(item, module, &|_| false)
+        {
+            return Some(path);
+        }
+        // The format's extension exactly once, whatever the name or a save dialog added (#293).
+        let p = module.format.with_extension(&self.template_text(item, module, tpl)?);
+        self.in_output_folder(&p)
+    }
+
+    /// The file an item's Output To stands for now. An item of the running render on the automatic
+    /// Version Number names the file that render writes (counting the folder again would name the
+    /// next one); otherwise [`Session::resolve_output`].
+    pub fn current_output(&self, item: &RenderQueueItem) -> Option<String> {
+        self.held_output(item, &item.output).or_else(|| self.resolve_output(item))
+    }
+
+    /// [`Session::current_output`] as command results list it, for one of the item's output
+    /// modules: with the suffix of [`Session::render_output_path`].
+    pub(crate) fn listed_output(&self, item: &RenderQueueItem, module: &OutputModule) -> Option<String> {
+        self.held_output(item, module).or_else(|| self.render_output_path(item, module))
+    }
+
+    fn held_output(&self, item: &RenderQueueItem, module: &OutputModule) -> Option<String> {
+        self.render_job.as_ref().and_then(|job| job.shared.held_output(item.id, module))
+    }
+
+    /// The file the next render of an item with the Version Number token writes: the token is
+    /// one more than the highest version of the name in the output folder
+    /// ([`output_version::next_number`]), then stepped up until no file has the name, so the
+    /// automatic number never lands on a file that is there. Fails with the reason when the
+    /// token cannot be used, or the host's read policy does not permit a folder it would read.
+    /// `chosen`: whether another output of the same render already has the name.
+    ///
+    /// The folder, and with Use Storage Overflow the overflow folders, are read on every call
+    /// (their names only: no file is opened and no link is followed) and nothing is kept, so a
+    /// render never starts from a stale number.
+    pub(crate) fn versioned_output(&self, item: &RenderQueueItem, module: &OutputModule, chosen: &dyn Fn(&str) -> bool) -> Result<String, String> {
+        let place = || output_version::TOKEN_PLACE.to_string();
+        let tpl = module.output.trim();
+        let format = module.format;
+        if format.is_sequence() {
+            return Err(output_version::NO_SEQUENCES.into());
+        }
+        if let Some(problem) = output_version::token_problem(tpl) {
+            return Err(problem.into());
+        }
+        // The text around the token is expanded on its own, so a composition's name can neither
+        // bring a second token in nor move this one.
+        let (before, after) = tpl.split_once(VERSION_TOKEN).ok_or_else(place)?;
+        let before = self.template_text(item, module, before).ok_or("composition missing")?;
+        let after = self.template_text(item, module, after).ok_or("composition missing")?;
+        // The format's extension exactly once, as for every output; the name must still end
+        // where the token stands.
+        let whole = format.with_extension(&format!("{before}{after}"));
+        let extension = whole
+            .strip_prefix(before.as_str())
+            .and_then(|rest| rest.strip_prefix('.'))
+            .filter(|extension| !extension.is_empty() && !extension.contains(['.', '/', '\\']))
+            .ok_or_else(place)?;
+        // (folder)/(name)(separator)(letter)
+        let lettered = self.in_output_folder(&before).ok_or_else(place)?;
+        let lettered = std::path::Path::new(&lettered);
+        let folder = lettered.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+        let file = lettered.file_name().and_then(|name| name.to_str()).ok_or_else(place)?;
+        let mut end = file.char_indices().rev();
+        let (Some((_, letter)), Some((at, separator))) = (end.next(), end.next()) else { return Err(place()) };
+        let name = &file[..at];
+        if name.is_empty() {
+            return Err(place());
+        }
+        // With Use Storage Overflow and a storage hook the exporter can move the file to an
+        // overflow folder (the destinations the duplicate check covers too): a version there is
+        // taken as well.
+        let mut folders = vec![folder.clone()];
+        if item.settings.storage_overflow && self.storage_quota.is_some() {
+            folders.extend(self.project.render_prefs.overflow_folders.iter().map(std::path::PathBuf::from));
+        }
+        // An exporter that writes no files (the web app, whose renders become downloads) has no
+        // folder to read: the files the queue's items last rendered there count instead, and
+        // every file this session's renders handed on there (each output module's, not only the
+        // first one an item keeps as its last output).
+        let on_disk = self.outputs_on_disk();
+        // Nothing in a folder is looked at, not even names, that the host does not let be read.
+        if on_disk && let Some(closed) = folders.iter().find(|folder| !self.services.allows(&folder.to_string_lossy())) {
+            return Err(format!("cannot read the output folder {}: it is outside the folders that may be read", closed.display()));
+        }
+        let mut number = if on_disk {
+            let mut number = output_version::next_number([], name, extension);
+            for folder in &folders {
+                number = number.max(next_in_folder(folder, name, extension)?);
+            }
+            number
+        } else {
+            let rendered = self
+                .project
+                .render_queue
+                .iter()
+                .filter_map(|it| it.last_output.as_deref())
+                .chain(self.handed_on.names())
+                .map(std::path::Path::new)
+                .filter(|path| path.parent().is_some_and(|parent| folders.iter().any(|folder| folder.as_path() == parent)))
+                .filter_map(|path| path.file_name()?.to_str());
+            output_version::next_number(rendered, name, extension)
+        };
+        for _ in 0..MAX_VERSION_STEPS {
+            let file = format!("{}.{extension}", output_version::with_ending(name, separator, letter, number));
+            let candidate = folder.join(&file).to_string_lossy().to_string();
+            // Anything under the name counts, in every folder the file can go to, also a link that
+            // points nowhere; a name that cannot be looked at is not taken as free. The render log
+            // of a failed render, which took its movie away, keeps its version too, so a retry
+            // does not write over that log. (The exporter also opens the file only if it is new:
+            // another render can take the name after this check.)
+            let free = || {
+                folders.iter().all(|folder| is_free(&folder.join(&file)))
+                    && is_free(std::path::Path::new(&effectcraft_project::render_queue::log_path(&candidate)))
+            };
+            if !chosen(&candidate) && (!on_disk || free()) {
+                return Ok(candidate);
+            }
+            let Some(next) = number.checked_add(1) else { break };
+            number = next;
+        }
+        Err(format!("no free version number for {name}.{extension}"))
+    }
+
+    /// Whether renders write files to the file system, so Version Number reads the output folder
+    /// (see [`Exporter::writes_files`]).
+    fn outputs_on_disk(&self) -> bool {
+        !cfg!(target_arch = "wasm32") && self.exporter.as_ref().is_none_or(|exporter| exporter.writes_files())
+    }
+
+    /// `text` (a piece of an Output To template) with the item's tokens expanded. `None` when the
+    /// comp is gone.
+    fn template_text(&self, item: &RenderQueueItem, module: &OutputModule, text: &str) -> Option<String> {
+        let comp = self.project.comp(item.comp)?;
+        let name = self.project.item(item.comp).map(|i| i.name.clone()).unwrap_or_default();
         let (w, h) = module.output_size(comp, &item.settings);
         let rate = item.settings.rate(comp);
         let n = item.settings.frame_count(comp) as i64;
@@ -921,11 +1156,14 @@ impl Session {
         let pname = self.project_name();
         let vars =
             TemplateVars { comp_name: &name, project_name: &pname, width: w, height: h, frame_rate: rate.as_f64(), start_frame: f0, end_frame: f0 + n - 1 };
-        // The format's extension exactly once, whatever the name or a save dialog added (#293).
-        let p = module.format.with_extension(&expand_template(tpl, module.format, &vars));
-        let path = std::path::Path::new(&p);
+        Some(expand_template(text, module.format, &vars))
+    }
+
+    /// An expanded output path as it is when absolute, else in the folder relative outputs go to.
+    fn in_output_folder(&self, p: &str) -> Option<String> {
+        let path = std::path::Path::new(p);
         if path.is_absolute() {
-            return Some(p);
+            return Some(p.to_string());
         }
         // Settings ▸ Export ▸ Default Output Folder, else the project's folder.
         let folder = self.prefs.export.default_output_folder.trim();
@@ -1033,36 +1271,79 @@ impl Session {
     pub(crate) fn outputs_of(&self, it: &RenderQueueItem, formats: Option<&[OutputFormat]>) -> Result<Vec<PlannedOutput>, RenderStatus> {
         let mut modules = vec![];
         for (module, om) in it.output_modules().enumerate() {
-            match self.render_output_path(it, om) {
-                Some(p) if formats.is_none_or(|f| f.contains(&om.format)) => {
-                    let mut m = it.clone();
-                    // Never copy the last run's history into each segment.
-                    m.last_outputs.clear();
-                    m.output = om.clone();
-                    // Settings ▸ Export: Append Bit Depth to File Name, Segment Sequences /
-                    // Movie Files.
-                    modules.extend(self.segments(&m, &p).into_iter().enumerate().map(|(segment, (item, path))| PlannedOutput {
-                        item,
-                        path,
-                        module: module + 1,
-                        segment: segment + 1,
-                    }));
-                }
-                Some(_) => return Err(RenderStatus::Failed(format!("{} export is not available", om.format.label()))),
-                None if self.project.comp(it.comp).is_none() => return Err(RenderStatus::Failed("composition missing".into())),
-                None => return Err(RenderStatus::NeedsOutput),
-            }
+            modules.extend(self.module_outputs(it, module + 1, om, formats, &Writes::default())?);
         }
         Ok(modules)
     }
 
+    /// [`Session::outputs_of`] for output module number `module`. An automatic Version Number
+    /// passes over the names in `chosen`.
+    fn module_outputs(
+        &self,
+        it: &RenderQueueItem,
+        module: usize,
+        om: &OutputModule,
+        formats: Option<&[OutputFormat]>,
+        chosen: &Writes,
+    ) -> Result<Vec<PlannedOutput>, RenderStatus> {
+        let mut m = it.clone();
+        // Never copy the last run's history into each segment.
+        m.last_outputs.clear();
+        m.output = om.clone();
+        // Version Number: the token is filled in here, once for this render, or the item
+        // fails with the reason before anything is written.
+        let automatic = om.output.contains(VERSION_TOKEN) && self.project.comp(it.comp).is_some();
+        let resolved = if automatic {
+            Some(self.versioned_output(&m, &m.output, &|path| self.is_chosen(chosen, &m, path)).map_err(RenderStatus::Failed)?)
+        } else {
+            self.resolve_output(&m)
+        };
+        match resolved {
+            Some(p) if formats.is_none_or(|f| f.contains(&om.format)) => {
+                // Settings ▸ Export: Append Bit Depth to File Name, Segment Sequences /
+                // Movie Files.
+                let named = self.prefs.output_name(&p, om.output_bits());
+                let outputs = self.segments(&m, &named);
+                // Those settings change the name after the number was chosen: the file
+                // written would not be the one that was checked, every render would take the
+                // same number and write over the last one.
+                if automatic && !matches!(outputs.as_slice(), [(_, only)] if *only == p) {
+                    return Err(RenderStatus::Failed(output_version::NOT_WITH_NAME_SETTINGS.into()));
+                }
+                Ok(outputs.into_iter().enumerate().map(|(segment, (item, path))| PlannedOutput { item, path, module, segment: segment + 1 }).collect())
+            }
+            Some(_) => Err(RenderStatus::Failed(format!("{} export is not available", om.format.label()))),
+            None if self.project.comp(it.comp).is_none() => Err(RenderStatus::Failed("composition missing".into())),
+            None => Err(RenderStatus::NeedsOutput),
+        }
+    }
+
     /// What the next Render would write: for each queued item its [`Session::outputs_of`], and
-    /// the status of each queued item that has none.
+    /// the status of each queued item that has none. Outputs on the automatic Version Number take
+    /// numbers no other item of this render has: first the names that are fixed, then each
+    /// automatic item in queue order.
     pub(crate) fn queued_outputs(&self, formats: &[OutputFormat]) -> (Vec<Vec<PlannedOutput>>, Vec<(u64, RenderStatus)>) {
         let (mut items, mut problems) = (Vec::new(), Vec::new());
-        for it in self.project.render_queue.iter().filter(|i| i.is_queued()) {
-            match self.outputs_of(it, Some(formats)) {
-                Ok(modules) => items.push(modules),
+        let queued = || self.project.render_queue.iter().filter(|i| i.is_queued());
+        let automatic = |om: &OutputModule| om.output.contains(VERSION_TOKEN);
+        let mut chosen = Writes::default();
+        for it in queued() {
+            for (module, om) in it.output_modules().enumerate().filter(|(_, om)| !automatic(om)) {
+                // A module with no output is reported below, with its item.
+                if let Ok(outputs) = self.module_outputs(it, module + 1, om, Some(formats), &chosen) {
+                    self.choose(&mut chosen, &outputs);
+                }
+            }
+        }
+        for it in queued() {
+            let outputs: Result<Vec<_>, _> =
+                it.output_modules().enumerate().map(|(module, om)| self.module_outputs(it, module + 1, om, Some(formats), &chosen)).collect();
+            match outputs {
+                Ok(modules) => {
+                    let modules: Vec<_> = modules.into_iter().flatten().collect();
+                    self.choose(&mut chosen, modules.iter().filter(|o| automatic(&o.item.output)));
+                    items.push(modules);
+                }
                 Err(status) => problems.push((it.id, status)),
             }
         }
@@ -1287,10 +1568,11 @@ impl Session {
                 id,
                 project: self.project.to_json_compact(),
                 files: crate::offload::files_with_proxies(&self.project, &modes),
-                job: crate::offload::WorkerJob::Render { items, strict_footage: !allow_missing },
+                job: crate::offload::WorkerJob::Render { items: items.clone(), strict_footage: !allow_missing },
             };
             off.start(req, inbox.clone())?;
             let shared = Arc::new(JobShared::default());
+            shared.hold_versions(&items);
             lock(&shared.state).items_total = ids.len();
             self.render_job = Some(RenderJob { shared, thread: None, remote: Some(crate::offload::RemoteRender { id, inbox, ids: ids.clone() }) });
             self.install_output_plan(&ids, planned);
@@ -1310,6 +1592,7 @@ impl Session {
             cache_budget: self.export_cache_budget(),
         };
         let shared = Arc::new(JobShared::default());
+        shared.hold_versions(&work.items);
         if wait {
             effectcraft_render::passes::block_on(run_work(work, &shared, &mut |_| {}));
             self.render_job = Some(RenderJob { shared, thread: None, remote: None });
@@ -1346,6 +1629,12 @@ impl Session {
     }
 
     fn install_output_plan(&mut self, ids: &[u64], planned: Vec<Vec<OutputOutcome>>) {
+        // Files that are handed on are taken from now: the next number is above them also while
+        // this render runs ([`HandedOn`]). Before the first poll, which applies their updates.
+        if !self.outputs_on_disk() {
+            let names = ids.iter().zip(&planned).flat_map(|(id, outputs)| outputs.iter().map(|output| (*id, output.path.clone())));
+            self.handed_on.waiting.extend(names);
+        }
         // Both lists are in queue order. Refused items have already left Queued.
         if let Some(job) = &self.render_job {
             job.shared.plan_outputs(ids, &planned);
@@ -1429,6 +1718,13 @@ impl Session {
         let changed = !updates.is_empty();
         let mut post: Vec<(u64, String)> = vec![];
         if changed {
+            for u in &updates {
+                match u {
+                    ItemUpdate::Started { id, .. } => self.handed_on.start(*id),
+                    ItemUpdate::Finished { id, .. } => self.handed_on.finish(*id),
+                    ItemUpdate::Output { .. } => {}
+                }
+            }
             if let Some(last) = updates.iter().rev().find_map(ItemUpdate::outcome) {
                 self.last_render_item = Some(last);
             }

@@ -143,6 +143,10 @@ pub struct JobOptions<'a> {
     pub storage: Option<&'a dyn StorageQuota>,
     /// Overflow folders, in order.
     pub overflow: Vec<String>,
+    /// The job's files must be new (Version Number): opening one that is already there, at its
+    /// own place or in an overflow folder, fails the job instead of replacing it, so two renders
+    /// that chose the same free name cannot write over each other.
+    pub new_file: bool,
     /// Layer caches shared by the consecutive jobs of a Render Queue run (#3335): the job
     /// renders through them instead of fresh ones, and leaves the accelerator's pooled working
     /// textures for the next job (whoever holds the caches calls

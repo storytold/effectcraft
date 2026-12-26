@@ -16,6 +16,10 @@ use crate::{ExportError, Result, io as export_io};
 
 #[derive(Default)]
 pub(crate) struct Written {
+    /// `JobOptions::new_file`: a file that is already there is an error and stays as it is.
+    new_file: bool,
+    /// A `new_file` job found a file under its name: that render owns the name and its log.
+    refused_new_file: bool,
     created: Vec<NewOutput>,
     cleanup: std::collections::HashMap<PathBuf, CleanupDir>,
     // Staged names are never reused, even after their file was published or discarded.
@@ -727,6 +731,10 @@ fn lock_unsupported(e: &io::Error) -> bool {
 }
 
 impl Written {
+    pub(crate) fn new(new_file: bool) -> Self {
+        Self { new_file, ..Self::default() }
+    }
+
     /// None means the writer should use the spool. No descriptor for the
     /// spool escapes the lock except for a single-output seekable encoder.
     fn open(&mut self, path: &str, policy: impl Into<Policy>) -> Result<Option<Out<'static>>> {
@@ -763,6 +771,7 @@ impl Written {
         #[cfg(unix)]
         self.reserve_folder_with(folder, if policy == Policy::Strict { Policy::Shared } else { policy }, &mut lock)?;
         match fs::symlink_metadata(path) {
+            Ok(_) if self.new_file => return Err(self.refuse_new_file(path)),
             Ok(_) => {
                 #[cfg(unix)]
                 self.reserve_folder_with(folder, policy, &mut lock)?;
@@ -822,6 +831,11 @@ impl Written {
             Err(e) if staged_name => Err(export_io(format!("cannot stage {path}: {e}"))),
             Err(e) => Err(export_io(format!("cannot create {path}: {e}"))),
         }
+    }
+
+    /// Whether this job failed because another render had written its file first.
+    pub(crate) fn refused_new_file(&self) -> bool {
+        self.refused_new_file
     }
 
     /// A failed contender must never replace the owner's render log, even
@@ -901,6 +915,11 @@ impl Written {
         Ok(())
     }
 
+    fn refuse_new_file(&mut self, path: &str) -> ExportError {
+        self.refused_new_file = true;
+        export_io(format!("{path}: {}", io::Error::from(io::ErrorKind::AlreadyExists)))
+    }
+
     fn replace(&mut self, path: &str) -> Result<Option<Out<'static>>> {
         let mut original = open_regular(path).map_err(|e| export_io(format!("{path}: {e}")))?;
         single_link(&original).map_err(|e| export_io(format!("{path}: {e}")))?;
@@ -940,6 +959,10 @@ impl Written {
     /// cannot be read or that reports no size (and every volume off Unix): the write then fails
     /// if it does not fit. Free space equal to the need passes.
     pub fn ensure_room(&mut self, path: &str, new_bytes: u64) -> Result<()> {
+        // A new-file job replaces nothing: opening the file refuses it, with its own error.
+        if self.new_file {
+            return Ok(());
+        }
         let Ok(old) = fs::symlink_metadata(path) else { return Ok(()) };
         if !old.is_file() {
             return Ok(());
@@ -1087,7 +1110,10 @@ impl Written {
         #[cfg(not(target_arch = "wasm32"))]
         for output in self.created.iter_mut().filter(|output| output.staged.is_some()) {
             let dir = self.cleanup.get(parent(Path::new(&output.path))).ok_or_else(|| export_io("missing staging directory"))?;
-            output.publish(dir).map_err(|e| export_io(format!("cannot publish {}: {e}", output.path)))?;
+            output.publish(dir).map_err(|e| {
+                self.refused_new_file |= self.new_file && e.kind() == io::ErrorKind::AlreadyExists;
+                export_io(format!("cannot publish {}: {e}", output.path))
+            })?;
             check_stop()?;
         }
         let mut journals = std::mem::take(&mut self.journals);
@@ -2396,6 +2422,19 @@ mod tests {
         unknown.with_free_space(|_| None);
         unknown.ensure_room(first, u64::MAX).unwrap();
         unknown.ensure_room_for(dir.path(), u64::MAX).unwrap();
+    }
+
+    #[test]
+    fn a_new_file_job_is_refused_for_the_file_there_and_not_for_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        fs::write(&path, [0u8; 100]).unwrap();
+        let path = path.to_str().unwrap();
+        let mut files = Written::new(true);
+        files.with_free_space(|_| Some(0));
+        files.ensure_room(path, 50).unwrap();
+        assert!(files.stream(path, Policy::Strict).is_err());
+        assert!(files.refused_new_file(), "the other render's log must stay");
     }
 
     #[test]
