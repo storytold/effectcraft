@@ -300,6 +300,11 @@ impl History {
         self.ids.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// An id no state has: every state made from now on has a greater one.
+    pub(crate) fn boundary(&self) -> u64 {
+        self.ids().issue()
+    }
+
     /// The id of a state the history holds (a new one when it has none yet).
     pub fn id_of(&self, p: &Arc<Project>) -> u64 {
         self.ids().id_of(p)
