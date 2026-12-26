@@ -727,6 +727,22 @@ fn apply_launcher_shortcut(app: &mut EffectcraftApp, ctx: &egui::Context, key: e
     true
 }
 
+/// Plain Spacebar runs its shortcut (Play Current Preview) on the release: held, it is the Hand
+/// tool (After Effects), and a drag with it must not start or stop playback. Win+Space is a Win
+/// shortcut, not a plain Space tap. Returns whether the event is consumed here.
+fn space_key_continues(app: &EffectcraftApp, ctx: &egui::Context, key: egui::Key, pressed: bool, mods: egui::Modifiers, super_held: bool) -> bool {
+    if key != egui::Key::Space || (pressed && (mods.any() || super_held)) {
+        return false;
+    }
+    if pressed {
+        if app.dialog.is_none() {
+            ctx.data_mut(|d| d.insert_temp(space_tap_id(), true));
+        }
+        return true;
+    }
+    !ctx.data_mut(|d| d.remove_temp::<bool>(space_tap_id())).unwrap_or(false)
+}
+
 fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only: bool) {
     let super_start = app.super_held;
     app.super_held = super_after_events(ctx, super_start);
@@ -767,19 +783,8 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
     }
     let binds = bindings(&app.session);
     for (key, mods, pressed, physical_key, paste_offer, super_at) in events {
-        // Plain Spacebar runs its shortcut (Play Current Preview) on the release: held, it is
-        // the Hand tool (After Effects), and a drag with it must not start or stop playback.
-        // Win+Space is a Win shortcut, not a plain Space tap.
-        if key == egui::Key::Space && (!pressed || (!mods.any() && !super_at)) {
-            if pressed {
-                if app.dialog.is_none() {
-                    ctx.data_mut(|d| d.insert_temp(space_tap_id(), true));
-                }
-                continue;
-            }
-            if !ctx.data_mut(|d| d.remove_temp::<bool>(space_tap_id())).unwrap_or(false) {
-                continue;
-            }
+        if space_key_continues(app, ctx, key, pressed, mods, super_at) {
+            continue;
         }
         if key == egui::Key::Escape && app.dialog.is_some() {
             cancel_dialog(app, ctx);
