@@ -24,10 +24,13 @@ struct Dev {
     /// A software rasterizer (lavapipe / llvmpipe, as CI has): its pow / exp / division round
     /// differently again, so exact comparisons allow 1 LSB on a few bytes there.
     cpu: bool,
+    /// Last, so the device is gone before the next test makes one.
+    _lock: std::sync::MutexGuard<'static, ()>,
 }
 
 /// The test device, or `None` (the test skips) without a GPU, unless `EFFECTCRAFT_REQUIRE_GPU=1`.
 fn device() -> Option<Dev> {
+    let lock = crate::gpu_test::lock();
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle().with_env());
     let made = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()));
     let adapter = crate::gpu_test::require_gpu("display pass tests", made)?;
@@ -37,7 +40,7 @@ fn device() -> Option<Dev> {
     eprintln!("display pass tests on {:?} ({:?})", info.name, info.device_type);
     // (macOS CI runners' Metal is a virtual "Apple Paravirtual device": it rounds like a software one)
     let cpu = info.device_type == wgpu::DeviceType::Cpu || info.name.contains("Paravirtual");
-    Some(Dev { cpu, instance, adapter, device, queue })
+    Some(Dev { cpu, instance, adapter, device, queue, _lock: lock })
 }
 
 /// `compare`'s result is exact, or (software rasterizers) at most 1 LSB on at most 1 % of bytes.
