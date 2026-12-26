@@ -5,6 +5,8 @@
 //! an orbit or a pan on one direction. The mouse wheel and a pinch dolly, a two-finger trackpad
 //! swipe orbits and Shift + swipe pans ([`scroll_nav`]). Drags turn, pan and dolly the way the tool
 //! picked in that toolbar slot's fly-out does ([`variant`]).
+//! The value handles drawn over the viewer (effect and gradient points, mesh vertices, Range
+//! Selector bars) leave these drags to the view ([`handle_drag`]).
 //!
 //! The commands carry `navigate: true`, so the camera layer never moves: an orbit of the Active
 //! Camera view switches to the first custom view the user has not changed, started where the
@@ -60,7 +62,7 @@ fn z_press_id() -> egui::Id {
 /// Z is down as a key of its own: outside a text field and without Cmd or Ctrl (Cmd+Z is Undo,
 /// not the Zoom tool's key).
 fn z_key_down(ctx: &egui::Context) -> bool {
-    ctx.input(|i| i.key_down(egui::Key::Z) && !i.modifiers.command && !i.modifiers.ctrl) && !ctx.egui_wants_keyboard_input()
+    ctx.input(|i| i.key_down(egui::Key::Z) && !i.modifiers.command && !i.modifiers.ctrl) && !crate::framework::widget_has_keyboard(ctx)
 }
 
 /// On the frame a pointer button goes down, remember whether Z is held ([`z_key_down`]): only Z
@@ -249,6 +251,44 @@ pub(crate) fn overlay_drag(app: &mut EffectcraftApp, ui: &egui::Ui, resp: &egui:
         Err(e) => app.ui.status = e,
     }
     true
+}
+
+/// A handle drawn over the viewer of comp `cid` that drags a value. With held-key navigation it
+/// leaves the navigation drags to the view: while Space or Z is held it only senses hover, so the
+/// press is the viewer's, and the middle button and Alt + right-drag on it move the view (or the
+/// picture) as on the bare viewer. The flag says this frame's drag is such a one: the caller must
+/// not move its value.
+pub(crate) fn handle_drag(app: &mut EffectcraftApp, ui: &egui::Ui, rect: egui::Rect, id: egui::Id, cid: ItemId, map: &ViewerMap) -> (egui::Response, bool) {
+    let on = app.session.project.comp(cid).is_some_and(|c| scheme_on(app, c));
+    let aside = on && nav_key_held(app, ui.ctx());
+    let resp = ui.interact(rect, id, if aside { egui::Sense::hover() } else { egui::Sense::drag() });
+    let mut navigating = on && overlay_drag(app, ui, &resp, cid, map);
+    if on && !navigating && resp.dragged_by(egui::PointerButton::Middle) {
+        // The Active Camera view's picture slides.
+        let d = ui.input(|i| if i.pointer.button_pressed(egui::PointerButton::Middle) { Vec2::ZERO } else { i.pointer.delta() });
+        if d.x.is_finite() && d.y.is_finite() {
+            app.ui.viewer.pan = [app.ui.viewer.pan[0] + d.x, app.ui.viewer.pan[1] + d.y];
+        }
+        navigating = true;
+    }
+    (resp, navigating)
+}
+
+/// With held-key navigation Shift and Alt belong to the whole swipe: let go before the fingers
+/// lift, the rest of a pan or a dolly does not turn into an orbit. A Shift + swipe moves the way
+/// the fingers do (egui's own scroll turns it sideways while Shift is held).
+pub(super) fn whole_gesture(app: &EffectcraftApp, cid: ItemId, scroll: &mut crate::panels::ViewerScroll) {
+    if nav_view(app, cid).is_none() || !scroll.trackpad || scroll.momentum {
+        return;
+    }
+    scroll.shift |= scroll.held_shift;
+    if scroll.held_alt {
+        // egui keeps scrolling vertically for the whole gesture: that is still the dolly.
+        scroll.zoom *= (scroll.pan.y / 300.0).exp();
+        scroll.pan = Vec2::ZERO;
+    } else if scroll.shift {
+        scroll.pan = scroll.raw;
+    }
 }
 
 /// What one camera step moves: the current view the way camera tool `tool` does; `navigate`

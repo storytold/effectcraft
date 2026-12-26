@@ -210,6 +210,34 @@ pub(crate) struct ViewerScroll {
     /// This frame has a pinch of its own (a zoom gesture or two fingers on a touch screen): part
     /// of `zoom` that is never a swipe's momentum.
     pub pinch: bool,
+    /// What the wheel events moved this frame, both ways: `pan` is egui's, which it turns sideways
+    /// while Shift is held. Events with Alt, Cmd or Ctrl are left out.
+    pub raw: egui::Vec2,
+    /// Shift was held at any time during the gesture under way (one that began with
+    /// [`egui::TouchPhase::Start`]), or with the last wheel event.
+    pub held_shift: bool,
+    /// Alt was held at any time during the gesture under way.
+    pub held_alt: bool,
+}
+
+/// The modifiers of the scroll gesture under way, kept as egui keeps them: taken as it starts,
+/// added when pressed during it.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct ScrollLatch {
+    shift: bool,
+    alt: bool,
+    gesture: bool,
+}
+
+impl ScrollLatch {
+    fn after(self, phase: egui::TouchPhase, mods: egui::Modifiers) -> Self {
+        match phase {
+            egui::TouchPhase::Start => Self { shift: mods.shift, alt: mods.alt, gesture: true },
+            egui::TouchPhase::Move if self.gesture => Self { shift: self.shift || mods.shift, alt: self.alt || mods.alt, gesture: true },
+            egui::TouchPhase::End | egui::TouchPhase::Cancel => Self { gesture: false, ..self },
+            _ => Self { shift: mods.shift, alt: false, gesture: false },
+        }
+    }
 }
 
 /// Splits the frame's scroll input into a viewer pan and a zoom: a mouse wheel zooms and a
@@ -283,7 +311,29 @@ pub(crate) fn viewer_scroll(ctx: &egui::Context) -> ViewerScroll {
     }
     let shift = shift || ctx.input(|i| i.modifiers.shift);
     let pinch = ctx.input(|i| i.multi_touch().is_some() || i.events.iter().any(|e| matches!(e, egui::Event::Zoom(_))));
-    ViewerScroll { pan, zoom, trackpad, wheel_lines, wheel_modified, momentum, shift, pinch }
+    let held_id = egui::Id::unique("viewer-scroll-held");
+    let before: ScrollLatch = ctx.data(|d| d.get_temp(held_id)).unwrap_or_default();
+    let held = ctx.input(|i| {
+        i.events.iter().fold(before, |held, e| match e {
+            egui::Event::MouseWheel { phase, modifiers, .. } => held.after(*phase, *modifiers),
+            _ => held,
+        })
+    });
+    if held != before {
+        ctx.data_mut(|d| d.insert_temp(held_id, held));
+    }
+    let line = ctx.options(|o| o.input_options.line_scroll_speed);
+    let raw = ctx.input(|i| {
+        i.events.iter().fold(egui::Vec2::ZERO, |sum, e| match e {
+            egui::Event::MouseWheel { unit, delta, modifiers, phase: egui::TouchPhase::Move, .. }
+                if !(modifiers.alt || modifiers.ctrl || modifiers.command) && delta.x.is_finite() && delta.y.is_finite() =>
+            {
+                sum + if *unit == egui::MouseWheelUnit::Point { *delta } else { *delta * line }
+            }
+            _ => sum,
+        })
+    });
+    ViewerScroll { pan, zoom, trackpad, wheel_lines, wheel_modified, momentum, shift, pinch, raw, held_shift: held.shift, held_alt: held.alt }
 }
 
 /// A panel of options laid out top-down from `rect.min`, which returns where they end: they

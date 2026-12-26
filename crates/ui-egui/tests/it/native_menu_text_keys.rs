@@ -73,20 +73,20 @@ fn click(h: &mut Harness<'_, EffectcraftApp>, at: Pos2, window: Option<&Host>) {
 /// Stand-in OS windows for floating panels: each runs its own pass with its own input, and
 /// asking one for the clipboard text gives it "pasted".
 #[derive(Default)]
-struct Windows {
+pub(crate) struct Windows {
     window: Option<ViewportId>,
     events: HashMap<ViewportId, Vec<Event>>,
 }
 
-type Host = Rc<RefCell<Windows>>;
+pub(crate) type Host = Rc<RefCell<Windows>>;
 
-fn to_window(host: &Host, event: Event) {
+pub(crate) fn to_window(host: &Host, event: Event) {
     let mut host = host.borrow_mut();
     let Some(window) = host.window else { panic!("no floating panel window") };
     host.events.entry(window).or_default().push(event);
 }
 
-fn native_windows(h: &mut Harness<'_, EffectcraftApp>) -> Host {
+pub(crate) fn native_windows(h: &mut Harness<'_, EffectcraftApp>) -> Host {
     let host = Host::default();
     let shared = host.clone();
     egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {

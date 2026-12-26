@@ -323,17 +323,19 @@ pub fn viewer_hook(
                     let hr = Rect::from_center_size(s, vec2(16.0, 16.0));
                     let id = egui::Id::unique(("viewer-fx-pt", pr.uid));
                     // The picker owns the click. Preview handles must not steal it or start a drag.
-                    let resp = (!picking).then(|| ui.interact(hr, id, Sense::drag()));
-                    let col = if picked_prop == Some(pr.uid) || resp.as_ref().is_some_and(|r| r.hovered() || r.dragged()) { t.accent } else { Color32::WHITE };
+                    let resp = (!picking).then(|| crate::panels::viewer::navigate::handle_drag(app, ui, hr, id, ectx.comp_id, map));
+                    let col =
+                        if picked_prop == Some(pr.uid) || resp.as_ref().is_some_and(|(r, _)| r.hovered() || r.dragged()) { t.accent } else { Color32::WHITE };
                     fw::draw_crosshair(painter, s + vec2(1.0, 1.0), 5.0, Color32::from_black_alpha(160));
                     fw::draw_crosshair(painter, s, 5.0, col);
                     app.auto.add(&format!("viewer.effectPoint.{}", pr.uid), hr, &pr.name);
-                    let Some(resp) = resp else { continue };
+                    let Some((resp, navigating)) = resp else { continue };
                     if resp.hovered() {
                         ctx.set_cursor_icon(egui::CursorIcon::Move);
                         resp.clone().on_hover_text(format!("{}: {}", crate::i18n::effects::group(&g.match_id, &g.name), pr.name));
                     }
-                    if resp.dragged()
+                    if !navigating
+                        && resp.dragged()
                         && let Some(pos) = resp.interact_pointer_pos()
                         && let Some(lp) = fw::comp_to_layer(&fm, map.to_comp(pos))
                     {

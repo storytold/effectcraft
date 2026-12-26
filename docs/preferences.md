@@ -286,7 +286,9 @@ Commands (CLI, MCP, control channel):
   toolbar slot's fly-out. These moves never edit the camera layer: on the Active Camera view an
   orbit switches to the first custom view not yet changed, started at the camera (with Custom
   Views 1 to 3 all changed it moves nothing and the status line says so), and a pan or a dolly
-  slides or magnifies the picture. A Z tap still picks the Zoom tool, on its release.
+  slides or magnifies the picture. A Z tap still picks the Zoom tool, on its release
+  (or before a key typed while Z is still down). The value handles over the viewer leave these
+  drags to the view.
 - `scripting.allowScriptsWriteFiles` (off): the scripting file / network gate, including `File.execute()`.
 - `scripting.warnExecutingFiles` (on): `File.execute()` asks before opening a file.
 - `scripting.editorFontSize` (13 pt), `scripting.syntaxHighlighting` (on), `scripting.lineNumbers` (on),

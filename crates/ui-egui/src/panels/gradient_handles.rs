@@ -11,7 +11,7 @@
 use effectcraft_engine::geom::Mat3;
 use effectcraft_engine::project::{Layer, LayerId, Node, PropGroup, Property};
 use effectcraft_engine::render::EvalCtx;
-use egui::{Color32, Rect, Sense, Stroke, vec2};
+use egui::{Color32, Rect, Stroke, vec2};
 use serde_json::json;
 
 use super::fx_widgets as fw;
@@ -77,7 +77,7 @@ pub fn viewer_hook(
             for (pr, s) in pts.iter().zip(screen) {
                 let hr = Rect::from_center_size(s, vec2(16.0, 16.0));
                 let id = egui::Id::unique(("viewer-gradient-pt", pr.uid));
-                let resp = ui.interact(hr, id, Sense::drag());
+                let (resp, navigating) = crate::panels::viewer::navigate::handle_drag(app, ui, hr, id, ectx.comp_id, map);
                 let col = if resp.hovered() || resp.dragged() { t.accent } else { Color32::WHITE };
                 fw::draw_crosshair(painter, s + vec2(1.0, 1.0), 5.0, Color32::from_black_alpha(160));
                 fw::draw_crosshair(painter, s, 5.0, col);
@@ -86,7 +86,8 @@ pub fn viewer_hook(
                     ctx.set_cursor_icon(egui::CursorIcon::Move);
                     resp.clone().on_hover_text(format!("{}: {}", g.name, pr.name));
                 }
-                if resp.dragged()
+                if !navigating
+                    && resp.dragged()
                     && let Some(pos) = resp.interact_pointer_pos()
                     && let Some(lp) = fw::comp_to_layer(&pm, map.to_comp(pos))
                 {

@@ -1251,7 +1251,8 @@ fn phase_hover(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
         // The mouse wheel and a trackpad pinch zoom around the pointer; a two-finger trackpad
         // scroll pans. With general.viewerWheelScrubbing, an unmodified wheel steps frames
         // instead, including the smoothed tail of that notch so it does not zoom or pan (#1218).
-        let scroll = super::viewer_scroll(&ctx);
+        let mut scroll = super::viewer_scroll(&ctx);
+        navigate::whole_gesture(app, v.cid, &mut scroll);
         let scrub = wheel_scrub_frames(&ctx, app.session.prefs.general.viewer_wheel_scrubbing, &scroll);
         // With held-key navigation the scroll moves the 3D view (never the camera layer).
         let (nav_pan, nav_zoom) = if scrub.is_none() && area.contains(hp) { navigate::scroll_nav(app, v.cid, &scroll, zoom) } else { (false, false) };

@@ -5,6 +5,7 @@
 //! layer; the toolbar's camera tools still do. 2D comps and the default setting are unchanged.
 
 use effectcraft_engine::Session;
+use effectcraft_engine::project::LayerId;
 use effectcraft_engine::render::three_d::{View3D, ViewCam, Views3D};
 use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::state::Tool;
@@ -724,4 +725,206 @@ fn an_orbit_of_the_active_camera_view_keeps_the_changed_custom_views() {
     assert_eq!(h.state().ui.status, status, "a swipe says it too");
     assert_eq!(views(&h), before, "no view moved, still looking through the camera");
     assert_eq!(pos3(&mut h, camera, "position"), p0, "the camera layer never moved");
+}
+
+/// Z picks the Zoom tool on its release, but a key typed while it is still down comes after it:
+/// Z, V, then Z up ends on the Selection tool. A modifier pressed while Z is down is no such key.
+#[test]
+fn a_key_typed_before_z_is_up_runs_after_the_z_tap() {
+    let (mut h, _) = on_custom1(HELD);
+    h.state_mut().ui.tool = Tool::Rectangle;
+    for (k, pressed) in [(Key::Z, true), (Key::V, true), (Key::V, false), (Key::Z, false)] {
+        key(&h, k, pressed, Modifiers::NONE);
+        h.step();
+    }
+    h.run_steps(2);
+    assert_eq!(h.state().ui.tool, Tool::Selection, "Z then V, in the order typed");
+
+    h.state_mut().ui.tool = Tool::Rectangle;
+    key(&h, Key::Z, true, Modifiers::NONE);
+    h.step();
+    key(&h, Key::ShiftLeft, true, Modifiers::SHIFT);
+    h.step();
+    assert_eq!(h.state().ui.tool, Tool::Rectangle, "Shift types nothing: the Z tap still waits");
+    key(&h, Key::ShiftLeft, false, Modifiers::NONE);
+    key(&h, Key::Z, false, Modifiers::NONE);
+    h.run_steps(2);
+    assert_eq!(h.state().ui.tool, Tool::Zoom, "and is a tap on its release");
+}
+
+/// The viewer as the focused widget leaves the keys to the app, so Z held still dollies there.
+#[test]
+fn z_held_dollies_with_the_viewer_focused() {
+    use craft_ui::runtime::focus::{FocusTarget, request};
+    let (mut h, _) = on_custom1(HELD);
+    let viewer = egui::Id::unique("viewer-interact");
+    request(&h.ctx, FocusTarget::Id(viewer));
+    h.run_steps(2);
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(viewer));
+    let c = empty_point(&h);
+    let e0 = cam(&h, View3D::Custom1).eye;
+    drag_with(&mut h, c, c + egui::vec2(0.0, 40.0), PointerButton::Primary, Modifiers::NONE, &[Key::Z]);
+    assert_ne!(cam(&h, View3D::Custom1).eye, e0, "Z + drag dollied");
+}
+
+/// With Composition in a window of its own the keys are handed to the main window, the pointer is
+/// not: a Z drag there dollies and is still no tap.
+#[test]
+fn a_z_drag_in_a_composition_window_is_no_tap() {
+    use crate::native_menu_text_keys::{native_windows, to_window};
+    let (mut h, _) = on_custom1(HELD);
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "window.panelWindow", json!({"panel": "Composition", "window": true})).unwrap();
+    let host = native_windows(&mut h);
+    settle(&mut h);
+    let c = empty_point(&h);
+    let e0 = cam(&h, View3D::Custom1).eye;
+    let z = |pressed| Event::Key { key: Key::Z, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let mut events = vec![Event::PointerMoved(c), z(true), button(c, true)];
+    events.extend((1..=4).map(|i| Event::PointerMoved(c + egui::vec2(0.0, 10.0 * i as f32))));
+    events.extend([button(c + egui::vec2(0.0, 40.0), false), z(false)]);
+    for e in events {
+        to_window(&host, e);
+        h.run_steps(2);
+    }
+    assert_ne!(cam(&h, View3D::Custom1).eye, e0, "Z + drag dollied");
+    assert_eq!(h.state().ui.tool, Tool::Selection, "the dolly did not end as a Z tap");
+}
+
+/// A handle that drags a value in the viewer (mesh vertex, effect point, gradient point, Range
+/// Selector bar) leaves the navigation drags to the view: Space, Z, the middle button and
+/// Alt + right-drag move the view and change nothing in the comp. A plain drag still moves it.
+#[test]
+fn navigation_drags_on_a_value_handle_move_the_view_and_not_the_value() {
+    for (kind, id) in
+        [("Mesh Warp", "viewer.meshWarp."), ("Circle", "viewer.effectPoint."), ("gradient", "viewer.gradientPoint."), ("range", "viewer.textRange.")]
+    {
+        let (mut h, solid) = on_custom1(HELD);
+        let s = &mut h.state_mut().session;
+        let (layer, group) = match kind {
+            "gradient" => {
+                let l = s.execute("layer.newShape", json!({"kind": "rect"})).unwrap()["layer"].as_u64().unwrap();
+                s.execute("layer.addShapeItem", json!({"layer": l, "kind": "gfill"})).unwrap();
+                let contents = s.active_comp().unwrap().layer(LayerId(l)).unwrap().props.sub("contents").unwrap().clone();
+                (l, contents.groups().find(|g| g.match_id == "gfill").unwrap().uid)
+            }
+            "range" => {
+                let l = s.execute("layer.newText", json!({"text": "abcdefgh", "size": 60})).unwrap()["layer"].as_u64().unwrap();
+                s.execute("layer.addTextAnimator", json!({"layer": l, "property": "fillColor"})).unwrap();
+                let text = s.active_comp().unwrap().layer(LayerId(l)).unwrap().props.sub("text").unwrap().clone();
+                let animator = text.sub("animators").unwrap().groups().next().unwrap();
+                // Halfway, so that the End bar has room to move either way.
+                let end = animator.sub("selectors").unwrap().groups().next().unwrap().get("end").unwrap().uid;
+                s.execute("prop.set", json!({"layer": l, "prop": end, "value": 50})).unwrap();
+                (l, animator.uid)
+            }
+            effect => (solid, s.execute("effect.apply", json!({"layers": [solid], "effect": effect})).unwrap()["effects"][0].as_u64().unwrap()),
+        };
+        s.execute("layer.setSwitch", json!({"layer": layer, "switch": "threeD", "value": true})).unwrap();
+        s.execute("layer.select", json!({"layers": [layer]})).unwrap();
+        s.state.selected_props = vec![(LayerId(layer), group)];
+        settle(&mut h);
+        let handle = |h: &Harness<'_, EffectcraftApp>| {
+            let e = h.state().auto.elements.iter().rfind(|e| e.id.starts_with(id)).unwrap_or_else(|| panic!("{kind}: no handle")).id.clone();
+            centre(h, &e)
+        };
+        let layers = |h: &Harness<'_, EffectcraftApp>| serde_json::to_value(&h.state().session.active_comp().unwrap().layers).unwrap();
+        let by = egui::vec2(30.0, 20.0);
+        for (button, mods, keys) in [
+            (PointerButton::Primary, Modifiers::NONE, vec![Key::Space]),
+            (PointerButton::Primary, Modifiers::NONE, vec![Key::Z]),
+            (PointerButton::Middle, Modifiers::NONE, vec![]),
+            (PointerButton::Secondary, Modifiers::ALT, vec![]),
+        ] {
+            let (before, view) = (layers(&h), cam(&h, View3D::Custom1));
+            let at = handle(&h);
+            drag_with(&mut h, at, at + by, button, mods, &keys);
+            assert_eq!(layers(&h), before, "{kind} {button:?} {keys:?}: the value stays");
+            assert_ne!(cam(&h, View3D::Custom1), view, "{kind} {button:?} {keys:?}: the view moved");
+            h.state_mut().session.execute("view.reset3DView", json!({})).unwrap();
+            settle(&mut h);
+        }
+        let before = layers(&h);
+        let at = handle(&h);
+        drag_with(&mut h, at, at + by, PointerButton::Primary, Modifiers::NONE, &[]);
+        assert_ne!(layers(&h), before, "{kind}: a plain drag still moves it");
+    }
+}
+
+/// On the Active Camera view the middle button on a value handle slides the picture, as on the
+/// bare viewer, and moves no value.
+#[test]
+fn a_middle_drag_on_a_handle_of_the_active_camera_view_slides_the_picture() {
+    let (mut h, solid) = harness(HELD);
+    let s = &mut h.state_mut().session;
+    let fx = s.execute("effect.apply", json!({"layers": [solid], "effect": "Circle"})).unwrap()["effects"][0].as_u64().unwrap();
+    s.state.selected_props = vec![(LayerId(solid), fx)];
+    settle(&mut h);
+    let id = h.state().auto.elements.iter().find(|e| e.id.starts_with("viewer.effectPoint.")).expect("a point").id.clone();
+    let at = centre(&h, &id);
+    let before = serde_json::to_value(&h.state().session.active_comp().unwrap().layers).unwrap();
+    drag_with(&mut h, at, at + egui::vec2(30.0, 20.0), PointerButton::Middle, Modifiers::NONE, &[]);
+    assert_eq!(serde_json::to_value(&h.state().session.active_comp().unwrap().layers).unwrap(), before, "the value stays");
+    assert!(h.state().ui.viewer.pan[0] > 0.0, "the picture slid: {:?}", h.state().ui.viewer.pan);
+}
+
+/// Shift + swipe pans the way the fingers move, also up and down (egui's own scroll turns a swipe
+/// sideways while Shift is held).
+#[test]
+fn a_vertical_shift_swipe_pans_vertically() {
+    let (mut h, _) = on_custom1(HELD);
+    let over = centre(&h, "viewer.comp");
+    let c0 = cam(&h, View3D::Custom1);
+    wheel(&mut h, over, egui::vec2(0.0, 40.0), egui::MouseWheelUnit::Point, egui::MouseWheelSource::Trackpad, Modifiers::SHIFT);
+    let c1 = cam(&h, View3D::Custom1);
+    // The view is level, so the screen's sideways direction is flat: a vertical pan changes the
+    // eye's height and moves it none that way.
+    let moved = [c1.eye[0] - c0.eye[0], c1.eye[1] - c0.eye[1], c1.eye[2] - c0.eye[2]];
+    let sideways = moved[0] * (c0.poi[2] - c0.eye[2]) - moved[2] * (c0.poi[0] - c0.eye[0]);
+    assert!(moved[1].abs() > 1.0 && sideways.abs() / dist(&c0) < 1e-6, "{c0:?} -> {c1:?}");
+
+    let (mut h, _) = harness(HELD);
+    let over = centre(&h, "viewer.comp");
+    wheel(&mut h, over, egui::vec2(0.0, 40.0), egui::MouseWheelUnit::Point, egui::MouseWheelSource::Trackpad, Modifiers::SHIFT);
+    let pan = h.state().ui.viewer.pan;
+    assert!(pan[0] == 0.0 && pan[1] > 0.0, "the Active Camera view's picture too: {pan:?}");
+}
+
+/// Shift and Alt belong to the whole swipe: let go before the fingers lift, the rest of a pan or a
+/// dolly does not turn into an orbit.
+#[test]
+fn letting_go_of_shift_or_alt_during_a_swipe_never_orbits() {
+    for mods in [Modifiers::SHIFT, Modifiers::ALT] {
+        let (mut h, _) = on_custom1(HELD);
+        let over = centre(&h, "viewer.comp");
+        let direction = |h: &Harness<'_, EffectcraftApp>| {
+            let c = cam(h, View3D::Custom1);
+            let d = [c.poi[0] - c.eye[0], c.poi[1] - c.eye[1], c.poi[2] - c.eye[2]];
+            d.map(|v| v / dist(&c))
+        };
+        let same = |a: [f64; 3], b: [f64; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-6);
+        let d0 = direction(&h);
+        let event = |phase, delta, modifiers| Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta,
+            modifiers,
+            phase,
+            source: egui::MouseWheelSource::Trackpad,
+        };
+        h.event(Event::PointerMoved(over));
+        h.step();
+        h.event(Event::ModifiersChanged(mods));
+        h.event(event(egui::TouchPhase::Start, egui::Vec2::ZERO, mods));
+        h.event(event(egui::TouchPhase::Move, egui::vec2(0.0, 40.0), mods));
+        h.run_steps(3);
+        let c1 = cam(&h, View3D::Custom1);
+        h.event(Event::ModifiersChanged(Modifiers::NONE));
+        h.event(event(egui::TouchPhase::Move, egui::vec2(0.0, 40.0), Modifiers::NONE));
+        h.run_steps(3);
+        h.event(event(egui::TouchPhase::End, egui::Vec2::ZERO, Modifiers::NONE));
+        h.run_steps(30);
+        assert_ne!(cam(&h, View3D::Custom1), c1, "{mods:?}: the rest of the swipe still moved the view");
+        assert!(same(direction(&h), d0), "{mods:?}: and turned nothing");
+    }
 }
