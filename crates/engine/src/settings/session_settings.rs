@@ -126,6 +126,11 @@ impl Session {
         let accountant = effectcraft_render::memory::Accountant::global();
         let layers: std::sync::Arc<dyn effectcraft_render::memory::MemoryHolder> = self.layer_cache.clone();
         accountant.register(&layers);
+        // (turned off: stop watching what the system has left now, not at the next memory tick,
+        // and before the new budget is balanced)
+        if !self.prefs.memory.reduce_cache_when_low {
+            accountant.set_system_room(crate::sysinfo::process_memory, None);
+        }
         accountant.set_budget(b.bytes);
         // (what one file's decoded planes may take follows it once the RAM is read, at least the
         // fixed limit; until then the host's reader asks when a request is over that, #3749)
