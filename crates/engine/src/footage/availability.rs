@@ -273,6 +273,7 @@ impl Update {
         }
         let dirty = s.is_dirty();
         s.project = self.after;
+        s.history.retarget_branches(&self.before, &s.project);
         s.bump();
         if !dirty {
             s.mark_saved();

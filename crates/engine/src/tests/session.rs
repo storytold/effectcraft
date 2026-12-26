@@ -1416,3 +1416,44 @@ fn a_comp_brought_back_by_undo_or_redo_keeps_its_3d_views() {
     assert_eq!(s.state.views3d.get(&cid), Some(&views), "redoing the comp's creation brings it back with its views");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Reading footage from disk on its own (a reload of a changed file, the footage check, the
+/// watcher finding a file gone) is no edit: an undone branch of the History panel stays reachable.
+#[test]
+fn a_read_from_disk_keeps_the_undone_branches() {
+    use effectcraft_project::{Footage, FootageKind};
+    struct Sized;
+    impl crate::Importer for Sized {
+        fn probe(&self, path: &str) -> Result<Footage, String> {
+            let width = std::fs::metadata(path).map_err(|e| e.to_string())?.len() as u32;
+            Ok(Footage { path: path.into(), kind: FootageKind::Still, width, height: 1, ..Default::default() })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.png");
+    let path = file.to_string_lossy().to_string();
+    for (command, gone) in [("footage.reloadChanged", false), ("footage.reloadChanged", true), ("footage.check", true)] {
+        std::fs::write(&file, b"old").unwrap();
+        let mut s = Session { importer: Some(std::sync::Arc::new(Sized)), ..Default::default() };
+        s.execute("file.import", json!({"paths": [&path]})).unwrap();
+        s.execute("comp.new", json!({"width": 64, "height": 64, "duration": 1})).unwrap();
+        s.execute("footage.reloadChanged", json!({})).unwrap();
+        s.execute("layer.newSolid", json!({"name": "Lost work"})).unwrap();
+        let branch = s.current_state_id();
+        assert!(s.undo());
+        s.execute("layer.newSolid", json!({"name": "Other"})).unwrap();
+        assert!(s.undo());
+
+        if gone {
+            std::fs::remove_file(&file).unwrap();
+        } else {
+            std::fs::write(&file, b"changed").unwrap();
+        }
+        let before = s.project.clone();
+        s.execute(command, json!({"wait": true})).unwrap();
+        assert!(before.items != s.project.items, "{command}, gone {gone}: the premise, the read changed the footage");
+
+        s.execute("layer.newNull", json!({})).unwrap();
+        assert!(s.goto_history(&branch), "{command}, gone {gone}: the undone branch can be reached");
+    }
+}

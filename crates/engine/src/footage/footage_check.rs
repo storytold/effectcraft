@@ -284,6 +284,8 @@ fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>, serv
     let (mut missing, mut probed, mut moved, mut changed) = (0, 0, 0, false);
     let mut unreadable = vec![];
     let mut unverified = vec![];
+    // (undone branches hang on this very project: they go on to its copy below)
+    let fork = s.history.branches.iter().find(|b| std::sync::Arc::ptr_eq(&b.parent, &s.project)).map(|b| b.parent.clone());
     for (source, f) in found {
         let Some(cur) = source.current(std::sync::Arc::make_mut(&mut s.project)) else { continue };
         let unavailable = match f {
@@ -349,6 +351,9 @@ fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>, serv
             cur.missing = unavailable;
             changed = true;
         }
+    }
+    if let Some(before) = fork {
+        s.history.retarget_branches(&before, &s.project);
     }
     if changed {
         let dirty = s.is_dirty();
