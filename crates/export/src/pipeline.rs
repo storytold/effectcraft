@@ -2516,6 +2516,9 @@ mod tests {
 
     #[test]
     fn a_thread_limit_bounds_the_frames_rendering_at_once_and_a_change_applies_to_the_next_batch() {
+        if overridden(&[CPU_INFLIGHT_ENV]) {
+            return;
+        }
         let pool = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
         let limit = AtomicUsize::new(2);
         with_options(crate::JobOptions { render_threads: Some(&limit), ..Default::default() }, None, |cx| {
@@ -2537,6 +2540,9 @@ mod tests {
     /// of the machine, which would widen a movie's cap with no limit set.
     #[test]
     fn auto_cpu_frames_are_not_held_to_the_render_threads_limit() {
+        if overridden(&[CPU_INFLIGHT_ENV]) {
+            return;
+        }
         struct Measured;
         impl effectcraft_render::Accelerator for Measured {
             fn name(&self) -> String {

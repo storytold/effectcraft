@@ -119,6 +119,8 @@ Commands (CLI, MCP, control channel):
   with it: encoding image sequences, reducing animated GIF frames to their palette, and converting
   frames to a video encoder's input. Video encoding, reading footage and the GPU use their own
   threads and are not limited, nor are one-off exports, previews and renders in a browser worker.
+  If the system cannot start the threads of a limited pool, that batch renders without the limit
+  and the log says so.
 - `memory.gpuFramesInFlight`: GPU Frames Rendered at Once (`auto`, `1`, `2`, `3`): how many
   frames the Render Queue renders on the GPU at once. Auto measures the GPU memory after the
   job's first GPU frame and fits up to 3 frames into the GPU memory cap (by default a
