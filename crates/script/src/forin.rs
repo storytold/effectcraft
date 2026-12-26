@@ -11,13 +11,29 @@ const REGEX_AFTER: &[&str] = &["return", "typeof", "instanceof", "in", "of", "ne
 enum Tok {
     Word(usize, usize),
     Punct(u8),
-    Value, // a string, number or regular expression
+    Value, // a string, number, regular expression or member name (`o.in`)
 }
 
-/// `code` with each `for (… in X)` turned into `for (… in __forIn(X))`.
-pub(crate) fn rewrite(code: &str) -> std::borrow::Cow<'_, str> {
+#[derive(Default)]
+struct Scan {
+    toks: Vec<(Tok, usize)>, // token and its start byte
+    /// Block comments and template literals (start, end): text that can span lines.
+    blocks: Vec<(usize, usize)>,
+    template: bool,
+}
+
+/// The block comments and template literals of `code` (start and end bytes).
+pub(crate) fn blocks(code: &str) -> Vec<(usize, usize)> {
+    scan(code).blocks
+}
+
+fn scan(code: &str) -> Scan {
     let b = code.as_bytes();
-    let mut toks: Vec<(Tok, usize)> = Vec::new(); // token and its start byte
+    let Scan { mut toks, mut blocks, mut template } = Scan::default();
+    // For each open `(`: does it hold the condition of an `if`, `while`, `for` or `with`? A `/`
+    // after its `)` starts a regular expression; after any other `)` it divides.
+    let mut parens: Vec<bool> = Vec::new();
+    let mut after_condition = false;
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
@@ -25,14 +41,21 @@ pub(crate) fn rewrite(code: &str) -> std::borrow::Cow<'_, str> {
         match c {
             b' ' | b'\t' | b'\r' | b'\n' => i += 1,
             b'/' if b.get(i + 1) == Some(&b'/') => i = memchr(b, i, b'\n'),
-            b'/' if b.get(i + 1) == Some(&b'*') => i = code[i + 2..].find("*/").map_or(b.len(), |e| i + 4 + e),
-            b'/' if regex_allowed(code, toks.last().map(|t| t.0)) => {
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i = code[i + 2..].find("*/").map_or(b.len(), |e| i + 4 + e);
+                blocks.push((start, i));
+            }
+            b'/' if regex_allowed(code, toks.last().map(|t| t.0), after_condition) => {
                 i = skip_regex(b, i);
                 toks.push((Tok::Value, start));
             }
             b'"' | b'\'' | b'`' => {
                 i = skip_string(b, i, c);
                 toks.push((Tok::Value, start));
+                if c == b'`' {
+                    template = true;
+                    blocks.push((start, i));
+                }
             }
             _ if c.is_ascii_digit() => {
                 while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'.') {
@@ -44,13 +67,29 @@ pub(crate) fn rewrite(code: &str) -> std::borrow::Cow<'_, str> {
                 while i < b.len() && (b[i] == b'_' || b[i] == b'$' || b[i].is_ascii_alphanumeric() || b[i] >= 0x80) {
                     i += 1;
                 }
-                toks.push((Tok::Word(start, i), start));
+                let member = toks.last().is_some_and(|t| t.0 == Tok::Punct(b'.'));
+                toks.push((if member { Tok::Value } else { Tok::Word(start, i) }, start));
             }
             _ => {
                 i += 1;
+                match c {
+                    b'(' => parens.push(matches!(toks.last(), Some(&(Tok::Word(s, e), _)) if ["if", "while", "for", "with"].contains(&&code[s..e]))),
+                    b')' => after_condition = parens.pop().unwrap_or(false),
+                    _ => {}
+                }
                 toks.push((Tok::Punct(c), start));
             }
         }
+    }
+    Scan { toks, blocks, template }
+}
+
+/// `code` with each `for (… in X)` turned into `for (… in __forIn(X))`. Code with a template
+/// literal is modern JavaScript, not ExtendScript, and stays as it is.
+pub(crate) fn rewrite(code: &str) -> std::borrow::Cow<'_, str> {
+    let Scan { toks, template, .. } = scan(code);
+    if template {
+        return std::borrow::Cow::Borrowed(code);
     }
     let word = |t: Tok, w: &str| matches!(t, Tok::Word(s, e) if &code[s..e] == w);
     // (byte after `in`, byte of the loop's `)`) for each for-in.
@@ -99,11 +138,12 @@ fn memchr(b: &[u8], from: usize, c: u8) -> usize {
     b[from..].iter().position(|&x| x == c).map_or(b.len(), |p| from + p)
 }
 
-fn regex_allowed(code: &str, prev: Option<Tok>) -> bool {
+fn regex_allowed(code: &str, prev: Option<Tok>, after_condition: bool) -> bool {
     match prev {
         None => true,
         Some(Tok::Value) => false,
-        Some(Tok::Punct(p)) => !matches!(p, b')' | b']'),
+        Some(Tok::Punct(b')')) => after_condition,
+        Some(Tok::Punct(p)) => p != b']',
         Some(Tok::Word(s, e)) => REGEX_AFTER.contains(&&code[s..e]),
     }
 }
@@ -162,6 +202,11 @@ mod tests {
         let s = "var e = \"for (k in o) {}\"; // for (k in o)\n/* for (k in o) */ var r = /for (k in o)/g;";
         assert_eq!(rewrite(s), s);
         assert_eq!(rewrite("x = a / b; for (k in o) {}"), "x = a / b; for (k in __forIn(o)) {}");
+        let s = "if (true) /for (k in o)/.test(s); `${`for (k in o)`}`";
+        assert_eq!(rewrite(s), s);
+        assert_eq!(rewrite("if (f(1)) /for (k in o)/.test(s);"), "if (f(1)) /for (k in o)/.test(s);");
+        assert_eq!(rewrite("x = (a) / b; for (k in o) x / 2;"), "x = (a) / b; for (k in __forIn(o)) x / 2;");
+        assert_eq!(rewrite("for (o.in in p) {}"), "for (o.in in __forIn(p)) {}");
     }
 
     #[test]

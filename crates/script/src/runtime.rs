@@ -705,8 +705,8 @@ pub(crate) fn eval_in(ctx: &mut Context, code: &str, file: &str) -> Result<J, Sc
 }
 
 /// Parse `code`. ExtendScript accepts an unnamed `function () {…}` written as a statement (some
-/// scripts start with one), which JavaScript rejects: a parse that fails there is retried with `void `
-/// before that `function`, which, as in ExtendScript, declares and runs nothing. `for … in` loops
+/// scripts start with one), which JavaScript rejects: a parse that fails there is retried with a
+/// name for that `function`, which, as in ExtendScript, runs nothing. `for … in` loops
 /// skip a string's characters, as in ExtendScript ([`crate::forin`]).
 fn parse_lenient(ctx: &mut Context, code: &str, path: &std::path::Path) -> JsResult<boa_engine::Script> {
     let mut code = crate::forin::rewrite(code);
@@ -725,7 +725,7 @@ fn parse_lenient(ctx: &mut Context, code: &str, path: &std::path::Path) -> JsRes
     boa_engine::Script::parse(Source::from_bytes(code.as_bytes()).with_path(path), None, ctx)
 }
 
-/// `code` with `void ` before the last `function` keyword at or before the 1-based `(line, column)`
+/// `code` with a name after the last `function` keyword at or before the 1-based `(line, column)`
 /// of a parse error, when that keyword is followed by `(` (an unnamed function).
 fn anonymous_function_at(code: &str, at: (Option<u32>, Option<u32>)) -> Option<String> {
     let (line, col) = (at.0? as usize, at.1? as usize);
@@ -733,7 +733,7 @@ fn anonymous_function_at(code: &str, at: (Option<u32>, Option<u32>)) -> Option<S
     let text = code[start..].split('\n').next()?;
     let end = text.char_indices().nth(col).map_or(text.len(), |(i, _)| i);
     let i = text[..end].rfind("function")?;
-    text[i + 8..].trim_start().starts_with('(').then(|| format!("{}void {}", &code[..start + i], &code[start + i..]))
+    text[i + 8..].trim_start().starts_with('(').then(|| format!("{} __unnamed{}", &code[..start + i + 8], &code[start + i + 8..]))
 }
 
 /// The script's completion value as JSON (`__result` in the prelude does the conversion).

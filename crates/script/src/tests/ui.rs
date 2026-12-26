@@ -519,6 +519,9 @@ fn unnamed_function_statements() {
     let o = run_code(&mut s, "function() {\n  return 1;\n}\nvar x = 2;\n  function (a) { return a; }\nx + 1", "t.jsx");
     assert!(o.error.is_none(), "{:?}", o.error);
     assert_eq!(o.result, json!(3));
+    // It stays a statement of its own in front of a `(`.
+    let o = run_code(&mut s, "function() {}\n(function () { return 7; })()", "t.jsx");
+    assert_eq!(o.result, json!(7), "{:?}", o.error);
     // A function declared in a block is visible after the block ran.
     let o = run_code(&mut s, "function f() { return typeof g; } { function g() {} } f()", "t.jsx");
     assert_eq!(o.result, json!("function"), "{:?}", o.error);
@@ -537,6 +540,10 @@ fn extendscript_for_in_and_error_lines() {
         "t.jsx",
     );
     assert_eq!(o.result, json!("0|a,b,0,1|for (k in o)"), "{:?}", o.error);
+    let o = run_code(&mut s, "var m = []; for (var k in {a: 1}, {b: 2}) m.push(k); m.join()", "t.jsx");
+    assert_eq!(o.result, json!("b"), "{:?}", o.error);
+    let o = run_code(&mut s, "try { null.y = 1; } catch (e) { e.line + '|' + e.fileName; }", "My Scripts (v2)/t.jsx");
+    assert_eq!(o.result, json!("1|My Scripts (v2)/t.jsx"), "{:?}", o.error);
     // Errors carry ExtendScript's line and fileName.
     let o = run_code(&mut s, "var x = null;\ntry { x.y = 1; } catch (e) { e.line + '|' + /t\\.jsx$/.test(e.fileName); }", "t.jsx");
     assert_eq!(o.result, json!("2|true"), "{:?}", o.error);
@@ -546,4 +553,12 @@ fn extendscript_for_in_and_error_lines() {
         "t.jsx",
     );
     assert_eq!(o.result, json!("true|false"), "{:?}", o.error);
+    // Markers and groups a layer doesn't use yet go with their layer.
+    let o = run_code(
+        &mut s,
+        "var c = app.project.items.addComp('M', 10, 10, 1, 1, 30), n = c.layers.addNull(), p = [n.marker, n.property('ADBE Layer Styles')], r = []; \
+         p.forEach(function (x) { r.push(Object.isValid(x)); }); n.remove(); p.forEach(function (x) { r.push(Object.isValid(x)); }); r.join('|')",
+        "t.jsx",
+    );
+    assert_eq!(o.result, json!("true|true|false|false"), "{:?}", o.error);
 }

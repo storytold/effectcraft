@@ -2622,8 +2622,9 @@ fn the_screen_has_a_size() {
 }
 
 #[test]
-fn color_picker_answers_like_ok() {
+fn color_picker_says_it_is_missing() {
     let mut s = session();
     let o = ok(&mut s, r#"[$.colorPicker(0xff8800), $.colorPicker(), $.colorPicker(-1)]"#);
-    assert_eq!(o.result, json!([0xff8800, -1, -1]));
+    assert_eq!(o.result, json!([-1, -1, -1]));
+    assert!(o.output.iter().any(|l| l.contains("no color dialog")), "{:?}", o.output);
 }

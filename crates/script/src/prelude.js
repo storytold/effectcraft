@@ -12,7 +12,8 @@ var __JSON = { parse: JSON.parse, stringify: JSON.stringify };
 // Clear them when loading a different document, whose IDs may be reused.
 var __itemCache = Object.create(null), __layerCache = Object.create(null);
 // The object of every `for … in` (forin.rs): as in ExtendScript, a string has no index keys.
-function __forIn(o) { return typeof o === "string" ? Object.create(String.prototype) : o; }
+// `for (k in a, b)` walks b: the last argument.
+function __forIn() { var o = arguments[arguments.length - 1]; return typeof o === "string" ? Object.create(String.prototype) : o; }
 function __clearIdentityCache() {
   __itemCache = Object.create(null);
   __layerCache = Object.create(null);
@@ -37,7 +38,7 @@ function __num(v, what) {
 (function () {
   // The first frame in a script file (EffectCraft's own preludes show as "unknown at").
   function at(e) {
-    var re = /\(([^()]*):(\d+):\d+\)/g, m;
+    var re = /\((.*):(\d+):\d+\)/g, m;
     while ((m = re.exec(String(e.stack || "")))) if (m[1].indexOf("unknown at") !== 0) return m;
     return [];
   }
@@ -55,6 +56,8 @@ Object.isValid = function (o) {
   if (o === null || o === undefined) return false;
   try {
     if (o instanceof Layer || o instanceof Item || o instanceof PropertyBase) void o.name;
+    else if (o instanceof MarkerProperty) o.__list();
+    else if (o.__kind === "PropertyGroup") return Object.isValid(o.parentProperty); // __absentGroup
     return true;
   } catch (e) {
     return false;
@@ -177,8 +180,8 @@ var $ = {
   writeln: function () { __print(Array.prototype.slice.call(arguments).map(__str).join("")); },
   write: function () { __print(Array.prototype.slice.call(arguments).map(__str).join("")); },
   sleep: function () {},
-  // No colour dialog: answered like an OK on the colour it opened with (-1, "cancelled", when it had none), as confirm/prompt are.
-  colorPicker: function (c) { return typeof c === "number" && c >= 0 ? c : -1; },
+  // -1 is After Effects' answer when the dialog is cancelled.
+  colorPicker: function () { __print("$.colorPicker: EffectCraft has no color dialog for scripts yet, so it answers as cancelled"); return -1; },
   gc: function () {},
   global: __ecGlobal,
   level: 0,

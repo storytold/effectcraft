@@ -54,6 +54,11 @@ fn eval_file_evaluates_relative_to_the_calling_script() {
     write(&dir.join("dir.jsx"), "#target aftereffects\n#include 'lib/b.jsx'\nvar fromDir = fromB + 1;\nnull.x = 1;");
     write(&dir.join("main.jsx"), "var m; try { $.evalFile('dir.jsx'); } catch (e) { m = fromDir + '|' + e.line + '|' + /dir\\.jsx$/.test(e.fileName); } m");
     assert_eq!(run_file(&mut s, &dir.join("main.jsx")).result, json!("21|5|true"));
+    // A directive inside a block comment is only text.
+    write(&dir.join("off.jsx"), "/*\n#include 'missing.jsx'\n*/\n#include 'lib/b.jsx'\nfromB + 22");
+    write(&dir.join("main.jsx"), "$.evalFile('off.jsx')");
+    let o = run_file(&mut s, &dir.join("main.jsx"));
+    assert_eq!(o.result, json!(42), "{:?}", o.error);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
