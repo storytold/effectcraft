@@ -209,3 +209,52 @@ fn a_command_click_without_a_drag_still_deletes_the_marker() {
     release(&mut h, at, Modifiers::COMMAND);
     assert!(times(&h, None).is_empty(), "{:?}", times(&h, None));
 }
+
+/// A Command-drag of a few points places a marker just off the current time. egui still calls so
+/// short a press a click when it ends, and that must not read as the Command-click that deletes.
+#[test]
+fn a_short_command_drag_moves_the_marker_and_keeps_it() {
+    for case in ["comp", "layer"] {
+        let (mut h, layer) = harness(false);
+        let (id, start, owner) = match case {
+            "comp" => ("timeline.marker.0".to_string(), 2.0, None),
+            _ => (format!("timeline.layer.{layer}.marker.0"), 4.0, Some(layer)),
+        };
+        h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
+        h.state_mut().session.execute("time.set", json!({"time": start})).unwrap();
+        h.run_steps(2);
+        // pressed right of the middle, so a few points take the pointer off the marker
+        let from = centre(&h, &id) + vec2(3.0, 0.0);
+        let to = from + vec2(4.0, 0.0);
+        modifiers(&mut h, Modifiers::COMMAND);
+        h.event(Event::PointerMoved(from));
+        h.step();
+        h.event(Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::COMMAND });
+        h.step();
+        h.event(Event::PointerMoved(to));
+        h.step();
+        release(&mut h, to, Modifiers::COMMAND);
+        let all = times(&h, owner);
+        assert_eq!(all.len(), 1, "{case}: the drag deleted the marker");
+        assert!(all[0] > start, "{case}: the marker moved off the current time {all:?}");
+    }
+}
+
+/// The key let go in the same frame as the button, after it: the marker from the bin lands by the
+/// keys held at the release, as the preview showed it.
+#[test]
+fn a_bin_drop_reads_the_keys_held_when_the_button_came_up() {
+    for snapping in [true, false] {
+        let (mut h, layer) = harness(false);
+        h.state_mut().session.execute("view.snapping", json!({"value": snapping})).unwrap();
+        let to = drag_near_cti(&mut h, layer, "timeline.markerBin", Modifiers::COMMAND);
+        // Both in one frame (`event` would give each a frame of its own).
+        h.input_mut().events.push(Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::COMMAND });
+        h.input_mut().events.push(Event::ModifiersChanged(Modifiers::NONE));
+        h.step();
+        h.run_steps(2);
+        let all = times(&h, None);
+        assert_eq!(all.len(), 2, "snapping {snapping}: {all:?}");
+        assert_eq!(on_cti(all[1]), !snapping, "snapping {snapping}: {all:?}");
+    }
+}

@@ -336,7 +336,8 @@ fn marker(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, comp: 
         }
         return;
     }
-    if resp.clicked() && (if cfg!(target_os = "macos") { mods.mac_cmd || mods.command } else { mods.ctrl }) {
+    // A short drag is also a click to egui: it moved the marker, so it does not delete it.
+    if resp.clicked() && !resp.drag_stopped() && (if cfg!(target_os = "macos") { mods.mac_cmd || mods.command } else { mods.ctrl }) {
         let _ = app.session.execute("markers.delete", r.params());
         return;
     }
@@ -462,17 +463,19 @@ pub(crate) fn marker_bin(app: &mut EffectcraftApp, ui: &mut egui::Ui, comp: &Com
         ui.ctx().set_cursor_icon(if resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
     }
     icons::paint(ui.painter(), bin, Icon::MarkerBin, if hot { t.icon_active } else { t.icon });
-    // A drag ends where its button came up: a later press in the same pass (one press per pass
-    // follows a release) has moved the pointer on.
-    let released_at = ui.input(|i| {
+    // A drag ends where its button came up, with the keys held then: a later press in the same
+    // pass (one press per pass follows a release) has moved the pointer on, and a key may have
+    // changed after the release.
+    let released = ui.input(|i| {
         i.events.iter().find_map(|e| match e {
-            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, pos, .. } => Some(*pos),
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, pos, modifiers } => Some((*pos, *modifiers)),
             _ => None,
         })
     });
-    let pointer = if resp.drag_stopped() { released_at.or(resp.interact_pointer_pos()) } else { resp.interact_pointer_pos() };
+    let released = released.filter(|_| resp.drag_stopped());
+    let pointer = released.map(|(p, _)| p).or(resp.interact_pointer_pos());
     let at = pointer.filter(|p| p.x >= strip.min.x && p.x < strip.max.x).map(|p| {
-        let mods = ui.input(|i| i.modifiers);
+        let mods = released.map_or_else(|| ui.input(|i| i.modifiers), |(_, m)| m);
         let snapped = snap(app, mods, comp, tm, tm.t(p.x), MarkerRef { layer: None, index: usize::MAX });
         snapped.min(comp.duration.seconds())
     });
