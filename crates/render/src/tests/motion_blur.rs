@@ -253,25 +253,54 @@ fn only_a_move_past_the_sample_limit_gets_a_smear() {
     assert!(!smear(400.0, 128, 16).is_empty(), "a move past the limit is smeared");
 }
 
-/// A 600 x 320 white solid in the middle of a 640 x 360 comp whose scale goes from 100 % to
-/// `to` over 5 frames, drawn on frame 2.5 under an Adaptive Sample Limit of 16, with `style` if
-/// any. Where `to` is -100 % the scale passes through zero in the middle of the shutter, and stays
-/// within 10 % of it: the layer never leaves `30 x 16` px around the centre on a flipped axis.
-fn flip(to: [f64; 2], style: Option<&str>) -> Image {
+/// A `w` x `h` white solid in the middle of a 640 x 360 comp whose scale goes from `from` to `to`
+/// over `frames` frames, under an Adaptive Sample Limit of 16, with `style` if any.
+fn scaling((w, h): (u32, u32), from: [f64; 2], to: [f64; 2], frames: f64, style: Option<&str>) -> (Project, ItemId) {
     let (mut p, cid) = scene_with(1, &[], 16, 16);
     let comp = p.comp_mut(cid).unwrap();
     (comp.width, comp.height) = (640, 360);
     let comp = comp.clone();
-    let mut l = solid(&mut p, &comp, [1.0, 1.0, 1.0], 600, 320);
+    let mut l = solid(&mut p, &comp, [1.0, 1.0, 1.0], w, h);
     l.switches.motion_blur = true;
     l.props.prop_mut("transform/position").unwrap().value = Value::Vec3([320.0, 180.0, 0.0]);
     let scale = |at: f64, [x, y]: [f64; 2]| Keyframe::new(frame(at), Value::Vec3([x, y, 100.0]));
-    l.props.prop_mut("transform/scale").unwrap().keys = vec![scale(0.0, [100.0, 100.0]), scale(5.0, to)];
+    l.props.prop_mut("transform/scale").unwrap().keys = vec![scale(0.0, from), scale(frames, to)];
     if let Some(style) = style {
         effectcraft_project::styles::add_style(&mut l, &mut build::Ids(&mut p.next_id), style, &comp.global_light, true).unwrap();
     }
     p.comp_mut(cid).unwrap().layers = vec![l].into();
+    (p, cid)
+}
+
+/// A 600 x 320 layer ([`scaling`]) whose scale goes from 100 % to `to` over 5 frames, drawn on
+/// frame 2.5. Where `to` is -100 % the scale passes through zero in the middle of the shutter, and
+/// stays within 10 % of it: the layer never leaves `30 x 16` px around the centre on a flipped axis.
+fn flip(to: [f64; 2], style: Option<&str>) -> Image {
+    let (p, cid) = scaling((600, 320), [100.0, 100.0], to, 5.0, style);
     render(&p, cid, frame(2.5))
+}
+
+#[test]
+fn a_region_of_a_smear_through_a_zoom_or_flip_equals_the_crop() {
+    // every pair of samples of a steady zoom or flip moves the layer equally far, each by another
+    // step; a region of interest rounds them differently
+    let (full_size, flipped) = ([100.0, 100.0], [-100.0, 100.0]);
+    for (from, to, frames, style) in [
+        (full_size, flipped, 2.0, None),
+        ([10.0, 10.0], [300.0, 300.0], 6.0, None),
+        (full_size, flipped, 2.0, Some("stroke")),
+        // the samples of the styled layer land on the gap a smear starts at
+        (full_size, flipped, 4.0, Some("stroke")),
+    ] {
+        let (p, cid) = scaling((200, 100), from, to, frames, style);
+        let t = frame(frames / 2.0);
+        let full = render(&p, cid, t);
+        let region = RenderOpts { motion_blur: true, roi: Some([160.0, 90.0, 320.0, 120.0]), ..Default::default() };
+        let part = Renderer::new(&p, &Stripes, region).comp_frame(cid, t);
+        let off =
+            (0..120).flat_map(|y| (0..320).map(move |x| (x, y))).filter(|&(x, y)| (part.get(x, y)[3] - full.get(x + 160, y + 90)[3]).abs() > 1e-4).count();
+        assert_eq!(off, 0, "{from:?} to {to:?} over {frames} frames, {style:?}: {off} pixels differ in the region");
+    }
 }
 
 #[test]

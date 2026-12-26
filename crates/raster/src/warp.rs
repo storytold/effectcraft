@@ -197,7 +197,8 @@ pub fn smear_prefilters(longest: f64, max_taps: usize) -> usize {
 /// One pass of [`accumulate_smear`]: each `dst` pixel adds the mean of `src` over the box of
 /// `frac` times the move `step` makes at the output pixel `at` from it (the move at most
 /// [`SmearMove::longest`]), centred on its pixel `read` from it in `src` (the trapezoid rule, at
-/// most `max_taps` + 1 taps). Where that box is a pixel long or less, it adds the `src` pixel as it is. Only the `dst` pixels of `window`
+/// most `max_taps` + 1 taps). Where that box is a pixel long or less (within 0.001, so that rounding
+/// never decides for a move of exactly one pixel), it adds the `src` pixel as it is. Only the `dst` pixels of `window`
 /// (`[x0, y0, x1, y1]`, half-open, inside `dst`) are worked on.
 fn smear_pass(dst: &mut Image, src: &Image, read: (f64, f64), at: (f64, f64), step: &SmearMove, (frac, max_taps): (f64, usize), window: [usize; 4]) {
     let w = dst.width.max(1) as usize;
@@ -215,7 +216,7 @@ fn smear_pass(dst: &mut Image, src: &Image, read: (f64, f64), at: (f64, f64), st
             let (gx, gy) = ((to.x - px) * part, (to.y - py) * part);
             let length = gx.hypot(gy);
             let (sx, sy) = (cx + read.0, cy + read.1);
-            let v = if length > 1.0 && length.is_finite() {
+            let v = if length > 1.0 + 1e-3 && length.is_finite() {
                 // a move of a whole number of pixels takes that many pieces, whatever the rounding
                 let pieces = ((length - 1e-3).ceil() as usize).clamp(1, max_taps.max(1));
                 let mut sum = [0.0f32; 4];

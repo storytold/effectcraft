@@ -111,7 +111,8 @@ fn smear(@builtin(global_invocation_id) gid: vec3<u32>) {
     let len = length(g);
     let s = c + P.f[3].zw;
     var v = sample_bilinear_clamped(src, s.x, s.y);
-    if (len > 1.0 && len < 3.0e38) {
+    // a move of exactly a pixel is added as it is, whatever the rounding
+    if (len > 1.0 + 1.0e-3 && len < 3.0e38) {
         // a move of a whole number of pixels takes that many pieces, whatever the rounding
         let pieces = u32(clamp(ceil(len - 1.0e-3), 1.0, P.f[3].x));
         var sum = vec4<f32>(0.0);

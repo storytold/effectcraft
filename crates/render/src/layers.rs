@@ -838,8 +838,13 @@ impl<'a> Renderer<'a> {
         if matte || layer.preserve_transparency {
             // Render in isolation, then matte / preserve transparency, then blend.
             let mut iso = Image::new(canvas.width, canvas.height);
-            let drawn =
-                self.place_changed(ctx, self.placement(ctx, layer, buf), buf, &mut iso, PlacementBlend { mode: BlendMode::Normal, opacity: 1.0, quantize: None });
+            let drawn = self.place_changed(
+                ctx,
+                self.placement(ctx, layer, buf),
+                buf,
+                &mut iso,
+                PlacementBlend { mode: BlendMode::Normal, opacity: 1.0, quantize: None },
+            );
             if matte && layer.blend_mode == BlendMode::Normal && let Some(bounds) = drawn
                 // Zero times a nonfinite alpha can change even untouched pixels.
                 && (!layer.preserve_transparency || canvas.data.par_iter().all(|p| p[3].is_finite()))
@@ -1261,6 +1266,12 @@ fn accumulate_run(
     effectcraft_raster::accumulate_smear(acc, img, area.origin, step, MAX_SMEAR_TAPS, area.prefilters, [r.x0, r.y0, r.x1, r.y1]);
 }
 
+/// Moves within this fraction of each other, or of the gap a smear starts at, count as equal. In a
+/// steady zoom or flip every pair of samples moves the layer equally far, though by a different
+/// step, and rounding (which a region of interest changes) must not decide which of those steps a
+/// run is spread along, or whether it is spread.
+const SMEAR_TIE: f64 = 1.0 + 1e-6;
+
 /// [`Placement::smear`] for the sub-samples `matrices` of a `w` x `h` buffer; `mid(i)` places the
 /// buffer halfway in time between samples `i` and `i + 1`. Moves are measured at the buffer's
 /// corners and centre. A move between neighbours whose smaller half is under [`SMEAR_JUMP`] of
@@ -1280,7 +1291,7 @@ fn smear_runs(matrices: &[Mat3], mid: impl Fn(usize) -> Mat3, (w, h): (f64, f64)
         .enumerate()
         .map(|(i, pair)| {
             let d = moved(&pair[0], &pair[1]);
-            if !(d > gap && d.is_finite()) {
+            if !(d > gap * SMEAR_TIE && d.is_finite()) {
                 return 0.0;
             }
             let m = mid(i);
@@ -1292,7 +1303,16 @@ fn smear_runs(matrices: &[Mat3], mid: impl Fn(usize) -> Mat3, (w, h): (f64, f64)
     let need = |i: usize| {
         let before = i.checked_sub(1).map(|j| (paths[j], j));
         let after = paths.get(i).map(|&d| (d, i));
-        before.into_iter().chain(after).max_by(|a, b| a.0.total_cmp(&b.0)).unwrap_or((0.0, 0))
+        match (before, after) {
+            (Some(b), Some(a)) => {
+                if b.0 > a.0 * SMEAR_TIE {
+                    b
+                } else {
+                    a
+                }
+            }
+            (b, a) => b.or(a).unwrap_or((0.0, 0)),
+        }
     };
     let step = |j: usize| matrices[j].inverse().map(|inv| matrices[j + 1] * inv);
     // whether the move from sample `j` follows the line of the step of pair `k` where it is
@@ -1321,7 +1341,7 @@ fn smear_runs(matrices: &[Mat3], mid: impl Fn(usize) -> Mat3, (w, h): (f64, f64)
         if let Some((n, least, most, p)) = open {
             let joins = if most > 1.0 { d > 1.0 && n < SMEAR_BATCH && d.max(most) <= SMEAR_SPREAD * d.min(least) && along(pair, p) } else { d <= 1.0 };
             if joins {
-                open = Some(if d > most { (n + 1, least.min(d), d, pair) } else { (n + 1, least.min(d), most, p) });
+                open = Some(if d > most * SMEAR_TIE { (n + 1, least.min(d), d, pair) } else { (n + 1, least.min(d), most, p) });
                 continue;
             }
             runs.push(close((n, least, most, p)));
