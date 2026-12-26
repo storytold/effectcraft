@@ -695,6 +695,19 @@ fn hash_debug(h: &mut KeyHasher, v: &impl std::fmt::Debug) {
     Hasher::write_u8(h, 0xff);
 }
 
+/// A sufficient condition for identical shape/text keys across the shutter. Only
+/// transform keys may vary, and without effects they are applied after the source.
+pub(super) fn static_content(layer: &Layer) -> bool {
+    layer.effects().is_none_or(|g| g.children.is_empty())
+        && layer.masks().is_none_or(|g| g.children.is_empty())
+        && layer.props.children.iter().all(|node| match node {
+            Node::Group(g) if g.match_id == "transform" => !has_expression(g),
+            Node::Group(g) => !g.any_animated(),
+            Node::Prop(p) => !p.is_animated() && !p.has_expression(),
+        })
+        && !time_dependent(layer, false)
+}
+
 /// Time-based layer content: does any part of the source/effects read the clock directly
 /// (rather than through property values)?
 /// `effects: false` ignores the effects (a key of the source and masks only).
@@ -789,10 +802,17 @@ fn hash_values(h: &mut KeyHasher, ctx: &EvalCtx, layer: &Layer, g: &PropGroup) {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static LAYER_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Cache key for the processed (source → masks → effects) buffer of `layer` at the context
 /// time, or `None` when the layer must not be cached (movie footage, precomps, cameras, adjustment
 /// layers…).
 pub fn layer_key(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool) -> Option<u64> {
+    #[cfg(test)]
+    LAYER_KEYS.with(|n| n.set(n.get() + 1));
     // Time effects (and stepped particle systems' Birth Rate and producer history) see property
     // values at other times. Keyframes are part of the hashed structure (and the layer time is folded in), but
     // expressions may read other layers at those times, which the key cannot see: such layers

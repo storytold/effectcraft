@@ -23,7 +23,7 @@ Tick **Notify** to get a sound and a notification when the queue finishes.
 
 ## Keep the computer usable while rendering
 
-Next to **Current Render** in the Render Queue panel, set **Render Threads:** to a number below **All** to limit how many processor threads render frames. You can change it while a render runs; the change applies from the next batch of frames. Movie encoding, reading footage and the GPU are not limited, so this is not an exact share of the processor. The same setting is under **Settings ▸ Memory & CPU**.
+Next to **Current Render** in the Render Queue panel, set **Render Threads:** to a number below **All** to limit how many processor threads render frames. You can change it while a render runs; the change applies from the next batch of frames. Image sequences and the colour reduction of animated GIFs are limited too. Video encoding, reading footage and the GPU are not, so this is not an exact share of the processor. Movies already render most frames on about half the threads, so a higher number changes little for them. The same setting is under **Settings ▸ Memory & CPU**.
 
 ## Formats
 

@@ -19,9 +19,9 @@
 
 use crate::i18n::{tr, tr_args};
 use effectcraft_engine::project::render_queue::{
-    AlphaMode, AudioFormat, AudioOutput, Channels, ColorDepth, CurrentOrOff, EffectsMode, ExrBitDepth, ExrCompression, FieldRender, OpusApplication,
-    OutputFormat, PostRenderAction, ProResProfile, Pulldown, RESIZE_PRESETS, RenderLog, RenderQuality, RenderQueueItem, RenderStatus, ResizeQuality,
-    SwitchOverride, TimeSpan, WebmVideoCodec,
+    AlphaMode, AudioFormat, AudioOutput, Channels, ColorDepth, CurrentOrOff, EffectsMode, ExrBitDepth, ExrCompression, FieldRender, H264Preset, OPUS_RATE,
+    OpusApplication, OutputFormat, PostRenderAction, ProResProfile, Pulldown, RESIZE_PRESETS, RenderLog, RenderQuality, RenderQueueItem, RenderStatus,
+    ResizeQuality, SwitchOverride, TimeSpan, WebmVideoCodec,
 };
 use effectcraft_engine::project::render_templates::RenderTemplates;
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
@@ -265,9 +265,18 @@ fn output_menu(it: &RenderQueueItem, available: &[OutputFormat], templates: &Ren
         OutputFormat::ExrSequence => exr_menu(o, &mut v),
         OutputFormat::H264 => {
             v.push(("-".into(), Value::Null));
+            for (preset, label) in [
+                (H264Preset::Speed, tr("Encoder: Speed (no B-frames)")),
+                (H264Preset::Balanced, tr("Encoder: Balanced")),
+                (H264Preset::Quality, tr("Encoder: Quality")),
+            ] {
+                v.push((mark(o.h264_preset == preset, label), json!({"h264Preset": preset})));
+            }
+            v.push(("-".into(), Value::Null));
             for kbps in [2_000, 5_000, 10_000, 15_000, 20_000, 40_000] {
                 v.push((mark(o.bitrate_kbps == kbps, &format!("Bitrate: {} Mbps", kbps / 1000)), json!({"bitrate": kbps})));
             }
+            v.push((mark(o.keyframe_interval > 0, tr("Key Frame Interval…")), json!({"form": "keyframes"})));
         }
         OutputFormat::Hevc | OutputFormat::Av1 => codec_menu(o, &mut v),
         OutputFormat::WebM => {
@@ -333,7 +342,11 @@ fn output_menu(it: &RenderQueueItem, available: &[OutputFormat], templates: &Ren
     ] {
         v.push((mark(it.post_render == a, &tr_args("Post-Render Action: {}", &[&(a.label())])), json!({"postRenderAction": k})));
     }
-    v.push((mark(o.include_project_link, "Include Project Link"), json!({"includeProjectLink": !o.include_project_link})));
+    audio_menu(o, &mut v);
+    v
+}
+
+fn audio_menu(o: &effectcraft_engine::project::render_queue::OutputModule, v: &mut Vec<(String, Value)>) {
     if o.format.supports_audio() {
         v.push(("-".into(), Value::Null));
         for (a, l) in [(AudioOutput::Auto, "auto"), (AudioOutput::On, "on"), (AudioOutput::Off, "off")] {
@@ -342,10 +355,19 @@ fn output_menu(it: &RenderQueueItem, available: &[OutputFormat], templates: &Ren
                 AudioOutput::On => "Audio Output: On",
                 AudioOutput::Off => "Audio Output: Off",
             };
-            v.push((mark(o.audio == a, label), json!({"audio": l})));
+            let label = match o.format {
+                OutputFormat::WebM if a != AudioOutput::Off => tr_args("{} (Opus, fixed {} Hz)", &[&tr(label), &OPUS_RATE]),
+                OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1 if a != AudioOutput::Off => {
+                    tr_args("{} (fixed AAC target {} kbps)", &[&tr(label), &o.aac_target_kbps()])
+                }
+                _ => tr(label).to_string(),
+            };
+            v.push((mark(o.audio == a, &label), json!({"audio": l})));
         }
-        for sr in [44_100u32, 48_000, 96_000] {
-            v.push((mark(o.audio_sample_rate == sr, &format!("Sample Rate: {:.1} kHz", sr as f64 / 1000.0)), json!({"sampleRate": sr})));
+        if o.format != OutputFormat::WebM {
+            for sr in [44_100u32, 48_000, 96_000] {
+                v.push((mark(o.audio_sample_rate == sr, &format!("Sample Rate: {:.1} kHz", sr as f64 / 1000.0)), json!({"sampleRate": sr})));
+            }
         }
         v.push((mark(o.audio_channels == 1, "Audio Channels: Mono"), json!({"audioChannels": "mono"})));
         v.push((mark(o.audio_channels != 1, "Audio Channels: Stereo"), json!({"audioChannels": "stereo"})));
@@ -355,7 +377,6 @@ fn output_menu(it: &RenderQueueItem, available: &[OutputFormat], templates: &Ren
             }
         }
     }
-    v
 }
 
 /// OpenEXR options: compression (marked where lossy at the module's bit depth) and bit depth.
@@ -563,25 +584,42 @@ fn queue_drop(app: &EffectcraftApp, ui: &egui::Ui, rect: Rect, p: &egui::Painter
 
 /// Elapsed and estimated remaining seconds at UI time `now`. The job reports them as frames
 /// finish; between reports they count on from the last one, as a clock does, so a slow frame
-/// doesn't read as a stalled render (#2593).
+/// doesn't read as a stalled render (#2593). A paused render's clock stands still, and after a resume carries on from
+/// where it stopped: the pause is not counted.
 fn live_times(ctx: &egui::Context, pr: &effectcraft_engine::render_queue::JobState, now: f64) -> (f64, Option<f64>) {
     let report = (pr.current, pr.done, pr.item_elapsed.to_bits());
-    let since = ctx.data_mut(|d| {
-        let seen = d.get_temp_mut_or_insert_with(egui::Id::unique("rq-progress-seen"), || (report, now));
+    // The count starts at `since` and leaves out the time paused: `paused_at` is when this
+    // pause was first seen, and a resume moves `since` on by the pause.
+    let dt = ctx.data_mut(|d| {
+        let seen = d.get_temp_mut_or_insert_with(egui::Id::unique("rq-progress-seen"), || (report, now, None::<f64>));
         if seen.0 != report {
-            *seen = (report, now);
+            *seen = (report, now, None);
         }
-        seen.1
+        match (pr.paused, seen.2) {
+            (true, None) => seen.2 = Some(now),
+            (false, Some(at)) => {
+                seen.1 += (now - at).max(0.0);
+                seen.2 = None;
+            }
+            _ => {}
+        }
+        let until = seen.2.unwrap_or(now);
+        if pr.finished { 0.0 } else { (until - seen.1).max(0.0) }
     });
-    let dt = if pr.finished { 0.0 } else { (now - since).max(0.0) };
     (pr.item_elapsed + dt, pr.remaining.map(|r| (r - dt).max(0.0)))
+}
+
+/// The threads the machine has, read once: the standard library reads them again on every call.
+fn machine_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
 }
 
 /// Settings ▸ Memory & CPU ▸ Render Threads as a drop-down left at `at` (its vertical centre):
 /// All, or 1 up to one less than the threads there are. Returns its right edge.
 fn render_threads(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, at: egui::Pos2, actions: &mut Vec<Action>) -> f32 {
     let t = app.tokens;
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let cores = machine_threads();
     let set = app.session.prefs.memory.render_threads();
     let label = tr("Render Threads:");
     let labelled = p.text(at, Align2::LEFT_CENTER, label, Tokens::ui(11.5), t.text_dim);
@@ -590,7 +628,9 @@ fn render_threads(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter
     let limit = (set > 0 && set < cores).then_some(set);
     let value = limit.map_or_else(|| all.to_string(), |n| n.to_string());
     let id = egui::Id::unique("rq-threads");
-    let tip = tr("Limits the threads that render frames. Movie encoding and reading footage use their own threads. Not an exact share of the processor.");
+    let tip = tr(
+        "Limits the threads that render frames and prepare animated GIF colors. Video encoding and reading footage use their own threads. Not an exact share of the processor.",
+    );
     let resp = widgets::dropdown_tip(ui, dd, &value, Some(tip), &t, id);
     a11y::combo_box(&resp, label.trim_end_matches([':', '：']), &value, true);
     if resp.clicked() {
@@ -613,8 +653,9 @@ fn current_render_strip(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::P
     let t = app.tokens;
     let RqView { queue, progress, rendering, available } = *rq;
     let x0 = top.min.x + 12.0;
-    p.text(pos2(x0, top.min.y + 16.0), Align2::LEFT_CENTER, tr("Current Render"), Tokens::semibold(12.5), t.text);
-    let threads_right = render_threads(app, ui, p, pos2(x0 + 130.0, top.min.y + 16.0), actions);
+    let title = p.text(pos2(x0, top.min.y + 16.0), Align2::LEFT_CENTER, tr("Current Render"), Tokens::semibold(12.5), t.text);
+    // (after the title as drawn: its translations differ widely in length)
+    let threads_right = render_threads(app, ui, p, pos2(title.max.x + 16.0, top.min.y + 16.0), actions);
     let cur_item = progress.as_ref().and_then(|p| p.current).and_then(|id| queue.iter().find(|i| i.id == id));
     let cur_name = cur_item.and_then(|i| app.session.project.item(i.comp)).map(|i| i.name.clone());
     if let Some(pr) = &progress {
@@ -623,16 +664,15 @@ fn current_render_strip(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::P
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
         }
         let rem = remaining.map(hms).unwrap_or_else(|| "–".into());
-        // (a narrow panel cuts the times short rather than printing them over the drop-down)
-        let mut clip = p.clip_rect();
-        clip.min.x = clip.min.x.max(threads_right + 8.0);
-        p.with_clip_rect(clip).text(
-            pos2(top.max.x - 12.0, top.min.y + 16.0),
-            Align2::RIGHT_CENTER,
-            format!("Elapsed: {}     Est. Remain: {rem}", hms(elapsed)),
-            Tokens::ui(11.5),
-            t.text_dim,
-        );
+        // A panel too narrow for both times beside the drop-down leaves out the elapsed one, then
+        // both: never part of a number.
+        let remain = format!("Est. Remain: {rem}");
+        let both = format!("Elapsed: {}     {remain}", hms(elapsed));
+        let room = top.max.x - 12.0 - (threads_right + 8.0);
+        let fits = |s: &String| p.layout_no_wrap(s.clone(), Tokens::ui(11.5), t.text_dim).size().x <= room;
+        if let Some(times) = [both, remain].into_iter().find(fits) {
+            p.text(pos2(top.max.x - 12.0, top.min.y + 16.0), Align2::RIGHT_CENTER, times, Tokens::ui(11.5), t.text_dim);
+        }
     }
     let bw = 76.0;
     let render_b = Rect::from_min_size(pos2(top.max.x - 12.0 - bw, top.min.y + 34.0), vec2(bw, 26.0));
@@ -645,10 +685,26 @@ fn current_render_strip(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::P
         actions.push(("renderQueue.render", json!({"wait": false})));
     }
     app.auto.add("renderQueue.render", render_b, "Render");
+    // After a refusal for footage that cannot be read: queue those items again and render them
+    // with the footage left out. Stop takes this place while rendering.
+    let refused: Vec<u64> = queue.iter().filter(|i| i.status.footage_refused()).map(|i| i.id).collect();
+    let anyway_w = 96.0;
+    let anyway_b = Rect::from_min_size(pos2(render_b.min.x - 8.0 - anyway_w, render_b.min.y), vec2(anyway_w, 26.0));
+    let can_anyway = !rendering && !refused.is_empty() && !available.is_empty();
+    if can_anyway {
+        let anyway_label = tr("Render Anyway");
+        let anyway_resp = widgets::text_button(ui, anyway_b, anyway_label, false, &t, egui::Id::unique("rq-render-anyway"));
+        a11y::button(&anyway_resp, anyway_label, true);
+        if anyway_resp.clicked() {
+            actions.push(("renderQueue.setRender", json!({"items": refused, "render": true})));
+            actions.push(("renderQueue.render", json!({"wait": false, "allowMissing": true})));
+        }
+        app.auto.add("renderQueue.renderAnyway", anyway_b, "Render Anyway");
+    }
     // Notify (sound + notification when the queue finishes).
     let notify = app.session.project.render_prefs.notify;
     let nb = Rect::from_min_size(pos2(render_b.min.x - 8.0 - 2.0 * bw - 8.0, render_b.min.y + 4.0), vec2(18.0, 18.0));
-    let right = stop_b.min.x - 4.0;
+    let right = if can_anyway { anyway_b.min.x } else { stop_b.min.x } - 4.0;
     let label = widgets::label_painter(p, right).text(pos2(nb.max.x + 5.0, nb.center().y), Align2::LEFT_CENTER, tr("Notify"), Tokens::ui(11.5), t.text_dim);
     let notify_resp = widgets::checkbox_labelled_within(ui, nb, label, right, notify, &t, egui::Id::unique("rq-notify"));
     a11y::check_box(&notify_resp, tr("Notify"), notify, true);
@@ -1349,6 +1405,12 @@ mod tests {
         assert_eq!(super::live_times(&ctx, &pr, 300.0).1, Some(0.0), "never below zero");
         (pr.done, pr.item_elapsed, pr.remaining) = (3, 31.0, Some(72.0));
         assert_eq!(super::live_times(&ctx, &pr, 301.0), (31.0, Some(72.0)));
+        pr.paused = true;
+        assert_eq!(super::live_times(&ctx, &pr, 350.0).0, 80.0, "ticked 49 s since the report until the pause was seen");
+        assert_eq!(super::live_times(&ctx, &pr, 400.0).0, 80.0, "a paused job stands still");
+        pr.paused = false;
+        assert_eq!(super::live_times(&ctx, &pr, 500.0).0, 80.0, "the pause is not counted after a resume");
+        assert_eq!(super::live_times(&ctx, &pr, 510.0).0, 90.0, "and the clock goes on from there");
         pr.finished = true;
         assert_eq!(super::live_times(&ctx, &pr, 400.0), (31.0, Some(72.0)), "a finished job stands still");
     }

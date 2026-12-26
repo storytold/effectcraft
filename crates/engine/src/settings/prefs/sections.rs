@@ -233,7 +233,7 @@ page!(Memory {
     /// measured, 1 to 3) or `1`, `2`, `3`. `EFFECTCRAFT_GPU_INFLIGHT` overrides it.
     gpu_frames_in_flight: String = "auto".into(),
     /// Render Threads (0 = All): the most threads that render the frames of a Render Queue job
-    /// ([`Memory::render_threads`]). Not an exact share of the processor: movie encoding,
+    /// ([`Memory::render_threads`]). Not an exact share of the processor: video encoding,
     /// reading footage and the GPU use their own threads.
     render_threads: u32 = 0,
 });

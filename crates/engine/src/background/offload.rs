@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use effectcraft_keyframe::ShapePath;
-use effectcraft_project::render_queue::{ProxyUse, RenderQueueItem, RenderStatus};
+use effectcraft_project::render_queue::{ProxyUse, RenderStatus};
 use effectcraft_project::tracking::TrackerSettings;
 use effectcraft_project::{ItemId, ItemKind, LayerId, Project, PropGroup, Uid};
 use effectcraft_render::{Accelerator, Backend, RenderOpts};
@@ -64,12 +64,11 @@ pub struct WorkerRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum WorkerJob {
-    /// Render Queue: per item, one (item with that output module, resolved output path) per
-    /// output module.
+    /// Render Queue: one dispatch per output module and segment.
     Render {
         #[serde(default)]
         strict_footage: bool,
-        items: Vec<Vec<(RenderQueueItem, String)>>,
+        items: Vec<Vec<crate::render_queue::PlannedOutput>>,
     },
     Warp {
         comp: ItemId,

@@ -6,11 +6,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use craft_media::isobmff::{Av1Config, CodecConfig, FourCc, HevcConfig, SampleEntry};
+use effectcraft_project::BitDepth;
 use effectcraft_project::render_queue::{CodecProfile, OutputModule, RateControlMode, VideoCodecOptions};
 use effectcraft_time::FrameRate;
 use rayon::prelude::*;
 
-use crate::encode::{Codes, Packet, VideoEncoder};
+use crate::encode::{Codes, Input, Packet, Pixels, VideoEncoder};
 use crate::{ExportError, Result};
 
 fn enc_err(e: impl std::fmt::Display) -> ExportError {
@@ -57,14 +58,31 @@ pub(crate) fn rgba_to_yuv420_bits(rgba: &[u8], w: usize, h: usize, bits: u8, y: 
     });
 }
 
-#[derive(Default, PartialEq)]
-struct Planes {
+#[derive(Default, PartialEq, Clone)]
+pub(crate) struct Planes {
     y: Vec<u16>,
     u: Vec<u16>,
     v: Vec<u16>,
 }
 
 impl Planes {
+    pub(crate) fn main10(source: &crate::deep::Source, w: usize, h: usize) -> Self {
+        let n = w.div_ceil(2) * h.div_ceil(2);
+        let mut p = Self { y: vec![0; w * h], u: vec![0; n], v: vec![0; n] };
+        source.pack::<2, 2>(w, &mut p.y, &mut p.u, &mut p.v);
+        p
+    }
+
+    fn prepare<'a>(&'a mut self, pixels: &'a Pixels, w: usize, h: usize, bits: u8) -> Result<&'a Self> {
+        match pixels {
+            Pixels::Main10(p) if bits == 10 => Ok(p),
+            Pixels::Rgba(rgba) => {
+                rgba_to_yuv420_bits(rgba, w, h, bits, &mut self.y, &mut self.u, &mut self.v);
+                Ok(self)
+            }
+            _ => Err(enc_err("unexpected HEVC/AV1 input")),
+        }
+    }
     fn encode_hevc(&self, enc: &mut craft_video::hevc::Encoder, w: usize) -> Result<Packet> {
         let frame = craft_video::hevc::Frame { y: &self.y, u: &self.u, v: &self.v, y_stride: w, uv_stride: w.div_ceil(2) };
         let pk = enc.encode(&frame).map_err(enc_err)?;
@@ -107,7 +125,7 @@ impl GopCache {
         Some(Self { frames: Vec::new(), interval, end: total - total % interval, misses: 0 })
     }
 
-    fn remember(&mut self, p: &mut Planes, packet: &Packet, budget: usize) -> bool {
+    fn remember(&mut self, p: &Planes, packet: &Packet, budget: usize) -> bool {
         if packet.key != self.frames.is_empty() {
             return false;
         }
@@ -120,7 +138,7 @@ impl GopCache {
         if bytes > budget {
             return false;
         }
-        let input = held.map_or_else(|| Arc::new(std::mem::take(p)), |f| Arc::clone(&f.input));
+        let input = held.map_or_else(|| Arc::new(p.clone()), |f| Arc::clone(&f.input));
         self.frames.push(CachedFrame { input, packet: packet.clone(), bytes });
         true
     }
@@ -174,10 +192,13 @@ impl VideoEncoder for Hevc<'_> {
         crate::encode::tag_nclx_limited(&mut entry, self.codes);
         entry
     }
-    fn encode(&mut self, rgba: &[u8], index: u64) -> Result<Vec<Packet>> {
+    fn input(&self, depth: BitDepth) -> Input {
+        if self.bits == 10 && depth != BitDepth::Bpc8 { Input::Main10 } else { Input::Rgba8 }
+    }
+    fn encode(&mut self, pixels: &Pixels, index: u64) -> Result<Vec<Packet>> {
         let (w, h) = (self.w as usize, self.h as usize);
-        let p = &mut self.planes;
-        rgba_to_yuv420_bits(rgba, w, h, self.bits, &mut p.y, &mut p.u, &mut p.v);
+        // Main10 planes are encoded where they are; only a frame the GOP cache keeps is copied.
+        let p = self.planes.prepare(pixels, w, h, self.bits)?;
         // CQ IDRs reset picture order and references. With no lookahead, an exact
         // prefix can go straight to the mux on its usual schedule. Only a whole GOP
         // may be skipped: on divergence rebuild the prefix in the same encoder.
@@ -264,10 +285,12 @@ impl VideoEncoder for Av1 {
         crate::encode::tag_nclx_limited(&mut entry, self.codes);
         entry
     }
-    fn encode(&mut self, rgba: &[u8], _index: u64) -> Result<Vec<Packet>> {
+    fn input(&self, depth: BitDepth) -> Input {
+        if self.bits == 10 && depth != BitDepth::Bpc8 { Input::Main10 } else { Input::Rgba8 }
+    }
+    fn encode(&mut self, pixels: &Pixels, _index: u64) -> Result<Vec<Packet>> {
         let (w, h) = (self.w as usize, self.h as usize);
-        let p = &mut self.planes;
-        rgba_to_yuv420_bits(rgba, w, h, self.bits, &mut p.y, &mut p.u, &mut p.v);
+        let p = self.planes.prepare(pixels, w, h, self.bits)?;
         let frame = craft_video::av1::Frame { y: &p.y, u: &p.u, v: &p.v, y_stride: w, uv_stride: w.div_ceil(2) };
         let pk = self.enc.encode(&frame).map_err(enc_err)?;
         Ok(vec![Packet { data: pk.data, key: pk.keyframe, cto: 0 }])
@@ -303,7 +326,7 @@ mod tests {
             rgba_to_yuv420_bits(&rgba, 16, 16, movie.bits, &mut p.y, &mut p.u, &mut p.v);
             let frame = craft_video::hevc::Frame { y: &p.y, u: &p.u, v: &p.v, y_stride: 16, uv_stride: 8 };
             let expected = reference.encode(&frame).unwrap();
-            let packets = movie.encode(&rgba, i as u64).unwrap();
+            let packets = movie.encode(&Pixels::Rgba(rgba.clone()), i as u64).unwrap();
             assert_eq!(packets.len(), 1);
             let actual = &packets[0];
             assert_eq!((&actual.data, actual.key, actual.cto), (&expected.data, expected.keyframe, 0), "frame {i}");
@@ -351,10 +374,10 @@ mod tests {
         let input = || Planes { y: vec![16; 256], u: vec![128; 64], v: vec![128; 64] };
         let mut packet = Packet { data: vec![0; 10], key: true, cto: 0 };
         let budget = 16 * 16 * 3 + 2 * packet.data.len();
-        assert!(cache.remember(&mut input(), &packet, budget));
+        assert!(cache.remember(&input(), &packet, budget));
         packet.key = false;
-        assert!(cache.remember(&mut input(), &packet, budget));
-        assert!(!cache.remember(&mut input(), &packet, budget));
+        assert!(cache.remember(&input(), &packet, budget));
+        assert!(!cache.remember(&input(), &packet, budget));
     }
 
     #[test]
@@ -368,11 +391,11 @@ mod tests {
         let (black, white) = ([0, 0, 0, 255].repeat(16 * 16), vec![255; 16 * 16 * 4]);
         // A whole group, then two cache hits: the encoder is two pictures behind.
         for i in 0..5 {
-            movie.encode(&black, i).unwrap();
+            movie.encode(&Pixels::Rgba(black.clone()), i).unwrap();
         }
         stop.store(true, Ordering::Relaxed);
         // wasm32 keeps no cache, so it has nothing to replay.
-        assert_eq!(matches!(movie.encode(&white, 5), Err(ExportError::Cancelled)), !cfg!(target_arch = "wasm32"));
+        assert_eq!(matches!(movie.encode(&Pixels::Rgba(white.clone()), 5), Err(ExportError::Cancelled)), !cfg!(target_arch = "wasm32"));
     }
 
     #[test]

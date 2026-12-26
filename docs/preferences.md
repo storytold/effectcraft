@@ -108,12 +108,15 @@ Commands (CLI, MCP, control channel):
 - `audio.outputRight`: Right (Audio Output Mapping)
 - `memory.renderThreads`: Render Threads (0 = All): the most threads that render the frames of a
   Render Queue job (also in the Render Queue panel). `0`, or a number at or above the threads the
-  machine has, means no limit. A change while rendering applies from the next batch of frames
-  (at most 16 frames); the limit does not change how a compositor draws a frame, but a GPU
-  project that measures which compositor is faster measures under the limit. It limits threads,
-  not an exact share of the processor: movie encoding, reading footage and the GPU use their own
-  threads and are not limited (image sequences are encoded on the limited threads). One-off
-  exports, previews and renders in a browser worker are not limited.
+  machine has, means no limit. The limit is a maximum: H.264, HEVC, AV1, ProRes, uncompressed and
+  WebM movies already render most batches on half the threads (rounded up) while the other half
+  encodes, so a higher limit changes little there. A change while rendering applies from the next
+  batch of frames (at most 16 frames). The limit does not change how a compositor draws a frame,
+  but a GPU project that measures which compositor is faster measures under the limit. It limits
+  threads, not an exact share of the processor. What runs as part of rendering a frame is limited
+  with it: encoding image sequences, reducing animated GIF frames to their palette, and converting
+  frames to a video encoder's input. Video encoding, reading footage and the GPU use their own
+  threads and are not limited, nor are one-off exports, previews and renders in a browser worker.
 - `memory.gpuFramesInFlight`: GPU Frames Rendered at Once (`auto`, `1`, `2`, `3`): how many
   frames the Render Queue renders on the GPU at once. Auto measures the GPU memory after the
   job's first GPU frame and fits up to 3 frames into the GPU memory cap (by default a
@@ -135,13 +138,19 @@ Commands (CLI, MCP, control channel):
   Rendering projects) keep one frame per thread in flight, so their memory grows with the core
   count. Set `EFFECTCRAFT_CPU_INFLIGHT` to a whole number of frames (at least 1) to cap the
   frames in flight of every Render Queue render and export, `effectcraft-cli render` included
-  ([#1615](https://github.com/storytold/effectcraft/issues/1615)); previews don't read it. One
-  exception: while a job on GPU Acceleration times both compositors on its first frames, it
+  ([#1615](https://github.com/storytold/effectcraft/issues/1615)); previews don't read it. The
+  CPU cap, set or fitted, also limits how many frames constant-quality exports encode in parallel.
+  One exception: while a job on GPU Acceleration times both compositors on its first frames, it
   renders them under the cap but keeps them all (up to 12) until it has chosen. That timing
   picks the compositor that a job of 12 frames or more renders every frame on (the render log
   names it and why). `EFFECTCRAFT_RQ_RENDERER` set to `gpu` or `cpu` skips it and renders on
   that compositor; `auto` (the default) measures. A queue item's later output modules reuse its
   first one's choice, and Software Rendering projects always render on the CPU.
+  ProRes and uncompressed QuickTime movies also encode up to 4 frames at once (fewer for large
+  frames). Under a cap on CPU frames in flight, set or fitted, they do so only if the cap holds
+  a whole render batch (one frame per thread, at least 2 and at most 16) plus one frame for each
+  encoder; under a smaller cap they encode one frame at a time. Either way the encoding runs
+  beside the next batch's render.
   When a job ends, the log target `effectcraft_export` gets one timing line, and the render log
   gets it as a `Timing:` line when its Log setting writes a log for that outcome (under the
   default Errors Only, failed jobs only; a failed job's line says how long it ran and what ran
@@ -212,7 +221,17 @@ Commands (CLI, MCP, control channel):
 - `export.segmentSequences`, `export.segmentSequenceFiles`: sequences split into numbered
   folders of N files; `export.segmentMovies`, `export.segmentMovieMb`: movies split into
   numbered files of about N MB (cut at the frame count the output's data rate gives)
-- `export.appendBitsToName`: `Comp 1.png` → `Comp 1_16bpc.png`
+- `export.appendBitsToName`: `Comp 1.png` → `Comp 1_8bpc.png`. The suffix follows the output module’s colour
+  depth or, for audio-only files, its sample width. The render depth can differ.
+  `renderQueue.formats` lists `bitDepths` across codecs and `webmBitDepths` for VP9 and AV1. Queue items
+  report `renderBits` and `outputBits`, with a separate `outputBits` for each extra output.
+  The reported `outputPath` and `logPath` include the suffix before any segment numbering.
+  Turning the preference off restores the original name because the saved template stays unchanged.
+  ProRes 422 uses 10-bit colour. The 4444 profiles use 12-bit colour, including when
+  RGB + Alpha selects 4444 automatically. An 8 bpc render still has only 8 bits of source precision.
+  PNG and TIFF default to 8 bits. Set `stillBitDepth` to `16` in `renderQueue.add`,
+  `renderQueue.setOutputModule` or `render.addOutputModule` for 16-bit integer samples.
+  Use a 16 or 32 bpc render to retain fine gradients.
 - `audio.previewSampleRate`: the rate previews are mixed at (and the device is opened at, when
   it supports it)
 - `disk.diskCacheEnabled`, `disk.diskCacheMaxGb`, `disk.diskCacheFolder`: the persistent disk
