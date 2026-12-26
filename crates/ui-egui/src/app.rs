@@ -194,6 +194,7 @@ impl EffectcraftApp {
 
 impl eframe::App for EffectcraftApp {
     fn on_exit(&mut self) {
+        self.session.sync_view_setup(self.now, true);
         #[cfg(not(target_arch = "wasm32"))]
         self.session.discard_timeline_exports();
         // The frame workers must be off the GPU before `main` returns (see `Frames::shutdown`).

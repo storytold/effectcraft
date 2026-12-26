@@ -85,6 +85,9 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     s.project_document = Some((path.to_string(), document.clone()));
     s.stored_paths.add(&s.project, Some(&document));
     repaired.extend(s.restore_view(&effectcraft_project::saved_view(&text)));
+    s.recall_view_setup(path);
+    // Noted now, so that going back to the default views before the next look is remembered.
+    s.sync_view_setup(0.0, true);
     s.note_project_path(path);
     // Values past the limits (a corrupt or hostile file) were brought within them (#788).
     if !repaired.is_empty() {
@@ -153,6 +156,10 @@ fn save_to(s: &mut Session, path: &str, in_place: bool) -> Result<Value> {
             "{path} was pointed at another file while it was being saved: the project is in {document}, which {path} no longer opens; use Save As to choose where to keep it"
         )));
     }
+    // Save As and Increment and Save leave a file behind: its views as they are now.
+    if s.path.as_deref() != Some(path) {
+        s.sync_view_setup(0.0, true);
+    }
     s.path = Some(path.to_string());
     s.project_document = Some((path.to_string(), document));
     // Only trust the stamp if the file still holds exactly what we wrote. If another process
@@ -167,6 +174,8 @@ fn save_to(s: &mut Session, path: &str, in_place: bool) -> Result<Value> {
     s.project_stamp_unverified = !ours;
     s.mark_saved();
     s.note_project_path(path);
+    // As on opening: the file's views are known from here on.
+    s.sync_view_setup(0.0, true);
     s.toast(format!("Saved {path}"));
     Ok(json!({"path": path, "bytes": json.len()}))
 }

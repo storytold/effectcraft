@@ -835,6 +835,10 @@ impl EffectcraftApp {
         if let Some(Err(e)) = self.session.autosave_tick_guarded(now, guard) {
             self.ui.status = e.to_string();
         }
+        // The viewing setup (views, angles) is remembered for the project as it changes.
+        if let Some(wait) = self.session.sync_view_setup(now, false) {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+        }
         if self.session.prefs.auto_save.enabled {
             ctx.request_repaint_after(std::time::Duration::from_secs(30));
         }
