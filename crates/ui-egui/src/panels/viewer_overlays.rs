@@ -699,6 +699,28 @@ impl FtBox {
     pub fn center(&self) -> [f64; 2] {
         [(self.b[0] + self.b[2]) / 2.0, (self.b[1] + self.b[3]) / 2.0]
     }
+    /// What of the box is at screen point `at`, if anything.
+    pub fn hit(&self, at: Pos2) -> Option<FtHit> {
+        if let Some(i) = (0..8).find(|i| self.handles[*i].distance(at) < 7.0) {
+            Some(FtHit::Handle(i))
+        } else if point_in_quad(at, &self.quad) {
+            Some(FtHit::Inside)
+        } else {
+            self.quad.iter().any(|q| q.distance(at) < 24.0).then_some(FtHit::Rotate)
+        }
+    }
+    /// The box of a layer seen edge-on (see [`drag_inverse`]) keeps its presses and does nothing.
+    pub fn is_dead(&self) -> bool {
+        drag_inverse(&self.m).is_none()
+    }
+}
+
+/// A part of the free-transform box under the pointer.
+pub(crate) enum FtHit {
+    Handle(usize),
+    Inside,
+    /// Just outside a corner.
+    Rotate,
 }
 
 /// Draw the free-transform box of the target path (if any) and return it for hit tests.
@@ -954,26 +976,25 @@ pub(crate) fn begin_key_drag(app: &mut EffectcraftApp, ectx: &EvalCtx, hits: &[K
 /// Start a free-transform drag on the box: a handle scales about the opposite one (corners both
 /// axes, edges one), inside moves, just outside a corner rotates about the centre.
 pub(crate) fn begin_ft_drag(f: &FtBox, press: Pos2, map: &ViewerMap) -> Option<Drag> {
+    let hit = f.hit(press)?;
     let inv = drag_inverse(&f.m)?;
     let c = map.to_comp(press);
     let lp = inv.apply(gv2(c[0], c[1]));
     let lp = [lp.x, lp.y];
-    if let Some(i) = (0..8).find(|i| f.handles[*i].distance(press) < 7.0) {
-        let opp = [2, 3, 0, 1, 6, 7, 4, 5][i];
-        let axes = match i {
-            4 | 6 => [false, true],
-            5 | 7 => [true, false],
-            _ => [true, true],
-        };
-        return Some(Drag::Ft { layer: f.layer, path: f.uid, mode: 1, anchor: f.handle_local(opp), last: lp, inv, axes });
-    }
-    if point_in_quad(press, &f.quad) {
-        return Some(Drag::Ft { layer: f.layer, path: f.uid, mode: 0, anchor: f.center(), last: lp, inv, axes: [true, true] });
-    }
-    if f.quad.iter().any(|q| q.distance(press) < 24.0) {
-        return Some(Drag::Ft { layer: f.layer, path: f.uid, mode: 2, anchor: f.center(), last: lp, inv, axes: [true, true] });
-    }
-    None
+    let (mode, anchor, axes) = match hit {
+        FtHit::Handle(i) => {
+            let opp = [2, 3, 0, 1, 6, 7, 4, 5][i];
+            let axes = match i {
+                4 | 6 => [false, true],
+                5 | 7 => [true, false],
+                _ => [true, true],
+            };
+            (1, f.handle_local(opp), axes)
+        }
+        FtHit::Inside => (0, f.center(), [true, true]),
+        FtHit::Rotate => (2, f.center(), [true, true]),
+    };
+    Some(Drag::Ft { layer: f.layer, path: f.uid, mode, anchor, last: lp, inv, axes })
 }
 
 /// Mask Feather tool: press on a feather point's handle to drag it, or on a mask path to add a

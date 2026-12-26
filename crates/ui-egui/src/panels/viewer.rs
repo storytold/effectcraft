@@ -1582,7 +1582,9 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
             // A region of interest handle: resize it from the opposite corner / edge.
             _ if roi_drag(app, &map, comp_rect, zoom, press).is_some() => roi_drag(app, &map, comp_rect, zoom, press).map(Gesture::Overlay),
             Tool::Selection if light_handle.is_some() => light_handle.and_then(|handle| tools::begin_light_drag(ectx, handle, map.to_comp(press))),
-            Tool::Selection if ft.as_ref().and_then(|f| ov::begin_ft_drag(f, press, &map)).is_some() => {
+            // The box keeps every press on it, also when it starts no drag (a layer seen edge-on):
+            // what lies under it stays.
+            Tool::Selection if ft.as_ref().is_some_and(|f| f.hit(press).is_some()) => {
                 ft.as_ref().and_then(|f| ov::begin_ft_drag(f, press, &map)).map(Gesture::Overlay)
             }
             Tool::Selection if key_hits.iter().any(|h| h.pos.distance(press) < 6.0) => {
@@ -2389,7 +2391,7 @@ fn phase_clicked(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Response
                     convert_vertex(app, &h);
                 }
             }
-            Tool::Selection if ft.is_some() && ft.as_ref().and_then(|f| ov::begin_ft_drag(f, pos, &map)).is_none() => {
+            Tool::Selection if ft.as_ref().is_some_and(|f| f.hit(pos).is_none()) => {
                 // Clicking away from the free-transform box ends it.
                 ov::end_free_transform(&ctx);
             }
@@ -2410,6 +2412,9 @@ fn phase_clicked(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Response
                     let _ = app.session.execute("mask.selectVertices", json!({"vertices": [me], "add": mods.shift, "toggle": mods.shift}));
                 }
             }
+            // A click on the box of a layer seen edge-on would pick what lies under it and so end
+            // the box.
+            Tool::Selection if ft.as_ref().is_some_and(|f| f.is_dead() && f.hit(pos).is_some()) => {}
             // The Roto Brush paints in the Layer panel only: select as usual and say so.
             rt if rt.roto_kind(false).is_some() => {
                 if click_pick(app, ectx, cpt, mods.shift).is_none() {

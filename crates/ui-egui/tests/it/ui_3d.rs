@@ -591,9 +591,9 @@ fn mask_points_of_a_layer_seen_edge_on_stay() {
     }
 }
 
-/// Mask Feather and the free-transform box start nothing on a layer seen edge-on.
+/// Mask Feather starts nothing on a layer seen edge-on.
 #[test]
-fn mask_feather_and_free_transform_leave_a_layer_seen_edge_on_alone() {
+fn mask_feather_leaves_a_layer_seen_edge_on_alone() {
     let (mut h, solid) = gizmo_harness(200, 200);
     let s = &mut h.state_mut().session;
     s.execute("view.3d.front", json!({})).unwrap();
@@ -617,14 +617,26 @@ fn mask_feather_and_free_transform_leave_a_layer_seen_edge_on_alone() {
     let edge = on_screen(&h, solid, [100.0, 140.0]);
     drag(&mut h, edge, edge + egui::vec2(20.0, 0.0));
     assert_eq!(feathers(&mut h), before, "no feather point is added");
+}
 
-    turn(&mut h, solid, 0.0);
-    h.state_mut().ui.tool = Tool::Selection;
+/// The free-transform box of a layer seen edge-on keeps a press on it and does nothing: the mask,
+/// the layer behind, the selection and the box itself stay.
+#[test]
+fn free_transform_of_a_layer_seen_edge_on_takes_the_press_and_changes_nothing() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    let s = &mut h.state_mut().session;
+    s.execute("view.3d.front", json!({})).unwrap();
+    let behind = s.execute("layer.newSolid", json!({"name": "Behind", "width": 640, "height": 360})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.arrange", json!({"layers": [behind], "to": "back"})).unwrap();
+    s.execute("layer.select", json!({"layers": [solid]})).unwrap();
+    // No vertex near the middle of the box's sides.
+    let vertices = [[60.0, 20.0], [140.0, 20.0], [160.0, 150.0], [40.0, 150.0]];
+    s.execute("mask.new", json!({"layer": solid, "vertices": vertices, "closed": true})).unwrap();
     settle(&mut h);
-    let at = on_screen(&h, solid, [60.0, 20.0]);
+    // A double-click on a mask point, one press per step as the runtime takes them.
+    let at = on_screen(&h, solid, vertices[0]);
     h.event(egui::Event::PointerMoved(at));
     h.step();
-    // One press per step, as the runtime takes them.
     for pressed in [true, false, true, false] {
         h.input_mut().events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
         if pressed {
@@ -632,12 +644,22 @@ fn mask_feather_and_free_transform_leave_a_layer_seen_edge_on_alone() {
         }
     }
     h.run_steps(3);
-    assert!(h.state().auto.find("viewer.freeTransform.handle.0").is_some(), "the free-transform box is up");
     turn(&mut h, solid, 90.0);
-    let before = mask_points(&h, solid);
-    let handle = centre(&h, "viewer.freeTransform.handle.0");
+
+    let state = |h: &mut Harness<'_, EffectcraftApp>| {
+        let positions = [transform(h, solid, "position"), transform(h, behind, "position")];
+        (mask_points(h, solid), positions, h.state().session.state.selected_layers.clone())
+    };
+    let before = state(&mut h);
+    let handle = centre(&h, "viewer.freeTransform.handle.5");
     drag(&mut h, handle, handle + egui::vec2(15.0, -15.0));
-    assert_eq!(mask_points(&h, solid), before, "the box scales nothing");
+    settle(&mut h);
+    assert_eq!(state(&mut h), before, "a drag");
+    let handle = centre(&h, "viewer.freeTransform.handle.5");
+    drag(&mut h, handle, handle);
+    settle(&mut h);
+    assert_eq!(state(&mut h), before, "a click");
+    assert!(h.state().auto.find("viewer.freeTransform.handle.5").is_some(), "the box stays up");
 }
 
 /// A track point of a layer seen edge-on is not dragged.
