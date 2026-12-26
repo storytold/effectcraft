@@ -4,18 +4,56 @@
 //! comparing the copies afterwards cannot tell a key moved onto an identical one from a deletion.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use effectcraft_keyframe::key_at;
 use effectcraft_project::{Comp, LayerId, Project, Uid, essential};
 use effectcraft_time::Tick;
 
-use super::anim::{light_of, tie_closure, tied_props, ties};
+use super::anim::{Tie, tied_props, ties};
 use crate::{ItemId, KeyRef};
 
+type Prop = (LayerId, Uid);
+/// The layer changes (from, to) on the way from the edited property to a tied one. Only a link
+/// converts key times between layers: Global Light and mirrors keep them as they are.
+type Path = Rc<[(LayerId, LayerId)]>;
+
 pub(super) struct TiedKeys {
-    /// The keys that are edited through another property: asked → (edited, whether their times
-    /// differ by the layers' timing).
-    shared: HashMap<KeyRef, (KeyRef, bool)>,
+    /// The keys that are edited through another property: asked → (edited, path to the asked one).
+    shared: HashMap<KeyRef, (KeyRef, Path)>,
+}
+
+/// When `Session::edit` syncs a tie.
+fn pass(tie: Tie) -> usize {
+    match tie {
+        Tie::Light(..) => 0,
+        Tie::Control(..) => 1,
+        Tie::Mirrored(..) => 2,
+    }
+}
+
+/// Every property an edit of `home` reaches in one `Session::edit`, which syncs each kind of tie
+/// once, in the order of [`pass`].
+fn reached_from(proj: &Project, cid: ItemId, home: Prop) -> HashMap<Prop, Path> {
+    let mut reached: HashMap<Prop, Path> = HashMap::from([(home, Path::from([]))]);
+    for now in 0..3 {
+        let from: Vec<(Prop, Path)> = reached.iter().map(|(p, path)| (*p, path.clone())).collect();
+        let mut done = HashSet::new();
+        for ((lid, uid), path) in from {
+            for tie in ties(proj, (cid, lid, uid)).into_iter().filter(|t| pass(*t) == now) {
+                if !done.insert(tie) {
+                    continue;
+                }
+                for (_, l, u) in tied_props(proj, tie) {
+                    reached.entry((l, u)).or_insert_with(|| match tie {
+                        Tie::Control(..) if l != lid => path.iter().copied().chain([(lid, l)]).collect(),
+                        _ => path.clone(),
+                    });
+                }
+            }
+        }
+    }
+    reached
 }
 
 impl TiedKeys {
@@ -23,52 +61,45 @@ impl TiedKeys {
         let mut shared = HashMap::new();
         let Some(comp) = proj.comp(cid) else { return Self { shared } };
         let unlocked = |lid: LayerId| comp.layer(lid).is_some_and(|l| !l.switches.locked);
-        // The tied group of each selected property, named by its lowest member.
-        let mut group_of: HashMap<(LayerId, Uid), (LayerId, Uid)> = HashMap::new();
-        let mut props: Vec<(LayerId, Uid)> = vec![];
+        let mut props: Vec<(usize, Prop)> = vec![];
         let mut seen = HashSet::new();
-        for k in sel.iter().filter(|k| unlocked(k.layer)) {
-            if seen.insert((k.layer, k.prop)) {
-                props.push((k.layer, k.prop));
+        for k in sel {
+            if seen.insert((k.layer, k.prop))
+                && unlocked(k.layer)
+                && let Some(first) = ties(proj, (cid, k.layer, k.prop)).into_iter().map(pass).min()
+            {
+                props.push((first, (k.layer, k.prop)));
             }
         }
         if props.len() < 2 {
             return Self { shared };
         }
-        // The first selected property of each group is the one edited.
-        let mut homes: HashMap<(LayerId, Uid), (LayerId, Uid)> = HashMap::new();
-        for &(lid, uid) in &props {
-            if !group_of.contains_key(&(lid, uid)) {
-                let start = ties(proj, (cid, lid, uid));
-                if start.is_empty() {
-                    continue;
-                }
-                let members: Vec<(LayerId, Uid)> = tie_closure(proj, start).into_iter().flat_map(|t| tied_props(proj, t)).map(|(_, l, u)| (l, u)).collect();
-                let Some(name) = members.iter().copied().min() else { continue };
-                group_of.extend(members.into_iter().map(|m| (m, name)));
+        // Edit the property whose ties sync first: its change gets the furthest. One it doesn't
+        // reach is edited on its own.
+        props.sort_by_key(|p| p.0);
+        let mut homes: HashMap<Prop, (Prop, Path)> = HashMap::new();
+        for &(_, home) in &props {
+            if homes.contains_key(&home) {
+                continue;
             }
-            if let Some(&name) = group_of.get(&(lid, uid)) {
-                homes.entry(name).or_insert((lid, uid));
+            let reached = reached_from(proj, cid, home);
+            for (_, p) in &props {
+                if let Some(path) = reached.get(p) {
+                    homes.entry(*p).or_insert_with(|| (home, path.clone()));
+                }
             }
         }
-        let prop = |(l, u): (LayerId, Uid)| comp.layer(l).and_then(|l| l.props.find(u));
-        for k in sel.iter().filter(|k| unlocked(k.layer)) {
+        let prop = |(l, u): Prop| comp.layer(l).and_then(|l| l.props.find(u));
+        for k in sel {
             let own = (k.layer, k.prop);
-            let Some(&home) = group_of.get(&own).and_then(|name| homes.get(name)) else { continue };
-            if home == own {
+            let Some((home, path)) = homes.get(&own).filter(|(home, _)| *home != own) else { continue };
+            let (Some(a), Some(b)) = (prop(own), prop(*home)) else { continue };
+            if !path.is_empty() && !essential::linkable(a, b) {
                 continue;
             }
-            let (Some(a), Some(b)) = (prop(own), prop(home)) else { continue };
-            // Global Light keys are the same in every layer's time.
-            let light = light_of(proj, (cid, own.0, own.1)).is_some() && light_of(proj, (cid, home.0, home.1)).is_some();
-            if !light && !essential::linkable(a, b) {
-                continue;
-            }
-            let retimed = !light && k.layer != home.0;
-            let at = if retimed { convert(comp, k.layer, home.0, k.time) } else { k.time };
             // The edited property's own key there (a stretched layer's time can be a tick off).
-            let Some(key) = key_at(&b.keys, at).and_then(|i| b.keys.get(i)) else { continue };
-            shared.insert(*k, (KeyRef { layer: home.0, prop: home.1, time: key.time }, retimed));
+            let Some(key) = key_at(&b.keys, back(comp, path, k.time)).and_then(|i| b.keys.get(i)) else { continue };
+            shared.insert(*k, (KeyRef { layer: home.0, prop: home.1, time: key.time }, path.clone()));
         }
         Self { shared }
     }
@@ -86,20 +117,19 @@ impl TiedKeys {
 
     /// A time in `asked`'s layer as a time of the key edited for it.
     pub fn to_edited(&self, comp: &Comp, asked: KeyRef, t: Tick) -> Tick {
-        match self.shared.get(&asked) {
-            Some(&(home, true)) => convert(comp, asked.layer, home.layer, t),
-            _ => t,
-        }
+        self.shared.get(&asked).map_or(t, |(_, path)| back(comp, path, t))
     }
 
     /// Where `asked` is once the key edited for it is at `t`.
     pub fn asked_at(&self, comp: &Comp, asked: KeyRef, t: Tick) -> KeyRef {
-        let time = match self.shared.get(&asked) {
-            Some(&(home, true)) => convert(comp, home.layer, asked.layer, t),
-            _ => t,
-        };
+        let time = self.shared.get(&asked).map_or(t, |(_, path)| path.iter().fold(t, |t, &(from, to)| convert(comp, from, to, t)));
         KeyRef { time, ..asked }
     }
+}
+
+/// The time at the start of `path` of the time `t` at its end.
+fn back(comp: &Comp, path: &Path, t: Tick) -> Tick {
+    path.iter().rev().fold(t, |t, &(from, to)| convert(comp, to, from, t))
 }
 
 /// Layer `from`'s time `t` as layer `to`'s time.

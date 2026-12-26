@@ -1297,7 +1297,14 @@ fn edit_keys_inner(
             if let Some(selected) = comp_key_selection(st, cid) {
                 let exists = |k: &KeyRef| comp.layer(k.layer).and_then(|l| l.props.find(k.prop)).is_some_and(|pr| key_at(&pr.keys, k.time).is_some());
                 let mut seen = std::collections::HashSet::new();
-                *selected = selected.iter().map(|k| remapped.get(k).copied().unwrap_or(*k)).filter(|k| exists(k) && seen.insert(*k)).collect();
+                // A key edited through a tied property gets there when `Session::edit` syncs the tie.
+                let follows = |k: &KeyRef| tied.edited(*k) != *k && remapped.contains_key(k);
+                *selected = selected
+                    .iter()
+                    .map(|k| (follows(k), remapped.get(k).copied().unwrap_or(*k)))
+                    .filter(|(follows, k)| (*follows || exists(k)) && seen.insert(*k))
+                    .map(|(_, k)| k)
+                    .collect();
             }
             return Ok(json!(kept.len()));
         }
@@ -1385,18 +1392,30 @@ pub(crate) fn move_key_refs(proj: &mut Project, cid: ItemId, from: &[KeyRef], to
     let mut remapped = std::collections::HashMap::with_capacity(from.len());
     // Where each key edited goes, by the timing of the layer it was asked on.
     let mut groups = std::collections::BTreeMap::<(LayerId, Uid), Vec<(Tick, Tick)>>::new();
-    let mut seen = std::collections::HashSet::with_capacity(from.len());
+    let mut seen = std::collections::HashMap::with_capacity(from.len());
     for k in from {
         let edited = tied.edited(*k);
         let Some(l) = comp.layer(k.layer) else { continue };
-        if !seen.insert(edited) {
-            continue;
-        }
         if l.switches.locked {
             remapped.insert(edited, edited);
             continue;
         }
-        groups.entry((edited.layer, edited.prop)).or_default().push((edited.time, tied.to_edited(comp, *k, to(l, k.time)?)));
+        let moves = groups.entry((edited.layer, edited.prop)).or_default();
+        // One key asked for on several tied properties goes where the last one sends it (Quick
+        // Offset moves the last layer the furthest).
+        match seen.entry(edited) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert((moves.len(), *k));
+                moves.push((edited.time, tied.to_edited(comp, *k, to(l, k.time)?)));
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) if e.get().1 != *k => {
+                e.get_mut().1 = *k;
+                if let Some(m) = moves.get_mut(e.get().0) {
+                    m.1 = tied.to_edited(comp, *k, to(l, k.time)?);
+                }
+            }
+            _ => {}
+        }
     }
     for ((lid, uid), moves) in groups {
         let at = |time| KeyRef { layer: lid, prop: uid, time };
@@ -1495,8 +1514,8 @@ fn delete_keys(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         // So are the keys asked for on properties tied to one they went from.
-        let through: Vec<KeyRef> = sel.iter().copied().filter(|k| gone.contains(&tied.edited(*k))).collect();
-        gone.extend(through);
+        let removed: std::collections::HashSet<KeyRef> = sel.iter().copied().filter(|k| gone.contains(&tied.edited(*k))).collect();
+        gone.extend(&removed);
         if by_name {
             // The selection of the comp stays as it was, minus the keys that are gone.
             if let Some(selected) = comp_key_selection(st, cid) {
@@ -1513,7 +1532,7 @@ fn delete_keys(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // The keys actually removed: a selected key that is gone (or listed twice) isn't counted,
         // so a caller can tell that a delete changed nothing.
-        Ok(json!(gone.len()))
+        Ok(json!(removed.len()))
     })
 }
 

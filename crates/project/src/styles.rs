@@ -11,8 +11,11 @@
 //! each layer's Blending Options shows it, and [`sync_global_light`] keeps every layer of a comp
 //! in step after any edit.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
+
 use effectcraft_color::BlendMode;
-use effectcraft_keyframe::{Gradient, Value};
+use effectcraft_keyframe::{Gradient, Keyframe, Value};
+use effectcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 
 use crate::build::Ids;
@@ -406,20 +409,18 @@ fn copy_anim(dst: &mut Property, src: &Property) {
 /// moved on two copies both arrive.
 pub(crate) fn merge_anim(base: &Property, edited: &[&Property]) -> Property {
     let mut out = base.clone();
+    if let [only] = edited {
+        copy_anim(&mut out, only);
+        return out;
+    }
+    let was: HashMap<Tick, &Keyframe> = base.keys.iter().map(|k| (k.time, k)).collect();
+    let mut keys: BTreeMap<Tick, &Keyframe> = base.keys.iter().map(|k| (k.time, k)).collect();
     for e in edited {
-        out.keys.retain(|k| e.keys.iter().any(|x| x.time == k.time) || !base.keys.iter().any(|b| b.time == k.time));
+        let has: HashSet<Tick> = e.keys.iter().map(|k| k.time).collect();
+        keys.retain(|t, _| has.contains(t));
     }
     for e in edited.iter().rev() {
-        for k in e.keys.iter().filter(|k| !base.keys.contains(k)) {
-            match out.keys.binary_search_by(|x| x.time.cmp(&k.time)) {
-                Ok(i) => {
-                    if let Some(slot) = out.keys.get_mut(i) {
-                        *slot = k.clone();
-                    }
-                }
-                Err(i) => out.keys.insert(i, k.clone()),
-            }
-        }
+        keys.extend(e.keys.iter().filter(|k| was.get(&k.time) != Some(k)).map(|k| (k.time, k)));
         if e.value != base.value {
             out.value = e.value.clone();
         }
@@ -427,6 +428,7 @@ pub(crate) fn merge_anim(base: &Property, edited: &[&Property]) -> Property {
             out.expr = e.expr.clone();
         }
     }
+    out.keys = keys.into_values().cloned().collect();
     out
 }
 

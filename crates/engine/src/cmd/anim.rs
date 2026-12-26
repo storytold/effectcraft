@@ -481,7 +481,7 @@ pub(super) fn tied_props(proj: &Project, tie: Tie) -> Vec<(ItemId, LayerId, Uid)
 /// Every tie reachable from `start` through the properties the ties keep equal: a control that
 /// drives a master also reaches that master's mirrors, and a Global Light reaches the control that
 /// drives it, even when the property that joins them is not in the batch.
-pub(super) fn tie_closure(proj: &Project, start: Vec<Tie>) -> Vec<Tie> {
+fn tie_closure(proj: &Project, start: Vec<Tie>) -> Vec<Tie> {
     let mut all = start;
     let mut i = 0;
     while let Some(&tie) = all.get(i) {
@@ -562,7 +562,7 @@ fn peer_groups(proj: &Project, targets: &[(ItemId, LayerId, Uid)]) -> HashMap<(I
 }
 
 /// The match id when the property is a layer's Global Light Angle or Altitude (one setting per comp).
-pub(super) fn light_of(proj: &Project, (cid, lid, uid): (ItemId, LayerId, Uid)) -> Option<&'static str> {
+fn light_of(proj: &Project, (cid, lid, uid): (ItemId, LayerId, Uid)) -> Option<&'static str> {
     let blending = proj.comp(cid).and_then(|c| c.layer(lid)).and_then(|l| l.layer_styles()?.sub(styles::BLENDING))?;
     LIGHT.into_iter().find(|m| blending.get(m).is_some_and(|p| p.uid == uid))
 }
