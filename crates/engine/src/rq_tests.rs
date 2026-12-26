@@ -709,6 +709,58 @@ fn queue_state(s: &Session) -> Vec<(RenderStatus, bool)> {
 const DONE: (RenderStatus, bool) = (RenderStatus::Done, false);
 const QUEUED: (RenderStatus, bool) = (RenderStatus::Queued, true);
 
+/// Pauses the running render at its next progress report.
+fn pause_after_next_frame(s: &mut Session, tx: &std::sync::mpsc::Sender<()>) {
+    s.execute("renderQueue.pause", json!({})).unwrap();
+    feed(tx, 1);
+    wait_for(s, "the pause", |l| l["progress"]["paused"] == true);
+}
+
+/// A state made while a render is paused says Rendering, with a Paused output.
+#[test]
+fn undo_of_an_edit_made_while_a_render_was_paused_keeps_the_result() {
+    use effectcraft_project::render_queue::OutputState;
+    let (mut s, tx) = stepped(3);
+    add_out(&mut s, "paused_then_ended");
+    render_one_frame(&mut s, &tx);
+    pause_after_next_frame(&mut s, &tx);
+    add_solid(&mut s);
+    s.execute("renderQueue.resume", json!({})).unwrap();
+    end_render(&mut s, &tx, 1);
+    let ended = s.project.render_queue[0].clone();
+    assert!(s.undo());
+    assert_eq!(queue_state(&s), [DONE]);
+    let item = &s.project.render_queue[0];
+    assert_eq!(item.started, ended.started);
+    assert_eq!(item.last_outputs, ended.last_outputs);
+    assert!(item.last_outputs.iter().all(|o| o.state == OutputState::Done));
+}
+
+#[test]
+fn undo_while_a_render_is_paused_leaves_its_item_to_the_render() {
+    use effectcraft_project::render_queue::OutputState;
+    let (mut s, tx) = stepped(3);
+    add_out(&mut s, "undone_paused");
+    add_solid(&mut s);
+    render_one_frame(&mut s, &tx);
+    pause_after_next_frame(&mut s, &tx);
+    add_solid(&mut s);
+    add_solid(&mut s);
+    // To a state made during the pause: the paused render holds the item.
+    assert!(s.undo());
+    assert_eq!(queue_state(&s), [(RenderStatus::Rendering, true)]);
+    // To a state from before the render.
+    assert!(s.undo());
+    assert!(s.undo());
+    assert_eq!(queue_state(&s), [QUEUED]);
+    s.execute("renderQueue.resume", json!({})).unwrap();
+    end_render(&mut s, &tx, 1);
+    assert_eq!(queue_state(&s), [DONE]);
+    let item = &s.project.render_queue[0];
+    assert!(item.started.is_some());
+    assert!(!item.last_outputs.is_empty() && item.last_outputs.iter().all(|o| o.state == OutputState::Done));
+}
+
 #[test]
 fn undo_after_a_render_does_not_leave_its_item_rendering() {
     let (mut s, tx) = stepped(2);
