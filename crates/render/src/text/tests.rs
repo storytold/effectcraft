@@ -313,6 +313,21 @@ fn a_later_character_value_of_zero_changes_nothing() {
         bounds_of(&glyph_paths(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0])).height()
     };
     assert_eq!(offset(true), offset(false));
+    // Nor its alignment: only Adjust Kerning makes room for the wider "M".
+    let aligned = |alignment: u32, later: bool| {
+        let (mut p, cid, comp) = setup(600, 200);
+        let mut l = text_layer(&mut p, &comp, doc("iii", 40.0));
+        animator(&mut p, &mut l, &["characterValue"], &["range"]);
+        set(&mut l, "text/animators/#1/properties/characterValue", Value::Scalar(77.0));
+        set(&mut l, "text/animators/#1/properties/characterAlignment", Value::Enum(alignment));
+        if later {
+            animator(&mut p, &mut l, &["characterValue"], &["range"]);
+        }
+        p.comp_mut(cid).unwrap().layers.push(l);
+        bounds_of(&glyph_paths(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0])).width()
+    };
+    assert!(aligned(3, false) > aligned(1, false) * 1.2);
+    assert_eq!(aligned(3, true), aligned(3, false));
 }
 
 /// Without a Line Anchor, tracking grows each line from where its paragraph's alignment pins it:
