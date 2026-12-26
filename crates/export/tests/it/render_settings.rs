@@ -352,6 +352,33 @@ fn storage_overflow_moves_files_to_the_overflow_folder() {
 }
 
 #[test]
+fn failed_storage_overflow_does_not_log_unwritten_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let overflow = dir.path().join("not-a-folder");
+    std::fs::write(&overflow, b"existing file").unwrap();
+    let path = dir.path().join("clip_[#####].png");
+    let quota = Room { overflow: overflow.clone(), full: AtomicBool::new(true) };
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    let job = Job {
+        project: &p,
+        footage: &NoFootage,
+        expr: None,
+        accel: None,
+        comp: cid,
+        settings: &RenderSettings { skip_existing: false, storage_overflow: true, ..custom(0.0, 0.04) },
+        output: &OutputModule::for_format(OutputFormat::PngSequence),
+        path: path.to_str().unwrap(),
+        sink: None,
+        nested_switches: true,
+        options: JobOptions { storage: Some(&quota), overflow: vec![overflow.to_string_lossy().into_owned()], ..Default::default() },
+    };
+    assert!(export(&job, &mut |_| true).is_err());
+    let log = std::fs::read_to_string(dir.path().join("clip_RenderLog.txt")).unwrap();
+    assert!(log.contains("Result: Failed"), "{log}");
+    assert!(!log.contains("Storage overflow:"), "{log}");
+}
+
+#[test]
 fn storage_overflow_estimates_streamed_outputs_before_creation() {
     let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
     for (format, webm_codec) in [
