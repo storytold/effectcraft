@@ -250,3 +250,20 @@ fn properties_background_fit_and_color_reach_every_selected_layer() {
         assert!(c[0] > 0.99 && c[1] < 0.01 && c[2] < 0.01, "layer {l}: {c:?}");
     }
 }
+
+/// With two text layers selected, the check box turns the Background on for both, in one undo
+/// step.
+#[test]
+fn properties_background_check_box_reaches_every_selected_layer() {
+    let (mut s, a) = session();
+    let b = s.execute("layer.newText", json!({"text": "Second", "font": "Inter"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [a, b]})).unwrap();
+    let steps = s.history.undo.len();
+    let mut h = harness(s);
+    h.state_mut().show_panel(PanelKind::Properties);
+    h.run_steps(4);
+    let at = center(&h, "properties.textBackground.show");
+    click_at(&mut h, at);
+    assert_eq!((shown(&h, a), shown(&h, b)), (Some(true), Some(true)));
+    assert_eq!(h.state().session.history.undo.len(), steps + 1);
+}

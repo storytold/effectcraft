@@ -238,8 +238,9 @@ pub fn render_frame(project: &Project, comp: ItemId, t: Tick, scale: f64) -> Ima
 
 /// The layer-space part of a layer the renderer paints: [`content_bounds`], and for a text layer
 /// with a Background that is drawn, its boxes too. The renderer sizes and clips its buffers by
-/// this; handles, hit tests, align and anchor stay with [`content_bounds`].
-pub(crate) fn paint_bounds(ctx: &EvalCtx, layer: &effectcraft_project::Layer) -> Option<[f64; 4]> {
+/// this, and Crop to layer bounds sizes the comp by it; handles, hit tests, align and anchor stay
+/// with [`content_bounds`].
+pub fn paint_bounds(ctx: &EvalCtx, layer: &effectcraft_project::Layer) -> Option<[f64; 4]> {
     let b = content_bounds(ctx, layer);
     // (The text is laid out once more only for a layer that has a Background.)
     if !matches!(layer.source, LayerSource::Text) || layer.props.group("text/background").is_none() {

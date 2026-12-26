@@ -223,7 +223,7 @@ fn background_section(
     let resp = widgets::checkbox(ui, cr, on, &t, egui::Id::unique("props-text-background"));
     crate::a11y::check_box(&resp, title, on, true);
     if resp.changed() {
-        actions.push(("layer.setTextBackground".into(), json!({"layer": layer.id.0, "enabled": !on})));
+        actions.push(("layer.setTextBackground".into(), json!({"layer": layer.id.0, "enabled": !on, "selected": true})));
     }
     app.auto.add("properties.textBackground.show", cr, title);
     p.text(pos2(cr.max.x + 8.0, y + ROW_H / 2.0), Align2::LEFT_CENTER, title, Tokens::semibold(12.0), t.text);

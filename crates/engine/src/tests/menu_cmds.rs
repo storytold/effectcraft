@@ -1335,6 +1335,25 @@ fn crop_comp_and_save_frame() {
 }
 
 #[test]
+fn crop_to_layer_bounds_keeps_the_text_background_box() {
+    let mut s = comp_640x360();
+    let t = s.execute("layer.newText", json!({"text": "Hi"})).unwrap()["layer"].as_u64().unwrap();
+    let crop = |s: &mut Session| {
+        s.execute("layer.select", json!({"layers": [t]})).unwrap();
+        let r = s.execute("comp.cropToLayerBounds", json!({})).unwrap();
+        s.execute("edit.undo", json!({})).unwrap();
+        (r["width"].as_u64().unwrap(), r["height"].as_u64().unwrap())
+    };
+    let (w, h) = crop(&mut s);
+    s.execute("layer.setTextBackground", json!({"layer": t})).unwrap();
+    for path in ["text/background/paddingX", "text/background/paddingY"] {
+        s.execute("prop.set", json!({"layer": t, "path": path, "value": 40})).unwrap();
+    }
+    let (boxed_w, boxed_h) = crop(&mut s);
+    assert!(boxed_w >= w + 70 && boxed_h >= h + 70, "{w}x{h} without the box, {boxed_w}x{boxed_h} with 40 px of padding");
+}
+
+#[test]
 fn guides_add_clear_import_export() {
     let mut s = comp_640x360();
     s.execute("view.addGuide", json!({"orientation": "horizontal", "position": 40})).unwrap();

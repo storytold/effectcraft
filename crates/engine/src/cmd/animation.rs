@@ -11,7 +11,7 @@ use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
 use super::effect::{effect_time_error, retime_effect};
-use super::text_anim::{per_char_on, set_animator_3d};
+use super::text_anim::{insert_background, per_char_on, set_animator_3d};
 use super::{CommandSpec, bad, frontend, has_comp, has_keys, has_layers, layer_mut, layers_p, match_path_of, resolve_effect_path, selected_leaf_props, str_p};
 use crate::{EngineError, KeyRef, Result, Session, cmd};
 
@@ -271,6 +271,13 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
             let l = layer_mut(proj, cid, *lid)?;
             let lt = l.layer_time(t);
             let was_three_d = per_char_on(l);
+            // A preset's Background values need the group, which a layer only has once it was on.
+            if matches!(l.source, LayerSource::Text)
+                && props.iter().any(|(path, _, _)| path.starts_with("text/background/"))
+                && let Some(text) = l.props.sub_mut("text")
+            {
+                insert_background(&mut Ids(&mut next), text);
+            }
             if let Some(fx) = l.props.sub_mut("effects") {
                 for g in &effects {
                     let mut g = g.clone();
@@ -639,7 +646,7 @@ fn modified(pr: &Property, group: &str, default_anchor: [f64; 2], comp_center: [
 
 /// The group a fresh layer of `l`'s kind (`fresh`) has in place of `top`, for the groups whose
 /// defaults are fixed: Audio, Material / Geometry / Camera / Light Options, a text layer's Path
-/// and More Options, and a camera's or light's Transform (whose defaults aren't a 2D layer's).
+/// and More Options and its Background, and a camera's or light's Transform (whose defaults aren't a 2D layer's).
 fn default_group(top: &PropGroup, l: &Layer, fresh: &Layer) -> Option<PropGroup> {
     let mut next = 0;
     let mut ids = Ids(&mut next);
@@ -654,7 +661,13 @@ fn default_group(top: &PropGroup, l: &Layer, fresh: &Layer) -> Option<PropGroup>
     };
     match top.match_id.as_str() {
         // Source Text and the animators are the layer's content, not options with a default.
-        "text" => g.children.retain(|c| matches!(c.match_id(), "pathOptions" | "moreOptions")),
+        "text" => {
+            g.children.retain(|c| matches!(c.match_id(), "pathOptions" | "moreOptions"));
+            // A new text layer has no Background: compare one with a new group's values.
+            if top.sub("background").is_some() {
+                g.children.push(build::text_background(&mut ids).into());
+            }
+        }
         // A model's scale and clip come from its file.
         "geometryOptions" if matches!(l.source, LayerSource::Model { .. }) => g.children.retain(|c| !matches!(c.match_id(), "unitScale" | "animation")),
         _ => {}

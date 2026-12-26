@@ -3,7 +3,7 @@
 
 use effectcraft_keyframe::{Keyframe, Value as KV};
 use effectcraft_project::build::{self, Ids};
-use effectcraft_project::{Expression, Layer, LayerSource, Node, ParamUi, PropGroup, Property};
+use effectcraft_project::{Expression, Layer, LayerId, LayerSource, Node, ParamUi, PropGroup, Property};
 use effectcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -284,9 +284,17 @@ pub(super) fn text_background_on(l: &Layer) -> bool {
     l.props.group("text/background").is_some_and(|g| g.get("enabled").is_none_or(|p| p.value.as_bool()))
 }
 
+/// Gives the Text group `text` a Background group, just before the animators, if it has none.
+pub(super) fn insert_background(ids: &mut Ids, text: &mut PropGroup) {
+    if text.sub("background").is_none() {
+        let at = text.children.iter().position(|n| n.match_id() == "animators").unwrap_or(text.children.len());
+        text.children.insert(at, build::text_background(ids).into());
+    }
+}
+
 /// Why the layer's Background, though on, is not drawn at the current time (text on a path,
 /// vertical text, per-character 3D): the renderer's reason, in English.
-fn text_background_not_drawn(s: &Session, cid: effectcraft_project::ItemId, lid: effectcraft_project::LayerId) -> Option<&'static str> {
+fn text_background_not_drawn(s: &Session, cid: effectcraft_project::ItemId, lid: LayerId) -> Option<&'static str> {
     let comp = s.project.comp(cid)?;
     let layer = comp.layer(lid)?;
     let ctx = effectcraft_render::EvalCtx {
@@ -302,7 +310,8 @@ fn text_background_not_drawn(s: &Session, cid: effectcraft_project::ItemId, lid:
 
 /// Layer ▸ a box behind the text that follows the text's laid-out size. The group is made the
 /// first time it is turned on; off keeps the group and its settings; `remove` takes it out of
-/// the layer (and so of the saved project).
+/// the layer (and so of the saved project). With `selected`, every selected text layer that
+/// isn't locked follows, in the same undo step.
 fn set_text_background(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "layer.setTextBackground";
     let (cid, lid) = layer_p(s, p, C)?;
@@ -312,53 +321,69 @@ fn set_text_background(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let group = layer.props.group("text/background").map(|g| g.uid);
     let cur = text_background_on(layer);
+    // With `selected` (the panel), a change to a selected layer reaches every selected text layer.
+    let targets: Vec<LayerId> = if b_p(p, "selected") == Some(true) && s.state.selected_layers.contains(&lid) {
+        let comp = s.project.comp(cid).ok_or_else(|| bad(C, "no such composition"))?;
+        let editable = |l: &&Layer| matches!(l.source, LayerSource::Text) && !l.switches.locked;
+        s.state.selected_layers.iter().filter_map(|id| comp.layer(*id)).filter(editable).map(|l| l.id).collect()
+    } else {
+        vec![lid]
+    };
+    let layers_where = |keep: &dyn Fn(&Layer) -> bool| -> Vec<LayerId> {
+        let comp = s.project.comp(cid);
+        targets.iter().copied().filter(|id| comp.and_then(|c| c.layer(*id)).is_some_and(keep)).collect()
+    };
     if b_p(p, "remove") == Some(true) {
         if let Some(k) = ["enabled", "toggle"].into_iter().find(|k| p.get(*k).is_some()) {
             return Err(bad(C, format!("`remove` can't be used with `{k}`")));
         }
+        let having = layers_where(&|l| l.props.group("text/background").is_some());
         // Nothing to remove: no undo step.
-        if group.is_some() {
-            s.edit("Remove Text Background", None, |proj, _| {
-                let text = layer_mut(proj, cid, lid)?.props.sub_mut("text").ok_or_else(|| bad(C, "not a text layer"))?;
-                text.children.retain(|n| n.match_id() != "background");
+        if !having.is_empty() {
+            s.edit("Remove Text Background", None, |proj, st| {
+                for lid in having {
+                    super::prop_groups::remove_and_deselect(st, layer_mut(proj, cid, lid)?, |l| {
+                        let text = l.props.sub_mut("text").ok_or_else(|| bad(C, "not a text layer"))?;
+                        text.children.retain(|n| n.match_id() != "background");
+                        Ok(())
+                    })?;
+                }
                 Ok(())
             })?;
         }
         return Ok(json!({"background": false, "group": null}));
     }
     let on = b_p(p, "enabled").unwrap_or(if b_p(p, "toggle") == Some(true) { !cur } else { true });
-    let uid = if on == cur {
-        // Nothing to change (also: off for a layer that has no Background): no undo step.
-        group
-    } else {
+    // Nothing to change (also: off for a layer that has no Background): no undo step.
+    let changing = layers_where(&|l| text_background_on(l) != on);
+    if !changing.is_empty() {
         let label = match (group, on) {
-            (None, _) => "Add Text Background",
+            (None, true) => "Add Text Background",
             (_, true) => "Show Text Background",
             (_, false) => "Hide Text Background",
         };
-        Some(s.edit(label, None, |proj, _| {
+        s.edit(label, None, |proj, _| {
             let mut next = proj.next_id;
             let mut ids = Ids(&mut next);
-            let text = layer_mut(proj, cid, lid)?.props.sub_mut("text").ok_or_else(|| bad(C, "not a text layer"))?;
-            if text.sub("background").is_none() {
-                let at = text.children.iter().position(|n| n.match_id() == "animators").unwrap_or(text.children.len());
-                text.children.insert(at, build::text_background(&mut ids).into());
-            }
-            let bg = text.sub_mut("background").ok_or_else(|| bad(C, "the Background could not be added"))?;
-            match bg.get_mut("enabled") {
-                Some(show) => show.value = KV::Bool(on),
-                // A group from a file without its Show property (it then counts as on).
-                None => {
-                    let mut show = ids.prop("enabled", "Show", KV::Bool(on)).with_ui(effectcraft_project::ParamUi::Checkbox);
-                    show.static_only = true;
-                    bg.children.insert(0, show.into());
+            for lid in changing {
+                let text = layer_mut(proj, cid, lid)?.props.sub_mut("text").ok_or_else(|| bad(C, "not a text layer"))?;
+                insert_background(&mut ids, text);
+                let bg = text.sub_mut("background").ok_or_else(|| bad(C, "the Background could not be added"))?;
+                match bg.get_mut("enabled") {
+                    Some(show) => show.value = KV::Bool(on),
+                    // A group from a file without its Show property (it then counts as on).
+                    None => {
+                        let mut show = ids.prop("enabled", "Show", KV::Bool(on)).with_ui(effectcraft_project::ParamUi::Checkbox);
+                        show.static_only = true;
+                        bg.children.insert(0, show.into());
+                    }
                 }
             }
-            let uid = bg.uid;
             proj.next_id = next;
-            Ok(uid)
-        })?)
-    };
+            Ok(())
+        })?;
+    }
+    let uid = s.project.comp(cid).and_then(|c| c.layer(lid)).and_then(|l| l.props.group("text/background")).map(|g| g.uid);
     let mut out = json!({"background": on, "group": uid});
     if on && let Some(why) = text_background_not_drawn(s, cid, lid) {
         out["notDrawn"] = json!(why);
@@ -886,7 +911,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Text Background",
             [],
             None,
-            "{layer?, enabled?: bool, toggle?: bool, remove?: bool}",
+            "{layer?, enabled?: bool, toggle?: bool, remove?: bool, selected?: bool}",
             has_text_layer,
             set_text_background
         ),

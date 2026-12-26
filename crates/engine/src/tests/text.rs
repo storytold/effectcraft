@@ -717,3 +717,74 @@ fn unrelated_property_edits_leave_mask_modes_alone() {
     unrelated(&mut s);
     assert_eq!(mask_modes(&s, t), [MaskMode::Add, MaskMode::Add], "only a change of Path switches a mask to None");
 }
+
+/// Removing a Background takes its selected rows and keys out of the selection, so that Delete
+/// then acts on the layer instead of refusing over a row that no longer exists.
+#[test]
+fn text_background_remove_leaves_no_dead_selection() {
+    let (mut s, t) = session();
+    s.execute("layer.setTextBackground", json!({"layer": t})).unwrap();
+    s.execute("prop.addKey", json!({"layer": t, "path": "text/background/opacity", "time": 0, "value": 20})).unwrap();
+    let uid = text_group(&s).prop("background/opacity").unwrap().uid;
+    s.execute("keys.select", json!({"keys": [{"layer": t, "prop": uid, "time": 0}]})).unwrap();
+    s.state.selected_props = vec![(LayerId(t), uid)];
+    s.execute("layer.setTextBackground", json!({"layer": t, "remove": true})).unwrap();
+    assert!(s.state.selected_props.is_empty(), "{:?}", s.state.selected_props);
+    assert!(s.state.selected_keys.is_empty());
+}
+
+/// With `selected`, one call changes every selected text layer that isn't locked and is one undo
+/// step.
+#[test]
+fn text_background_selected_reaches_every_selected_text_layer() {
+    let (mut s, a) = session();
+    let b = s.execute("layer.newText", json!({"text": "Second"})).unwrap()["layer"].as_u64().unwrap();
+    let locked = s.execute("layer.newText", json!({"text": "Locked"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [a, b, locked]})).unwrap();
+    s.execute("layer.setSwitch", json!({"layers": [locked], "switch": "lock", "value": true})).unwrap();
+    let count = |s: &Session| s.active_comp().unwrap().layers.iter().filter(|l| l.props.group("text/background").is_some()).count();
+    let steps = s.history.undo.len();
+    s.execute("layer.setTextBackground", json!({"layer": a, "enabled": true, "selected": true})).unwrap();
+    assert_eq!((count(&s), s.history.undo.len()), (2, steps + 1));
+    s.execute("layer.setTextBackground", json!({"layer": a, "remove": true, "selected": true})).unwrap();
+    assert_eq!((count(&s), s.history.undo.len()), (0, steps + 2));
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(count(&s), 2);
+}
+
+/// An animation preset with an animator and Background values brings the box to a text layer
+/// that never had one.
+#[test]
+fn animation_preset_with_background_values_adds_the_group() {
+    let (mut s, t) = session();
+    s.execute("layer.addTextAnimator", json!({"layer": t, "properties": ["tracking"]})).unwrap();
+    s.execute("layer.setTextBackground", json!({"layer": t})).unwrap();
+    s.execute("prop.set", json!({"layer": t, "path": "text/background/paddingX", "value": 33})).unwrap();
+    let tg = text_group(&s);
+    let padding = tg.prop("background/paddingX").unwrap().uid;
+    let animator = tg.sub("animators").unwrap().groups().next().unwrap().uid;
+    s.state.selected_props = vec![(LayerId(t), padding), (LayerId(t), animator)];
+    let path = std::env::temp_dir().join(format!("ec-background-preset-{}.ecpreset", std::process::id()));
+    let path = path.to_string_lossy().into_owned();
+    s.execute("anim.savePreset", json!({"path": path})).unwrap();
+    let other = s.execute("layer.newText", json!({"text": "Second"})).unwrap()["layer"].as_u64().unwrap();
+    let r = s.execute("anim.applyPreset", json!({"path": path, "layers": [other]}));
+    let _ = std::fs::remove_file(&path);
+    let r = r.unwrap();
+    assert_eq!(r["skipped"], json!([]), "{r}");
+    let l = s.active_comp().unwrap().layer(LayerId(other)).unwrap();
+    assert_eq!(l.props.prop("text/background/paddingX").unwrap().value, KV::Scalar(33.0));
+}
+
+/// Reveal Modified (UU) lists the Background values that differ from a new Background's.
+#[test]
+fn reveal_modified_lists_changed_background_values() {
+    let (mut s, t) = session();
+    s.execute("layer.setTextBackground", json!({"layer": t})).unwrap();
+    s.execute("prop.set", json!({"layer": t, "path": "text/background/paddingX", "value": 33})).unwrap();
+    let tg = text_group(&s);
+    let (changed, same) = (tg.prop("background/paddingX").unwrap().uid, tg.prop("background/paddingY").unwrap().uid);
+    let r = s.execute("anim.reveal", json!({"kind": "modified"})).unwrap();
+    let shown: Vec<u64> = r["props"].as_array().unwrap().iter().filter_map(|p| p["prop"].as_u64()).collect();
+    assert!(shown.contains(&changed) && !shown.contains(&same), "{shown:?}");
+}
