@@ -1010,6 +1010,90 @@ fn work_area_cut_unparents_both_halves_in_place() {
     }
 }
 
+/// A small comp with a full-frame red "Fill" matted by a smaller white "Matte".
+fn matted_fill() -> (Session, u64, u64) {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Main", "width": 64, "height": 48, "duration": 2, "frameRate": 10})).unwrap();
+    let new = |s: &mut Session, color: &str, w: u32, h: u32| {
+        s.execute("layer.newSolid", json!({"color": color, "width": w, "height": h})).unwrap()["layer"].as_u64().unwrap()
+    };
+    let fill = new(&mut s, "#ff0000", 64, 48);
+    let matte = new(&mut s, "#ffffff", 32, 24);
+    s.execute("layer.setTrackMatte", json!({"layer": fill, "matte": matte, "kind": "alpha"})).unwrap();
+    (s, fill, matte)
+}
+
+/// The colours at the centre (inside the matte) and near the left edge (outside it).
+fn centre_and_edge(s: &Session, seconds: f64) -> [[f32; 4]; 2] {
+    let img = s.render(s.active_comp_id().unwrap(), Tick::from_seconds_f64(seconds), crate::render::RenderOpts::default());
+    [img.get(32, 24), img.get(4, 24)]
+}
+
+/// The copy the cut made of `id`: the other layer with its name.
+fn tail_of(s: &Session, id: u64) -> effectcraft_project::Layer {
+    let c = s.active_comp().unwrap();
+    let name = &c.layer(LayerId(id)).unwrap().name;
+    c.layers.iter().find(|l| &l.name == name && l.id != LayerId(id)).unwrap().clone()
+}
+
+/// Lift and Extract split every selected layer that spans the work area; the tail of a layer
+/// whose matte or parent was split too follows that layer's tail, as Split Layer does, so the
+/// picture after the gap is unchanged. Undo restores the links.
+fn work_area_cut_relinks_tails_to_split_tails(cmd: &str) {
+    let (mut s, fill, matte) = matted_fill();
+    let parent = s.execute("layer.newNull", json!({"name": "Parent"})).unwrap()["layer"].as_u64().unwrap();
+    let child = s.execute("layer.newNull", json!({"name": "Child"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setParent", json!({"layers": [child], "parent": parent})).unwrap();
+    let uncut = centre_and_edge(&s, 1.5);
+    assert!(uncut[0][3] > uncut[1][3], "matted before the cut");
+    s.execute("comp.workArea", json!({"start": 0.5, "end": 1.0})).unwrap();
+    s.execute("layer.select", json!({"layers": [fill, matte, parent, child]})).unwrap();
+    s.execute(cmd, json!({})).unwrap();
+    assert_eq!(s.active_comp().unwrap().layers.len(), 8, "every layer split around the work area");
+    let (fill_tail, matte_tail) = (tail_of(&s, fill), tail_of(&s, matte));
+    assert_eq!(fill_tail.track_matte.map(|m| m.layer), Some(matte_tail.id), "{cmd}: the tail is matted by the matte's tail");
+    assert_eq!(layer(&s, fill).track_matte.map(|m| m.layer), Some(LayerId(matte)), "{cmd}: the head keeps the matte's head");
+    assert_eq!(tail_of(&s, child).parent, Some(tail_of(&s, parent).id), "{cmd}: the child's tail follows the parent's tail");
+    assert_eq!(layer(&s, child).parent, Some(LayerId(parent)), "{cmd}: the child's head keeps the parent's head");
+    let after = if cmd == "edit.extractWorkArea" { 1.0 } else { 1.5 };
+    assert_eq!(centre_and_edge(&s, after), uncut, "{cmd}: the tail renders as before the cut");
+    s.undo();
+    assert_eq!(s.active_comp().unwrap().layers.len(), 4);
+    assert_eq!(layer(&s, fill).track_matte.map(|m| m.layer), Some(LayerId(matte)));
+    assert_eq!(layer(&s, child).parent, Some(LayerId(parent)));
+    assert_eq!(centre_and_edge(&s, 1.5), uncut);
+}
+
+#[test]
+fn lift_work_area_relinks_tails_to_split_tails() {
+    work_area_cut_relinks_tails_to_split_tails("edit.liftWorkArea");
+}
+
+#[test]
+fn extract_work_area_relinks_tails_to_split_tails() {
+    work_area_cut_relinks_tails_to_split_tails("edit.extractWorkArea");
+}
+
+/// A matte the cut does not split (not selected, or ending inside the work area) stays the
+/// tail's matte.
+#[test]
+fn work_area_cut_keeps_a_matte_it_does_not_split() {
+    for cmd in ["edit.liftWorkArea", "edit.extractWorkArea"] {
+        for matte_ends_inside in [false, true] {
+            let (mut s, fill, matte) = matted_fill();
+            if matte_ends_inside {
+                s.execute("layer.timing", json!({"layers": [matte], "in": 0, "out": 0.8})).unwrap();
+            }
+            s.execute("comp.workArea", json!({"start": 0.5, "end": 1.0})).unwrap();
+            let selected = if matte_ends_inside { vec![fill, matte] } else { vec![fill] };
+            s.execute("layer.select", json!({"layers": selected})).unwrap();
+            s.execute(cmd, json!({})).unwrap();
+            let tail = tail_of(&s, fill);
+            assert_eq!(tail.track_matte.map(|m| m.layer), Some(LayerId(matte)), "{cmd}, matte ends inside: {matte_ends_inside}");
+        }
+    }
+}
+
 #[test]
 fn work_area_cut_clears_unselected_light_source_and_keys() {
     for cmd in ["edit.liftWorkArea", "edit.extractWorkArea"] {
