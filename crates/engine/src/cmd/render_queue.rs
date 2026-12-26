@@ -11,9 +11,9 @@ use std::collections::HashMap;
 
 use effectcraft_project::output_version::{MAX_TYPED, NO_SEQUENCES, VERSION_TOKEN, Version, set_version, split, version_of_template};
 use effectcraft_project::render_queue::{
-    AlphaMode, AudioFormat, AudioOutput, Channels, ColorDepth, CurrentOrOff, DEFAULT_SEQUENCE_TEMPLATE, DEFAULT_TEMPLATE, EffectsMode, ExrBitDepth,
-    ExrCompression, FieldRender, OutputFormat, OutputModule, PostRenderAction, ProResProfile, Pulldown, RESIZE_PRESETS, RenderLog, RenderQuality,
-    RenderQueueItem, RenderSettings, RenderStatus, ResizeQuality, SwitchOverride, TimeSpan, post_render_parse, without_project_extension,
+    AAC_KBPS_PER_CHANNEL, AlphaMode, AudioFormat, AudioOutput, Channels, ColorDepth, CurrentOrOff, DEFAULT_SEQUENCE_TEMPLATE, DEFAULT_TEMPLATE, EffectsMode,
+    ExrBitDepth, ExrCompression, FieldRender, OPUS_RATE, OutputFormat, OutputModule, PostRenderAction, ProResProfile, Pulldown, RESIZE_PRESETS, RenderLog,
+    RenderQuality, RenderQueueItem, RenderSettings, RenderStatus, ResizeQuality, SwitchOverride, TimeSpan, post_render_parse, without_project_extension,
 };
 use effectcraft_project::render_templates::{RenderTemplates, TemplateKind, TemplateSlot};
 use effectcraft_time::Tick;
@@ -385,6 +385,20 @@ fn apply_exr(om: &mut OutputModule, p: &Value, cmd: &str) -> Result<()> {
     Ok(())
 }
 
+/// Audio options skipped on an item whose format cannot use them, with the error a single item gets.
+type AudioSkips = Vec<(&'static str, EngineError)>;
+
+/// An audio option the format cannot use: the error, or a skip record when `skips` collects them.
+fn refuse_audio(skips: &mut Option<&mut AudioSkips>, option: &'static str, e: EngineError) -> Result<()> {
+    match skips {
+        Some(list) => {
+            list.push((option, e));
+            Ok(())
+        }
+        None => Err(e),
+    }
+}
+
 fn apply_still_depth(om: &mut OutputModule, p: &Value, cmd: &str) -> Result<()> {
     if let Some(bits) = uint_p(p, "stillBitDepth")? {
         use effectcraft_project::render_queue::StillBitDepth;
@@ -402,7 +416,18 @@ fn apply_still_depth(om: &mut OutputModule, p: &Value, cmd: &str) -> Result<()> 
 
 /// Apply Output Module parameters (`template` first). `roi`: the viewer's region of interest
 /// (captured by `crop.useRoi`).
-fn apply_output(om: &mut OutputModule, templates: &RenderTemplates, roi: Option<[f64; 4]>, p: &Value, cmd: &str) -> Result<bool> {
+///
+/// `skips` is `Some` when the same parameters go to several items: an audio option the resolved
+/// format cannot use (`sampleRate` on WebM, `opusApplication` / `audioBitrate` off WebM) is then
+/// left unapplied and recorded there instead of failing, and the caller decides.
+fn apply_output(
+    om: &mut OutputModule,
+    templates: &RenderTemplates,
+    roi: Option<[f64; 4]>,
+    p: &Value,
+    cmd: &str,
+    mut skips: Option<&mut AudioSkips>,
+) -> Result<bool> {
     let mut any = false;
     if let Some(t) = str_p(p, "template") {
         let t = templates.output_module(t).ok_or_else(|| bad(cmd, format!("no Output Module template “{t}”")))?;
@@ -449,9 +474,6 @@ fn apply_output(om: &mut OutputModule, templates: &RenderTemplates, roi: Option<
             _ => return Err(bad(cmd, "audio: auto|on|off")),
         };
     }
-    if let Some(r) = uint_fit::<u32>(p, "sampleRate")? {
-        om.audio_sample_rate = r.clamp(8_000, 192_000);
-    }
     match p.get("audioChannels") {
         Some(v @ Value::Number(_)) => {
             om.audio_channels = match super::whole_u64(v) {
@@ -475,8 +497,11 @@ fn apply_output(om: &mut OutputModule, templates: &RenderTemplates, roi: Option<
     if let Some(l) = b_p(p, "loop") {
         om.gif_loop = l;
     }
-    if let Some(l) = b_p(p, "includeProjectLink") {
-        om.include_project_link = l;
+    if let Some(link) = p.get("includeProjectLink").filter(|v| !v.is_null()) {
+        if link.as_bool() != Some(false) {
+            return Err(bad(cmd, "includeProjectLink is unsupported. No output format embeds project links."));
+        }
+        om.include_project_link = false;
     }
     // (Without the `.ecproj` a save dialog filtered to projects appended, #293.)
     if let Some(o) = str_p(p, "output").or(str_p(p, "path")).map(without_project_extension) {
@@ -496,6 +521,42 @@ fn apply_output(om: &mut OutputModule, templates: &RenderTemplates, roi: Option<
         }
         // The format's extension exactly once (`Comp 2.mov.mov` → `Comp 2.mov`).
         om.output = om.format.with_extension(&om.output);
+    }
+    // Output To can select the codec by extension. Check audio options only once it is known.
+    if let Some(r) = uint_fit::<u32>(p, "sampleRate")? {
+        if om.format == OutputFormat::WebM && r != OPUS_RATE {
+            refuse_audio(&mut skips, "sampleRate", bad(cmd, format!("WebM Opus requires sampleRate {OPUS_RATE} Hz")))?;
+        }
+        // WebM reports OPUS_RATE already; keep the saved PCM preference.
+        if om.format != OutputFormat::WebM {
+            om.audio_sample_rate = r.clamp(8_000, 192_000);
+        }
+    }
+    if p.get("opusApplication").is_some_and(|v| !v.is_null()) {
+        use effectcraft_project::render_queue::OpusApplication;
+        let application = match str_p(p, "opusApplication") {
+            Some(a) => Some(match a.to_ascii_lowercase().as_str() {
+                "audio" | "music" => OpusApplication::Audio,
+                "voip" | "voice" | "speech" => OpusApplication::Voip,
+                _ => return Err(bad(cmd, "opusApplication: audio|voice")),
+            }),
+            None => None,
+        };
+        if om.format != OutputFormat::WebM {
+            refuse_audio(&mut skips, "opusApplication", bad(cmd, "opusApplication is for WebM Opus only."))?;
+        } else if let Some(a) = application {
+            om.opus_application = a;
+        }
+    }
+    if let Some(value) = p.get("audioBitrate").filter(|v| !v.is_null()) {
+        if om.format != OutputFormat::WebM {
+            let e = bad(cmd, format!("audioBitrate is for WebM Opus only. MP4 uses a fixed AAC target of {AAC_KBPS_PER_CHANNEL} kbps per channel."));
+            refuse_audio(&mut skips, "audioBitrate", e)?;
+        } else {
+            let kbps = value.as_f64().ok_or_else(|| bad(cmd, "audioBitrate must be a number in kbps"))?;
+            om.opus_bitrate_kbps = kbps.clamp(6.0, 510.0) as u32;
+            any = true;
+        }
     }
     // The output extension may have selected a different format above.
     apply_still_depth(om, p, cmd)?;
@@ -526,9 +587,9 @@ fn apply_output(om: &mut OutputModule, templates: &RenderTemplates, roi: Option<
     Ok(any)
 }
 
-/// H.264 / HEVC / AV1 codec options, the WebM video codec and the Opus audio options.
+/// H.264 / HEVC / AV1 codec options and the WebM video codec.
 fn apply_codec_options(om: &mut OutputModule, p: &Value, cmd: &str) -> Result<bool> {
-    use effectcraft_project::render_queue::{CodecProfile, OpusApplication, RateControlMode, VideoCodecOptions, WebmVideoCodec};
+    use effectcraft_project::render_queue::{CodecProfile, RateControlMode, VideoCodecOptions, WebmVideoCodec};
     let mut any = false;
     if let Some(c) = str_p(p, "webmCodec") {
         om.webm_codec = match c.to_ascii_lowercase().as_str() {
@@ -566,18 +627,6 @@ fn apply_codec_options(om: &mut OutputModule, p: &Value, cmd: &str) -> Result<bo
     }
     if let Some(q) = f_p(p, "quality") {
         om.codec.quality = q.clamp(1.0, 100.0) as u8;
-    }
-    if let Some(b) = f_p(p, "audioBitrate") {
-        om.opus_bitrate_kbps = b.clamp(6.0, 510.0) as u32;
-        any = true;
-    }
-    if let Some(a) = str_p(p, "opusApplication") {
-        om.opus_application = match a.to_ascii_lowercase().as_str() {
-            "audio" | "music" => OpusApplication::Audio,
-            "voip" | "voice" | "speech" => OpusApplication::Voip,
-            _ => return Err(bad(cmd, "opusApplication: audio|voice")),
-        };
-        any = true;
     }
     Ok(any)
 }
@@ -639,6 +688,16 @@ fn requeue(it: &mut RenderQueueItem) {
     }
 }
 
+/// Report the effective track settings even for old templates and modules switched from PCM.
+/// Keep the saved PCM preference for switching back.
+fn report_audio(om: &OutputModule, module: &mut Value) {
+    match om.format {
+        OutputFormat::WebM => module["audio_sample_rate"] = json!(OPUS_RATE),
+        OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1 => module["aac_target_kbps"] = json!(om.aac_target_kbps()),
+        _ => {}
+    }
+}
+
 fn item_json(s: &Session, it: &RenderQueueItem, index: usize) -> Value {
     let comp = s.project.comp(it.comp);
     let name = s.project.item(it.comp).map(|i| i.name.clone());
@@ -667,6 +726,14 @@ fn item_json(s: &Session, it: &RenderQueueItem, index: usize) -> Value {
         o.insert("outputBits".into(), json!(it.output.output_bits()));
         o.insert("renderSettingsSummary".into(), json!(it.settings.summary()));
         o.insert("outputModuleSummary".into(), json!(it.output.summary()));
+        if let Some(module) = o.get_mut("output") {
+            report_audio(&it.output, module);
+        }
+        if let Some(modules) = o.get_mut("extra_outputs").and_then(Value::as_array_mut) {
+            for (om, module) in it.extra_outputs.iter().zip(modules) {
+                report_audio(om, module);
+            }
+        }
         let extra: Vec<Value> =
             it.extra_outputs.iter().map(|om| json!({"summary": om.summary(), "outputPath": s.listed_output(it, om), "outputBits": om.output_bits()})).collect();
         o.insert("outputModules".into(), json!(it.extra_outputs.len() + 1));
@@ -738,7 +805,7 @@ fn add_one(s: &mut Session, cid: effectcraft_project::ItemId, p: &Value) -> Resu
     if let Some(object) = output_params.as_object_mut() {
         object.remove("template");
     }
-    apply_output(&mut it.output, &templates, s.state.region_of_interest, &output_params, "renderQueue.add")?;
+    apply_output(&mut it.output, &templates, s.state.region_of_interest, &output_params, "renderQueue.add", None)?;
     let named = str_p(p, "output").or(str_p(p, "path")).is_some();
     let version = version_p(p, "renderQueue.add")?;
     match version {
@@ -840,7 +907,8 @@ fn set_render_settings(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The same Output Module changes for the item or every one of `items` (at `module`); each keeps
-/// its own output name unless `output` is given.
+/// its own output name unless `output` is given. With several items, `sampleRate`, `opusApplication`
+/// and `audioBitrate` apply only to the items whose format uses them; they fail only when no item does.
 fn set_output_module(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "renderQueue.setOutputModule";
     let ix = item_indices(s, p, C)?;
@@ -850,11 +918,20 @@ fn set_output_module(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut modules = Vec::with_capacity(ix.len());
     let mut any = false;
+    // With several items an audio option goes to the items whose format can use it; the error a
+    // single item gets is kept for an option no item can use.
+    let mut skipped = AudioSkips::new();
     for i in &ix {
         let m = module_p(s, *i, p, C)?;
-        let (om, changed) = output_module_change(s, *i, m, p)?;
+        let (om, changed) = output_module_change(s, *i, m, p, (ix.len() > 1).then_some(&mut skipped))?;
         any |= changed;
         modules.push((*i, m, om));
+    }
+    for n in 0..skipped.len() {
+        let option = skipped[n].0;
+        if skipped.iter().filter(|(o, _)| *o == option).count() == ix.len() {
+            return Err(skipped.swap_remove(n).1);
+        }
     }
     if !any && post.is_none() {
         return Err(bad(C, "nothing to change"));
@@ -873,10 +950,11 @@ fn set_output_module(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(items_json(s, p, &ix))
 }
 
-/// Item `i`'s module `m` with the changes of `p`, and whether there were any.
-fn output_module_change(s: &Session, i: usize, m: usize, p: &Value) -> Result<(OutputModule, bool)> {
+/// Item `i`'s module `m` with the changes of `p`, and whether there were any. `skips`: see
+/// [`apply_output`].
+fn output_module_change(s: &Session, i: usize, m: usize, p: &Value, skips: Option<&mut AudioSkips>) -> Result<(OutputModule, bool)> {
     let mut om = module_ref(&s.project.render_queue[i], m).clone();
-    let changed = apply_output(&mut om, &s.project.render_templates, s.state.region_of_interest, p, "renderQueue.setOutputModule")?;
+    let changed = apply_output(&mut om, &s.project.render_templates, s.state.region_of_interest, p, "renderQueue.setOutputModule", skips)?;
 
     // When aspect is locked, an explicit height-only edit must drive the size.
     // frame_size() derives height from width; calculate the matching width from the
@@ -926,7 +1004,7 @@ fn set_output(s: &mut Session, p: &Value) -> Result<Value> {
             (None, None) => None,
         };
         if let Some(out) = out {
-            apply_output(&mut om, &s.project.render_templates, None, &json!({"output": out}), C)?;
+            apply_output(&mut om, &s.project.render_templates, None, &json!({"output": out}), C, None)?;
         }
         // After the path: a picked `Comp_r3.mp4` with `versionNumber: true` keeps one ending.
         // An image sequence numbers its own files and keeps none.
@@ -1158,6 +1236,8 @@ fn formats(s: &mut Session, _: &Value) -> Result<Value> {
         "hevcLevels": VideoCodecOptions::HEVC_LEVELS.iter().map(level).collect::<Vec<_>>(),
         "av1Levels": VideoCodecOptions::AV1_LEVELS.iter().map(level).collect::<Vec<_>>(),
         "webmCodecs": ["vp9", "av1"],
+        "aacKbpsPerChannel": AAC_KBPS_PER_CHANNEL,
+        "opusSampleRate": OPUS_RATE,
         "webmBitDepths": {"vp9": [8], "av1": OutputFormat::Av1.bit_depths()},
         "opusApplications": ["audio", "voice"],
     }))
@@ -1194,7 +1274,7 @@ fn add_output_module(s: &mut Session, p: &Value) -> Result<Value> {
             }
         };
     }
-    apply_output(&mut om, &s.project.render_templates, s.state.region_of_interest, p, "render.addOutputModule")?;
+    apply_output(&mut om, &s.project.render_templates, s.state.region_of_interest, p, "render.addOutputModule", None)?;
     s.edit("Add Output Module", None, |proj, _| {
         let it = &mut proj.render_queue[i];
         it.extra_outputs.push(om);
@@ -1215,7 +1295,7 @@ fn pre_render(s: &mut Session, p: &Value) -> Result<Value> {
     it.settings = templates.default_render_settings(TemplateSlot::PreRender);
     it.output = templates.default_output_module(TemplateSlot::PreRender);
     it.output.output = "[compName]_prerender.[fileExtension]".into();
-    apply_output(&mut it.output, &templates, s.state.region_of_interest, p, "render.preRender")?;
+    apply_output(&mut it.output, &templates, s.state.region_of_interest, p, "render.preRender", None)?;
     if str_p(p, "output").or(str_p(p, "path")).is_none() {
         s.avoid_sources(&mut it);
     }
@@ -1293,7 +1373,11 @@ fn templates_json(t: &RenderTemplates) -> Value {
     let om: Vec<Value> = t
         .output_module_list()
         .iter()
-        .map(|m| json!({"name": m.name, "builtin": RenderTemplates::is_builtin(TemplateKind::OutputModule, &m.name), "summary": format!("{} · {}", m.format.label(), m.channels.label()), "module": m}))
+        .map(|m| {
+            let mut module = json!(m);
+            report_audio(m, &mut module);
+            json!({"name": m.name, "builtin": RenderTemplates::is_builtin(TemplateKind::OutputModule, &m.name), "summary": format!("{} · {}", m.format.label(), m.channels.label()), "module": module})
+        })
         .collect();
     let slots = |k: TemplateKind| -> Value {
         TemplateSlot::ALL.iter().map(|sl| (format!("{sl:?}"), json!(t.default_name(k, *sl)))).collect::<serde_json::Map<String, Value>>().into()
@@ -1343,7 +1427,7 @@ fn save_template(s: &mut Session, p: &Value) -> Result<Value> {
                 (None, None) => t.default_output_module(TemplateSlot::Movie),
             };
             if params.is_object() {
-                apply_output(&mut om, &t, s.state.region_of_interest, &params, C)?;
+                apply_output(&mut om, &t, s.state.region_of_interest, &params, C, None)?;
             }
             // Templates name files after the composition, not a particular path.
             om.output = if om.format.is_sequence() { DEFAULT_SEQUENCE_TEMPLATE } else { DEFAULT_TEMPLATE }.into();
@@ -1470,7 +1554,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Render Queue",
             ["Composition"],
             ["Cmd+M", "Cmd+Shift+/"],
-            "{comp?: id|name, comps?: [id|name, …] (one item each, one undo step), template?: Render Settings template, format?: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff, output?: path|template, versionNumber?: true|false|1-9999 (version ending on the file name; true: each render takes the next free number), log?: errorsOnly|plusSettings|plusPerFrameInfo, quality?: best|draft|1-100 (jpeg, webm), resolution?: full|half|third|quarter|scale, proxyUse?, effects?, solo?, guideLayers?, colorDepth?, frameBlending?, fieldRender?, pulldown?, motionBlur?, timeSpan?: workArea|comp|custom, start?: s, end?: s, duration?: s, frameRate?: fps|null, skipExisting?: bool, storageOverflow?: bool, channels?: rgb|rgba|alpha, color?, bitrate?: kbps, h264Preset?: speed|balanced|quality, webmBitrate?, keyframeInterval?, proresProfile?, exrCompression?, exrBitDepth?, stillBitDepth?, profile?, level?, rateControl?, webmCodec?, audioBitrate?, opusApplication?, crop?, resize?, includeProjectLink?, audio?: auto|on|off, sampleRate?, audioChannels?, audioFormat?, loop?: bool (values as in setRenderSettings / setOutputModule)}",
+            "{comp?: id|name, comps?: [id|name, …] (one item each, one undo step), template?: Render Settings template, format?: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff, output?: path|template, versionNumber?: true|false|1-9999 (version ending on the file name; true: each render takes the next free number), log?: errorsOnly|plusSettings|plusPerFrameInfo, quality?: best|draft|1-100 (jpeg, webm), resolution?: full|half|third|quarter|scale, proxyUse?, effects?, solo?, guideLayers?, colorDepth?, frameBlending?, fieldRender?, pulldown?, motionBlur?, timeSpan?: workArea|comp|custom, start?: s, end?: s, duration?: s, frameRate?: fps|null, skipExisting?: bool, storageOverflow?: bool, channels?: rgb|rgba|alpha, color?, bitrate?: kbps, h264Preset?: speed|balanced|quality, webmBitrate?, keyframeInterval?, proresProfile?, exrCompression?, stillBitDepth?, exrBitDepth?, profile?, level?, rateControl?, webmCodec?, audioBitrate?: WebM Opus kbps, opusApplication?, crop?, resize?, audio?: auto|on|off, sampleRate?: Hz (WebM fixed at 48000), audioChannels?, audioFormat?, loop?: bool (values as in setRenderSettings / setOutputModule)}",
             can_add,
             add
         ),
@@ -1498,7 +1582,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Output Module Settings...",
             [],
             None,
-            "{item?|index?|items?: [id, …], module?: n (1 = first), template?: name, format?: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff, channels?: rgb|rgba|alpha, color?: straight|premultiplied, quality?: 1-100, bitrate?: kbps, h264Preset?: speed|balanced|quality, webmBitrate?: bool, keyframeInterval?: frames (0 = auto), proresProfile?: proxy|lt|standard|hq|4444|4444xq, exrCompression?: none|rle|zips|zip|piz|pxr24|b44|b44a|dwaa|dwab (OpenEXR, scan lines; default zip; lossy: pxr24 on float, b44/b44a on half, dwaa/dwab), stillBitDepth?: 8|16 (PNG or TIFF, default 8), exrBitDepth?: half|float (OpenEXR; default float), profile?: main|main10 (HEVC/AV1), level?: auto|4.1, rateControl?: bitrate|quality, webmCodec?: vp9|av1, audioBitrate?: Opus kbps, opusApplication?: audio|voice, crop?: bool|{useRoi?, roi?, top?, left?, bottom?, right?}, cropTop?, cropLeft?, cropBottom?, cropRight?, resize?: bool|{preset?, width?, height?, lockAspect?, quality?: low|high}, resizeWidth?, resizeHeight?, postRenderAction?: none|import|importAndReplace|setProxy, includeProjectLink?: bool, audio?: auto|on|off, sampleRate?, audioChannels?: mono|stereo, audioFormat?: 16|24|32, loop?: bool, output?}",
+            "{item?|index?|items?: [id, …], module?: n (1 = first), template?: name, format?: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff, channels?: rgb|rgba|alpha, color?: straight|premultiplied, quality?: 1-100, bitrate?: kbps, h264Preset?: speed|balanced|quality, webmBitrate?: bool, keyframeInterval?: frames (0 = auto), proresProfile?: proxy|lt|standard|hq|4444|4444xq, exrCompression?: none|rle|zips|zip|piz|pxr24|b44|b44a|dwaa|dwab (OpenEXR, scan lines; default zip; lossy: pxr24 on float, b44/b44a on half, dwaa/dwab), stillBitDepth?: 8|16 (PNG or TIFF, default 8), exrBitDepth?: half|float (OpenEXR; default float), profile?: main|main10 (HEVC/AV1), level?: auto|4.1, rateControl?: bitrate|quality, webmCodec?: vp9|av1, audioBitrate?: WebM Opus kbps, opusApplication?: audio|voice, crop?: bool|{useRoi?, roi?, top?, left?, bottom?, right?}, cropTop?, cropLeft?, cropBottom?, cropRight?, resize?: bool|{preset?, width?, height?, lockAspect?, quality?: low|high}, resizeWidth?, resizeHeight?, postRenderAction?: none|import|importAndReplace|setProxy, audio?: auto|on|off, sampleRate?: Hz (WebM fixed at 48000), audioChannels?: mono|stereo, audioFormat?: 16|24|32, loop?: bool, output?}",
             has_items,
             set_output_module
         ),

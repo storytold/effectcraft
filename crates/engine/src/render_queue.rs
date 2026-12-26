@@ -12,8 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use effectcraft_project::output_version::{self, VERSION_TOKEN};
+pub use effectcraft_project::render_queue::bytes_per_frame;
 use effectcraft_project::render_queue::{
-    CurrentOrOff, EffectsMode, FrameSample, OutputFormat, OutputModule, OutputOutcome, OutputState, PostRenderAction, ProxyUse, RenderQueueItem,
+    AudioOutput, CurrentOrOff, EffectsMode, FrameSample, OutputFormat, OutputModule, OutputOutcome, OutputState, PostRenderAction, ProxyUse, RenderQueueItem,
     RenderSettings, RenderStatus, RenderTiming, TemplateVars, expand_template,
 };
 use effectcraft_project::{Comp, ItemId, ItemKind, Layer, LayerSource, Project};
@@ -683,48 +684,6 @@ pub fn output_bits(format: OutputFormat, _depth: effectcraft_project::BitDepth) 
     OutputModule::for_format(format).output_bits()
 }
 
-/// The bytes an output writes per frame, estimated from its data rate (H.264 bitrate, Apple's
-/// published ProRes target rates at 1080p29.97 scaled by frame size, typical rates otherwise).
-pub fn bytes_per_frame(om: &OutputModule, w: u32, h: u32, fps: f64) -> f64 {
-    use effectcraft_project::render_queue::ProResProfile::*;
-    let fps = fps.max(1.0);
-    let px = (w as f64 * h as f64) / (1920.0 * 1080.0);
-    let mbps = |m: f64| m * 1_000_000.0 / 8.0;
-    match om.format {
-        OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1 => om.bitrate_kbps as f64 * 1000.0 / 8.0 / fps,
-        OutputFormat::ProRes => {
-            let rate = match om.prores_profile {
-                Proxy => 45.0,
-                Lt => 102.0,
-                Standard => 147.0,
-                Hq => 220.0,
-                P4444 => 330.0,
-                P4444Xq => 500.0,
-            };
-            mbps(rate) * px / 29.97
-        }
-        // 24-bit RGB rows padded to even bytes, or 32-bit ARGB.
-        OutputFormat::Uncompressed => {
-            let bpp = if om.channels == effectcraft_project::render_queue::Channels::Rgba { 4 } else { 3 };
-            ((w as u64 * bpp).next_multiple_of(2) * h as u64) as f64
-        }
-        // An 18-byte header and 24-bit BGR, 32-bit BGRA or 8-bit grey (Alpha) pixels, uncompressed.
-        OutputFormat::TargaSequence => {
-            use effectcraft_project::render_queue::Channels;
-            let bpp = match om.channels {
-                Channels::Rgb => 3,
-                Channels::Rgba => 4,
-                Channels::Alpha => 1,
-            };
-            (18 + w as u64 * h as u64 * bpp) as f64
-        }
-        OutputFormat::WebM => mbps(8.0) * px / fps,
-        OutputFormat::Gif => w as f64 * h as f64 * 0.5,
-        OutputFormat::Wav | OutputFormat::Aiff => om.audio_sample_rate as f64 * 4.0 / fps,
-        _ => w as f64 * h as f64 * 3.0,
-    }
-}
-
 pub(crate) fn unix_now() -> u64 {
     web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -1235,8 +1194,20 @@ impl Session {
         let Some(comp) = self.project.comp(item.comp) else { return vec![(item.clone(), path.to_string())] };
         let fmt = item.output.format;
         let frames = item.settings.frame_count(comp);
-        let (w, h) = item.settings.output_size(comp);
-        let bpf = bytes_per_frame(&item.output, w, h, item.settings.rate(comp).as_f64());
+        // Sequences split by count. Avoid scanning nested comps for audio unless a
+        // movie size limit actually needs the track estimate.
+        let bpf = if !fmt.is_sequence() && self.prefs.export.segment_movies {
+            let (w, h) = item.output.output_size(comp, &item.settings);
+            let audio = fmt.is_movie()
+                && match item.output.audio {
+                    AudioOutput::On => true,
+                    AudioOutput::Off => false,
+                    AudioOutput::Auto => effectcraft_render::audio::comp_has_audio(&self.project, item.comp),
+                };
+            effectcraft_project::render_queue::payload_bytes_per_frame(&item.output, w, h, item.settings.rate(comp).as_f64(), audio)
+        } else {
+            0.0
+        };
         let Some(per) = self.prefs.segment_frames(frames, fmt.is_sequence(), bpf) else { return vec![(item.clone(), path.to_string())] };
         let p = std::path::Path::new(path);
         let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
@@ -1244,13 +1215,21 @@ impl Session {
         let ext = p.extension().map(|s| s.to_string_lossy().to_string());
         let rate = item.settings.rate(comp);
         let f0 = item.settings.first_frame(comp);
+        let (span_start, span_end) = item.settings.span(comp);
         let mut out = vec![];
         let mut i = 0;
         let mut k = 1;
         while i < frames {
             let n = per.min(frames - i);
             let mut m = item.clone();
-            let (start, end) = (rate.tick_of(f0 + i as i64), rate.tick_of(f0 + (i + n) as i64));
+            // Only interior cuts snap to output frames. Preserve the audio endpoints and
+            // sample fields on the original film grid even across a partial cadence.
+            let start = if i == 0 { span_start } else { rate.tick_of(f0 + i as i64) };
+            let end = if i + n == frames { span_end } else { rate.tick_of(f0 + (i + n) as i64) };
+            if item.settings.pulldown != effectcraft_project::render_queue::Pulldown::Off {
+                let (origin, offset) = item.settings.pulldown_origin.unwrap_or((span_start, 0));
+                m.settings.pulldown_origin = Some((origin, offset.saturating_add(i)));
+            }
             m.settings.time_span = effectcraft_project::render_queue::TimeSpan::Custom { start, end };
             let seg = if fmt.is_sequence() {
                 let base = stem.trim_end_matches(['#', '[', ']', '_']).to_string();

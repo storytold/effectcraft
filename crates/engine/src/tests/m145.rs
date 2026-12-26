@@ -945,6 +945,58 @@ fn replace_with_precomp_swaps_every_use_of_the_item_for_one_new_comp() {
 }
 
 #[test]
+fn segmented_pulldown_matches_unsplit_fields_and_span() {
+    use effectcraft_project::render_queue::{FieldRender, OutputFormat, Pulldown, RenderQueueItem, TimeSpan};
+    let mut s = session();
+    s.prefs.export.segment_sequences = true;
+    let mut item = RenderQueueItem::new(1, s.active_comp_id().unwrap());
+    item.output.format = OutputFormat::PngSequence;
+    item.settings.field_render = FieldRender::UpperFirst;
+    // Both audio endpoints fall between output frames.
+    item.settings.time_span = TimeSpan::Custom { start: Tick::from_seconds_f64(0.15), end: Tick::from_seconds_f64(1.83) };
+    for size in [1, 2, 3, 7] {
+        s.prefs.export.segment_sequence_files = size;
+        let comp = s.active_comp().unwrap();
+        let samples = |it: &RenderQueueItem| (0..it.settings.frame_count(comp)).map(|i| it.settings.sample(comp, i)).collect::<Vec<_>>();
+        for phase in Pulldown::ALL {
+            item.settings.pulldown = phase;
+            let parts = s.segments(&item, "test_[#####].png");
+            let split: Vec<_> = parts.iter().flat_map(|(it, _)| samples(it)).collect();
+            let whole = samples(&item);
+            assert_eq!(split, whole, "{phase:?} with {size} frames per segment");
+            let start = parts.first().unwrap().0.settings.span(comp).0;
+            let end = parts.last().unwrap().0.settings.span(comp).1;
+            assert_eq!((start, end), item.settings.span(comp));
+        }
+    }
+}
+
+#[test]
+fn movie_segments_follow_written_dimensions_and_active_tracks() {
+    use effectcraft_project::render_queue::{AudioFormat, AudioOutput, OutputFormat, RenderQueueItem};
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"width": 1920, "height": 1080, "duration": 2, "frameRate": 10})).unwrap();
+    s.prefs.export.segment_movies = true;
+    s.prefs.export.segment_movie_mb = 1;
+    let mut item = RenderQueueItem::new(1, s.active_comp_id().unwrap());
+    item.output.format = OutputFormat::Uncompressed;
+    let segments = |it: &RenderQueueItem| s.segments(it, "movie.mov").len();
+    let original = segments(&item);
+    item.output.resize.enabled = true;
+    item.output.resize.lock_aspect = false;
+    item.output.resize.width = 64;
+    item.output.resize.height = 48;
+    let resized = segments(&item);
+    assert!(resized < original);
+    item.output.audio_format = AudioFormat::F32;
+    item.output.audio_sample_rate = 192_000;
+    item.output.audio = AudioOutput::On;
+    assert!(segments(&item) > resized);
+    item.output.audio = AudioOutput::Off;
+    assert_eq!(segments(&item), resized);
+}
+
+#[test]
 fn related_time_follows_the_first_discovered_path_through_a_diamond() {
     let mut s = Session::default();
     let [root, left, right, top] = ["Root", "Left", "Right", "Top"]

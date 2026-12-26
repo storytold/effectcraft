@@ -197,8 +197,9 @@ page!(Export {
     segment_movies: bool = false,
     segment_movie_mb: u32 = 1024,
     append_bits_to_name: bool = false,
-    /// Add Version Number to File Name: a new Render Queue item whose name the app picks ends
-    /// in `_r[versionNumber]`, so each render writes the next free version (`Comp 1_r2.mp4`).
+    /// Add Version Number to File Name: a composition added to the Render Queue without a name of
+    /// its own gets one that ends in `_r[versionNumber]`, so each render writes the next free
+    /// version (`Comp 1_r2.mp4`). Pre-render, Create Proxy and Save Frame As keep their own names.
     version_number: bool = false,
 });
 

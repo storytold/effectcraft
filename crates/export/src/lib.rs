@@ -392,9 +392,15 @@ async fn export_with(cx: &Cx<'_>, progress: &mut dyn FnMut(&Progress) -> bool, t
     Ok(report)
 }
 
+/// A strict render fails on a movie or picture it cannot decode or draw. The message starts as the
+/// render preflight's refusal does, so a queue item can tell it apart and offer to render it anyway.
 fn check_vector_draw(failure: &std::sync::OnceLock<String>) -> Result<()> {
     match failure.get() {
-        Some(why) => Err(ExportError::Unsupported(why.clone())),
+        Some(why) => Err(ExportError::Unsupported(format!(
+            "{} {}. Relink it, or render it anyway: use Render Anyway in the Render Queue panel, or render with allowMissing (--allow-missing in the CLI).",
+            effectcraft_project::render_queue::RenderStatus::FOOTAGE_REFUSAL,
+            why.trim_end_matches('.')
+        ))),
         None => Ok(()),
     }
 }
@@ -445,6 +451,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         Channels::Rgba if !fmt.supports_alpha() => Channels::Rgb,
         c => c,
     };
+    cx.check_replacement_room(f0, st.total)?;
     let window = admission::admit(cx, comp, st.total);
     // All frames in a batch borrow the same previous PNG. Budget a second
     // pair until every write has succeeded and the replacement can take over.
@@ -629,7 +636,7 @@ async fn gif_export(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_
     use craft_gif::write::{AnimationWriter, Disposal, Options, PreparedFrame};
 
     validate_gif_dimensions(w, h)?;
-    let path = job.place(job.path, 1);
+    let path = job.place_stream(w, h, st.total, job.settings.rate(comp).as_f64(), false);
     // Each write is timed before its error is passed on: a failed export's line keeps the time.
     let mut file = job.timed(pipeline::Stage::EncodeWrite, || job.create(&path))?;
     let t = Instant::now();

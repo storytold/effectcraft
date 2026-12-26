@@ -179,6 +179,23 @@ fn h264_mp4_roundtrip() {
 }
 
 #[test]
+fn h264_keyframe_interval_controls_mp4_sync_samples() {
+    let (p, cid) = project(None);
+    let path = out_dir("h264-keyint").join("comp.mp4");
+    let sync_samples = |keyframe_interval| {
+        let om = OutputModule { keyframe_interval, ..OutputModule::for_format(OutputFormat::H264) };
+        run(&p, cid, &NoFootage, &om, &path);
+        let bytes = std::fs::read(&path).unwrap();
+        let movie = craft_media::isobmff::open(bytes.as_slice()).unwrap();
+        movie.tracks[0].samples.iter().filter(|s| s.is_sync).count()
+    };
+    let auto = sync_samples(0);
+    let every_frame = sync_samples(1);
+    assert!(auto < every_frame, "auto {auto}, every frame {every_frame}");
+    assert_eq!(every_frame as u64, FRAMES);
+}
+
+#[test]
 fn h264_odd_size_is_cropped_even() {
     let d = out_dir("h264-odd");
     let (p, cid) = project(None);

@@ -28,6 +28,11 @@ pub(crate) struct Written {
     journals: std::collections::HashMap<PathBuf, Journal>,
     #[cfg(unix)]
     refused_folder: bool,
+    // Bytes of existing files this job replaces, per volume (device): their copies reach the
+    // recovery journal at publication, so that much stays free until then.
+    owed: std::collections::HashMap<u64, u64>,
+    // The volume's free bytes. Replaceable so a test can fill the volume.
+    free_space: Option<fn(&Path) -> Option<u64>>,
     // Declared last so locks outlive cleanup. Aliases share one handle.
     #[cfg(unix)]
     folder_locks: std::collections::HashMap<Identity, FolderLock>,
@@ -55,6 +60,40 @@ struct CleanupDir {
     identity: same_file::Handle,
 }
 
+/// Free bytes (for an unprivileged user) of the volume holding `folder`; `None` when it cannot be
+/// read or the volume reports no size, and always off Unix.
+fn free_bytes(folder: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    let sizes = rustix::fs::statvfs(folder).ok().map(|stat| (stat.f_blocks, stat.f_bavail, stat.f_frsize));
+    #[cfg(not(unix))]
+    let sizes: Option<(u64, u64, u64)> = {
+        let _ = folder;
+        None
+    };
+    sizes.and_then(|(blocks, available, block_size)| reported_free(blocks, available, block_size))
+}
+
+/// The free bytes of a volume of `blocks` blocks of `block_size` bytes, `available` of them free.
+/// Some filesystems (user-space mounts, for one) answer with no size at all: that says nothing
+/// about their free space, unlike a full volume, which has blocks but none available.
+fn reported_free(blocks: u64, available: u64, block_size: u64) -> Option<u64> {
+    (blocks > 0 && block_size > 0).then(|| available.saturating_mul(block_size))
+}
+
+/// The volume holding `folder`, to add up what a job owes it; every folder is one volume off Unix.
+fn volume(folder: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        folder.metadata().ok().map(|meta| meta.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = folder;
+        Some(0)
+    }
+}
+
 fn parent(path: &Path) -> &Path {
     path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."))
 }
@@ -63,9 +102,11 @@ fn parent(path: &Path) -> &Path {
 /// are complete, and whether the job keeps other exports out of its folders.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Policy {
-    /// Stage new files privately and publish them after the module succeeds. The folder is
-    /// shared with other exports until this job replaces an existing file there, which takes
-    /// the exclusive lock.
+    /// Stage new files privately. A frame of an image sequence is published as soon as it is
+    /// complete, so a crash leaves the finished frames under their real names; any other file
+    /// is published after the module succeeds. A name someone else took first is an error. The
+    /// folder is shared with other exports until this job replaces an existing file there,
+    /// which takes the exclusive lock.
     Strict,
     /// An image sequence that skips existing frames, which other exports can share the
     /// folder to write. New frames are staged privately but published one by one, and share
@@ -909,6 +950,51 @@ impl Written {
         }
     }
 
+    /// Fail before staging when the volume holding `path` cannot take what replacing it needs. A
+    /// replacement writes its new bytes to a recovery journal on that volume, then copies the old
+    /// file in beside them before it writes in place, so the old size counts as well as
+    /// `new_bytes`, the size of what is written now when it is known (0 for a streamed movie,
+    /// whose size is only an estimate), and the copies of the files already counted for the same
+    /// volume. A new file replaces nothing and is not checked; nor is a volume whose free space
+    /// cannot be read or that reports no size (and every volume off Unix): the write then fails
+    /// if it does not fit. Free space equal to the need passes.
+    pub fn ensure_room(&mut self, path: &str, new_bytes: u64) -> Result<()> {
+        // A new-file job replaces nothing: opening the file refuses it, with its own error.
+        if self.new_file {
+            return Ok(());
+        }
+        let Ok(old) = fs::symlink_metadata(path) else { return Ok(()) };
+        if !old.is_file() {
+            return Ok(());
+        }
+        let folder = parent(Path::new(path));
+        let Some(device) = volume(folder) else { return Ok(()) };
+        let owed = self.owed.get(&device).copied().unwrap_or(0).saturating_add(old.len());
+        let need = owed.saturating_add(new_bytes);
+        if let Some(free) = (self.free_space.unwrap_or(free_bytes))(folder).filter(|free| *free < need) {
+            return Err(room_error(path, need, free));
+        }
+        self.owed.insert(device, owed);
+        Ok(())
+    }
+
+    /// [`Written::ensure_room`] for `originals` bytes of existing files in `folder` that a
+    /// sequence is about to replace, before it renders its first frame.
+    pub fn ensure_room_for(&self, folder: &Path, originals: u64) -> Result<()> {
+        let Some(device) = volume(folder) else { return Ok(()) };
+        let need = self.owed.get(&device).copied().unwrap_or(0).saturating_add(originals);
+        if let Some(free) = (self.free_space.unwrap_or(free_bytes))(folder).filter(|free| *free < need) {
+            return Err(room_error(&format!("the existing frames in {}", folder.display()), need, free));
+        }
+        Ok(())
+    }
+
+    /// Make [`Written::ensure_room`] read `free` for a volume's free bytes, so a test can fill it.
+    #[cfg(test)]
+    pub(crate) fn with_free_space(&mut self, free: fn(&Path) -> Option<u64>) {
+        self.free_space = Some(free);
+    }
+
     pub fn stream(&mut self, path: &str, policy: impl Into<Policy>) -> Result<Out<'static>> {
         match self.open(path, policy)? {
             Some(out) => Ok(out),
@@ -924,6 +1010,33 @@ impl Written {
             output.end = Some(output.start + data.len() as u64);
         }
         Ok(direct)
+    }
+
+    /// One frame of an image sequence under [`Policy::Strict`]. A frame that replaces an existing
+    /// file is staged in the folder's recovery journal and written at publication, as
+    /// [`Written::frame`] does. A new frame is written privately and moved to its final name as soon
+    /// as it is complete: a crash or kill part-way through leaves the frames finished so far under
+    /// their real names, where a rerun with Skip Existing Files finds them, instead of hidden in a
+    /// private folder nothing sweeps. A failed or cancelled job removes the frames it published,
+    /// and a name that someone else took first is an error, never overwritten. Returns the bytes
+    /// written.
+    pub fn strict_frame(&mut self, path: &str, data: &[u8]) -> Result<u64> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (path, data);
+            Err(export_io("file output requires native storage"))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(mut out) = self.frame(path, Policy::Strict, data)? else { return Ok(data.len() as u64) };
+            out.write_all(data).map_err(|e| export_io(format!("cannot stage {path}: {e}")))?;
+            let bytes = out.finish()?;
+            let dir = self.cleanup.get(parent(Path::new(path))).ok_or_else(|| export_io("missing staging directory"))?;
+            let output = self.created.last_mut().ok_or_else(|| export_io("missing staged frame"))?;
+            // The frame stays tracked: a failed or cancelled job removes only what it wrote.
+            output.publish(dir).map_err(|e| export_io(format!("cannot publish {path}: {e}")))?;
+            Ok(bytes)
+        }
     }
 
     /// One frame of an image sequence that Skip Existing Files lets several exports share
@@ -1107,6 +1220,12 @@ impl Written {
         self.cleanup.clear();
         (!failures.is_empty()).then(|| failures.join(", "))
     }
+}
+
+fn room_error(what: &str, need: u64, free: u64) -> ExportError {
+    export_io(format!(
+        "not enough free space to replace {what}: re-rendering over existing output needs room for a copy of the old file as well as the new one, about {need} bytes, and {free} are free. Free some space or choose another output"
+    ))
 }
 
 /// Overwriting a file changes every name it has: another frame of this job
@@ -2273,6 +2392,80 @@ mod tests {
         assert_eq!(files.remove(), None);
         drop(files);
         assert!(names(dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn replacing_files_needs_room_for_their_copies_and_the_new_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second, absent) = (dir.path().join("a"), dir.path().join("b"), dir.path().join("c"));
+        fs::write(&first, [0u8; 100]).unwrap();
+        fs::write(&second, [0u8; 40]).unwrap();
+        let (first, second, absent) = (first.to_str().unwrap(), second.to_str().unwrap(), absent.to_str().unwrap());
+        let mut files = Written::default();
+        files.with_free_space(|_| Some(150));
+        // A copy of the old file and the new bytes: exactly the free space is enough.
+        files.ensure_room(first, 50).unwrap();
+        // The first file's copy is still owed. One byte more than the free space is refused,
+        // and the refusal owes nothing: the same file fits with one byte less.
+        let error = files.ensure_room(second, 11).unwrap_err().to_string();
+        assert!(error.contains("not enough free space") && error.contains(second) && error.contains("151") && error.contains("150"), "{error}");
+        files.ensure_room(second, 10).unwrap();
+        // A file that does not exist replaces nothing.
+        files.ensure_room(absent, u64::MAX).unwrap();
+        assert!(files.ensure_room_for(dir.path(), 11).is_err(), "140 bytes are owed already");
+        let mut fresh = Written::default();
+        fresh.with_free_space(|_| Some(150));
+        fresh.ensure_room_for(dir.path(), 150).unwrap();
+        assert!(fresh.ensure_room_for(dir.path(), 151).is_err());
+        // A volume whose free space cannot be read is not refused.
+        let mut unknown = Written::default();
+        unknown.with_free_space(|_| None);
+        unknown.ensure_room(first, u64::MAX).unwrap();
+        unknown.ensure_room_for(dir.path(), u64::MAX).unwrap();
+    }
+
+    #[test]
+    fn a_new_file_job_is_refused_for_the_file_there_and_not_for_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        fs::write(&path, [0u8; 100]).unwrap();
+        let path = path.to_str().unwrap();
+        let mut files = Written::new(true);
+        files.with_free_space(|_| Some(0));
+        files.ensure_room(path, 50).unwrap();
+        assert!(files.stream(path, Policy::Strict).is_err());
+        assert!(files.refused_new_file(), "the other render's log must stay");
+    }
+
+    #[test]
+    fn a_volume_that_reports_no_size_has_unknown_free_space() {
+        assert_eq!(reported_free(0, 0, 4096), None);
+        assert_eq!(reported_free(10, 5, 0), None);
+        // A full volume is not an unknown one.
+        assert_eq!(reported_free(10, 0, 4096), Some(0));
+        assert_eq!(reported_free(10, 3, 4096), Some(3 * 4096));
+    }
+
+    #[test]
+    fn a_strict_sequence_frame_takes_its_real_name_when_it_is_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second, old) = (dir.path().join("clip_0"), dir.path().join("clip_1"), dir.path().join("clip_2"));
+        fs::write(&old, b"old").unwrap();
+        let mut files = Written::default();
+        assert_eq!(files.strict_frame(first.to_str().unwrap(), b"zero").unwrap(), 4);
+        // Nothing waits for the end of the module: a crash here leaves the frame to skip next time.
+        assert_eq!(fs::read(&first).unwrap(), b"zero");
+        assert_eq!(files.strict_frame(second.to_str().unwrap(), b"one").unwrap(), 3);
+        assert_eq!(fs::read(&second).unwrap(), b"one");
+        // A replacement still waits for publication.
+        assert_eq!(files.strict_frame(old.to_str().unwrap(), b"new").unwrap(), 3);
+        assert_eq!(fs::read(&old).unwrap(), b"old");
+        files.publish(None).unwrap();
+        assert_eq!(fs::read(&old).unwrap(), b"new");
+        // The frames it published are still its own to take back.
+        assert_eq!(files.remove(), None);
+        drop(files);
+        assert_eq!(names(dir.path()).unwrap(), ["clip_2"]);
     }
 
     #[test]

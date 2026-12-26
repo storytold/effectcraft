@@ -51,7 +51,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     let frame_ms = |k: u64| frame_ms(rate, k);
     let duration_ms = frame_ms(total) as f64;
 
-    let path = job.place(job.path, 1);
+    let path = job.place_stream(w, h, total, rate.as_f64(), with_audio);
     // Each write is timed before its error is passed on: a failed export's line keeps the time.
     let mut file = job.timed(Stage::Write, || job.create(&path))?;
     // The codes the encoder is configured with and writes in its sequence header (`hevc_av1::Av1`).

@@ -18,14 +18,12 @@ use std::io::{Seek, SeekFrom, Write};
 use craft_audio::opus::encoder as opus;
 use craft_audio::pcm_export;
 use effectcraft_project::Comp;
-use effectcraft_project::render_queue::{AudioFormat, Channels};
+use effectcraft_project::render_queue::{AudioFormat, Channels, OPUS_RATE};
 use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
 
 use crate::encode::{Codes, mix, output_codes, pcm_bytes};
 use crate::pipeline::{Beside, Stage};
 use crate::{Cx, ExportError, Report, Result, State, io, wants_audio};
-
-pub(crate) const OPUS_RATE: u32 = 48_000;
 
 // Element ids (with their length markers).
 pub(crate) const EBML: u32 = 0x1A45_DFA3;
@@ -318,7 +316,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     let frame_ms = |k: u64| frame_ms(rate, k);
     let duration_ms = frame_ms(total) as f64;
 
-    let path = job.place(job.path, 1);
+    let path = job.place_stream(w, h, total, rate.as_f64(), with_audio);
     // Each write is timed before its error is passed on: a failed export's line keeps the time.
     let mut file = job.timed(Stage::Write, || job.create(&path))?;
     // craft-video's `vp9::rgba_to_yuv420` converts with BT.709 whatever the output space, and the

@@ -439,6 +439,12 @@ fn apply_overrides(p: &mut Project, s: &effectcraft_project::render_queue::Rende
     }
 }
 
+fn stream_bytes(om: &OutputModule, w: u32, h: u32, frames: u64, fps: f64, with_audio: bool) -> u64 {
+    let payload = effectcraft_project::render_queue::payload_bytes_per_frame(om, w, h, fps, with_audio);
+    // Round up once and saturate at u64::MAX for exceptionally long spans.
+    (1024.0 + (payload + 16.0) * frames as f64).ceil() as u64
+}
+
 impl<'a> Cx<'a> {
     pub fn new(job: &'a Job<'a>) -> Cx<'a> {
         let mut project = job.project.clone();
@@ -1128,7 +1134,12 @@ impl<'a> Cx<'a> {
             return Ok(out::create(sink, self.job.options.sink_budget, path));
         }
         // The footage policy never authorizes truncating a deliverable.
-        self.written().stream(path, self.write_policy())
+        let policy = self.write_policy();
+        if policy != out::Policy::Shared {
+            // Only the old file is certain here: the new size is an estimate.
+            self.written().ensure_room(path, 0)?;
+        }
+        self.written().stream(path, policy)
     }
 
     /// How new files on disk are protected. A timeline pre-render already writes to a private
@@ -1143,6 +1154,30 @@ impl<'a> Cx<'a> {
         }
     }
 
+    /// Before an image sequence renders its first frame: fail when the frames it will replace are
+    /// more than the free space of the output folder can hold copies of. When Use Storage Overflow
+    /// can redirect frames, where each one goes is only known once it is encoded, so nothing is
+    /// refused here and each frame is checked as it is written.
+    pub fn check_replacement_room(&self, first_frame: i64, frames: u64) -> crate::Result<()> {
+        if self.sink.is_some() || self.write_policy() == out::Policy::Shared || self.can_overflow() {
+            return Ok(());
+        }
+        let mut originals = 0u64;
+        for k in 0..frames {
+            let path = effectcraft_project::render_queue::sequence_path(self.job.path, first_frame.saturating_add(k as i64));
+            if let Ok(meta) = std::fs::symlink_metadata(path)
+                && meta.is_file()
+            {
+                originals = originals.saturating_add(meta.len());
+            }
+        }
+        if originals == 0 {
+            return Ok(());
+        }
+        let folder = std::path::Path::new(self.job.path).parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
+        self.written().ensure_room_for(folder, originals)
+    }
+
     fn written(&self) -> std::sync::MutexGuard<'_, out::Written> {
         self.written.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -1153,9 +1188,16 @@ impl<'a> Cx<'a> {
             self.create(path)?
         } else {
             let policy = self.write_policy();
-            if policy == out::Policy::Shared {
+            if policy != out::Policy::Shared {
+                // A frame that replaces one needs room for its bytes and a copy of the old frame.
+                self.written().ensure_room(path, data.len() as u64)?;
+            }
+            match policy {
                 // A frame another export finished first counts as skipped, not as an error.
-                return self.written().shared_frame(path, data);
+                out::Policy::Shared => return self.written().shared_frame(path, data),
+                // A finished frame takes its real name at once; only a replacement waits.
+                out::Policy::Strict => return self.written().strict_frame(path, data),
+                out::Policy::Direct => {}
             }
             match self.written().frame(path, policy, data)? {
                 Some(file) => file,
@@ -1197,22 +1239,61 @@ impl<'a> Cx<'a> {
         self.job.options.overflow.iter().any(|dir| out::exists(self.sink, &std::path::Path::new(dir).join(name).to_string_lossy()))
     }
 
+    /// Streamed movies and animations need a destination before their final length is known.
+    /// Estimate the payload, allowing for headers and per-frame container records. This is
+    /// advisory: variable-rate encoders and muxing can exceed the estimate. When no folder has room
+    /// for all of it, a full output volume still redirects to a folder with any room.
+    pub fn place_stream(&self, w: u32, h: u32, frames: u64, fps: f64, with_audio: bool) -> String {
+        if self.options.storage.is_none() || !self.settings.storage_overflow {
+            return self.path.to_string();
+        }
+        let bytes = stream_bytes(self.output, w, h, frames, fps, with_audio);
+        // The estimate can exceed the real size. When neither the output volume nor an overflow
+        // folder has room for all of it, ask for one byte: a full volume still redirects to a
+        // folder with any space.
+        self.fit(self.path, bytes).unwrap_or_else(|| self.place(self.path, 1))
+    }
+
     /// Where a file goes: `path`, or (Use Storage Overflow) the first overflow folder with room
     /// for `bytes` when the quota hook says the output volume is full.
     pub fn place(&self, path: &str, bytes: u64) -> String {
-        let Some(q) = self.job.options.storage else { return path.to_string() };
-        if !self.job.settings.storage_overflow || q.has_room(path, bytes) {
-            return path.to_string();
+        self.fit(path, bytes).unwrap_or_else(|| path.to_string())
+    }
+
+    /// Whether Use Storage Overflow can send a file elsewhere: it is on, the host has a quota and
+    /// there is a folder to redirect to.
+    fn can_overflow(&self) -> bool {
+        self.job.settings.storage_overflow && self.job.options.storage.is_some() && !self.job.options.overflow.is_empty()
+    }
+
+    /// Room `path` needs for `bytes` of new output. A file that exists is replaced through a
+    /// recovery journal beside it, which holds the new bytes and then a copy of the old ones, so
+    /// the old file's size counts too. A sequence that skips existing frames never replaces one.
+    fn room_needed(&self, path: &str, bytes: u64) -> u64 {
+        if self.sink.is_some() || self.write_policy() == out::Policy::Shared {
+            return bytes;
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => bytes.saturating_add(meta.len()),
+            _ => bytes,
+        }
+    }
+
+    /// `path` or the first overflow folder with room for `bytes`; `None` when none has room.
+    fn fit(&self, path: &str, bytes: u64) -> Option<String> {
+        let Some(q) = self.job.options.storage else { return Some(path.to_string()) };
+        if !self.job.settings.storage_overflow || q.has_room(path, self.room_needed(path, bytes)) {
+            return Some(path.to_string());
         }
         let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
         for dir in &self.job.options.overflow {
             let p = std::path::Path::new(dir).join(&name).to_string_lossy().to_string();
-            if q.has_room(&p, bytes) {
+            if q.has_room(&p, self.room_needed(&p, bytes)) {
                 self.overflowed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(p.clone());
-                return p;
+                return Some(p);
             }
         }
-        path.to_string()
+        None
     }
 
     /// Write the render log next to the output, as the Log setting asks. Returns its path.
@@ -1407,6 +1488,133 @@ mod tests {
     use super::*;
     use rayon::prelude::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn stream_quota_follows_active_rates_and_tracks() {
+        let estimate = |om: &OutputModule, audio| stream_bytes(om, 640, 480, 300, 30.0, audio);
+        let mut om = OutputModule::for_format(OutputFormat::WebM);
+        let quality = estimate(&om, false);
+        om.bitrate_kbps *= 2;
+        assert_eq!(estimate(&om, false), quality, "quality mode ignores the inactive bitrate");
+        om.webm_bitrate = true;
+        let targeted = estimate(&om, false);
+        om.bitrate_kbps *= 2;
+        assert!(estimate(&om, false) > targeted);
+        assert!(estimate(&om, true) > estimate(&om, false));
+        let rgb = estimate(&om, false);
+        om.channels = Channels::Rgba;
+        assert!(estimate(&om, false) > rgb);
+        assert_eq!(stream_bytes(&om, 640, 480, u64::MAX, 30.0, true), u64::MAX);
+    }
+
+    /// Re-rendering over existing frames fails before it renders a frame when the volume cannot hold
+    /// copies of them, and a frame that does not fit is refused untouched.
+    #[test]
+    fn replacing_existing_frames_checks_the_free_space_of_the_volume() {
+        use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
+        use effectcraft_render::NoFootage;
+        let (settings, output) = (RenderSettings::default(), OutputModule::for_format(OutputFormat::PngSequence));
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir.path().join("f_[#####].png");
+        let frame = |k| dir.path().join(format!("f_{k:05}.png"));
+        for k in 0..3 {
+            std::fs::write(frame(k), [k as u8; 100]).unwrap();
+        }
+        let p = Project::default();
+        let job = Job {
+            project: &p,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp: effectcraft_project::ItemId(0),
+            settings: &settings,
+            output: &output,
+            path: pattern.to_str().unwrap(),
+            sink: None,
+            nested_switches: true,
+            options: Default::default(),
+        };
+        let cx = Cx::new(&job);
+        // Three frames of 100 bytes: their copies need 300.
+        cx.written().with_free_space(|_| Some(299));
+        let error = cx.check_replacement_room(0, 3).unwrap_err().to_string();
+        assert!(error.contains("not enough free space") && error.contains("300"), "{error}");
+        cx.check_replacement_room(0, 2).unwrap();
+        cx.check_replacement_room(3, 5).unwrap();
+        cx.written().with_free_space(|_| Some(300));
+        cx.check_replacement_room(0, 3).unwrap();
+        // One frame needs its copy and its new bytes: 100 + 20.
+        cx.written().with_free_space(|_| Some(119));
+        let error = cx.write_frame(frame(0).to_str().unwrap(), &[9; 20]).unwrap_err().to_string();
+        assert!(error.contains("not enough free space"), "{error}");
+        assert_eq!(std::fs::read(frame(0)).unwrap(), [0u8; 100]);
+        cx.written().with_free_space(|_| Some(120));
+        assert_eq!(cx.write_frame(frame(0).to_str().unwrap(), &[9; 20]).unwrap(), 20);
+        assert_eq!(std::fs::read(frame(0)).unwrap(), [0u8; 100], "a replacement waits for publication");
+        // A new frame replaces nothing.
+        assert_eq!(cx.write_frame(frame(7).to_str().unwrap(), &[1; 20]).unwrap(), 20);
+        // A job that skips existing frames never replaces one.
+        let shared = RenderSettings { skip_existing: true, ..Default::default() };
+        let job = Job { settings: &shared, ..job };
+        let cx = Cx::new(&job);
+        cx.written().with_free_space(|_| Some(0));
+        cx.check_replacement_room(0, 3).unwrap();
+    }
+
+    /// A sequence over existing frames on a full volume is not refused before it renders when Use
+    /// Storage Overflow can redirect its frames; they then land in the overflow folder.
+    #[test]
+    fn a_full_volume_does_not_refuse_a_sequence_that_overflow_can_redirect() {
+        use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings, StorageQuota};
+        use effectcraft_render::NoFootage;
+        struct PrimaryFull;
+        impl StorageQuota for PrimaryFull {
+            fn has_room(&self, path: &str, _: u64) -> bool {
+                !std::path::Path::new(path).parent().is_some_and(|folder| folder.ends_with("primary"))
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (primary, overflow) = (tmp.path().join("primary"), tmp.path().join("overflow"));
+        std::fs::create_dir_all(&primary).unwrap();
+        let old = primary.join("f_00000.png");
+        std::fs::write(&old, [0u8; 100]).unwrap();
+        let pattern = primary.join("f_[#####].png");
+        let (settings, output) = (RenderSettings::default(), OutputModule::for_format(OutputFormat::PngSequence));
+        let p = Project::default();
+        let options = crate::JobOptions { storage: Some(&PrimaryFull), overflow: vec![overflow.to_str().unwrap().into()], ..Default::default() };
+        let job = Job {
+            project: &p,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp: effectcraft_project::ItemId(0),
+            settings: &settings,
+            output: &output,
+            path: pattern.to_str().unwrap(),
+            sink: None,
+            nested_switches: true,
+            options,
+        };
+        let full = |folder: &std::path::Path| Some(if folder.ends_with("primary") { 0 } else { u64::MAX });
+        let cx = Cx::new(&job);
+        cx.written().with_free_space(full);
+        cx.check_replacement_room(0, 1).unwrap();
+        let path = cx.place(old.to_str().unwrap(), 20);
+        assert!(std::path::Path::new(&path).starts_with(&overflow), "{path}");
+        assert_eq!(cx.write_frame(&path, &[9; 20]).unwrap(), 20);
+        assert_eq!(std::fs::read(&old).unwrap(), [0u8; 100]);
+        // With nowhere to redirect to, the same volume is refused before the first frame.
+        let off = RenderSettings { storage_overflow: false, ..Default::default() };
+        let job = Job { settings: &off, ..job };
+        let cx = Cx::new(&job);
+        cx.written().with_free_space(full);
+        assert!(cx.check_replacement_room(0, 1).is_err());
+        let options = crate::JobOptions { storage: Some(&PrimaryFull), ..Default::default() };
+        let job = Job { settings: &settings, options, ..job };
+        let cx = Cx::new(&job);
+        cx.written().with_free_space(full);
+        assert!(cx.check_replacement_room(0, 1).is_err());
+    }
 
     #[test]
     fn export_shares_exactly_the_layers_whose_switches_stay_the_same() {

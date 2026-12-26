@@ -49,7 +49,7 @@ To keep every render of a composition, click the menu next to **Output To** and 
 
 The name template shows the number as `[versionNumber]`, for example `[compName]_r[versionNumber].[fileExtension]`. To use a number of your own, Alt-click the file name and type it in place of `[versionNumber]`, such as `[compName]_r5.[fileExtension]`. Choose **Version Number** again to take the ending off. Choosing another name template or another file keeps the version number on, also for each of several selected items that has it.
 
-To give every new item a version number, turn on **Add Version Number to File Name** in **Edit ▸ Preferences ▸ Export...** (where the app has its own menu: **EffectCraft ▸ Settings... ▸ Export...**).
+To give every composition you add to the Render Queue a version number, turn on **Add Version Number to File Name** in **Edit ▸ Preferences ▸ Export...** (where the app has its own menu: **EffectCraft ▸ Settings... ▸ Export...**). Pre-render, Create Proxy and Save Frame As keep their own names.
 
 In the web app, where renders become downloads and there is no output folder to read, each render takes a number above the last render of the Render Queue's items and above every file rendered since the app was opened, for each output module. A render that fails or is stopped part way still uses up its numbers: the files it finished before that are already downloads.
 

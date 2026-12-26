@@ -154,7 +154,7 @@ fn h264_config(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes,
     let mut cfg = craft_video::h264::EncoderConfig::new(w, h, rate.num as u32, rate.den as u32);
     cfg.format = craft_video::h264::PacketFormat::LengthPrefixed;
     cfg.aud = false;
-    cfg.keyint = (rate.as_f64() * 2.0).round().max(1.0) as u32;
+    cfg.keyint = om.keyint(rate.as_f64());
     let kbps = om.bitrate_kbps.max(100);
     cfg.rate = craft_video::h264::RateControl::Vbr { target_kbps: kbps, max_kbps: kbps.saturating_add(kbps / 2) };
     cfg.color = craft_video::h264::ColorConfig { primaries: codes.primaries, transfer: codes.transfer, matrix: codes.matrix, full_range: false };
@@ -598,13 +598,13 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         (pending, ready, seed)
     };
 
-    let path = job.place(job.path, 1);
-    let mut file = job.timed(Stage::Write, || job.create(&path))?;
     let sr = job.output.audio_sample_rate.clamp(8_000, 192_000);
     let (span_start, span_end) = job.settings.span(comp);
     let mut cursor = span_start.to_units_floor(i64::from(sr));
     let samples = span_end.to_units_floor(i64::from(sr)) - cursor;
     let with_audio = wants_audio(job) && (brand != Brand::Mp4 || samples > 0);
+    let path = job.place_stream(w, h, total, rate.as_f64(), with_audio);
+    let mut file = job.timed(Stage::Write, || job.create(&path))?;
     let mut opts = WriterOptions::new(brand);
     if brand == Brand::Mp4 && with_audio {
         // A common clock keeps both sample and frame boundaries exact. If an unusual
@@ -645,7 +645,8 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let mut audio = None;
     if with_audio {
         let (a, entry, start) = if brand == Brand::Mp4 {
-            let e = craft_audio::aac::Encoder::new(craft_audio::aac::EncoderConfig::cbr(sr, chans as usize, 160_000 * chans)).map_err(enc)?;
+            let e =
+                craft_audio::aac::Encoder::new(craft_audio::aac::EncoderConfig::cbr(sr, chans as usize, job.output.aac_target_kbps() * 1000)).map_err(enc)?;
             let entry = SampleEntry::aac(e.audio_specific_config(), chans, sr);
             let priming = e.priming_samples() as i64;
             (Audio::Aac(Box::new(e)), entry, Some(priming))

@@ -288,6 +288,18 @@ fn render_logs() {
     assert!(log_of(&files).is_none());
 }
 
+/// Fixed room per volume: `primary` bytes in `/primary`, `overflow` bytes elsewhere.
+struct Volumes {
+    primary: u64,
+    overflow: u64,
+}
+
+impl StorageQuota for Volumes {
+    fn has_room(&self, path: &str, bytes: u64) -> bool {
+        bytes <= if std::path::Path::new(path).starts_with("/primary") { self.primary } else { self.overflow }
+    }
+}
+
 /// The primary folder holds `limit` bytes; overflow folders are unlimited.
 struct Quota {
     limit: u64,
@@ -337,6 +349,148 @@ fn storage_overflow_moves_files_to_the_overflow_folder() {
     let (r, files) = run_with(&p, cid, &off, &om, "/primary/seq_[#####].png", opts, false);
     assert!(r.unwrap().overflow.is_empty());
     assert!(files.lock().unwrap().iter().all(|(p, _)| std::path::Path::new(p).starts_with("/primary")));
+}
+
+#[test]
+fn storage_overflow_estimates_streamed_outputs_before_creation() {
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    for (format, webm_codec) in [
+        (OutputFormat::Uncompressed, WebmVideoCodec::Vp9),
+        (OutputFormat::H264, WebmVideoCodec::Vp9),
+        (OutputFormat::WebM, WebmVideoCodec::Vp9),
+        (OutputFormat::WebM, WebmVideoCodec::Av1),
+        (OutputFormat::Gif, WebmVideoCodec::Vp9),
+    ] {
+        let om = OutputModule { webm_codec, ..OutputModule::for_format(format) };
+        let estimate = |end, limit| {
+            let q = Quota { limit, used: Mutex::new(0) };
+            let opts = JobOptions { storage: Some(&q), overflow: vec!["/overflow".into()], ..Default::default() };
+            let (r, files) = run_with(&p, cid, &custom(0.0, end), &om, "/primary/movie", opts, false);
+            let report = r.unwrap();
+            assert_eq!(files.lock().unwrap()[0].0, report.path);
+            (q.used.into_inner().unwrap(), report)
+        };
+        let (short, primary) = estimate(0.04, u64::MAX);
+        let (long, _) = estimate(0.12, u64::MAX);
+        assert!(long > short, "{format:?} {webm_codec:?}: {short} vs {long}");
+        assert!(primary.overflow.is_empty());
+        let (_, moved) = estimate(0.12, short);
+        assert!(std::path::Path::new(&moved.path).starts_with("/overflow"), "{format:?} {webm_codec:?}: {} short {short} long {long}", moved.path);
+        assert_eq!(moved.overflow, [moved.path]);
+        // A full output volume and an overflow folder with room for less than the estimate: the
+        // estimate may be generous, so the folder still beats the full volume.
+        let room = Volumes { primary: 0, overflow: long - 1 };
+        let opts = JobOptions { storage: Some(&room), overflow: vec!["/overflow".into()], ..Default::default() };
+        let (r, _) = run_with(&p, cid, &custom(0.0, 0.12), &om, "/primary/movie", opts, false);
+        let full = r.unwrap();
+        assert!(std::path::Path::new(&full.path).starts_with("/overflow"), "{format:?} {webm_codec:?}: {} long {long} short {short}", full.path);
+    }
+}
+
+/// Room for `limit` bytes in `primary`; any other folder has all it needs.
+struct PrimaryRoom {
+    primary: std::path::PathBuf,
+    limit: u64,
+}
+
+impl StorageQuota for PrimaryRoom {
+    fn has_room(&self, path: &str, bytes: u64) -> bool {
+        !std::path::Path::new(path).starts_with(&self.primary) || bytes <= self.limit
+    }
+}
+
+/// Re-rendering over an existing frame keeps a copy of the old bytes beside the new ones until it
+/// publishes, so Use Storage Overflow counts the old file's size toward the room it needs.
+#[test]
+fn storage_overflow_counts_the_file_a_render_replaces() {
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    let om = OutputModule::for_format(OutputFormat::PngSequence);
+    let settings = RenderSettings { storage_overflow: true, skip_existing: false, ..custom(0.0, 0.04) };
+    let tmp = tempfile::tempdir().unwrap();
+    let (primary, overflow) = (tmp.path().join("primary"), tmp.path().join("overflow"));
+    let frame = primary.join("clip_00000.png");
+    let render = |limit: u64| {
+        let room = PrimaryRoom { primary: primary.clone(), limit };
+        let pattern = primary.join("clip_[#####].png");
+        let job = Job {
+            project: &p,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp: cid,
+            settings: &settings,
+            output: &om,
+            path: pattern.to_str().unwrap(),
+            sink: None,
+            nested_switches: true,
+            options: JobOptions { storage: Some(&room), overflow: vec![overflow.to_str().unwrap().into()], strict_footage: true, ..Default::default() },
+        };
+        export(&job, &mut |_| true).unwrap()
+    };
+    std::fs::create_dir_all(&primary).unwrap();
+    assert!(render(u64::MAX).overflow.is_empty());
+    let size = std::fs::metadata(&frame).unwrap().len();
+    std::fs::remove_file(&frame).unwrap();
+    // Exactly enough room for a new frame: it stays.
+    assert!(render(size).overflow.is_empty(), "a new frame of {size} bytes fits");
+    let before = std::fs::read(&frame).unwrap();
+    // The same room does not hold the new frame and a copy of the one it replaces.
+    let again = render(size);
+    assert_eq!(again.overflow.len(), 1, "{again:?}");
+    assert!(std::path::Path::new(&again.overflow[0]).starts_with(&overflow));
+    assert_eq!(std::fs::read(&frame).unwrap(), before, "the old frame is left alone");
+    assert_eq!(std::fs::metadata(overflow.join("clip_00000.png")).unwrap().len(), size);
+    // With room for both, it replaces in place.
+    assert!(render(size * 2).overflow.is_empty());
+}
+
+/// A movie that passes the preflight but cannot be decoded fails a strict export with the footage
+/// refusal a queue item can offer to render anyway; a render that allows missing footage goes on.
+#[test]
+fn a_strict_export_that_cannot_decode_a_movie_fails_as_a_footage_refusal() {
+    use effectcraft_project::{Footage, FootageKind};
+    let rate = FrameRate::new(25, 1);
+    let mut p = Project::default();
+    let mut comp = Comp::new(W, H, rate, Tick::from_seconds_f64(1.0));
+    let movie = Footage {
+        path: "/gone/clip.mov".into(),
+        kind: FootageKind::Video,
+        width: 16,
+        height: 16,
+        frame_rate: rate,
+        duration: Tick::from_seconds_f64(1.0),
+        has_video: true,
+        ..Default::default()
+    };
+    let clip = p.add_item("clip", Label::Red, None, ItemKind::Footage(movie));
+    comp.layers.push(build::layer(&mut p, &comp, "clip", LayerSource::Footage { item: clip }, (16, 16), None));
+    let cid = p.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+    let om = OutputModule::for_format(OutputFormat::PngSequence);
+    let settings = custom(0.0, 0.04);
+    for strict_footage in [true, false] {
+        let sink: Box<Sink> = Box::new(|_: &str, _: Vec<u8>| {});
+        let job = Job {
+            project: &p,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp: cid,
+            settings: &settings,
+            output: &om,
+            path: "/o/clip_[#####].png",
+            sink: Some(&*sink),
+            nested_switches: true,
+            options: JobOptions { strict_footage, ..Default::default() },
+        };
+        let result = export(&job, &mut |_| true).map_err(|e| e.to_string());
+        if strict_footage {
+            let why = result.unwrap_err();
+            assert!(why.starts_with(RenderStatus::FOOTAGE_REFUSAL) && why.contains("/gone/clip.mov"), "{why}");
+            assert!(RenderStatus::Failed(why).footage_refused());
+        } else {
+            result.unwrap();
+        }
+    }
 }
 
 #[test]

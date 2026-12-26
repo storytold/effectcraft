@@ -258,6 +258,92 @@ fn append_bit_depth_follows_the_exr_bit_depth() {
 }
 
 #[test]
+fn project_link_is_unavailable_and_cannot_be_enabled() {
+    let mut s = session();
+    let added = s.execute("renderQueue.add", json!({"format": "h264"})).unwrap();
+    let err = s.execute("renderQueue.setOutputModule", json!({"item": added["item"], "includeProjectLink": true, "bitrate": 1234})).unwrap_err();
+    assert!(err.to_string().contains("includeProjectLink"));
+    let current = s.execute("renderQueue.list", json!({})).unwrap();
+    assert_eq!(current["items"][0]["output"], added["output"]);
+    assert_eq!(added["output"]["include_project_link"], false);
+    let mut legacy = added["output"].clone();
+    legacy["include_project_link"] = json!(true);
+    let restored: effectcraft_project::render_queue::OutputModule = serde_json::from_value(legacy).unwrap();
+    assert!(!restored.include_project_link);
+}
+
+#[test]
+fn webm_opus_rate_follows_the_resolved_format() {
+    let mut s = session();
+    for params in [json!({"format": "webm", "sampleRate": 44100}), json!({"output": "movie.webm", "sampleRate": 96000})] {
+        let err = s.execute("renderQueue.add", params).unwrap_err();
+        assert!(err.to_string().contains("48000"), "{err}");
+    }
+    assert!(s.project.render_queue.is_empty());
+    let a = s.execute("renderQueue.add", json!({"format": "wav", "sampleRate": 44100})).unwrap();
+    assert_eq!(a["output"]["audio_sample_rate"], 44100);
+    let b = s.execute("renderQueue.setOutput", json!({"item": a["item"], "path": "movie.webm"})).unwrap();
+    assert_eq!(b["output"]["audio_sample_rate"], 48000);
+    let log = s.project.render_queue[0].output.describe();
+    assert!(log.iter().any(|(_, line)| line.contains("48000 Hz") && line.contains("Opus")), "{log:?}");
+    let back = s.execute("renderQueue.setOutput", json!({"item": a["item"], "path": "sound.wav"})).unwrap();
+    assert_eq!(back["output"]["audio_sample_rate"], a["output"]["audio_sample_rate"]);
+    let c = s.execute("renderQueue.add", json!({"format": "webm", "webmCodec": "av1", "sampleRate": 48000})).unwrap();
+    assert_eq!(c["output"]["audio_sample_rate"], b["output"]["audio_sample_rate"]);
+}
+
+#[test]
+fn audio_bitrate_is_an_opus_option_only() {
+    let mut s = session();
+    for format in ["h264", "hevc", "av1"] {
+        let err = s.execute("renderQueue.add", json!({"format": format, "audioBitrate": 96})).unwrap_err();
+        assert!(err.to_string().contains("AAC"), "{err}");
+    }
+    assert!(s.project.render_queue.is_empty());
+    let a = s.execute("renderQueue.add", json!({"output": "movie.webm", "audioBitrate": 96})).unwrap();
+    assert_eq!(a["output"]["opus_bitrate_kbps"], 96);
+    let err = s.execute("renderQueue.setOutputModule", json!({"item": a["item"], "format": "wav", "audioBitrate": 128})).unwrap_err();
+    assert!(err.to_string().contains("audioBitrate"));
+    assert_eq!(s.project.render_queue[0].output.format, OutputFormat::WebM);
+    let mono = s.execute("renderQueue.add", json!({"format": "h264", "audioChannels": "mono"})).unwrap();
+    let stereo = s.execute("renderQueue.add", json!({"format": "hevc", "audioChannels": "stereo"})).unwrap();
+    let target = mono["output"]["aac_target_kbps"].as_u64().unwrap();
+    assert_eq!(stereo["output"]["aac_target_kbps"], target * 2);
+    let log = s.project.render_queue[1].output.describe();
+    assert!(log.iter().any(|(_, line)| line.contains(&format!("AAC target {target} kbps"))), "{log:?}");
+}
+
+#[test]
+fn audio_options_skip_the_items_whose_format_cannot_use_them() {
+    let mut s = session();
+    let h = s.execute("renderQueue.add", json!({"format": "h264"})).unwrap()["item"].clone();
+    let w = s.execute("renderQueue.add", json!({"format": "webm"})).unwrap()["item"].clone();
+    let before = s.project.render_queue.clone();
+    let (hi, wi) = (0, 1);
+    s.execute("renderQueue.setOutputModule", json!({"items": [h, w], "sampleRate": 44100})).unwrap();
+    assert_eq!(s.project.render_queue[hi].output.audio_sample_rate, 44100);
+    assert_eq!(s.project.render_queue[wi].output.audio_sample_rate, before[wi].output.audio_sample_rate);
+
+    s.execute("renderQueue.setOutputModule", json!({"items": [h, w], "audioBitrate": 33})).unwrap();
+    assert_eq!(s.project.render_queue[wi].output.opus_bitrate_kbps, 33);
+    assert_eq!(s.project.render_queue[hi].output.opus_bitrate_kbps, before[hi].output.opus_bitrate_kbps);
+
+    let other = if before[wi].output.opus_application == OpusApplication::Voip { "audio" } else { "voice" };
+    s.execute("renderQueue.setOutputModule", json!({"items": [h, w], "opusApplication": other})).unwrap();
+    assert_ne!(s.project.render_queue[wi].output.opus_application, before[wi].output.opus_application);
+    assert_eq!(s.project.render_queue[hi].output.opus_application, before[hi].output.opus_application);
+
+    // An option no selected item can use still fails with the single-item error, changing nothing.
+    let h2 = s.execute("renderQueue.add", json!({"format": "h264"})).unwrap()["item"].clone();
+    let snapshot = s.project.render_queue.clone();
+    let err = s.execute("renderQueue.setOutputModule", json!({"items": [h, h2], "audioBitrate": 33})).unwrap_err();
+    assert!(err.to_string().contains("AAC"), "{err}");
+    let err = s.execute("renderQueue.setOutputModule", json!({"items": [h, h2], "opusApplication": "voice"})).unwrap_err();
+    assert!(err.to_string().contains("opusApplication"), "{err}");
+    assert_eq!(s.project.render_queue, snapshot);
+}
+
+#[test]
 fn output_depth_follows_each_writer_even_when_the_render_is_deep() {
     use effectcraft_project::render_queue::{AudioFormat, OutputModule, RenderQueueItem};
     let mut s = session();

@@ -475,8 +475,9 @@ build real projects through these interfaces; they are worked examples of everyt
   output as it is, so change one with `renderQueue.setOutput` or turn it off.
   An item on the automatic Version Number (`versionNumber: true` in `renderQueue.add` or
   `renderQueue.setOutput`) needs no such change: it takes a number of its own. Its `outputPath`
-  names the file the next render writes (during a render, the file being written);
-  `last_output` names the file written.
+  names the file the next render writes (during a render, the file being written; in the reply of
+  a blocking render in the open window, the file it just wrote); `last_output` names the file
+  written.
 * **Other files written to a path you give** follow the same footage rule, with no flag and no
   prompt: `comp.saveFrameAs` (also `…Psd`, `…Exr`), `file.exportLottie`, `file.saveCopy`,
   `file.saveCopyAsXml`, `file.collectFiles` (every copy and the collected project; nothing is
