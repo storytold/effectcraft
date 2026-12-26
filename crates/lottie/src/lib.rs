@@ -15,8 +15,9 @@
 //!
 //! **Import** ([`import`]) is the inverse mapping into a new composition.
 //!
-//! Keyframe times in Lottie are frames of the layer's local time, which is EffectCraft's layer
-//! time; layer `ip`/`op`/`st` are composition frames and `sr` is the stretch factor.
+//! Every time in a Lottie layer is a composition frame: `ip`, `op`, `st` and also the keyframe
+//! times `t`. EffectCraft keeps keyframes in layer time, so [`LayerClock`] converts them by the
+//! layer's start time and time stretch (`sr`, a factor).
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -28,6 +29,7 @@ mod text;
 pub mod zip;
 
 use effectcraft_color::BlendMode;
+use effectcraft_project::Layer;
 use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
 
 pub use export::{ExportOptions, ExportResult, export_comp, to_dotlottie, try_to_dotlottie};
@@ -57,6 +59,44 @@ impl Timebase {
     pub fn tick(&self, f: f64) -> Tick {
         Tick((f * TICKS_PER_SECOND as f64 * self.rate.den as f64 / self.rate.num as f64).round() as i64)
     }
+}
+
+/// Layer time ↔ composition time of the layer whose keyframes are being converted.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LayerClock {
+    start: Tick,
+    /// Percent, as [`Layer::effective_stretch`] gives it: never near zero.
+    stretch: f64,
+}
+
+impl Default for LayerClock {
+    fn default() -> Self {
+        LayerClock { start: Tick(0), stretch: 100.0 }
+    }
+}
+
+impl LayerClock {
+    pub fn of(l: &Layer) -> LayerClock {
+        LayerClock { start: l.start_time, stretch: l.effective_stretch() }
+    }
+    /// A negative stretch plays the layer backwards: later keys come earlier in the composition.
+    pub fn reversed(&self) -> bool {
+        self.stretch < 0.0
+    }
+    pub fn comp_time(&self, layer_t: Tick) -> Tick {
+        in_range(self.start.0.saturating_add(scaled(layer_t.0, self.stretch, 100.0)))
+    }
+    pub fn layer_time(&self, comp_t: Tick) -> Tick {
+        in_range(scaled(comp_t.0.saturating_sub(self.start.0), 100.0, self.stretch))
+    }
+}
+
+fn scaled(t: i64, mul: f64, div: f64) -> i64 {
+    if mul == div { t } else { (t as f64 * mul / div).round() as i64 }
+}
+
+fn in_range(t: i64) -> Tick {
+    Tick(t.clamp(Tick::MIN.0, Tick::MAX.0))
 }
 
 /// Lottie layer / shape blend modes (`bm`) in order.

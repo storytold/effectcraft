@@ -220,8 +220,11 @@ pub(crate) fn export_text(ex: &mut Ex, layer: &Layer, fonts: &mut Vec<Font>) -> 
             for k in &st.keys {
                 if let Value::Text(d) = &k.value {
                     add_font(d);
-                    docs.push(key(ex.tb.frame(k.time), d));
+                    docs.push(key(ex.key_frame(k.time), d));
                 }
+            }
+            if ex.clock.reversed() {
+                docs.reverse();
             }
         }
         if st.has_expression() {
@@ -381,7 +384,10 @@ pub(crate) fn import_text(im: &mut Im, ids: &mut Ids, t: &TextData, tg: &mut Pro
         }
         if docs.len() > 1 {
             // Moved into the keys, not cloned: the documents are not kept twice.
-            st.keys = docs.into_iter().map(|(f, d)| effectcraft_keyframe::Keyframe::new(im.tb.tick(f), Value::Text(Box::new(d))).hold()).collect();
+            st.keys = docs.into_iter().map(|(f, d)| effectcraft_keyframe::Keyframe::new(im.key_time(f), Value::Text(Box::new(d))).hold()).collect();
+            if im.clock.reversed() {
+                st.keys.reverse();
+            }
         }
     }
     if let Some(m) = &t.alignment

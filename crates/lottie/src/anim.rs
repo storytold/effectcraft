@@ -8,9 +8,10 @@ pub(crate) use craft_lottie::nums;
 use craft_lottie::{Animated, Json, KeyOut, PropValue, Tangents, read_prop, round6};
 use effectcraft_keyframe::{self as kf, Ease, Interp, Keyframe, Value};
 use effectcraft_project::{Expression, Property};
+use effectcraft_time::Tick;
 use serde_json::json;
 
-use crate::Timebase;
+use crate::{LayerClock, Timebase};
 
 /// Most distinct warnings an import or export reports.
 const MAX_WARNINGS: usize = 200;
@@ -18,11 +19,18 @@ const MAX_WARNINGS: usize = 200;
 /// Export state shared by the whole document.
 pub(crate) struct Ex {
     pub tb: Timebase,
+    /// Of the layer being exported.
+    pub clock: LayerClock,
     pub include_expressions: bool,
     pub warnings: Vec<String>,
 }
 
 impl Ex {
+    /// The composition frame of a key at layer time `t`.
+    pub fn key_frame(&self, t: Tick) -> f64 {
+        self.tb.frame(self.clock.comp_time(t))
+    }
+
     pub fn warn(&mut self, w: impl Into<String>) {
         let w = w.into();
         // Each warning is looked for among the earlier ones: past a screenful, more add nothing.
@@ -35,10 +43,17 @@ impl Ex {
 /// Import state.
 pub(crate) struct Im {
     pub tb: Timebase,
+    /// Of the layer being imported.
+    pub clock: LayerClock,
     pub warnings: Vec<String>,
 }
 
 impl Im {
+    /// The layer time of a key at composition frame `f`.
+    pub fn key_time(&self, f: f64) -> Tick {
+        self.clock.layer_time(self.tb.tick(f))
+    }
+
     pub fn warn(&mut self, w: impl Into<String>) {
         let w = w.into();
         // Each warning is looked for among the earlier ones: past a screenful, more add nothing.
@@ -72,11 +87,20 @@ pub(crate) fn export_prop(ex: &mut Ex, p: &Property, conv: &dyn Fn(&Value) -> Js
     if muted {
         ex.warn(format!("{label}: muted keyframes are not exported"));
     }
-    let active: Vec<Keyframe>;
-    let keys: &[Keyframe] = if muted {
+    let reversed = ex.clock.reversed();
+    // Composition frames of `keys`. Their own times stay in layer time, which the eases need.
+    let mut times: Vec<f64>;
+    let mut active: Vec<Keyframe>;
+    let keys: &[Keyframe] = if muted || reversed {
         active = p.keys.iter().filter(|k| !k.muted).cloned().collect();
+        times = active.iter().map(|k| ex.key_frame(k.time)).collect();
+        if reversed {
+            kf::time_reverse(&mut active, is_spatial(p));
+            times.reverse();
+        }
         &active
     } else {
+        times = p.keys.iter().map(|k| ex.key_frame(k.time)).collect();
         &p.keys
     };
     let mut expression = None;
@@ -90,13 +114,13 @@ pub(crate) fn export_prop(ex: &mut Ex, p: &Property, conv: &dyn Fn(&Value) -> Js
     if keys.is_empty() {
         return Animated(craft_lottie::write_prop(conv(&p.value), &[], expression));
     }
-    Animated::keyed(&export_keys(ex, keys, is_spatial(p), p.hold_only, conv), expression)
+    Animated::keyed(&export_keys(keys, &times, is_spatial(p), p.hold_only, conv), expression)
 }
 
-fn export_keys(ex: &Ex, keys: &[Keyframe], spatial: bool, hold_only: bool, conv: &dyn Fn(&Value) -> Json) -> Vec<KeyOut> {
+fn export_keys(keys: &[Keyframe], times: &[f64], spatial: bool, hold_only: bool, conv: &dyn Fn(&Value) -> Json) -> Vec<KeyOut> {
     let mut out = Vec::with_capacity(keys.len());
-    for (i, k) in keys.iter().enumerate() {
-        let mut o = KeyOut { t: ex.tb.frame(k.time), s: conv(&k.value), hold: false, ease: vec![], spatial: None };
+    for (i, (k, &t)) in keys.iter().zip(times).enumerate() {
+        let mut o = KeyOut { t, s: conv(&k.value), hold: false, ease: vec![], spatial: None };
         let last = i + 1 == keys.len();
         if k.out_interp == Interp::Hold || hold_only || (!last && !k.value.interpolates()) {
             o.hold = true;
@@ -168,11 +192,14 @@ pub(crate) fn import_prop(im: &mut Im, j: &Json, p: &mut Property, conv: &dyn Fn
         PropValue::Keys(list) => list,
     };
     let spatial = is_spatial(p);
+    let reversed = im.clock.reversed();
     let mut keys: Vec<Keyframe> = Vec::with_capacity(list.len());
     let mut kept = Vec::with_capacity(list.len());
     for kj in list {
         let Some(v) = kj.s.and_then(conv) else { continue };
-        let mut key = Keyframe::new(im.tb.tick(kj.t), v);
+        let t = im.key_time(kj.t);
+        // Time order is the file's order until the end, also for a layer that plays backwards.
+        let mut key = Keyframe::new(if reversed { Tick(-t.0) } else { t }, v);
         key.spatial_auto = false;
         if p.hold_only || !key.value.interpolates() {
             key = key.hold();
@@ -248,6 +275,13 @@ pub(crate) fn import_prop(im: &mut Im, j: &Json, p: &mut Property, conv: &dyn Fn
             keys[i].out_ease = outs;
             keys[i + 1].in_interp = Interp::Bezier;
             keys[i + 1].in_ease = ins;
+        }
+    }
+    if reversed {
+        let times: Vec<Tick> = keys.iter().rev().map(|k| Tick(-k.time.0)).collect();
+        kf::time_reverse(&mut keys, spatial);
+        for (k, t) in keys.iter_mut().zip(times) {
+            k.time = t;
         }
     }
     p.value = keys[0].value.clone();
