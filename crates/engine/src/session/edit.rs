@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 
-use effectcraft_project::render_queue::RenderStatus;
+use effectcraft_project::render_queue::{OutputState, RenderStatus};
+
+use crate::render_queue::{end_active_outputs, same_setup};
 
 use super::{Arc, EditorState, EngineError, Event, ItemId, Project, Result, Session, camera_track, commands, roto, warp};
 
@@ -177,12 +179,13 @@ impl Session {
     }
 
     /// The restored state can hold a queue item from before a render of it ended. The item takes
-    /// that result if the render finished (Done), the state is older than it and has the settings
-    /// and outputs that were rendered: a state made afterwards, such as one with the item ticked
-    /// again, keeps its own. A failed, stopped or refused render is not put over an older state,
-    /// so Render takes the item as it did there. An item of the running render is left to that
-    /// render. Any other item restored as Rendering takes its last outcome, whatever it is, or
-    /// becomes User Stopped when there is none: nothing else would end it.
+    /// the last result if that render finished (Done), the state is older than it and has the
+    /// settings and outputs that were rendered: a state made afterwards, such as one with the item
+    /// ticked again, keeps its own. A failed, stopped or refused render is not put over an older
+    /// state, so Render takes the item as it did there. An item of the running render is left to
+    /// that render. Any other item restored as Rendering takes the last result of its own settings
+    /// and outputs, whatever it is, or becomes User Stopped when there is none: nothing else would
+    /// end it.
     fn keep_render_results(&mut self) {
         let state = self.history.current_id;
         let mut changed = std::collections::HashMap::new();
@@ -195,15 +198,15 @@ impl Session {
             }
             let rendering = item.status == RenderStatus::Rendering;
             let mut new = item.clone();
-            match self.render_results.get(&item.id).filter(|(_, r)| r.comp == item.comp) {
-                Some((end, r))
-                    if rendering
-                        || (state < *end
-                            && r.status == RenderStatus::Done
-                            && r.settings == item.settings
-                            && r.output == item.output
-                            && r.extra_outputs == item.extra_outputs) =>
-                {
+            let found = self.render_results.get(&item.id).and_then(|results| {
+                if rendering {
+                    results.iter().find(|(_, r)| same_setup(r, item))
+                } else {
+                    results.last().filter(|(end, r)| state < *end && r.status == RenderStatus::Done && same_setup(r, item))
+                }
+            });
+            match found {
+                Some((_, r)) => {
                     new.status = r.status.clone();
                     if r.status == RenderStatus::Done {
                         new.render = false;
@@ -214,8 +217,11 @@ impl Session {
                     new.last_timing = r.last_timing.clone();
                     new.last_outputs = r.last_outputs.clone();
                 }
-                _ if rendering => new.status = RenderStatus::UserStopped,
-                _ => continue,
+                None if rendering => {
+                    new.status = RenderStatus::UserStopped;
+                    end_active_outputs(&mut new, &OutputState::UserStopped);
+                }
+                None => continue,
             }
             if new != *item {
                 changed.insert(new.id, new);
@@ -381,15 +387,10 @@ impl Session {
         // A saved project can contain a live render snapshot. Its worker and
         // staged files don't belong to the new session. Preserve completed outputs.
         for item in &mut p.render_queue {
-            use effectcraft_project::render_queue::{OutputState, RenderStatus};
             if item.status == RenderStatus::Rendering {
                 let reason = "Render interrupted. Queue the item again to restart.".to_owned();
                 item.status = RenderStatus::Failed(reason.clone());
-                for output in &mut item.last_outputs {
-                    if matches!(output.state, OutputState::Rendering | OutputState::Paused) {
-                        output.state = OutputState::Failed(reason.clone());
-                    }
-                }
+                end_active_outputs(item, &OutputState::Failed(reason));
             }
         }
         p.fix_next_id();

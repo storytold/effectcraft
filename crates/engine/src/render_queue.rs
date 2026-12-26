@@ -557,6 +557,20 @@ impl Drop for RenderJob {
     }
 }
 
+/// No render owns `item` any more: the outputs it shows as active end as `state`.
+pub(crate) fn end_active_outputs(item: &mut RenderQueueItem, state: &OutputState) {
+    for output in &mut item.last_outputs {
+        if matches!(output.state, OutputState::Rendering | OutputState::Paused) {
+            output.state = state.clone();
+        }
+    }
+}
+
+/// Whether the two were set to render the same thing to the same places.
+pub(crate) fn same_setup(a: &RenderQueueItem, b: &RenderQueueItem) -> bool {
+    a.comp == b.comp && a.settings == b.settings && a.output == b.output && a.extra_outputs == b.extra_outputs
+}
+
 /// A single dispatch, numbered before flattening modules into segments.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PlannedOutput {
@@ -1422,7 +1436,9 @@ impl Session {
     /// Keep `item` as the latest outcome of its render, for undo and redo.
     fn keep_render_result(&mut self, item: RenderQueueItem) {
         let end = self.history.boundary();
-        self.render_results.insert(item.id, (end, item));
+        let results = self.render_results.entry(item.id).or_default();
+        results.retain(|(_, r)| !same_setup(r, &item));
+        results.push((end, item));
     }
 
     /// Stop the running render (the current item becomes "User Stopped").

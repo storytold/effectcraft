@@ -761,6 +761,126 @@ fn undo_while_a_render_is_paused_leaves_its_item_to_the_render() {
     assert!(!item.last_outputs.is_empty() && item.last_outputs.iter().all(|o| o.state == OutputState::Done));
 }
 
+/// An item with no result of its own falls back to User Stopped: no output may stay active.
+#[test]
+fn an_item_stopped_by_undo_has_no_output_still_active() {
+    use effectcraft_project::render_queue::{OutputOutcome, OutputState};
+    let mut s = demo();
+    add_out(&mut s, "active_outputs");
+    let outcome = |state| OutputOutcome {
+        module: 1,
+        segment: 1,
+        path: "out.mp4".into(),
+        first_frame: None,
+        frames_total: 2,
+        frames_done: 1,
+        state,
+        seconds: 0.0,
+        file: None,
+        bytes: None,
+    };
+    let item = &mut Arc::make_mut(&mut s.project).render_queue[0];
+    item.status = RenderStatus::Rendering;
+    item.last_outputs = [OutputState::Done, OutputState::Rendering, OutputState::Paused, OutputState::NotRun].map(outcome).to_vec();
+    add_solid(&mut s);
+    assert!(s.undo());
+    let item = &s.project.render_queue[0];
+    assert_eq!(item.status, RenderStatus::UserStopped);
+    let states: Vec<_> = item.last_outputs.iter().map(|o| o.state.clone()).collect();
+    assert_eq!(states, [OutputState::Done, OutputState::UserStopped, OutputState::UserStopped, OutputState::NotRun]);
+}
+
+/// The state shows the first render running; a later render had another output.
+#[test]
+fn a_state_from_a_running_render_takes_the_result_of_that_render_not_a_later_one() {
+    let (mut s, tx) = stepped(2);
+    let a = add_out(&mut s, "own_first");
+    render_one_frame(&mut s, &tx);
+    add_solid(&mut s);
+    end_render(&mut s, &tx, 1);
+    let first = s.project.render_queue[0].clone();
+    s.execute("renderQueue.setOutput", json!({"item": a, "path": crate::tests::stubs::tmp_out("rq/own_second.mp4")})).unwrap();
+    feed(&tx, 2);
+    s.execute("renderQueue.render", json!({})).unwrap();
+    for _ in 0..2 {
+        assert!(s.undo());
+    }
+    let item = &s.project.render_queue[0];
+    assert_eq!(queue_state(&s), [DONE]);
+    assert_eq!(item.output, first.output);
+    assert_eq!(item.last_output, first.last_output);
+    assert_eq!(item.last_outputs, first.last_outputs);
+}
+
+/// A render of one item whose worker has ended, with nothing taken in by the session yet.
+fn ended_render(name: &str) -> (Session, u64) {
+    let (mut s, tx) = stepped(1);
+    let a = add_out(&mut s, name);
+    s.execute("renderQueue.render", json!({"wait": false})).unwrap();
+    feed(&tx, 1);
+    while !s.render_job.as_ref().unwrap().is_finished() {
+        std::thread::yield_now();
+    }
+    (s, a)
+}
+
+/// A command that names its item can change it after the worker ended and before the session has
+/// taken the result: the change comes after the render, so it stays.
+#[test]
+fn an_item_queued_again_before_the_result_was_taken_stays_queued() {
+    for (command, extra) in
+        [("renderQueue.setRender", json!({"render": true})), ("render.addOutputModule", json!({"format": "gif"})), ("engine.batch", json!({}))]
+    {
+        let (mut s, a) = ended_render(&format!("late_poll_{command}"));
+        let mut params = extra;
+        if command == "engine.batch" {
+            params = json!({"steps": [{"command": "renderQueue.setRender", "params": {"item": a, "render": true}}]});
+        } else {
+            params["item"] = json!(a);
+        }
+        s.execute(command, params).unwrap();
+        add_solid(&mut s);
+        s.poll_render();
+        assert_eq!(queue_state(&s), [QUEUED], "{command}");
+        assert!(s.undo());
+        assert_eq!(queue_state(&s), [QUEUED], "{command}");
+    }
+}
+
+/// A batch can roll back, and a script that waits for its render applies the result itself.
+#[test]
+fn a_queue_command_leaves_the_result_alone_in_a_batch_and_under_a_waiting_script() {
+    let (mut s, a) = ended_render("not_taken");
+    s.history.batch_depth = 1;
+    s.execute("renderQueue.setLog", json!({"item": a, "log": "plusSettings"})).unwrap();
+    assert!(s.render_job.is_some(), "in a batch");
+    s.history.batch_depth = 0;
+    s.script_ui.render_host = Some(1);
+    s.execute("renderQueue.list", json!({})).unwrap();
+    assert!(s.render_job.is_some(), "under a script's render");
+    s.script_ui.render_host = None;
+    s.execute("renderQueue.setLog", json!({"item": a, "log": "errorsOnly"})).unwrap();
+    assert!(s.render_job.is_none());
+}
+
+/// The same setup rendered twice: the later result is the one that stands.
+#[test]
+fn a_state_from_a_running_render_takes_the_later_result_of_the_same_setup() {
+    let (mut s, tx) = stepped(2);
+    let a = add_out(&mut s, "same_setup");
+    render_one_frame(&mut s, &tx);
+    add_solid(&mut s);
+    s.execute("renderQueue.stop", json!({})).unwrap();
+    end_render(&mut s, &tx, 1);
+    assert!(matches!(queue_state(&s)[..], [(RenderStatus::UserStopped, true)]));
+    s.execute("renderQueue.setRender", json!({"item": a, "render": true})).unwrap();
+    feed(&tx, 2);
+    s.execute("renderQueue.render", json!({})).unwrap();
+    assert!(s.undo());
+    assert!(s.undo());
+    assert_eq!(queue_state(&s), [DONE]);
+}
+
 #[test]
 fn undo_after_a_render_does_not_leave_its_item_rendering() {
     let (mut s, tx) = stepped(2);
@@ -896,18 +1016,13 @@ fn an_item_no_render_holds_does_not_come_back_as_rendering() {
     let (mut s, tx) = stepped(2);
     let a = add_out(&mut s, "no_result_a");
     render_one_frame(&mut s, &tx);
+    // A command that names its item runs during a render too: this output is never rendered.
+    s.execute("renderQueue.setOutput", json!({"item": a, "path": crate::tests::stubs::tmp_out("rq/no_result_b.mp4")})).unwrap();
     add_solid(&mut s);
     end_render(&mut s, &tx, 1);
-    s.execute("renderQueue.remove", json!({"item": a})).unwrap();
-    s.execute("comp.new", json!({"name": "Other"})).unwrap();
-    add_out(&mut s, "no_result_b");
-    Arc::make_mut(&mut s.project).render_queue[0].id = a;
-    feed(&tx, 2);
-    s.execute("renderQueue.render", json!({})).unwrap();
-    for _ in 0..4 {
-        assert!(s.undo());
-    }
+    assert!(s.undo());
     assert_eq!(queue_state(&s), [(RenderStatus::UserStopped, true)]);
+    assert!(s.project.render_queue[0].output.output.ends_with("no_result_b.mp4"));
 }
 
 /// An exporter whose every render fails.
