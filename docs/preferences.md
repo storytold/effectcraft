@@ -108,10 +108,12 @@ Commands (CLI, MCP, control channel):
 - `audio.outputRight`: Right (Audio Output Mapping)
 - `memory.renderThreads`: Render Threads (0 = All): the most threads that render the frames of a
   Render Queue job (also in the Render Queue panel). `0`, or a number at or above the threads the
-  machine has, means no limit. The limit is a maximum: H.264, HEVC, AV1, ProRes, uncompressed and
-  WebM movies already render most batches on half the threads (rounded up) while the other half
-  encodes, so a higher limit changes little there. A change while rendering applies from the next
-  batch of frames (at most 16 frames). The limit does not change how a compositor draws a frame,
+  machine has, means no limit. The limit is a maximum: H.264, ProRes and uncompressed movies, and
+  HEVC and AV1 MP4 movies with a target bitrate, already render most batches on half the threads
+  (rounded up) while the other half encodes, so a higher limit changes little there. WebM movies,
+  and some constant-quality HEVC and AV1 movies, render on every thread, so there any limit below
+  All takes effect. A change while rendering applies from the next batch of frames (at most 16
+  frames). The limit does not change how a compositor draws a frame,
   but a GPU project that measures which compositor is faster measures under the limit. It limits
   threads, not an exact share of the processor. What runs as part of rendering a frame is limited
   with it: encoding image sequences, reducing animated GIF frames to their palette, and converting
