@@ -124,9 +124,8 @@ fn wave_shape(kind: u32, t: f64, seed: u32) -> f64 {
         // Uncircle: the concave gaps between half circles, meeting in cusps.
         6 => (1.0 - half((ph * 2.0).fract())).copysign(0.5 - ph),
         // Noise: 360 random levels per wave. Smooth Noise: 32 smaller ones with easing between them,
-        // as strong as After Effects 2027's. Both repeat with every wave. The nudge puts a pixel that
-        // lies on a boundary in the same level in every wave, and in the GPU's f32.
-        7 => noise((ph * 360.0 + 1e-3).floor() % 360.0, 0x5eed),
+        // as strong as After Effects 2027's. Both repeat with every wave.
+        7 => noise(f64::from(noise_level(ph as f32, 0.0)), 0x5eed),
         8 => {
             let u = ph * 32.0;
             let (i, f) = (u.floor(), u - u.floor());
@@ -170,6 +169,14 @@ fn wave_pin(pin: u32, x: f64, y: f64, rect: (f64, f64, f64, f64)) -> f64 {
     }
 }
 
+/// Wave Warp's Noise level (0..360) at the phase `col + row` in cycles. In f32 and with one rounding a
+/// step, as the GPU kernel does it, so both pick the same level next to a boundary; the 1024ths put a
+/// pixel that lies on a boundary in the same level in every wave.
+fn noise_level(col: f32, row: f32) -> f32 {
+    let cf = col + row;
+    ((cf - cf.floor()) * 368640.0).round_ties_even().div_euclid(1024.0) % 360.0
+}
+
 fn wave_warp(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let h = ctx.params.f("height") * b.scale;
     let w = (ctx.params.f("width") * b.scale).max(1.0);
@@ -190,8 +197,15 @@ fn wave_warp(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b.img = remap_hq(&b.img, false, ctx.params.e("antialiasing") == 1, |x, y| {
         // Waves travel along `dir` from the layer's corner; displacement is perpendicular to it. As
         // in After Effects 2027, Wave Width is half a wave: from one zero to the next.
-        let along = (x - x0) * dx + (y - y0) * dy;
-        let disp = wave_shape(kind, (along / (2.0 * w) + phase) * std::f64::consts::TAU, seed) * h * wave_pin(pin, x, y, rect);
+        let (across, down) = ((x - x0) * dx, (y - y0) * dy);
+        let shape = if kind == 7 {
+            let part = |v: f64| v.rem_euclid(1.0) as f32;
+            let level = noise_level(part(across / (2.0 * w)), part(down / (2.0 * w) + phase));
+            wave_shape(kind, (f64::from(level) + 0.5) / 360.0 * std::f64::consts::TAU, seed)
+        } else {
+            wave_shape(kind, ((across + down) / (2.0 * w) + phase) * std::f64::consts::TAU, seed)
+        };
+        let disp = shape * h * wave_pin(pin, x, y, rect);
         (x + dy * disp, y - dx * disp)
     });
     b

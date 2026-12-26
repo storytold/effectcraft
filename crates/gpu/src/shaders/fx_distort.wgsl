@@ -112,7 +112,8 @@ fn dst_wave_shape(kind: u32, cf: f32, seed: u32) -> f32 {
             return select(-1.0, 1.0, ph <= 0.5) * (1.0 - dst_half_circle(fract(ph * 2.0)));
         }
         case 7u: {
-            return dst_wave_noise(floor(ph * 360.0 + 1e-3) % 360.0, 0x5eedu, seed);
+            // distort::noise_level: one rounding a step, so the CPU picks the same level.
+            return dst_wave_noise(floor(round(ph * 368640.0) / 1024.0) % 360.0, 0x5eedu, seed);
         }
         case 8u: {
             let u = ph * 32.0;
