@@ -14,6 +14,8 @@ struct Scrub {
     angle_rects: Option<(Rect, Rect)>,
     modifiers: Modifiers,
     injected: bool,
+    /// A viewer drag: the value follows the pointer's travel.
+    object: bool,
 }
 
 impl Scrub {
@@ -31,6 +33,7 @@ impl Scrub {
             angle_rects: None,
             modifiers: Modifiers::NONE,
             injected: false,
+            object: false,
         }
     }
 
@@ -48,6 +51,10 @@ impl Scrub {
                 );
             } else if self.ordinary {
                 ui.interact(Rect::from_min_size(pos2(100.0, 100.0), vec2(60.0, 20.0)), Id::unique("ordinary"), egui::Sense::drag());
+            } else if self.object {
+                let resp = ui.interact(Rect::from_min_size(pos2(100.0, 100.0), vec2(60.0, 20.0)), Id::unique("object"), egui::Sense::drag());
+                track_viewer(&resp, PointerButton::Primary);
+                self.value += f64::from(resp.drag_delta().x);
             } else if self.angle {
                 let (rr, dr, value) = crate::panels::fx_widgets::angle_field(
                     ui,
@@ -262,6 +269,75 @@ fn monitor_rect_can_extend_beyond_the_app_and_have_a_negative_origin() {
     assert_eq!(s.value, value);
     s.move_to(target + vec2(10.0, 0.0));
     assert_eq!(s.value, value + 10.0);
+}
+
+/// The system can lose a warp (a tablet's or a remote mouse's next position undoes it): a drag left at the edge asks
+/// again after a moment, and whichever warp lands, however late, is no movement.
+#[test]
+fn a_warp_that_got_lost_is_asked_for_again_without_a_jump() {
+    let mut s = Scrub::new();
+    s.object = true;
+    s.begin();
+    let edge = pos2(799.0, 108.0);
+    s.move_to(edge);
+    let (target, value) = (s.warps[0], s.value);
+    for _ in 0..5 {
+        s.move_to(edge);
+    }
+    assert_eq!(s.warps.len(), 1, "a warp gets a moment to land");
+    for _ in 0..15 {
+        s.move_to(edge);
+    }
+    assert_eq!(s.warps, [target, target], "the pointer still stands at the edge: once more");
+    assert_eq!(s.value, value, "asking again moves nothing");
+    s.move_to(target);
+    assert_eq!(s.value, value, "nor does the warp that lands");
+    s.move_to(target + vec2(25.0, 0.0));
+    assert_eq!(s.value, value + 25.0, "and the drag goes on from there");
+}
+
+/// A hand that left the edge by itself before the warp landed gets no second warp from the middle of the screen.
+#[test]
+fn a_lost_warp_is_not_asked_for_again_away_from_the_edge() {
+    let mut s = Scrub::new();
+    s.object = true;
+    s.begin();
+    s.move_to(pos2(799.0, 108.0));
+    let value = s.value;
+    for _ in 0..40 {
+        s.move_to(pos2(700.0, 108.0));
+    }
+    assert_eq!(s.warps.len(), 1);
+    assert_eq!(s.value, value - 99.0);
+}
+
+/// A hand that rests after a warp sends no position at all (macOS sends none for the warp), so the
+/// last one still stands at the edge: that is no lost warp, and it is not asked for again.
+#[test]
+fn a_resting_hand_after_a_warp_is_not_warped_again() {
+    let mut s = Scrub::new();
+    s.object = true;
+    s.begin();
+    s.move_to(pos2(799.0, 108.0));
+    for _ in 0..40 {
+        s.frame(vec![], true);
+    }
+    assert_eq!(s.warps.len(), 1);
+}
+
+/// A screen of scale 2 with a scale 1 screen to its right, as macOS reports them: each in its own
+/// pixels. A drag in a window on either one is bounded by that screen. Compared as reported, the
+/// first screen's rectangle reaches far over its neighbour and takes its drags.
+#[test]
+fn a_drag_is_bounded_by_the_screen_it_is_on_when_the_scales_differ() {
+    let sharp = Screen { position: [0.0, 0.0], size: [3024.0, 1964.0], scale: 2.0 };
+    let plain = Screen { position: [1512.0, 0.0], size: [1920.0, 1080.0], scale: 1.0 };
+    let press = pos2(50.0, 50.0);
+    let on_plain = screen_bounds(&[sharp, plain], None, [1600.0, 100.0], 1.0, press, 1.0).unwrap();
+    assert_eq!(on_plain.translate(vec2(1600.0, 100.0)), Rect::from_min_size(pos2(1512.0, 0.0), vec2(1920.0, 1080.0)));
+    // A window at (100, 100) points on the first screen: its own pixels are twice that.
+    let on_sharp = screen_bounds(&[plain, sharp], None, [200.0, 200.0], 2.0, press, 2.0).unwrap();
+    assert_eq!(on_sharp.translate(vec2(100.0, 100.0)), Rect::from_min_size(Pos2::ZERO, vec2(1512.0, 982.0)));
 }
 
 #[test]
