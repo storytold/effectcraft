@@ -103,7 +103,7 @@ open comp tabs (`activeComp`, `openComps`), and each comp's 3D views with the vi
 so older files (and ids that no longer name a comp) open on the first comp and older versions
 ignore them. The settings folder also remembers the 3D views and view layout of each project file
 as they change (`view-setups.json`, no Save needed); opening the file it was remembered with puts
-that setup over the file's own.
+that setup over the file's own (a comp the setup does not know keeps the file's views).
 
 `schema` changes when a saved value changes meaning; a project from an older schema is converted
 when it is opened (`effectcraft_engine::upgrade_effects`, which also refreshes effect instances

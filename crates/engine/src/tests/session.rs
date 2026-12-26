@@ -1503,6 +1503,59 @@ fn going_back_to_one_view_is_remembered_too() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A setup says nothing about a comp that was not in the project when it was remembered: that
+/// comp keeps the views the file records. So for a comp deleted and brought back by File ▸ Revert
+/// or by closing without a Save, and for one another program adds to the file.
+#[test]
+fn a_comp_the_remembered_setup_does_not_know_keeps_the_files_views() {
+    use effectcraft_render::three_d::View3D;
+    let (dir, path) = view_setup_project("view-unknown");
+    let store = std::sync::Arc::new(crate::config::MemoryConfig::default());
+    let mut s = remembering_session(&store);
+    let cid = s.active_comp_id().unwrap();
+    s.execute("view.setPaneView", json!({"pane": 1, "view": "left"})).unwrap();
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    let left = |s: &Session, id| s.state.views3d.get(&id).map(|v| v.pane(0));
+    assert_eq!(left(&s, cid), Some(View3D::Left));
+
+    s.execute("project.delete", json!({"items": [cid.0]})).unwrap();
+    s.execute("file.revert", json!({})).unwrap();
+    assert_eq!(left(&s, cid), Some(View3D::Left), "back by Revert");
+    s.execute("project.delete", json!({"items": [cid.0]})).unwrap();
+    s.execute("file.closeProject", json!({})).unwrap();
+    assert_eq!(left(&reopened(&store, &path), cid), Some(View3D::Left), "back by reopening");
+
+    s.execute("file.open", json!({"path": path})).unwrap();
+    let mut other = Session::default();
+    other.execute("file.open", json!({"path": path})).unwrap();
+    other.execute("comp.new", json!({"name": "Added", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let added = other.active_comp_id().unwrap();
+    other.execute("view.setPaneView", json!({"pane": 1, "view": "left"})).unwrap();
+    other.execute("file.save", json!({})).unwrap();
+    s.execute("file.revert", json!({})).unwrap();
+    assert_eq!(left(&s, added), Some(View3D::Left), "added by another program");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Views that can't be stored (a view camera holding a number JSON can't write) are not taken for
+/// default views: the file's own stay.
+#[test]
+fn views_that_cannot_be_stored_leave_the_files_own() {
+    use effectcraft_render::three_d::{View3D, default_view_cam};
+    let (dir, path) = view_setup_project("view-unstorable");
+    let store = std::sync::Arc::new(crate::config::MemoryConfig::default());
+    let mut s = remembering_session(&store);
+    let cid = s.active_comp_id().unwrap();
+    s.execute("view.setPaneView", json!({"pane": 1, "view": "left"})).unwrap();
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    let mut cam = default_view_cam(View3D::Custom1, 640.0, 360.0);
+    cam.zoom = f64::NAN;
+    s.state.views3d.get_mut(&cid).unwrap().cams.insert(View3D::Custom1, cam);
+    s.sync_view_setup(1.0, true);
+    assert_eq!(reopened(&store, &path).state.views3d.get(&cid).map(|v| v.pane(0)), Some(View3D::Left));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A change made just before another project replaces this one is not lost.
 #[test]
 fn closing_a_project_remembers_its_latest_views() {

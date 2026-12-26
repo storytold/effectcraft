@@ -5,6 +5,7 @@
 //! file the setup was remembered with. The project file records the same setup when it is saved,
 //! for a copy opened elsewhere ([`effectcraft_project::SavedView`]).
 
+use effectcraft_render::three_d::Views3D;
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -13,8 +14,8 @@ use crate::Session;
 const FILE: &str = "view-setups.json";
 /// The projects remembered, the most recently opened or changed first.
 const MAX_PROJECTS: usize = 200;
-/// The largest store (bytes): projects are dropped, the oldest first, to stay within it. A bigger
-/// one is not read, and not written over.
+/// The largest store (bytes): projects that don't fit are dropped, looking from the newest, to
+/// stay within it. A bigger one is not read, and not written over.
 const MAX_BYTES: usize = 4 << 20;
 /// Seconds between looks at whether the setup changed.
 const EVERY: f64 = 1.0;
@@ -34,7 +35,7 @@ fn read_store(s: &Session) -> std::io::Result<Vec<Value>> {
     Ok(serde_json::from_str::<Value>(&text).ok().and_then(|v| v.get("projects").and_then(Value::as_array).cloned()).unwrap_or_default())
 }
 
-/// Drop entries, the oldest (last) ones first, until the store is within [`MAX_BYTES`].
+/// Keep the entries that still fit within [`MAX_BYTES`], looking from the newest (first) one.
 fn trim_to_size(projects: &mut Vec<Value>) {
     let mut room = MAX_BYTES - r#"{"projects":[]}"#.len();
     projects.retain(|e| {
@@ -54,10 +55,18 @@ fn file_stamp(s: &Session) -> Option<String> {
 }
 
 impl Session {
-    /// The setup of the project now open: `{"viewLayout", "views3d"}`.
+    /// The setup of the project now open: `{"viewLayout", "views3d", "comps"}`. `comps` are the
+    /// comps it speaks for: those in `views3d` and those at the default views.
     fn view_setup(&self) -> Value {
         let v = self.saved_view();
-        json!({"viewLayout": v.view_layout, "views3d": v.views3d})
+        let comps: Vec<u64> = self
+            .project
+            .comps()
+            .map(|(id, _)| *id)
+            .filter(|id| v.views3d.contains_key(id) || self.state.views3d.get(id).is_none_or(|views| *views == Views3D::default()))
+            .map(|id| id.0)
+            .collect();
+        json!({"viewLayout": v.view_layout, "views3d": v.views3d, "comps": comps})
     }
 
     /// Write the viewing setup of the open project to the settings folder when it changed. Call
@@ -121,10 +130,12 @@ impl Session {
             return;
         }
         let Some(setup) = entry.get("setup") else { return };
-        // The entry is the whole setup: it leaves out one view, and comps at the default views,
-        // so what the file records for those has to go.
+        // The entry leaves out one view, and comps at the default views, so what the file records
+        // for those has to go. A comp it does not speak for (not in the project then, such as one
+        // deleted and not saved, or added by another program since) keeps the file's views.
         self.state.view_layout = 1;
-        self.state.views3d.clear();
+        let known: std::collections::HashSet<u64> = setup.get("comps").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
+        self.state.views3d.retain(|id, _| !known.contains(&id.0));
         // This is the settings folder's memory, not the project file: logged, not listed with
         // what the file needed.
         for line in self.restore_view(&effectcraft_project::saved_view(&setup.to_string())) {
