@@ -363,6 +363,8 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
         "view.fullScreen" => {
             let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
+            // This choice replaces a full screen Maximize may still be about to ask for.
+            app.maximize_app = Default::default();
             json!(!full)
         }
         "window.panel" => {

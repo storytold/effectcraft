@@ -305,6 +305,12 @@ fn maximizing_goes_full_screen_where_the_window_manager_ignores_it() {
         pass(&mut app, &ctx, 60.2, Some(tile), true, false);
         pass(&mut app, &ctx, 60.3, Some(tile), false, false);
         assert_eq!(pass(&mut app, &ctx, 69.0, Some(tile), false, false), []);
+        // Nor when the command enters and leaves it between two passes, which no pass sees.
+        pass(&mut app, &ctx, 80.0, Some(tile), false, true);
+        pass(&mut app, &ctx, 80.1, Some(tile), false, false);
+        invoke(&mut app, &ctx, "view.fullScreen", json!({})).unwrap();
+        pass(&mut app, &ctx, 80.2, Some(tile), false, false);
+        assert_eq!(pass(&mut app, &ctx, 89.0, Some(tile), false, false), []);
     }
     let (mut app, ctx) = start(Some(false));
     pass(&mut app, &ctx, 1.0, Some(false), false, true);
