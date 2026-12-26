@@ -12,6 +12,7 @@ var __itemCache = Object.create(null), __layerCache = Object.create(null);
 function __clearIdentityCache() {
   __itemCache = Object.create(null);
   __layerCache = Object.create(null);
+  __compTime = {};
 }
 function __call(id, p) {
   var r = __exec(id, JSON.stringify(p || {}));
@@ -1728,7 +1729,9 @@ CompItem.prototype.constructor = CompItem;
   // frame until they pass it); the viewer stops at the last frame, so a script reads back what it set.
   def("time", function () {
     var t = this.__info().time, w = __compTime[this.__id];
-    return w && w.got === t ? w.want : t;
+    if (w && w.got === t) return w.want;
+    delete __compTime[this.__id];
+    return t;
   }, function (v) {
     v = __num(v, "time");
     if (!(v >= 0 && v <= 10800)) throw __err("Unable to set \"time\". Value " + v + " out of range 0 to 10800.");
@@ -2166,10 +2169,11 @@ Project.prototype = {
   autoFixExpressions: function (oldText, newText) {
     var from = String(oldText), to = String(newText);
     if (!from) return;
+    var quoted = function (q) { return q + to.split("\\").join("\\\\").split(q).join("\\" + q) + q; };
     __get("expressionsWith", { texts: ['"' + from + '"', "'" + from + "'"] }).forEach(function (e) {
       var p = __propOf(__layer(e.comp, e.layer), __get("node", e));
       // Only the whole quoted name changes, and the new text stays even when something else still fails.
-      if (p.expressionError) p.expression = p.expression.split('"' + from + '"').join('"' + to + '"').split("'" + from + "'").join("'" + to + "'");
+      if (p.expressionError) p.expression = p.expression.split('"' + from + '"').join(quoted('"')).split("'" + from + "'").join(quoted("'"));
     });
   },
   showWindow: function () {},

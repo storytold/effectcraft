@@ -555,4 +555,14 @@ fn menu_ids_viewers_time_and_output_files() {
         "t.jsx",
     );
     assert_eq!(o.result, json!("9.96|10.04|12|err|2"), "{:?}", o.error);
+    // What a script asked for is forgotten once the time moves on, and with the project.
+    let o = run_code(
+        &mut s,
+        "var c = app.project.items.addComp('U', 10, 10, 1, 1, 25), r = []; c.time = 2; app.run('time.set', {comp: c.id, time: 0}); r.push(c.time); \
+         app.run('time.set', {comp: c.id, time: 0.96}); r.push(c.time); app.newProject(); \
+         c = app.project.items.addComp('A', 10, 10, 1, 1, 25); var id = c.id; c.time = 0.001; app.newProject(); \
+         c = app.project.items.addComp('B', 10, 10, 1, 1, 25); r.push(c.id === id, c.time); r.join('|')",
+        "t.jsx",
+    );
+    assert_eq!(o.result, json!("0|0.96|true|0"), "{:?}", o.error);
 }

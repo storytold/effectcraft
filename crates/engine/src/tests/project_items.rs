@@ -446,4 +446,7 @@ fn an_empty_layer_name_is_its_items_name() {
     s.execute("layer.rename", json!({"layer": l, "name": "Mine"})).unwrap();
     s.execute("layer.rename", json!({"layer": l, "name": ""})).unwrap();
     assert_eq!(s.active_comp().unwrap().layer(LayerId(l)).unwrap().name, "Red");
+    // A space is a name of its own.
+    s.execute("layer.rename", json!({"layer": l, "name": " "})).unwrap();
+    assert_eq!(s.active_comp().unwrap().layer(LayerId(l)).unwrap().name, " ");
 }

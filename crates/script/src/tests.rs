@@ -2658,6 +2658,20 @@ fn auto_fix_expressions_changes_only_failing_formulas() {
             "thisComp.layer('The Old').index"
         ])
     );
+    // A quote or backslash in the new name is written so that the formula still finds the layer.
+    let out = ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("Q", 320, 240, 1, 5, 30), t = [], name = "a\\b\"c'd";
+        for (var i = 0; i < 2; i++) t.push(c.layers.addText("t" + i));
+        c.layers.addText("n").name = name;
+        t[0].transform.opacity.expression = 'thisComp.layer("Old").index';
+        t[1].transform.opacity.expression = "thisComp.layer('Old').index";
+        app.project.autoFixExpressions("Old", name);
+        t.map(function (l) { return l.transform.opacity.expressionError + l.transform.opacity.value; });
+        "#,
+    );
+    assert_eq!(out.result, json!(["1", "1"]));
 }
 
 #[test]
