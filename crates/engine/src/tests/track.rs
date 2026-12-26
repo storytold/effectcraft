@@ -402,3 +402,32 @@ fn expression_errors_evaluate_footage_sampling_expressions_with_the_footage_sour
     let (s, cid, _) = sampling_clip();
     assert_eq!(s.expression_errors(cid), Vec::<serde_json::Value>::new());
 }
+
+/// The target of the first tracker on `layer`.
+fn tracker_target(s: &Session, layer: u64) -> Option<LayerId> {
+    s.active_comp().unwrap().layer(LayerId(layer)).unwrap().trackers().next().unwrap().1.target
+}
+
+/// A tracker copied with its target layer targets the copy; copied alone it keeps its target.
+/// Un-precompose brings both back, the tracker targeting the expanded layer.
+#[test]
+fn copied_trackers_target_the_copy_of_their_target() {
+    let (mut s, clip, solid) = setup(patch_frames(translate_pose));
+    s.execute("track.motion", json!({})).unwrap();
+    assert_eq!(tracker_target(&s, clip.0), Some(solid));
+    let alone = s.execute("edit.duplicate", json!({"layers": [clip.0]})).unwrap()[0].as_u64().unwrap();
+    assert_eq!(tracker_target(&s, alone), Some(solid), "its target was not copied");
+    s.execute("edit.undo", json!({})).unwrap();
+    let r = s.execute("edit.duplicate", json!({"layers": [clip.0, solid.0]})).unwrap();
+    let (clip2, solid2) = (r[0].as_u64().unwrap(), r[1].as_u64().unwrap());
+    assert_eq!(tracker_target(&s, clip2), Some(LayerId(solid2)));
+    assert_eq!(tracker_target(&s, clip.0), Some(solid), "the original is unchanged");
+    s.execute("edit.undo", json!({})).unwrap();
+
+    let pre = s.execute("layer.precompose", json!({"layers": [clip.0, solid.0], "name": "Inner"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.unprecompose", json!({"layers": [pre]})).unwrap();
+    let comp = s.active_comp().unwrap();
+    let back = comp.layers.iter().find(|l| l.trackers().next().is_some()).unwrap().id;
+    let other = comp.layers.iter().find(|l| l.id != back).unwrap().id;
+    assert_eq!(tracker_target(&s, back.0), Some(other), "the tracker targets the expanded layer");
+}

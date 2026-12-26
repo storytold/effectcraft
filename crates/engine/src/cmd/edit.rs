@@ -127,7 +127,8 @@ fn deselect_all(s: &mut Session, _: &Value) -> Result<Value> {
 
 /// Copied layers keep their parent and track matte: the copy of that layer when it was copied
 /// too, else the layer itself when it is in `comp`, else none. Layer-valued properties (values
-/// and keyframes) read the copy of a layer copied with them and are otherwise left as they are.
+/// and keyframes) and tracker targets name the copy of a layer copied with them and are otherwise
+/// left as they are.
 /// `map`: (original, copy).
 fn relink_copies(comp: &mut Comp, map: &[(LayerId, LayerId)]) {
     let present: Vec<LayerId> = comp.layers.iter().map(|l| l.id).collect();
@@ -140,9 +141,12 @@ fn relink_copies(comp: &mut Comp, map: &[(LayerId, LayerId)]) {
     }
 }
 
-/// Rewrites every layer reference in `props`' layer-valued properties, values and keyframes
-/// alike, to `f` of it (`None` clears it).
+/// Rewrites every layer reference in `props` (layer-valued properties, values and keyframes
+/// alike, and tracker targets) to `f` of it (`None` clears it).
 pub(crate) fn map_layer_values(props: &mut PropGroup, f: &impl Fn(u64) -> Option<u64>) {
+    if let Some(t) = props.tracker_settings_mut() {
+        t.target = t.target.and_then(|id| f(id.0)).map(LayerId);
+    }
     for c in &mut props.children {
         match c {
             Node::Prop(p) => {
