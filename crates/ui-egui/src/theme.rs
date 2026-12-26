@@ -65,6 +65,9 @@ pub struct Tokens {
     /// Home tiles' icons), resting and hovered. The accent itself stays for fills, outlines and marks.
     pub accent_text: Color32,
     pub accent_text_hover: Color32,
+    /// Text in the danger colour (errors, Failed, Needs Output, a missing item). `danger` itself
+    /// stays for the fill behind white button labels.
+    pub danger_text: Color32,
     pub text: Color32,
     pub text_dim: Color32,
     pub text_faint: Color32,
@@ -160,6 +163,7 @@ impl Tokens {
             accent_hover: Color32::from_rgb(0x4a, 0xa0, 0xf5),
             accent_text: Color32::from_rgb(0x2d, 0x8c, 0xeb),
             accent_text_hover: Color32::from_rgb(0x4a, 0xa0, 0xf5),
+            danger_text: Color32::from_rgb(0xe0, 0x4a, 0x3c),
             text: Color32::from_rgb(0xc8, 0xc8, 0xc8),
             text_dim: Color32::from_rgb(0x9a, 0x9a, 0x9a),
             text_faint: Color32::from_rgb(0x8c, 0x8c, 0x8c),
@@ -260,6 +264,8 @@ impl Tokens {
                 expr_bg: Color32::from_rgb(0x11, 0x11, 0x11),
                 // Lighter than Dark's: names and values with an expression show on a selected row too.
                 expr_text: Color32::from_rgb(0xf0, 0x8f, 0x72),
+                // Lighter than Dark's, for the same reason (Failed and Needs Output).
+                danger_text: Color32::from_rgb(0xff, 0x87, 0x7a),
                 ..dark
             },
             ThemeKind::Light => Tokens {
@@ -937,10 +943,16 @@ mod tests {
         assert!(levels.windows(2).all(|w| w[0] != w[1]), "the three text levels differ");
         assert!(relative_luminance(t.app_bg) < relative_luminance(t.panel_bg), "panel gaps are darker than the panels");
         // Text drawn in the accent colour (links, Reset, Change Renderer…, hovered values), the
-        // scrubbable values and the timecodes are readable on the panel, on both row greys and on a selected row (a
+        // scrubbable values, the timecodes and danger text are readable on the panel, on both row greys and on a selected row (a
         // selected layer's or item's row draws them too), resting and hovered; so are the three text
         // levels on a selected row. White text stays readable on the accent fill.
-        let colored = [("accent text", t.accent_text), ("hovered accent text", t.accent_text_hover), ("value text", t.hot_text), ("timecodes", t.timecode)];
+        let colored = [
+            ("accent text", t.accent_text),
+            ("hovered accent text", t.accent_text_hover),
+            ("value text", t.hot_text),
+            ("timecodes", t.timecode),
+            ("danger text", t.danger_text),
+        ];
         for (name, fg) in colored {
             for bg in [t.panel_bg, t.row, t.row_alt, t.row_selected] {
                 assert!(contrast_ratio(fg, bg) >= 4.5, "{name} {fg:?} on {bg:?}");

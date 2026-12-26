@@ -176,7 +176,7 @@ pub fn media_browser(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let entries = match entries.as_ref() {
         Ok(e) => e,
         Err(e) => {
-            p.text(list.center(), Align2::CENTER_CENTER, e, Tokens::ui(12.0), t.danger);
+            p.text(list.center(), Align2::CENTER_CENTER, e, Tokens::ui(12.0), t.danger_text);
             return;
         }
     };
@@ -391,7 +391,7 @@ pub fn progress(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             let col = match r.status.as_str() {
                 "done" => t.text,
                 "cancelled" => t.text_dim,
-                _ => t.danger,
+                _ => t.danger_text,
             };
             let msg = if r.message.is_empty() { format!("{} · {:.1} s", r.status, r.seconds) } else { format!("{} · {}", r.status, r.message) };
             p.text(pos2(x0, y + 8.0), Align2::LEFT_CENTER, &r.label, Tokens::ui(11.5), col);

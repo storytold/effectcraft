@@ -91,7 +91,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let start = log.len().saturating_sub(visible);
     for (i, l) in log[start..].iter().enumerate() {
         let color = match l.kind.as_str() {
-            "error" => t.danger,
+            "error" => t.danger_text,
             "input" => t.text_faint,
             "result" => t.accent_text,
             _ => t.text,

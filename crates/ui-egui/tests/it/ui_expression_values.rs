@@ -7,13 +7,16 @@
 //! text), and require every expected part to be there.
 
 use effectcraft_engine::Session;
+use effectcraft_engine::project::render_queue::RenderStatus;
 use effectcraft_engine::project::{LayerId, PropGroup};
 use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::dock::PanelKind;
 use effectcraft_ui_egui::theme::{ThemeKind, contrast_ratio};
+use egui::accesskit::Role;
 use egui::epaint::Shape;
 use egui::{Color32, Event, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
 use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 
 const TIMELINE: &str = "timeline.prop";
@@ -348,6 +351,129 @@ fn charcoal_selected_layer_timecodes_are_readable() {
             }
         }
     }
+}
+
+/// Charcoal: the Render Queue's "Needs Output" and "Failed" on a selected item's row have 4.5:1
+/// contrast on that row's fill.
+#[test]
+fn charcoal_selected_render_queue_status_is_readable() {
+    let (mut h, _) = setup();
+    let comp = h.state().session.state.active_comp.unwrap().0;
+    h.state_mut().session.execute("renderQueue.add", json!({"comp": comp})).unwrap();
+    h.state_mut().show_panel(PanelKind::RenderQueue);
+    set_theme(&mut h, ThemeKind::Charcoal);
+    let selected = h.state().tokens.row_selected;
+    let row = rect_of(&h, "renderQueue.item.1.row");
+    click(&mut h, pos2(row.max.x - 4.0, row.center().y));
+    for (status, shown) in [(RenderStatus::NeedsOutput, "Needs Output"), (RenderStatus::Failed("disk full".into()), "Failed")] {
+        std::sync::Arc::make_mut(&mut h.state_mut().session.project).render_queue[0].status = status;
+        h.run_steps(3);
+        assert!(is_on_fill(&h, row.center(), selected), "{shown}: the row is selected");
+        let painted = texts(&h, row);
+        let (text, color) = painted.iter().find(|(s, _)| s.starts_with(shown)).unwrap_or_else(|| panic!("no {shown}: {painted:?}"));
+        let ratio = contrast_ratio(*color, selected);
+        assert!(ratio >= 4.5, "{text:?}: {color:?} is {ratio:.2}:1 on the selected row");
+    }
+}
+
+fn click(h: &mut Harness<'_, EffectcraftApp>, at: Pos2) {
+    hover(h, at);
+    for pressed in [true, false] {
+        h.input_mut().events.push(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.step();
+    }
+    h.run_steps(3);
+}
+
+fn press(h: &mut Harness<'_, EffectcraftApp>, key: egui::Key) {
+    for pressed in [true, false] {
+        h.input_mut().events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE });
+        h.step();
+    }
+    h.run_steps(3);
+}
+
+/// The colours of the outlines drawn on a row that has the selected fill (its keyboard focus ring).
+fn selected_row_outlines(h: &Harness<'_, EffectcraftApp>) -> Vec<Color32> {
+    fn walk<'a>(s: &'a Shape, out: &mut Vec<&'a egui::epaint::RectShape>) {
+        match s {
+            Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+            Shape::Rect(r) => out.push(r),
+            _ => {}
+        }
+    }
+    let mut rects = vec![];
+    for c in &h.output().shapes {
+        walk(&c.shape, &mut rects);
+    }
+    let selected = h.state().tokens.row_selected;
+    let rows: Vec<Rect> = rects.iter().filter(|r| r.fill == selected).map(|r| r.rect).collect();
+    rects
+        .iter()
+        .filter(|r| r.stroke.width > 0.0 && r.stroke.color.a() > 0)
+        .filter(|r| rows.iter().any(|f| (f.min - r.rect.min).length() <= 1.5 && (f.max - r.rect.max).length() <= 1.5))
+        .map(|r| r.stroke.color)
+        .collect()
+}
+
+/// Charcoal: the keyboard focus ring of a selected row has 3:1 contrast on that row's fill, in the
+/// Render Queue, the Project panel, Effects & Presets and the import dialog.
+#[test]
+fn charcoal_focus_ring_stands_out_on_a_selected_row() {
+    let (mut h, _) = setup();
+    let comp = h.state().session.state.active_comp.unwrap().0;
+    h.state_mut().session.execute("renderQueue.add", json!({"comp": comp})).unwrap();
+    set_theme(&mut h, ThemeKind::Charcoal);
+    let selected = h.state().tokens.row_selected;
+    let mut weak = vec![];
+    let mut check = |h: &Harness<'_, EffectcraftApp>, list: &str| {
+        let rings = selected_row_outlines(h);
+        assert!(!rings.is_empty(), "{list}: a selected row shows its focus ring");
+        for color in rings {
+            let ratio = contrast_ratio(color, selected);
+            if ratio < 3.0 {
+                weak.push(format!("{list}: {color:?} is {ratio:.2}:1 on the selected row"));
+            }
+        }
+    };
+
+    h.state_mut().show_panel(PanelKind::RenderQueue);
+    h.run_steps(3);
+    let item = h.query_all_by_role(Role::TreeItem).find(|n| n.accesskit_node().label().is_some_and(|l| l.starts_with("1. "))).unwrap();
+    item.focus();
+    h.run_steps(3);
+    check(&h, "Render Queue");
+
+    h.state_mut().show_panel(PanelKind::Project);
+    h.run_steps(3);
+    let project = h.state().session.project.clone();
+    let name = project.items.values().find(|i| i.id.0 == comp).unwrap().name.clone();
+    h.get_by_role_and_label(Role::TreeItem, &format!("{name}, Composition")).focus();
+    h.run_steps(3);
+    press(&mut h, egui::Key::ArrowDown);
+    press(&mut h, egui::Key::ArrowUp);
+    check(&h, "Project");
+
+    h.state_mut().show_panel(PanelKind::EffectsPresets);
+    h.run_steps(3);
+    let category = h.state().auto.elements.iter().find(|e| e.id.starts_with("effects.category.")).unwrap().label.clone();
+    h.get_by_role_and_label(Role::TreeItem, &category).focus();
+    h.run_steps(3);
+    press(&mut h, egui::Key::ArrowDown);
+    check(&h, "Effects & Presets");
+
+    let dir = std::env::temp_dir().join(format!("effectcraft-charcoal-ring-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("folder")).unwrap();
+    h.state_mut().hooks.import_browser = true;
+    h.state_mut().session.state.media_browser.folder = Some(dir.to_string_lossy().into_owned());
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "file.import", json!({})).unwrap();
+    h.run_steps(5);
+    press(&mut h, egui::Key::ArrowDown);
+    check(&h, "import dialog");
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    assert!(weak.is_empty(), "{}", weak.join("\n"));
 }
 
 /// Charcoal: text links are painted in the readable accent text colour, not the darker fill accent:

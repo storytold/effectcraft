@@ -414,7 +414,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 // The folder's entries.
                 column(ui, list_w, &mut |ui| {
                     if let Some(e) = &d.error {
-                        ui.colored_label(t.danger, e);
+                        ui.colored_label(t.danger_text, e);
                         return;
                     }
                     if d.rows.is_empty() {
@@ -592,7 +592,7 @@ fn rows(ui: &mut egui::Ui, d: &mut Draft, t: &Tokens, list_h: f32, acts: &mut Ve
                 p.rect_filled(rect, 2.0, t.hover);
             }
             if resp.has_focus() {
-                p.rect_stroke(rect, 2.0, Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+                p.rect_stroke(rect, 2.0, Stroke::new(1.0, t.focus), egui::StrokeKind::Inside);
             }
             let y = rect.center().y;
             let name_w = (size_x - 80.0 - rect.min.x).max(60.0);

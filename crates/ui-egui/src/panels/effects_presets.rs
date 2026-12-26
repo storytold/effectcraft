@@ -253,7 +253,7 @@ fn row_focus(app: &mut EffectcraftApp, ui: &egui::Ui, lp: &egui::Painter, resp: 
         app.ui.focused = crate::dock::PanelKind::EffectsPresets;
     }
     if resp.has_focus() {
-        lp.rect_stroke(r.shrink(0.5), 0.0, Stroke::new(1.0, app.tokens.accent), egui::StrokeKind::Inside);
+        lp.rect_stroke(r.shrink(0.5), 0.0, Stroke::new(1.0, app.tokens.focus), egui::StrokeKind::Inside);
     }
 }
 

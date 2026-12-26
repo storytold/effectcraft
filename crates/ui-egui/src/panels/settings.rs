@@ -684,7 +684,7 @@ fn models_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, acts: &mut
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
     }
     if let Some(e) = info["error"].as_str() {
-        ui.label(RichText::new(e).color(t.danger));
+        ui.label(RichText::new(e).color(t.danger_text));
     }
     if web {
         ui.label(RichText::new(tr("Trained models are available in the desktop app; the browser uses the classic engine.")).color(t.text_dim));
@@ -736,7 +736,7 @@ fn library_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, acts: &mu
     }
     if let Some(e) = info["error"].as_str() {
         let message = crate::i18n::catalog_unavailable_message(app, e).unwrap_or_else(|| tr(e).into());
-        ui.label(RichText::new(message).color(t.danger));
+        ui.label(RichText::new(message).color(t.danger_text));
     }
     if let Some(f) = info["folder"].as_str() {
         ui.label(RichText::new(tr_args("Plug-ins folder: {}", &[&f])).color(t.text_faint));

@@ -246,7 +246,7 @@ fn controls(app: &mut EffectcraftApp, ui: &mut egui::Ui, cid: ItemId, list: &[Eg
                             }
                         }
                         None => {
-                            ui.label(RichText::new(tr("(missing)")).color(t.danger));
+                            ui.label(RichText::new(tr("(missing)")).color(t.danger_text));
                         }
                     }
                     link_menu(app, ui, cid, c, group, actions);
