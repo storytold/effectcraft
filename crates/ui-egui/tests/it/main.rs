@@ -93,6 +93,7 @@ mod ui_quick_offset;
 mod ui_ram_preview;
 mod ui_render_queue;
 mod ui_render_queue_keyboard;
+mod ui_render_queue_pause;
 mod ui_render_queue_selection;
 mod ui_roto_objects;
 mod ui_roto_span_confidence;

@@ -1,10 +1,11 @@
 //! Render Queue panel, laid out like After Effects': a Current Render strip (progress bar,
-//! elapsed / estimated remaining, Stop and Render buttons), the queue list (twirl, Render
+//! elapsed / estimated remaining, Pause or Resume, Stop and Render buttons), the queue list (twirl, Render
 //! checkbox, label, #, Comp Name, Status, Started, Render Time) with expandable Render Settings,
 //! Output Module and Output To rows, and a status footer.
 //!
 //! Every control dispatches an engine `renderQueue.*` command (so agents can do the same) and
-//! registers an automation id: `renderQueue.render`, `renderQueue.stop`, `renderQueue.notify`,
+//! registers an automation id: `renderQueue.render`, `renderQueue.stop`, `renderQueue.pause` or
+//! `renderQueue.resume` (while rendering), `renderQueue.notify`,
 //! `renderQueue.item.<n>.{row,twirl,render,renderSettings,outputModule,outputTo,outputPath,log}`.
 //!
 //! Click selects an item, Shift-click the items from the last one clicked, Ctrl/⌘-click adds or
@@ -608,8 +609,8 @@ fn live_times(ctx: &egui::Context, pr: &effectcraft_engine::render_queue::JobSta
     (pr.item_elapsed + dt, pr.remaining.map(|r| (r - dt).max(0.0)))
 }
 
-/// The Current Render strip inside `top`: title, elapsed / remaining time, Render, Stop, Notify
-/// and the progress bar.
+/// The Current Render strip inside `top`: title, elapsed / remaining time, Render, Stop, Pause or
+/// Resume (while rendering), Notify and the progress bar.
 fn current_render_strip(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, top: Rect, rq: &RqView, actions: &mut Vec<Action>) {
     let t = app.tokens;
     let RqView { queue, progress, rendering, available } = *rq;
@@ -658,10 +659,21 @@ fn current_render_strip(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::P
         }
         app.auto.add("renderQueue.renderAnyway", anyway_b, "Render Anyway");
     }
+    // Pause sits left of Stop while a render runs here; Notify and the bar make room for it then.
+    // A render in a browser worker cannot be paused.
+    let pausable = rendering && app.session.render_job.as_ref().is_some_and(|job| job.remote.is_none());
+    let pause_b = Rect::from_min_size(pos2(stop_b.min.x - 8.0 - bw, render_b.min.y), vec2(bw, 26.0));
+    let room = if pausable { bw + 8.0 } else { 0.0 };
     // Notify (sound + notification when the queue finishes).
     let notify = app.session.project.render_prefs.notify;
-    let nb = Rect::from_min_size(pos2(render_b.min.x - 8.0 - 2.0 * bw - 8.0, render_b.min.y + 4.0), vec2(18.0, 18.0));
-    let right = if can_anyway { anyway_b.min.x } else { stop_b.min.x } - 4.0;
+    let nb = Rect::from_min_size(pos2(render_b.min.x - 8.0 - 2.0 * bw - 8.0 - room, render_b.min.y + 4.0), vec2(18.0, 18.0));
+    let right = if can_anyway {
+        anyway_b.min.x
+    } else if pausable {
+        pause_b.min.x
+    } else {
+        stop_b.min.x
+    } - 4.0;
     let label = widgets::label_painter(p, right).text(pos2(nb.max.x + 5.0, nb.center().y), Align2::LEFT_CENTER, tr("Notify"), Tokens::ui(11.5), t.text_dim);
     let notify_resp = widgets::checkbox_labelled_within(ui, nb, label, right, notify, &t, egui::Id::unique("rq-notify"));
     a11y::check_box(&notify_resp, tr("Notify"), notify, true);
@@ -675,6 +687,19 @@ fn current_render_strip(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::P
         }
         app.auto.add("renderQueue.stop", stop_b, "Stop");
     }
+    if pausable {
+        // One button whose word is the state: it asks for a pause, or takes the request back.
+        let asked = progress.is_some_and(|pr| pr.pause_requested);
+        let (id, label) = if asked { ("renderQueue.resume", tr("Resume")) } else { ("renderQueue.pause", tr("Pause")) };
+        // (Off while the render is stopping.)
+        let on = app.session.is_enabled(id);
+        let resp = ui.add_enabled_ui(on, |ui| widgets::text_button(ui, pause_b, label, false, &t, egui::Id::unique("rq-pause"))).inner;
+        a11y::button(&resp, label, on);
+        if resp.clicked() && on {
+            actions.push((id, json!({})));
+        }
+        app.auto.add(id, pause_b, label);
+    }
     // Progress bar.
     let bar = Rect::from_min_max(pos2(x0, render_b.min.y + 4.0), pos2(nb.min.x - 16.0, render_b.max.y - 4.0));
     p.rect_filled(bar, 3.0, t.field_bg);
@@ -684,7 +709,12 @@ fn current_render_strip(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::P
         let fill = Rect::from_min_size(bar.min, vec2(bar.width() * frac, bar.height()));
         p.rect_filled(fill, 3.0, t.accent);
     }
+    // A pause is asked for first (`pause_requested`) and holds at the worker's next checkpoint
+    // (`paused`): until then frames are still being rendered.
     let bar_text = match (&progress, &cur_name) {
+        (Some(pr), Some(n)) if rendering && pr.paused => tr_args("Paused “{}”   {} / {} frames", &[n, &pr.done, &pr.total]),
+        (Some(pr), None) if rendering && pr.paused => tr("Paused").to_string(),
+        (Some(pr), _) if rendering && pr.pause_requested => tr("Pausing: frames in progress finish first").to_string(),
         (Some(pr), Some(n)) if rendering => format!("Rendering “{n}”   {} / {} frames", pr.done, pr.total),
         _ => {
             let n = queue.iter().filter(|i| i.is_queued()).count();
@@ -697,9 +727,14 @@ fn current_render_strip(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::P
             }
         }
     };
-    p.text(pos2(bar.min.x + 8.0, bar.center().y), Align2::LEFT_CENTER, &bar_text, Tokens::ui(11.5), t.text);
+    p.with_clip_rect(bar).text(pos2(bar.min.x + 8.0, bar.center().y), Align2::LEFT_CENTER, &bar_text, Tokens::ui(11.5), t.text);
     app.auto.add("renderQueue.progress", bar, &format!("{:.0}%", frac * 100.0));
-    a11y::progress(&ui.interact(bar, egui::Id::unique("rq-progress"), Sense::hover()), &bar_text, frac);
+    let bar_resp = ui.interact(bar, egui::Id::unique("rq-progress"), Sense::hover());
+    a11y::progress(&bar_resp, &bar_text, frac);
+    // The pause takes hold after the button press: announce it. (Not the frame counts.)
+    if progress.is_some_and(|pr| rendering && (pr.pause_requested || pr.paused)) {
+        ui.ctx().accesskit_node_builder(bar_resp.id, |node| node.set_live(egui::accesskit::Live::Polite));
+    }
 }
 
 /// The footer: the message line and the totals.
@@ -709,7 +744,14 @@ fn footer(p: &egui::Painter, rect: Rect, rq: &RqView, t: &Tokens) {
     p.rect_filled(foot, 0.0, t.tl_ruler_bg);
     p.line_segment([foot.left_top(), foot.right_top()], Stroke::new(1.0, t.separator));
     let msg = match &progress {
-        Some(pr) if rendering => format!("Message: Rendering {} of {}", (pr.items_done + 1).min(pr.items_total), pr.items_total),
+        Some(pr) if rendering => {
+            let n = (pr.items_done + 1).min(pr.items_total);
+            if pr.paused {
+                tr_args("Message: Paused on item {} of {}", &[&n, &pr.items_total])
+            } else {
+                format!("Message: Rendering {n} of {}", pr.items_total)
+            }
+        }
         _ => {
             let done = queue.iter().filter(|i| i.status == RenderStatus::Done).count();
             format!("Message: {done} of {} done", queue.len())
@@ -990,10 +1032,13 @@ fn list_keys(
     (on_row, moved)
 }
 
-/// An item's Status cell: its state, or the percentage while it is the one rendering.
+/// An item's Status cell: its state, or the percentage while it is the one rendering or paused.
 fn status_text(it: &RenderQueueItem, progress: Option<&effectcraft_engine::render_queue::JobState>, rendering: bool) -> String {
     match progress.filter(|p| rendering && p.current == Some(it.id)) {
-        Some(pr) => format!("Rendering {:.0}%", if pr.total > 0 { pr.done as f64 * 100.0 / pr.total as f64 } else { 0.0 }),
+        Some(pr) => {
+            let pct = format!("{:.0}", if pr.total > 0 { pr.done as f64 * 100.0 / pr.total as f64 } else { 0.0 });
+            if pr.paused { tr_args("Paused {}%", &[&pct]) } else { format!("Rendering {pct}%") }
+        }
         None => it.status.label().to_string(),
     }
 }
@@ -1036,8 +1081,8 @@ fn open_forms(app: &mut EffectcraftApp, forms: Vec<(RenderQueueItem, String)>, p
     }
 }
 
-/// The Render Queue panel: the Current Render strip (elapsed and remaining time, Render/Stop and
-/// Notify, plus the progress bar), the column header, the queued items with their output template,
+/// The Render Queue panel: the Current Render strip (elapsed and remaining time, Render/Stop,
+/// Pause/Resume and Notify, plus the progress bar), the column header, the queued items with their output template,
 /// status and timings, and the footer totals. Comps dragged from the Project are queued on
 /// release. The open items and the selected item are kept in egui temp data; output-template forms
 /// open through a small form, and every change runs a `renderQueue.*` command.
