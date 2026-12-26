@@ -856,7 +856,8 @@ fn a_queue_command_leaves_the_result_alone_in_a_batch_and_under_a_waiting_script
     assert!(s.render_job.is_some(), "in a batch");
     s.history.batch_depth = 0;
     s.script_ui.render_host = Some(1);
-    s.execute("renderQueue.list", json!({})).unwrap();
+    // Stop is the one command a waiting script lets through that changes anything.
+    assert!(s.execute("renderQueue.stop", json!({})).is_err(), "nothing renders any more");
     assert!(s.render_job.is_some(), "under a script's render");
     s.script_ui.render_host = None;
     s.execute("renderQueue.setLog", json!({"item": a, "log": "errorsOnly"})).unwrap();
