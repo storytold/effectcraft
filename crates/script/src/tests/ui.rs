@@ -543,4 +543,10 @@ fn paint_strokes_sit_where_after_effects_shows_them() {
         "t.jsx",
     );
     assert_eq!(o.result, json!("true|true|err|0.5,1"), "{:?}", o.error);
+    // Both numbers are one undo step.
+    let d = "app.project.activeItem.layer('cel2').effect('ADBE Paint').property('ADBE Paint Group')(1).property('ADBE Paint Duration')";
+    let o = run_code(&mut s, &format!("{d}.setValue([0.25, 2]); {d}.value.join(',')"), "t.jsx");
+    assert_eq!(o.result, json!("0.25,2"), "{:?}", o.error);
+    assert!(s.undo());
+    assert_eq!(run_code(&mut s, &format!("{d}.value.join(',')"), "t.jsx").result, json!("0.5,1"));
 }

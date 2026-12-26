@@ -1016,8 +1016,13 @@ Property.prototype.property = function () { return null; };
     if (info.paintSpan) {
       if (!(v instanceof Array) || v.length !== 2) throw __err("value must be an array of 2 numbers");
       var r = this.__ref({}), from = __num(v[0]), to = from + __num(v[1]);
-      __call("prop.set", { comp: r.comp, layer: r.layer, prop: info.paintSpan[0], value: from });
-      __call("prop.set", { comp: r.comp, layer: r.layer, prop: info.paintSpan[1], value: to });
+      __undo("begin", "Set Duration");
+      try {
+        __call("prop.set", { comp: r.comp, layer: r.layer, prop: info.paintSpan[0], value: from });
+        __call("prop.set", { comp: r.comp, layer: r.layer, prop: info.paintSpan[1], value: to });
+      } finally {
+        __undo("end", "");
+      }
       return;
     }
     if (info.matchName === "ADBE FreePin3 PosPin Type") {
