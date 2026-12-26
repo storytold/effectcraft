@@ -1,5 +1,6 @@
 //! Paint and Puppet commands: undoable edits, options, rendering through the session.
 
+use effectcraft_project::LayerId;
 use effectcraft_render::RenderOpts;
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
@@ -424,6 +425,26 @@ fn puppet_pin_kinds_and_mesh_options() {
     s.execute("puppet.setPin", json!({"layer": id, "pin": "Puppet Pin 1", "kind": "position"})).unwrap();
     assert!(s.execute("puppet.setPin", turn).is_err());
     assert!(s.execute("puppet.setPin", json!({"layer": id, "pin": "Starch 1", "kind": "advanced"})).is_err());
+    // Kind and values are one step, and one undo. A value the new kind lacks changes nothing.
+    let pin = |s: &Session| {
+        let l = layer(s, id);
+        let fx = l.effects().unwrap().groups().next().unwrap();
+        effectcraft_effects::puppet::meshes(fx).flat_map(effectcraft_effects::puppet::pins).find(|p| p.name == "Puppet Pin 1").unwrap().clone()
+    };
+    let change = |kind: &str| json!({"layer": id, "pin": "Puppet Pin 1", "kind": kind, "rotation": 30});
+    s.execute("puppet.setPin", change("advanced")).unwrap();
+    let rotation = pin(&s).get("rotation").map(|r| (r.uid, r.value.as_f64())).unwrap();
+    assert_eq!(rotation.1, 30.0);
+    assert!(s.execute("puppet.setPin", change("position")).is_err());
+    assert_eq!(pin(&s).get("rotation").map(|r| (r.uid, r.value.as_f64())), Some(rotation));
+    s.undo();
+    assert!(pin(&s).get("rotation").is_none());
+    s.redo();
+    // The rows it drops are deselected, other rows stay selected.
+    let (lid, kept) = (LayerId(id), pin(&s).get("position").unwrap().uid);
+    s.state.selected_props = vec![(lid, rotation.0), (lid, kept)];
+    s.execute("puppet.setPin", json!({"layer": id, "pin": "Puppet Pin 1", "kind": "position"})).unwrap();
+    assert_eq!(s.state.selected_props, [(lid, kept)]);
     s.execute("puppet.mesh", json!({"layer": id, "density": 80, "expansion": 5})).unwrap();
     let l = layer(&s, id);
     let fx = l.effects().unwrap().groups().next().unwrap();

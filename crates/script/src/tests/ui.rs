@@ -535,4 +535,12 @@ fn paint_strokes_sit_where_after_effects_shows_them() {
         "t.jsx",
     );
     assert_eq!(o.result, json!("2|ADBE Paint Group|1|ADBE Paint Atom|ADBE Paint Properties|100|0|0.5,1|2|4"), "{:?}", o.error);
+    // EffectCraft's own ids still find a stroke's settings, and a wrong Duration changes nothing.
+    let o = run_code(
+        &mut s,
+        "var st = app.project.activeItem.layer('cel2').effect('ADBE Paint').property('ADBE Paint Group')(1), d = st.property('ADBE Paint Duration'), r = [st.property('transform'), st.property('stroke_options')].map(function (p) { return p !== null; }); \
+         try { d.setValue([0.2, 'bad']); r.push('set'); } catch (e) { r.push('err'); } r.push(d.value.join(',')); r.join('|')",
+        "t.jsx",
+    );
+    assert_eq!(o.result, json!("true|true|err|0.5,1"), "{:?}", o.error);
 }

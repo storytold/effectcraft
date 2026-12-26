@@ -647,9 +647,9 @@ fn child(s: &Session, a: &J) -> R {
     let puppet_kid = |kids: Vec<u64>| -> R {
         let found = match &key {
             J::Number(n) => n.as_u64().and_then(|i| kids.get(usize::try_from(i).ok()?.checked_sub(1)?).copied()),
-            J::String(k) => kids
-                .into_iter()
-                .find(|&k2| node_json(c, l, k2).is_ok_and(|j| j["matchName"] == *k || j["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(k)))),
+            J::String(k) => kids.into_iter().find(|&k2| {
+                node_json(c, l, k2).is_ok_and(|j| j["matchName"] == *k || j["matchId"] == *k || j["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(k)))
+            }),
             _ => None,
         };
         found.map_or(Ok(J::Null), |k| node_json(c, l, k))
