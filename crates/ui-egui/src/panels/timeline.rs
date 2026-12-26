@@ -7387,13 +7387,16 @@ fn vector_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>
         x += PROPERTY_VECTOR_LINK_W;
     }
     for d in 0..n.min(c.len()) {
-        let suffix = if pct && d + 1 == n { "%" } else { "" };
-        let (r, nv, _, step) = widgets::hot_number_step_at(
+        // The unit is written once, after the last value, and read in every one.
+        let unit = if pct { "%" } else { "" };
+        let suffix = if d + 1 == n { unit } else { "" };
+        let (r, nv, _, step) = widgets::hot_number_step_unit_at(
             ui,
             pos2(x, y),
             value_id(uid, d),
             c[d],
             &widgets::HotSpec { speed: if pct { 0.5 } else { 1.0 }, range, decimals: 1, suffix },
+            unit,
             &vt,
         );
         app.auto.add(&format!("timeline.prop.{uid}.value.{d}"), r, &prop.name);
