@@ -524,6 +524,22 @@ impl PropGroup {
             }
         }
     }
+    /// Visit properties in walk order without constructing paths.
+    pub fn visit_props<'a>(&'a self, f: &mut dyn FnMut(&'a Property)) {
+        self.any_prop(&mut |p| {
+            f(p);
+            false
+        });
+    }
+
+    /// Stop at the first matching property, including in nested groups.
+    pub fn any_prop<'a>(&'a self, predicate: &mut dyn FnMut(&'a Property) -> bool) -> bool {
+        self.children.iter().any(|c| match c {
+            Node::Prop(p) => predicate(p),
+            Node::Group(g) => g.any_prop(predicate),
+        })
+    }
+
     pub fn walk_mut(&mut self, f: &mut dyn FnMut(&mut Property)) {
         for c in &mut self.children {
             match c {
@@ -550,16 +566,20 @@ impl PropGroup {
     /// with `uid`: portable between layers with the same structure (keyframe paste, pick-whip).
     pub fn match_path_of(&self, uid: Uid) -> Option<String> {
         for (i, c) in self.children.iter().enumerate() {
+            let rest = if c.uid() == uid {
+                None
+            } else if let Some(path) = c.as_group().and_then(|g| g.match_path_of(uid)) {
+                Some(path)
+            } else {
+                continue;
+            };
+            // Count siblings only on the target's ancestor chain.
             let n = self.children[..i].iter().filter(|o| o.match_id() == c.match_id()).count() + 1;
             let seg = if n == 1 { c.match_id().to_string() } else { format!("{}#{n}", c.match_id()) };
-            if c.uid() == uid {
-                return Some(seg);
-            }
-            if let Node::Group(g) = c
-                && let Some(p) = g.match_path_of(uid)
-            {
-                return Some(format!("{seg}/{p}"));
-            }
+            return Some(match rest {
+                Some(path) => format!("{seg}/{path}"),
+                None => seg,
+            });
         }
         None
     }
@@ -655,10 +675,7 @@ impl PropGroup {
     }
     /// Any property in this subtree animated (keys or expression).
     pub fn any_animated(&self) -> bool {
-        self.children.iter().any(|c| match c {
-            Node::Prop(p) => p.is_animated() || p.has_expression(),
-            Node::Group(g) => g.any_animated(),
-        })
+        self.any_prop(&mut |p| p.is_animated() || p.has_expression())
     }
     /// Re-assign fresh uids (after duplicating a subtree).
     pub fn reassign_uids(&mut self, next: &mut Uid) {

@@ -47,6 +47,9 @@ helper answers with the usual fields plus a `video` object:
   through (`vaapi`, `nvenc`, `videotoolbox`, or later `mediafoundation`), the `driver`, and what
   it can `encode` and `decode`. Two GPUs that both offer H.264 are both listed; EffectCraft picks
   one and its render log says which. The rule for choosing is still open in RFC-0031.
+- A single `encode` entry on the chosen device must cover the codec, size, profile, 8-bit
+  depth and `bitrate` rate control. An omitted list advertises no support. Both frame rate
+  components, the bitrate and the keyframe interval must be positive.
 - The helper answers `describe` with no effects.
 - **Start-up order.** The helper starts its hardware APIs (CUDA, VA-API and others) on one thread,
   in a fixed order, before it answers `hello`. Starting NVENC and VA-API on two threads at once
@@ -86,8 +89,8 @@ encode.open → encode.opened → (encode.frame → encode.packets)… → encod
 - **Packet offsets** are counted from the start of the region the reply uses (`slots[slot].out`,
   or the `out` region of `encode.flush`). In the example the packet starts at file offset
   3110400 + 0. EffectCraft adds the region's offset and checks that `offset + len` is within the
-  region's length. A packet outside the region is a protocol break (see the table below), not a
-  `packet_too_large` error.
+  region's length. Within each reply, every packet must occupy a nonempty, disjoint range.
+  Ranges may be adjacent or in any order. EffectCraft reads packets in reply order.
 - **Timestamps** are in units of 1 / `rate[0]` seconds, so frame `i` has `pts = i × rate[1]`.
   `dts` may be earlier than `pts`.
 - **Who owns what.** EffectCraft decides every offset. The helper reads only the slot it is told
@@ -96,7 +99,10 @@ encode.open → encode.opened → (encode.frame → encode.packets)… → encod
   out.
 - **Backpressure.** At most 8 frames, and at most 256 MiB, are queued plus in flight together. When
   the budget is used up EffectCraft waits for a reply before sending the next frame, so a slow GPU
-  slows the export and does not use more memory.
+  slows the export and does not use more memory. For helpers that acknowledge inputs promptly
+  even while buffering output, the host can opt into at most two slots. This mode also bounds
+  the aligned input, output and flush regions per job. If the reported delay makes the flush
+  exceed that budget, the host cancels and closes the job before sending any pictures.
 - **Replies are in frame order,** `error` replies included.
 - **Control lines** are at most 1 MiB. Pictures and packets never go through the pipe.
 
@@ -136,13 +142,13 @@ and the helper carries on; it does not count.
 | Reply | EffectCraft |
 |---|---|
 | `encode.opened` for an open job with an `encode.open` outstanding | Accepts it; the job can take frames. |
-| `encode.packets` or `error` for an open job, for the oldest outstanding frame, with every packet inside its region | Accepts it. |
-| After `encode.flush`: the first `encode.packets` with `"frame":null`, every packet inside the `out` region of that `encode.flush` | Accepts it. |
+| `encode.packets` or `error` for an open job, for the oldest outstanding frame, with every packet (if any) nonempty, inside its region and not overlapping another packet of the same reply | Accepts it. |
+| After `encode.flush`: the first `encode.packets` with `"frame":null`, every packet (if any) nonempty, inside the `out` region of that `encode.flush` and not overlapping another packet of the same reply | Accepts it. |
 | After that batch: `encode.flushed` | Accepts it; the job is complete and EffectCraft sends `encode.close`. |
 | `encode.packets` with `"frame":null` or `encode.flushed` when no `encode.flush` is outstanding; a second `encode.packets` with `"frame":null`; `encode.flushed` before the batch; `encode.opened` when no `encode.open` is outstanding | Protocol break. |
 | No reply to `encode.open`, `encode.frame`, or `encode.flush` (the batch and `encode.flushed` both count) in time | Protocol break: EffectCraft stops the helper ([timeouts](#timeouts-and-errors)). |
 | `encode.packets` or `error` for an open job with a `frame` that was never sent, already answered, or not the oldest outstanding; or `error` without `frame` when no `encode.open` or `encode.flush` is outstanding | Protocol break. |
-| `encode.packets` with a packet whose `offset + len` is outside its region | Protocol break. |
+| `encode.packets` with an empty packet, overlapping packets or a packet outside its region | Protocol break. |
 | `encode.opened` with a `delay` over 64 | Protocol break. |
 | `error` without `frame` while an `encode.open` or `encode.flush` is outstanding (for a flush, instead of the batch or of `encode.flushed`) | Job error: EffectCraft sends `cancel`, then `encode.close`. |
 | `error` with `packet_too_large`: the helper says the encoder's output does not fit the `out` region it was given, and it did not write past it | Job error. |

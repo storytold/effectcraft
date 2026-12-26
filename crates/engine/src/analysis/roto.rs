@@ -89,6 +89,18 @@ pub enum RotoTask {
     Freeze,
 }
 
+/// Whether Object Matte can use its saved matte with the evaluated settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectMatteFreezeStatus {
+    /// The current parameters match, or there is no saved freeze to check.
+    NoMismatch,
+    /// Freezing again would update the saved parameters at the reference frame.
+    NeedsRefreeze,
+    /// The reference settings still match, but animated settings differ on this frame, which
+    /// is inside the tracked span (outside it the renderer makes no live matte).
+    AnimatedMismatch,
+}
+
 /// Which way to propagate.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -857,6 +869,56 @@ impl Session {
         let c = self.project.comp(comp)?;
         let t = comp_time_of(c, l, om::reference_frame(&params_static(g)));
         Some(params_at(&self.project, comp, l, g, t, self.expr.as_deref()))
+    }
+
+    /// The Object Matte's saved freeze as the renderer reads it ([`om::saved_freeze`]): missing,
+    /// malformed, or a usable payload and its key. `current` holds the instance's parameters.
+    pub fn object_matte_saved_freeze(&self, comp: ItemId, l: &Layer, current: &Params) -> om::SavedFreeze {
+        if !om::is_frozen(current) {
+            return om::SavedFreeze::Missing;
+        }
+        let Some(c) = self.project.comp(comp) else { return om::SavedFreeze::Missing };
+        om::saved_freeze(current, layer_size(&self.project, c, l))
+    }
+
+    /// Compare against the frame that Freeze actually uses, then check the frame on screen.
+    /// `current` holds the instance's parameters at comp time `time`, the frame on screen.
+    pub fn object_matte_freeze_status(&self, comp: ItemId, l: &Layer, g: &PropGroup, current: &Params, time: Tick) -> ObjectMatteFreezeStatus {
+        self.object_matte_freeze_status_with(comp, l, g, current, time, &self.object_matte_saved_freeze(comp, l, current))
+    }
+
+    /// [`Session::object_matte_freeze_status`] with the saved freeze already read
+    /// ([`Session::object_matte_saved_freeze`]), so a panel that redraws often can keep it
+    /// while the project is unchanged instead of hashing the whole payload on every redraw.
+    pub fn object_matte_freeze_status_with(
+        &self,
+        comp: ItemId,
+        l: &Layer,
+        g: &PropGroup,
+        current: &Params,
+        time: Tick,
+        saved: &om::SavedFreeze,
+    ) -> ObjectMatteFreezeStatus {
+        use ObjectMatteFreezeStatus::{AnimatedMismatch, NeedsRefreeze, NoMismatch};
+        if *saved == om::SavedFreeze::Missing {
+            return NoMismatch;
+        }
+        let Some(c) = self.project.comp(comp) else { return NoMismatch };
+        let size = layer_size(&self.project, c, l);
+        let fps = c.frame_rate.as_f64();
+        let current_mismatch = om::saved_freeze_mismatch(saved, current, size, fps);
+        let mut animated = false;
+        g.walk("", &mut |_, p| animated |= p.is_animated() || p.has_expression());
+        let reference_mismatch =
+            if animated { self.om_params(comp, l, g).is_some_and(|params| om::saved_freeze_mismatch(saved, &params, size, fps)) } else { current_mismatch };
+        // The frame on screen only uses a live matte where the renderer makes one: inside the
+        // tracked span, with a usable prompt.
+        let frame = fx::frame_of(l.layer_time(time).seconds(), fps);
+        match (reference_mismatch, current_mismatch) {
+            (true, _) => NeedsRefreeze,
+            (false, true) if om::makes_live_matte(current, size, frame) => AnimatedMismatch,
+            (false, _) => NoMismatch,
+        }
     }
 
     pub fn stop_roto(&mut self) -> bool {
