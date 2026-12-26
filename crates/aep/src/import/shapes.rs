@@ -1,6 +1,6 @@
 //! Shape layer contents: groups (nested, with their transform), rectangle, ellipse, polystar and
 //! bezier paths, fill, stroke, gradient fill and stroke, trim paths, round corners, merge paths,
-//! offset paths and repeater, with
+//! offset paths, repeater, pucker & bloat, twist, zig zag, wiggle paths and wiggle transform, with
 //! keyframes and expressions, into EffectCraft's shape model.
 //!
 //! Every value of a shape item is stored as After Effects shows it (aep-format.md 3.9): sizes,
@@ -12,13 +12,13 @@
 //! paints the paths above it in its group).
 //!
 //! Not imported, and reported in [`LossCategory::ShapeLayers`]: items other than the ones above
-//! (wiggle, zig zag, pucker, twist, ...), stroke dashes, taper and wave with set values,
+//! stroke dashes, taper and wave with set values,
 //! blend modes and composite order of items, shape directions, the colour stops of a gradient
 //! (the default white-to-black arrives; the stops of 480 / 519 have no record), and the material
 //! options of extruded shapes.
 
 use crate::{Layer as AepLayer, PropGroup as AepGroup, PropNode, Property as AepProp, ShapePath as AepPath};
-use effectcraft_keyframe::{Gradient, ShapePath};
+use effectcraft_keyframe::{Gradient, ShapePath, Value};
 use effectcraft_project::build::{self, Ids};
 use effectcraft_project::{Node, PropGroup};
 
@@ -157,7 +157,7 @@ fn item(match_name: &str, g: &AepGroup<'_, '_>, depth: usize, cx: &mut Cx<'_, '_
             set(&mut f, "color", g, "ADBE Vector Fill Color", Kind::EffectColor, cx);
             set(&mut f, "opacity", g, "ADBE Vector Fill Opacity", Kind::Number, cx);
             set(&mut f, "rule", g, "ADBE Vector Fill Rule", Kind::EffectPopup(2), cx);
-            paint_switches(g, cx);
+            paint_switches(&mut f, g, cx);
             unknown(
                 g,
                 &["ADBE Vector Fill Color", "ADBE Vector Fill Opacity", "ADBE Vector Fill Rule", "ADBE Vector Blend Mode", "ADBE Vector Composite Order"],
@@ -186,7 +186,7 @@ fn item(match_name: &str, g: &AepGroup<'_, '_>, depth: usize, cx: &mut Cx<'_, '_
             if fill {
                 set(&mut s, "opacity", g, "ADBE Vector Fill Opacity", Kind::Number, cx);
                 set(&mut s, "rule", g, "ADBE Vector Fill Rule", Kind::EffectPopup(2), cx);
-                paint_switches(g, cx);
+                paint_switches(&mut s, g, cx);
             } else {
                 stroke_common(&mut s, g, cx);
             }
@@ -242,7 +242,7 @@ fn item(match_name: &str, g: &AepGroup<'_, '_>, depth: usize, cx: &mut Cx<'_, '_
         "ADBE Vector Filter - Offset" => {
             let mut o = build::shape_simple_op(cx.ids, "offset")?;
             if let Some(p) = o.get_mut("copyOffset") {
-                p.value = effectcraft_keyframe::Value::Scalar(1.0);
+                p.value = Value::Scalar(1.0);
             }
             set(&mut o, "amount", g, "ADBE Vector Offset Amount", Kind::Number, cx);
             set(&mut o, "join", g, "ADBE Vector Offset Line Join", Kind::EffectPopup(3), cx);
@@ -261,6 +261,52 @@ fn item(match_name: &str, g: &AepGroup<'_, '_>, depth: usize, cx: &mut Cx<'_, '_
             ];
             unknown(g, &KNOWN, "offset paths", cx);
             o
+        }
+        "ADBE Vector Filter - PB" => simple("pucker", "pucker & bloat", &[("ADBE Vector PuckerBloat Amount", "amount", Kind::Number)], g, cx)?,
+        "ADBE Vector Filter - Twist" => {
+            simple("twist", "twist", &[("ADBE Vector Twist Angle", "angle", Kind::Number), ("ADBE Vector Twist Center", "center", Kind::Vec2)], g, cx)?
+        }
+        "ADBE Vector Filter - Zigzag" => {
+            const PROPS: [(&str, &str, Kind); 3] = [
+                ("ADBE Vector Zigzag Size", "size", Kind::Number),
+                ("ADBE Vector Zigzag Detail", "ridges", Kind::Number),
+                ("ADBE Vector Zigzag Points", "points", Kind::EffectPopup(2)),
+            ];
+            simple("zigzag", "zig zag", &PROPS, g, cx)?
+        }
+        "ADBE Vector Filter - Roughen" => {
+            const PROPS: [(&str, &str, Kind); 8] = [
+                ("ADBE Vector Roughen Size", "size", Kind::Number),
+                ("ADBE Vector Roughen Detail", "detail", Kind::Number),
+                ("ADBE Vector Roughen Points", "points", Kind::EffectPopup(2)),
+                ("ADBE Vector Temporal Freq", "speed", Kind::Number),
+                ("ADBE Vector Correlation", "correlation", Kind::Number),
+                ("ADBE Vector Temporal Phase", "phase", Kind::Number),
+                ("ADBE Vector Spatial Phase", "spatialPhase", Kind::Number),
+                ("ADBE Vector Random Seed", "seed", Kind::Number),
+            ];
+            simple("wiggle", "wiggle paths", &PROPS, g, cx)?
+        }
+        "ADBE Vector Filter - Wiggler" => {
+            const PROPS: [(&str, &str, Kind); 5] = [
+                ("ADBE Vector Xform Temporal Freq", "speed", Kind::Number),
+                ("ADBE Vector Correlation", "correlation", Kind::Number),
+                ("ADBE Vector Temporal Phase", "phase", Kind::Number),
+                ("ADBE Vector Spatial Phase", "spatialPhase", Kind::Number),
+                ("ADBE Vector Random Seed", "seed", Kind::Number),
+            ];
+            const MOVES: [(&str, &str, Kind); 4] = [
+                ("ADBE Vector Wiggler Anchor", "anchor", Kind::Vec2),
+                ("ADBE Vector Wiggler Position", "position", Kind::Vec2),
+                ("ADBE Vector Wiggler Scale", "scale", Kind::Vec2),
+                ("ADBE Vector Wiggler Rotation", "rotation", Kind::Number),
+            ];
+            let mut w = build::shape_simple_op(cx.ids, "wiggler")?;
+            set_all(&mut w, "wiggle transform", &PROPS, &["ADBE Vector Wiggler Transform"], g, cx);
+            if let (Some(PropNode::Group(t)), Some(tr)) = (g.get("ADBE Vector Wiggler Transform"), w.sub_mut("transform")) {
+                set_all(tr, "wiggle transform", &MOVES, &[], &t, cx);
+            }
+            w
         }
         // Repeater (709, 731): without records 1 copy, offset 0, Composite Below, an identity
         // transform.
@@ -321,6 +367,35 @@ const STROKE_KNOWN: [&str; 11] = [
     "ADBE Vector Composite Order",
 ];
 
+/// The path operation `op` with the settings of `g` in `props` (match name, id, kind).
+fn simple(op: &str, what: &str, props: &[(&str, &str, Kind)], g: &AepGroup<'_, '_>, cx: &mut Cx<'_, '_>) -> Option<PropGroup> {
+    let mut out = build::shape_simple_op(cx.ids, op)?;
+    // Without a record: After Effects 2027's own values, where a new operation here starts with others.
+    let absent: &[(&str, Value)] = match op {
+        "pucker" => &[("amount", Value::Scalar(10.0))],
+        "twist" => &[("angle", Value::Scalar(10.0))],
+        "zigzag" => &[("size", Value::Scalar(5.0)), ("ridges", Value::Scalar(10.0))],
+        "wiggle" => &[("points", Value::Enum(0))],
+        _ => &[],
+    };
+    for (id, v) in absent {
+        if let Some(p) = out.get_mut(id) {
+            p.value = v.clone();
+        }
+    }
+    set_all(&mut out, what, props, &[], g, cx);
+    Some(out)
+}
+
+/// Sets every property of `props` from `g` and reports stored entries in neither `props` nor `also`.
+fn set_all(target: &mut PropGroup, what: &str, props: &[(&str, &str, Kind)], also: &[&str], g: &AepGroup<'_, '_>, cx: &mut Cx<'_, '_>) {
+    for (m, id, kind) in props {
+        set(target, id, g, m, *kind, cx);
+    }
+    let known: Vec<&str> = props.iter().map(|(m, ..)| *m).chain(also.iter().copied()).collect();
+    unknown(g, &known, what, cx);
+}
+
 /// Opacity, width, cap, join, miter limit of a stroke or gradient stroke; dashes, taper and wave
 /// are reported when they hold values.
 fn stroke_common(s: &mut PropGroup, g: &AepGroup<'_, '_>, cx: &mut Cx<'_, '_>) {
@@ -343,13 +418,13 @@ fn stroke_common(s: &mut PropGroup, g: &AepGroup<'_, '_>, cx: &mut Cx<'_, '_>) {
             cx.col.lose(LossCategory::ShapeLayers, format!("{}: stroke {what} not imported", cx.what));
         }
     }
-    paint_switches(g, cx);
+    paint_switches(s, g, cx);
 }
 
-/// The blend mode and composite order of a fill or stroke (only the defaults, 1, are sampled).
-fn paint_switches(g: &AepGroup<'_, '_>, cx: &mut Cx<'_, '_>) {
+/// The composite order of a fill or stroke `to`, and its blend mode (only the default, 1, is sampled).
+fn paint_switches(to: &mut PropGroup, g: &AepGroup<'_, '_>, cx: &mut Cx<'_, '_>) {
     not_default(g, "ADBE Vector Blend Mode", "paint blend mode", cx);
-    not_default(g, "ADBE Vector Composite Order", "composite order", cx);
+    set(to, "composite", g, "ADBE Vector Composite Order", Kind::EffectPopup(2), cx);
 }
 
 fn star(g: &AepGroup<'_, '_>, cx: &mut Cx<'_, '_>) -> PropGroup {
@@ -444,7 +519,6 @@ fn set(target: &mut PropGroup, id: &str, g: &AepGroup<'_, '_>, match_name: &str,
 /// default 0): the value and every key minus 1. An expression gives After Effects' number, so it is
 /// kept but reported.
 fn shift_copy_offset(p: &mut effectcraft_project::Property, cx: &mut Cx<'_, '_>) {
-    use effectcraft_keyframe::Value;
     let shift = |v: &mut Value| {
         if let Value::Scalar(x) = v {
             *x -= 1.0;
@@ -535,5 +609,31 @@ mod tests {
         assert_eq!(reported("ADBE Vector Shape Direction", 1, 2.0, not_default), 1);
         assert_eq!(reported("ADBE Vector Grad HiLite Length", 3, 5.0, not_zero), 0);
         assert_eq!(reported("ADBE Vector Grad HiLite Length", 1, 5.0, not_zero), 1);
+    }
+
+    /// Path operations come with their settings and are no loss.
+    #[test]
+    fn path_operations_arrive_with_their_settings() {
+        // (the last three: a setting without a record, at After Effects' own value)
+        for (operation, setting, v, id, want) in [
+            ("PB", "ADBE Vector PuckerBloat Amount", 35.0, "amount", Value::Scalar(35.0)),
+            ("Twist", "ADBE Vector Twist Angle", 120.0, "angle", Value::Scalar(120.0)),
+            ("Zigzag", "ADBE Vector Zigzag Detail", 4.0, "ridges", Value::Scalar(4.0)),
+            ("Zigzag", "ADBE Vector Zigzag Points", 2.0, "points", Value::Enum(1)),
+            ("Roughen", "ADBE Vector Roughen Size", 12.0, "size", Value::Scalar(12.0)),
+            ("Wiggler", "ADBE Vector Xform Temporal Freq", 3.0, "speed", Value::Scalar(3.0)),
+            ("Zigzag", "ADBE Vector Zigzag Points", 2.0, "size", Value::Scalar(5.0)),
+            ("Zigzag", "ADBE Vector Zigzag Points", 2.0, "ridges", Value::Scalar(10.0)),
+            ("Roughen", "ADBE Vector Roughen Size", 12.0, "points", Value::Enum(0)),
+        ] {
+            let chunk = group_with(setting, 1, v);
+            let g = AepGroup::from_chunk(&chunk).unwrap();
+            let tm = TimeMap { timescale: 30, frame_duration: 1, rate: crate::import::time::frame_rate(30, 1).unwrap() };
+            let (mut next, mut col) = (1, Collector::default());
+            let cx = &mut Cx { what: "L", tm: &tm, ids: &mut Ids(&mut next), col: &mut col };
+            let made = item(&format!("ADBE Vector Filter - {operation}"), &g, 0, cx).unwrap();
+            assert_eq!(made.get(id).map(|p| p.value.clone()), Some(want), "{operation}");
+            assert!(col.finish().losses.is_empty(), "{operation}");
+        }
     }
 }
