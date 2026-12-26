@@ -1237,6 +1237,9 @@ View
     Right | view.3d.right
     Bottom | view.3d.bottom
     ---
+    Front Left 45° | view.3d.frontLeft
+    Front Right 45° | view.3d.frontRight
+    ---
     Custom View 1 | view.3d.custom1
     Custom View 2 | view.3d.custom2
     Custom View 3 | view.3d.custom3
