@@ -722,6 +722,18 @@ pub struct EffectControlsLock {
     pub layer: u64,
 }
 
+/// The Project panel as it was before an import showed the files the project held already: what Back puts back.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProjectBack {
+    pub open_folders: BTreeSet<u64>,
+    pub selection: Vec<u64>,
+    pub scroll: f32,
+    pub search: String,
+    pub status: ProjectStatus,
+    /// The project these are of (`ScriptUi::project_epoch`): a new or opened project drops them.
+    pub epoch: u64,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ProjectStatus {
@@ -841,6 +853,13 @@ pub struct UiState {
     /// Vertical scroll of the Project panel's item list (points); only visible rows are drawn.
     #[serde(default)]
     pub project_scroll: f32,
+    /// Where the Project panel's Back returns: the panel as it was before an import of files the project held already
+    /// showed them (`panels::project::show_held`). Back shows only while this is set.
+    #[serde(skip)]
+    pub project_back: Option<ProjectBack>,
+    /// The Project panel scrolls its selection into view in its next pass, even a selection that is not new.
+    #[serde(skip)]
+    pub project_scroll_to_selection: bool,
     /// Effect Controls twirl state (group uids that are collapsed).
     pub fx_closed: BTreeSet<u64>,
     /// Slider params whose slider row is twirled open (AE hides sliders by default).
@@ -952,6 +971,8 @@ impl Default for UiState {
             project_name_w: None,
             project_col_widths: BTreeMap::new(),
             project_scroll: 0.0,
+            project_back: None,
+            project_scroll_to_selection: false,
             project_columns: default_project_columns(),
             fx_closed: BTreeSet::new(),
             fx_slider_open: BTreeSet::new(),

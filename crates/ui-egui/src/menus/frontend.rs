@@ -56,6 +56,7 @@ pub(crate) fn run_engine(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str
     // Events already queued belong to earlier invocations (`engine.execute` defers them).
     let queued = app.session.events.len();
     let before = home_mark(app);
+    let back = app.held_back_point(id);
     let copies = app.session.copies;
     let mut r = app.session.execute(id, params).map_err(|e| e.to_string());
     if let Err(e) = &r {
@@ -72,7 +73,7 @@ pub(crate) fn run_engine(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str
         app.clipboard_copy_frame = Some(ctx.cumulative_frame_nr());
     }
     if let Ok(result) = &r {
-        app.report_import_errors(id, result);
+        app.report_import(id, result, back);
         if matches!(id, "paths.pointsFollowNulls" | "layer.create")
             && let Some(warning) = result["warnings"][0].as_str()
         {
@@ -964,12 +965,13 @@ fn run_with_picked(app: &mut EffectcraftApp, id: &str, key: &str, params: &Value
     // Save (untitled) becomes Save As.
     let id = if id == "file.save" { "file.saveAs" } else { id };
     let before = home_mark(app);
+    let back = app.held_back_point(id);
     let r = app.session.execute(id, Value::Object(p)).map_err(|e| e.to_string());
     if let Err(e) = &r {
         app.ui.status = e.clone();
     }
     if let Ok(result) = &r {
-        app.report_import_errors(id, result);
+        app.report_import(id, result, back);
     }
     leave_home_if_opened(app, before, r.is_ok());
     r

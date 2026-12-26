@@ -87,6 +87,8 @@ pub(crate) use edit::check_expect;
 #[cfg(test)]
 pub(crate) use file::open as open_for_tests;
 #[cfg(test)]
+pub(crate) use file::real_paths_read as real_paths_read_for_tests;
+#[cfg(test)]
 pub(crate) use keys_more::amplitudes as amplitudes_for_tests;
 #[cfg(test)]
 pub(crate) use mask::split_segment as split_segment_for_tests;
