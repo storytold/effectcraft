@@ -370,6 +370,19 @@ const STROKE_KNOWN: [&str; 11] = [
 /// The path operation `op` with the settings of `g` in `props` (match name, id, kind).
 fn simple(op: &str, what: &str, props: &[(&str, &str, Kind)], g: &AepGroup<'_, '_>, cx: &mut Cx<'_, '_>) -> Option<PropGroup> {
     let mut out = build::shape_simple_op(cx.ids, op)?;
+    // Without a record: After Effects 2027's own values, where a new operation here starts with others.
+    let absent: &[(&str, Value)] = match op {
+        "pucker" => &[("amount", Value::Scalar(10.0))],
+        "twist" => &[("angle", Value::Scalar(10.0))],
+        "zigzag" => &[("size", Value::Scalar(5.0)), ("ridges", Value::Scalar(10.0))],
+        "wiggle" => &[("points", Value::Enum(0))],
+        _ => &[],
+    };
+    for (id, v) in absent {
+        if let Some(p) = out.get_mut(id) {
+            p.value = v.clone();
+        }
+    }
     set_all(&mut out, what, props, &[], g, cx);
     Some(out)
 }
@@ -601,6 +614,7 @@ mod tests {
     /// Path operations come with their settings and are no loss.
     #[test]
     fn path_operations_arrive_with_their_settings() {
+        // (the last three: a setting without a record, at After Effects' own value)
         for (operation, setting, v, id, want) in [
             ("PB", "ADBE Vector PuckerBloat Amount", 35.0, "amount", Value::Scalar(35.0)),
             ("Twist", "ADBE Vector Twist Angle", 120.0, "angle", Value::Scalar(120.0)),
@@ -608,6 +622,9 @@ mod tests {
             ("Zigzag", "ADBE Vector Zigzag Points", 2.0, "points", Value::Enum(1)),
             ("Roughen", "ADBE Vector Roughen Size", 12.0, "size", Value::Scalar(12.0)),
             ("Wiggler", "ADBE Vector Xform Temporal Freq", 3.0, "speed", Value::Scalar(3.0)),
+            ("Zigzag", "ADBE Vector Zigzag Points", 2.0, "size", Value::Scalar(5.0)),
+            ("Zigzag", "ADBE Vector Zigzag Points", 2.0, "ridges", Value::Scalar(10.0)),
+            ("Roughen", "ADBE Vector Roughen Size", 12.0, "points", Value::Enum(0)),
         ] {
             let chunk = group_with(setting, 1, v);
             let g = AepGroup::from_chunk(&chunk).unwrap();
