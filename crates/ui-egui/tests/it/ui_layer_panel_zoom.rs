@@ -207,3 +207,61 @@ fn trackpad_scroll_pans_and_pinch_zooms_around_the_pointer() {
     let still = zoomed.min + zoomed.size() * 0.25;
     assert!(still.distance(at) < 2.0, "the point under the pointer stays put: {at:?} vs {still:?}");
 }
+
+/// The rect of the Layer panel's magnification list row `label` (None while the list is closed).
+fn magnification_row(h: &Harness<'_, EffectcraftApp>, label: &str) -> Option<Rect> {
+    (0..15)
+        .find_map(|i| h.state().auto.find(&format!("viewer.layerMagnification.{i}")).filter(|e| e.label == label))
+        .map(|e| Rect::from_min_size(pos2(e.rect[0], e.rect[1]), vec2(e.rect[2], e.rect[3])))
+}
+
+/// A middle click at `p`, the press and the release in frames of their own.
+fn middle_click(h: &mut Harness<'_, EffectcraftApp>, p: Pos2) {
+    h.input_mut().events.push(Event::PointerMoved(p));
+    h.step();
+    press(h, p, egui::PointerButton::Middle, true);
+    h.step();
+    press(h, p, egui::PointerButton::Middle, false);
+    h.run_steps(3);
+}
+
+/// The magnification list's rows take a click anywhere along the row, not only on the words, and a
+/// middle click on the magnification box goes back to Fit without opening the list.
+#[test]
+fn magnification_rows_take_the_whole_row_and_a_middle_click_fits() {
+    let mut h = harness();
+    let mag = rect(&h, "layerPanel.magnification");
+    click(&mut h, mag.center());
+    h.run_steps(2);
+    let (short, widest) = (magnification_row(&h, "200%").expect("the list has 200%"), magnification_row(&h, "Fit up to 100%").expect("and Fit up to 100%"));
+    assert_eq!(short.width(), widest.width(), "a short row is as wide as the widest one");
+    // A click at the far end of the short row, well past its words.
+    click(&mut h, pos2(short.right() - 4.0, short.center().y));
+    let ppp = h.ctx.pixels_per_point();
+    assert!(h.state().ui.layer_zoom.is_some_and(|z| z * ppp > 1.5), "200% was chosen from the end of its row: {:?}", h.state().ui.layer_zoom);
+    // A middle click on the box: Fit, and no list.
+    let mag = rect(&h, "layerPanel.magnification");
+    middle_click(&mut h, mag.center());
+    assert_eq!(h.state().ui.layer_zoom, None, "a middle click fits");
+    assert!(magnification_row(&h, "200%").is_none(), "and opens no list");
+}
+
+/// A middle click on the magnification box while its list is open fits and closes the list, so
+/// the list doesn't come back a frame later and keep holding the app's shortcuts. Maximized, the
+/// Layer panel has its box at the bottom of the window, where the list is pushed up clear of it.
+#[test]
+fn a_middle_click_on_the_box_closes_its_open_magnification_list() {
+    let mut h = harness();
+    h.state_mut().ui.maximized = Some(PanelKind::Layer);
+    h.run_steps(3);
+    command(&mut h, "view.zoomIn");
+    assert!(h.state().ui.layer_zoom.is_some(), "zoomed away from Fit first");
+    let mag = rect(&h, "layerPanel.magnification");
+    click(&mut h, mag.center());
+    h.run_steps(2);
+    assert!(magnification_row(&h, "200%").is_some(), "a click opens the list");
+    middle_click(&mut h, mag.center());
+    assert_eq!(h.state().ui.layer_zoom, None, "a middle click fits");
+    assert!(magnification_row(&h, "200%").is_none(), "and closes the open list");
+    assert!(!effectcraft_ui_egui::widgets::any_menu_open(&h.ctx), "so the app's shortcuts aren't held");
+}
