@@ -4,8 +4,8 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
 
 use crate::support::out_dir;
 use effectcraft_color::Label;
@@ -98,6 +98,11 @@ fn project() -> (Project, ItemId) {
 }
 
 fn run(p: &Project, cid: ItemId, accel: Option<&dyn Accelerator>, s: &RenderSettings, path: &Path) -> Vec<u8> {
+    run_at_once(p, cid, accel, s, path, None)
+}
+
+/// [`run`] with `gpu_frames` GPU frames at once (`None`: Auto).
+fn run_at_once(p: &Project, cid: ItemId, accel: Option<&dyn Accelerator>, s: &RenderSettings, path: &Path, gpu_frames: Option<usize>) -> Vec<u8> {
     let om = OutputModule { bitrate_kbps: 4000, ..OutputModule::for_format(OutputFormat::H264) };
     let path = path.to_string_lossy().to_string();
     // These tests are about the accelerator's own path: no measuring against the CPU (#3335).
@@ -112,7 +117,7 @@ fn run(p: &Project, cid: ItemId, accel: Option<&dyn Accelerator>, s: &RenderSett
         output: &om,
         path: &path,
         sink: None,
-        options: effectcraft_export::JobOptions { renderer: Some(&gpu), ..Default::default() },
+        options: effectcraft_export::JobOptions { renderer: Some(&gpu), gpu_frames, ..Default::default() },
         nested_switches: true,
     };
     export(&job, &mut |_| true).expect("export");
@@ -255,11 +260,21 @@ thread_local! {
 struct Cramped {
     fits: bool,
     stopped: AtomicBool,
-    in_flight: AtomicUsize,
-    most_in_flight: AtomicUsize,
+    load: Mutex<Load>,
+    /// A frame came in.
+    entered: Condvar,
     /// The frame times asked for and those rendered.
     asked: Mutex<Vec<Tick>>,
     rendered: Mutex<HashSet<Tick>>,
+}
+
+#[derive(Default)]
+struct Load {
+    in_flight: usize,
+    /// Frames that came in while another was in flight.
+    overlaps: usize,
+    /// Frames that ran out of memory.
+    failed: usize,
 }
 
 impl Cramped {
@@ -267,8 +282,8 @@ impl Cramped {
         Cramped {
             fits,
             stopped: AtomicBool::new(false),
-            in_flight: AtomicUsize::new(0),
-            most_in_flight: AtomicUsize::new(0),
+            load: Default::default(),
+            entered: Condvar::new(),
             asked: Default::default(),
             rendered: Default::default(),
         }
@@ -287,12 +302,21 @@ impl Accelerator for Cramped {
             return None;
         }
         self.asked.lock().unwrap().push(t);
-        self.most_in_flight.fetch_max(self.in_flight.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-        std::thread::sleep(std::time::Duration::from_millis(30));
-        let beside = self.in_flight.load(Ordering::SeqCst) > 1;
-        std::thread::sleep(std::time::Duration::from_millis(30));
-        self.in_flight.fetch_sub(1, Ordering::SeqCst);
-        if beside || !self.fits {
+        let mut load = self.load.lock().unwrap();
+        load.in_flight += 1;
+        let joined = load.in_flight > 1;
+        load.overlaps += usize::from(joined);
+        let before = load.overlaps;
+        self.entered.notify_all();
+        // The first frame waits for a second one (bounded: there may be none).
+        let alone = |l: &mut Load| self.fits && l.overlaps == 0;
+        let (mut load, _) = self.entered.wait_timeout_while(load, std::time::Duration::from_secs(10), alone).unwrap();
+        // Two frames in flight at any moment: both run out.
+        let fails = joined || load.overlaps != before || !self.fits;
+        load.in_flight -= 1;
+        load.failed += usize::from(fails);
+        drop(load);
+        if fails {
             match ATTEMPT.get() {
                 Some(_) => ATTEMPT.set(Some(true)),
                 None => self.stopped.store(true, Ordering::SeqCst),
@@ -324,13 +348,19 @@ impl Accelerator for Cramped {
 /// #897: one frame that ran out of GPU memory sent every later frame of the export to the CPU.
 #[test]
 fn frames_that_run_out_of_gpu_memory_together_render_on_the_gpu_one_at_a_time() {
+    if std::env::var_os("EFFECTCRAFT_GPU_INFLIGHT").is_some() || std::env::var_os(effectcraft_export::RENDERER_ENV).is_some() {
+        println!("SKIPPED: the environment sets the renderer or the GPU frames at once");
+        return;
+    }
     let d = out_dir("h264-gpu-out-of-memory");
     let (mut p, cid) = project();
     p.comp_mut(cid).unwrap().duration = Tick::from_seconds_f64(4.0);
     let s = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
     let gpu = Cramped::new(true);
-    let a = run(&p, cid, Some(&gpu), &s, &d.join("gpu.mp4"));
-    assert!(gpu.most_in_flight.load(Ordering::SeqCst) > 1, "frames never ran out of memory together");
+    // Two threads or more, so that two frames are in flight whatever the machine.
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    let a = pool.install(|| run_at_once(&p, cid, Some(&gpu), &s, &d.join("gpu.mp4"), Some(2)));
+    assert!(gpu.load.lock().unwrap().failed > 0, "no frame ran out of memory");
     let rendered = gpu.rendered.lock().unwrap();
     let on_cpu: Vec<u64> = (0..40).filter(|&k| !rendered.contains(&FrameRate::new(10, 1).tick_of(k as i64))).collect();
     assert!(on_cpu.is_empty(), "frames {on_cpu:?} left the GPU");

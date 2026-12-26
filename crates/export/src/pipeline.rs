@@ -212,17 +212,18 @@ pub(crate) fn map_frames_while<I: Send, T: Send>(
     render: impl Fn(u64) -> I + Sync + Send,
     encode: impl Fn(u64, I) -> T + Sync + Send,
 ) -> Vec<T> {
-    map_frames_retrying(ks, caps, gpu_live, |k| Some(render(k)), || {}, &render, encode)
+    map_frames_retrying(ks, caps, (gpu_live, || None), |k| Some(render(k)), || {}, &render, encode)
 }
 
 /// [`map_frames_while`] for a `render` that gives `None` when a frame failed on a GPU that still
 /// works (it ran out of memory). Once the frames beside it are done, `recover` runs and `redo`
 /// renders each frame of that chunk again, one at a time: the others may have used what the
-/// failed one cached. The GPU cap is one frame from there on.
+/// failed one cached. The GPU cap is one frame from there on. When the GPU stops during the
+/// batch and `caps` has no CPU cap, `cpu_cap` gives the one the rest renders under.
 fn map_frames_retrying<I: Send, T: Send>(
     ks: Vec<u64>,
     mut caps: Inflight,
-    gpu_live: impl Fn() -> bool,
+    (gpu_live, cpu_cap): (impl Fn() -> bool, impl Fn() -> Option<usize>),
     render: impl Fn(u64) -> Option<I> + Sync + Send,
     recover: impl Fn(),
     redo: impl Fn(u64) -> I + Sync + Send,
@@ -231,13 +232,21 @@ fn map_frames_retrying<I: Send, T: Send>(
     use rayon::prelude::*;
     // Frames with no GPU cap render on the CPU, which doesn't fail.
     let uncapped = |k| encode(k, render(k).unwrap_or_else(|| redo(k)));
-    if caps.renders(gpu_live()).is_none() {
+    // How many frames render at once now. The caps were read while the GPU rendered.
+    let renders = |caps: &mut Inflight| {
+        let live = gpu_live();
+        if !live && caps.gpu.is_some() && caps.cpu.is_none() {
+            caps.cpu = cpu_cap();
+        }
+        caps.renders(live)
+    };
+    if renders(&mut caps).is_none() {
         return ks.into_par_iter().map(uncapped).collect();
     }
     let mut out = Vec::with_capacity(ks.len());
     let mut rest = &ks[..];
     while !rest.is_empty() {
-        let Some(n) = caps.renders(gpu_live()) else {
+        let Some(n) = renders(&mut caps) else {
             out.par_extend(rest.par_iter().map(|&k| uncapped(k)));
             break;
         };
@@ -245,7 +254,7 @@ fn map_frames_retrying<I: Send, T: Send>(
         let mut imgs = Vec::with_capacity(win.len());
         let mut i = 0;
         while i < win.len() {
-            let end = caps.renders(gpu_live()).map_or(win.len(), |n| (i + n).min(win.len()));
+            let end = renders(&mut caps).map_or(win.len(), |n| (i + n).min(win.len()));
             let chunk: Vec<Option<I>> = win[i..end].par_iter().map(|&k| render(k)).collect();
             if chunk.iter().all(Option::is_some) {
                 imgs.extend(chunk.into_iter().flatten());
@@ -354,8 +363,8 @@ pub(crate) struct Cx<'a> {
     /// A frame has rendered on the GPU compositor: its memory can be measured.
     gpu_rendered: std::sync::atomic::AtomicBool,
     /// Frames asked of the GPU compositor that ended with the GPU unavailable: they fell back
-    /// to the CPU after the job started.
-    gpu_fallback_frames: std::sync::atomic::AtomicU64,
+    /// to the CPU after the job started. By frame: one that renders again counts once.
+    gpu_fallback_frames: Mutex<std::collections::HashSet<u64>>,
     /// Frames in a row that failed on the GPU even on their own ([`GPU_FAILURES_MAX`]).
     gpu_failures: std::sync::atomic::AtomicU32,
     /// Auto's CPU frames in flight once settled ([`Cx::auto_cpu_frames`]; `Some(None)`: not
@@ -576,7 +585,7 @@ impl<'a> Cx<'a> {
             frames,
             frames_per_second: if wall > 0.0 { frames as f64 / wall } else { 0.0 },
             renderer: self.choice().map_or_else(|| "none was needed".to_string(), |c| self.describe(&c)),
-            gpu_fallback_frames: self.gpu_fallback_frames.load(std::sync::atomic::Ordering::Relaxed),
+            gpu_fallback_frames: self.gpu_fallback_frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len() as u64,
             encoder: describe_encoder(self.job.output),
         }
     }
@@ -747,11 +756,12 @@ impl<'a> Cx<'a> {
             return Some(render.cpu(k));
         }
         if self.gpu_failures.load(std::sync::atomic::Ordering::Relaxed) >= GPU_FAILURES_MAX {
-            self.note_gpu_fallback();
+            self.note_gpu_fallback(k);
             return Some(render.cpu(k));
         }
         render
             .gpu(k)
+            .inspect(|_| self.gpu_failures.store(0, std::sync::atomic::Ordering::Relaxed))
             .inspect_err(
                 |e| log::warn!(target: "effectcraft_export", "{}: frame {k} failed on the GPU, trying it again on its own: {e}", self.job.options.label),
             )
@@ -785,15 +795,15 @@ impl<'a> Cx<'a> {
                 }
             }
         }
-        self.note_gpu_fallback();
+        self.note_gpu_fallback(k);
         render.cpu(k)
     }
 
-    /// Count a frame of a job that chose the GPU as rendered on the CPU instead (a probe that
+    /// Count frame `k` of a job that chose the GPU as rendered on the CPU instead (a probe that
     /// picks the CPU drops its GPU frames).
-    fn note_gpu_fallback(&self) {
+    fn note_gpu_fallback(&self, k: u64) {
         if self.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Gpu) {
-            self.gpu_fallback_frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.gpu_fallback_frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(k);
         }
     }
 
@@ -860,7 +870,15 @@ impl<'a> Cx<'a> {
         encode: impl Fn(u64, I) -> T + Sync + Send,
     ) -> Vec<T> {
         let gpu_live = || on == crate::JobRenderer::Cpu || self.gpu_live();
-        map_frames_retrying(ks, caps, gpu_live, |k| self.first_try(k, on, render), || self.recover_gpu(), |k| self.second_try(k, render), encode)
+        map_frames_retrying(
+            ks,
+            caps,
+            (gpu_live, || self.cpu_cap()),
+            |k| self.first_try(k, on, render),
+            || self.recover_gpu(),
+            |k| self.second_try(k, render),
+            encode,
+        )
     }
 
     /// Choose the job's compositor by timing both on the first frames of `ks` (#3335), as the
@@ -1135,7 +1153,7 @@ impl<'a> Cx<'a> {
 
         // Counted as the frame was rendered.
         if lost {
-            self.note_gpu_fallback();
+            self.note_gpu_fallback(i);
         }
         let img = self.crop_resize(img);
         if let Some(ft) = &self.frame_times {
@@ -2693,6 +2711,95 @@ mod tests {
         assert_eq!(out, (0..40).collect::<Vec<_>>());
         let max = max.load(Ordering::SeqCst);
         assert!((2..=4).contains(&max), "{max} frames in flight after the GPU stopped");
+    }
+
+    #[test]
+    fn a_cpu_cap_known_once_the_gpu_stops_holds_for_the_rest_of_the_batch() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
+        let (live, now, max) = (AtomicBool::new(true), AtomicUsize::new(0), AtomicUsize::new(0));
+        let out = pool.install(|| {
+            map_frames_retrying(
+                (0..40).collect(),
+                Inflight { gpu: Some(1), cpu: None },
+                (|| live.load(Ordering::SeqCst), || Some(2)),
+                // Frame 1 fails, and its second attempt is the last the GPU gets.
+                |k| (k != 1).then(|| track(&now, &max, k)),
+                || {},
+                |k| {
+                    live.store(false, Ordering::SeqCst);
+                    k
+                },
+                |_, k| k,
+            )
+        });
+        assert_eq!(out, (0..40).collect::<Vec<_>>());
+        assert!(max.load(Ordering::SeqCst) <= 2, "{max:?} frames in flight after the GPU stopped");
+    }
+
+    /// Runs `f` with a job of 25 frames that renders on the GPU, two frames at once.
+    fn on_two_gpu_frames(f: impl FnOnce(&Cx) + Send) {
+        use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
+        let (settings, output) = (RenderSettings::default(), OutputModule::for_format(OutputFormat::PngSequence));
+        let mut p = Project::default();
+        p.settings.gpu_acceleration = true;
+        let comp = Comp::new(16, 8, effectcraft_time::FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let cid = p.add_item("Comp", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(comp.into()));
+        let shared = Mutex::new(Some(Backend::Gpu));
+        let job = Job {
+            project: &p,
+            footage: &effectcraft_render::NoFootage,
+            expr: None,
+            accel: Some(&NoAccel),
+            comp: cid,
+            settings: &settings,
+            output: &output,
+            path: "/g/f_[#####].png",
+            sink: None,
+            nested_switches: true,
+            options: crate::JobOptions { renderer: Some(&shared), gpu_frames: Some(2), ..Default::default() },
+        };
+        rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap().install(|| f(&Cx::new(&job)));
+    }
+
+    /// The frames that rendered on the CPU when the GPU always fails those in `failing`.
+    fn on_cpu(cx: &Cx, failing: &[u64]) -> Vec<u64> {
+        let gpu = |k: u64| if failing.contains(&k) { Err("out of memory".to_string()) } else { Ok(false) };
+        let cpu = cx.render_frames((0..12).collect(), &(gpu, |_| true), |k, cpu| (k, cpu));
+        cpu.into_iter().filter_map(|(k, cpu)| cpu.then_some(k)).collect()
+    }
+
+    #[test]
+    fn only_failures_in_a_row_stop_the_gpu() {
+        if overridden(&[RENDERER_ENV]) {
+            return;
+        }
+        on_two_gpu_frames(|cx| {
+            assert_eq!(on_cpu(cx, &[0, 2, 4, 6]), [0, 2, 4, 6], "the frames between them rendered");
+            assert_eq!(cx.timing(1.0, 12).gpu_fallback_frames, 4);
+        });
+        on_two_gpu_frames(|cx| assert_eq!(on_cpu(cx, &[2, 3, 4]), (2..12).collect::<Vec<_>>(), "three in a row"));
+    }
+
+    /// A frame that fell back to the CPU beside a failed one renders again with it.
+    #[test]
+    fn a_fallback_frame_that_renders_again_counts_once() {
+        if overridden(&[RENDERER_ENV, GPU_INFLIGHT_ENV]) {
+            return;
+        }
+        on_two_gpu_frames(|cx| {
+            let fallbacks = AtomicUsize::new(0);
+            let gpu = |k: u64| {
+                if k == 0 {
+                    return Err("out of memory".to_string());
+                }
+                fallbacks.fetch_add(1, Ordering::SeqCst);
+                cx.note_gpu_fallback(k);
+                Ok(())
+            };
+            cx.render_frames(vec![0, 1], &(gpu, |_| ()), |_, ()| ());
+            assert_eq!(fallbacks.load(Ordering::SeqCst), 2, "frame 1 rendered twice");
+            assert_eq!(cx.timing(1.0, 2).gpu_fallback_frames, 2);
+        });
     }
 
     #[test]
