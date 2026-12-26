@@ -400,6 +400,8 @@ impl<'a> Resolver<'a> {
     /// Resolve an ancestor from its UID path while preserving child indexing.
     fn ancestor(&self, comp: u64, layer: u64, path: &str, up: i64) -> Option<Resp> {
         let l = self.layer(comp, layer)?;
+        // Puppet's `arap` stands on the effect itself (see `child`).
+        let path = path.strip_suffix("/arap").unwrap_or(path);
         // The node's full `@uid/@uid/…` path from the layer: its ancestors are its prefixes.
         let uid = match self.prop(comp, layer, path) {
             Some((_, p)) => p.uid,
@@ -444,18 +446,21 @@ impl<'a> Resolver<'a> {
                 AeChild::Absent(s) => slot_resp("@absent", s, i),
             });
         }
-        let g = if group.is_empty() { &l.props } else { l.props.group(group)? };
         // After Effects keeps Puppet's meshes two groups below the effect, and its pick whip writes
         // `effect("Puppet").arap.mesh("Mesh 1")`; here they sit on the effect, so both steps stay on it.
+        // Only `mesh` after `arap` is that step: `effect("Puppet")("mesh")` is the first mesh.
         // shortcut: `mesh(1)` finds the effect's first setting; number the meshes if an expression needs it.
+        let (group, in_arap) = group.strip_suffix("/arap").map_or((group, false), |effect| (effect, true));
+        let g = if group.is_empty() { &l.props } else { l.props.group(group)? };
+        let step = if in_arap { ["mesh", "ADBE FreePin3 Mesh Group"] } else { ["arap", "ADBE FreePin3 ARAP Group"] };
         if matches!(&g.kind, GroupKind::Effect { effect } if effect == effectcraft_effects::puppet::ID)
-            && matches!(key, Key::Name(n) if ["arap", "mesh", "ADBE FreePin3 ARAP Group", "ADBE FreePin3 Mesh Group"].iter().any(|k| n.eq_ignore_ascii_case(k)))
+            && matches!(key, Key::Name(n) if step.iter().any(|k| n.eq_ignore_ascii_case(k)))
         {
-            return Some(node_resp(group.into(), l.props.node(group)?, 1));
+            return Some(node_resp(if in_arap { group.into() } else { format!("{group}/arap") }, l.props.node(group)?, 1));
         }
         let n = find_child(g, key).or_else(|| by_ae_match_name(l, g, key))?;
         let index = if group.is_empty() { ae_order::ae_index(l, n.match_id()) } else { None }
-            .unwrap_or_else(|| g.children.iter().position(|c| c.uid() == n.uid()).unwrap_or(0) + 1);
+            .unwrap_or_else(|| effectcraft_effects::ae_params(g).position(|c| c.uid() == n.uid()).unwrap_or(0) + 1);
         let own = uid_path(g, n.uid())?;
         let path = if group.is_empty() { own } else { format!("{group}/{own}") };
         Some(node_resp(path, n, index))

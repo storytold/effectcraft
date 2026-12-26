@@ -1347,17 +1347,31 @@ Object.defineProperty(Group, Symbol.hasInstance, { value: function (x) { return 
 // shortcut: other locales and options format as en-US; use a real Intl if one must differ.
 var Intl = {
   NumberFormat: function (locale, o) {
+    if (!(this instanceof Intl.NumberFormat)) return new Intl.NumberFormat(locale, o);
     o = o || {};
     var lang = String(locale).slice(0, 2), after = lang === 'de' || lang === 'fr';
     var sep = lang === 'de' ? ['.', ','] : lang === 'fr' ? ['\u202f', ','] : [',', '.'];
-    var min = Math.min(__v(o.minimumFractionDigits) || 0, 20);
-    var max = Math.max(o.maximumFractionDigits === undefined ? 3 : Math.min(__v(o.maximumFractionDigits), 20), min);
+    // A currency has its own number of decimals (ISO 4217): none, three, or two for the others.
+    var own = o.style !== 'currency' ? undefined : /^(BIF|CLP|DJF|GNF|ISK|JPY|KMF|KRW|PYG|RWF|UGX|UYI|VND|VUV|XAF|XOF|XPF)$/i.test(o.currency) ? 0
+      : /^(BHD|IQD|JOD|KWD|LYD|OMR|TND)$/i.test(o.currency) ? 3 : 2;
+    var least = o.minimumFractionDigits, most = o.maximumFractionDigits;
+    var min = least === undefined ? own || 0 : Math.min(__v(least) || 0, 20);
+    var max = most === undefined ? Math.max(own === undefined ? 3 : own, min) : Math.min(__v(most), 20);
+    if (least === undefined) min = Math.min(min, max); else max = Math.max(max, min);
     var whole = Math.min(__v(o.minimumIntegerDigits) || 1, 21);
     this.format = function (n) {
       n = Number(__v(n));
-      var neg = n < 0 || Object.is(n, -0), d = Math.abs(n).toFixed(max).split('.'), f = d[1] || '';
+      // The number as written is rounded (1.005 is 1.01), not its binary value as `toFixed` does.
+      var neg = n < 0 || Object.is(n, -0), a = Math.abs(n), s = String(a), d = (s.indexOf('e') < 0 ? s : a.toFixed(max)).split('.');
+      var i = d[0], f = d[1] || '';
+      if (f.length > max) {
+        i = String(Math.round(Number(s + 'e' + max)));
+        while (i.length <= max) i = '0' + i;
+        f = i.slice(i.length - max);
+        i = i.slice(0, i.length - max);
+      }
       while (f.length > min && f.charAt(f.length - 1) === '0') f = f.slice(0, -1);
-      var i = d[0];
+      while (f.length < min && isFinite(n)) f += '0';
       while (i.length < whole) i = '0' + i;
       if (o.useGrouping === undefined || o.useGrouping) i = i.replace(/\B(?=(\d{3})+$)/g, sep[0]);
       var r = f === '' ? i : i + sep[1] + f;
@@ -1723,8 +1737,12 @@ function createPath(p, i, o, c) {
   // them away from the next expression either.
   freeze(Math);
   freeze(JSON);
+  shut(Intl.NumberFormat);
+  freeze(Intl);
   lock('Math');
   lock('JSON');
+  lock('Intl');
+  lock('$');
   // The iterator intrinsics are the `prototype` of no global function either, and `for…of`,
   // destructuring and spread all run through them: replacing `next` on the array iterator left
   // every later expression on the thread unable to iterate at all.

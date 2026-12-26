@@ -1133,6 +1133,18 @@ fn presets_written_for_after_effects_evaluate() {
     ] {
         assert_eq!(f.text(&format!("new Intl.NumberFormat('{locale}', {{ {digits}, {more} }}).format({n})"), 0.0), want);
     }
+    for (call, want) in [
+        ("Intl.NumberFormat('en-US').format(1234)", "1,234"),
+        ("new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(12)", "$12.00"),
+        ("new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 }).format(12.5)", "$13"),
+        ("new Intl.NumberFormat('en-US', { style: 'currency', currency: 'JPY' }).format(1234.5)", "\u{a5}1,235"),
+        ("new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 }).format(1.005)", "1.01"),
+        ("new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 }).format(1.25)", "1.25"),
+        ("new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 }).format(0.005)", "0.01"),
+        ("new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 }).format(999.995)", "1,000"),
+    ] {
+        assert_eq!(f.text(call, 0.0), want, "{call}");
+    }
 }
 
 #[test]
@@ -1184,7 +1196,14 @@ fn create_path_without_points_needs_a_path() {
 
 #[test]
 fn the_engine_has_a_name() {
-    assert_close!(fx().num("$.engineName ? 1 : 0", 0.0), 1.0);
+    let f = fx();
+    assert_close!(f.num("$.engineName ? 1 : 0", 0.0), 1.0);
+    // An expression's own `$` or `Intl` is not the next expression's.
+    assert_close!(f.num("var $ = 0; $ + 1", 0.0), 1.0);
+    assert_close!(f.num("$.engineName ? 1 : 0", 0.0), 1.0);
+    let _ = f.ev(f.b, ROT, "Intl.NumberFormat = 0; 1", 0.0);
+    let _ = f.ev(f.b, ROT, "Intl = 0; 1", 0.0);
+    assert_eq!(f.text("Intl.NumberFormat('en-US').format(1234)", 0.0), "1,234");
 }
 
 #[test]
