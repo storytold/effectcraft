@@ -19,8 +19,6 @@ Shortcuts on this page use Ctrl. On macOS, use Cmd instead of Ctrl and Option in
 6. Check that the **Render** tick box at the left of the item is on. It is on by default, and only ticked items render.
 7. Click **Render**. The status changes to **Rendering** with a percentage. Click **Stop** to cancel.
 
-Click **Pause** to hold a render, and **Resume** to carry on. Frames already in progress finish first, then the status reads **Paused**. The web app cannot pause a render that runs in the background.
-
 Tick **Notify** to get a sound and a notification when the queue finishes.
 
 ## Formats

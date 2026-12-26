@@ -148,6 +148,39 @@ fn pause_and_resume_work_from_the_keyboard_and_say_their_state() {
     assert!(!has_button(&h, "Pause") && !has_button(&h, "Resume"), "only during a render");
 }
 
+/// How a button's word is painted: the colours egui changes for a disabled control.
+fn painted(h: &Harness<'_, EffectcraftApp>, word: &str) -> Option<(egui::Color32, Option<egui::Color32>, Option<egui::Color32>)> {
+    h.output().shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.text() == word => {
+            let glyph = t.galley.rows.iter().flat_map(|r| &r.visuals.mesh.vertices).next();
+            Some((t.fallback_color, t.override_text_color, glyph.map(|v| v.color)))
+        }
+        _ => None,
+    })
+}
+
+#[test]
+fn while_the_render_stops_the_button_looks_and_acts_disabled() {
+    let (mut h, tx) = rendering(None);
+    tx.send(()).unwrap();
+    until(&mut h, "one frame", |s| s.render_progress().is_some_and(|p| p.done == 1));
+    let usable = painted(&h, "Pause").expect("Pause is painted");
+
+    // The frame in progress holds the render, so it is stopping and not over yet.
+    h.state_mut().session.execute("renderQueue.stop", json!({})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().session.is_rendering(), "premise: the render has not ended");
+    assert_ne!(painted(&h, "Pause").expect("Pause is still there"), usable, "a button that does nothing is greyed");
+    let pause = h.get_by_role_and_label(Role::Button, "Pause");
+    assert!(pause.accesskit_node().is_disabled());
+    pause.focus();
+    h.run_steps(3);
+    assert_ne!(focused(&h).as_deref(), Some("Pause"), "the keyboard cannot reach it");
+
+    drop(tx);
+    until(&mut h, "the end", |s| !s.is_rendering());
+}
+
 #[test]
 fn a_render_in_a_worker_offers_no_pause() {
     let (h, _tx) = rendering(Some(Arc::new(Worker)));

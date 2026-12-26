@@ -693,7 +693,7 @@ fn current_render_strip(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::P
         let (id, label) = if asked { ("renderQueue.resume", tr("Resume")) } else { ("renderQueue.pause", tr("Pause")) };
         // (Off while the render is stopping.)
         let on = app.session.is_enabled(id);
-        let resp = widgets::text_button(ui, pause_b, label, false, &t, egui::Id::unique("rq-pause"));
+        let resp = ui.add_enabled_ui(on, |ui| widgets::text_button(ui, pause_b, label, false, &t, egui::Id::unique("rq-pause"))).inner;
         a11y::button(&resp, label, on);
         if resp.clicked() && on {
             actions.push((id, json!({})));
