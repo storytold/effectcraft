@@ -28,7 +28,7 @@ function __begin(t, v, c, l, path, uid, idx, fd, ti, tt, sv, ev) {
   textIndex = ti;
   textTotal = tt;
   selectorValue = sv;
-  __S = { c: c, l: l, path: path, uid: uid, idx: idx, fd: fd, ev: ev, comp: null, layer: null, prop: null, vars: {} };
+  __S = { c: c, l: l, path: path, uid: uid, idx: idx, fd: fd, ev: ev, comp: null, layer: null, prop: null, reached: Object.create(null), vars: {} };
   __rc = 0;
   __seed = 0;
   __timeless = false;
@@ -902,15 +902,24 @@ var __groupHandler = {
   },
 };
 
+// The groups and properties of layer `l` this evaluation has reached, by path: each is one object,
+// as in After Effects, so that `thisProperty === position` holds on Position.
+function __reached(c, l) {
+  var m = __S.reached[c] || (__S.reached[c] = Object.create(null));
+  return m[l] || (m[l] = Object.create(null));
+}
+
 // `Proxy` is private to the object model (see "Stack safety" at the end).
 var __mkGroup = (function (P) {
   return function (c, l, info) {
+    var m = __reached(c, l);
+    if (m[info[0]]) return m[info[0]];
     var f = function (k) { return f.__get(k); };
     delete f.name;
     delete f.length;
     Object.setPrototypeOf(f, __GroupProto);
     f.__c = c; f.__l = l; f.__p = info[0]; f.__info = info;
-    return new P(f, __groupHandler);
+    return (m[info[0]] = new P(f, __groupHandler));
   };
 })(Proxy);
 
@@ -1133,15 +1142,17 @@ var __propHandler = {
 // and calling it is the TypeError it was.
 var __mkProp = (function (P) {
   return function (c, l, path, zeroBased) {
+    var m = __reached(c, l), at = zeroBased ? '0:' + path : path;
+    if (m[at]) return m[at];
     var p = zeroBased ? new __ZeroBasedProp(c, l, path) : new Prop(c, l, path);
-    if (p.__info?.[2] !== 'layer') return new P(p, __propHandler);
+    if (p.__info?.[2] !== 'layer') return (m[at] = new P(p, __propHandler));
     var f = (k) => f.__call(k);
     delete f.name;
     delete f.length;
     Object.setPrototypeOf(f, Prop.prototype);
     Prop.call(f, c, l, path);
     f.__i = p.__i; // the info already read
-    return new P(f, __propHandler);
+    return (m[at] = new P(f, __propHandler));
   };
 })(Proxy);
 

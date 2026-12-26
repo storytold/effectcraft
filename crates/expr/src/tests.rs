@@ -2824,3 +2824,55 @@ fn sample_image_reads_3d_shape_behind_camera_before_and_after_effects() {
         assert!(pixel[0] > 0.99 && pixel[3] > 0.99, "postEffect={post}: {pixel:?}");
     }
 }
+
+#[test]
+fn a_loop_over_a_propertys_past_runs_the_script_a_few_times() {
+    // A script that looks back frame by frame for the last movement: one run per value
+    // read used up the time budget.
+    let mut f = fx();
+    f.layer_mut(f.a).start_time = secs(0.5);
+    let text = "var s = 0; for (var t = time; t > 0; t -= 0.01) s += valueAtTime(t); s";
+    let want: f64 = (0..).map(|i| 1.5 - f64::from(i) * 0.01).take_while(|t| *t > 1e-9).map(|t| ((t - 0.5) * 90.0).clamp(0.0, 90.0)).sum();
+    assert!((f.num(text, 1.5) - want).abs() < 0.1, "{} {want}", f.num(text, 1.5));
+    let runs = || crate::runtime::RUNS.with(|r| r.get());
+    assert!(runs() < 10, "{}", runs());
+    // Another layer's property too, until an expression drives it: then each time is evaluated.
+    let other = "var r = thisComp.layer('A').transform.rotation, s = 0; for (var t = 0; t < 0.2; t += 0.01) s += r.valueAtTime(0.5 + t); s";
+    let plain = f.ev(f.b, ROT, other, 0.0).unwrap().as_f64();
+    assert!(runs() < 10, "{}", runs());
+    f.set_expr(f.a, ROT, "value * 2");
+    assert_close!(f.ev(f.b, ROT, other, 0.0).unwrap().as_f64(), plain * 2.0);
+}
+
+#[test]
+fn joints_that_all_read_each_other_share_their_values() {
+    // A three-bone IK rig: every rotation reads the world position of every joint, so the same
+    // few values were worked out again until `MAX_RUNS` stopped the evaluation.
+    let mut f = fx();
+    let (cid, mut ids) = (f.cid, vec![f.a, f.b]);
+    let comp = f.p.comp(cid).unwrap().clone();
+    for n in ["C", "D"] {
+        let l = solid(&mut f.p, &comp, n, [0.0, 1.0, 0.0], 40, 40);
+        ids.push(l.id);
+        f.p.comp_mut(cid).unwrap().layers.push(l);
+    }
+    for (i, id) in ids.iter().enumerate().skip(1) {
+        f.layer_mut(*id).parent = Some(ids[i - 1]);
+    }
+    let text = "var s = value; ['A', 'B', 'C', 'D'].forEach(function (n) { var l = thisComp.layer(n); s += l.toWorld(l.anchorPoint)[0] / 100; }); s";
+    for id in &ids {
+        f.set_expr(*id, ROT, text);
+    }
+    assert!(eval_property(&f.p, f.cid, ids[3], ROT, 0.0).unwrap().as_f64().is_finite());
+    assert!(crate::runtime::RUNS.with(|r| r.get()) < 2000, "{}", crate::runtime::RUNS.with(|r| r.get()));
+}
+
+/// A property is one object for a whole evaluation: a script asks which property it is on.
+#[test]
+fn a_property_is_the_same_object_however_it_is_reached() {
+    let f = fx();
+    let same = "[thisProperty === rotation, rotation === thisLayer.transform.rotation, rotation === opacity, transform === thisLayer.transform, \
+                thisProperty === thisComp.layer(1).rotation && thisProperty === thisComp.layer(2).rotation]\
+                .reduce(function (n, b) { return n * 10 + (b ? 1 : 0); }, 0)";
+    assert_close!(f.num(same, 0.0), 11010.0);
+}
