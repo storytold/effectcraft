@@ -1008,7 +1008,8 @@ mod tests {
     fn noise_leaves_a_nan_alpha_pixel_alone() {
         let img = effectcraft_raster::Image::filled(4, 4, [0.5, 0.5, 0.5, f32::NAN]);
         let out = crate::run_fx("ec.noise.noise", &[("amount", effectcraft_keyframe::Value::Scalar(50.0))], img, 0.0, Default::default());
-        assert!(out.img.data.iter().all(|p| p[0] == 0.5 && p[3].is_nan()));
+        assert_eq!(out.img.data.len(), 16);
+        assert!(out.img.data.iter().all(|p| p[..3] == [0.5; 3] && p[3].is_nan()));
     }
 
     use super::*;

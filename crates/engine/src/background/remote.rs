@@ -548,6 +548,6 @@ mod nan_tests {
     #[test]
     fn a_nan_alpha_is_sent_as_transparent() {
         let img = Image::filled(2, 2, [0.5, 0.5, 0.5, f32::NAN]);
-        assert!(rgba8_premultiplied(&img).iter().all(|c| *c == 0));
+        assert_eq!(rgba8_premultiplied(&img), [0; 16]);
     }
 }

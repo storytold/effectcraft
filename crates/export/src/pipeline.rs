@@ -1707,7 +1707,7 @@ mod tests {
     fn premultiplied_export_writes_a_nan_alpha_as_transparent() {
         let img = Image::filled(2, 2, [0.5, f32::NAN, 0.25, f32::NAN]);
         for dither in [false, true] {
-            assert!(premultiplied8(&img, dither).iter().all(|c| *c == 0));
+            assert_eq!(premultiplied8(&img, dither), [0; 16]);
         }
     }
 
