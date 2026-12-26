@@ -479,3 +479,12 @@ fn eyedropper_crop_preserves_the_buffer_pixel_under_a_fractional_offset() {
         }
     }
 }
+
+#[test]
+fn trimming_at_a_vertex_keeps_the_endpoint_once() {
+    let path = [[0., 0.], [2., 0.], [2., 2.]];
+    let before = raster::trim_poly(&path, false, 1., 2.);
+    let after = raster::trim_poly(&path, false, 2., 3.);
+    assert_eq!(before, [[1., 0.], path[1]]);
+    assert_eq!(after, [path[1], [2., 1.]]);
+}

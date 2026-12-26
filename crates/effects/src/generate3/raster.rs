@@ -89,7 +89,7 @@ pub(crate) fn trim_poly(pts: &[[f64; 2]], closed: bool, s0: f64, s1: f64) -> Vec
         let l = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
         let (e0, e1) = (acc, acc + l);
         acc = e1;
-        if e1 < s0 || e0 > s1 || l <= 0.0 {
+        if e1 <= s0 || e0 >= s1 || l <= 0.0 {
             continue;
         }
         let at = |s: f64| {
