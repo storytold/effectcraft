@@ -101,6 +101,15 @@ fn row(h: &Harness<'_, EffectcraftApp>) -> String {
     h.query_all_by_role(Role::TreeItem).filter_map(|r| r.accesskit_node().label()).find(|l| l.starts_with("1. ")).unwrap_or_default()
 }
 
+/// The footer's message line, which is painted text only.
+fn footer(h: &Harness<'_, EffectcraftApp>) -> String {
+    let painted = h.output().shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.text().starts_with("Message:") => Some(t.galley.text().to_string()),
+        _ => None,
+    });
+    painted.unwrap_or_default()
+}
+
 #[test]
 fn pause_and_resume_work_from_the_keyboard_and_say_their_state() {
     let (mut h, tx) = rendering(None);
@@ -124,12 +133,14 @@ fn pause_and_resume_work_from_the_keyboard_and_say_their_state() {
     let (words, live) = bar(&h);
     assert!(words.starts_with("Paused") && words.contains("Alpha") && live, "{words}");
     assert!(row(&h).contains("Paused"), "the Status cell says Paused: {}", row(&h));
+    assert!(footer(&h).contains("Paused"), "the footer says Paused: {}", footer(&h));
 
     key(&mut h, Key::Enter);
     assert!(h.state().session.render_progress().is_some_and(|p| !p.pause_requested), "Enter on Resume resumes");
     assert_eq!(focused(&h).as_deref(), Some("Pause"));
     until(&mut h, "the worker to go on", |s| s.render_progress().is_some_and(|p| !p.paused));
     assert!(bar(&h).0.starts_with("Rendering"));
+    assert!(footer(&h).contains("Rendering"), "{}", footer(&h));
 
     h.state_mut().session.execute("renderQueue.stop", json!({})).unwrap();
     drop(tx);

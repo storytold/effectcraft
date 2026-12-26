@@ -744,7 +744,14 @@ fn footer(p: &egui::Painter, rect: Rect, rq: &RqView, t: &Tokens) {
     p.rect_filled(foot, 0.0, t.tl_ruler_bg);
     p.line_segment([foot.left_top(), foot.right_top()], Stroke::new(1.0, t.separator));
     let msg = match &progress {
-        Some(pr) if rendering => format!("Message: Rendering {} of {}", (pr.items_done + 1).min(pr.items_total), pr.items_total),
+        Some(pr) if rendering => {
+            let n = (pr.items_done + 1).min(pr.items_total);
+            if pr.paused {
+                tr_args("Message: Paused on item {} of {}", &[&n, &pr.items_total])
+            } else {
+                format!("Message: Rendering {n} of {}", pr.items_total)
+            }
+        }
         _ => {
             let done = queue.iter().filter(|i| i.status == RenderStatus::Done).count();
             format!("Message: {done} of {} done", queue.len())
