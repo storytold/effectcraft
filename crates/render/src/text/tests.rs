@@ -299,6 +299,20 @@ fn a_later_character_value_of_zero_changes_nothing() {
     };
     assert_eq!(drawn(&[77.0, 0.0]), drawn(&[77.0]));
     assert!(drawn(&[77.0]) > drawn(&[]) * 1.5);
+    // Nor the range an earlier Character Offset runs over: "-" moved by 2 is "/" in Full Unicode only.
+    let offset = |later: bool| {
+        let (mut p, cid, comp) = setup(600, 200);
+        let mut l = text_layer(&mut p, &comp, doc("-", 40.0));
+        animator(&mut p, &mut l, &["characterOffset"], &["range"]);
+        set(&mut l, "text/animators/#1/properties/characterOffset", Value::Scalar(2.0));
+        set(&mut l, "text/animators/#1/properties/characterRange", Value::Enum(1));
+        if later {
+            animator(&mut p, &mut l, &["characterValue"], &["range"]);
+        }
+        p.comp_mut(cid).unwrap().layers.push(l);
+        bounds_of(&glyph_paths(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0])).height()
+    };
+    assert_eq!(offset(true), offset(false));
 }
 
 /// Without a Line Anchor, tracking grows each line from where its paragraph's alignment pins it:

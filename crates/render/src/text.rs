@@ -453,11 +453,10 @@ pub fn char_transforms(ctx: &EvalCtx, layer: &Layer, text: &PropGroup, lay: &Tex
             if let Some(v) = char_value.filter(|v| *v != 0.0) {
                 c.char_value = Some((v, k));
             }
-            if let Some(r) = char_range {
-                c.char_range = r;
-            }
-            if let Some(a) = char_align {
-                c.char_align = a;
+            // So do its range and alignment.
+            if char_offset.is_some() || char_value != Some(0.0) {
+                c.char_range = char_range.unwrap_or(c.char_range);
+                c.char_align = char_align.unwrap_or(c.char_align);
             }
             if let Some(b) = blur {
                 c.blur[0] += (b[0] * k3[0]).abs();
