@@ -243,6 +243,8 @@ content, frame, scale, 3D view / region of interest and a hash of the other rend
 and undo can reuse earlier content. During rapid edits at the same time and view, the viewer
 shows the newest completed revision while the exact requested revision renders; out-of-order
 completions cannot move it backwards. This avoids freezing until a slider or layer drag stops.
+While a camera tool orbits, pans or dollies a 3D view, every UI pass asks for another view, so
+the newest finished angle of that navigation stands in until the newest one is ready.
 Frames at other times or with other render options are never substituted. Obsolete queued jobs
 are dropped; running jobs finish into the cache. The frames share one memory budget with
 the other big caches (Settings ▸ Memory & CPU); when it is full the memory accountant frees the

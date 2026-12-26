@@ -4830,3 +4830,31 @@ fn preview_pool_threads_have_room_for_a_deep_frame() {
     let sum = pool.install(|| recurse(std::hint::black_box(768)));
     assert!(sum > 0, "the deep frame finished");
 }
+
+/// While the active pane is orbited, a frame of an earlier angle stands in: the newest asked for,
+/// not the last to land, and none once the viewer shows the frame it asked for.
+#[test]
+fn a_late_older_angle_never_replaces_a_newer_one() {
+    let f = Frames::default();
+    let angle = |v: u64| FrameKey { view: v, ..key(1, 9, 0) };
+    let stand_in = |f: &Frames| f.viewer_stand_in().map(|frame| frame.key.view);
+    for v in 1..=3 {
+        f.viewer_asks(7, angle(v));
+    }
+    insert(&f, angle(2));
+    insert(&f, angle(1));
+    assert_eq!(stand_in(&f), Some(2), "angle 1 landed last but was asked for before angle 2");
+    // The viewer shows its own frame (cached, after a drag back): a late angle stays out.
+    f.viewer_asks(7, angle(4));
+    f.viewer_caught_up();
+    insert(&f, angle(3));
+    assert_eq!(stand_in(&f), None);
+    // A retired GPU and a cleared cache (another project) keep no frame for a navigation.
+    for (v, drop_frames) in [(5, Frames::retire_gpu as fn(&Frames)), (6, Frames::clear)] {
+        f.viewer_asks(7, angle(v));
+        insert(&f, angle(v));
+        assert_eq!(stand_in(&f), Some(v));
+        drop_frames(&f);
+        assert_eq!(stand_in(&f), None);
+    }
+}
