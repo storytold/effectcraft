@@ -490,5 +490,24 @@ fn files_and_folders_can_be_renamed() {
     let o = run_code(&mut s, &code, "x.jsx");
     assert_eq!(o.result, json!("false,false,false,true,c.txt,true,true,new,true"), "{:?}", o.error);
     assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "keep");
+    // A link is renamed itself, and one that points nowhere is still not overwritten.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.join("b.txt"), dir.join("link")).unwrap();
+        std::os::unix::fs::symlink(dir.join("gone"), dir.join("dangling")).unwrap();
+        let code = format!("var f = new File({:?}); [f.rename('dangling'), f.rename('link2'), f.name].join()", dir.join("link").to_string_lossy());
+        assert_eq!(run_code(&mut s, &code, "x.jsx").result, json!("false,true,link2"));
+        assert!(dir.join("b.txt").exists() && dir.join("link2").is_symlink() && dir.join("dangling").is_symlink());
+    }
+    // A file that could not be opened for writing takes no text, and dates before 1970 are dates.
+    let old = std::fs::File::options().write(true).open(dir.join("b.txt")).unwrap();
+    old.set_modified(std::time::UNIX_EPOCH - std::time::Duration::from_secs(86_400)).unwrap();
+    drop(old);
+    let code = format!(
+        "var d = {:?}, f = new File(d + '/b.txt/no.txt'); [f.open('w'), f.write('x'), new File(d + '/b.txt').modified.getTime()].join()",
+        dir.to_string_lossy()
+    );
+    let o = run_code(&mut s, &code, "x.jsx");
+    assert_eq!(o.result, json!("false,false,-86400000"), "{:?}", o.error);
     let _ = std::fs::remove_dir_all(&dir);
 }

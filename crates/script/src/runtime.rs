@@ -505,14 +505,21 @@ fn native_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
                 let copied = s.services.read_file(&src.to_string_lossy()).and_then(|bytes| s.services.write_file(&dst.to_string_lossy(), &bytes));
                 Ok(json!(copied.is_ok()))
             }
-            // A new name in the same folder; never over something that is there.
+            // A new name in the same folder; never over something that is there. A link is renamed
+            // itself, not what it points to.
+            // shortcut: a name another program makes between the check and the rename is replaced;
+            // use a rename that refuses when the standard library has one.
             "rename" => {
                 if data.is_empty() || data == "." || data == ".." || data.contains(['/', '\\', ':']) {
                     return Ok(json!(false));
                 }
-                let src = check_access(s, host, &path, true)?;
-                let dst = check_access(s, host, &src.with_file_name(&data).to_string_lossy(), true)?;
-                Ok(json!(!dst.exists() && std::fs::rename(&src, &dst).is_ok()))
+                check_access(s, host, &path, true)?;
+                let p = std::path::Path::new(&path);
+                let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { return Ok(json!(false)) };
+                let dir = normalize(&dir.to_string_lossy());
+                let dst = dir.join(&data);
+                check_access(s, host, &dst.to_string_lossy(), true)?;
+                Ok(json!(dst.symlink_metadata().is_err() && std::fs::rename(dir.join(name), &dst).is_ok()))
             }
             "list" => {
                 let p = check_access_for(s, host, &path, false, true)?;
@@ -527,8 +534,9 @@ fn native_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
             // File.modified / created: [modified, created] in ms since 1970, null when unknown.
             "times" => {
                 let Ok(p) = check_access(s, host, &path, false) else { return Ok(J::Null) };
-                let ms =
-                    |t: std::io::Result<std::time::SystemTime>| t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as f64);
+                let ms = |t: std::io::Result<std::time::SystemTime>| {
+                    t.ok().map(|t| t.duration_since(std::time::UNIX_EPOCH).map_or_else(|e| -(e.duration().as_millis() as f64), |d| d.as_millis() as f64))
+                };
                 Ok(std::fs::metadata(&p).map_or(J::Null, |m| json!([ms(m.modified()), ms(m.created())])))
             }
             "mkdir" => {

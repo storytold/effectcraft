@@ -523,7 +523,9 @@ fn home_paths_and_file_dates() {
     let o = run_code(
         &mut s,
         &format!(
-            "var f = new File('{f}'); [f.modified instanceof Date, f.modified.getTime() > 1e12, f.parent.modified instanceof Date, new File('{f}.none').modified].join('|')"
+            "var f = new File({}); [f.modified instanceof Date, f.modified.getTime() > 1e12, f.parent.modified instanceof Date, new File({}).modified].join('|')",
+            json!(f),
+            json!(format!("{f}.none"))
         ),
         "t.jsx",
     );

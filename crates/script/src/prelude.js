@@ -31,8 +31,8 @@ function __num(v, what) {
 }
 // ExtendScript paths starting with `~` are in the user's home folder.
 function __home(p) {
-  // A name without a folder is one in the folder the script made current.
-  if (__currentFolder && p && !/^([\/\\~]|[A-Za-z]:)/.test(p)) return __currentFolder.fsName.replace(/[\/\\]$/, "") + "/" + p;
+  // A name without a folder is one in Folder.current.
+  if (p && !/^([\/\\~]|[A-Za-z]:)/.test(p)) { var c = __currentDir(); return c ? __join(c, p) : p; }
   if (p !== "~" && p.indexOf("~/") !== 0 && p.indexOf("~\\") !== 0) return p;
   var d = __get("app").dirs;
   return d && d.home ? d.home.replace(/\\/g, "/").replace(/\/$/, "") + p.slice(1) : p;
@@ -221,7 +221,7 @@ function __join(a, b) { return __trimPathSeparators(a) + "/" + b; }
 function __rename(name) {
   name = __str(name);
   if (!JSON.parse(__file("rename", this.__path, name))) return false;
-  this.__path = __join(this.path, name);
+  this.__path = __trimPathSeparators(this.__path).replace(/[^\/\\]*$/, "") + name;
   return true;
 }
 
@@ -255,6 +255,7 @@ File.prototype = {
   open: function (mode) {
     mode = (mode || "r").charAt(0).toLowerCase();
     this.__mode = mode;
+    this.__buf = null;  // stays so when opening fails
     this.__pos = 0;
     if (mode === "r" || mode === "e") {
       // Throws when the location is off limits (the scripting file gate).
@@ -291,7 +292,7 @@ File.prototype = {
     return s;
   },
   write: function () {
-    if (this.__mode !== "w" && this.__mode !== "a" && this.__mode !== "e") { this.error = "File is not open for writing"; return false; }
+    if (this.__buf === null || (this.__mode !== "w" && this.__mode !== "a" && this.__mode !== "e")) { this.error = "File is not open for writing"; return false; }
     var s = Array.prototype.slice.call(arguments).map(__str).join("");
     this.__buf = this.__buf.substring(0, this.__pos) + s + this.__buf.substring(this.__pos + s.length);
     this.__pos += s.length;
@@ -309,7 +310,7 @@ File.prototype = {
     return true;
   },
   remove: function () { return JSON.parse(__file("remove", this.__path)); },
-  copy: function (to) { return JSON.parse(__file("copy", this.__path, __str(to))); },
+  copy: function (to) { return JSON.parse(__file("copy", this.__path, __home(__str(to)))); },
   rename: __rename,
   execute: function () { return JSON.parse(__file("execute", this.__path)); },
   openDlg: function (prompt, filter, multiSelect) { return __pickFile("open", prompt, filter, multiSelect, this.__path); },
@@ -402,13 +403,14 @@ Folder.prototype = {
 Folder.selectDialog = function (prompt) { return __pickFile("folder", prompt, null, false); };
 // Scripts set it (and read it back); unset, the project's folder, else the running script's.
 var __currentFolder = null;
+function __currentDir() {
+  if (__currentFolder) return __currentFolder.fsName;
+  // A script file's own folder, as in After Effects; else the project's.
+  var a = __get("app"), f = a.fileName || "", d = f.split(/[\/\\]/).slice(0, -1).join("/");
+  return /^([\/\\]|[A-Za-z]:).*\.jsx(bin)?$/i.test(f) ? d : a.projectDir || d;
+}
 Object.defineProperty(Folder, "current", {
-  get: function () {
-    if (__currentFolder) return __currentFolder;
-    // A script file's own folder, as in After Effects; else the project's.
-    var a = __get("app"), d = /^([\/\\]|[A-Za-z]:).*\.jsx(bin)?$/i.test($.fileName) ? new File($.fileName).path : a.projectDir || (a.fileName ? new File(a.fileName).path : "");
-    return d ? new Folder(d) : null;
-  },
+  get: function () { var d = __currentFolder ? "" : __currentDir(); return d ? new Folder(d) : __currentFolder; },
   set: function (f) { __currentFolder = f === null || f === undefined ? null : f instanceof Folder ? f : new Folder(String(f)); },
 });
 function __userDir(k) { var d = __get("app").dirs; return d && d[k] ? new Folder(d[k]) : null; }

@@ -51,8 +51,13 @@ fn eval_file_evaluates_relative_to_the_calling_script() {
     assert_eq!(run_file(&mut s, &dir.join("main.jsx")).result, json!("bad file"));
     // $.fileName names the file being evaluated while it runs; $.os names the system.
     write(&dir.join("lib/name.jsx"), "File($.fileName).name");
-    write(&dir.join("main.jsx"), "[$.evalFile('lib/name.jsx'), File($.fileName).name, /^(Windows|Macintosh|linux)/.test($.os)].join('|')");
+    write(&dir.join("main.jsx"), "[$.evalFile('lib/name.jsx'), File($.fileName).name, /^(Windows|Macintosh|linux|freebsd)/.test($.os)].join('|')");
     assert_eq!(run_file(&mut s, &dir.join("main.jsx")).result, json!("name.jsx|main.jsx|true"));
+    // A name without a folder is in Folder.current, here the script's own folder, for copies too.
+    s.prefs.scripting.allow_scripts_write_files = true;
+    write(&dir.join("main.jsx"), "[File('lib/b.jsx').exists, File('lib/b.jsx').copy('c.jsx'), Folder.current.fsName === File($.fileName).path].join('|')");
+    assert_eq!(run_file(&mut s, &dir.join("main.jsx")).result, json!("true|true|true"));
+    assert!(dir.join("c.jsx").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
