@@ -121,14 +121,60 @@ fn unique_folder(base: &Path) -> std::io::Result<PathBuf> {
     Err(std::io::Error::other("cannot reserve a unique MCP auto-save folder"))
 }
 
+/// Whether `path`, written under one of `roots`, stays under them link by link. Each link on the way under a root
+/// is read with `read_link`, which looks at the link alone, and its target must be written under a root as well
+/// before anything past it is looked up, so a link that leads out stops the walk there (CodeRabbit on #5388).
+/// A path that is not absolute, has `..`, or is not written under a root is refused as it is.
+pub(crate) fn stays_inside(path: &Path, roots: &[&Path]) -> bool {
+    use std::path::Component;
+    let under = |p: &Path| roots.iter().any(|root| p.starts_with(root));
+    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) || !under(path) {
+        return false;
+    }
+    let normal = |p: &Path| -> Vec<std::ffi::OsString> {
+        let mut parts = Vec::new();
+        for c in p.components() {
+            match c {
+                Component::Normal(n) => parts.push(n.to_os_string()),
+                Component::ParentDir => {
+                    parts.pop();
+                }
+                _ => {}
+            }
+        }
+        parts
+    };
+    let mut todo: Vec<std::ffi::OsString> = normal(path).into_iter().rev().collect();
+    let mut at = PathBuf::from("/");
+    let mut links = 0;
+    while let Some(name) = todo.pop() {
+        let next = at.join(&name);
+        if under(&next) && std::fs::symlink_metadata(&next).is_ok_and(|m| m.file_type().is_symlink()) {
+            links += 1;
+            let Ok(target) = std::fs::read_link(&next) else { return false };
+            let target: PathBuf = std::iter::once(std::ffi::OsString::from("/")).chain(normal(&at.join(target))).collect();
+            if links > 40 || !under(&target) {
+                return false;
+            }
+            todo.extend(normal(&target).into_iter().rev());
+            at = PathBuf::from("/");
+            continue;
+        }
+        at = next;
+    }
+    true
+}
+
 fn previous_sessions(base: &Path, confinement: Option<&Confinement>) -> Vec<Value> {
     // A confined session lists only files inside its roots, and looks at no path outside them:
     // a manifest may name any path, and even testing whether it exists would tell what is there.
     // A path not written under one of the roots is refused as it is, before anything resolves it
     // (CodeRabbit on #5388); one written under a root is still resolved, since a link inside may lead out.
     let inside = |path: &str| {
-        confinement
-            .is_none_or(|c| c.read_roots().iter().chain(c.write_roots()).any(|root| Path::new(path).starts_with(root)) && c.check(path, Access::Read).is_ok())
+        confinement.is_none_or(|c| {
+            let roots: Vec<&Path> = c.read_roots().iter().chain(c.write_roots()).map(PathBuf::as_path).collect();
+            stays_inside(Path::new(path), &roots) && c.check(path, Access::Read).is_ok()
+        })
     };
     // Scan directory metadata with bounded memory, then read only the newest 200 small
     // manifests. Limiting read_dir before sorting could hide a newly killed session once

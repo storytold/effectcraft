@@ -1117,6 +1117,27 @@ fn a_session_folder_relinked_outside_the_write_root_is_refused_at_the_next_check
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// CodeRabbit on #5388: a manifest path written under a root but through a link that leads out is refused at the
+/// link, before anything past it is looked up; a link that stays inside the root is followed.
+#[cfg(unix)]
+#[test]
+fn a_path_through_a_link_that_leads_out_is_refused_at_the_link() {
+    let dir = autosave_test_dir("link-out");
+    let (root, outside) = (dir.join("root"), dir.join("outside"));
+    for d in [root.join("inner"), outside.clone()] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let (root, outside) = (std::fs::canonicalize(&root).unwrap(), std::fs::canonicalize(&outside).unwrap());
+    std::os::unix::fs::symlink(&outside, root.join("out")).unwrap();
+    std::os::unix::fs::symlink("inner", root.join("in")).unwrap();
+    let roots = [root.as_path()];
+    assert!(!crate::autosave::stays_inside(&root.join("out").join("project.ecproj"), &roots), "the link leads out");
+    assert!(crate::autosave::stays_inside(&root.join("in").join("project.ecproj"), &roots), "the link stays inside");
+    assert!(crate::autosave::stays_inside(&root.join("inner").join("project.ecproj"), &roots));
+    assert!(!crate::autosave::stays_inside(&outside.join("project.ecproj"), &roots), "written outside");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn autosave_non_utf8_path_returns_an_error_instead_of_panicking() {
