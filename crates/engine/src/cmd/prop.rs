@@ -1,10 +1,11 @@
 //! Properties, keyframes and expressions (Animation menu + timeline/Effect Controls gestures).
 
 use effectcraft_keyframe::{Ease, Interp, Keyframe, easy_ease, key_at, set_key};
-use effectcraft_project::{GroupKind, ItemId, Layer, LayerId, MaskMode, Node, Property, Uid};
+use effectcraft_project::{GroupKind, ItemId, Layer, LayerId, MaskMode, Node, Project, Property, Uid};
 use effectcraft_time::{FrameRate, Tick};
 use serde_json::{Value, json};
 
+use super::tied_keys::TiedKeys;
 use super::{
     CommandSpec, b_p, bad, comp_id, f_p, has_comp, has_keys, has_layers, layer_mut, layer_p, layers_p, merge_p, selected_leaf_props, str_p, uint_of, uint_p,
 };
@@ -1212,10 +1213,11 @@ fn edit_keys_inner(
         None => (s.active_comp_id().ok_or(EngineError::NoComp)?, s.state.selected_keys.clone()),
     };
     s.edit(label, merge, |proj, st| {
+        let tied = TiedKeys::new(proj, cid, &sel);
         let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
         let mut remapped: std::collections::HashMap<KeyRef, KeyRef> = Default::default();
         let mut groups: std::collections::BTreeMap<(LayerId, Uid), Vec<Tick>> = Default::default();
-        for k in &sel {
+        for k in tied.edited_keys(&sel) {
             groups.entry((k.layer, k.prop)).or_default().push(k.time);
         }
         // Keys selected in the comp that the call does not name: roving can retime them too, and
@@ -1274,6 +1276,17 @@ fn edit_keys_inner(
                 if let Some(key) = pr.keys.get(i) {
                     remapped.insert(KeyRef { layer: lid, prop: uid, time: old }, KeyRef { layer: lid, prop: uid, time: key.time });
                 }
+            }
+        }
+        // A key edited through a tied property follows it.
+        for k in &sel {
+            let edited = tied.edited(*k);
+            if edited != *k
+                && let Some(now) = remapped.get(&edited).map(|now| tied.asked_at(comp, *k, now.time))
+            {
+                remapped.insert(*k, now);
+            } else if edited != *k {
+                remapped.remove(k);
             }
         }
         let mut seen = std::collections::HashSet::new();
@@ -1366,17 +1379,28 @@ fn move_property_keys(keys: &mut Vec<Keyframe>, moves: Vec<(Tick, Tick)>) -> std
 /// landing on another key of its property replaces it, roving keys follow their neighbours and
 /// keys of locked layers stay. Returns the keys' new references in `from`'s order: the selection
 /// keeps the order it was made in.
-pub(crate) fn move_key_refs(comp: &mut effectcraft_project::Comp, from: &[KeyRef], to: impl Fn(&Layer, Tick) -> Result<Tick>) -> Result<Vec<KeyRef>> {
+pub(crate) fn move_key_refs(proj: &mut Project, cid: ItemId, from: &[KeyRef], to: impl Fn(&Layer, Tick) -> Result<Tick>) -> Result<Vec<KeyRef>> {
+    let tied = TiedKeys::new(proj, cid, from);
+    let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
     let mut remapped = std::collections::HashMap::with_capacity(from.len());
-    for ((lid, uid), times) in key_groups(from) {
-        let Some(l) = comp.layer_mut(lid) else { continue };
-        let at = |time| KeyRef { layer: lid, prop: uid, time };
-        if l.switches.locked {
-            remapped.extend(times.iter().map(|t| (at(*t), at(*t))));
+    // Where each key edited goes, by the timing of the layer it was asked on.
+    let mut groups = std::collections::BTreeMap::<(LayerId, Uid), Vec<(Tick, Tick)>>::new();
+    let mut seen = std::collections::HashSet::with_capacity(from.len());
+    for k in from {
+        let edited = tied.edited(*k);
+        let Some(l) = comp.layer(k.layer) else { continue };
+        if !seen.insert(edited) {
             continue;
         }
-        let moves: Vec<(Tick, Tick)> = times.iter().map(|t| Ok((*t, to(l, *t)?))).collect::<Result<_>>()?;
-        let Some(pr) = l.props.find_mut(uid) else { continue };
+        if l.switches.locked {
+            remapped.insert(edited, edited);
+            continue;
+        }
+        groups.entry((edited.layer, edited.prop)).or_default().push((edited.time, tied.to_edited(comp, *k, to(l, k.time)?)));
+    }
+    for ((lid, uid), moves) in groups {
+        let at = |time| KeyRef { layer: lid, prop: uid, time };
+        let Some(pr) = comp.layer_mut(lid).and_then(|l| l.props.find_mut(uid)) else { continue };
         let targets = move_property_keys(&mut pr.keys, moves);
         // Resolve stored indices before roving keys change their times.
         let tracked: Vec<(Tick, usize)> = targets.into_iter().filter_map(|(t, old)| key_at(&pr.keys, t).map(|i| (old, i))).collect();
@@ -1387,8 +1411,9 @@ pub(crate) fn move_key_refs(comp: &mut effectcraft_project::Comp, from: &[KeyRef
             }
         }
     }
-    // Destinations are unique. Consume each source once, at its first selection position.
-    Ok(from.iter().filter_map(|k| remapped.remove(k)).collect())
+    // Destinations are unique. Consume each key asked for once, at its first selection position.
+    let mut taken = std::collections::HashSet::with_capacity(from.len());
+    Ok(from.iter().filter(|k| taken.insert(**k)).filter_map(|k| remapped.get(&tied.edited(*k)).map(|now| tied.asked_at(comp, *k, now.time))).collect())
 }
 
 /// A move of `d` in comp time as the move of `l`'s layer times (through its stretch, reversed
@@ -1409,9 +1434,8 @@ pub(crate) fn shift_keys(s: &mut Session, label: &str, merge: Option<&str>, d: T
         if let Some(b) = base {
             *proj = (*b).clone();
         }
-        let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
-        let d = comp.frame_rate.snap_nearest(total);
-        st.selected_keys = move_key_refs(comp, &from, |l, t| Ok(t + layer_shift(l, d)))?;
+        let d = proj.comp(cid).ok_or(EngineError::NoComp)?.frame_rate.snap_nearest(total);
+        st.selected_keys = move_key_refs(proj, cid, &from, |l, t| Ok(t + layer_shift(l, d)))?;
         Ok(json!(st.selected_keys.len()))
     })?;
     // Only a step that applied counts towards the drag.
@@ -1433,11 +1457,12 @@ fn delete_keys(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let time = s.time_of(cid);
     s.edit("Delete Keyframes", None, |proj, st| {
+        let tied = TiedKeys::new(proj, cid, &sel);
         let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
         let mut gone = std::collections::HashSet::with_capacity(sel.len());
         let mut locked = std::collections::HashSet::new();
         let mut changed = std::collections::BTreeSet::new();
-        for ((layer, prop), times) in key_groups(&sel) {
+        for ((layer, prop), times) in key_groups(&tied.edited_keys(&sel)) {
             let Some(index) = comp.layers.iter().position(|l| l.id == layer) else { continue };
             if comp.layers[index].switches.locked {
                 locked.insert(layer);
@@ -1469,6 +1494,9 @@ fn delete_keys(s: &mut Session, p: &Value) -> Result<Value> {
                 changed.insert((layer, prop));
             }
         }
+        // So are the keys asked for on properties tied to one they went from.
+        let through: Vec<KeyRef> = sel.iter().copied().filter(|k| gone.contains(&tied.edited(*k))).collect();
+        gone.extend(through);
         if by_name {
             // The selection of the comp stays as it was, minus the keys that are gone.
             if let Some(selected) = comp_key_selection(st, cid) {

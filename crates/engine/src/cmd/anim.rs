@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use super::prop::{KeyTimeBase, key_comp_time, key_time, key_timing, prop_ref};
+use super::tied_keys::TiedKeys;
 use super::{CommandSpec, bad, comp_id, f_p, has_comp, has_keys, int_p, layers_p, merge_p, resolve_effect_path, str_p, time_p, uint_fit, uint_of, uint_p};
 use crate::{EngineError, KeyClip, KeyRef, Result, Session, cmd, query};
 
@@ -432,7 +433,7 @@ fn set_ease(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// What makes `Session::edit` keep a property equal to others.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Tie {
+pub(super) enum Tie {
     /// An Essential Graphics control of the comp drives it.
     Control(ItemId, u64),
     /// A master or one of its mirrors in a precomp layer's Essential Properties.
@@ -445,7 +446,7 @@ enum Tie {
 const LIGHT: [&str; 2] = ["globalLightAngle", "globalLightAltitude"];
 
 /// Every property a tie keeps equal, whether or not the batch edits it.
-fn tied_props(proj: &Project, tie: Tie) -> Vec<(ItemId, LayerId, Uid)> {
+pub(super) fn tied_props(proj: &Project, tie: Tie) -> Vec<(ItemId, LayerId, Uid)> {
     let mut out = vec![];
     match tie {
         Tie::Control(cid, id) => {
@@ -480,7 +481,7 @@ fn tied_props(proj: &Project, tie: Tie) -> Vec<(ItemId, LayerId, Uid)> {
 /// Every tie reachable from `start` through the properties the ties keep equal: a control that
 /// drives a master also reaches that master's mirrors, and a Global Light reaches the control that
 /// drives it, even when the property that joins them is not in the batch.
-fn tie_closure(proj: &Project, start: Vec<Tie>) -> Vec<Tie> {
+pub(super) fn tie_closure(proj: &Project, start: Vec<Tie>) -> Vec<Tie> {
     let mut all = start;
     let mut i = 0;
     while let Some(&tie) = all.get(i) {
@@ -496,7 +497,7 @@ fn tie_closure(proj: &Project, start: Vec<Tie>) -> Vec<Tie> {
     all
 }
 
-fn ties(proj: &Project, (cid, lid, uid): (ItemId, LayerId, Uid)) -> Vec<Tie> {
+pub(super) fn ties(proj: &Project, (cid, lid, uid): (ItemId, LayerId, Uid)) -> Vec<Tie> {
     let mut out = vec![];
     let Some(comp) = proj.comp(cid) else { return out };
     if let Some(m) = light_of(proj, (cid, lid, uid)) {
@@ -561,7 +562,7 @@ fn peer_groups(proj: &Project, targets: &[(ItemId, LayerId, Uid)]) -> HashMap<(I
 }
 
 /// The match id when the property is a layer's Global Light Angle or Altitude (one setting per comp).
-fn light_of(proj: &Project, (cid, lid, uid): (ItemId, LayerId, Uid)) -> Option<&'static str> {
+pub(super) fn light_of(proj: &Project, (cid, lid, uid): (ItemId, LayerId, Uid)) -> Option<&'static str> {
     let blending = proj.comp(cid).and_then(|c| c.layer(lid)).and_then(|l| l.layer_styles()?.sub(styles::BLENDING))?;
     LIGHT.into_iter().find(|m| blending.get(m).is_some_and(|p| p.uid == uid))
 }
@@ -771,23 +772,27 @@ fn time_reverse(s: &mut Session, _: &Value) -> Result<Value> {
     let cid = s.active_comp_id().ok_or(EngineError::NoComp)?;
     let sel = s.state.selected_keys.clone();
     s.edit("Time-Reverse Keyframes", None, |proj, st| {
+        let tied = TiedKeys::new(proj, cid, &sel);
         let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
         let mut groups: std::collections::BTreeMap<(LayerId, Uid), Vec<Tick>> = Default::default();
-        for k in &sel {
+        for k in tied.edited_keys(&sel) {
             groups.entry((k.layer, k.prop)).or_default().push(k.time);
         }
-        let mut new_sel = vec![];
+        let mut remapped: HashMap<KeyRef, Tick> = HashMap::new();
         for ((lid, uid), times) in groups {
             let Some(layer) = comp.layer_mut(lid) else { continue };
+            let at = |time| KeyRef { layer: lid, prop: uid, time };
             // A locked layer's keys stay as they are, and stay selected.
             if layer.switches.locked {
-                new_sel.extend(times.iter().map(|time| KeyRef { layer: lid, prop: uid, time: *time }));
+                remapped.extend(times.iter().map(|t| (at(*t), *t)));
                 continue;
             }
             let Some(pr) = layer.props.find_mut(uid) else { continue };
             let (mut picked, rest): (Vec<Keyframe>, Vec<Keyframe>) = pr.keys.drain(..).partition(|k| times.contains(&k.time));
+            let old: Vec<Tick> = picked.iter().map(|k| k.time).collect();
             effectcraft_keyframe::time_reverse(&mut picked, eases_along_arc(pr));
-            new_sel.extend(picked.iter().map(|k| KeyRef { layer: lid, prop: uid, time: k.time }));
+            // Reversing turns the order round too.
+            remapped.extend(old.iter().zip(picked.iter().rev()).map(|(t, k)| (at(*t), k.time)));
             pr.keys = rest;
             for k in picked {
                 match pr.keys.binary_search_by(|x| x.time.cmp(&k.time)) {
@@ -796,6 +801,9 @@ fn time_reverse(s: &mut Session, _: &Value) -> Result<Value> {
                 }
             }
         }
+        let mut new_sel: Vec<KeyRef> = sel.iter().filter_map(|k| remapped.get(&tied.edited(*k)).map(|t| tied.asked_at(comp, *k, *t))).collect();
+        new_sel.sort_by_key(|k| (k.layer, k.prop, k.time));
+        new_sel.dedup();
         st.selected_keys = new_sel;
         Ok(json!(st.selected_keys.len()))
     })

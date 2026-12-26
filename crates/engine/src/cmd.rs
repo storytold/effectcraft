@@ -71,6 +71,7 @@ mod styles;
 mod text_anim;
 pub mod text_edit;
 mod three_d;
+mod tied_keys;
 pub mod time;
 mod timeline;
 mod track;

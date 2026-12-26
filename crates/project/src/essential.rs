@@ -557,8 +557,8 @@ fn find_prop_mut<'a>(nodes: &'a mut [Node], m: &str) -> Option<&'a mut Property>
     })
 }
 
-/// An instance's mirror property edited in this edit passes its value to its master (the
-/// group build then copies the master back to every mirror).
+/// An instance's mirror properties edited in this edit pass their changes to their master, merged
+/// with the master's own (the group build then copies the master back to every mirror).
 fn propagate_mirrors(before: &Project, after: &mut Project) {
     let ids: Vec<ItemId> = after.comps().map(|(i, _)| *i).collect();
     for cid in ids {
@@ -568,17 +568,28 @@ fn propagate_mirrors(before: &Project, after: &mut Project) {
             let LayerSource::Comp { item } = l.source else { continue };
             let Some(eg) = after.comp(item).and_then(|c| c.essential.as_ref()) else { continue };
             let (Some(g), Some(og)) = (group(l), old_comp.layer(l.id).and_then(group)) else { continue };
+            let changed = |a: &Property, b: &Property| a.value != b.value || a.keys != b.keys || a.expr != b.expr;
+            // The edited mirrors of each master.
+            let mut mirrored: std::collections::BTreeMap<u64, Vec<&Property>> = Default::default();
             for c in eg.flat() {
                 if !matches!(c.kind, EgKind::Mirror { .. }) {
                     continue;
                 }
                 let Some(master) = eg.resolve(c.id) else { continue };
-                let (mm, cm) = (match_id(master.id), match_id(c.id));
-                let (Some(mp), Some(cp)) = (find_prop(&g.children, &mm), find_prop(&g.children, &cm)) else { continue };
-                let (Some(omp), Some(ocp)) = (find_prop(&og.children, &mm), find_prop(&og.children, &cm)) else { continue };
-                let changed = |a: &Property, b: &Property| a.value != b.value || a.keys != b.keys || a.expr != b.expr;
-                if changed(cp, ocp) && !changed(mp, omp) {
-                    writes.push((i, mm, cp.clone()));
+                let cm = match_id(c.id);
+                let (Some(cp), Some(ocp)) = (find_prop(&g.children, &cm), find_prop(&og.children, &cm)) else { continue };
+                if changed(cp, ocp) {
+                    mirrored.entry(master.id).or_default().push(cp);
+                }
+            }
+            for (master, mirrors) in mirrored {
+                let mm = match_id(master);
+                let (Some(mp), Some(omp)) = (find_prop(&g.children, &mm), find_prop(&og.children, &mm)) else { continue };
+                // The master's own changes come first: it wins where both changed the same thing.
+                let edited: Vec<&Property> = changed(mp, omp).then_some(mp).into_iter().chain(mirrors).collect();
+                let merged = crate::styles::merge_anim(omp, &edited);
+                if changed(mp, &merged) {
+                    writes.push((i, mm, merged));
                 }
             }
         }
@@ -587,7 +598,7 @@ fn propagate_mirrors(before: &Project, after: &mut Project) {
         }
         let Some(c) = after.comp_mut(cid) else { continue };
         for (i, mm, src) in writes {
-            if let Some(g) = c.layers[i].props.sub_mut(GROUP)
+            if let Some(g) = c.layers.get_mut(i).and_then(|l| l.props.sub_mut(GROUP))
                 && let Some(dst) = find_prop_mut(&mut g.children, &mm)
             {
                 dst.value = src.value;
