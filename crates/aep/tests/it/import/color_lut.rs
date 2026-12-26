@@ -66,6 +66,19 @@ fn device_link_sdat(grid: usize, node: impl Fn([usize; 3]) -> [f64; 3], a_gamma:
 
 /// [`device_link_sdat`] with a CLUT of `grid[0]` × `grid[1]` × `grid[2]` nodes (red, green, blue).
 fn device_link_sdat_grid(grid: [usize; 3], node: impl Fn([usize; 3]) -> [f64; 3], a_gamma: Option<f64>, scale: Option<f64>) -> Vec<u8> {
+    device_link_sdat_curves(grid, node, &curve(a_gamma), scale)
+}
+
+/// A `curv` curve sampled at two points, 0 and 1: a table whose values are the identity.
+fn sampled_identity_curve() -> Vec<u8> {
+    let mut c = b"curv\0\0\0\0".to_vec();
+    c.extend(be32(2));
+    c.extend([0, 0, 0xff, 0xff]);
+    c
+}
+
+/// [`device_link_sdat_grid`] with `a_curve` as each of the three A curves.
+fn device_link_sdat_curves(grid: [usize; 3], node: impl Fn([usize; 3]) -> [f64; 3], a_curve: &[u8], scale: Option<f64>) -> Vec<u8> {
     let b_curves: Vec<u8> = (0..3).flat_map(|_| curve(None)).collect();
     // The matrix (nine s15Fixed16 numbers, then the three offsets) and the M curves.
     let mut matrix = Vec::new();
@@ -95,7 +108,7 @@ fn device_link_sdat_grid(grid: [usize; 3], node: impl Fn([usize; 3]) -> [f64; 3]
     }
     clut.resize(clut.len().next_multiple_of(4), 0);
     let a_at = clut_at + clut.len();
-    let a_curves: Vec<u8> = (0..3).flat_map(|_| curve(a_gamma)).collect();
+    let a_curves: Vec<u8> = (0..3).flat_map(|_| a_curve.iter().copied()).collect();
     // The table: signature, the channel counts, then the offsets of the B curves, the matrix, the
     // M curves, the CLUT and the A curves (no matrix and M curves unless `scale` is given).
     let mut table = b"mAB \0\0\0\0\x03\x03\0\0".to_vec();
@@ -307,6 +320,18 @@ fn a_lut_that_cannot_be_verified_after_reduction_stays_a_placeholder() {
     let losses = losses(&r, LossCategory::Effects, MATCH_NAME);
     assert!(losses.iter().any(|l| l.contains("reduced accuracy cannot be verified")), "{losses:?}");
     assert!(losses.iter().any(|l| l.ends_with("kept without rendering")), "{losses:?}");
+}
+
+/// CodeRabbit on #5701: A curves sampled as a table whose values are the identity are the identity
+/// too, so a reducible profile with them is reduced and keeps rendering, as with plain identity curves.
+#[test]
+fn sampled_identity_curves_before_the_clut_still_reduce() {
+    let node = |n: [usize; 3]| [n[0] as f64, n[1] as f64, n[2] as f64 / 41.0];
+    let sdat = device_link_sdat_curves([2, 2, 42], node, &sampled_identity_curve(), None);
+    let (cube, r) = imported_cube(&with_sdat(Some(sdat)));
+    assert_eq!(r.report.imported.placeholder_effects, 0, "{:?}", losses(&r, LossCategory::Effects, MATCH_NAME));
+    let out = effectcraft_effects::load_lut(&cube).expect("the effect reads the text").apply([0.5, 0.5, 0.5]);
+    assert!(out.iter().all(|v| (v - 0.5).abs() < 1e-3), "{out:?}");
 }
 
 #[test]

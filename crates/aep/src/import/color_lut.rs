@@ -155,11 +155,13 @@ fn reduced_clut(stages: &[Stage]) -> Result<&Clut, String> {
     let unsupported = || "its color lookup table needs reduction but has a transform whose reduced accuracy cannot be verified".to_string();
     for stage in stages {
         match stage {
-            Stage::Curves(c) if c.iter().all(|curve| matches!(curve, Curve::Identity)) => {}
+            // A sampled curve whose values are the identity on 0..1 is one too, before the matrix: there its input stays
+            // in 0..1 (CodeRabbit on #5701). After the matrix, where values can leave 0..1, only the exact identity is.
+            Stage::Curves(c) if c.iter().all(|curve| matches!(curve, Curve::Identity) || (!has_matrix && curve.is_identity())) => {}
             Stage::Clut(clut) if source.is_none() => source = Some(clut),
             Stage::Matrix { rows: 3, cols: 3, m, offset } if source.is_some() && !has_matrix => {
                 // Avoid claiming the f32 error margin for unbounded intermediate magnitudes.
-                if !m.chunks_exact(3).zip(offset).all(|(row, v)| row.iter().map(|x| x.abs()).sum::<f64>() + v.abs() <= 8.0) {
+                if !m.as_chunks::<3>().0.iter().zip(offset).all(|(row, v)| row.iter().map(|x| x.abs()).sum::<f64>() + v.abs() <= 8.0) {
                     return Err(unsupported());
                 }
                 has_matrix = true;
@@ -176,7 +178,7 @@ fn reduced_clut(stages: &[Stage]) -> Result<&Clut, String> {
     let data = clut.data();
     for channel in 0..3 {
         if !stride.iter().enumerate().any(|(axis, &step)| {
-            data.chunks_exact(3).enumerate().all(|(i, v)| {
+            data.as_chunks::<3>().0.iter().enumerate().all(|(i, v)| {
                 let on_axis = (i / step) % [r, g, b][axis] * step;
                 (0.0..=1.0).contains(&v[channel]) && v[channel] == data[3 * on_axis + channel]
             })
