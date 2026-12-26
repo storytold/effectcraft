@@ -57,18 +57,23 @@ struct CleanupDir {
 }
 
 /// Free bytes (for an unprivileged user) of the volume holding `folder`; `None` when it cannot be
-/// read, and always off Unix.
+/// read or the volume reports no size, and always off Unix.
 fn free_bytes(folder: &Path) -> Option<u64> {
     #[cfg(unix)]
-    {
-        let stat = rustix::fs::statvfs(folder).ok()?;
-        Some(stat.f_bavail.saturating_mul(stat.f_frsize))
-    }
+    let sizes = rustix::fs::statvfs(folder).ok().map(|stat| (stat.f_blocks, stat.f_bavail, stat.f_frsize));
     #[cfg(not(unix))]
-    {
+    let sizes: Option<(u64, u64, u64)> = {
         let _ = folder;
         None
-    }
+    };
+    sizes.and_then(|(blocks, available, block_size)| reported_free(blocks, available, block_size))
+}
+
+/// The free bytes of a volume of `blocks` blocks of `block_size` bytes, `available` of them free.
+/// Some filesystems (user-space mounts, for one) answer with no size at all: that says nothing
+/// about their free space, unlike a full volume, which has blocks but none available.
+fn reported_free(blocks: u64, available: u64, block_size: u64) -> Option<u64> {
+    (blocks > 0 && block_size > 0).then(|| available.saturating_mul(block_size))
 }
 
 /// The volume holding `folder`, to add up what a job owes it; every folder is one volume off Unix.
@@ -932,8 +937,8 @@ impl Written {
     /// `new_bytes`, the size of what is written now when it is known (0 for a streamed movie,
     /// whose size is only an estimate), and the copies of the files already counted for the same
     /// volume. A new file replaces nothing and is not checked; nor is a volume whose free space
-    /// cannot be read (and every volume off Unix): the write then fails if it does not fit. Free
-    /// space equal to the need passes.
+    /// cannot be read or that reports no size (and every volume off Unix): the write then fails
+    /// if it does not fit. Free space equal to the need passes.
     pub fn ensure_room(&mut self, path: &str, new_bytes: u64) -> Result<()> {
         let Ok(old) = fs::symlink_metadata(path) else { return Ok(()) };
         if !old.is_file() {
@@ -2391,6 +2396,15 @@ mod tests {
         unknown.with_free_space(|_| None);
         unknown.ensure_room(first, u64::MAX).unwrap();
         unknown.ensure_room_for(dir.path(), u64::MAX).unwrap();
+    }
+
+    #[test]
+    fn a_volume_that_reports_no_size_has_unknown_free_space() {
+        assert_eq!(reported_free(0, 0, 4096), None);
+        assert_eq!(reported_free(10, 5, 0), None);
+        // A full volume is not an unknown one.
+        assert_eq!(reported_free(10, 0, 4096), Some(0));
+        assert_eq!(reported_free(10, 3, 4096), Some(3 * 4096));
     }
 
     #[test]

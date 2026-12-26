@@ -1135,10 +1135,11 @@ impl<'a> Cx<'a> {
     }
 
     /// Before an image sequence renders its first frame: fail when the frames it will replace are
-    /// more than the free space of the output folder can hold copies of. Frames that redirect to
-    /// an overflow folder are checked as they are written.
+    /// more than the free space of the output folder can hold copies of. When Use Storage Overflow
+    /// can redirect frames, where each one goes is only known once it is encoded, so nothing is
+    /// refused here and each frame is checked as it is written.
     pub fn check_replacement_room(&self, first_frame: i64, frames: u64) -> crate::Result<()> {
-        if self.sink.is_some() || self.write_policy() == out::Policy::Shared {
+        if self.sink.is_some() || self.write_policy() == out::Policy::Shared || self.can_overflow() {
             return Ok(());
         }
         let mut originals = 0u64;
@@ -1237,6 +1238,12 @@ impl<'a> Cx<'a> {
     /// for `bytes` when the quota hook says the output volume is full.
     pub fn place(&self, path: &str, bytes: u64) -> String {
         self.fit(path, bytes).unwrap_or_else(|| path.to_string())
+    }
+
+    /// Whether Use Storage Overflow can send a file elsewhere: it is on, the host has a quota and
+    /// there is a folder to redirect to.
+    fn can_overflow(&self) -> bool {
+        self.job.settings.storage_overflow && self.job.options.storage.is_some() && !self.job.options.overflow.is_empty()
     }
 
     /// Room `path` needs for `bytes` of new output. A file that exists is replaced through a
@@ -1532,6 +1539,61 @@ mod tests {
         let cx = Cx::new(&job);
         cx.written().with_free_space(|_| Some(0));
         cx.check_replacement_room(0, 3).unwrap();
+    }
+
+    /// A sequence over existing frames on a full volume is not refused before it renders when Use
+    /// Storage Overflow can redirect its frames; they then land in the overflow folder.
+    #[test]
+    fn a_full_volume_does_not_refuse_a_sequence_that_overflow_can_redirect() {
+        use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings, StorageQuota};
+        use effectcraft_render::NoFootage;
+        struct PrimaryFull;
+        impl StorageQuota for PrimaryFull {
+            fn has_room(&self, path: &str, _: u64) -> bool {
+                !std::path::Path::new(path).parent().is_some_and(|folder| folder.ends_with("primary"))
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (primary, overflow) = (tmp.path().join("primary"), tmp.path().join("overflow"));
+        std::fs::create_dir_all(&primary).unwrap();
+        let old = primary.join("f_00000.png");
+        std::fs::write(&old, [0u8; 100]).unwrap();
+        let pattern = primary.join("f_[#####].png");
+        let (settings, output) = (RenderSettings::default(), OutputModule::for_format(OutputFormat::PngSequence));
+        let p = Project::default();
+        let options = crate::JobOptions { storage: Some(&PrimaryFull), overflow: vec![overflow.to_str().unwrap().into()], ..Default::default() };
+        let job = Job {
+            project: &p,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp: effectcraft_project::ItemId(0),
+            settings: &settings,
+            output: &output,
+            path: pattern.to_str().unwrap(),
+            sink: None,
+            nested_switches: true,
+            options,
+        };
+        let full = |folder: &std::path::Path| Some(if folder.ends_with("primary") { 0 } else { u64::MAX });
+        let cx = Cx::new(&job);
+        cx.written().with_free_space(full);
+        cx.check_replacement_room(0, 1).unwrap();
+        let path = cx.place(old.to_str().unwrap(), 20);
+        assert!(std::path::Path::new(&path).starts_with(&overflow), "{path}");
+        assert_eq!(cx.write_frame(&path, &[9; 20]).unwrap(), 20);
+        assert_eq!(std::fs::read(&old).unwrap(), [0u8; 100]);
+        // With nowhere to redirect to, the same volume is refused before the first frame.
+        let off = RenderSettings { storage_overflow: false, ..Default::default() };
+        let job = Job { settings: &off, ..job };
+        let cx = Cx::new(&job);
+        cx.written().with_free_space(full);
+        assert!(cx.check_replacement_room(0, 1).is_err());
+        let options = crate::JobOptions { storage: Some(&PrimaryFull), ..Default::default() };
+        let job = Job { settings: &settings, options, ..job };
+        let cx = Cx::new(&job);
+        cx.written().with_free_space(full);
+        assert!(cx.check_replacement_room(0, 1).is_err());
     }
 
     #[test]

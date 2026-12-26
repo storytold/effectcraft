@@ -207,9 +207,11 @@ file (and, for a frame, the new bytes) do not fit. An image sequence checks the
 copies of all the frames it replaces before it renders the first one. A movie's
 new size is only an estimate, so only its old file is checked. Other systems, and
 volumes that do not report free space, are not checked ahead; the write then fails
-if it does not fit. With Use Storage Overflow, the size of the file being replaced
-also counts toward the room the output folder needs, so a full volume sends the
-output to an overflow folder.
+if it does not fit. With Use Storage Overflow, on a host that sets a storage
+quota and an overflow folder, the size of the file being replaced also counts
+toward the room the output folder needs, so a full volume sends the output to an
+overflow folder; a sequence then checks each frame as it is written instead of all
+of them before the first one.
 Readers can see updates in progress. If publication fails or the queue detects
 a stop through the end of the last file copy, the exporter tries to restore
 earlier writes in that output module. A stop may take until the current copy
