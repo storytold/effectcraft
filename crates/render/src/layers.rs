@@ -38,9 +38,9 @@ const SMEAR_GAP: f64 = 1.1;
 
 /// [`SMEAR_GAP`] for a styled layer's stack, which is slower to smear and is the average of whole
 /// sub-sample pictures. Up to here that average is uneven but whole (a one-pixel line stays lit all
-/// along its streak, up to two and a half times as bright in places); towards two pixels, the width
-/// of a bilinear sample, dark gaps open between the pictures. Clearly below two, so that rounding
-/// does not decide which samples of a move that steps two pixels are spread.
+/// along its streak, up to about four times as bright in places); towards two pixels, the width of a
+/// bilinear sample, dark gaps open between the pictures. Clearly below two, so that rounding does
+/// not decide which samples of a move that steps two pixels are spread.
 const STACK_SMEAR_GAP: f64 = 1.75;
 
 /// The most a move between two samples may point away from the move its run is spread along, as
