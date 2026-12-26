@@ -416,7 +416,8 @@ impl Session {
 /// [`effectcraft_effects::migrate`]), and a project from before
 /// [`effectcraft_project::SCHEMA_EFFECT_SPACE`] into effect space
 /// ([`effectcraft_effects::migrate::to_effect_space`]). Shape path operations get the
-/// properties added since ([`effectcraft_project::build::upgrade_shape_contents`]). Stamps the
+/// properties added since ([`effectcraft_project::build::upgrade_shape_contents`]), and so do
+/// cameras ([`effectcraft_project::build::upgrade_camera_options`]). Stamps the
 /// current schema. Channel-selection parameters are made static
 /// ([`effectcraft_effects::migrate::static_channel_params`]); returns what lost its animation
 /// (`Layer: Effect: Parameter`).
@@ -447,6 +448,9 @@ pub fn upgrade_effects(p: &mut Project) -> Vec<String> {
             };
             if let Some(contents) = l.props.sub_mut("contents") {
                 effectcraft_project::build::upgrade_shape_contents(&mut effectcraft_project::build::Ids(&mut next), contents);
+            }
+            if let Some(options) = l.props.sub_mut("cameraOptions") {
+                effectcraft_project::build::upgrade_camera_options(&mut effectcraft_project::build::Ids(&mut next), options);
             }
             let Some(fx) = l.props.sub_mut("effects") else { continue };
             for n in &mut fx.children {

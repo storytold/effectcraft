@@ -353,6 +353,8 @@ pub(crate) fn dof_mb_project() -> (Project, ItemId) {
         set(l, "cameraOptions/dof", Value::Bool(true));
         set(l, "cameraOptions/focusDistance", Value::Scalar(zoom - 60.0));
         set(l, "cameraOptions/aperture", Value::Scalar(160.0));
+        set(l, "cameraOptions/focusAreaWidth", Value::Scalar(60.0));
+        set(l, "cameraOptions/splitBlurLevel", Value::Vec2([80.0, 120.0]));
         set(l, "cameraOptions/irisShape", Value::Enum(4));
         set(l, "cameraOptions/irisRotation", Value::Scalar(15.0));
         set(l, "cameraOptions/irisDiffractionFringe", Value::Scalar(50.0));

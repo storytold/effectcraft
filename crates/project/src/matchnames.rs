@@ -139,6 +139,8 @@ const CAMERA: &[(&str, &str)] = &[
     ("focusDistance", "ADBE Camera Focus Distance"),
     ("aperture", "ADBE Camera Aperture"),
     ("blurLevel", "ADBE Camera Blur Level"),
+    ("focusAreaWidth", "ADBE Camera Focus Area Width"),
+    ("splitBlurLevel", "ADBE Camera Split Blur Level"),
 ];
 
 const LIGHT: &[(&str, &str)] = &[
