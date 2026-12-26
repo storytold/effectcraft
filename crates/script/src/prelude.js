@@ -29,6 +29,14 @@ function __num(v, what) {
   if (typeof v === "boolean" || Number.isNaN(n)) throw __err((what || "value") + " must be a number");
   return n;
 }
+// Channel `i` of a colour argument. NaN and Infinity would cross to the engine as null and be read
+// as 0, so they are refused here (#3756).
+function __channel(v, i, what) {
+  var n = Number(v[i]);
+  if (!Number.isFinite(n)) throw __err(what + ": element " + i + " is not a valid number");
+  return n;
+}
+function __rgb(v, what) { return [__channel(v, 0, what), __channel(v, 1, what), __channel(v, 2, what)]; }
 function __str(v) {
   if (v === undefined || v === null) return "";
   if (v instanceof File || v instanceof Folder) return v.fsName;
@@ -578,9 +586,9 @@ TextDocument.prototype = {
   get fontSize() { return this.__style("size", 72); },
   set fontSize(v) { this.__set("size", __num(v, "fontSize")); },
   get fillColor() { var c = this.__style("fill", [1, 1, 1, 1]); return [c[0], c[1], c[2]]; },
-  set fillColor(v) { this.__set("fill", [v[0], v[1], v[2], v.length > 3 ? v[3] : 1]); },
+  set fillColor(v) { this.__set("fill", __rgb(v, "fillColor").concat(v.length > 3 ? __channel(v, 3, "fillColor") : 1)); },
   get strokeColor() { var c = this.__style("stroke", [0, 0, 0, 1]); return [c[0], c[1], c[2]]; },
-  set strokeColor(v) { this.__set("stroke", [v[0], v[1], v[2], v.length > 3 ? v[3] : 1]); },
+  set strokeColor(v) { this.__set("stroke", __rgb(v, "strokeColor").concat(v.length > 3 ? __channel(v, 3, "strokeColor") : 1)); },
   get strokeWidth() { return this.__style("strokeWidth", 0); },
   set strokeWidth(v) { this.__set("strokeWidth", __num(v, "strokeWidth")); },
   get applyFill() { return this.__style("applyFill", true); },
@@ -1488,7 +1496,7 @@ LayerCollection.prototype = {
     return this.__dur(l, duration);
   },
   addSolid: function (color, name, width, height, pixelAspect, duration) {
-    var p = { comp: this.__comp, color: [color[0], color[1], color[2]] };
+    var p = { comp: this.__comp, color: __rgb(color, "color") };
     if (name !== undefined) p.name = String(name);
     if (width !== undefined) p.width = Math.round(__num(width, "width"));
     if (height !== undefined) p.height = Math.round(__num(height, "height"));
@@ -1803,6 +1811,10 @@ FootageSource.prototype = {
   __info: function () { return this.__item.__info(); },
   get isStill() { return !!this.__info().isStill; },
   get color() { return this.__info().color; },
+  set color(v) {
+    if (this.__info().kind !== "solid") throw __err("color: the source is not a solid");
+    __call("file.replaceWithSolid", { item: this.__item.__id, color: __rgb(v, "color") });
+  },
   get file() { var i = this.__info(); return i.kind !== "solid" && i.file ? new File(i.file) : null; },
   get missingFootagePath() { var i = this.__info(); return i.footageMissing ? i.file : ""; },
   get loop() { return this.__info().loop; },
@@ -1840,7 +1852,7 @@ AVItem.prototype.setProxy = function (f) { __call("file.setProxy", { item: this.
 AVItem.prototype.setProxyWithSequence = function (f) { __call("file.setProxy", { item: this.__id, path: __str(f) }); };
 AVItem.prototype.setProxyToNone = function () { __call("file.setProxyNone", { item: this.__id }); };
 FootageItem.prototype.replaceWithSolid = function (color, name, w, h) {
-  __call("file.replaceWithSolid", { item: this.__id, color: [color[0], color[1], color[2]], width: typeof w === "number" ? Math.round(w) : w, height: typeof h === "number" ? Math.round(h) : h });
+  __call("file.replaceWithSolid", { item: this.__id, color: __rgb(color, "color"), width: typeof w === "number" ? Math.round(w) : w, height: typeof h === "number" ? Math.round(h) : h });
   if (name !== undefined) this.name = name;
 };
 FootageItem.prototype.openInViewer = function () { return null; };

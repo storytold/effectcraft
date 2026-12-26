@@ -1654,6 +1654,41 @@ fn binary_file_io_preserves_all_byte_values() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #3756: a NaN colour channel throws and changes nothing, instead of becoming 0.
+#[test]
+fn a_nan_colour_channel_throws() {
+    let mut s = session();
+    ok(
+        &mut s,
+        "var c = app.project.items.addComp('C', 100, 100, 1, 1, 25); \
+         var solid = c.layers.addSolid([1, 0.5, 0.25], 'S', 60, 40, 2); var text = c.layers.addText('T');",
+    );
+    for bad in [
+        "c.layers.addSolid([NaN, 0.5, 0.5], 'S2', 60, 40, 1)",
+        "solid.source.mainSource.color = [NaN, 0, 0]",
+        "var d = text.sourceText.value; d.fillColor = [0, NaN, 0]; text.sourceText.setValue(d)",
+        "var d = text.sourceText.value; d.strokeColor = [0, 0, Infinity]; text.sourceText.setValue(d)",
+    ] {
+        let state = "JSON.stringify([c.numLayers, solid.source.mainSource.color, text.sourceText.value.fillColor])";
+        let code = format!(
+            "var c = app.project.item(1); c = c instanceof CompItem ? c : app.project.item(2); \
+             var solid = c.layer('S'), text = c.layer('T'); var before = {state}, threw = false; \
+             try {{ {bad}; }} catch (e) {{ threw = true; }} [threw, before === {state}]"
+        );
+        assert_eq!(ok(&mut s, &code).result, json!([true, true]), "{bad}");
+    }
+}
+
+/// #3756: a valid colour set on a solid's source recolours it and keeps its size and pixel aspect.
+#[test]
+fn a_solids_main_source_colour_can_be_set() {
+    let mut s = session();
+    let code = "var c = app.project.items.addComp('C', 100, 100, 1, 1, 25); var i = c.layers.addSolid([1, 1, 1], 'S', 60, 40, 2).source; \
+                var shape = function () { return JSON.stringify([i.name, i.width, i.height, i.pixelAspect]); }; var before = shape(); \
+                i.mainSource.color = [0, 0.5, 1]; [i.mainSource.color, before === shape()]";
+    assert_eq!(ok(&mut s, code).result, json!([[0, 0.5, 1], true]));
+}
+
 #[test]
 fn script_undo_uses_stable_after_effects_command_id() {
     let mut s = session();

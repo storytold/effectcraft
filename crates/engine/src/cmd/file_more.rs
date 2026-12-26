@@ -1562,6 +1562,9 @@ fn replace_with_solid(s: &mut Session, p: &Value) -> Result<Value> {
     {
         so.width = w.max(1);
         so.height = h.max(1);
+        if let Some(ItemKind::Solid(old)) = s.project.item(item).map(|x| &x.kind) {
+            so.pixel_aspect = old.pixel_aspect;
+        }
     }
     s.edit("Replace Footage", None, |proj, _| {
         let it = proj.item_mut(item).ok_or_else(|| bad("file.replaceWithSolid", "no such item"))?;
