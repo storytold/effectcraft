@@ -1,7 +1,8 @@
 //! Composition menu.
 
 use effectcraft_color::Label;
-use effectcraft_project::{Comp, ItemId, ItemKind, Marker, limits};
+use effectcraft_keyframe::Value as KV;
+use effectcraft_project::{Comp, ItemId, ItemKind, Layer, LayerSource, Marker, ParamUi, Project, Property, limits};
 use effectcraft_time::{FrameRate, Tick};
 use serde_json::{Value, json};
 
@@ -101,6 +102,67 @@ fn apply_settings(c: &mut Comp, p: &Value, start: Option<Tick>) -> Result<()> {
     Ok(())
 }
 
+/// A resized composition keeps its place in the layers that show it, as in After Effects: their
+/// Anchor Point, mask paths and effect points (every key) scale with it, `k` per axis.
+pub(super) fn scale_layers_of(proj: &mut Project, cid: ItemId, k: [f64; 2]) {
+    let point = |a: &mut [f64; 2]| *a = [a[0] * k[0], a[1] * k[1]];
+    let value = |v: &mut KV| match v {
+        KV::Vec2(a) => point(a),
+        KV::Vec3(a) => *a = [a[0] * k[0], a[1] * k[1], a[2]],
+        KV::Path(sp) => sp.vertices.iter_mut().chain(&mut sp.in_tangents).chain(&mut sp.out_tangents).for_each(point),
+        _ => {}
+    };
+    let lengths = |pr: &Property| -> Vec<f64> { (1..pr.keys.len()).map(|i| effectcraft_keyframe::spatial_segment_length(&pr.keys, i - 1)).collect() };
+    let prop = |pr: &mut Property| {
+        value(&mut pr.value);
+        let before = if pr.spatial { lengths(pr) } else { vec![] };
+        for key in &mut pr.keys {
+            value(&mut key.value);
+            for t in [&mut key.spatial_in, &mut key.spatial_out] {
+                *t = [t[0] * k[0], t[1] * k[1], t[2]];
+            }
+            if !pr.spatial && !matches!(key.value, KV::Path(_)) {
+                for list in [&mut key.in_ease, &mut key.out_ease] {
+                    // A shorter list lends its first ease to the other axis: give each its own.
+                    if let Some(&first) = list.first() {
+                        list.resize(list.len().max(2), first);
+                    }
+                    list.iter_mut().zip(k).for_each(|(e, k)| e.speed *= k);
+                }
+            }
+        }
+        // A speed along the path follows the length of its segment, so the ease keeps its shape.
+        for (i, (old, new)) in before.iter().zip(lengths(pr)).enumerate().filter(|(_, (old, _))| **old > 0.0) {
+            pr.keys[i].out_ease.iter_mut().for_each(|e| e.speed *= new / old);
+            pr.keys[i + 1].in_ease.iter_mut().for_each(|e| e.speed *= new / old);
+        }
+    };
+    let uses = |l: &Layer| matches!(l.source, LayerSource::Comp { item } if item == cid);
+    let users: Vec<ItemId> = proj.items.values().filter(|i| i.as_comp().is_some_and(|c| c.layers.iter().any(uses))).map(|i| i.id).collect();
+    for id in users {
+        let Some(c) = proj.comp_mut(id) else { continue };
+        for l in c.layers.iter_mut_where(uses) {
+            if let Some(a) = l.transform_mut().and_then(|t| t.get_mut("anchor")) {
+                prop(a);
+            }
+            if let Some(g) = l.props.sub_mut("masks") {
+                g.walk_mut(&mut |pr| {
+                    if matches!(pr.value, KV::Path(_)) {
+                        prop(pr);
+                    }
+                });
+            }
+            if let Some(g) = l.props.sub_mut("effects") {
+                g.walk_mut(&mut |pr| {
+                    if matches!(pr.ui, ParamUi::Point | ParamUi::Point3) {
+                        prop(pr);
+                    }
+                });
+            }
+        }
+    }
+}
+
 fn new_comp(s: &mut Session, p: &Value) -> Result<Value> {
     check_rate(p, "comp.new")?;
     let name = str_p(p, "name").unwrap_or("Comp 1").to_string();
@@ -134,7 +196,12 @@ fn settings(s: &mut Session, p: &Value) -> Result<Value> {
             it.name = n.to_string();
         }
         let c = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
+        let (w, h) = (c.width, c.height);
         apply_settings(c, p, start)?;
+        let k = [f64::from(c.width) / f64::from(w), f64::from(c.height) / f64::from(h)];
+        if k != [1.0, 1.0] {
+            scale_layers_of(proj, cid, k);
+        }
         super::model3d::sync_geometry_options(proj, cid);
         Ok(())
     })?;
