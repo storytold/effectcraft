@@ -46,7 +46,9 @@ fn an_effect_without_a_counterpart_is_kept_with_its_values() {
     assert_eq!(
         names,
         [
+            ("CC Cylinder-0001", "Light"),
             ("CC Cylinder-0002", "Radius (%)"),
+            ("CC Cylinder-0003", ""),
             ("CC Cylinder-0004", "Rotation X"),
             ("CC Cylinder-0005", "Wire"),
             ("CC Cylinder-0006", "Light Color"),
@@ -54,8 +56,9 @@ fn an_effect_without_a_counterpart_is_kept_with_its_values() {
             ("CC Cylinder-0008", "Render"),
             ("CC Cylinder-0009", "Count"),
         ],
-        "flat, in order, without the group markers"
+        "flat, in order, the group markers in their places"
     );
+    assert!(["CC Cylinder-0001", "CC Cylinder-0003"].iter().all(|m| g.prop(m).unwrap().ui == ParamUi::Hidden), "unseen");
     assert_eq!(v(&g, "CC Cylinder-0002"), Value::Scalar(37.5));
     assert_eq!(v(&g, "CC Cylinder-0004"), Value::Scalar(12.5));
     assert_eq!(v(&g, "CC Cylinder-0005"), Value::Bool(true));
@@ -166,10 +169,10 @@ fn a_fully_addressable_pseudo_effect_is_not_a_loss() {
     assert_eq!(value, Some(Value::Scalar(4.0)));
 }
 
-/// A pseudo effect with a twirl-down group is a control-reference loss: the flat placeholder
-/// drops the group boundary, so After Effects' numeric indices can read another control.
+/// A twirl-down group's start and end keep their places, so After Effects' numeric indices
+/// (`fx(2)`) read the same control; what stays a loss is a match name no path can hold.
 #[test]
-fn a_pseudo_effect_with_a_group_is_a_control_reference_loss() {
+fn a_pseudo_effect_with_a_group_keeps_its_numbers() {
     let fx = Fx {
         match_name: "Pseudo/0.25",
         name: "Settings",
@@ -178,7 +181,8 @@ fn a_pseudo_effect_with_a_group_is_a_control_reference_loss() {
         data: vec![],
         keys: vec![],
     };
-    let (_, r) = placeholder_of(&fx);
+    let (g, r) = placeholder_of(&fx);
+    assert_eq!(g.props().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Group", "Speed", ""]);
     let found = losses(&r, LossCategory::Effects, "Pseudo/0.25");
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(found[0].contains("kept flat"), "{found:?}");

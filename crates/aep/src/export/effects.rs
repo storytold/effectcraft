@@ -29,7 +29,7 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use crate::effect_map::{Conv, EffectMap, Extra, HUE_SATURATION_MASTER, LEVELS_RGB, by_effect, by_match_name, popup_keys_match};
+use crate::effect_map::{Conv, EffectMap, Extra, HUE_SATURATION_MASTER, LEVELS_VALUES, by_effect, by_match_name, popup_keys_match};
 use crate::{AepFile, CURVE_IDENTITY, Chunk, CurvesData, MeshData, ParamKind};
 use effectcraft_keyframe::{Interp, Value};
 use effectcraft_project::{GroupKind, Layer, LayerId, Node, ParamUi, PropGroup, Property};
@@ -414,7 +414,7 @@ fn plan_layer_param(layer: &Layer, g: &PropGroup, target: &str, own: bool, prop:
     (pick != LayerPick::Owner).then_some(pick)
 }
 
-/// Hue/Saturation's master values or Levels' RGB values, as new arbitrary data (the prototype's
+/// Hue/Saturation's master values or Levels' values, as new arbitrary data (the prototype's
 /// default data with the values patched in); `None` when they are at the default.
 fn plan_extra(spec: &EffectMap, g: &PropGroup, pdefs: &HashMap<u16, ParDef>, here: &str, col: &mut Collector) -> Option<(u16, Vec<u8>)> {
     let ids: &[&str] = match spec.extra {
@@ -423,7 +423,7 @@ fn plan_extra(spec: &EffectMap, g: &PropGroup, pdefs: &HashMap<u16, ParDef>, her
             return None;
         }
         Extra::HueSaturation => &HUE_SATURATION_MASTER,
-        Extra::Levels => &LEVELS_RGB,
+        Extra::Levels => &LEVELS_VALUES,
     };
     let mut values = Vec::with_capacity(ids.len());
     for id in ids {
@@ -454,7 +454,7 @@ fn plan_extra(spec: &EffectMap, g: &PropGroup, pdefs: &HashMap<u16, ParDef>, her
             }
             put(&mut data, k * 4, &(r as i32).to_be_bytes()).ok()?;
         } else {
-            // The RGB channel's five f32 at 8.. (512-516).
+            // Five f32 per channel at 8.. (512-516).
             put(&mut data, 8 + k * 4, &(v as f32).to_be_bytes()).ok()?;
         }
     }
@@ -628,7 +628,7 @@ fn report_unmapped(g: &PropGroup, (effect, spec): (&str, &EffectMap), size: (f64
         // so they never get this far (they are reported).
         Extra::None | Extra::Lumetri | Extra::Cryptomatte | Extra::Extractor | Extra::Identifier | Extra::ColorLut => &[],
         Extra::HueSaturation => &HUE_SATURATION_MASTER,
-        Extra::Levels => &LEVELS_RGB,
+        Extra::Levels => &LEVELS_VALUES,
         Extra::Curves => &["channel", "rgb", "red", "green", "blue", "alpha"],
         Extra::MeshWarp => &["mesh"],
     };

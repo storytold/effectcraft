@@ -35,7 +35,9 @@
 //! import. Hue/Saturation's master values and Levels' values are arbitrary data, decoded by the
 //! reader (444-446, 512-516).
 
-use crate::effect_map::{CRYPTOMATTE_OUTPUT, Conv, EFFECTS, EffectMap, Extra, HUE_SATURATION_MASTER, LEVELS_RGB, ParamMap, popup_alias, popup_key};
+use crate::effect_map::{
+    CRYPTOMATTE_OUTPUT, Conv, EFFECTS, EffectMap, Extra, HUE_SATURATION_MASTER, HUE_SATURATION_RANGES, LEVELS_VALUES, ParamMap, popup_alias, popup_key,
+};
 use crate::{
     CryptomatteData, CurvesData, DefinitionSource, Effect as AepEffect, EffectDefinitions, EffectParam, ExtractorChannels, HueSaturationData,
     Layer as AepLayer, LayerRef, LevelsData, MeshData, ParamKind, ParamValue,
@@ -124,9 +126,8 @@ pub(crate) fn import_effects<'f, 'a>(
             set_enabled(&fx, &mut group, cx, &shown, col);
             // A pseudo effect renders nothing in After Effects either: its controls are all it
             // holds, so keeping them is no loss when they stay addressable, and it is not a
-            // plug-in to find. One that cannot answer every reference the original did (a
-            // twirl-down group's index, or a match name an expression uses) is a control-reference
-            // fidelity loss, so importing it takes the usual opt-in.
+            // plug-in to find. One that cannot answer every reference the original did (a match
+            // name an expression uses) is a control-reference fidelity loss, so importing it takes the usual opt-in.
             if crate::import::placeholder::is_pseudo(fx.match_name()) {
                 if !crate::import::placeholder::fully_addressable(&params) {
                     // Named once per match name, in a group of its own (apart from missing
@@ -134,7 +135,7 @@ pub(crate) fn import_effects<'f, 'a>(
                     let key = format!("{} (kept flat)", fx.match_name());
                     col.lose_unmapped_effect(&key, || {
                         format!(
-                            "{}: '{}' pseudo effect '{shown}' ({}) kept flat: an expression addressing its controls by match name, or by a numeric index that counts twirl-down groups, can resolve differently",
+                            "{}: '{}' pseudo effect '{shown}' ({}) kept flat: an expression addressing its controls by match name can resolve differently",
                             cx.comp,
                             cx.layer,
                             fx.match_name()
@@ -348,11 +349,12 @@ pub(crate) fn import_mapped(p: &EffectParam<'_, '_>, m: &ParamMap, cx: &LayerCtx
     // The expression of an effect parameter is stored as on any property (534).
     if let Some(stored) = p.stored() {
         // The expression evaluates in the units After Effects shows (a Glow midpoint 0.25, a popup's
-        // 1-based item), the property here holds the converted value (25, a 0-based item): with a
-        // conversion the expression would read and write the wrong scale, so it is reported instead.
+        // 1-based item), the property here holds the converted value (25): with a conversion the
+        // expression would read and write the wrong scale, so it is reported instead. Expressions
+        // count a popup's items from 1 here too, so one whose items are in the same order keeps it.
         let converted = match kind {
             Kind::EffectNumber(factor) => (factor - 1.0).abs() > f64::EPSILON,
-            Kind::EffectPopup(_) => true,
+            Kind::EffectPopup(_) => !popup_map.as_ref().is_some_and(|m| m.iter().zip(0u32..).all(|(ec, file)| *ec == Some(file))),
             _ => false,
         };
         if converted && stored.expression().is_some() {
@@ -531,7 +533,7 @@ fn remap_popup_keys(prop: &mut effectcraft_project::Property, map: &[Option<u32>
     }
 }
 
-/// Hue/Saturation's master values, Levels' RGB values: from the arbitrary data of `p`.
+/// Hue/Saturation's master values, Levels' values: from the arbitrary data of `p`.
 fn import_extra(fx: &AepEffect<'_, '_>, extra: Extra, p: &EffectParam<'_, '_>, here: &str, size: (u32, u32), group: &mut PropGroup, col: &mut Collector) {
     if p.is_animated() || p.stored().is_some_and(|s| s.expression().is_some()) {
         col.lose_with(LossCategory::Effects, || format!("{here}: keyframes or an expression on {} are not imported", p.name));
@@ -560,19 +562,27 @@ fn import_extra(fx: &AepEffect<'_, '_>, extra: Extra, p: &EffectParam<'_, '_>, h
                 for (id, v) in HUE_SATURATION_MASTER.iter().zip(d.master) {
                     set(id, f64::from(v));
                 }
-                if !d.ranges_are_default() {
-                    col.lose_with(LossCategory::Effects, || format!("{here}: the colour ranges (Reds ... Magentas) are not imported (not sampled)"));
+                // Then 28 bytes a range: its four points in degrees, hue, saturation, lightness.
+                for ((range, centre), v) in HUE_SATURATION_RANGES.iter().zip((0..6).map(|i| f64::from(i) * 60.0)).zip(data.get(12..).unwrap_or_default().as_chunks::<28>().0) {
+                    let v: Vec<f64> = v.as_chunks::<4>().0.iter().map(|b| f64::from(i32::from_be_bytes(*b))).collect();
+                    let [a, b, c, d, hue, saturation, lightness] = v[..] else { continue };
+                    // The points around the range's centre: Reds start at 345, which is -15.
+                    let near = |x: f64| centre + (x - centre + 180.0).rem_euclid(360.0) - 180.0;
+                    set(&format!("{range}RangeStart"), near(b));
+                    set(&format!("{range}RangeEnd"), near(c));
+                    set(&format!("{range}StartFalloff"), (b - a).rem_euclid(360.0));
+                    set(&format!("{range}EndFalloff"), (d - c).rem_euclid(360.0));
+                    set(&format!("{range}Hue"), hue);
+                    set(&format!("{range}Saturation"), saturation);
+                    set(&format!("{range}Lightness"), lightness);
                 }
             }
             None => col.lose_with(LossCategory::DamagedData, || format!("{here}: the Hue/Saturation data is unreadable, defaults used")),
         },
         Extra::Levels => match LevelsData::parse(data) {
             Some(d) => {
-                for (id, v) in LEVELS_RGB.iter().zip(d.channels[0]) {
-                    set(id, f64::from(v));
-                }
-                if d.channels[1..].iter().any(|c| *c != LevelsData::DEFAULT_CHANNEL) {
-                    col.lose_with(LossCategory::Effects, || format!("{here}: the per-channel values (Red, Green, Blue, Alpha) are not imported (not sampled)"));
+                for (id, v) in LEVELS_VALUES.iter().zip(d.channels.iter().flatten()) {
+                    set(id, f64::from(*v));
                 }
             }
             None => col.lose_with(LossCategory::DamagedData, || format!("{here}: the Levels data is unreadable, defaults used")),
