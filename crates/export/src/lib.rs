@@ -3,9 +3,9 @@
 //! | Format | Container / files | Video | Alpha | Audio |
 //! |---|---|---|---|---|
 //! | H.264 | MP4 | `craft_video::h264` High, 8-bit 4:2:0 BT.709 limited, VBR | no | AAC-LC (`craft_audio::aac`), mono/stereo |
-//! | ProRes | QuickTime MOV | FilmCraft ProRes 422 Proxy/LT/422/HQ, 10-bit; 4444/4444 XQ 4:4:4 | 4444 (16-bit alpha coding) | PCM 16/24-bit or 32-bit float, mono/stereo |
+//! | ProRes | QuickTime MOV | FilmCraft ProRes 422 Proxy/LT/422/HQ, 10-bit; 4444/4444 XQ 12-bit 4:4:4 | 4444 (16-bit alpha coding) | PCM 16/24-bit or 32-bit float, mono/stereo |
 //! | Uncompressed | QuickTime MOV (`raw `) | 8-bit RGB (depth 24, rows padded to even bytes) or ARGB (depth 32) | RGB + Alpha (straight or premultiplied) | PCM 16/24-bit or 32-bit float, mono/stereo |
-//! | PNG / JPEG / TIFF sequence | one file per frame | 8-bit | PNG, TIFF | — |
+//! | PNG / JPEG / TIFF sequence | one file per frame | 8-bit, optionally 16-bit for PNG and TIFF | PNG, TIFF | — |
 //! | OpenEXR sequence | one file per frame, scan lines | 32-bit float (default) or half float, linear light, premultiplied; compression None, RLE, ZIPS, ZIP (default), PIZ, PXR24, B44, B44A, DWAA, DWAB | yes | — |
 //! | Targa sequence | one file per frame | uncompressed 8-bit: 24-bit RGB, 32-bit RGB + Alpha (8 alpha bits), 8-bit grey for Alpha; top-left origin | yes (straight or premultiplied) | — |
 //! | Animated GIF | GIF89a | 256-colour palette per frame (NeuQuant) | 1-bit | — |
@@ -24,7 +24,8 @@
 //!
 //! Frames render in batches limited by thread count and estimated memory, then go to
 //! the encoder in order. They share the job's layer cache, as viewer frames share the viewer's:
-//! static and transform-only layers render once per job. Progress is reported after each batch through a callback that can cancel
+//! static and transform-only layers render once per job. Progress is reported after each batch (and, while closed GOPs
+//! encode in parallel, after each pass over them, counting the frames encoded) through a callback that can cancel
 //! the job by returning `false`. Codecs and the MP4/MOV muxer are FilmCraft's pure-Rust crates
 //! (plan ADR 0001); nothing outside this crate touches them.
 //!
@@ -34,8 +35,10 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 mod admission;
+mod deep;
 mod encode;
 pub mod exr_out;
+mod gop;
 mod hevc_av1;
 mod out;
 mod pipeline;
@@ -202,7 +205,7 @@ pub enum JobRenderer {
     Cpu,
 }
 
-/// Progress after a batch of frames.
+/// Progress after a batch of frames, or after a pass of parallel GOP encoding.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Progress {
     pub done: u64,
@@ -260,7 +263,9 @@ pub fn wants_audio(job: &Job) -> bool {
         }
 }
 
-/// Run the export (blocking). `progress` is called after every batch; returning `false` cancels.
+/// Run the export (blocking). `progress` is called after every batch and, while closed GOPs encode
+/// in parallel, after each pass within one: `done` then includes frames encoded ahead of the muxer.
+/// Returning `false` cancels.
 pub fn export(job: &Job, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
     effectcraft_render::passes::block_on(export_async(job, progress))
 }
@@ -591,11 +596,16 @@ fn write_still<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, img: &I
                 .map_err(|e| ExportError::Encode(e.to_string()))
         }
         OutputFormat::PngSequence | OutputFormat::TiffSequence | OutputFormat::TargaSequence => {
-            let px = cx.pixels(img, comp, channels, w, h);
-            let (data, ct) = match channels {
-                Channels::Rgba => (px, ExtendedColorType::Rgba8),
-                Channels::Alpha => (px.as_chunks::<4>().0.iter().map(|p| p[0]).collect(), ExtendedColorType::L8),
-                Channels::Rgb => (px.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect(), ExtendedColorType::Rgb8),
+            let (data, ct) = if cx.output.output_bits() == 16 {
+                let source = deep::Source { img, channels, mode: cx.output.alpha_mode, bg: comp.background };
+                source.still(w, h)
+            } else {
+                let px = cx.pixels(img, comp, channels, w, h);
+                match channels {
+                    Channels::Rgba => (px, ExtendedColorType::Rgba8),
+                    Channels::Alpha => (px.as_chunks::<4>().0.iter().map(|p| p[0]).collect(), ExtendedColorType::L8),
+                    Channels::Rgb => (px.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect(), ExtendedColorType::Rgb8),
+                }
             };
             match fmt {
                 OutputFormat::PngSequence => return write_png(file, &data, w, h, ct),

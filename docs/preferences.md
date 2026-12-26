@@ -127,8 +127,9 @@ Commands (CLI, MCP, control channel):
   Rendering projects) keep one frame per thread in flight, so their memory grows with the core
   count. Set `EFFECTCRAFT_CPU_INFLIGHT` to a whole number of frames (at least 1) to cap the
   frames in flight of every Render Queue render and export, `effectcraft-cli render` included
-  ([#1615](https://github.com/storytold/effectcraft/issues/1615)); previews don't read it. One
-  exception: while a job on GPU Acceleration times both compositors on its first frames, it
+  ([#1615](https://github.com/storytold/effectcraft/issues/1615)); previews don't read it. The
+  CPU cap, set or fitted, also limits how many frames constant-quality exports encode in parallel.
+  One exception: while a job on GPU Acceleration times both compositors on its first frames, it
   renders them under the cap but keeps them all (up to 12) until it has chosen. That timing
   picks the compositor that a job of 12 frames or more renders every frame on (the render log
   names it and why). `EFFECTCRAFT_RQ_RENDERER` set to `gpu` or `cpu` skips it and renders on
@@ -209,7 +210,17 @@ Commands (CLI, MCP, control channel):
 - `export.segmentSequences`, `export.segmentSequenceFiles`: sequences split into numbered
   folders of N files; `export.segmentMovies`, `export.segmentMovieMb`: movies split into
   numbered files of about N MB (cut at the frame count the output's data rate gives)
-- `export.appendBitsToName`: `Comp 1.png` → `Comp 1_16bpc.png`
+- `export.appendBitsToName`: `Comp 1.png` → `Comp 1_8bpc.png`. The suffix follows the output module’s colour
+  depth or, for audio-only files, its sample width. The render depth can differ.
+  `renderQueue.formats` lists `bitDepths` across codecs and `webmBitDepths` for VP9 and AV1. Queue items
+  report `renderBits` and `outputBits`, with a separate `outputBits` for each extra output.
+  The reported `outputPath` and `logPath` include the suffix before any segment numbering.
+  Turning the preference off restores the original name because the saved template stays unchanged.
+  ProRes 422 uses 10-bit colour. The 4444 profiles use 12-bit colour, including when
+  RGB + Alpha selects 4444 automatically. An 8 bpc render still has only 8 bits of source precision.
+  PNG and TIFF default to 8 bits. Set `stillBitDepth` to `16` in `renderQueue.add`,
+  `renderQueue.setOutputModule` or `render.addOutputModule` for 16-bit integer samples.
+  Use a 16 or 32 bpc render to retain fine gradients.
 - `audio.previewSampleRate`: the rate previews are mixed at (and the device is opened at, when
   it supports it)
 - `disk.diskCacheEnabled`, `disk.diskCacheMaxGb`, `disk.diskCacheFolder`: the persistent disk

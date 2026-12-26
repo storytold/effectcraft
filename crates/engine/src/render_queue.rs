@@ -588,24 +588,10 @@ pub(crate) fn default_output_base(home: Option<std::path::PathBuf>) -> Option<st
     Some(if movies.is_dir() { movies } else { home })
 }
 
-/// Bits per channel an output format writes for a project bit depth (named in the file when
-/// Settings ▸ Export ▸ Append Bit Depth to File Name is on).
-pub fn output_bits(format: OutputFormat, depth: effectcraft_project::BitDepth) -> u32 {
-    use effectcraft_project::BitDepth;
-    let project = match depth {
-        BitDepth::Bpc8 => 8,
-        BitDepth::Bpc16 => 16,
-        BitDepth::Bpc32 => 32,
-    };
-    match format {
-        // The default; a module's half float ([`OutputModule::exr_bit_depth`]) is read where the
-        // module is known.
-        OutputFormat::ExrSequence => 32,
-        OutputFormat::PngSequence | OutputFormat::TiffSequence => project.min(16),
-        OutputFormat::ProRes => 10,
-        OutputFormat::Wav | OutputFormat::Aiff => 16,
-        _ => 8,
-    }
+/// Depth for a format's default module. Render depth does not select a file sample type.
+/// Use [`OutputModule::output_bits`] when the codec or sample type is known.
+pub fn output_bits(format: OutputFormat, _depth: effectcraft_project::BitDepth) -> u32 {
+    OutputModule::for_format(format).output_bits()
 }
 
 pub(crate) fn unix_now() -> u64 {
@@ -911,10 +897,17 @@ impl Session {
     /// the project's folder (an unsaved project's against ~/Movies or home). `None` when the comp is gone or the
     /// output is empty ("Needs Output").
     pub fn resolve_output(&self, item: &RenderQueueItem) -> Option<String> {
-        self.resolve_module_output(item, &item.output)
+        self.resolve_module(item, &item.output)
     }
 
-    pub(crate) fn resolve_module_output(&self, item: &RenderQueueItem, module: &OutputModule) -> Option<String> {
+    /// The path used for rendering and command results, before splitting into segments.
+    /// Keep the editable Output To name free of preference-derived suffixes.
+    pub(crate) fn render_output_path(&self, item: &RenderQueueItem, module: &OutputModule) -> Option<String> {
+        let path = self.resolve_module(item, module)?;
+        Some(self.prefs.output_name(&path, module.output_bits()))
+    }
+
+    fn resolve_module(&self, item: &RenderQueueItem, module: &OutputModule) -> Option<String> {
         let comp = self.project.comp(item.comp)?;
         let name = self.project.item(item.comp).map(|i| i.name.clone()).unwrap_or_default();
         let tpl = module.output.trim();
@@ -1040,17 +1033,14 @@ impl Session {
     pub(crate) fn outputs_of(&self, it: &RenderQueueItem, formats: Option<&[OutputFormat]>) -> Result<Vec<PlannedOutput>, RenderStatus> {
         let mut modules = vec![];
         for (module, om) in it.output_modules().enumerate() {
-            let mut m = it.clone();
-            // Never copy the last run's history into each segment.
-            m.last_outputs.clear();
-            m.output = om.clone();
-            match self.resolve_output(&m) {
+            match self.render_output_path(it, om) {
                 Some(p) if formats.is_none_or(|f| f.contains(&om.format)) => {
+                    let mut m = it.clone();
+                    // Never copy the last run's history into each segment.
+                    m.last_outputs.clear();
+                    m.output = om.clone();
                     // Settings ▸ Export: Append Bit Depth to File Name, Segment Sequences /
                     // Movie Files.
-                    let bits =
-                        if om.format == OutputFormat::ExrSequence { om.exr_bit_depth.bits() } else { output_bits(om.format, self.project.settings.bit_depth) };
-                    let p = self.prefs.output_name(&p, bits);
                     modules.extend(self.segments(&m, &p).into_iter().enumerate().map(|(segment, (item, path))| PlannedOutput {
                         item,
                         path,

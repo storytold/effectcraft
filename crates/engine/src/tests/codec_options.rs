@@ -4,6 +4,7 @@ use effectcraft_project::render_queue::{Channels, CodecProfile, OpusApplication,
 use serde_json::json;
 
 use crate::Session;
+use crate::render_queue::PlannedOutput;
 
 fn session() -> Session {
     let mut s = Session::default();
@@ -340,4 +341,96 @@ fn audio_options_skip_the_items_whose_format_cannot_use_them() {
     let err = s.execute("renderQueue.setOutputModule", json!({"items": [h, h2], "opusApplication": "voice"})).unwrap_err();
     assert!(err.to_string().contains("opusApplication"), "{err}");
     assert_eq!(s.project.render_queue, snapshot);
+}
+
+#[test]
+fn output_depth_follows_each_writer_even_when_the_render_is_deep() {
+    use effectcraft_project::render_queue::{AudioFormat, OutputModule, RenderQueueItem};
+    let mut s = session();
+    s.execute("file.projectSettings", json!({"bitDepth":32})).unwrap();
+    s.execute("prefs.set", json!({"values": {"export.appendBitsToName": true}})).unwrap();
+    let mut item = RenderQueueItem::new(1, s.active_comp_id().unwrap());
+    let module = |format, codec, audio| {
+        let mut om = OutputModule::for_format(format);
+        om.codec.profile = CodecProfile::Main10;
+        om.webm_codec = codec;
+        om.audio_format = audio;
+        om
+    };
+    use AudioFormat::{F32, S24};
+    use OutputFormat::*;
+    use WebmVideoCodec::{Av1 as WebAv1, Vp9};
+    item.output = module(PngSequence, Vp9, S24);
+    item.extra_outputs = vec![
+        module(TiffSequence, Vp9, S24),
+        module(Hevc, Vp9, S24),
+        module(Av1, Vp9, S24),
+        module(WebM, Vp9, S24),
+        module(WebM, WebAv1, S24),
+        module(Wav, Vp9, S24),
+        module(Aiff, Vp9, F32),
+    ];
+    let paths = s.outputs_of(&item, None).unwrap();
+    let depths = [8, 8, 10, 10, 8, 10, 24, 32];
+    assert_eq!(paths.len(), depths.len());
+    for (PlannedOutput { item: om, path, .. }, bits) in paths.iter().zip(depths) {
+        assert!(path.contains(&format!("_{bits}bpc")), "{:?} {path}", om.output.format);
+    }
+}
+
+#[test]
+fn format_depths_and_selected_depth_distinguish_main10_from_vp9() {
+    let mut s = session();
+    let formats = s.execute("renderQueue.formats", json!({})).unwrap();
+    let depths = |id| formats["formats"].as_array().unwrap().iter().find(|f| f["id"] == id).unwrap()["bitDepths"].clone();
+    assert_eq!(depths("Hevc"), json!([8, 10]));
+    assert_eq!(formats["webmBitDepths"]["vp9"], json!([8]));
+    assert_eq!(formats["webmBitDepths"]["av1"], depths("Av1"));
+    assert_eq!(depths("TargaSequence"), json!([8]));
+    assert_eq!(depths("Wav"), json!([16, 24, 32]));
+    let a = s.execute("renderQueue.add", json!({"format":"webm","webmCodec":"av1","profile":"main10"})).unwrap();
+    assert_eq!(a["outputBits"], 10);
+    let b = s.execute("renderQueue.setOutputModule", json!({"item": a["item"],"webmCodec":"vp9"})).unwrap();
+    assert_eq!(b["outputBits"], 8);
+}
+
+#[test]
+fn sixteen_bit_sequences_are_opt_in_and_independent_of_render_depth() {
+    let mut s = session();
+    let a = s.execute("renderQueue.add", json!({"format":"png","colorDepth":"32"})).unwrap();
+    assert_eq!((&a["renderBits"], &a["outputBits"]), (&json!(32), &json!(8)));
+    let b = s.execute("renderQueue.setOutputModule", json!({"item":a["item"],"stillBitDepth":16})).unwrap();
+    assert_eq!(b["outputBits"], 16);
+    let c = s.execute("render.addOutputModule", json!({"item":a["item"],"format":"tiff","stillBitDepth":16})).unwrap();
+    assert_eq!(c["extraOutputs"][0]["outputBits"], 16);
+    for (format, depth) in [("png", 32), ("jpeg", 16), ("tga", 16)] {
+        assert!(s.execute("renderQueue.setOutputModule", json!({"item":a["item"],"format":format,"stillBitDepth":depth})).is_err());
+    }
+}
+
+#[test]
+fn queue_reports_the_depth_tagged_destinations_the_writer_uses() {
+    let mut s = session();
+    s.execute("prefs.set", json!({"values": {"export.appendBitsToName": true}})).unwrap();
+    let a = s.execute("renderQueue.add", json!({"format":"hevc","profile":"main10","log":"plusSettings"})).unwrap();
+    s.execute("render.addOutputModule", json!({"item":a["item"],"format":"tiff","stillBitDepth":16})).unwrap();
+    let list = s.execute("renderQueue.list", json!({})).unwrap();
+    let item = &list["items"][0];
+    let paths = s.outputs_of(&s.project.render_queue[0], None).unwrap();
+    assert_eq!(item["outputPath"], paths[0].path);
+    assert_eq!(item["extraOutputs"][0]["outputPath"], paths[1].path);
+    assert_eq!(item["logPath"], effectcraft_project::render_queue::log_path(&paths[0].path));
+}
+
+#[test]
+fn queued_frames_and_proxies_report_the_tag_without_changing_the_template() {
+    let mut s = session();
+    s.execute("prefs.set", json!({"values": {"export.appendBitsToName": true}})).unwrap();
+    for (command, params) in [("comp.saveFrameAs", json!({"queue":true})), ("file.createProxy", json!({"kind":"movie"}))] {
+        let result = s.execute(command, params).unwrap();
+        let item = s.project.render_queue.last().unwrap();
+        let destination = &s.outputs_of(item, None).unwrap()[0].path;
+        assert_eq!(result["output"], *destination, "{command}");
+        assert_ne!(s.resolve_output(item).as_ref(), Some(destination), "{command}");
+    }
 }

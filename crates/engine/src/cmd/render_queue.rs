@@ -398,6 +398,21 @@ fn refuse_audio(skips: &mut Option<&mut AudioSkips>, option: &'static str, e: En
     }
 }
 
+fn apply_still_depth(om: &mut OutputModule, p: &Value, cmd: &str) -> Result<()> {
+    if let Some(bits) = uint_p(p, "stillBitDepth")? {
+        use effectcraft_project::render_queue::StillBitDepth;
+        if !matches!(om.format, OutputFormat::PngSequence | OutputFormat::TiffSequence) {
+            return Err(bad(cmd, "stillBitDepth requires PNG or TIFF"));
+        }
+        om.still_bit_depth = match bits {
+            8 => StillBitDepth::Bpc8,
+            16 => StillBitDepth::Bpc16,
+            _ => return Err(bad(cmd, "stillBitDepth: 8|16")),
+        };
+    }
+    Ok(())
+}
+
 /// Apply Output Module parameters (`template` first). `roi`: the viewer's region of interest
 /// (captured by `crop.useRoi`).
 ///
@@ -542,6 +557,8 @@ fn apply_output(
             any = true;
         }
     }
+    // The output extension may have selected a different format above.
+    apply_still_depth(om, p, cmd)?;
     // The output path can switch the module to or from H.264.
     use effectcraft_project::render_queue::H264Preset;
     let preset = |s: &str| match s.to_ascii_lowercase().as_str() {
@@ -660,7 +677,10 @@ fn item_json(s: &Session, it: &RenderQueueItem, index: usize) -> Value {
         o.insert("index".into(), json!(index + 1));
         o.insert("compName".into(), json!(name));
         o.insert("statusLabel".into(), json!(it.status.label()));
-        o.insert("outputPath".into(), json!(s.resolve_output(it)));
+        let output_path = s.render_output_path(it, &it.output);
+        o.insert("outputPath".into(), json!(output_path));
+        o.insert("renderBits".into(), json!(it.settings.color_depth.resolve(s.project.settings.bit_depth).bits()));
+        o.insert("outputBits".into(), json!(it.output.output_bits()));
         o.insert("renderSettingsSummary".into(), json!(it.settings.summary()));
         o.insert("outputModuleSummary".into(), json!(it.output.summary()));
         if let Some(module) = o.get_mut("output") {
@@ -671,13 +691,17 @@ fn item_json(s: &Session, it: &RenderQueueItem, index: usize) -> Value {
                 report_audio(om, module);
             }
         }
-        let extra: Vec<Value> = it.extra_outputs.iter().map(|om| json!({"summary": om.summary(), "outputPath": s.resolve_module_output(it, om)})).collect();
+        let extra: Vec<Value> = it
+            .extra_outputs
+            .iter()
+            .map(|om| json!({"summary": om.summary(), "outputPath": s.render_output_path(it, om), "outputBits": om.output_bits()}))
+            .collect();
         o.insert("outputModules".into(), json!(it.extra_outputs.len() + 1));
         o.insert("extraOutputs".into(), Value::Array(extra));
         o.insert("postRenderAction".into(), json!(it.post_render.label()));
         o.insert("logLabel".into(), json!(it.log.label()));
         // Errors Only writes its log only when the render fails, so it is shown once it exists.
-        if let Some(p) = s.resolve_output(it) {
+        if let Some(p) = output_path {
             let log = effectcraft_project::render_queue::log_path(&p);
             if it.log != RenderLog::ErrorsOnly || s.services.exists(&log) {
                 o.insert("logPath".into(), json!(log));
@@ -1108,6 +1132,7 @@ fn formats(s: &mut Session, _: &Value) -> Result<Value> {
                 "label": f.label(),
                 "extension": f.extension(),
                 "sequence": f.is_sequence(),
+                "bitDepths": f.bit_depths(),
                 "alpha": f.supports_alpha(),
                 "audio": f.supports_audio(),
                 "available": avail.contains(f),
@@ -1127,6 +1152,7 @@ fn formats(s: &mut Session, _: &Value) -> Result<Value> {
         "webmCodecs": ["vp9", "av1"],
         "aacKbpsPerChannel": AAC_KBPS_PER_CHANNEL,
         "opusSampleRate": OPUS_RATE,
+        "webmBitDepths": {"vp9": [8], "av1": OutputFormat::Av1.bit_depths()},
         "opusApplications": ["audio", "voice"],
     }))
 }
@@ -1437,7 +1463,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Render Queue",
             ["Composition"],
             ["Cmd+M", "Cmd+Shift+/"],
-            "{comp?: id|name, comps?: [id|name, …] (one item each, one undo step), template?: Render Settings template, format?: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff, output?: path|template, log?: errorsOnly|plusSettings|plusPerFrameInfo, quality?: best|draft|1-100 (jpeg, webm), resolution?: full|half|third|quarter|scale, proxyUse?, effects?, solo?, guideLayers?, colorDepth?, frameBlending?, fieldRender?, pulldown?, motionBlur?, timeSpan?: workArea|comp|custom, start?: s, end?: s, duration?: s, frameRate?: fps|null, skipExisting?: bool, storageOverflow?: bool, channels?: rgb|rgba|alpha, color?, bitrate?: kbps, h264Preset?: speed|balanced|quality, webmBitrate?, keyframeInterval?, proresProfile?, exrCompression?, exrBitDepth?, profile?, level?, rateControl?, webmCodec?, audioBitrate?: WebM Opus kbps, opusApplication?, crop?, resize?, audio?: auto|on|off, sampleRate?: Hz (WebM fixed at 48000), audioChannels?, audioFormat?, loop?: bool (values as in setRenderSettings / setOutputModule)}",
+            "{comp?: id|name, comps?: [id|name, …] (one item each, one undo step), template?: Render Settings template, format?: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff, output?: path|template, log?: errorsOnly|plusSettings|plusPerFrameInfo, quality?: best|draft|1-100 (jpeg, webm), resolution?: full|half|third|quarter|scale, proxyUse?, effects?, solo?, guideLayers?, colorDepth?, frameBlending?, fieldRender?, pulldown?, motionBlur?, timeSpan?: workArea|comp|custom, start?: s, end?: s, duration?: s, frameRate?: fps|null, skipExisting?: bool, storageOverflow?: bool, channels?: rgb|rgba|alpha, color?, bitrate?: kbps, h264Preset?: speed|balanced|quality, webmBitrate?, keyframeInterval?, proresProfile?, exrCompression?, stillBitDepth?, exrBitDepth?, profile?, level?, rateControl?, webmCodec?, audioBitrate?: WebM Opus kbps, opusApplication?, crop?, resize?, audio?: auto|on|off, sampleRate?: Hz (WebM fixed at 48000), audioChannels?, audioFormat?, loop?: bool (values as in setRenderSettings / setOutputModule)}",
             can_add,
             add
         ),
@@ -1465,7 +1491,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Output Module Settings...",
             [],
             None,
-            "{item?|index?|items?: [id, …], module?: n (1 = first), template?: name, format?: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff, channels?: rgb|rgba|alpha, color?: straight|premultiplied, quality?: 1-100, bitrate?: kbps, h264Preset?: speed|balanced|quality, webmBitrate?: bool, keyframeInterval?: frames (0 = auto), proresProfile?: proxy|lt|standard|hq|4444|4444xq, exrCompression?: none|rle|zips|zip|piz|pxr24|b44|b44a|dwaa|dwab (OpenEXR, scan lines; default zip; lossy: pxr24 on float, b44/b44a on half, dwaa/dwab), exrBitDepth?: half|float (OpenEXR; default float), profile?: main|main10 (HEVC/AV1), level?: auto|4.1, rateControl?: bitrate|quality, webmCodec?: vp9|av1, audioBitrate?: WebM Opus kbps, opusApplication?: audio|voice, crop?: bool|{useRoi?, roi?, top?, left?, bottom?, right?}, cropTop?, cropLeft?, cropBottom?, cropRight?, resize?: bool|{preset?, width?, height?, lockAspect?, quality?: low|high}, resizeWidth?, resizeHeight?, postRenderAction?: none|import|importAndReplace|setProxy, audio?: auto|on|off, sampleRate?: Hz (WebM fixed at 48000), audioChannels?: mono|stereo, audioFormat?: 16|24|32, loop?: bool, output?}",
+            "{item?|index?|items?: [id, …], module?: n (1 = first), template?: name, format?: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff, channels?: rgb|rgba|alpha, color?: straight|premultiplied, quality?: 1-100, bitrate?: kbps, h264Preset?: speed|balanced|quality, webmBitrate?: bool, keyframeInterval?: frames (0 = auto), proresProfile?: proxy|lt|standard|hq|4444|4444xq, exrCompression?: none|rle|zips|zip|piz|pxr24|b44|b44a|dwaa|dwab (OpenEXR, scan lines; default zip; lossy: pxr24 on float, b44/b44a on half, dwaa/dwab), stillBitDepth?: 8|16 (PNG or TIFF, default 8), exrBitDepth?: half|float (OpenEXR; default float), profile?: main|main10 (HEVC/AV1), level?: auto|4.1, rateControl?: bitrate|quality, webmCodec?: vp9|av1, audioBitrate?: WebM Opus kbps, opusApplication?: audio|voice, crop?: bool|{useRoi?, roi?, top?, left?, bottom?, right?}, cropTop?, cropLeft?, cropBottom?, cropRight?, resize?: bool|{preset?, width?, height?, lockAspect?, quality?: low|high}, resizeWidth?, resizeHeight?, postRenderAction?: none|import|importAndReplace|setProxy, audio?: auto|on|off, sampleRate?: Hz (WebM fixed at 48000), audioChannels?: mono|stereo, audioFormat?: 16|24|32, loop?: bool, output?}",
             has_items,
             set_output_module
         ),
@@ -1483,7 +1509,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Output Module",
             ["Composition"],
             None,
-            "{item?|index? (default: the last item), format?, output?, channels?, quality?, bitrate?, h264Preset?, proresProfile?, exrCompression?, exrBitDepth?, audio?}",
+            "{item?|index? (default: the last item), format?, output?, channels?, quality?, bitrate?, h264Preset?, proresProfile?, exrCompression?, exrBitDepth?, stillBitDepth?, audio?}",
             has_items,
             add_output_module
         ),
