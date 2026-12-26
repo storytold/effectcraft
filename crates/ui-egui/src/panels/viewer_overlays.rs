@@ -15,7 +15,7 @@ use effectcraft_engine::{KeyRef, VertexRef};
 use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, vec2};
 use serde_json::json;
 
-use super::viewer::ViewerMap;
+use super::viewer::{ViewerMap, drag_inverse};
 use crate::EffectcraftApp;
 use crate::state::Tool;
 
@@ -954,7 +954,7 @@ pub(crate) fn begin_key_drag(app: &mut EffectcraftApp, ectx: &EvalCtx, hits: &[K
 /// Start a free-transform drag on the box: a handle scales about the opposite one (corners both
 /// axes, edges one), inside moves, just outside a corner rotates about the centre.
 pub(crate) fn begin_ft_drag(f: &FtBox, press: Pos2, map: &ViewerMap) -> Option<Drag> {
-    let inv = f.m.inverse()?;
+    let inv = drag_inverse(&f.m)?;
     let c = map.to_comp(press);
     let lp = inv.apply(gv2(c[0], c[1]));
     let lp = [lp.x, lp.y];
@@ -982,12 +982,12 @@ pub(crate) fn begin_feather(app: &mut EffectcraftApp, ectx: &EvalCtx, paths: &[P
     let _ = ectx;
     for p in paths.iter().filter(|p| p.is_mask) {
         if let Some((i, _)) = p.feather.iter().find(|(_, h)| h.distance(press) < 7.0) {
-            return Some(Drag::Feather { layer: p.layer, mask: p.uid, index: *i, inv: p.m.inverse()? });
+            return Some(Drag::Feather { layer: p.layer, mask: p.uid, index: *i, inv: drag_inverse(&p.m)? });
         }
     }
     let masks: Vec<PathInfo> = paths.iter().filter(|p| p.is_mask).cloned().collect();
     let (layer, uid, seg, t) = segment_at(&masks, map, press, 10.0)?;
-    let inv = masks.iter().find(|p| p.layer == layer && p.uid == uid)?.m.inverse()?;
+    let inv = drag_inverse(&masks.iter().find(|p| p.layer == layer && p.uid == uid)?.m)?;
     let r = app.session.execute("mask.featherPoint.add", json!({"layer": layer.0, "mask": uid, "segment": seg, "t": t, "radius": 0}));
     match r {
         Ok(v) => Some(Drag::Feather { layer, mask: uid, index: v["index"].as_u64()? as usize, inv }),

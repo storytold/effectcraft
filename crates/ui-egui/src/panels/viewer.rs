@@ -1443,7 +1443,7 @@ fn puppet_click_layer(app: &EffectcraftApp, ectx: &EvalCtx, layers: &[(&Layer, s
 
 /// Drag a path point (and the other selected ones), selecting it first (Shift: adding it).
 fn begin_vertex_drag(app: &mut EffectcraftApp, map: &ViewerMap, h: &VertexHit, press: Pos2, mods: egui::Modifiers) -> Option<Gesture> {
-    let inv = h.l2c.inverse()?;
+    let inv = drag_inverse(&h.l2c)?;
     let me = json!({"layer": h.layer.0, "mask": h.mask, "index": h.index});
     let selected = app.session.state.selected_vertices.iter().any(|v| v.layer == h.layer && v.mask == h.mask && v.index == h.index);
     if !selected {
@@ -1455,7 +1455,7 @@ fn begin_vertex_drag(app: &mut EffectcraftApp, map: &ViewerMap, h: &VertexHit, p
 
 /// Pull new symmetric tangents out of a path point.
 fn pull_tangents(h: &VertexHit, press: Pos2) -> Option<Gesture> {
-    let inv = h.l2c.inverse()?;
+    let inv = drag_inverse(&h.l2c)?;
     Some(Gesture::Pen { layer: h.layer, mask: h.mask, index: h.index, vertex: h.vertex, inv, press })
 }
 
@@ -1478,7 +1478,7 @@ fn begin_handle_scale(app: &EffectcraftApp, ectx: &EvalCtx, comp: &Comp, lid: La
     let layer = comp.layer(lid).cloned()?;
     let tr = layer.transform()?;
     let (l2c, _) = l2c(ectx, &layer);
-    let inv = l2c.inverse()?;
+    let inv = drag_inverse(&l2c)?;
     let a = ectx.v3(&layer, tr, "anchor", [0.0; 3]);
     let lp = inv.apply(gv2(cpt[0], cpt[1]));
     let hp = handle_point(effectcraft_engine::render::content_bounds(ectx, &layer)?, hi);
@@ -1496,7 +1496,7 @@ fn begin_handle_scale(app: &EffectcraftApp, ectx: &EvalCtx, comp: &Comp, lid: La
 }
 
 fn tangent_drag(h: &VertexHit, one_side: bool) -> Option<Gesture> {
-    let inv = h.l2c.inverse()?;
+    let inv = drag_inverse(&h.l2c)?;
     Some(Gesture::Tangent { layer: h.layer, mask: h.mask, index: h.index, out: h.tangent == Some(true), vertex: h.vertex, inv, one_side })
 }
 
@@ -1695,7 +1695,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                     PinPart::Center => {}
                 }
                 let l = comp.layer(h.layer)?;
-                let inv = fx2c(ectx, l).inverse()?;
+                let inv = drag_inverse(&fx2c(ectx, l))?;
                 if mods.command {
                     let lp = inv.apply(gv2(cpt[0], cpt[1]));
                     let began = ui.input(|i| i.time);
@@ -2239,7 +2239,7 @@ fn phase_stopped(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, re
                 }
                 Gesture::Create { tool, start } => {
                     let end = map.to_comp(pos);
-                    create_shape(app, tool, start, end, mods);
+                    create_shape(app, ectx, tool, start, end, mods);
                 }
                 Gesture::Overlay(ov::Drag::Roi { start, keep }) => {
                     let c = map.to_comp(pos);
@@ -2616,7 +2616,7 @@ use geometry::{
 };
 #[cfg(test)]
 use geometry::{box_corners, project_clipped, project_segment};
-pub(crate) use geometry::{from_effect_space, fx2c, l2c, layer_outline, layer_quad, path_vertex_delta};
+pub(crate) use geometry::{drag_inverse, from_effect_space, fx2c, l2c, layer_outline, layer_quad, path_vertex_delta};
 use gesture::{Gesture, HANDLE, ROTO_HINT, pen_id, roi_drag, roi_handles, vertex_grab_radius};
 pub(crate) use shapes::{click_pick, layer_at, layer_at_including_locked, layer_hit, layers_at, pick, selectable_layers};
 use shapes::{create_shape, draw_shape_ghost, shape_drag};
