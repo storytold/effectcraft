@@ -463,8 +463,8 @@ mod tests {
         }
     }
 
-    /// A movie file is never read on the picture clock, so the project's own record holds it, and reading it again
-    /// keeps its saved clock.
+    /// A file named as a movie is taken to be a movie container without reading it, so the project's own record holds
+    /// it, and reading it again keeps its saved clock.
     #[test]
     fn importing_a_held_mpeg2_movie_file_leaves_it_held() {
         for background in [false, true] {
@@ -479,6 +479,32 @@ mod tests {
             s.execute("jobs.wait", json!({})).unwrap();
             assert_eq!(s.project.items.len(), items, "background {background}");
             assert_eq!(get(&s, id), old, "background {background}");
+        }
+    }
+
+    /// A video saved without a codec name, as a clip of an imported After Effects project is, can arrive once more
+    /// where only its name leaves it open: the new item holds the file from then on.
+    #[test]
+    fn importing_a_held_video_without_a_codec_name_adds_at_most_one_item() {
+        struct H264;
+        impl crate::Importer for H264 {
+            fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
+                Ok(Footage { path: path.into(), kind: FootageKind::Video, has_video: true, codec: "H.264".into(), ..Default::default() })
+            }
+        }
+        for (name, added) in [("clip.mts", 1), ("clip.webm", 0)] {
+            let dir = Fixture::new();
+            let (mut s, id, _) = setup(&dir, name);
+            let ItemKind::Footage(f) = &mut Arc::make_mut(&mut s.project).item_mut(id).unwrap().kind else { panic!("footage") };
+            (f.kind, f.codec) = (FootageKind::Video, String::new());
+            let path = f.path.clone();
+            dir.file(&format!("old/{name}"), b"valid");
+            s.importer = Some(Arc::new(H264));
+            let items = s.project.items.len();
+            for _ in 0..2 {
+                s.execute("file.import", json!({"paths": [path], "skipImported": true})).unwrap();
+            }
+            assert_eq!(s.project.items.len(), items + added, "{name}");
         }
     }
 

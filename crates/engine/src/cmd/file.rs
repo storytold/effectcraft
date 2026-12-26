@@ -523,7 +523,8 @@ impl HeldFootage {
 
     /// The project's first footage item that reads `src` already, at the page `page` (0-based) and the asked frame
     /// rate `rate` ([`reads_as`]). The page counts only for an item of a file that has pages: a still picked with a PDF
-    /// is held too. An item on the MPEG picture clock comes before one of the same file without it.
+    /// is held too. An item that could get new timing from another import ([`may_gain_timing`]) does not hold it, and
+    /// one on the MPEG picture clock comes before one of the same file without it.
     fn find<'s>(
         &self,
         s: &'s Session,
@@ -538,18 +539,17 @@ impl HeldFootage {
                 Some(ItemKind::Footage(f)) if reads_as(f, src, page, rate) => Some((*i, f)),
                 _ => None,
             })
+            // per item: a newer one of the same file may hold it where an older one does not
+            .filter(|(_, f)| !may_gain_timing(f, src.path()))
             .min_by_key(|(i, f)| (!f.mpeg_picture_clock, *i))
     }
 }
 
-/// Movie containers: a file named as one is never read on the MPEG picture clock, which only transport and program
-/// streams have.
-const UNCLOCKED_CONTAINERS: [&str; 6] = ["avi", "m4v", "mkv", "mov", "mp4", "mxf"];
-
 /// Whether importing `path` again could give new picture timing: the held video `f` may be an MPEG stream saved without
 /// the picture clock. Only reading the file would tell, and nothing is read here (this runs on the window's thread), so
 /// such a file is not held: it arrives as a new item and `f` stays as it is, the way an older project gets the new
-/// timing (docs/footage.md).
+/// timing (docs/footage.md). A name with one of the [`effectcraft_project::VIDEO_EXTENSIONS`] is taken to be a movie
+/// container, which has no such clock, without reading the file: a stream misnamed as one stays held on its old timing.
 fn may_gain_timing(f: &effectcraft_project::Footage, path: &str) -> bool {
     f.kind == FootageKind::Video
         && !f.mpeg_picture_clock
@@ -557,7 +557,7 @@ fn may_gain_timing(f: &effectcraft_project::Footage, path: &str) -> bool {
         && !std::path::Path::new(path)
             .extension()
             .and_then(std::ffi::OsStr::to_str)
-            .is_some_and(|e| UNCLOCKED_CONTAINERS.iter().any(|x| e.eq_ignore_ascii_case(x)))
+            .is_some_and(|e| effectcraft_project::VIDEO_EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
 /// [`real_path`] of a footage path the project holds. One stored in a document is looked for only
@@ -848,7 +848,7 @@ fn prepare_import(s: &mut Session, p: &Value) -> Result<PendingImport> {
     if b_p(p, "skipImported").unwrap_or(false) && !layer && !sources.is_empty() {
         let held = HeldFootage::new(s);
         let mut at = 0_usize;
-        sources.retain(|src| match held.find(s, src, page, asked_rate).filter(|(_, f)| !may_gain_timing(f, src.path())) {
+        sources.retain(|src| match held.find(s, src, page, asked_rate) {
             Some((item, f)) => {
                 let clock = (f.kind == FootageKind::Video).then_some(f.mpeg_picture_clock);
                 already.push(Held { src: src.clone(), item, at, clock, read: None });
