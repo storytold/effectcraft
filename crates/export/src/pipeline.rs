@@ -1114,7 +1114,12 @@ impl<'a> Cx<'a> {
             return Ok(out::create(sink, self.job.options.sink_budget, path));
         }
         // The footage policy never authorizes truncating a deliverable.
-        self.written().stream(path, self.write_policy())
+        let policy = self.write_policy();
+        if policy != out::Policy::Shared {
+            // Only the old file is certain here: the new size is an estimate.
+            self.written().ensure_room(path, 0)?;
+        }
+        self.written().stream(path, policy)
     }
 
     /// How new files on disk are protected. A timeline pre-render already writes to a private
@@ -1129,6 +1134,29 @@ impl<'a> Cx<'a> {
         }
     }
 
+    /// Before an image sequence renders its first frame: fail when the frames it will replace are
+    /// more than the free space of the output folder can hold copies of. Frames that redirect to
+    /// an overflow folder are checked as they are written.
+    pub fn check_replacement_room(&self, first_frame: i64, frames: u64) -> crate::Result<()> {
+        if self.sink.is_some() || self.write_policy() == out::Policy::Shared {
+            return Ok(());
+        }
+        let mut originals = 0u64;
+        for k in 0..frames {
+            let path = effectcraft_project::render_queue::sequence_path(self.job.path, first_frame.saturating_add(k as i64));
+            if let Ok(meta) = std::fs::symlink_metadata(path)
+                && meta.is_file()
+            {
+                originals = originals.saturating_add(meta.len());
+            }
+        }
+        if originals == 0 {
+            return Ok(());
+        }
+        let folder = std::path::Path::new(self.job.path).parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
+        self.written().ensure_room_for(folder, originals)
+    }
+
     fn written(&self) -> std::sync::MutexGuard<'_, out::Written> {
         self.written.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -1139,6 +1167,10 @@ impl<'a> Cx<'a> {
             self.create(path)?
         } else {
             let policy = self.write_policy();
+            if policy != out::Policy::Shared {
+                // A frame that replaces one needs room for its bytes and a copy of the old frame.
+                self.written().ensure_room(path, data.len() as u64)?;
+            }
             match policy {
                 // A frame another export finished first counts as skipped, not as an error.
                 out::Policy::Shared => return self.written().shared_frame(path, data),
@@ -1446,6 +1478,60 @@ mod tests {
         om.channels = Channels::Rgba;
         assert!(estimate(&om, false) > rgb);
         assert_eq!(stream_bytes(&om, 640, 480, u64::MAX, 30.0, true), u64::MAX);
+    }
+
+    /// Re-rendering over existing frames fails before it renders a frame when the volume cannot hold
+    /// copies of them, and a frame that does not fit is refused untouched.
+    #[test]
+    fn replacing_existing_frames_checks_the_free_space_of_the_volume() {
+        use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
+        use effectcraft_render::NoFootage;
+        let (settings, output) = (RenderSettings::default(), OutputModule::for_format(OutputFormat::PngSequence));
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir.path().join("f_[#####].png");
+        let frame = |k| dir.path().join(format!("f_{k:05}.png"));
+        for k in 0..3 {
+            std::fs::write(frame(k), [k as u8; 100]).unwrap();
+        }
+        let p = Project::default();
+        let job = Job {
+            project: &p,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp: effectcraft_project::ItemId(0),
+            settings: &settings,
+            output: &output,
+            path: pattern.to_str().unwrap(),
+            sink: None,
+            nested_switches: true,
+            options: Default::default(),
+        };
+        let cx = Cx::new(&job);
+        // Three frames of 100 bytes: their copies need 300.
+        cx.written().with_free_space(|_| Some(299));
+        let error = cx.check_replacement_room(0, 3).unwrap_err().to_string();
+        assert!(error.contains("not enough free space") && error.contains("300"), "{error}");
+        cx.check_replacement_room(0, 2).unwrap();
+        cx.check_replacement_room(3, 5).unwrap();
+        cx.written().with_free_space(|_| Some(300));
+        cx.check_replacement_room(0, 3).unwrap();
+        // One frame needs its copy and its new bytes: 100 + 20.
+        cx.written().with_free_space(|_| Some(119));
+        let error = cx.write_frame(frame(0).to_str().unwrap(), &[9; 20]).unwrap_err().to_string();
+        assert!(error.contains("not enough free space"), "{error}");
+        assert_eq!(std::fs::read(frame(0)).unwrap(), [0u8; 100]);
+        cx.written().with_free_space(|_| Some(120));
+        assert_eq!(cx.write_frame(frame(0).to_str().unwrap(), &[9; 20]).unwrap(), 20);
+        assert_eq!(std::fs::read(frame(0)).unwrap(), [0u8; 100], "a replacement waits for publication");
+        // A new frame replaces nothing.
+        assert_eq!(cx.write_frame(frame(7).to_str().unwrap(), &[1; 20]).unwrap(), 20);
+        // A job that skips existing frames never replaces one.
+        let shared = RenderSettings { skip_existing: true, ..Default::default() };
+        let job = Job { settings: &shared, ..job };
+        let cx = Cx::new(&job);
+        cx.written().with_free_space(|_| Some(0));
+        cx.check_replacement_room(0, 3).unwrap();
     }
 
     #[test]

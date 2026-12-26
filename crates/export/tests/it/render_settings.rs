@@ -444,6 +444,55 @@ fn storage_overflow_counts_the_file_a_render_replaces() {
     assert!(render(size * 2).overflow.is_empty());
 }
 
+/// A movie that passes the preflight but cannot be decoded fails a strict export with the footage
+/// refusal a queue item can offer to render anyway; a render that allows missing footage goes on.
+#[test]
+fn a_strict_export_that_cannot_decode_a_movie_fails_as_a_footage_refusal() {
+    use effectcraft_project::{Footage, FootageKind};
+    let rate = FrameRate::new(25, 1);
+    let mut p = Project::default();
+    let mut comp = Comp::new(W, H, rate, Tick::from_seconds_f64(1.0));
+    let movie = Footage {
+        path: "/gone/clip.mov".into(),
+        kind: FootageKind::Video,
+        width: 16,
+        height: 16,
+        frame_rate: rate,
+        duration: Tick::from_seconds_f64(1.0),
+        has_video: true,
+        ..Default::default()
+    };
+    let clip = p.add_item("clip", Label::Red, None, ItemKind::Footage(movie));
+    comp.layers.push(build::layer(&mut p, &comp, "clip", LayerSource::Footage { item: clip }, (16, 16), None));
+    let cid = p.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+    let om = OutputModule::for_format(OutputFormat::PngSequence);
+    let settings = custom(0.0, 0.04);
+    for strict_footage in [true, false] {
+        let sink: Box<Sink> = Box::new(|_: &str, _: Vec<u8>| {});
+        let job = Job {
+            project: &p,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp: cid,
+            settings: &settings,
+            output: &om,
+            path: "/o/clip_[#####].png",
+            sink: Some(&*sink),
+            nested_switches: true,
+            options: JobOptions { strict_footage, ..Default::default() },
+        };
+        let result = export(&job, &mut |_| true).map_err(|e| e.to_string());
+        if strict_footage {
+            let why = result.unwrap_err();
+            assert!(why.starts_with(RenderStatus::FOOTAGE_REFUSAL) && why.contains("/gone/clip.mov"), "{why}");
+            assert!(RenderStatus::Failed(why).footage_refused());
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
 #[test]
 fn wav_and_aiff_channels_and_formats() {
     let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});

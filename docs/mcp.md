@@ -132,7 +132,9 @@ By default the desktop app's Render button and menu, MCP and the CLI (`exec`, `r
 refuse that item before writing its output, name the files and render the rest of the queue.
 In the desktop app, the Render Queue panel then shows **Render Anyway**: it queues the items
 refused for footage again and renders them with `allowMissing: true`.
-The browser's Render button keeps the engine default and renders with a placeholder, because a
+The same refusal covers a movie or picture that passes preflight but cannot be decoded when
+the export runs; its message starts with the same words, so **Render Anyway** is offered for
+it too. The browser's Render button keeps the engine default and renders with a placeholder, because a
 strict render there holds each segment in memory (see the limit below).
 Preflight checks the footage the item's composition uses, nested compositions included (a
 proxy where Proxy Use selects it, the original for the sound of an output with audio, an
@@ -198,9 +200,16 @@ The exporter stages replacements privately on the destination volume. After
 rendering succeeds, it saves the original bytes in a recovery file and writes
 each replacement in place to preserve permissions and ACLs.
 Existing outputs must be readable and writable regular files, not symbolic links.
-Allow temporary space for both the replacements and the original contents. With
-Use Storage Overflow, the size of the file being replaced counts toward the room
-the output folder needs, so a full volume sends the output to an overflow folder.
+Allow temporary space for both the replacements and the original contents. On
+Unix, a render checks the free space of the output volume before it stages a
+file it replaces, and fails with a message naming the file when the copy of the old
+file (and, for a frame, the new bytes) do not fit. An image sequence checks the
+copies of all the frames it replaces before it renders the first one. A movie's
+new size is only an estimate, so only its old file is checked. Other systems, and
+volumes that do not report free space, are not checked ahead; the write then fails
+if it does not fit. With Use Storage Overflow, the size of the file being replaced
+also counts toward the room the output folder needs, so a full volume sends the
+output to an overflow folder.
 Readers can see updates in progress. If publication fails or the queue detects
 a stop through the end of the last file copy, the exporter tries to restore
 earlier writes in that output module. A stop may take until the current copy

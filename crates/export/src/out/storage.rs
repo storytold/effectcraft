@@ -24,6 +24,11 @@ pub(crate) struct Written {
     journals: std::collections::HashMap<PathBuf, Journal>,
     #[cfg(unix)]
     refused_folder: bool,
+    // Bytes of existing files this job replaces, per volume (device): their copies reach the
+    // recovery journal at publication, so that much stays free until then.
+    owed: std::collections::HashMap<u64, u64>,
+    // The volume's free bytes. Replaceable so a test can fill the volume.
+    free_space: Option<fn(&Path) -> Option<u64>>,
     // Declared last so locks outlive cleanup. Aliases share one handle.
     #[cfg(unix)]
     folder_locks: std::collections::HashMap<Identity, FolderLock>,
@@ -49,6 +54,35 @@ struct CleanupDir {
     exclusive: ExclusiveRename,
     #[cfg(not(any(unix, target_arch = "wasm32")))]
     identity: same_file::Handle,
+}
+
+/// Free bytes (for an unprivileged user) of the volume holding `folder`; `None` when it cannot be
+/// read, and always off Unix.
+fn free_bytes(folder: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let stat = rustix::fs::statvfs(folder).ok()?;
+        Some(stat.f_bavail.saturating_mul(stat.f_frsize))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = folder;
+        None
+    }
+}
+
+/// The volume holding `folder`, to add up what a job owes it; every folder is one volume off Unix.
+fn volume(folder: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        folder.metadata().ok().map(|meta| meta.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = folder;
+        Some(0)
+    }
 }
 
 fn parent(path: &Path) -> &Path {
@@ -892,6 +926,47 @@ impl Written {
         }
     }
 
+    /// Fail before staging when the volume holding `path` cannot take what replacing it needs. A
+    /// replacement writes its new bytes to a recovery journal on that volume, then copies the old
+    /// file in beside them before it writes in place, so the old size counts as well as
+    /// `new_bytes`, the size of what is written now when it is known (0 for a streamed movie,
+    /// whose size is only an estimate), and the copies of the files already counted for the same
+    /// volume. A new file replaces nothing and is not checked; nor is a volume whose free space
+    /// cannot be read (and every volume off Unix): the write then fails if it does not fit. Free
+    /// space equal to the need passes.
+    pub fn ensure_room(&mut self, path: &str, new_bytes: u64) -> Result<()> {
+        let Ok(old) = fs::symlink_metadata(path) else { return Ok(()) };
+        if !old.is_file() {
+            return Ok(());
+        }
+        let folder = parent(Path::new(path));
+        let Some(device) = volume(folder) else { return Ok(()) };
+        let owed = self.owed.get(&device).copied().unwrap_or(0).saturating_add(old.len());
+        let need = owed.saturating_add(new_bytes);
+        if let Some(free) = (self.free_space.unwrap_or(free_bytes))(folder).filter(|free| *free < need) {
+            return Err(room_error(path, need, free));
+        }
+        self.owed.insert(device, owed);
+        Ok(())
+    }
+
+    /// [`Written::ensure_room`] for `originals` bytes of existing files in `folder` that a
+    /// sequence is about to replace, before it renders its first frame.
+    pub fn ensure_room_for(&self, folder: &Path, originals: u64) -> Result<()> {
+        let Some(device) = volume(folder) else { return Ok(()) };
+        let need = self.owed.get(&device).copied().unwrap_or(0).saturating_add(originals);
+        if let Some(free) = (self.free_space.unwrap_or(free_bytes))(folder).filter(|free| *free < need) {
+            return Err(room_error(&format!("the existing frames in {}", folder.display()), need, free));
+        }
+        Ok(())
+    }
+
+    /// Make [`Written::ensure_room`] read `free` for a volume's free bytes, so a test can fill it.
+    #[cfg(test)]
+    pub(crate) fn with_free_space(&mut self, free: fn(&Path) -> Option<u64>) {
+        self.free_space = Some(free);
+    }
+
     pub fn stream(&mut self, path: &str, policy: impl Into<Policy>) -> Result<Out<'static>> {
         match self.open(path, policy)? {
             Some(out) => Ok(out),
@@ -1114,6 +1189,12 @@ impl Written {
         self.cleanup.clear();
         (!failures.is_empty()).then(|| failures.join(", "))
     }
+}
+
+fn room_error(what: &str, need: u64, free: u64) -> ExportError {
+    export_io(format!(
+        "not enough free space to replace {what}: re-rendering over existing output needs room for a copy of the old file as well as the new one, about {need} bytes, and {free} are free. Free some space or choose another output"
+    ))
 }
 
 /// Overwriting a file changes every name it has: another frame of this job
@@ -2280,6 +2361,36 @@ mod tests {
         assert_eq!(files.remove(), None);
         drop(files);
         assert!(names(dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn replacing_files_needs_room_for_their_copies_and_the_new_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second, absent) = (dir.path().join("a"), dir.path().join("b"), dir.path().join("c"));
+        fs::write(&first, [0u8; 100]).unwrap();
+        fs::write(&second, [0u8; 40]).unwrap();
+        let (first, second, absent) = (first.to_str().unwrap(), second.to_str().unwrap(), absent.to_str().unwrap());
+        let mut files = Written::default();
+        files.with_free_space(|_| Some(150));
+        // A copy of the old file and the new bytes: exactly the free space is enough.
+        files.ensure_room(first, 50).unwrap();
+        // The first file's copy is still owed. One byte more than the free space is refused,
+        // and the refusal owes nothing: the same file fits with one byte less.
+        let error = files.ensure_room(second, 11).unwrap_err().to_string();
+        assert!(error.contains("not enough free space") && error.contains(second) && error.contains("151") && error.contains("150"), "{error}");
+        files.ensure_room(second, 10).unwrap();
+        // A file that does not exist replaces nothing.
+        files.ensure_room(absent, u64::MAX).unwrap();
+        assert!(files.ensure_room_for(dir.path(), 11).is_err(), "140 bytes are owed already");
+        let mut fresh = Written::default();
+        fresh.with_free_space(|_| Some(150));
+        fresh.ensure_room_for(dir.path(), 150).unwrap();
+        assert!(fresh.ensure_room_for(dir.path(), 151).is_err());
+        // A volume whose free space cannot be read is not refused.
+        let mut unknown = Written::default();
+        unknown.with_free_space(|_| None);
+        unknown.ensure_room(first, u64::MAX).unwrap();
+        unknown.ensure_room_for(dir.path(), u64::MAX).unwrap();
     }
 
     #[test]
