@@ -52,9 +52,21 @@ var __uiTypes = {
   window: "Window", panel: "Panel", group: "Group", button: "Button", iconbutton: "IconButton",
   statictext: "StaticText", edittext: "EditText", checkbox: "Checkbox", radiobutton: "RadioButton",
   slider: "Slider", scrollbar: "Scrollbar", progressbar: "Progressbar", dropdownlist: "DropDownList",
-  listbox: "ListBox", tabbedpanel: "TabbedPanel", tab: "Tab", image: "ScriptUIImage"
+  listbox: "ListBox", treeview: "TreeView", tabbedpanel: "TabbedPanel", tab: "Tab", image: "ScriptUIImage"
 };
-var __uiContainers = { window: 1, panel: 1, group: 1, tabbedpanel: 1, tab: 1 };
+var __uiContainers = { window: 1, dialog: 1, palette: 1, panel: 1, group: 1, tabbedpanel: 1, tab: 1 };
+// A size or place may be written as text: "width:160, height:20" or "160, 20".
+function __uiPair(v) {
+  if (typeof v !== "string") return v;
+  var o = {}, named = false;
+  v.replace(/(\w+)\s*:\s*(-?[\d.]+)/g, function (m, k, n) { o[k] = n; named = true; });
+  return named ? o : v.split(",");
+}
+
+// Controls a script draws itself (`onDraw`), and the control each one is made as.
+var __uiCustom = { customview: "image", customboundedvalue: "image", custombutton: "iconbutton" };
+// Controls that hold list items (scripts may also hang their own `items` on a group).
+var __uiLists = { dropdownlist: 1, listbox: 1, treeview: 1 };
 
 function Window(type, title, bounds, props) {
   if (!(this instanceof Window)) return new Window(type, title, bounds, props);
@@ -72,7 +84,8 @@ function Window(type, title, bounds, props) {
   type = type.toLowerCase();
   if (type !== "dialog" && type !== "palette" && type !== "window") throw __err("Bad window type " + type);
   __uiInit(this, "window", null, null, bounds, title, props);
-  this.__kind = type;
+  // Scripts read which kind of window it is from `type`.
+  this.type = this.__kind = type;
   this.__root = true;
   __uiWins.push(this);
   if (res) __uiApplyRes(this, res);
@@ -196,7 +209,8 @@ function __uiParseRes(src) {
         i++;
         return list;
       }
-      fail("expected , or }");
+      // After Effects also reads a member that follows the previous one without a comma.
+      if (i >= s.length) fail("expected , or }");
     }
   }
   var t = ident();
@@ -230,7 +244,7 @@ function __uiResProps(res) {
   return { props: props, kids: kids };
 }
 
-var __uiResSkip = { text: 1, bounds: 1, properties: 1, minvalue: 1, maxvalue: 1, items: 1 };
+var __uiResSkip = { text: 1, bounds: 1, properties: 1, minvalue: 1, maxvalue: 1, items: 1, type: 1 };
 var __uiSizes = { preferredSize: 1, minimumSize: 1, maximumSize: 1, size: 1, location: 1 };
 
 // Set a control's properties and create its children from a parsed resource.
@@ -239,11 +253,12 @@ function __uiApplyRes(c, res) {
   // Ranges before values, items before selections.
   if (props.minvalue !== undefined) c.minvalue = __num(props.minvalue);
   if (props.maxvalue !== undefined) c.maxvalue = __num(props.maxvalue);
-  if (props.items instanceof Array && c.items) for (const elem of props.items) c.add("item", elem);
+  if (props.items instanceof Array && __uiLists[c.type]) for (const elem of props.items) c.add("item", elem);
   for (var k in props) {
     if (__uiResSkip[k]) continue;
     var v = props[k];
     if (__uiSizes[k] && v instanceof Array) v = __dim(v[0], v[1]);
+    if (typeof c[k] === "boolean") v = !!v; // on/off written as text: value:'true'
     c[k] = v;
   }
   for (const elem of pk.kids) {
@@ -259,7 +274,9 @@ function __uiAddRes(parent, spec) {
   var res = typeof spec === "string" ? __uiParseRes(spec) : spec;
   var p = __uiResProps(res).props;
   var t = String(res.type).toLowerCase();
-  var valued = t === "dropdownlist" || t === "listbox" || t === "slider" || t === "scrollbar" || t === "progressbar";
+  // Older resources write tabs as Panel{type:'tabbedpanel'} and Panel{type:'tab'}.
+  if (t === "panel" && /^(tabbedpanel|tab)$/i.test(String(p.type))) t = String(p.type).toLowerCase();
+  var valued = t === "dropdownlist" || t === "listbox" || t === "treeview" || t === "slider" || t === "scrollbar" || t === "progressbar";
   var c = parent.add(t, p.bounds, valued ? undefined : p.text, p.properties);
   if (valued && p.text !== undefined) c.text = String(p.text);
   return __uiApplyRes(c, res);
@@ -285,6 +302,7 @@ function Scrollbar() {}
 function Progressbar() {}
 function DropDownList() {}
 function ListBox() {}
+function TreeView() {}
 function TabbedPanel() {}
 function Tab() {}
 // ScriptUIImage: an image file (`src`) or embedded image bytes (`data`, a binary string as in
@@ -298,7 +316,54 @@ function ScriptUIImage(src, data, name) {
   this.format = data ? (data.charCodeAt(0) === 0x89 ? "png" : "jpeg") : String(src || "").replace(/^.*\./, "").toLowerCase();
 }
 ScriptUIImage.prototype.toString = function () { return "[object ScriptUIImage]"; };
+// A picture's [width, height], read from its PNG / JPEG header ([0, 0] when unknown: a named system icon, a missing file).
+// Pictures share their class with image controls, so the controls' `size` asks this for a picture.
+function __uiPictureSize(img) {
+  if (!img.__size) {
+    var b = img.data;
+    if (b === null && img.src) { try { b = __file("readBinary", String(img.src)); } catch (e) { b = null; } }
+    img.__size = __uiImageSize(b || "");
+  }
+  return __dim(img.__size[0], img.__size[1]);
+}
+function __uiImageSize(b) {
+  var at = function (i) { return b.charCodeAt(i) & 255; }, u16 = function (i) { return at(i) * 256 + at(i + 1); };
+  if (b.length >= 24 && at(0) === 0x89 && b.substr(1, 3) === "PNG") return [u16(16) * 65536 + u16(18), u16(20) * 65536 + u16(22)];
+  if (b.length > 4 && at(0) === 0xff && at(1) === 0xd8) {
+    for (var i = 2; i + 9 < b.length;) {
+      if (at(i) !== 0xff) { i++; continue; }
+      var m = at(i + 1);
+      if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) return [u16(i + 7), u16(i + 5)];
+      i += 2 + u16(i + 2);
+    }
+  }
+  return [0, 0];
+}
+// After Effects calls the image control class Image (scripts patch Image.prototype).
+var Image = ScriptUIImage;
+// shortcut: Custom controls are not drawn; the class exists so scripts can patch Custom.prototype.
+function Custom() {}
 function ListItem() {}
+// A tree node's children: add("item" | "node", text) on a node, as on the treeview itself.
+ListItem.prototype.add = function (t, text) {
+  if (this.type !== "node") throw __err("add(): only a treeview node has items");
+  var it = __uiProto().__addItem.call(this, text, String(t).toLowerCase() === "node");
+  it.parent = this;
+  return it;
+};
+// The rows a list shows: a treeview's items depth first, every node open.
+// shortcut: nodes always show their children (no collapse arrow); honour `expanded` if a script needs it hidden.
+function __uiRows(c) {
+  if (c.type !== "treeview") return c.items.map(function (it) { return { item: it, depth: 0 }; });
+  var out = [];
+  (function walk(items, depth) {
+    for (const it of items) {
+      out.push({ item: it, depth: depth });
+      if (it.items) walk(it.items, depth + 1);
+    }
+  })(c.items, 0);
+  return out;
+}
 
 // Anything ScriptUI accepts as an image: a ScriptUIImage, a File, a path (or resource name), or
 // a binary string holding PNG / JPEG bytes.
@@ -435,7 +500,18 @@ function __uiInit(o, type, win, parent, bounds, text, props) {
   }
   o.text = text === undefined || text === null ? "" : String(text);
   o.enabled = true;
-  o.visible = true;
+  // A window is visible while it is open, and setting it opens or closes it (measured in After Effects).
+  if (win) o.visible = true;
+  else Object.defineProperty(o, "visible", {
+    get: function () { return !!this.__shown && !this.__closed; },
+    set: function (v) {
+      if (!!v === this.visible) return;
+      if (!v) this.hide();
+      else if (this.__kind !== "dialog") this.show();
+    },
+    enumerable: true,
+    configurable: true
+  });
   o.helpTip = "";
   o.children = [];
   o.__ub = __toBounds(bounds);
@@ -471,7 +547,7 @@ function __uiInit(o, type, win, parent, bounds, text, props) {
     o.textselection = "";
     o.active = false;
   }
-  if (type === "dropdownlist" || type === "listbox") {
+  if (type === "dropdownlist" || type === "listbox" || type === "treeview") {
     o.items = [];
     o.__sel = [];
     var it = o.properties.items;
@@ -489,15 +565,24 @@ function __uiProto() {
         if (!__uiContainers[this.type]) throw __err("add(): a " + this.type + " can't contain controls");
         return __uiAddRes(this, String(type));
       }
-      if (t === "item" || t === "separator") return this.__addItem(t === "separator" ? "-" : bounds);
+      if (t === "item" || t === "separator" || t === "node") return this.__addItem(t === "separator" ? "-" : bounds, t === "node");
       if (!__uiContainers[this.type]) throw __err("add(): a " + this.type + " can't contain controls");
+      if (__uiCustom[t]) {
+        var own = this.add(__uiCustom[t], bounds, undefined, t === "customboundedvalue" ? arguments[5] : props);
+        if (t === "customboundedvalue") {
+          own.value = Number(text) || 0;
+          own.minvalue = Number(props) || 0;
+          own.maxvalue = arguments[4] === undefined ? 100 : __num(arguments[4]);
+        }
+        return own;
+      }
       var ctor = __uiTypes[t];
       if (!ctor || t === "window") throw __err("add(): unknown control type " + type);
       var c = Object.create(__ecGlobal[ctor].prototype);
       // Value arguments after `text`: slider (value, min, max), progressbar (value, max), lists (items).
       var arg = t === "image" || t === "iconbutton" ? text : typeof text === "object" && text !== null && !(text instanceof Array) ? "" : text;
       __uiInit(c, t, this.window, this, bounds, arg, props);
-      if ((t === "dropdownlist" || t === "listbox") && text instanceof Array) {
+      if ((t === "dropdownlist" || t === "listbox" || t === "treeview") && text instanceof Array) {
         for (const elem of text) c.add("item", elem);
         c.text = "";
       }
@@ -527,28 +612,29 @@ function __uiProto() {
       return c;
     },
     remove: function (what) {
-      var list = this.items && this.type !== "tabbedpanel" ? this.items : this.children;
+      var list = __uiLists[this.type] ? this.items : this.children;
       var i = typeof what === "number" ? what : list.indexOf(what);
       if (i < 0 || i >= list.length) return;
       list.splice(i, 1);
-      if (this.items) {
+      if (__uiLists[this.type]) {
         for (var k = 0; k < this.items.length; k++) this.items[k].index = k;
-        this.__sel = this.__sel.filter(function (s) { return s !== i; }).map(function (s) { return s > i ? s - 1 : s; });
+        // A tree's selection counts shown rows, which removing a node with children reshuffles.
+        this.__sel = this.type === "treeview" ? [] : this.__sel.filter(function (s) { return s !== i; }).map(function (s) { return s > i ? s - 1 : s; });
       }
     },
     removeAll: function () {
-      if (this.items) {
+      if (__uiLists[this.type]) {
         this.items = [];
         this.__sel = [];
       } else this.children = [];
     },
     find: function (text) {
-      var list = this.items || this.children;
+      var list = __uiLists[this.type] ? this.items : this.children;
       for (var i = 0; i < list.length; i++) if (list[i].text === text) return list[i];
       return null;
     },
-    __addItem: function (text) {
-      if (!this.items) throw __err("add(\"item\"): only lists have items");
+    __addItem: function (text, node) {
+      if (!__uiLists[this.type] && this.type !== "node") throw __err("add(\"item\"): only lists have items");
       var it = Object.create(ListItem.prototype);
       it.text = String(text === undefined ? "" : text);
       it.type = text === "-" ? "separator" : "item";
@@ -556,6 +642,7 @@ function __uiProto() {
       it.parent = this;
       it.image = null;
       it.checked = false;
+      if (node) { it.type = "node"; it.items = []; it.expanded = false; }
       this.items.push(it);
       return it;
     },
@@ -590,7 +677,7 @@ function __uiProto() {
     },
     center: function () {},
     notify: function (ev) {
-      var e = ev || (this.type === "edittext" || this.type === "slider" || this.type === "dropdownlist" || this.type === "listbox" ? "onChange" : "onClick");
+      var e = ev || (this.type === "edittext" || this.type === "slider" || this.type === "dropdownlist" || this.type === "listbox" || this.type === "treeview" ? "onChange" : "onClick");
       if (e.indexOf("on") !== 0) e = "on" + e.charAt(0).toUpperCase() + e.slice(1);
       this.__fire(e);
     },
@@ -627,34 +714,81 @@ function __uiProto() {
       }
       return out;
     },
+    // The first element below this one whose creation properties named it `name`.
+    findElement: function (name) {
+      for (const c of this.children || []) {
+        if (c.properties && c.properties.name === name) return c;
+        var f = c.findElement(name);
+        if (f) return f;
+      }
+      return null;
+    },
     toString: function () { return "[object " + (__uiTypes[this.type] || "Window") + "]"; }
   };
 }
 
 (function () {
   var all = ["Window", "Panel", "Group", "Button", "IconButton", "StaticText", "EditText", "Checkbox", "RadioButton", "Slider",
-    "Scrollbar", "Progressbar", "DropDownList", "ListBox", "TabbedPanel", "Tab", "ScriptUIImage"];
+    "Scrollbar", "Progressbar", "DropDownList", "ListBox", "TreeView", "TabbedPanel", "Tab", "ScriptUIImage"];
   for (const elem of all) {
     var C = __ecGlobal[elem];
     var p = __uiProto();
     for (var k in p) C.prototype[k] = p[k];
+    // Object.prototype.toString.call(control) names its class, as in After Effects.
+    Object.defineProperty(C.prototype, Symbol.toStringTag, { get: function () { return __uiTypes[this.type] || elem; }, configurable: true });
+    // The window with its frame: EffectCraft draws no frame of its own, so the same as size / location.
+    Object.defineProperty(C.prototype, "frameSize", {
+      get: function () { var s = this.size || [0, 0]; return __dim(s[0], s[1]); },
+      configurable: true
+    });
+    Object.defineProperty(C.prototype, "frameLocation", {
+      get: function () { var l = this.location || [0, 0]; return [l[0], l[1]]; },
+      set: function (v) { this.location = v; },
+      configurable: true
+    });
     Object.defineProperty(C.prototype, "bounds", {
       get: function () { var b = this.__ub || this.__lb; return __bounds4(b[0], b[1], b[2], b[3]); },
       set: function (v) { this.__ub = __toBounds(v); },
       configurable: true
     });
-    Object.defineProperty(C.prototype, "size", {
-      get: function () { var b = this.bounds; return __dim(b[2] - b[0], b[3] - b[1]); },
+    // As in After Effects, a control's text is always a string (`e.text = 1` reads back "1").
+    Object.defineProperty(C.prototype, "text", {
+      get: function () { return this.__text; },
+      set: function (v) { this.__text = v === null || v === undefined ? "" : String(v); },
+      configurable: true
+    });
+    // As in After Effects, margins read back as [left, top, right, bottom] (with those names), even after `margins = 10`.
+    Object.defineProperty(C.prototype, "margins", {
+      get: function () { return this.__margins; },
       set: function (v) {
+        var m = v === null || v === undefined ? null : typeof v === "number" ? [v, v, v, v]
+          : v.length === 4 ? [v[0], v[1], v[2], v[3]] : v.left !== undefined ? [v.left, v.top, v.right, v.bottom] : null;
+        if (!m) { this.__margins = v; return; }
+        ["left", "top", "right", "bottom"].forEach(function (k, i) {
+          Object.defineProperty(m, k, { get: function () { return this[i]; }, set: function (x) { this[i] = x; } });
+        });
+        this.__margins = m;
+      },
+      configurable: true
+    });
+    Object.defineProperty(C.prototype, "size", {
+      get: function () { if (this.__img) return __uiPictureSize(this); var b = this.bounds; return __dim(b[2] - b[0], b[3] - b[1]); },
+      set: function (v) {
+        v = __uiPair(v);
         var b = this.bounds;
         var w = v.width !== undefined ? v.width : v[0], h = v.height !== undefined ? v.height : v[1];
-        this.__ub = [b[0], b[1], b[0] + __num(w), b[1] + __num(h)];
+        // A control the layout places keeps its place in it: only its size changes.
+        if (!this.__root && !this.__ub) {
+          this.preferredSize = __dim(__num(w), __num(h));
+          this.__lb = [b[0], b[1], b[0] + __num(w), b[1] + __num(h)];
+        } else this.__ub = [b[0], b[1], b[0] + __num(w), b[1] + __num(h)];
       },
       configurable: true
     });
     Object.defineProperty(C.prototype, "location", {
       get: function () { var b = this.bounds; return __dim(b[0], b[1]); },
       set: function (v) {
+        v = __uiPair(v);
         var b = this.bounds;
         var x = v.x !== undefined ? v.x : v[0], y = v.y !== undefined ? v.y : v[1];
         this.__ub = [__num(x), __num(y), __num(x) + b[2] - b[0], __num(y) + b[3] - b[1]];
@@ -666,13 +800,15 @@ function __uiProto() {
     get: function () {
       var self = this;
       if (this.type === "tabbedpanel") return this.__sel.length ? this.children[this.__sel[0]] : null;
-      var items = this.__sel.map(function (i) { return self.items[i]; });
-      if (this.properties.multiselect) return items.length ? items : null;
+      var rows = __uiRows(this);
+      var items = this.__sel.map(function (i) { return rows[i].item; });
+      // A tree has no multiselect: scripts that ask for it still read one item.
+      if (this.properties.multiselect && this.type !== "treeview") return items.length ? items : null;
       return items.length ? items[0] : null;
     },
     set: function (v) {
       var self = this;
-      var list = this.type === "tabbedpanel" ? this.children : this.items;
+      var list = this.type === "tabbedpanel" ? this.children : __uiRows(this).map(function (r) { return r.item; });
       var idx = function (x) { return typeof x === "number" ? x : list.indexOf(x); };
       if (v === null || v === undefined) this.__sel = [];
       else if (v instanceof Array) this.__sel = v.map(idx).filter(function (i) { return i >= 0 && i < list.length; });
@@ -680,14 +816,19 @@ function __uiProto() {
         var i = idx(v);
         this.__sel = i >= 0 && i < list.length ? [i] : [];
       }
-      if (this.items) for (var k = 0; k < this.items.length; k++) this.items[k].selected = this.__sel.indexOf(k) >= 0;
+      if (__uiLists[this.type]) for (var k = 0; k < list.length; k++) list[k].selected = this.__sel.indexOf(k) >= 0;
     },
     configurable: true
   };
   Object.defineProperty(DropDownList.prototype, "selection", sel);
   Object.defineProperty(ListBox.prototype, "selection", sel);
+  Object.defineProperty(TreeView.prototype, "selection", sel);
+  // A tree has no text: scripts climb `item.parent` for as long as there is one.
+  Object.defineProperty(TreeView.prototype, "text", { get: function () { return this.__text || undefined; }, set: function (v) { this.__text = v === null || v === undefined ? "" : String(v); }, configurable: true });
   Object.defineProperty(TabbedPanel.prototype, "selection", sel);
   Object.defineProperty(ListItem.prototype, "toString", { value: function () { return this.text; } });
+  // Its number, as in After Effects: `list.selection == 2`.
+  Object.defineProperty(ListItem.prototype, "valueOf", { value: function () { return this.index; } });
 })();
 
 // A dockable ScriptUI panel (scripts in the ScriptUI Panels folder run with `this` = it).
@@ -761,7 +902,8 @@ function __uiMouseEvent(type, target, v) {
     bubbles: true,
     cancelable: true,
     captures: true,
-    view: target.window,
+    // The element the event is about, not its window (measured in After Effects).
+    view: target,
     relatedTarget: undefined,
     timeStamp: new Date(),
     detail: num(v.detail, type === "mousemove" || type === "mouseover" || type === "mouseout" ? 0 : 1),
@@ -812,13 +954,15 @@ function __uiJson(c, inherited) {
   var mouse = __uiMouseWanted(c, inherited || []);
   var ps = __uiSize(c.preferredSize);
   if (c.type === "edittext" && c.characters > 0) ps = [c.characters * 7 + 12, ps ? ps[1] : 0];
+  // A picture is as large as its file says, unless the script gave it a size.
+  if (!ps && c.type === "image" && c.image) ps = __uiSize(__uiPictureSize(c.image = __uiImage(c.image)));
   var o = {
     id: c.__id,
-    type: c.type,
+    type: c instanceof Window ? "window" : c.type === "treeview" ? "listbox" : c.type,
     name: String(c.name || c.properties.name || c.__key || ""),
     text: String(c.text === undefined || c.text === null ? "" : c.text),
     enabled: c.enabled !== false,
-    visible: c.visible !== false,
+    visible: c.window === c || c.visible !== false,
     helpTip: String(c.helpTip || ""),
     handlers: c.__handlers(),
     children: []
@@ -844,8 +988,8 @@ function __uiJson(c, inherited) {
     o.max = Number(c.maxvalue);
     if (Number.isNaN(o.max)) o.max = 100;
   }
-  if (c.items) {
-    o.items = c.items.map(function (it) { return String(it.text); });
+  if (__uiLists[c.type]) {
+    o.items = __uiRows(c).map(function (r) { return new Array(r.depth + 1).join("    ") + (r.item.type === "node" ? "\u25BE " : "") + String(r.item.text); });
     o.selection = c.__sel.slice();
   }
   if (c.type === "tabbedpanel") o.activeTab = c.__sel.length ? c.__sel[0] : 0;
@@ -966,7 +1110,7 @@ function __uiDispatch(winId, id, kind, valueJson) {
   else if (c.type === "slider" || c.type === "scrollbar" || c.type === "progressbar") c.value = Number(v);
   else if (c.type === "checkbox") c.value = !!v;
   else if (c.type === "radiobutton") { if (v) radio(); else c.value = false; }
-  else if (c.type === "dropdownlist" || c.type === "listbox" || c.type === "tabbedpanel") c.selection = v;
+  else if (c.type === "dropdownlist" || c.type === "listbox" || c.type === "treeview" || c.type === "tabbedpanel") c.selection = v;
   var now = c.type === "edittext" ? c.text : c.value;
   // onChanging already ran for live updates of the same value.
   if ((c.type === "edittext" || c.type === "slider" || c.type === "scrollbar") && (kind === "changing" || now !== before)) c.__fire("onChanging");

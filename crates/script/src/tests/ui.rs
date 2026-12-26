@@ -25,6 +25,14 @@ fn layer_names(s: &Session) -> Vec<String> {
     s.active_comp().map(|c| c.layers.iter().map(|l| l.name.clone()).collect()).unwrap_or_default()
 }
 
+/// A list item's value is its index (`list.selection == 2`, as scripts test their presets); its text is still its string.
+#[test]
+fn list_item_compares_as_its_index() {
+    let code = r#"var d = new Window("palette").add("dropdownlist", undefined, ["a", "b", "c"]); d.selection = 2;
+[d.selection == 2, d.selection == 1, String(d.selection)].join()"#;
+    assert_eq!(run_code(&mut session(), code, "test.jsx").result, json!("true,false,c"));
+}
+
 const PALETTE: &str = r#"
 var made = 0;
 var w = new Window("palette", "Maker");
@@ -510,4 +518,45 @@ fn file_dialog_filters_name_their_extensions() {
     assert_eq!(filter_label("*.jsx"), "");
     assert!(filter_any("Audio:*.mp3,All files:*.*") && filter_any("Any|*"));
     assert!(!filter_any("*.jsx") && !filter_any(""));
+}
+
+#[test]
+fn a_treeview_and_controls_from_a_resource() {
+    let mut s = session();
+    let o = run_code(
+        &mut s,
+        r#"
+var w = new Window("palette", "Tree");
+var tv = w.add("treeview", undefined, undefined, { multiselect: true });
+var n = tv.add("node", "Group 1");
+n.add("item", "Path 1");
+n.expanded = true;
+tv.add("item", "Path 2");
+tv.selection = [1];
+var g = new Window("palette", "Res", undefined, {}); g.add("group { a: Button { text:'A' } b: Button { text:'B' } }");
+w.show();
+[g.children[0].children.length, tv.selection.text, tv.items.length, typeof tv.selection.parent.parent.text].join("|")
+"#,
+        "t.jsx",
+    );
+    assert_eq!(o.result, json!("2|Path 1|2|undefined"), "{:?}", o.error);
+    let list = &s.script_ui.windows[0].root.children[0];
+    assert_eq!(list.kind, WidgetKind::ListBox);
+    assert_eq!(list.items, ["\u{25BE} Group 1", "    Path 1", "Path 2"]);
+}
+
+#[test]
+fn scriptui_classes_find_element_and_frame_size() {
+    let mut s = session();
+    // Controls name their class, findElement() finds named controls,
+    // and a group may carry its own `items` property.
+    let o = run_code(
+        &mut s,
+        "var w = new Window('palette', 'P'); var g = w.add('group'); g.items = ['x']; var b = g.add('button', undefined, 'B', {name: 'ok'}); \
+         w.show(); Object.prototype.toString.call(w) + '|' + Object.prototype.toString.call(g) + '|' + (w.findElement('ok') === b) + '|' + w.findElement('none')",
+        "t.jsx",
+    );
+    assert_eq!(o.result, json!("[object Window]|[object Group]|true|null"), "{:?}", o.error);
+    let o = run_code(&mut s, "var w = new Window('dialog'); w.add('button', undefined, 'x'); w.layout.layout(true); w.frameSize.width === w.size[0]", "t.jsx");
+    assert_eq!(o.result, json!(true), "{:?}", o.error);
 }

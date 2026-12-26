@@ -28,7 +28,7 @@ function rec(tag) {
   return function (e) {
     writeLn(tag + ":" + e.type + "@" + e.eventPhase + " " + e.clientX + "," + e.clientY + " b" + e.button + " d" + e.detail +
       (e.shiftKey ? " shift" : "") + (e.altKey ? " alt" : "") + (e.getModifierState("Control") ? " ctrl" : "") +
-      (e.currentTarget === this ? "" : " WRONG-THIS") + " " + e.target.properties.name);
+      (e.currentTarget === this ? "" : " WRONG-THIS") + (e.view === e.target ? "" : " WRONG-VIEW") + " " + e.target.properties.name);
   };
 }
 pad.addEventListener("mousedown", rec("pad"));
