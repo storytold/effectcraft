@@ -2468,12 +2468,13 @@ fn kept_frames_render_the_same() {
             |s, c, l| timing(s, c, l[1], 20, 28, 40),
             Keep::Part,
         ),
-        // (Echo on an adjustment layer doesn't read other times yet, `FxHost::self_at`;
-        // when it does, an edit under it reaches frames after the edit.)
+        // (Echo on an adjustment layer reads the comp below at other times: an edit under it
+        // reaches the frames the layer is active on, the rest stays.)
         (
             "echo adjustment nudge",
-            |s, _, l| {
+            |s, c, l| {
                 let a = run(s, "layer.newAdjustment", json!({}))["layer"].as_u64().unwrap();
+                timing(s, c, a, 0, 10, 45);
                 long_echo(s, a);
                 l.push(a);
             },
