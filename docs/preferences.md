@@ -120,6 +120,9 @@ Commands (CLI, MCP, control channel):
   in whole MiB, 0 = default, and a budget set there is kept). It
   renders one frame at a time where the memory can't be measured (Metal, WebGPU, GL, or the
   cap turned off) and once frames have had to wait for memory. The render log names the count.
+  When a frame runs out of GPU memory, whatever this is set to, the frames in flight render again
+  one at a time and so does the rest of the job; one that fails on its own too renders on the
+  CPU, and after three of those in a row the job stops using the GPU.
   `EFFECTCRAFT_GPU_INFLIGHT` overrides it. CPU renders have no such setting. A job on GPU
   Acceleration that renders on the CPU (it measured the CPU faster, or the GPU stopped) fits
   its CPU frames in flight into half the memory the system has free, at the size a GPU frame

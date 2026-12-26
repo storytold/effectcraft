@@ -1726,6 +1726,32 @@ fn rejected_texture(g: &Gpu) -> wgpu::Texture {
     t
 }
 
+/// #897: an export's frame whose work the device rejects fails that attempt alone, and what it
+/// left in the caches is gone, so the same frame can be tried again on the same device.
+#[test]
+fn a_failed_attempt_leaves_the_compositor_usable() {
+    use effectcraft_render::Accelerator;
+    hold_gpu_lock();
+    let Some(g) = require_gpu("failed attempt", Gpu::try_headless()) else { return };
+    let rejected = rejected_texture(&g);
+    let buf = Arc::new(effectcraft_effects::Buf { img: Image::new(16, 16), offset: [0.0; 2], scale: 1.0 });
+    let failed = g.attempt(&mut || {
+        drop(g.ctx.upload_buf(&buf));
+        // The device rejects the submission too, so the readback waits for one that never ran.
+        let img = crate::GpuImage::new(rejected.clone(), 16, 16);
+        assert!(crate::context::Enc::new(&g.ctx).download(&img).is_none());
+    });
+    assert!(failed.is_err());
+    g.reclaim();
+    assert!(g.available(), "the compositor stays on: {:?}", g.ctx.check_health());
+    assert_eq!((g.ctx.upload_entries(), g.ctx.pool_retained_bytes()), (0, 0), "nothing of the failed frame is kept");
+    let img = Image::filled(8, 8, [0.25, 0.5, 0.75, 1.0]);
+    let mut back = None;
+    let again = g.attempt(&mut || back = g.ctx.upload_image(&img).and_then(|t| crate::context::Enc::new(&g.ctx).download(&t)));
+    assert_eq!(again, Ok(()));
+    assert_eq!(back.map(|b| b.data), Some(img.data));
+}
+
 /// A frame that makes a view of an invalid texture ("Texture with '' label is invalid", #1319)
 /// fails alone: the validation error doesn't reach the device's handler (which retires the
 /// compositor for the session, and panics in tests), and the next frame composites on the GPU,
