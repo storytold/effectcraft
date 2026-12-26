@@ -516,7 +516,10 @@ impl Comp {
         let both = || self.layers.iter().chain(&o.layers);
         let mut reached: Vec<LayerId> = Vec::new();
         if !changed.is_empty() || elsewhere || !touched.is_empty() {
-            reached.extend(both().filter(|l| reads_outside(&l.props)).map(|l| l.id));
+            // (a time effect on an adjustment layer reads the comp below it at other times: a change
+            // at one time can show wherever the layer is active)
+            let reads_below = |l: &Layer| l.switches.adjustment && super::dirty::reads_itself_elsewhen(l);
+            reached.extend(both().filter(|l| reads_outside(&l.props) || reads_below(l)).map(|l| l.id));
         }
         // (each pass adds a layer or stops: at most one pass per layer)
         loop {
