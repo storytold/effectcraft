@@ -1004,15 +1004,23 @@ fn dirty_spans_reach_expressions_that_compute_layer_names() {
     ] {
         assert!(reaches_reader(unusual), "{unusual}");
     }
+    for member in ["f()[k]", "if (a) b[k]", "(a || b)[k]", "a[0][k]", "a.of[k]", "[a[k]]", "`${a[k]}`"] {
+        assert!(reaches_reader(member), "{member}");
+    }
     // Numbered elements, array literals and plain members read nothing else.
-    for plain in [
+    let plain = [
         "[value[0], value[1]]",
         "wiggle(2, 10)",
         "thisLayer.transform.opacity; value",
         "this.value",
         "return_[0]; value",
         "function f() { return [time, 0] } f()",
-    ] {
+        "if (time < 1) [0, 0]; else [100, 100]",
+        "for (var i = 0; i < (2); i++) [i, i]",
+        "Math.max(...[time, 2])",
+        "time > 1 ? [time, 0] : [0, time]",
+    ];
+    for plain in plain {
         assert!(!reaches_reader(plain), "{plain}");
     }
 }
