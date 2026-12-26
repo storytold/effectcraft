@@ -1645,6 +1645,81 @@ fn duplicated_and_pasted_layers_keep_their_links() {
     assert_eq!((layer(&s, other).parent, layer(&s, other).track_matte), (None, None));
 }
 
+/// Every layer-valued property value and keyframe value on a layer, in tree order.
+fn layer_refs(s: &Session, id: u64) -> Vec<Option<u64>> {
+    fn walk(g: &effectcraft_project::PropGroup, out: &mut Vec<Option<u64>>) {
+        for c in &g.children {
+            match c {
+                effectcraft_project::Node::Prop(p) => {
+                    for v in std::iter::once(&p.value).chain(p.keys.iter().map(|k| &k.value)) {
+                        if let KV::Layer(r) = v {
+                            out.push(*r);
+                        }
+                    }
+                }
+                effectcraft_project::Node::Group(g) => walk(g, out),
+            }
+        }
+    }
+    let mut out = vec![];
+    walk(&layer(s, id).props, &mut out);
+    out
+}
+
+/// A layer whose Set Matte reads `matte`, keyed to `matte` then to `other`: (fill, matte, other).
+fn effect_reading_two_layers(s: &mut Session) -> (u64, u64, u64) {
+    let fill = solid(s, "#ff0000");
+    let matte = solid(s, "#ffffff");
+    let other = solid(s, "#0000ff");
+    s.execute("effect.apply", json!({"effect": "ec.channel.setmatte", "layers": [fill]})).unwrap();
+    let path = "effects/ec.channel.setmatte/takeMatteFromLayer";
+    s.execute("prop.addKey", json!({"layer": fill, "path": path, "time": 0.0, "value": matte})).unwrap();
+    s.execute("prop.addKey", json!({"layer": fill, "path": path, "time": 1.0, "value": other})).unwrap();
+    let refs = layer_refs(s, fill);
+    assert!(refs.contains(&Some(matte)) && refs.contains(&Some(other)), "{refs:?}");
+    (fill, matte, other)
+}
+
+/// Layers duplicated together read each other's copies in layer-valued properties; a reference
+/// to a layer not duplicated stays.
+#[test]
+fn duplicated_layers_keep_effect_layer_references_among_the_copies() {
+    let mut s = comp_640x360();
+    let (fill, matte, other) = effect_reading_two_layers(&mut s);
+    let before = layer_refs(&s, fill);
+    let r = s.execute("edit.duplicate", json!({"layers": [fill, matte]})).unwrap();
+    let (fill2, matte2) = (r[0].as_u64().unwrap(), r[1].as_u64().unwrap());
+    let swap = |r: &Option<u64>| if *r == Some(matte) { Some(matte2) } else { *r };
+    assert_eq!(layer_refs(&s, fill2), before.iter().map(swap).collect::<Vec<_>>());
+    assert!(layer_refs(&s, fill2).contains(&Some(other)));
+    assert_eq!(layer_refs(&s, fill), before, "the original is unchanged");
+    s.undo();
+    assert!(s.active_comp().unwrap().layer(LayerId(fill2)).is_none());
+    assert_eq!(layer_refs(&s, fill), before);
+}
+
+/// Layers pasted together read each other's copies in layer-valued properties; a reference to
+/// a layer not copied stays.
+#[test]
+fn pasted_layers_keep_effect_layer_references_among_the_copies() {
+    let mut s = comp_640x360();
+    let (fill, matte, other) = effect_reading_two_layers(&mut s);
+    let before = layer_refs(&s, fill);
+    s.execute("layer.select", json!({"layers": [fill, matte]})).unwrap();
+    s.execute("edit.copy", json!({})).unwrap();
+    let r = s.execute("edit.paste", json!({})).unwrap();
+    let ids: Vec<u64> = r.as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+    let source = |s: &Session, id: u64| layer(s, id).source.clone();
+    let fill2 = *ids.iter().find(|&&i| source(&s, i) == source(&s, fill)).unwrap();
+    let matte2 = *ids.iter().find(|&&i| source(&s, i) == source(&s, matte)).unwrap();
+    let swap = |r: &Option<u64>| if *r == Some(matte) { Some(matte2) } else { *r };
+    assert_eq!(layer_refs(&s, fill2), before.iter().map(swap).collect::<Vec<_>>());
+    assert!(layer_refs(&s, fill2).contains(&Some(other)));
+    s.undo();
+    assert!(s.active_comp().unwrap().layer(LayerId(fill2)).is_none());
+    assert_eq!(layer_refs(&s, fill), before);
+}
+
 #[test]
 fn new_comp_from_selection_is_one_undo_step_with_the_dialog_options() {
     let mut s = Session::default();

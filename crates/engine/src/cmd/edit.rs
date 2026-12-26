@@ -126,13 +126,34 @@ fn deselect_all(s: &mut Session, _: &Value) -> Result<Value> {
 }
 
 /// Copied layers keep their parent and track matte: the copy of that layer when it was copied
-/// too, else the layer itself when it is in `comp`, else none. `map`: (original, copy).
+/// too, else the layer itself when it is in `comp`, else none. Layer-valued properties (values
+/// and keyframes) read the copy of a layer copied with them and are otherwise left as they are.
+/// `map`: (original, copy).
 fn relink_copies(comp: &mut Comp, map: &[(LayerId, LayerId)]) {
     let present: Vec<LayerId> = comp.layers.iter().map(|l| l.id).collect();
-    let link = |id: LayerId| map.iter().find(|(o, _)| *o == id).map(|(_, c)| *c).or(present.contains(&id).then_some(id));
+    let copy_of = |id: LayerId| map.iter().find(|(o, _)| *o == id).map(|(_, c)| *c);
+    let link = |id: LayerId| copy_of(id).or(present.contains(&id).then_some(id));
     for l in comp.layers.iter_mut_where(|l| map.iter().any(|(_, c)| *c == l.id)) {
         l.parent = l.parent.and_then(link);
         l.track_matte = l.track_matte.and_then(|m| link(m.layer).map(|layer| TrackMatte { layer, ..m }));
+        map_layer_values(&mut l.props, &|id| Some(copy_of(LayerId(id)).map_or(id, |c| c.0)));
+    }
+}
+
+/// Rewrites every layer reference in `props`' layer-valued properties, values and keyframes
+/// alike, to `f` of it (`None` clears it).
+pub(crate) fn map_layer_values(props: &mut PropGroup, f: &impl Fn(u64) -> Option<u64>) {
+    for c in &mut props.children {
+        match c {
+            Node::Prop(p) => {
+                for v in std::iter::once(&mut p.value).chain(p.keys.iter_mut().map(|k| &mut k.value)) {
+                    if let KV::Layer(Some(id)) = v {
+                        *v = KV::Layer(f(*id));
+                    }
+                }
+            }
+            Node::Group(g) => map_layer_values(g, f),
+        }
     }
 }
 
