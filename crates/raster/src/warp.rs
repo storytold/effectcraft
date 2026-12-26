@@ -116,6 +116,11 @@ impl<'a> WarpSource<'a> {
         Self { src, clear: None, reduced: Vec::new() }
     }
 
+    /// The source's width and height.
+    pub fn size(&self) -> (u32, u32) {
+        (self.src.width, self.src.height)
+    }
+
     fn level(&mut self, m: &Mat3, inv: &mut Mat3) -> (&Image, &mut Option<ClearTiles>) {
         let depth = warp_level(m, inv, self.src.width, self.src.height);
         if depth == 0 {
@@ -181,11 +186,16 @@ pub fn smear_prefilters(longest: f64, max_taps: usize) -> usize {
 /// One pass of [`accumulate_smear`]: each `dst` pixel adds the mean of `src` over the box of
 /// `frac` times the move `step` makes at the output pixel `at` from it, centred on its pixel
 /// `read` from it in `src` (the trapezoid rule, at most `max_taps` + 1 taps). Where that box is
-/// a pixel long or less, it adds the `src` pixel as it is.
-fn smear_pass(dst: &mut Image, src: &Image, read: (f64, f64), at: (f64, f64), step: &Mat3, frac: f64, max_taps: usize) {
+/// a pixel long or less, it adds the `src` pixel as it is. Only the `dst` pixels of `window`
+/// (`[x0, y0, x1, y1]`, half-open, inside `dst`) are worked on.
+fn smear_pass(dst: &mut Image, src: &Image, read: (f64, f64), at: (f64, f64), step: &Mat3, (frac, max_taps): (f64, usize), window: [usize; 4]) {
     let w = dst.width.max(1) as usize;
-    dst.data.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-        for (x, d) in row.iter_mut().enumerate() {
+    let [x0, y0, x1, y1] = window;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    dst.data.par_chunks_mut(w).enumerate().skip(y0).take(y1 - y0).for_each(|(y, row)| {
+        for (x, d) in row.iter_mut().enumerate().take(x1).skip(x0) {
             let (cx, cy) = (x as f64 + 0.5, y as f64 + 0.5);
             let (px, py) = (cx + at.0, cy + at.1);
             let to = step.apply(vec2(px, py));
@@ -224,17 +234,26 @@ fn smear_pass(dst: &mut Image, src: &Image, read: (f64, f64), at: (f64, f64), st
 /// apart, so `src` is first spread over the way between two taps the same way (`prefilters` times, each `max_taps` times shorter; see [`smear_prefilters`], which the caller
 /// takes over the whole frame so that a part of it is drawn the same). Where a pixel moves a pixel
 /// or less, `src` is added as it is.
-pub fn accumulate_smear(dst: &mut Image, src: &Image, origin: (i64, i64), step: &Mat3, max_taps: usize, prefilters: usize) {
+///
+/// Only `window` (`[x0, y0, x1, y1]`, `src` pixels, half-open) is worked on, so it must hold every
+/// pixel the spread `src` is not blank on: what `src` holds, and the way it moves around that.
+pub fn accumulate_smear(dst: &mut Image, src: &Image, origin: (i64, i64), step: &Mat3, max_taps: usize, prefilters: usize, window: [u32; 4]) {
     let max_taps = max_taps.max(1);
     let o = (origin.0 as f64, origin.1 as f64);
+    // the window in the pixels of an image whose pixel (0, 0) is `src`'s pixel `from`
+    let within = |(fx, fy): (i64, i64), img: &Image| {
+        let at = |v: u32, from: i64, n: u32| (i64::from(v) - from).clamp(0, i64::from(n)) as usize;
+        [at(window[0], fx, img.width), at(window[1], fy, img.height), at(window[2], fx, img.width), at(window[3], fy, img.height)]
+    };
     let mut pre: Option<Image> = None;
     for k in (1..=prefilters.min(MAX_SMEAR_PREFILTERS)).rev() {
         let mut next = Image::new(src.width, src.height);
         let frac = (max_taps as f64).powi(-(k as i32));
-        smear_pass(&mut next, pre.as_ref().unwrap_or(src), (0.0, 0.0), (-o.0, -o.1), step, frac, max_taps);
+        smear_pass(&mut next, pre.as_ref().unwrap_or(src), (0.0, 0.0), (-o.0, -o.1), step, (frac, max_taps), within((0, 0), src));
         pre = Some(next);
     }
-    smear_pass(dst, pre.as_ref().unwrap_or(src), o, (0.0, 0.0), step, 1.0, max_taps);
+    let window = within(origin, dst);
+    smear_pass(dst, pre.as_ref().unwrap_or(src), o, (0.0, 0.0), step, (1.0, max_taps), window);
 }
 
 /// The straightforward per-pixel implementation (reference for the fast path's tests).
@@ -897,7 +916,7 @@ mod tests {
         let step = Mat3::translate(vec2(128.0, 0.0));
         let mut dst = Image::new(1000, 1);
         let prefilters = smear_prefilters(smear_longest(&step, [0.0, 0.0, 1000.0, 1.0]), 64);
-        accumulate_smear(&mut dst, &column(), (0, 0), &step, 64, prefilters);
+        accumulate_smear(&mut dst, &column(), (0, 0), &step, 64, prefilters, [0, 0, 1000, 1]);
         let inner: Vec<f32> = (440..=560).map(|x| dst.get(x, 0)[3]).collect();
         let (lo, hi) = inner.iter().fold((f32::MAX, 0.0f32), |(lo, hi), &v| (lo.min(v), hi.max(v)));
         assert!(lo > 0.0 && hi < 1.5 * lo, "the streak is uneven: {lo} to {hi}");
@@ -912,9 +931,9 @@ mod tests {
             let step = Mat3::translate(vec2(d, 0.0));
             let prefilters = smear_prefilters(smear_longest(&step, [0.0, 0.0, 1000.0, 1.0]), 64);
             let mut whole = Image::new(1000, 1);
-            accumulate_smear(&mut whole, &column(), (0, 0), &step, 64, prefilters);
+            accumulate_smear(&mut whole, &column(), (0, 0), &step, 64, prefilters, [0, 0, 1000, 1]);
             let mut part = Image::new(60, 1);
-            accumulate_smear(&mut part, &column(), (470, 0), &step, 64, prefilters);
+            accumulate_smear(&mut part, &column(), (470, 0), &step, 64, prefilters, [0, 0, 1000, 1]);
             for x in 0..60 {
                 let (a, b) = (part.get(x, 0)[3], whole.get(x + 470, 0)[3]);
                 assert!((a - b).abs() < 1e-6, "move {d}, pixel {}: {a} in the part, {b} in the whole", x + 470);

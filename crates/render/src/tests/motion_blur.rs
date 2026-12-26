@@ -151,6 +151,12 @@ fn with_drop_shadow((mut p, cid): (Project, ItemId)) -> (Project, ItemId) {
 
 #[test]
 fn a_styled_layer_past_the_sample_limit_is_one_smear() {
+    // the issue's stripes with a Drop Shadow: the samples land exactly two pixels apart
+    let (p, cid) = with_drop_shadow(scene(W, true, &[(0.0, 196.0, false), (2.0, 1724.0, false)]));
+    let img = render(&p, cid, frame(1.0));
+    let (a, b) = (img.get(960, 4)[0], img.get(961, 4)[0]);
+    assert!((a - 0.5).abs() < 0.05 && (b - 0.5).abs() < 0.05, "the stripes average to grey, not {a} / {b}");
+
     let (p, cid) = with_drop_shadow(far_move());
     even_streak(&render(&p, cid, frame(1.0)));
 

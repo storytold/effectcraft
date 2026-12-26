@@ -729,6 +729,40 @@ fn a_move_past_the_most_smear_pieces_is_one_smear_like_the_cpu() {
     }
 }
 
+/// The CPU works on each smeared run only where it lands; the GPU works on the whole frame. A
+/// small square moving across a large comp, so that the runs land far from each other, shows that
+/// nothing of them is cut off or left over.
+#[test]
+fn a_smear_of_a_small_layer_is_the_same_as_the_cpu() {
+    let Some(g) = gpu() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    // 32 samples over 480 x 240 px in the shutter; with the style also moves that need a prefilter
+    for (style, reach) in [(None, 480.0), (Some("dropShadow"), 480.0), (None, 4800.0)] {
+        let mut s = Scene::new(BitDepth::Bpc32);
+        let comp = s.p.comp_mut(s.cid).unwrap();
+        (comp.width, comp.height, comp.frame_rate) = (640, 360, FrameRate::FPS_24);
+        (comp.enable_motion_blur, comp.motion_blur_adaptive_limit) = (true, 32);
+        s.comp = comp.clone();
+        let mut l = s.solid([1.0, 1.0, 1.0], 12, 12);
+        l.switches.motion_blur = true;
+        let frame = |n: f64| Tick::from_seconds_f64(n / 24.0);
+        let pos = l.props.prop_mut("transform/position").unwrap();
+        pos.keys = vec![Keyframe::new(frame(0.0), v3(320.0 - 2.0 * reach, 180.0 - reach)), Keyframe::new(frame(2.0), v3(320.0 + 2.0 * reach, 180.0 + reach))];
+        if let Some(style) = style {
+            let light = s.comp.global_light.clone();
+            effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut s.p.next_id), style, &light, true).unwrap();
+        }
+        s.push(l);
+        let cpu = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Cpu, ..opts() }).comp_frame_cpu(s.cid, frame(1.0));
+        let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+        r.accel = Some(g);
+        let img = g.render(&r, s.cid, frame(1.0)).expect("the GPU renders the frame");
+        check(&format!("a small smear, {style:?} {reach}"), Some(diff(&cpu, &img, tolerance(BitDepth::Bpc32))), 0.0);
+    }
+}
+
 /// A smear is drawn on a canvas wider than the frame. A device that holds the frame but not that
 /// canvas declines it (the CPU draws it) instead of asking for the texture.
 #[test]

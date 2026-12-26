@@ -36,10 +36,12 @@ const SMEAR_MARGIN: f64 = 128.0;
 /// with 16 or more they land up to 16/15 px apart and need no spread.
 const SMEAR_GAP: f64 = 1.1;
 
-/// [`SMEAR_GAP`] for a styled layer's stack, the average of whole sub-sample pictures: a bilinear
-/// sample is two pixels wide, so up to here neighbouring pictures still touch and that average has
-/// no gaps.
-const STACK_SMEAR_GAP: f64 = 2.0;
+/// [`SMEAR_GAP`] for a styled layer's stack, which is slower to smear and is the average of whole
+/// sub-sample pictures. Up to here that average is uneven but whole (a one-pixel line stays lit all
+/// along its streak, up to two and a half times as bright in places); towards two pixels, the width
+/// of a bilinear sample, dark gaps open between the pictures. Clearly below two, so that rounding
+/// does not decide which samples of a move that steps two pixels are spread.
+const STACK_SMEAR_GAP: f64 = 1.75;
 
 /// The most a move between two samples may point away from the move its run is spread along, as
 /// the sine of the angle between them ([`smear_runs`]).
@@ -664,9 +666,10 @@ impl<'a> Renderer<'a> {
         Placement { matrices, sampling, seed, smear: Vec::new() }
     }
 
-    /// [`Placement::smear`] of `pl`, for samples that land more than `gap` pixels apart. Only a sample count that reached the Adaptive Sample Limit
-    /// can be too few for the move: a lower one has a sample for every pixel of it, and a draft's
-    /// four samples are kept as they are.
+    /// [`Placement::smear`] of `pl`, for samples that land more than `gap` pixels apart. Only a
+    /// sample count that reached the Adaptive Sample Limit is smeared: a lower one has about a
+    /// sample for every pixel of travel (evenly spaced only for a steady move, so one that speeds
+    /// up can still step further in places), and a draft's four samples are kept as they are.
     fn smear_of(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf, pl: &Placement, gap: f64) -> Vec<SmearRun> {
         let (samples, sh) = (pl.matrices.len(), self.shutter(ctx));
         // the count an endless move gets
@@ -1074,7 +1077,7 @@ pub(crate) fn smear_reach(smear: &[SmearRun], bounds: [f64; 4]) -> (f64, usize) 
 /// placement with smeared runs needs), spread along the move into it.
 pub(crate) fn accumulate_placement(acc: &mut Image, img: &Image, pl: &Placement, area: Option<SmearArea>) {
     let k = 1.0 / pl.matrices.len() as f32;
-    let mut batch = None;
+    let mut batch = Batch::default();
     let mut source = WarpSource::new(img);
     for (run, ms) in pl.runs() {
         match run.step.zip(area) {
@@ -1084,11 +1087,20 @@ pub(crate) fn accumulate_placement(acc: &mut Image, img: &Image, pl: &Placement,
     }
 }
 
+/// Scratch for [`accumulate_run`], kept from one run to the next: the buffer a run sums into, and
+/// the only part of it that is not blank.
+#[derive(Default)]
+struct Batch {
+    img: Option<Image>,
+    drawn: Option<color::PxRect>,
+}
+
 /// Add a run of sub-samples of `img`, each times `weight`, spread along the move of `smear` to
-/// `acc`. `batch` is scratch, kept from one run to the next.
+/// `acc`. Only the pixels the run can reach from where its samples land are worked on, so a small
+/// layer costs little in a large frame.
 fn accumulate_run(
     acc: &mut Image,
-    batch: &mut Option<Image>,
+    batch: &mut Batch,
     source: &mut WarpSource<'_>,
     matrices: &[Mat3],
     smear: &(Mat3, SmearArea),
@@ -1096,13 +1108,18 @@ fn accumulate_run(
     weight: f32,
 ) {
     let (step, area) = smear;
-    let batch = batch.get_or_insert_with(|| Image::new(area.width, area.height));
-    batch.data.fill([0.0; 4]);
-    let shift = Mat3::translate(vec2(area.origin.0 as f64, area.origin.1 as f64));
-    for m in matrices {
-        source.accumulate(batch, &(shift * *m), sampling, weight);
+    let img = batch.img.get_or_insert_with(|| Image::new(area.width, area.height));
+    if let Some(last) = batch.drawn {
+        clear_rect(img, last);
     }
-    effectcraft_raster::accumulate_smear(acc, batch, area.origin, step, MAX_SMEAR_TAPS, area.prefilters);
+    let shift = Mat3::translate(vec2(area.origin.0 as f64, area.origin.1 as f64));
+    let shifted: Vec<Mat3> = matrices.iter().map(|m| shift * *m).collect();
+    let r = land_rect(&shifted, source.size(), area.reach, (area.width, area.height));
+    batch.drawn = Some(r);
+    for m in &shifted {
+        source.accumulate(img, m, sampling, weight);
+    }
+    effectcraft_raster::accumulate_smear(acc, img, area.origin, step, MAX_SMEAR_TAPS, area.prefilters, [r.x0, r.y0, r.x1, r.y1]);
 }
 
 /// [`Placement::smear`] for the sub-samples `matrices` of a `w` x `h` buffer; `mid(i)` places the
@@ -1204,7 +1221,7 @@ fn warp_step(target: &mut Image, buf: &Buf, at: &Placement, step: &StackStep, mo
     };
     let mut spread = Image::new(target.width, target.height);
     let matrices = &at.matrices[step.first..step.first + step.samples];
-    accumulate_run(&mut spread, &mut None, &mut WarpSource::new(&buf.img), matrices, smear, at.sampling, 1.0 / step.samples as f32);
+    accumulate_run(&mut spread, &mut Batch::default(), &mut WarpSource::new(&buf.img), matrices, smear, at.sampling, 1.0 / step.samples as f32);
     target.blend_from(&spread, mode, 1.0, at.seed);
 }
 
@@ -1314,23 +1331,24 @@ fn styled_rect(layer: &Layer, st: &StyledLayer, pl: &StyledPlacement, knockout: 
     if layer.blend_mode.is_stencil() || st.passes.iter().any(|(_, b)| b.mode.is_stencil()) {
         return full;
     }
-    let mut r = land_rect(&pl.body, &st.body, reach, (w, h));
+    let size = |b: &Buf| (b.img.width, b.img.height);
+    let mut r = land_rect(&pl.body.matrices, size(&st.body), reach, (w, h));
     for ((buf, _), at) in st.passes.iter().zip(&pl.passes) {
-        r = join_rect(r, land_rect(at, buf, reach, (w, h)));
+        r = join_rect(r, land_rect(&at.matrices, size(buf), reach, (w, h)));
     }
     if knockout {
-        r = join_rect(r, land_rect(&pl.content, &st.content, reach, (w, h)));
+        r = join_rect(r, land_rect(&pl.content.matrices, size(&st.content), reach, (w, h)));
     }
     r
 }
 
-/// Canvas pixels (of `w` × `h`) up to `reach` from those `buf` may cover at any of `at`'s
-/// sub-samples.
-fn land_rect(at: &Placement, buf: &Buf, reach: f64, (w, h): (u32, u32)) -> color::PxRect {
+/// Canvas pixels (of `w` × `h`) up to `reach` from those a `bw` × `bh` buffer may cover at any of
+/// `matrices`.
+fn land_rect(matrices: &[Mat3], (bw, bh): (u32, u32), reach: f64, (w, h): (u32, u32)) -> color::PxRect {
     let empty = color::PxRect { x0: 0, y0: 0, x1: 0, y1: 0 };
-    let (bw, bh) = (buf.img.width as f64, buf.img.height as f64);
+    let (bw, bh) = (bw as f64, bh as f64);
     let mut r = empty;
-    for m in &at.matrices {
+    for m in matrices {
         let c = [(0.0, 0.0), (bw, 0.0), (0.0, bh), (bw, bh)].map(|(x, y)| m.apply(vec2(x, y)));
         let (x0, x1) = (c.iter().map(|p| p.x).fold(f64::INFINITY, f64::min), c.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max));
         let (y0, y1) = (c.iter().map(|p| p.y).fold(f64::INFINITY, f64::min), c.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max));
