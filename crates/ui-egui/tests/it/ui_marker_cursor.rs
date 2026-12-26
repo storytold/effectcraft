@@ -244,6 +244,49 @@ fn a_short_command_drag_moves_the_marker_and_keeps_it() {
     }
 }
 
+/// A quick drag can bring its last move, or a change of the key, in one frame with the release. The marker lands
+/// where the button came up, by the keys held then.
+#[test]
+fn a_marker_drag_counts_what_comes_with_the_release() {
+    for case in ["comp", "layer"] {
+        for (what, then) in [("the key goes down", CMD), ("the key goes down and up again after the button", Modifiers::NONE)] {
+            let (mut h, layer) = harness(false);
+            h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
+            let id = if case == "comp" { "timeline.marker.0".to_string() } else { format!("timeline.layer.{layer}.marker.0") };
+            let owner = (case == "layer").then_some(layer);
+            let to = drag_near_cti(&mut h, layer, &id, Modifiers::NONE);
+            assert!(on_cti(times(&h, owner)[0]), "{case}: the premise, the marker is snapped {:?}", times(&h, owner));
+            // One frame for all of it (`event` would give each a frame of its own).
+            let events = &mut h.input_mut().events;
+            events.push(Event::ModifiersChanged(CMD));
+            events.push(Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: CMD });
+            events.push(Event::ModifiersChanged(then));
+            h.step();
+            h.run_steps(2);
+            assert!(!on_cti(times(&h, owner)[0]), "{case}, {what}: placed freely {:?}", times(&h, owner));
+        }
+
+        let (mut h, layer) = harness(false);
+        h.state_mut().session.execute("view.snapping", json!({"value": false})).unwrap();
+        let (two, four) = (centre(&h, "timeline.marker.0").x, centre(&h, &format!("timeline.layer.{layer}.marker.0")).x);
+        let id = if case == "comp" { "timeline.marker.0".to_string() } else { format!("timeline.layer.{layer}.marker.0") };
+        let owner = (case == "layer").then_some(layer);
+        let to = drag_near_cti(&mut h, layer, &id, Modifiers::NONE);
+        let before = times(&h, owner)[0];
+        let end = to + vec2((four - two) / 2.0, 0.0);
+        let events = &mut h.input_mut().events;
+        events.push(Event::PointerMoved(end));
+        events.push(Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.step();
+        h.run_steps(2);
+        let landed = times(&h, owner)[0];
+        assert!((landed - before - 1.0).abs() < 0.1, "{case}: the last move, 1 s further, counts {before} {landed}");
+        assert!(h.state_mut().session.undo());
+        let start = if case == "comp" { 2.0 } else { 4.0 };
+        assert!((times(&h, owner)[0] - start).abs() < 1e-6, "{case}: one Undo takes the whole drag back {:?}", times(&h, owner));
+    }
+}
+
 /// The key let go in the same frame as the button, after it: the marker from the bin lands by the
 /// keys held at the release, as the preview showed it.
 #[test]

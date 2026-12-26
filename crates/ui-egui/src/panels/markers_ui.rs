@@ -250,6 +250,19 @@ fn drag_state_id() -> egui::Id {
     egui::Id::unique("marker-drag")
 }
 
+/// Where the button that ends `resp`'s drag in this pass came up, and the keys held then. A drag ends there: a later
+/// press in the same pass (one press per pass follows a release) has moved the pointer on, and a key may have changed
+/// after the release. `None` while the drag goes on, and for a drag that Escape ended.
+fn released(ui: &egui::Ui, resp: &egui::Response) -> Option<(Pos2, egui::Modifiers)> {
+    let up = ui.input(|i| {
+        i.events.iter().find_map(|e| match e {
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, pos, modifiers } => Some((*pos, *modifiers)),
+            _ => None,
+        })
+    });
+    up.filter(|_| resp.drag_stopped())
+}
+
 /// Snap `t` (comp seconds) to the CTI, the work area and other marker times within 8 px, when
 /// snapping is on for the keys held now (`mods`).
 fn snap(app: &EffectcraftApp, mods: egui::Modifiers, comp: &Comp, tm: TMap, t: f64, skip: MarkerRef) -> f64 {
@@ -344,15 +357,17 @@ fn marker(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, comp: 
     if resp.drag_started() {
         ctx.data_mut(|d| d.insert_temp(drag_state_id(), (r.layer, r.index, mods.alt)));
     }
-    if resp.dragged()
-        && let Some(pt) = resp.interact_pointer_pos()
+    // The pass that ends the drag still moves the marker: the last move, or a key change, can come with the release.
+    let released = released(ui, &resp);
+    if (resp.dragged() || released.is_some())
+        && let Some(pt) = released.map(|(p, _)| p).or(resp.interact_pointer_pos())
         && let Some((layer, index, alt)) = ctx.data(|d| d.get_temp::<(Option<u64>, usize, bool)>(drag_state_id()))
     {
         let cur = MarkerRef { layer, index };
         let merge = format!("marker-drag-{layer:?}");
         let mut params = cur.params();
         params["merge"] = json!(merge);
-        let tt = snap(app, mods, comp, tm, tm.t(pt.x), cur);
+        let tt = snap(app, released.map_or(mods, |(_, m)| m), comp, tm, tm.t(pt.x), cur);
         if alt {
             params["duration"] = json!((tt - comp_t).max(0.0));
         } else {
@@ -463,16 +478,7 @@ pub(crate) fn marker_bin(app: &mut EffectcraftApp, ui: &mut egui::Ui, comp: &Com
         ui.ctx().set_cursor_icon(if resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
     }
     icons::paint(ui.painter(), bin, Icon::MarkerBin, if hot { t.icon_active } else { t.icon });
-    // A drag ends where its button came up, with the keys held then: a later press in the same
-    // pass (one press per pass follows a release) has moved the pointer on, and a key may have
-    // changed after the release.
-    let released = ui.input(|i| {
-        i.events.iter().find_map(|e| match e {
-            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, pos, modifiers } => Some((*pos, *modifiers)),
-            _ => None,
-        })
-    });
-    let released = released.filter(|_| resp.drag_stopped());
+    let released = released(ui, &resp);
     let pointer = released.map(|(p, _)| p).or(resp.interact_pointer_pos());
     let at = pointer.filter(|p| p.x >= strip.min.x && p.x < strip.max.x).map(|p| {
         let mods = released.map_or_else(|| ui.input(|i| i.modifiers), |(_, m)| m);
