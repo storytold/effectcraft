@@ -232,7 +232,7 @@ fn fxc_point(@builtin(global_invocation_id) gid: vec3<u32>) {
         case 5u: {
             if (a > 0.0) {
                 let c = unpremul_rgb(px.xyz, a);
-                var ph = fract_euclid(fxc_colorama_phase(c, a, P.u[0].y) * P.f[0].x + P.f[0].y);
+                var ph = fract_euclid((fxc_colorama_phase(c, a, P.u[0].y) + P.f[0].y) * P.f[0].x);
                 if (P.u[0].z == 0u) {
                     ph = floor(ph * 6.0) / 6.0;
                 }

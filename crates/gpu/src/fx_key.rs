@@ -500,13 +500,17 @@ fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
             p.f[0] = [f("redValue") / 255.0, f("greenValue") / 255.0, f("blueValue") / 255.0, 0.0];
         }
         "ec.channel.solidcomposite" => {
-            const MODES: [effectcraft_color::BlendMode; 12] = {
+            const MODES: [effectcraft_color::BlendMode; 17] = {
                 use effectcraft_color::BlendMode::*;
-                [Normal, Add, Multiply, Screen, Overlay, SoftLight, HardLight, Darken, Lighten, Difference, Color, Luminosity]
+                [
+                    Normal, Add, Multiply, Screen, Overlay, SoftLight, HardLight, Darken, Lighten, Difference, Color, Luminosity, ColorDodge, ColorBurn,
+                    Exclusion, Hue, Saturation,
+                ]
             };
             let c = pr.color("color");
             let opa = (f("opacity") / 100.0 * c[3]).clamp(0.0, 1.0);
-            p.u[0] = [14, crate::ops::mode_id(MODES[(pr.e("blendingMode") as usize).min(11)]), 0, 0];
+            let mode = MODES[(pr.e("blendingMode") as usize).min(16)];
+            p.u[0] = [14, crate::ops::mode_id(mode), effectcraft_effects::solid_fades(mode), 0];
             p.f[0] = [c[0] * opa, c[1] * opa, c[2] * opa, opa];
             p.f[1][0] = f("sourceOpacity") / 100.0;
         }

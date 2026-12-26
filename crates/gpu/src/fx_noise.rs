@@ -138,20 +138,6 @@ fn with_u0(u: [u32; 4]) -> Params {
 
 // Fractal / Turbulent Noise (noise3.rs)
 
-/// Fractal Noise settings the `pointwise` kernel (effects.rs) leaves to the CPU, which this
-/// family's kernel covers: every Noise and Fractal Type, Cycle Evolution, Perspective Offset,
-/// Sub Rotation / Offset and all Blending Modes.
-pub(crate) fn fractal_extra(ctx: &EffectCtx) -> bool {
-    let pr = ctx.params;
-    pr.e("noiseType") != 2
-        || pr.e("fractalType") > 2
-        || pr.e("blendingMode") > 1
-        || pr.b("evolutionOptions/cycleEvolution")
-        || pr.b("transform/perspectiveOffset")
-        || pr.f("subSettings/subRotation") != 0.0
-        || (!pr.b("subSettings/centerSubscale") && pr.v2("subSettings/subOffset") != [0.0, 0.0])
-}
-
 /// noise3::render.
 pub(crate) fn fractal(e: &mut Enc, ctx: &EffectCtx, b: GBuf, turbulent: bool) -> Option<GBuf> {
     let fr = effectcraft_effects::fractal_gpu(ctx, b.offset, b.scale, turbulent);
@@ -168,6 +154,8 @@ pub(crate) fn fractal(e: &mut Enc, ctx: &EffectCtx, b: GBuf, turbulent: bool) ->
     p.f[0] = [fr.rot.0, fr.rot.1, fr.size[0], fr.size[1]];
     p.f[1] = [fr.contrast, fr.brightness, fr.opacity, fr.blend];
     p.f[2] = [cycle[0], cycle[1], cycle[2], fr.norm];
+    p.f[3][0] = fr.spots;
+    p.f[3][1] = fr.flow;
     let buf = e.data(&data);
     let img = kernel(e, "fxn_fractal", &p, &b.img, None, Some(&buf));
     Some(GBuf { img, ..b })
@@ -520,7 +508,7 @@ fn minimax(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
         return Some(b);
     }
     let op = ctx.params.e("operation");
-    let dont_shrink = ctx.params.b("dontShrinkEdges");
+    let dont_shrink = ctx.params.b("dontShrinkEdges") && op != 3;
     let (rx, ry) = match ctx.params.e("direction") {
         1 => (r, 0),
         2 => (0, r),

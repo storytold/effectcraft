@@ -134,6 +134,16 @@ pub struct MediaOverride {
 /// The most pixels a solid layer's buffer holds (as the other layer buffers are held to).
 const MAX_SOLID_PIXELS: f64 = 16.0e6;
 
+/// Effects that change only alpha, so Invert Alpha after them can take the colour of their input.
+const ALPHA_WIPES: [&str; 6] = [
+    "ec.transition.linearwipe",
+    "ec.transition.radialwipe",
+    "ec.transition.venetian",
+    "ec.transition.iriswipe",
+    "ec.transition.gradientwipe",
+    "ec.transition.blockdissolve",
+];
+
 /// The scale and whole-pixel size of a `width`×`height` solid rendered at `scale`, lowered until
 /// the rounded size (each side at least one pixel) is within [`MAX_SOLID_PIXELS`].
 pub(crate) fn solid_size(width: u32, height: u32, mut scale: f64) -> (f64, u32, u32) {
@@ -1112,8 +1122,22 @@ impl<'a> Renderer<'a> {
         }
         // Capture once, before preceding effects can expand or replace the input. An
         // adjustment stack's original is the comp below, not its solid source.
-        let needs_original =
-            fx.groups().take(limit).any(|g| g.enabled && matches!(&g.kind, GroupKind::Effect { effect } if effect == "ec.channel.cccomposite"));
+        let on = || {
+            fx.groups().enumerate().take(limit).filter(|(_, g)| g.enabled).filter_map(|(i, g)| match &g.kind {
+                GroupKind::Effect { effect } => Some((i, effect.as_str())),
+                _ => None,
+            })
+        };
+        // The Invert after nothing but wipes, which change only alpha: it can bring the input's
+        // colour back. After any other effect the input no longer lines up with the picture.
+        // Controls, audio effects and unknown effects render nothing.
+        let after_wipes = on()
+            .filter(|(_, e)| !e.starts_with("ec.control.") && !effectcraft_effects::audio_fx::is_audio_effect(e))
+            .filter(|(_, e)| effectcraft_effects::find(e).is_some() && !ALPHA_WIPES.contains(e))
+            .take(1)
+            .find(|(i, e)| *e == "ec.channel.invert" && on().any(|(j, w)| j < *i && ALPHA_WIPES.contains(&w)))
+            .map(|(i, _)| i);
+        let needs_original = after_wipes.is_some() || on().any(|(_, e)| e == "ec.channel.cccomposite");
         let mut original = None;
         if needs_original {
             target.cpu(&mut |buf| {
@@ -1122,6 +1146,10 @@ impl<'a> Renderer<'a> {
             });
         }
         let host = FxHost { r: self, ctx, layer, origin, index: 0, original: original.as_ref(), aux: &Default::default() };
+        // Invert gets the input only where it lines up.
+        let original_for = |i: usize, s: &effectcraft_effects::EffectSpec| {
+            if s.id == "ec.channel.invert" && after_wipes != Some(i) { None } else { original.as_ref() }
+        };
         let env = EffectEnv {
             masks: &mask_shapes,
             host: Some(&host),
@@ -1159,7 +1187,7 @@ impl<'a> Renderer<'a> {
             {
                 let run: Vec<_> = stack[k..].iter().take_while(|(_, _, s)| s.gpu && a.supports_effect(s.id)).collect();
                 let params: Vec<Params> = run.iter().map(|(_, g, _)| self.effect_params(ctx, layer, g)).collect();
-                let hosts: Vec<_> = run.iter().map(|(i, _, _)| FxHost { index: *i, ..host }).collect();
+                let hosts: Vec<_> = run.iter().map(|(i, _, s)| FxHost { index: *i, original: original_for(*i, s), ..host }).collect();
                 let steps: Vec<FxStep> = run
                     .iter()
                     .zip(&params)
@@ -1189,7 +1217,7 @@ impl<'a> Renderer<'a> {
             }
             k += 1;
             let params = self.effect_params(ctx, layer, g);
-            let host = FxHost { index: i, ..host };
+            let host = FxHost { index: i, original: original_for(i, spec), ..host };
             let env = EffectEnv { host: Some(&host), effect_index: i, ..env };
             let ectx = EffectCtx { params: &params, time: lt.seconds(), layer_size, seed: g.uid as u32, adjustment, env };
             let t0 = web_time::Instant::now();

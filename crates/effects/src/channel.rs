@@ -222,7 +222,8 @@ fn minimax(ctx: &EffectCtx, mut b: Buf) -> Buf {
     }
     let op = ctx.params.e("operation");
     let ch = ctx.params.e("channel");
-    let dont_shrink = ctx.params.b("dontShrinkEdges");
+    // After Effects ignores it for Maximum Then Minimum.
+    let dont_shrink = ctx.params.b("dontShrinkEdges") && op != 3;
     let (rx, ry) = match ctx.params.e("direction") {
         1 => (r, 0),
         2 => (0, r),
@@ -315,7 +316,8 @@ fn arithmetic(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-const SOLID_MODES: [BlendMode; 12] = [
+// The last five came later: a saved mode is its place in the list.
+const SOLID_MODES: [BlendMode; 17] = [
     BlendMode::Normal,
     BlendMode::Add,
     BlendMode::Multiply,
@@ -328,9 +330,43 @@ const SOLID_MODES: [BlendMode; 12] = [
     BlendMode::Difference,
     BlendMode::Color,
     BlendMode::Luminosity,
+    BlendMode::ColorDodge,
+    BlendMode::ColorBurn,
+    BlendMode::Exclusion,
+    BlendMode::Hue,
+    BlendMode::Saturation,
 ];
-const SOLID_MODE_NAMES: [&str; 12] =
-    ["Normal", "Add", "Multiply", "Screen", "Overlay", "Soft Light", "Hard Light", "Darken", "Lighten", "Difference", "Color", "Luminosity"];
+const SOLID_MODE_NAMES: [&str; 17] = [
+    "Normal",
+    "Add",
+    "Multiply",
+    "Screen",
+    "Overlay",
+    "Soft Light",
+    "Hard Light",
+    "Darken",
+    "Lighten",
+    "Difference",
+    "Color",
+    "Luminosity",
+    "Color Dodge",
+    "Color Burn",
+    "Exclusion",
+    "Hue",
+    "Saturation",
+];
+
+/// The Solid Composite modes in which After Effects 2027 fades the two colours by their opacity
+/// before it blends them: 1 towards black (Color Dodge), 2 towards white (Color Burn), 3 towards
+/// black with results above the opacity kept (Difference, whose HDR colours are not an overshoot).
+pub fn solid_fades(mode: BlendMode) -> u32 {
+    match mode {
+        BlendMode::ColorDodge => 1,
+        BlendMode::ColorBurn => 2,
+        BlendMode::Difference => 3,
+        _ => 0,
+    }
+}
 
 fn solid_composite(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let so = ctx.params.f("sourceOpacity") as f32 / 100.0;
@@ -338,9 +374,19 @@ fn solid_composite(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let op = (ctx.params.f("opacity") as f32 / 100.0 * c[3]).clamp(0.0, 1.0);
     let mode = SOLID_MODES[(ctx.params.e("blendingMode") as usize).min(SOLID_MODES.len() - 1)];
     let solid = premul([c[0], c[1], c[2]], op);
+    let fades = solid_fades(mode);
     b.img.data.par_iter_mut().for_each(|px| {
         let src = px.map(|v| v * so);
         let mut o = blend_pixel(mode, solid, src, 0.5);
+        if fades != 0 {
+            // Without white (Color Burn) a premultiplied colour is the one faded towards black.
+            let white = if fades == 2 { 1.0 } else { 0.0 };
+            let faded = |p: [f32; 4]| [0, 1, 2, 3].map(|i| if i < 3 { p[i] + white * (1.0 - p[3]) } else { 1.0 });
+            let c = blend_pixel(mode, faded(solid), faded(src), 0.5);
+            for i in 0..3 {
+                o[i] = (c[i] - white * (1.0 - o[3])).min(if fades == 3 { f32::INFINITY } else { o[3] });
+            }
+        }
         o[3] = o[3].clamp(0.0, 1.0);
         for v in o.iter_mut().take(3) {
             *v = v.max(0.0);
@@ -722,6 +768,29 @@ mod tests {
         assert!(close(out.get(1, 0), [1.0, 0.0, 0.0, 1.0]));
     }
 
+    /// Color Burn, Color Dodge and Difference at 60 % and 60 %: After Effects 2027 fades both colours by
+    /// their opacity first (premultiplied result, over nothing).
+    #[test]
+    fn solid_composite_difference_keeps_hdr() {
+        let set = [("color", Value::Color([0.0, 0.0, 0.0, 1.0])), ("blendingMode", Value::Enum(9))];
+        let px = [2.0, 0.5, 0.25, 1.0];
+        assert_eq!(run("ec.channel.solidcomposite", &set, Image::filled(1, 1, px)).get(0, 0), px);
+    }
+
+    #[test]
+    fn solid_composite_fades_the_colours_before_these_modes() {
+        let red = |mode: u32| {
+            let set =
+                [("color", Value::Color([0.8, 0.8, 0.8, 1.0])), ("opacity", num(60.0)), ("sourceOpacity", num(60.0)), ("blendingMode", Value::Enum(mode))];
+            run("ec.channel.solidcomposite", &set, Image::filled(1, 1, [0.5, 0.5, 0.5, 1.0])).get(0, 0)
+        };
+        assert!(close(red(9), [0.18, 0.18, 0.18, 0.84]), "difference {:?}", red(9));
+        let dodge = 0.48 / 0.7;
+        assert!(close(red(12), [dodge, dodge, dodge, 0.84]), "dodge {:?}", red(12));
+        let burn = 0.84 - 0.12 / 0.7;
+        assert!(close(red(13), [burn, burn, burn, 0.84]), "burn {:?}", red(13));
+    }
+
     #[test]
     fn minimax_shrinks_layer_edges_unless_told_not_to() {
         let img = Image::filled(9, 9, [1.0, 1.0, 1.0, 1.0]);
@@ -730,6 +799,20 @@ mod tests {
         assert_eq!(shrunk.get(4, 4)[0], 1.0);
         let kept = run("ec.channel.minimax", &[("radius", num(2.0)), ("operation", Value::Enum(0)), ("dontShrinkEdges", Value::Bool(true))], img);
         assert_eq!(kept.get(0, 4)[0], 1.0);
+    }
+
+    /// In After Effects 2027 Maximum Then Minimum closes dark gaps no larger than the radius and leaves the
+    /// rest, right up to the edges, whatever Don't Shrink Edges says.
+    #[test]
+    fn minimax_maximum_then_minimum_keeps_what_lies_at_the_edges() {
+        let mut img = Image::filled(12, 3, [0.0, 0.0, 0.0, 1.0]);
+        for y in 0..3 {
+            img.set(4, y, [1.0; 4]);
+        }
+        for keep in [false, true] {
+            let out = run("ec.channel.minimax", &[("radius", num(20.0)), ("operation", Value::Enum(3)), ("dontShrinkEdges", Value::Bool(keep))], img.clone());
+            assert_eq!([0, 4, 11].map(|x| out.get(x, 1)[0]), [0.0, 1.0, 0.0], "Don't Shrink Edges {keep}");
+        }
     }
 
     #[test]

@@ -202,6 +202,10 @@ fn fractal_noise_other_modes() {
             ("subSettings/subOffset", pt(4.0, -3.0)),
         ],
     );
+    // Every Fractal Type past the plain ones.
+    for kind in 7..17 {
+        effect_case("ec.noise.fractal", &[("fractalType", e(kind)), ("complexity", n(3.4)), ("evolution", n(75.0)), ("blendingMode", e(0))]);
+    }
     effect_case("ec.noise.fractal", &[("fractalType", e(8)), ("noiseType", e(1)), ("blendingMode", e(12)), ("contrast", n(160.0)), ("invert", on())]);
 }
 

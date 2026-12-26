@@ -361,16 +361,25 @@ fn gen_gradient_wipe(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // ---------------------------------------------------------------- Cell Pattern (generate2)
 
-// Worley distances for (u, v) in cell units: (F1, F2, hash of the nearest cell).
-fn gen_worley(u: f32, v: f32, disperse: f32, evo: f32, seed: u32) -> vec3<f32> {
+// generate2::Cell: squared distances to the two nearest cell points, Pillow's borders and Tubular's
+// distance; the cell's random number and its point.
+struct GenCell {
+    near: vec2<f32>,
+    borders: f32,
+    tube: f32,
+    id: f32,
+    at: vec2<f32>,
+}
+
+fn gen_cell_at(u: f32, v: f32, pattern: u32, disperse: f32, evo: f32, seed: u32) -> GenCell {
     let tile = P.u[1].x != 0u;
     let nx = i32(P.u[1].y);
     let ny = i32(P.u[1].z);
     let cx = i32(floor(u));
     let cy = i32(floor(v));
-    var f1 = 3.0e38;
-    var f2 = 3.0e38;
-    var id = 0.0;
+    let here = vec2<f32>(u, v);
+    var points: array<vec2<f32>, 9>;
+    var c = GenCell(vec2<f32>(3.0e38), 0.0, 3.0e38, 0.0, vec2<f32>(0.0));
     for (var j = -1; j <= 1; j++) {
         for (var i = -1; i <= 1; i++) {
             let gx = cx + i;
@@ -387,38 +396,64 @@ fn gen_worley(u: f32, v: f32, disperse: f32, evo: f32, seed: u32) -> vec3<f32> {
             let h2 = hash_noise(hx, hy, seed + 1u);
             let h3 = hash_noise(hx, hy, seed + 2u);
             let ang = 6.283185307179586 * (h3 + evo);
-            let px = f32(gx) + 0.5 + (h1 - 0.5) * disperse + 0.15 * disperse * cos(ang);
-            let py = f32(gy) + 0.5 + (h2 - 0.5) * disperse + 0.15 * disperse * sin(ang);
-            let d = sqrt((px - u) * (px - u) + (py - v) * (py - v));
-            if (d < f1) {
-                f2 = f1;
-                f1 = d;
-                id = hash_noise(hx, hy, seed + 3u);
-            } else if (d < f2) {
-                f2 = d;
+            let q = vec2<f32>(
+                f32(gx) + 0.5 + (0.7 * (h1 - 0.5) + 0.15 * cos(ang)) * disperse,
+                f32(gy) + 0.5 + (0.7 * (h2 - 0.5) + 0.15 * sin(ang)) * disperse,
+            );
+            let d = dot(q - here, q - here);
+            points[(j + 1) * 3 + i + 1] = q;
+            if (d < c.near.x) {
+                c.near = vec2<f32>(d, c.near.x);
+                c.id = hash_noise(hx, hy, seed + 3u);
+                c.at = q;
+            } else if (d < c.near.y) {
+                c.near.y = d;
             }
         }
     }
-    return vec3<f32>(f1, f2, id);
+    if (pattern == 5u) {
+        c.borders = -1.0;
+        for (var i = 0; i < 9; i++) {
+            let d = dot(points[i] - here, points[i] - here);
+            c.borders += pow(max(1.0 - (d - c.near.x), 0.0), 10.0);
+        }
+    }
+    if (pattern == 8u) {
+        c.tube = c.near.x;
+        for (var i = 0; i < 9; i++) {
+            for (var j = i + 1; j < 9; j++) {
+                let along = points[j] - points[i];
+                let len = dot(along, along);
+                if (len < 1.0) {
+                    let q = points[i] + along * clamp(dot(here - points[i], along) / max(len, 1e-9), 0.0, 1.0) - here;
+                    c.tube = min(c.tube, dot(q, q));
+                }
+            }
+        }
+    }
+    return c;
 }
 
-fn gen_cell_value(pattern: u32, f1: f32, f2: f32, id: f32) -> f32 {
-    let e = f2 - f1;
+fn gen_cell_value(pattern: u32, c: GenCell, evo: f32, contrast: f32) -> f32 {
+    let k = 0.75 * contrast;
+    let border = c.near.y - c.near.x;
+    let waves = abs(2.0 * fract(vec2<f32>(c.id, fract(c.id * 57.31)) + evo) - 1.0);
+    let shade = mix(waves.x, waves.y, fract(c.id * 911.7));
     switch pattern {
-        case 0u: { return clamp(1.0 - f1 * 1.3, 0.0, 1.0); }
-        case 1u: { return id * 0.8 + 0.2 * clamp(1.0 - f1, 0.0, 1.0); }
-        case 2u: { return clamp(e * 2.0, 0.0, 1.0); }
-        case 3u: { return id * gen_smoothstep(0.0, 0.06, e); }
-        case 4u: { return id; }
-        case 5u: { return clamp(1.0 - f1 * f1 * 2.0, 0.0, 1.0); }
-        case 6u: { return id * clamp(e * 3.0, 0.0, 1.0); }
-        default: { return 1.0 - clamp(abs(e - 0.15) * 5.0, 0.0, 1.0); }
+        case 0u: { return 1.0 - k * c.near.x; }
+        case 1u: { return k * border; }
+        case 2u: { return shade; }
+        case 3u, 4u: { return c.id; }
+        case 5u: { return 1.0 - k * c.borders; }
+        case 6u: { return 0.5 + 0.75 * contrast * border * (shade - 0.5); }
+        default: { return 1.0 - 2.0 * k * c.tube; }
     }
 }
 
-fn gen_overflow(v: f32, mode: u32) -> f32 {
+fn gen_overflow(v: f32, mode: u32, base: f32) -> f32 {
     if (mode == 1u) {
-        return 0.5 + 0.5 * tanh((v - 0.5) * 2.0);
+        let d = v - base;
+        return base + d / (1.0 + abs(d) * select(1.0, 2.0, base == 0.5));
     }
     if (mode == 2u) {
         let t = v - 2.0 * floor(v * 0.5);
@@ -439,9 +474,19 @@ fn gen_cell_pattern(@builtin(global_invocation_id) gid: vec3<u32>) {
     let size = P.f[0].z;
     let u = (f32(p.x) + P.f[1].x) / size;
     let v = (f32(p.y) + P.f[1].y) / size;
-    let w = gen_worley(u, v, P.f[0].y, P.f[0].w, P.u[0].w);
-    var val = gen_cell_value(P.u[0].x, w.x, w.y, w.z);
-    val = gen_overflow((val - 0.5) * P.f[0].x + 0.5, P.u[0].y);
+    let cell = gen_cell_at(u, v, P.u[0].x, P.f[0].y, P.f[0].w, P.u[0].w);
+    if (P.u[0].x == 4u) {
+        let at = floor(cell.at * size - vec2<f32>(P.f[1].x, P.f[1].y) + 0.5);
+        var c = textureLoad(src, vec2<i32>(clamp(at, vec2<f32>(0.0), vec2<f32>(dims - 1))), 0);
+        if (P.u[0].z != 0u) {
+            c = vec4<f32>(c.a - c.rgb, c.a);
+        }
+        textureStore(out, p, c);
+        return;
+    }
+    let kind = P.u[0].x;
+    let base = select(select(0.0, 0.5, kind == 6u), 1.0, kind == 0u || kind == 5u || kind == 8u);
+    var val = gen_overflow(gen_cell_value(kind, cell, P.f[0].w, P.f[0].x), P.u[0].y, base);
     if (P.u[0].z != 0u) {
         val = 1.0 - val;
     }

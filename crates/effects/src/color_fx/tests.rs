@@ -36,6 +36,16 @@ fn tint_defaults_match_after_effects_greys() {
     }
 }
 
+/// After Effects' CD Back: two cycles, and a Phase Shift of 90 degrees moves the rainbow a quarter of the ramp.
+#[test]
+fn colorama_shifts_the_phase_before_it_repeats() {
+    let two = |v: f32, shift: f64| {
+        px("ec.color.colorama", &[("inputPhase/phaseShift", Value::Scalar(shift)), ("outputCycle/cycles", Value::Scalar(2.0))], [v, v, v, 1.0])
+    };
+    assert!(close(two(0.375, 0.0), two(0.125, 90.0), 1e-4));
+    assert!(!close(two(0.25, 0.0), two(0.125, 90.0), 0.1));
+}
+
 #[test]
 fn colorama_reads_get_phase_from() {
     // Same intensity, different red: Intensity gives one colour, Red gives two.

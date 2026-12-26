@@ -7,10 +7,10 @@
 //! per-pixel work. Glow's other Glow Operations / Arbitrary Map and Transform's shutter-angle
 //! motion blur extend the base kernels in `effects.rs` (see [`glow_extra`], [`transform_blur`]).
 
-use std::f64::consts::{FRAC_PI_2, TAU};
+use std::f64::consts::FRAC_PI_2;
 
 use effectcraft_color::BlendMode;
-use effectcraft_effects::EffectCtx;
+use effectcraft_effects::{EffectCtx, roughen_cover, roughen_noise_gain, roughen_open, roughen_push};
 use effectcraft_geom::{Mat3, vec2};
 use effectcraft_raster::Sampling;
 
@@ -86,6 +86,14 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
 /// util::layer_rect.
 fn layer_rect(ctx: &EffectCtx, b: &GBuf) -> (f64, f64, f64, f64) {
     effectcraft_effects::util::layer_rect_at(ctx, b.offset, b.scale)
+}
+
+/// The buffer padded to the whole layer, for an effect that fills it.
+fn cover_layer(e: &mut Enc, ctx: &EffectCtx, b: &mut GBuf) -> Option<()> {
+    if !ctx.adjustment {
+        b.pad(e, effectcraft_effects::util::layer_cover_pad(ctx, [b.img.width, b.img.height], b.offset, b.scale))?;
+    }
+    Some(())
 }
 
 // per-pixel (fxs_point)
@@ -285,7 +293,7 @@ fn cc_smear(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
         5,
         |p| {
             p.f[0] = [from.0 as f32, from.1 as f32, dx as f32, dy as f32];
-            p.f[1] = [l2 as f32, reach as f32, radius as f32, 0.0];
+            p.f[1] = [l2.sqrt() as f32, reach as f32, radius as f32, 0.0];
         },
         b,
         None,
@@ -368,24 +376,24 @@ fn optics_compensation(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf
     )
 }
 
-fn kaleida(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+fn kaleida(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     // Not on the GPU path: Floating Center; the CPU effect renders it.
     if ctx.params.b("floatingCenter") {
         return None;
     }
+    cover_layer(e, ctx, &mut b)?;
     let c = b.to_px(ctx.params.v2("center"));
-    let size = ctx.params.f("size").max(1.0) / 100.0;
-    let mode = ctx.params.e("mirroring");
-    let rot = ctx.params.f("rotation").to_radians();
-    let n = [6.0, 8.0, 4.0, 12.0, 3.0][mode.min(4) as usize];
-    let seg = TAU / n;
+    let (x0, y0, w, h) = layer_rect(ctx, &b);
+    let tile = (ctx.params.f("size").max(1.0) / 200.0 * w).max(1e-3);
+    let (rs, rc) = ctx.params.f("rotation").to_radians().sin_cos();
     warp(
         e,
         8,
         |p| {
-            p.u[0][1] = (mode != 3) as u32;
-            p.f[0] = [c.0 as f32, c.1 as f32, size as f32, rot as f32];
-            p.f[1][0] = seg as f32;
+            p.u[0][1] = ctx.params.e("mirroring");
+            p.f[0] = [c.0 as f32, c.1 as f32, rs as f32, rc as f32];
+            p.f[1] = [x0 as f32, y0 as f32, w as f32, h as f32];
+            p.f[2][0] = tile as f32;
         },
         b,
         None,
@@ -795,28 +803,23 @@ fn roughen_edges(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
         }
         None => (evo, 0.0, 0.0),
     };
-    let (fm, im, sm, colored) = match kind {
-        1 => (1.0, 1.0, 1.0, true),
-        2 => (1.0, 1.0, 3.0, false),
-        3 => (3.0, 1.0, 1.5, false),
-        4 => (1.5, 1.5, 1.0, false),
-        5 => (1.5, 1.5, 1.0, true),
-        6 => (0.6, 1.2, 2.5, false),
-        7 => (0.6, 1.2, 2.5, true),
-        _ => (1.0, 1.0, 1.0, false),
-    };
-    let extra = if kind == 4 || kind == 5 { 1.0 } else { 0.0 };
     let seed = ctx.seed ^ 0x40f1 ^ (ctx.params.f("evolutionOptions/randomSeed").round() as i64 as u32).wrapping_mul(0x9e37_79b9);
-    // util::gauss_plane of the alpha (edges repeated); the kernel reads .w.
-    let d = if border > 0.05 { gaussian_blur(e, &b.img, border * 0.5, border * 0.5, true) } else { b.img.clone() };
+    let sigma = border * 0.4;
+    let d = if sigma > 0.02 { gaussian_blur(e, &b.img, sigma, sigma, true) } else { b.img.clone() };
+    let (tl, br) = (b.to_px([0.0, 0.0]), b.to_px(ctx.layer_size));
+    let layer = [(tl.0, br.0), (tl.1, br.1)];
+    let cover = roughen_cover([b.img.width as usize, b.img.height as usize], layer, sigma);
+    let cover = e.data(&cover);
     let mut p = Params::default();
-    p.u[0] = [seed, cycle.is_some() as u32, colored as u32, 0];
+    p.u[0] = [seed, cycle.is_some() as u32, kind, b.img.width];
+    p.u[1] = roughen_open([b.img.width as f64, b.img.height as f64], layer).map(u32::from);
     p.f[0] = [ox as f32, oy as f32, scale * sx, scale * sy];
-    p.f[1] = [fm, evo, c, evo_w];
-    p.f[2] = [oct + extra, infl, im, sharp];
-    p.f[3] = [ec[0], ec[1], ec[2], sm];
+    let strength = infl * roughen_noise_gain(oct);
+    p.f[1] = [strength, evo, c, evo_w];
+    p.f[2] = [oct, infl, roughen_push(sigma, strength), sharp];
+    p.f[3] = [ec[0], ec[1], ec[2], roughen_noise_gain(oct) / roughen_noise_gain(1.0)];
     let out = e.scratch(b.img.width, b.img.height);
-    e.pixels("fxs_roughen", &p, &b.img, Some(&d), &out, None);
+    e.pixels("fxs_roughen", &p, &b.img, Some(&d), &out, Some(&cover));
     b.img = out;
     Some(b)
 }
@@ -894,7 +897,7 @@ fn corner_pin(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
 /// Glow settings the base kernel in `effects.rs` leaves to the CPU (another Glow Operation or
 /// the Arbitrary Map) and [`glow`] implements.
 pub(crate) fn glow_extra(ctx: &EffectCtx) -> bool {
-    ctx.params.e("colors") == 2 || effectcraft_effects::glow_operation(ctx) != BlendMode::Add
+    ctx.params.e("colors") == 2 || effectcraft_effects::glow_operation(ctx) != Some(BlendMode::Add)
 }
 
 /// misc::glow with any Glow Operation and the Arbitrary Map.
@@ -908,7 +911,7 @@ pub(crate) fn glow(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
         b.pad(e, (radius * 1.5).ceil() as u32 + 2)?;
     }
     let mut p = Params::default();
-    p.u[0] = [(colors == 1) as u32, (ctx.params.e("based") == 0) as u32, ctx.params.e("colorLooping"), 0];
+    p.u[0] = [(colors == 1) as u32, (ctx.params.e("based") == 0) as u32, ctx.params.e("colorLooping"), ctx.env.float_depth as u32];
     p.f[0] = [thr, ctx.params.f("colorLoops") as f32, (ctx.params.f("colorPhase") / 360.0) as f32, ctx.params.f("abMidpoint") as f32 / 100.0];
     let bright = e.image(b.img.width, b.img.height);
     if colors == 2 {
@@ -937,17 +940,18 @@ pub(crate) fn glow(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     }
     let s = effectcraft_effects::glow_sigma(radius);
     let blurred = gaussian_blur(e, &bright, s * kx, s * ky, false);
-    let operation = ctx.params.e("operation");
+    let composite = ctx.params.e("compositeOriginal");
     let glow_op = effectcraft_effects::glow_operation(ctx);
     let mut p = Params::default();
     p.u[0][1] = (ctx.params.e("based") == 0) as u32;
     p.f[0][0] = intensity;
     let out = e.scratch(b.img.width, b.img.height);
-    if operation == 0 && glow_op != BlendMode::Add {
-        p.u[0][0] = ops::mode_id(glow_op);
+    if let Some(op) = glow_op.filter(|op| composite != 0 && *op != BlendMode::Add) {
+        p.u[0][0] = ops::mode_id(op);
         e.pixels("fxs_glow_op", &p, &b.img, Some(&blurred), &out, None);
     } else {
-        p.u[0][0] = operation.min(2);
+        // 2: the glow alone (Glow Operation None).
+        p.u[0][0] = if composite != 0 && glow_op.is_none() { 2 } else { composite.min(1) };
         e.pixels("glow_combine", &p, &b.img, Some(&blurred), &out, None);
     }
     b.img = out;

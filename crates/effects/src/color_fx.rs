@@ -911,7 +911,8 @@ fn colorama(ctx: &EffectCtx, mut b: Buf) -> Buf {
                 _ => (p + q).rem_euclid(1.0),
             };
         }
-        let ph = (p * cycles + shift).rem_euclid(1.0);
+        // Measured in After Effects 2027 (CD Back): the shift comes before the cycles repeat, so it moves the picture's phase.
+        let ph = ((p + shift) * cycles).rem_euclid(1.0);
         let pc = palette.eval(ph, smooth);
         let (h, s, l) = rgb_to_hsl(c[0], c[1], c[2]);
         let (ph_, ps, pl) = rgb_to_hsl(pc[0], pc[1], pc[2]);
