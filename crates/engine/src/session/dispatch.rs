@@ -31,9 +31,9 @@ impl Session {
         commands::check_merge(id, &params)?;
         // A queue command acts on what the render has reported so far: a result taken in after it
         // would write over what it did, such as a Render box ticked again. (A batch can roll back,
-        // so it takes the result before it starts.)
-        let queue = id.starts_with("renderQueue.") || id.starts_with("render.") || id == "engine.batch";
-        if queue && self.history.batch_depth == 0 && self.script_ui.render_host.is_none() {
+        // so it takes the result before it starts. A query leaves it: a dry run applies no edits.)
+        let changes_queue = spec.journal && (id.starts_with("renderQueue.") || id.starts_with("render."));
+        if (changes_queue || id == "engine.batch") && self.history.batch_depth == 0 && self.script_ui.render_host.is_none() {
             self.poll_render();
         }
         if let Err(why) = (spec.enabled)(self) {
