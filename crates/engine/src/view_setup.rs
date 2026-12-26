@@ -5,6 +5,7 @@
 //! file the setup was remembered with. The project file records the same setup when it is saved,
 //! for a copy opened elsewhere ([`effectcraft_project::SavedView`]).
 
+use effectcraft_project::ItemId;
 use effectcraft_render::three_d::Views3D;
 use serde_json::{Value, json};
 
@@ -56,13 +57,18 @@ fn file_stamp(s: &Session) -> Option<String> {
 
 impl Session {
     /// The setup of the project now open: `{"viewLayout", "views3d", "comps"}`. `comps` are the
-    /// comps it speaks for: those in `views3d` and those at the default views.
+    /// comps it speaks for: those in `views3d` and those at the default views. It speaks only for
+    /// comps the file has, as of the last opening or saving: a comp made since may have the id of
+    /// one in the file (ids are given out again after an undo).
     fn view_setup(&self) -> Value {
-        let v = self.saved_view();
+        let mut v = self.saved_view();
+        let in_file = |id: &ItemId| self.saved_project.comp_ids.get(*id).is_some_and(|c| self.project.comp_ids.get(*id) == Some(c));
+        v.views3d.retain(|id, _| in_file(id));
         let comps: Vec<u64> = self
             .project
             .comps()
             .map(|(id, _)| *id)
+            .filter(|id| in_file(id))
             .filter(|id| v.views3d.contains_key(id) || self.state.views3d.get(id).is_none_or(|views| *views == Views3D::default()))
             .map(|id| id.0)
             .collect();
@@ -131,8 +137,9 @@ impl Session {
         }
         let Some(setup) = entry.get("setup") else { return };
         // The entry leaves out one view, and comps at the default views, so what the file records
-        // for those has to go. A comp it does not speak for (not in the project then, such as one
-        // deleted and not saved, or added by another program since) keeps the file's views.
+        // for those has to go. A comp it does not speak for (not in the project or not yet in the
+        // file then, such as one deleted and not saved, or added by another program since) keeps
+        // the file's views.
         self.state.view_layout = 1;
         let known: std::collections::HashSet<u64> = setup.get("comps").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
         self.state.views3d.retain(|id, _| !known.contains(&id.0));

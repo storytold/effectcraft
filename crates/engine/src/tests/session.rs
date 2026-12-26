@@ -1537,6 +1537,56 @@ fn a_comp_the_remembered_setup_does_not_know_keeps_the_files_views() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A comp id is given out again after an undo. A comp that took the id of a comp in the file does
+/// not speak for it: File ▸ Revert, and closing without a Save, give the file's comp its own views,
+/// whether the other comp was at the default views or had its own, also when the file's comp is one
+/// another program added.
+#[test]
+fn a_comp_with_the_id_of_one_in_the_file_leaves_its_views_alone() {
+    use effectcraft_render::three_d::View3D;
+    let left = |s: &Session, id| s.state.views3d.get(&id).map(|v| v.pane(0));
+    let new_comp = |s: &mut Session| {
+        s.execute("comp.new", json!({"name": "Other", "width": 640, "height": 360, "duration": 2})).unwrap();
+        s.active_comp_id().unwrap()
+    };
+    for (name, back, revert) in [("reverted", false, true), ("closed", false, false), ("closed-back", true, false)] {
+        let (dir, path) = view_setup_project(&format!("view-reused-{name}"));
+        let store = std::sync::Arc::new(crate::config::MemoryConfig::default());
+        let mut s = remembering_session(&store);
+        let cid = s.active_comp_id().unwrap();
+        s.execute("view.setPaneView", json!({"pane": 1, "view": "left"})).unwrap();
+        s.execute("file.saveAs", json!({"path": path})).unwrap();
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(new_comp(&mut s), cid, "the id is given out again");
+        if back {
+            s.execute("view.setPaneView", json!({"pane": 1, "view": "back"})).unwrap();
+        }
+        if revert {
+            s.execute("file.revert", json!({})).unwrap();
+        } else {
+            s.execute("file.closeProject", json!({})).unwrap();
+            s = reopened(&store, &path);
+        }
+        assert_eq!(left(&s, cid), Some(View3D::Left), "{name}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // Another program adds a comp to the file while an unsaved one here has the same id.
+    let (dir, path) = view_setup_project("view-reused-added");
+    let store = std::sync::Arc::new(crate::config::MemoryConfig::default());
+    let mut s = remembering_session(&store);
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    let mut other = Session::default();
+    other.execute("file.open", json!({"path": path})).unwrap();
+    let added = new_comp(&mut other);
+    other.execute("view.setPaneView", json!({"pane": 1, "view": "left"})).unwrap();
+    other.execute("file.save", json!({})).unwrap();
+    assert_eq!(new_comp(&mut s), added, "both start from the same file");
+    s.execute("file.revert", json!({})).unwrap();
+    assert_eq!(left(&s, added), Some(View3D::Left), "added by another program");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Views that can't be stored (a view camera holding a number JSON can't write) are not taken for
 /// default views: the file's own stay.
 #[test]
