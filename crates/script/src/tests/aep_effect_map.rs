@@ -5,7 +5,7 @@ use crate::matchnames::EFFECTS;
 
 /// Effects the AEP importer converts whose After Effects match name scripts do not know yet
 /// (`effect()` gives our id for them). Adding one to `EFFECTS` removes it from here.
-const ONLY_IN_AEP_MAP: &[&str] = &[];
+const ONLY_IN_AEP_MAP: &[&str] = &["ec.channel.removecolormatting", "ec.color.colorstabilizer", "ec.noise.noisehls", "ec.utility.hdrcompression"];
 
 /// How many `EFFECTS` entries the AEP importer does not convert (it reports them as unmapped).
 const ONLY_IN_SCRIPT_NAMES: usize = 85;

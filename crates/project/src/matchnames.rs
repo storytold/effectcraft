@@ -482,16 +482,12 @@ pub const EFFECTS: &[(&str, &str)] = &[
     ("ec.3d.identifier", "IDentifier"),
     ("ec.blur.ccradial", "CC Radial Blur"),
     ("ec.blur.ccradialfast", "CC Radial Fast Blur"),
-    ("ec.channel.removecolormatting", "ADBE Remove Color Matting"),
     ("ec.color.cccolorneutralizer", "CS Color Neutralizer"),
     ("ec.color.cctoner", "CC Toner"),
-    ("ec.color.colorstabilizer", "ADBE Deflicker"),
     ("ec.distort.ccbendit", "CC Bend It"),
     ("ec.distort.ccpowerpin", "CC Power Pin"),
     ("ec.generate.cclightsweep", "CC Light Sweep"),
-    ("ec.noise.noisehls", "ADBE Noise HLS2"),
     ("ec.obsolete.gaussianlegacy", "ADBE Gaussian Blur"),
-    ("ec.utility.hdrcompression", "ADBE HDR ToneMap"),
 ];
 
 fn find<'a>(t: &'a [(&str, &'a str)], k: &str) -> Option<&'a str> {
