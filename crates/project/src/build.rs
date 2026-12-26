@@ -697,6 +697,18 @@ pub fn upgrade_shape_contents(ids: &mut Ids, contents: &mut PropGroup) -> bool {
 
 // camera / light / 3D
 
+/// Give a camera saved before them Focus Area Width and Near, Far Blur Level, at their defaults.
+pub fn upgrade_camera_options(ids: &mut Ids, options: &mut PropGroup) {
+    if options.get("splitBlurLevel").is_some() {
+        return;
+    }
+    for (i, n) in camera_options_for(ids, 0.0, 0.0).children.into_iter().enumerate() {
+        if matches!(n.match_id(), "focusAreaWidth" | "splitBlurLevel") && options.get(n.match_id()).is_none() {
+            options.children.insert(i.min(options.children.len()), n);
+        }
+    }
+}
+
 /// Camera Options for a comp `comp_w` wide (aperture from the 50 mm preset: 25.3 mm at 1920 px).
 pub fn camera_options_for(ids: &mut Ids, zoom: f64, comp_w: f64) -> PropGroup {
     let dof = ids.prop("dof", "Depth of Field", Value::Bool(false)).with_ui(ParamUi::Checkbox);
