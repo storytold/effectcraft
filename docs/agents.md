@@ -808,8 +808,9 @@ Scripts that build ScriptUI windows publish them to the session; agents drive th
    picks a list item (index or text); `scriptui.close {"result": 2}` closes. Controls are addressed
    by id, `#id`, `properties.name` or text; `window` can be omitted when one window is open.
    `scriptui.mouse {"widget": "pad", "type": "mousedown", "x": 10, "y": 20}` sends a mouse event
-   (`mousedown`, `mouseup`, `mousemove`, `mouseover`, `mouseout`, `click`; `x`/`y` relative to the
-   control, `button`, `detail`, `shiftKey`…) to the script's `addEventListener` listeners. Each
+   (`mousedown`, `mouseup`, `mousemove`, `mouseover`, `mouseout`, `click`, `wheel`, `mousewheel`;
+   `x`/`y` relative to the control, `button`, `detail`, `shiftKey`…, and `deltaX`/`deltaY`,
+   `deltaMode`, `wheelDelta` for a wheel) to the script's `addEventListener` listeners. Each
    returns the handler run's `{ok, output, error}`.
 
 A dialog's `show()` waits for the user: the `script.run` / `file.runScript` reply carries

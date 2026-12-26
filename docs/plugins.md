@@ -102,10 +102,16 @@ Supported controls: `panel`, `group`, `button`, `iconbutton`, `statictext`, `edi
 `alignChildren`, `alignment`, `margins`, `spacing`, `preferredSize`), resource strings, event
 handlers (`onClick`, `onChange`, `onChanging`, `onClose`, `addEventListener`) and `onDraw` with
 ScriptUIGraphics. Mouse events (`addEventListener("mousedown" | "mouseup" | "mousemove" |
-"mouseover" | "mouseout" | "click", handler, capture?)`) reach the control under the pointer and
-its containers (capture, target, bubble; `stopPropagation()`), with a MouseEvent carrying
-`clientX`/`clientY` relative to the target, `button`, `detail` (click count) and the modifier
-keys. Agents use a panel like a user: `scriptui.list`, `scriptui.get` (its controls),
+"mouseover" | "mouseout" | "click" | "wheel" | "mousewheel", handler, capture?)`) reach the
+control under the pointer and its containers (capture, target, bubble; `stopPropagation()`),
+with a MouseEvent carrying `clientX`/`clientY` relative to the target, `button`, `detail` (click
+count) and the modifier keys. A `wheel` (the mouse wheel or a two-finger swipe; `onWheel` also
+receives it, and `mousewheel` / `onMouseWheel` are the same event under its older name) also
+carries `deltaX`/`deltaY`, positive when the content should move left / up as in a browser,
+`deltaMode` (0 pixels, 1 lines, 2 pages) and `wheelDelta` (`-deltaY` in the same unit, not
+scaled to 120 per notch). A pinch comes as a `wheel` with
+`ctrlKey`. While the pointer is over a control that listens for the wheel, the panel itself does
+not scroll. Agents use a panel like a user: `scriptui.list`, `scriptui.get` (its controls),
 `scriptui.click`, `scriptui.set`, `scriptui.mouse` and `scriptui.close`; every control has the automation id
 `scriptui.<window>.<control id or name>`. The bundled sample `Layer Tools.jsx`
 (`crates/engine/scripts/ScriptUI Panels/`) and the Ease Presets extension below are longer

@@ -375,6 +375,63 @@ fn a_custom_control_receives_drags_after_its_dock_scrolls() {
     assert_eq!(rect(&h, &pad), scrolled, "the pad handles the drag without panning its scroll area");
 }
 
+/// #3065: once its dock has scrolled, a docked panel's control with a `wheel` listener still
+/// takes the wheel: the script gets it and the dock stays where it is.
+#[test]
+fn a_wheel_listener_keeps_the_wheel_after_its_dock_scrolls() {
+    use effectcraft_engine::config::{ConfigStore, MemoryConfig};
+    use std::sync::Arc;
+
+    let mut h = harness();
+    let store = Arc::new(MemoryConfig::default());
+    store
+        .write(
+            "Scripts/ScriptUI Panels/Scrolled Wheel.jsx",
+            r#"
+                var p = this;
+                p.orientation = "column";
+                p.add("group").preferredSize = [100, 1100];
+                var pad = p.add("group", undefined, undefined, { name: "pad" });
+                pad.preferredSize = [100, 100];
+                var log = p.add("statictext", undefined, "", { name: "log" });
+                log.preferredSize = [130, 20];
+                var dy = 0;
+                pad.addEventListener("wheel", function (e) { dy += e.deltaY; log.text = "dy " + Math.round(dy); });
+                p.onResize = function () {
+                    p.size = [p.size.width, Math.max(p.size.height, 1280)];
+                    p.layout.layout(true);
+                };
+                p.layout.layout(true);
+            "#,
+        )
+        .unwrap();
+    h.state_mut().session.config = Some(store);
+    h.state_mut().session.execute("window.scriptPanel", json!({"name": "Scrolled Wheel.jsx"})).unwrap();
+    h.run_steps(4);
+    let win = h.state().session.script_ui.windows.iter().find(|w| w.script == "Scrolled Wheel.jsx").unwrap().id;
+    let pad = format!("scriptui.{win}.pad");
+    let dock = rect(&h, &format!("scriptui.{win}"));
+    let wheel = |dy: f32| Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, dy),
+        modifiers: Default::default(),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+    };
+    // The wheel over the filler (no listener) scrolls the dock until the pad is in view.
+    h.input_mut().events.extend([Event::PointerMoved(dock.center()), wheel(-4000.0)]);
+    h.run_steps(20);
+    let scrolled = rect(&h, &pad);
+    assert!(dock.contains(scrolled.center()), "the scroll brings the pad {scrolled:?} inside the dock {dock:?}");
+    // Scrolling back up over the pad: the content would move down, so the script's deltaY is
+    // negative, and the dock must not move.
+    h.input_mut().events.extend([Event::PointerMoved(scrolled.center()), wheel(60.0)]);
+    h.run_steps(20);
+    let log = &h.state().session.script_ui.window(win).unwrap().root.lookup(&json!("log")).unwrap().text;
+    assert_eq!(log, "dy -60", "the pad gets the whole wheel");
+    assert_eq!(rect(&h, &pad), scrolled, "the dock does not scroll under a wheel listener");
+}
+
 /// #2585: a window the host resizes takes the size, lays out again and runs onResize; a docked
 /// ScriptUI panel gets its dock's size that way.
 #[test]
