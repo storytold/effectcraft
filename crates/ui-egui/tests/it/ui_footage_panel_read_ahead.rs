@@ -257,3 +257,27 @@ fn playing_keeps_a_time_set_from_outside() {
     let now = frame_now(&p);
     assert!(now >= 1, "frame 1 was set while playing, but playback went back to frame {now}");
 }
+
+/// A frame whose read lands as the clock jumps onto it shows, not an older one read ahead before it.
+#[test]
+fn a_frame_read_as_the_clock_reaches_it_is_not_covered_by_an_older_one() {
+    let mut p = panel_at(Some(CREEP));
+    crate::support::click(&mut p.h, "footage.play");
+    // Frames 1 to 3 land ahead of the clock; frame 4's read waits at the gate.
+    p.probe.release(3);
+    p.until(|p| (1..=3).all(|i| p.probe.reads().iter().any(|r| index_of(r.t) == i && r.done)) && played(p).contains(&4));
+    p.until(|p| frame_now(p) == 1 && p.shown() == Some(1));
+    // One pass moves the clock from frame 1 to frame 4 (a tenth of a second, dt's cap).
+    let at = p.h.ctx.input(|i| i.time) + 0.1;
+    p.h.input_mut().time = Some(at);
+    p.h.step();
+    assert_eq!(frame_now(&p), 4, "the clock didn't jump to frame 4");
+    // Frame 4's read lands before the next pass.
+    p.probe.release(1);
+    assert!(p.probe.wait_for(|r| r.iter().any(|r| index_of(r.t) == 4 && r.done)), "frame 4's read never ended");
+    // (Its read may still be handing over its picture: step until something replaces frame 3.)
+    p.until(|p| p.shown() != Some(3));
+    let (now, shown) = (frame_now(&p), p.shown());
+    p.probe.open();
+    assert!(shown == Some(now), "at frame {now}, with frame {now} read, the panel shows frame {shown:?}");
+}
