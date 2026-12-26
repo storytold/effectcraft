@@ -1654,6 +1654,29 @@ fn binary_file_io_preserves_all_byte_values() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #3639: `revision` counts the open project's changes from 1, also after an earlier project.
+#[test]
+fn project_revision_starts_at_one_and_rises() {
+    let mut s = session();
+    assert_eq!(ok(&mut s, "app.project.revision").result, json!(1));
+    let rises = "var a = app.project.revision; app.project.items.addComp('R', 100, 100, 1, 1, 25); app.project.revision > a";
+    assert_eq!(ok(&mut s, rises).result, json!(true));
+    assert_eq!(ok(&mut s, "app.newProject(); app.project.revision").result, json!(1));
+}
+
+/// #3639: every listed profile can be set as the working space, with both colour engines.
+#[test]
+fn listed_color_profiles_are_the_accepted_working_spaces() {
+    let mut s = session();
+    let accepted = "var all = app.project.listColorProfiles(); \
+                    [all.length, all.every(function (n) { app.project.workingSpace = n; return app.project.workingSpace === n; })]";
+    let adobe = ok(&mut s, accepted).result;
+    s.execute("file.projectSettings", json!({"colorEngine": "ocio"})).unwrap();
+    let ocio = ok(&mut s, accepted).result;
+    assert_eq!((&adobe[1], &ocio[1]), (&json!(true), &json!(true)));
+    assert!(adobe[0].as_u64() > ocio[0].as_u64() && ocio[0].as_u64() > Some(0), "{adobe} {ocio}");
+}
+
 #[test]
 fn script_undo_uses_stable_after_effects_command_id() {
     let mut s = session();

@@ -117,6 +117,9 @@ pub struct Session {
     pub project: Arc<Project>,
     pub history: History,
     pub revision: u64,
+    /// [`Session::revision`] when the open project was created or opened, see
+    /// [`Session::project_revision`].
+    pub project_opened_revision: u64,
     /// Process-unique monotonic revision of the on-canvas editor's committed text and session.
     /// Unlike [`Session::revision`], unrelated project edits do not advance it; the IME receipt
     /// uses it when surrounding text is unavailable. Read it with
@@ -464,6 +467,7 @@ impl Default for Session {
             project,
             history: History::default(),
             revision: 0,
+            project_opened_revision: 0,
             // A fresh session gets its own process-monotonic stamp even before its first edit.
             ime_revision: commands::text_edit::next_ime_revision().unwrap_or(u64::MAX),
             saved_revision: 0,
