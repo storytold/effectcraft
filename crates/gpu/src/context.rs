@@ -10,6 +10,7 @@ use effectcraft_raster::{AuxChannels, Image};
 /// Compute entry points in `kernels.wgsl` (one pipeline each).
 const ENTRIES: &[&str] = &[
     "warp_blend",
+    "smear",
     "blend_full",
     "matte",
     "preserve",

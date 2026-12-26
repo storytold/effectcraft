@@ -9,9 +9,10 @@ use std::sync::Arc;
 
 use effectcraft_color::BlendMode;
 use effectcraft_effects::Buf;
+use effectcraft_geom::{Mat3, vec2};
 use effectcraft_project::{ItemId, Layer, LayerSource, Quality};
-use effectcraft_raster::Image;
-use effectcraft_render::{EvalCtx, Renderer, styles};
+use effectcraft_raster::{Image, Sampling, SmearMove};
+use effectcraft_render::{EvalCtx, Renderer, SmearArea, StackStep, styles};
 use effectcraft_time::Tick;
 
 use crate::context::{Enc, GpuImage};
@@ -311,6 +312,10 @@ fn draw_layer_on(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas
     let bl = styles::blending(ctx, layer);
     let (w, h) = (canvas.width, canvas.height);
     let pl = r.styled_placement(ctx, layer, &st);
+    let steps = r.stack_steps(ctx, &pl, (w, h));
+    if steps.iter().filter_map(|s| s.smear).any(|(_, area)| !e.g.fits(area.width, area.height)) {
+        return None;
+    }
     let mut passes = Vec::with_capacity(st.passes.len());
     for ((b, m), at) in st.passes.iter().zip(pl.passes) {
         passes.push((Placed::upload(e, b, at)?, *m));
@@ -318,30 +323,30 @@ fn draw_layer_on(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas
     let body = Placed::upload(e, &st.body, pl.body)?;
     if r.track_matte(ctx, layer).is_some() || layer.preserve_transparency {
         let clear = e.zeros(w, h);
-        let iso = average_samples(e, &clear, pl.samples, |e, i, img| warp_stack(e, img, &passes, &body, i, BlendMode::Normal));
+        let iso = average_samples(e, &clear, &steps, |e, step, img| warp_stack(e, img, &passes, &body, step, BlendMode::Normal));
         return composite_iso(e, r, ctx, layer, iso, canvas, opacity);
     }
     let content = if bl.knockout > 0 { Some(Placed::upload(e, &st.content, pl.content)?) } else { None };
-    let knock = |e: &mut Enc, i: usize, mut img: GpuImage| {
+    let knock = |e: &mut Enc, step: &StackStep, mut img: GpuImage| {
         if let Some(c) = &content {
             let clear = e.zeros(w, h);
-            let k = c.warp(e, clear, i, BlendMode::Normal);
+            let k = c.warp(e, clear, step, BlendMode::Normal);
             img = ops::knockout(e, &img, &k);
         }
         img
     };
     let tmp = if matches!(layer.blend_mode, BlendMode::Dissolve | BlendMode::DancingDissolve) {
-        let below = average_samples(e, canvas, pl.samples, |e, i, img| {
-            let img = knock(e, i, img);
-            warp_passes(e, img, &passes, i)
+        let below = average_samples(e, canvas, &steps, |e, step, img| {
+            let img = knock(e, step, img);
+            warp_passes(e, img, &passes, step)
         });
         let clear = e.zeros(w, h);
-        let averaged = average_samples(e, &clear, pl.samples, |e, i, img| body.warp(e, img, i, BlendMode::Normal));
+        let averaged = average_samples(e, &clear, &steps, |e, step, img| body.warp(e, img, step, BlendMode::Normal));
         ops::blend_full(e, &below, &averaged, layer.blend_mode, 1.0, body.at.seed, None)
     } else {
-        average_samples(e, canvas, pl.samples, |e, i, img| {
-            let img = knock(e, i, img);
-            warp_stack(e, img, &passes, &body, i, layer.blend_mode)
+        average_samples(e, canvas, &steps, |e, step, img| {
+            let img = knock(e, step, img);
+            warp_stack(e, img, &passes, &body, step, layer.blend_mode)
         })
     };
     *canvas = ops::channel_mix(e, canvas, &tmp, bl.channels, opacity);
@@ -633,61 +638,88 @@ impl Placed {
         Some(Self { src, at })
     }
 
-    fn warp(&self, e: &mut Enc, target: GpuImage, sample: usize, mode: BlendMode) -> GpuImage {
+    fn warp(&self, e: &mut Enc, target: GpuImage, step: &StackStep, mode: BlendMode) -> GpuImage {
         let Some(src) = &self.src else {
             // An empty stencil covers nothing, so nothing below it shows through.
             return if matches!(mode, BlendMode::StencilAlpha | BlendMode::StencilLuma) { e.zeros(target.width, target.height) } else { target };
         };
-        let opts = ops::WarpOptions { sampling: self.at.sampling, mode, opacity: 1.0, seed: self.at.seed };
-        ops::warp_q(e, &target, src, &self.at.matrices[sample], opts, None, None)
+        let Some(smear) = &step.smear else {
+            let opts = ops::WarpOptions { sampling: self.at.sampling, mode, opacity: 1.0, seed: self.at.seed };
+            return ops::warp_q(e, &target, src, &self.at.matrices[step.first], opts, None, None);
+        };
+        let clear = e.zeros(target.width, target.height);
+        let matrices = &self.at.matrices[step.first..step.first + step.samples];
+        let spread = accumulate_run(e, &clear, (src, &mut Vec::new()), matrices, smear, self.at.sampling, 1.0 / step.samples as f32);
+        ops::blend_full(e, &target, &spread, mode, 1.0, self.at.seed, None)
     }
 }
 
 /// The exterior passes, bottom first, each composited in its own mode (the outside of a
 /// Stroke included, for a Dissolve body drawn over them afterwards).
-fn warp_passes(e: &mut Enc, mut img: GpuImage, passes: &[(Placed, styles::PassBlend)], sample: usize) -> GpuImage {
+fn warp_passes(e: &mut Enc, mut img: GpuImage, passes: &[(Placed, styles::PassBlend)], step: &StackStep) -> GpuImage {
     for (pass, blend) in passes {
-        img = pass.warp(e, img, sample, blend.mode);
+        img = pass.warp(e, img, step, blend.mode);
     }
     img
 }
 
-/// One sub-sample of the stack, as the CPU's `warp_stack`: the `Own` passes in their modes,
+/// One step of the stack, as the CPU's `warp_stack`: the `Own` passes in their modes,
 /// then the body in `body_mode`, combined beside the outside of a Stroke where they share a
 /// pixel (each share placed on transparency, then `ops::blend_beside` over the backdrop).
-fn warp_stack(e: &mut Enc, mut img: GpuImage, passes: &[(Placed, styles::PassBlend)], body: &Placed, sample: usize, body_mode: BlendMode) -> GpuImage {
+fn warp_stack(e: &mut Enc, mut img: GpuImage, passes: &[(Placed, styles::PassBlend)], body: &Placed, step: &StackStep, body_mode: BlendMode) -> GpuImage {
     let mut beside = None;
     for (pass, blend) in passes {
         match blend.coverage {
-            styles::PassCoverage::Own => img = pass.warp(e, img, sample, blend.mode),
+            styles::PassCoverage::Own => img = pass.warp(e, img, step, blend.mode),
             styles::PassCoverage::BodyGap => beside = Some((pass, blend.mode)),
         }
     }
     match beside {
         Some((pass, mode)) => {
             let (w, h) = (img.width, img.height);
-            let placed_body = body.warp(e, e.zeros(w, h), sample, BlendMode::Normal);
-            let placed_ring = pass.warp(e, e.zeros(w, h), sample, BlendMode::Normal);
+            let placed_body = body.warp(e, e.zeros(w, h), step, BlendMode::Normal);
+            let placed_ring = pass.warp(e, e.zeros(w, h), step, BlendMode::Normal);
             ops::blend_beside(e, &img, &placed_body, &placed_ring, body_mode, mode, body.at.seed)
         }
-        None => body.warp(e, img, sample, body_mode),
+        None => body.warp(e, img, step, body_mode),
     }
 }
 
-/// The stack `draw` composites over `backdrop`, averaged over `samples` motion-blur sub-samples
-/// as the CPU's `composite_styled` does.
-fn average_samples(e: &mut Enc, backdrop: &GpuImage, samples: usize, draw: impl Fn(&mut Enc, usize, GpuImage) -> GpuImage) -> GpuImage {
-    if samples <= 1 {
-        return draw(e, 0, backdrop.clone());
+/// The stack `draw` composites over `backdrop`, averaged over its `steps` (each counts for its
+/// motion-blur sub-samples) as the CPU's `composite_styled` does.
+fn average_samples(e: &mut Enc, backdrop: &GpuImage, steps: &[StackStep], draw: impl Fn(&mut Enc, &StackStep, GpuImage) -> GpuImage) -> GpuImage {
+    if let [only] = steps {
+        return draw(e, only, backdrop.clone());
     }
     let mut acc = e.zeros(backdrop.width, backdrop.height);
-    let k = 1.0 / samples as f32;
-    for i in 0..samples {
-        let sample = draw(e, i, backdrop.clone());
-        let opts = ops::WarpOptions { sampling: effectcraft_raster::Sampling::Nearest, mode: BlendMode::Normal, opacity: 1.0, seed: 0 };
-        acc = ops::warp(e, &acc, &sample, &effectcraft_geom::Mat3::IDENTITY, opts, Some(k));
+    let samples: usize = steps.iter().map(|s| s.samples).sum();
+    for step in steps {
+        let k = step.samples as f32 / samples as f32;
+        let sample = draw(e, step, backdrop.clone());
+        let opts = ops::WarpOptions { sampling: Sampling::Nearest, mode: BlendMode::Normal, opacity: 1.0, seed: 0 };
+        acc = ops::warp(e, &acc, &sample, &Mat3::IDENTITY, opts, Some(k));
     }
     acc
+}
+
+/// `acc` plus a run of sub-samples of `src` (with its reduced images), each times `weight`,
+/// spread along the move of `smear` (the CPU's `accumulate_run`): they sum on their own, over
+/// the target and around it.
+fn accumulate_run(
+    e: &mut Enc,
+    acc: &GpuImage,
+    src: (&GpuImage, &mut Vec<GpuImage>),
+    matrices: &[Mat3],
+    smear: &(SmearMove, SmearArea),
+    sampling: Sampling,
+    weight: f32,
+) -> GpuImage {
+    let (step, area) = smear;
+    let shift = Mat3::translate(vec2(area.origin.0 as f64, area.origin.1 as f64));
+    let shifted: Vec<Mat3> = matrices.iter().map(|m| shift * *m).collect();
+    let clear = e.zeros(area.width, area.height);
+    let sum = ops::accumulate_warps(e, clear, src, &shifted, sampling, weight);
+    ops::smear(e, acc, &sum, area.origin, step, effectcraft_render::MAX_SMEAR_TAPS, area.prefilters)
 }
 
 /// Draw a processed layer buffer onto `target` (transform, motion blur sub-samples), quantising
@@ -729,7 +761,20 @@ fn place_src(
     if let [m] = pl.matrices.as_slice() {
         return Some(ops::warp_q(e, target, &src, m, ops::WarpOptions { sampling: pl.sampling, mode, opacity, seed: pl.seed }, None, levels));
     }
-    let acc = e.zeros(target.width, target.height);
-    let acc = ops::accumulate_warps(e, acc, &src, &pl.matrices, pl.sampling);
+    // The CPU's runs (`accumulate_placement`): one that lands over a pixel apart is spread along
+    // the move into the rest.
+    let mut acc = e.zeros(target.width, target.height);
+    let k = 1.0 / pl.matrices.len() as f32;
+    let area = (!pl.smear.is_empty()).then(|| r.smear_area(ctx, &pl, (target.width, target.height)));
+    if area.is_some_and(|a| !e.g.fits(a.width, a.height)) {
+        return None;
+    }
+    let mut reduced = Vec::new();
+    for (run, ms) in pl.runs() {
+        acc = match run.step.zip(area) {
+            Some(smear) => accumulate_run(e, &acc, (&src, &mut reduced), ms, &smear, pl.sampling, k),
+            None => ops::accumulate_warps(e, acc, (&src, &mut reduced), ms, pl.sampling, k),
+        };
+    }
     Some(ops::blend_full(e, target, &acc, mode, opacity, pl.seed, levels))
 }

@@ -4,7 +4,7 @@
 use effectcraft_color::{BlendMode, Conversion};
 use effectcraft_geom::{Mat3, Rect};
 use effectcraft_project::MatteKind;
-use effectcraft_raster::Sampling;
+use effectcraft_raster::{Sampling, SmearMove};
 
 use crate::context::{Enc, GpuImage, Params};
 
@@ -55,13 +55,19 @@ pub fn warp_q(e: &mut Enc, dst: &GpuImage, src: &GpuImage, m: &Mat3, opts: WarpO
         .unwrap_or_else(|| if stencil_miss { e.zeros(dst.width, dst.height) } else { dst.clone() })
 }
 
-/// Accumulate a shutter's transforms, sharing reduced images only within this placement.
-pub(crate) fn accumulate_warps(e: &mut Enc, mut acc: GpuImage, src: &GpuImage, matrices: &[Mat3], sampling: Sampling) -> GpuImage {
-    let mut reduced = Vec::new();
-    let weight = 1.0 / matrices.len() as f32;
+/// Accumulate a shutter's transforms, each times `weight`. `reduced` holds the reduced images of
+/// `src`, shared only within one placement.
+pub(crate) fn accumulate_warps(
+    e: &mut Enc,
+    mut acc: GpuImage,
+    (src, reduced): (&GpuImage, &mut Vec<GpuImage>),
+    matrices: &[Mat3],
+    sampling: Sampling,
+    weight: f32,
+) -> GpuImage {
     for m in matrices {
         let opts = WarpOptions { sampling, mode: BlendMode::Normal, opacity: 1.0, seed: 0 };
-        if let Some(next) = warp_into(e, &acc, (src, &mut reduced), m, opts, Some(weight), None) {
+        if let Some(next) = warp_into(e, &acc, (src, &mut *reduced), m, opts, Some(weight), None) {
             acc = next;
         }
     }
@@ -108,6 +114,33 @@ fn warp_into(
     e.pixels("warp_blend", &p, img, Some(dst), &out, None);
     out.levels = levels;
     Some(out)
+}
+
+/// [`effectcraft_raster::accumulate_smear`]: `dst` plus `src` spread along the move `step`, in at
+/// most `max_taps` pieces a pixel after `prefilters` passes; `dst`'s pixel (0, 0) is `src`'s
+/// pixel `origin`.
+pub fn smear(e: &mut Enc, dst: &GpuImage, src: &GpuImage, origin: (i64, i64), step: &SmearMove, max_taps: usize, prefilters: usize) -> GpuImage {
+    let max_taps = max_taps.max(1);
+    let o = [origin.0 as f32, origin.1 as f32];
+    let pass = |e: &mut Enc, aux: Option<&GpuImage>, src: &GpuImage, read: [f32; 2], at: [f32; 2], frac: f64, (w, h): (u32, u32)| {
+        let mut p = Params::default();
+        let r = rows(&step.by);
+        p.f[0] = r[0];
+        p.f[1] = r[1];
+        p.f[2] = r[2];
+        p.f[3] = [max_taps as f32, frac as f32, read[0], read[1]];
+        p.f[4] = [at[0], at[1], step.longest as f32, 0.0];
+        p.u[0][0] = u32::from(aux.is_some());
+        let out = e.scratch(w, h);
+        e.pixels("smear", &p, src, aux, &out, None);
+        out
+    };
+    let mut pre = src.clone();
+    for k in (1..=prefilters.min(effectcraft_raster::MAX_SMEAR_PREFILTERS)).rev() {
+        let frac = (max_taps as f64).powi(-(k as i32));
+        pre = pass(e, None, &pre, [0.0, 0.0], [-o[0], -o[1]], frac, (src.width, src.height));
+    }
+    pass(e, Some(dst), &pre, o, [0.0, 0.0], 1.0, (dst.width, dst.height))
 }
 
 /// `Image::blend_from`: blend `src` (same size) onto `dst`, clamping and quantising the result
