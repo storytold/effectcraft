@@ -634,3 +634,163 @@ fn prefs_set_cannot_lower_the_next_preset_id() {
     s.execute("prefs.set", json!({"key": "viewPresetNextId", "value": 1})).unwrap();
     assert_ne!(save(&mut s, "Side"), id);
 }
+
+/// Two running copies. Copy B shows the preset "Hero", not moved; copy A, which also saved "Side",
+/// then deletes "Hero". Returns B, Hero's id and the camera B shows.
+fn shown_then_deleted_elsewhere() -> (Session, u32, ViewCam) {
+    let (_store, mut a, mut b) = two_copies();
+    a.execute("camera.orbit", json!({"yaw": 30.0})).unwrap();
+    let hero = save(&mut a, "Hero");
+    b.execute("view.applyPreset", json!({"id": hero})).unwrap();
+    let cam = shown_cam(&b);
+    save(&mut a, "Side");
+    a.execute("view.deletePreset", json!({"id": hero})).unwrap();
+    (b, hero, cam)
+}
+
+/// What the active view of a 640x360 comp shows.
+fn shown_cam(s: &Session) -> ViewCam {
+    vs(s).cam(current(s), 640.0, 360.0)
+}
+
+fn stored_cam(s: &Session, id: u32) -> ViewCam {
+    let preset = s.prefs.view_presets.iter().find(|p| p.id == id).unwrap();
+    crate::cmd::view_presets::preset_cam(preset, 640.0, 360.0)
+}
+
+/// A save refused for a name another copy saved leaves the shown angle on screen, so the Replace
+/// that follows stores it, also when the shown preset was deleted elsewhere.
+#[test]
+fn a_refused_save_leaves_the_angle_to_replace_with() {
+    let (mut b, hero, shown) = shown_then_deleted_elsewhere();
+    assert!(b.execute("view.savePreset", json!({"name": "Side"})).is_err());
+    assert_eq!(current(&b), View3D::Preset(hero));
+    assert!(same_cam(&shown_cam(&b), &shown), "still on screen");
+    // (the dialog reads this list to offer Replace)
+    assert!(b.prefs.view_presets.iter().any(|p| p.name == "Side"));
+    let id = b.execute("view.savePreset", json!({"name": "Side", "replace": true})).unwrap()["id"].as_u64().unwrap() as u32;
+    assert!(same_cam(&stored_cam(&b, id), &shown));
+    assert_eq!(current(&b), View3D::Preset(id));
+    assert!(b.prefs.view_presets.iter().all(|p| p.id != hero), "the deleted preset is not made again");
+}
+
+/// Save as Preset on a view whose preset another copy deleted shows the new preset, moved or not:
+/// the angle saved stays on screen.
+#[test]
+fn saving_a_preset_deleted_by_another_copy_shows_the_new_one() {
+    for moved in [false, true] {
+        let (mut b, _, mut shown) = shown_then_deleted_elsewhere();
+        if moved {
+            b.state.views3d.values_mut().for_each(|vs| {
+                let mut cam = shown;
+                cam.eye[0] += 100.0;
+                vs.cams.insert(vs.current, cam);
+            });
+            shown = shown_cam(&b);
+        }
+        let id = save(&mut b, "New");
+        assert_eq!(current(&b), View3D::Preset(id), "moved: {moved}");
+        assert!(same_cam(&shown_cam(&b), &shown), "moved: {moved}");
+    }
+}
+
+/// The locked viewer on a preset another copy deleted keeps a moved view and leaves an unmoved one.
+#[test]
+fn the_locked_viewer_keeps_a_moved_view_of_a_preset_deleted_elsewhere() {
+    for moved in [false, true] {
+        let (_store, mut a, mut b) = two_copies();
+        let hero = save(&mut a, "Hero");
+        b.execute("view.applyPreset", json!({"id": hero})).unwrap();
+        if moved {
+            b.execute("camera.orbit", json!({"yaw": 25.0})).unwrap();
+        }
+        b.execute("view.splitLockedViewer", json!({})).unwrap();
+        a.execute("view.deletePreset", json!({"id": hero})).unwrap();
+        b.execute("view.presets", json!({})).unwrap();
+        let expected = if moved { View3D::Preset(hero) } else { View3D::Default };
+        assert_eq!(b.state.locked_viewer.map(|l| l.view), Some(expected), "moved: {moved}");
+    }
+}
+
+/// A project that names a preset the settings don't hold opens that view at Default: one deleted,
+/// or saved on a machine whose id is another preset here. The same preset is kept, with a new
+/// angle or a new name.
+#[test]
+fn a_project_opens_views_of_presets_it_does_not_know_at_default() {
+    let machine = || {
+        let store = std::sync::Arc::new(crate::config::MemoryConfig::default());
+        let mut s = Session { config: Some(store), ..Default::default() };
+        s.load_settings();
+        new_comp(&mut s, 640, 360);
+        s.execute("view.3d.default", json!({})).unwrap();
+        s
+    };
+    let mut there = machine();
+    there.execute("camera.orbit", json!({"yaw": 30.0})).unwrap();
+    let id = save(&mut there, "Hero");
+    there.execute("view.applyPreset", json!({"id": id})).unwrap();
+    there.execute("view.setPaneView", json!({"pane": 1, "view": format!("preset{id}")})).unwrap();
+    let cid = there.active_comp_id().unwrap();
+    let angle = shown_cam(&there);
+    let open = |into: &mut Session| {
+        into.replace_project((*there.project).clone(), None);
+        into.restore_view(&there.saved_view());
+        into.state.views3d[&cid].clone()
+    };
+    let v = View3D::Preset(id);
+    // No such preset, and a different preset under the same id.
+    let mut none = machine();
+    let mut other = machine();
+    assert_eq!(save(&mut other, "Plan"), id);
+    for (case, s) in [("no preset", &mut none), ("another preset", &mut other)] {
+        let got = open(s);
+        assert_eq!((got.current, got.pane(0)), (View3D::Default, View3D::Default), "{case}");
+        assert!(!got.bases.contains_key(&v) && !got.cams.contains_key(&v), "{case}");
+    }
+    // The same angle under another name.
+    let mut renamed = machine();
+    renamed.execute("camera.orbit", json!({"yaw": 30.0})).unwrap();
+    assert_eq!(save(&mut renamed, "Main"), id);
+    assert_eq!(open(&mut renamed).current, v);
+    // The same name with another angle: the preset's angle now.
+    let mut updated = machine();
+    updated.execute("camera.orbit", json!({"yaw": -50.0})).unwrap();
+    assert_eq!(save(&mut updated, "Hero"), id);
+    let got = open(&mut updated);
+    assert_eq!(got.current, v);
+    assert!(same_cam(&got.cam(v, 640.0, 360.0), &stored_cam(&updated, id)));
+    assert!(!same_cam(&got.cam(v, 640.0, 360.0), &angle));
+    // A session without a settings store has no presets to check against: it keeps the views.
+    let mut bare = Session::default();
+    assert_eq!(open(&mut bare).current, v);
+    // The web app's restore, of the state as its snapshot stores it, does the same.
+    let snapshot = serde_json::to_value(&there.state).unwrap();
+    none.restore_editor_state(serde_json::from_value(snapshot).unwrap());
+    assert_eq!(none.state.views3d[&cid].current, View3D::Default);
+}
+
+/// A rename is the name the views carry into the project file.
+#[test]
+fn views_carry_their_presets_current_name() {
+    let mut s = session(640, 360);
+    let id = save(&mut s, "Hero");
+    s.execute("view.applyPreset", json!({"id": id})).unwrap();
+    assert_eq!(vs(&s).preset_names[&View3D::Preset(id)], "Hero");
+    s.execute("view.renamePreset", json!({"id": id, "name": "Main"})).unwrap();
+    assert_eq!(vs(&s).preset_names[&View3D::Preset(id)], "Main");
+}
+
+/// Update, rename and delete read the list again first, also as the first preset command after
+/// another copy saved: that preset is not written away.
+#[test]
+fn update_rename_and_delete_keep_a_preset_another_copy_just_saved() {
+    for cmd in ["view.updatePreset", "view.renamePreset", "view.deletePreset"] {
+        let (store, mut a, mut b) = two_copies();
+        let hero = save(&mut a, "Hero");
+        b.execute("view.applyPreset", json!({"id": hero})).unwrap();
+        b.execute("camera.orbit", json!({"yaw": 25.0})).unwrap();
+        save(&mut a, "Side");
+        b.execute(cmd, json!({"id": hero, "name": "Main"})).unwrap();
+        assert!(stored_names(&store).contains(&"Side".to_string()), "{cmd}");
+    }
+}

@@ -151,7 +151,22 @@ impl Session {
     /// dropped: a comp made later with such an id starts at the default views.
     pub fn restore_editor_state(&mut self, mut state: crate::EditorState) {
         state.views3d.retain(|id, _| self.project.comp(*id).is_some());
+        if self.config.is_some() {
+            for (id, views) in &mut state.views3d {
+                if let Some(c) = self.project.comp(*id) {
+                    commands::view_presets::drop_unknown_presets(views, &self.prefs.view_presets, c.width as f64, c.height as f64);
+                }
+            }
+            // The locked viewer shows its comp's view of the preset: gone there, gone here.
+            if let Some(lv) = &mut state.locked_viewer
+                && matches!(lv.view, effectcraft_render::three_d::View3D::Preset(_))
+                && !state.views3d.get(&lv.comp).is_some_and(|vs| vs.bases.contains_key(&lv.view))
+            {
+                lv.view = effectcraft_render::three_d::View3D::Default;
+            }
+        }
         self.state = state;
+        commands::view_presets::fit_bases_to_comps(self);
         self.state.bind_views3d(&self.project);
     }
 
@@ -375,11 +390,14 @@ impl Session {
     /// less, a number that isn't finite) is dropped, so that view opens at its default camera.
     /// A list of extra panes is cut to the ones a session can set (`Views3D::DEFAULT_PANES`). With no comp left the project
     /// stays on the comp [`Session::replace_project`] opened (its first), as files from before the
-    /// view was saved do. Returns what it corrected or dropped among the view cameras, one line
+    /// view was saved do. A view of a preset the settings don't hold opens at Default. Returns what it corrected or dropped among the view cameras, one line
     /// each, for `file.open` to list with the other corrections (`repaired`).
     pub fn restore_view(&mut self, view: &effectcraft_project::SavedView) -> Vec<String> {
         use effectcraft_render::three_d::Views3D;
         let mut corrected = Vec::new();
+        // Another running copy may have saved a preset these views name. A session without a
+        // settings store holds no presets to check them against, and keeps them.
+        commands::view_presets::reload_presets(self);
         for (id, value) in &view.views3d {
             if self.project.comp(*id).is_some()
                 && let Ok(mut views) = serde_json::from_value::<Views3D>(value.clone())
@@ -399,9 +417,16 @@ impl Session {
                         false
                     }
                 });
+                if self.config.is_some()
+                    && let Some(c) = self.project.comp(*id)
+                {
+                    commands::view_presets::drop_unknown_presets(&mut views, &self.prefs.view_presets, c.width as f64, c.height as f64);
+                }
                 self.state.views3d.insert(*id, views);
             }
         }
+        // A preset given a new angle since the file was saved shows it.
+        commands::view_presets::fit_bases_to_comps(self);
         if let Some(n) = view.view_layout {
             self.state.view_layout = n;
         }

@@ -670,6 +670,10 @@ pub struct Views3D {
     /// before the preset's view is moved, and what Reset 3D View goes back to.
     #[serde(default)]
     pub bases: BTreeMap<View3D, ViewCam>,
+    /// The name each of those presets had. A preset id is only unique in one settings file, so a
+    /// project opened with other settings tells its own preset from another one by it.
+    #[serde(default, rename = "presetNames", skip_serializing_if = "BTreeMap::is_empty")]
+    pub preset_names: BTreeMap<View3D, String>,
     /// Camera layers picked by name in a 3D View menu, by layout position: a position whose view
     /// is Active Camera looks through its camera layer instead of the comp's topmost active
     /// camera. Positions not present use the active camera.
@@ -705,6 +709,7 @@ impl Default for Views3D {
             cams: BTreeMap::new(),
             panes: Vec::new(),
             bases: BTreeMap::new(),
+            preset_names: BTreeMap::new(),
             active: Self::home(),
             cameras: BTreeMap::new(),
         }
