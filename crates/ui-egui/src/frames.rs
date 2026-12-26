@@ -320,8 +320,10 @@ struct Cache {
     /// Bytes of GPU frames (also counted in `bytes`).
     gpu_bytes: usize,
     budget: usize,
-    /// Bytes of GPU frames to keep at most ([`GPU_BUDGET`]).
+    /// Bytes of GPU frames to keep at most (`gpu_ceiling`, less while allocations fail).
     gpu_budget: usize,
+    /// What `gpu_budget` starts at and recovers to ([`GPU_BUDGET`], or the host's lower limit).
+    gpu_ceiling: usize,
     gpu_pressure: Option<web_time::Instant>,
     gpu_adjusted: Option<web_time::Instant>,
     /// The playing preview, if any: evictions spare the frames it shows next.
@@ -482,7 +484,7 @@ impl Cache {
         if self.gpu_pressure.is_some_and(|last| now.duration_since(last) >= GPU_RECOVERY_INTERVAL)
             && self.gpu_adjusted.is_some_and(|last| now.duration_since(last) >= GPU_RECOVERY_INTERVAL)
         {
-            self.gpu_budget = self.gpu_budget.saturating_add(MIN_GPU_BUDGET).min(GPU_BUDGET);
+            self.gpu_budget = self.gpu_budget.saturating_add(MIN_GPU_BUDGET).min(self.gpu_ceiling);
             self.gpu_adjusted = Some(now);
         }
     }
@@ -979,6 +981,7 @@ impl Frames {
             gpu_bytes: 0,
             budget: 3 << 30,
             gpu_budget: GPU_BUDGET,
+            gpu_ceiling: GPU_BUDGET,
             gpu_pressure: None,
             gpu_adjusted: None,
             playhead: None,
@@ -1656,6 +1659,16 @@ impl Frames {
         self.cache.lock().map(|c| c.budget).unwrap_or(0)
     }
 
+    /// Lowers what the GPU frames may hold from its start value ([`GPU_BUDGET`]), for a host whose
+    /// video memory is the app's own memory (a phone); evicts the frames over it.
+    pub fn limit_gpu_frames(&self, bytes: usize) {
+        if let Ok(mut c) = self.cache.lock() {
+            c.gpu_ceiling = bytes.clamp(MIN_GPU_BUDGET, GPU_BUDGET);
+            c.gpu_budget = c.gpu_budget.min(c.gpu_ceiling);
+            c.evict_gpu();
+        }
+    }
+
     /// Native frames are evicted at either limit. The GPU limit can shrink
     /// after a failed allocation, even while a cache-first preview is running.
     pub(crate) fn preview_budget(&self, native: bool) -> usize {
@@ -1683,7 +1696,7 @@ impl Frames {
             (c.panes, c.landed) = ([None; 4], [None; 4]);
             c.bytes = 0;
             c.gpu_bytes = 0;
-            c.gpu_budget = GPU_BUDGET;
+            c.gpu_budget = c.gpu_ceiling;
             c.gpu_pressure = None;
             c.gpu_adjusted = None;
         }

@@ -526,7 +526,10 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         if resp.double_clicked() {
             cmds.extend(open_cmd(n));
         }
-        resp.on_hover_text(tr_args("{} — double-click to open, {}-click to reveal", &[&n.label, &(if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" })]));
+        resp.on_hover_text(tr_args(
+            "{} — double-click to open, {}-click to reveal",
+            &[&n.label, &(if cfg!(target_vendor = "apple") { "Cmd" } else { "Ctrl" })],
+        ));
     }
 
     let rects: Vec<Rect> = (0..g.nodes.len()).map(rect_of).collect();

@@ -165,7 +165,7 @@ pub fn active(ctx: &Context) -> bool {
 /// keyboard layout with Alt+Shift, and releasing Shift first leaves Alt held alone, which must not
 /// take the keyboard from the field being typed in (#394).
 fn alt_tapped(ctx: &Context) -> bool {
-    if cfg!(target_os = "macos") {
+    if cfg!(target_vendor = "apple") {
         return false;
     }
     // (armed, the modifiers held after the last change)

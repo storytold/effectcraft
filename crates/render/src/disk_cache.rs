@@ -1042,7 +1042,7 @@ pub fn default_folder_at(profile: Option<&Path>) -> PathBuf {
         return root.join("Caches").join("Disk Cache");
     }
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    if cfg!(target_os = "macos")
+    if cfg!(target_vendor = "apple")
         && let Some(h) = &home
     {
         return h.join("Library/Caches/EffectCraft/Disk Cache");

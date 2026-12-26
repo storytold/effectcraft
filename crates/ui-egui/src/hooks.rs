@@ -91,6 +91,16 @@ pub struct Hooks {
     /// a drag over the window (#511), and on Linux a blocking desktop-portal dialog never pumps
     /// events, so the compositor marks the window as not responding (#1275).
     pub file_dialog_async: Option<Box<dyn Fn(FileDialog, DialogDone)>>,
+    /// Told how the command of a [`Hooks::file_dialog_async`] answer went, with the path it was
+    /// given, once it has finished: a host that hands commands a file of its own to write (iOS)
+    /// passes it on to the user only when it was written.
+    pub file_dialog_written: Option<Box<dyn Fn(&str, Result<(), &str>)>>,
+    /// Where the menu bar and the Tools bar may lay out, for a display with a cutout or rounded
+    /// corners. The panels below still use the whole area; `None` (the desktop): so do the bars.
+    pub chrome_bounds: Option<egui::Rect>,
+    /// What 100 % of Settings ▸ Appearance ▸ UI Scale means on this host's display (`None`: 1.0,
+    /// the display's own scale). A phone shows the desktop interface smaller.
+    pub base_ui_scale: Option<f32>,
     /// File ▸ Import ▸ File… and Multiple Files… open EffectCraft's import file browser
     /// (`panels::import_dialog`) instead of the pickers above, unless Settings ▸ Import ▸ Use
     /// System File Dialog for Import is on. Set by the desktop app, which browses the local disk.

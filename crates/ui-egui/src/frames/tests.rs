@@ -596,6 +596,26 @@ fn native_preview_window_respects_both_eviction_limits() {
     assert_eq!(frames.preview_budget(true), frames.preview_budget(false));
 }
 
+/// A purge or a recovery from memory pressure must not lift the limit a phone's host set.
+#[test]
+fn a_hosts_gpu_frame_limit_outlasts_purges_and_recovery() {
+    let frames = Frames::default();
+    frames.set_budget(3 << 30);
+    let unlimited = frames.preview_budget(true);
+    frames.limit_gpu_frames(4 * MIN_GPU_BUDGET);
+    let limit = frames.preview_budget(true);
+    assert!(limit < unlimited);
+    frames.clear();
+    assert_eq!(frames.preview_budget(true), limit);
+    let mut c = frames.cache.lock().unwrap();
+    for _ in 0..20 {
+        let before = web_time::Instant::now() - GPU_RECOVERY_INTERVAL;
+        (c.gpu_pressure, c.gpu_adjusted) = (Some(before), Some(before));
+        c.gpu_succeeded();
+    }
+    assert_eq!(c.gpu_budget, limit);
+}
+
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
 fn playback_keeps_full_5k_in_ram_when_the_gpu_has_one_slot() {

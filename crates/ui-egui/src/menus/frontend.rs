@@ -859,7 +859,12 @@ pub(crate) fn dialog_answered(app: &mut EffectcraftApp, answer: crate::DialogAns
         }
     };
     let Some(v) = picked_value(answer.key, paths) else { return };
-    match run_with_picked(app, &answer.command, answer.key, &answer.params, v) {
+    let path = v.as_str().map(str::to_owned);
+    let result = run_with_picked(app, &answer.command, answer.key, &answer.params, v);
+    if let (Some(written), Some(path)) = (&app.hooks.file_dialog_written, path) {
+        written(&path, result.as_ref().map(|_| ()).map_err(String::as_str));
+    }
+    match result {
         Ok(result) => show_command_result_errors(app, &answer.command, &result),
         Err(e) => app.ui.status = e,
     }

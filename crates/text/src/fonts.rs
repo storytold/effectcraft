@@ -80,7 +80,7 @@ impl DirectorySource {
     pub fn system() -> Self {
         let mut dirs: Vec<PathBuf> = Vec::new();
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        if cfg!(target_os = "macos") {
+        if cfg!(target_vendor = "apple") {
             dirs.extend(["/System/Library/Fonts", "/Library/Fonts"].map(PathBuf::from));
             if let Some(h) = &home {
                 dirs.push(h.join("Library/Fonts"));
@@ -94,7 +94,7 @@ impl DirectorySource {
         }
         // Linux/BSD: the usual folders, the XDG data folders, a Flatpak sandbox's host font
         // folders (/run/host/…) and the folders the fontconfig configuration names.
-        #[cfg(all(unix, not(target_os = "macos"), not(target_arch = "wasm32")))]
+        #[cfg(all(unix, not(target_vendor = "apple"), not(target_arch = "wasm32")))]
         dirs.extend(crate::font_dirs::unix_font_dirs(&crate::font_dirs::FontEnv::from_process()));
         dirs.extend(extra_dirs(std::env::var_os("EFFECTCRAFT_FONT_DIRS").as_deref()));
         Self { dirs }
