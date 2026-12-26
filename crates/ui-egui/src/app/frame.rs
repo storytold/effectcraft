@@ -550,6 +550,7 @@ impl EffectcraftApp {
             ctx.request_repaint();
             return;
         }
+        self.maximize_app.follow(&ctx);
         panels::crypto_pick::pass_start(self, &ctx);
         self.frame(ui);
         panels::crypto_pick::upkeep(self, &ctx);

@@ -357,15 +357,14 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
             };
             Value::Null
         }
-        // Ctrl+\ / Cmd+\, as in After Effects (#336): `{maximized}`, the window's new state.
-        "window.maximizeApp" => {
-            let maximized = !ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(maximized));
-            json!({"maximized": maximized})
-        }
+        // Ctrl+\ / Cmd+\, as in After Effects (#336): `{maximized}`, the state asked for. A window
+        // manager that ignores it gets full screen instead a moment later (#2644).
+        "window.maximizeApp" => json!({"maximized": app.maximize_app.toggle(ctx)}),
         "view.fullScreen" => {
             let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
+            // This choice replaces a full screen Maximize may still be about to ask for.
+            app.maximize_app = Default::default();
             json!(!full)
         }
         "window.panel" => {
