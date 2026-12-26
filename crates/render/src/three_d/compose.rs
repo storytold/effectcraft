@@ -13,17 +13,18 @@
 //! alpha-shaped and coloured shadows through Light Transmission); Shadow Diffusion softens them
 //! with a penumbra that grows with the distance between caster and receiver.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use effectcraft_color::{BlendMode, blend_pixel};
 use effectcraft_effects::Buf;
 use effectcraft_geom::{Mat3, Mat4, Vec3, vec3};
-use effectcraft_project::{Layer, LightKind, MatteKind, limits};
+use effectcraft_project::{Layer, LayerId, LightKind, MatteKind, limits};
 use effectcraft_raster::{Image, Px, hash_noise};
 use effectcraft_time::Tick;
 use rayon::prelude::*;
 
-use super::camera::{CameraState, NEAR, active_camera};
+use super::camera::{CameraState, NEAR, active_camera, layer_camera};
 use super::light::{LightState, Material, lights_at, shade};
 use crate::{EvalCtx, Renderer};
 
@@ -51,6 +52,11 @@ pub(crate) struct Item<'a> {
     buf: Arc<Buf>,
     bicubic: bool,
     geos: Vec<Geo>,
+    repeat_texel: bool,
+    /// Motion-blur sub-samples requested (≥ `geos.len()`): a sub-sample with no geometry (the
+    /// plane off the frame, edge-on or behind the camera then) is dropped from `geos` but still
+    /// counts, so the samples that remain keep their share instead of filling in for it.
+    samples: usize,
     mat: Material,
     opacity: f32,
     /// Drawn (false for "Casts Shadows: Only" and shadow-only casters outside the run).
@@ -69,7 +75,7 @@ pub(crate) struct Item<'a> {
 /// Depth of field of a plane for an accelerator to apply ([`Plane3d::dof`]): pad the buffer by
 /// `pad` transparent pixels, boost its highlights, then blur it at each of `levels` with
 /// [`super::bokeh::kernel_spans`] and blend the levels by each pixel's `radius` (padded buffer
-/// pixels, row-major) with [`super::bokeh::level_weight`] — what the CPU's depth of field does.
+/// pixels, row-major), as the CPU's depth of field does.
 #[derive(Clone, Debug)]
 pub struct PlaneDof {
     pub pad: u32,
@@ -146,6 +152,18 @@ fn buf_bounds(buf: &Buf) -> [f64; 4] {
     [-buf.offset[0] / s, -buf.offset[1] / s, (buf.img.width as f64 - buf.offset[0]) / s, (buf.img.height as f64 - buf.offset[1]) / s]
 }
 
+/// Compare exactly the inputs to unproject. Lit samples also depend on the world
+/// transform, normal and viewer, so only unlit fragments can reuse a texel.
+fn same_projection(geos: &[Geo]) -> bool {
+    let [first, rest @ ..] = geos else { return false };
+    !rest.is_empty()
+        && rest.iter().all(|g| {
+            g.cam.ortho == first.cam.ortho
+                && g.depth.map(f64::to_bits) == first.depth.map(f64::to_bits)
+                && g.hinv.0.map(|row| row.map(f64::to_bits)) == first.hinv.0.map(|row| row.map(f64::to_bits))
+        })
+}
+
 /// Inverse-map an output pixel centre onto a plane: (u, v, camera depth).
 #[inline]
 fn unproject(g: &Geo, sx: f64, sy: f64) -> Option<(f64, f64, f64)> {
@@ -174,7 +192,10 @@ pub(crate) fn camera_for(r: &Renderer, ctx: &EvalCtx) -> CameraState {
     }
     match r.opts.view {
         Some(v) if r.depth == 0 => v,
-        _ => active_camera(ctx),
+        _ => match r.opts.camera.and_then(|id| ctx.comp.layer(id)).filter(|l| l.is_camera() && r.depth == 0) {
+            Some(l) => layer_camera(ctx, l),
+            None => active_camera(ctx),
+        },
     }
 }
 
@@ -199,7 +220,7 @@ pub(crate) fn visible_clip(r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> Option
     let comp = view_size(r, ctx);
     let s = r.opts.scale;
     let outer = r.collapse3d.map_or(Mat4::IDENTITY, |c| c.world);
-    let world = outer * ctx.world_matrix(layer);
+    let world = outer * r.world_matrix(ctx, layer);
     let (off, w, h) = match r.roi_offset() {
         Some((x, y, w, h)) => ((x, y), w as f64, h as f64),
         None => ((0.0, 0.0), (comp.0 * s).round(), (comp.1 * s).round()),
@@ -233,49 +254,47 @@ pub(crate) fn visible_clip(r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> Option
 
 /// Number of motion-blur sub-samples for a layer.
 fn mb_samples(r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> usize {
-    if r.opts.motion_blur && ctx.comp.enable_motion_blur && r.layer_motion_blur(layer) {
-        if r.opts.draft { 4 } else { ctx.comp.motion_blur_samples.clamp(2, 64) as usize }
-    } else {
-        1
-    }
-}
-
-/// Prepare a layer (buffer, geometry, material). `None` when it shows nothing.
-pub(crate) fn prepare<'a>(r: &Renderer, ctx: &EvalCtx<'_>, layer: &'a Layer, order: usize, out: (u32, u32), in_run: bool) -> Option<Item<'a>> {
-    let buf = r.blend_layer_buf(ctx, layer)?;
-    prepare_with(r, ctx, layer, order, out, in_run, PlaneInput { buf, local: Mat4::IDENTITY })
+    if r.mb_on(ctx, layer) { if r.opts.draft { 4 } else { ctx.comp.motion_blur_samples.clamp(2, 64) as usize } } else { 1 }
 }
 
 /// Prepare a layer as planes: one per character for per-character 3D text, else one.
-pub(crate) fn prepare_all<'a>(r: &Renderer, ctx: &EvalCtx<'_>, layer: &'a Layer, order: usize, out: (u32, u32), in_run: bool) -> Vec<Item<'a>> {
+fn prepare_all<'a>(
+    r: &Renderer,
+    ctx: &EvalCtx<'_>,
+    layer: &'a Layer,
+    order: usize,
+    out: (u32, u32),
+    in_run: bool,
+    fixed_cam: Option<&CameraState>,
+) -> Vec<Item<'a>> {
+    let prepare = |buf, local| prepare_with(r, ctx, layer, order, out, in_run, PlaneInput { buf, local, fixed_cam });
     if crate::text::per_char_3d(ctx, layer) {
         return crate::text::per_char_planes(&r.with_reads(ctx), layer, r.opts.scale)
             .into_iter()
-            .filter_map(|(buf, m)| {
-                prepare_with(r, ctx, layer, order, out, in_run, PlaneInput { buf: r.to_blend(Arc::new(buf), None, &Arc::default()), local: m })
-            })
+            .filter_map(|(buf, m)| prepare(r.to_blend(Arc::new(buf), None, &Arc::default()), m))
             .collect();
     }
-    prepare(r, ctx, layer, order, out, in_run).into_iter().collect()
+    r.blend_layer_buf(ctx, layer).and_then(|buf| prepare(buf, Mat4::IDENTITY)).into_iter().collect()
 }
 
 /// A processed plane and its mapping into the layer's coordinate system.
-struct PlaneInput {
+struct PlaneInput<'a> {
+    fixed_cam: Option<&'a CameraState>,
     buf: Arc<Buf>,
     local: Mat4,
 }
 
 /// Prepare the plane's geometry, motion samples and material.
-fn prepare_with<'a>(r: &Renderer, ctx: &EvalCtx<'_>, layer: &'a Layer, order: usize, out: (u32, u32), in_run: bool, plane: PlaneInput) -> Option<Item<'a>> {
-    let PlaneInput { mut buf, local } = plane;
+fn prepare_with<'a>(r: &Renderer, ctx: &EvalCtx<'_>, layer: &'a Layer, order: usize, out: (u32, u32), in_run: bool, plane: PlaneInput<'_>) -> Option<Item<'a>> {
+    let PlaneInput { mut buf, local, fixed_cam } = plane;
     if buf.img.is_empty() {
         return None;
     }
     let comp = view_size(r, ctx);
     let s = r.opts.scale;
-    let cam = camera_for(r, ctx);
+    let cam = fixed_cam.copied().unwrap_or_else(|| camera_for(r, ctx));
     let outer = r.collapse3d.map_or(Mat4::IDENTITY, |c| c.world);
-    let world = outer * ctx.world_matrix(layer) * local;
+    let world = outer * r.world_matrix(ctx, layer) * local;
     // Depth of field: a bokeh blur by each buffer pixel's circle of confusion (constant for a
     // layer facing the camera, progressive for a tilted one).
     let mut plane_dof = None;
@@ -303,8 +322,8 @@ fn prepare_with<'a>(r: &Renderer, ctx: &EvalCtx<'_>, layer: &'a Layer, order: us
             .filter_map(|i| {
                 let f = phase + angle * i as f64 / (n - 1) as f64;
                 let sub = ctx.at(ctx.time + Tick::from_seconds_f64(f * fd));
-                let c = camera_for(r, &sub);
-                geo(&c, outer * sub.world_matrix(layer) * local, bounds, comp, s, out, r.out_offset())
+                let c = fixed_cam.copied().unwrap_or_else(|| camera_for(r, &sub));
+                geo(&c, outer * r.world_matrix(&sub, layer) * local, bounds, comp, s, out, r.out_offset())
             })
             .collect()
     };
@@ -321,7 +340,9 @@ fn prepare_with<'a>(r: &Renderer, ctx: &EvalCtx<'_>, layer: &'a Layer, order: us
         order,
         bicubic: matches!(r.sampling(layer), effectcraft_raster::Sampling::Bicubic),
         buf,
+        repeat_texel: !r.defer_dof && mat.accepts_shadows != 2 && same_projection(&geos),
         geos,
+        samples: n,
         opacity: ctx.opacity(layer) as f32 * r.opacity_mul(),
         draw: in_run && mat.casts_shadows != 2,
         mat,
@@ -467,7 +488,7 @@ fn matte_for(r: &Renderer, ctx: &EvalCtx, layer: &Layer, out: (u32, u32)) -> Opt
             solo.track_matte = None;
             solo.preserve_transparency = false;
             solo.blend_mode = BlendMode::Normal;
-            let its = prepare_all(r, ctx, &solo, 0, out, true);
+            let its = prepare_all(r, ctx, &solo, 0, out, true, None);
             if !its.is_empty() {
                 let lights = scene_lights(ctx);
                 composite(&mut img, &its, &lights, &[], m.id.0 as u32);
@@ -542,6 +563,10 @@ struct Gathered<'a> {
 }
 
 fn gather<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, run: &[&'a Layer], out: (u32, u32)) -> Gathered<'a> {
+    // Only the absence of *any* camera rules out a cut during the shutter. Keep this
+    // shortcut local to the run so nested comps still select their own cameras.
+    let fixed_cam = (r.collapse3d.is_none() && r.opts.view.is_none() && r.opts.camera.is_none() && !ctx.comp.layers.iter().any(Layer::is_camera))
+        .then(|| super::default_camera(ctx.comp.width as f64, ctx.comp.height as f64));
     // A collapsed precomp's 3D layers are lit by the outer comp's lights.
     let lights = scene_lights(&r.collapse3d.map_or(*ctx, |c| c.parent));
     let mut items: Vec<Item> = run
@@ -554,7 +579,7 @@ fn gather<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, run: &[&'a Layer], out: (u32,
             if let Some(collapsed) = r.collapsed(ctx, l) {
                 return collapsed_items(r, ctx, l, &collapsed, i, out);
             }
-            let mut its = prepare_all(r, ctx, l, i, out, true);
+            let mut its = prepare_all(r, ctx, l, i, out, true, fixed_cam.as_ref());
             if !its.is_empty() {
                 let m = matte_for(r, ctx, l, out);
                 for it in &mut its {
@@ -567,15 +592,26 @@ fn gather<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, run: &[&'a Layer], out: (u32,
     // Shadow casters outside this run (other 3D layers of the comp).
     let mut extra: Vec<Item> = vec![];
     if lights.iter().any(|l| l.casts_shadows && l.kind != LightKind::Ambient) {
-        let in_run: Vec<_> = run.iter().map(|l| l.id).collect();
+        // Linear scans are cheaper for short runs. Index only membership, keeping
+        // both the draw order and the order of external casters intact.
+        enum RunIds {
+            Small(Vec<LayerId>),
+            Large(HashSet<LayerId>),
+        }
+        let ids = run.iter().map(|l| l.id);
+        let ids = if run.len() < 256 { RunIds::Small(ids.collect()) } else { RunIds::Large(ids.collect()) };
+        let in_run = |id| match &ids {
+            RunIds::Small(v) => v.contains(id),
+            RunIds::Large(set) => set.contains(id),
+        };
         extra = ctx
             .comp
             .layers
             .as_arcs()
             .par_iter()
-            .filter(|l| l.switches.three_d && l.has_video() && l.is_active_at(ctx.time) && !in_run.contains(&l.id) && !l.switches.adjustment)
+            .filter(|l| l.switches.three_d && l.has_video() && l.is_active_at(ctx.time) && !in_run(&l.id) && !l.switches.adjustment)
             .filter(|l| Material::of(ctx, l).casts_shadows != 0)
-            .flat_map_iter(|l| prepare_all(r, ctx, l, 0, out, false))
+            .flat_map_iter(|l| prepare_all(r, ctx, l, 0, out, false, fixed_cam.as_ref()))
             .collect();
     }
     items.sort_by_key(|i| i.order);
@@ -589,6 +625,8 @@ fn gather<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, run: &[&'a Layer], out: (u32,
 fn collapsed_items<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, layer: &'a Layer, collapsed: &crate::Collapsed, order: usize, out: (u32, u32)) -> Vec<Item<'a>> {
     let op = ctx.opacity(layer) as f32 * r.opacity_mul();
     let Some((sub, nctx)) = r.collapse_into(ctx, layer, collapsed, op) else { return vec![] };
+    let lookup = crate::eval::FrameLookup::new(nctx.comp);
+    let sub = Renderer { frame_lookup: Some(&lookup), ..sub };
     let t = nctx.time;
     let Some(nc) = r.project.comp(collapsed.item) else { return vec![] };
     let any_solo = nc.any_solo();
@@ -603,7 +641,7 @@ fn collapsed_items<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, layer: &'a Layer, co
         if nctx.opacity(l) <= 0.0 {
             continue;
         }
-        let mut its = prepare_all(&sub, &nctx, l, order + 1 + k.min(1022), out, true);
+        let mut its = prepare_all(&sub, &nctx, l, order + 1 + k.min(1022), out, true, None);
         if !its.is_empty() {
             let m = matte_for(&sub, &nctx, l, out);
             for it in &mut its {
@@ -615,66 +653,104 @@ fn collapsed_items<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, layer: &'a Layer, co
     items
 }
 
+const FRAGMENT_SPAN: usize = 64;
+
+/// Index a row only when spans save enough candidate visits to pay for building
+/// the index. The vectors retain their capacity between rows on a worker.
+fn index_row<T: Copy>(active: &[T], width: usize, bounds: impl Fn(T) -> [i64; 2], bins: &mut Vec<Vec<T>>) -> bool {
+    let count = width.div_ceil(FRAGMENT_SPAN);
+    if active.len() < 4 || count < 2 {
+        return false;
+    }
+    let coverage = |item| {
+        let [left, right] = bounds(item).map(|x| x.clamp(0, width as i64) as usize);
+        if left < right { left / FRAGMENT_SPAN..right.div_ceil(FRAGMENT_SPAN) } else { 0..0 }
+    };
+    let visits: usize = active.iter().copied().map(|item| coverage(item).len()).sum();
+    if visits >= active.len() * count / 2 {
+        return false;
+    }
+    bins.resize_with(count, Vec::new);
+    bins.iter_mut().for_each(Vec::clear);
+    for &item in active {
+        for bin in &mut bins[coverage(item)] {
+            bin.push(item);
+        }
+    }
+    true
+}
+
 /// Per-pixel depth-sorted compositing of prepared planes.
 fn composite(canvas: &mut Image, items: &[Item], lights: &[LightState], casters: &[&Item], seed: u32) {
     let w = canvas.width as usize;
-    canvas.rows_mut().for_each(|(y, row)| {
-        let yi = y as i64;
-        let active: Vec<&Item> = items.iter().filter(|it| it.draw && yi >= it.bbox[1] && yi < it.bbox[3]).collect();
-        if active.is_empty() {
-            return;
-        }
-        let mut frags: Vec<(f64, usize, Px, usize)> = Vec::with_capacity(active.len());
-        for x in 0..w {
-            let xi = x as i64;
-            frags.clear();
-            for (k, it) in active.iter().enumerate() {
-                if xi < it.bbox[0] || xi >= it.bbox[2] {
+    canvas.rows_mut().for_each_init(
+        || (Vec::new(), Vec::new(), Vec::new()),
+        |(active, bins, frags), (y, row)| {
+            let yi = y as i64;
+            active.clear();
+            active.extend(items.iter().filter(|it| it.draw && yi >= it.bbox[1] && yi < it.bbox[3]));
+            if active.is_empty() {
+                return;
+            }
+            let indexed = index_row(active, w, |it| [it.bbox[0], it.bbox[2]], bins);
+            for (span, pixels) in row.chunks_mut(FRAGMENT_SPAN).enumerate() {
+                let candidates = if indexed { bins[span].as_slice() } else { active.as_slice() };
+                if candidates.is_empty() {
                     continue;
                 }
-                if let Some((z, px)) = fragment(it, x as f64 + 0.5, y as f64 + 0.5, lights, casters) {
-                    let px = match &it.matte {
-                        Some(m) => {
-                            let f = m[y * w + x];
-                            [px[0] * f, px[1] * f, px[2] * f, px[3] * f]
+                for (i, pixel) in pixels.iter_mut().enumerate() {
+                    let x = span * FRAGMENT_SPAN + i;
+                    let xi = x as i64;
+                    frags.clear();
+                    for (k, it) in candidates.iter().enumerate() {
+                        if xi < it.bbox[0] || xi >= it.bbox[2] {
+                            continue;
                         }
-                        None => px,
-                    };
-                    if px[3] > 0.0 || px[0] != 0.0 || px[1] != 0.0 || px[2] != 0.0 {
-                        frags.push((z, it.order, px, k));
+                        if let Some((z, px)) = fragment(it, x as f64 + 0.5, y as f64 + 0.5, lights, casters) {
+                            let px = match &it.matte {
+                                Some(m) => {
+                                    let f = m[y * w + x];
+                                    [px[0] * f, px[1] * f, px[2] * f, px[3] * f]
+                                }
+                                None => px,
+                            };
+                            if px[3] > 0.0 || px[0] != 0.0 || px[1] != 0.0 || px[2] != 0.0 {
+                                frags.push((z, it.order, px, k));
+                            }
+                        }
                     }
+                    if frags.is_empty() {
+                        continue;
+                    }
+                    // Far → near; (near-)coplanar fragments in stack order (lower layer first).
+                    for i in 1..frags.len() {
+                        let mut j = i;
+                        while j > 0 && before(&frags[j], &frags[j - 1]) {
+                            frags.swap(j, j - 1);
+                            j -= 1;
+                        }
+                    }
+                    let mut d = *pixel;
+                    for (_, _, px, k) in frags.iter() {
+                        let it = candidates[*k];
+                        let mut s = *px;
+                        let op = it.opacity * if it.preserve { d[3] } else { 1.0 };
+                        for c in s.iter_mut() {
+                            *c *= op;
+                        }
+                        let mode = it.layer.blend_mode;
+                        let n = if matches!(mode, BlendMode::Dissolve | BlendMode::DancingDissolve) {
+                            hash_noise(x as u32, y as u32, seed ^ it.layer.id.0 as u32)
+                        } else {
+                            0.5
+                        };
+                        d = blend_pixel(mode, d, s, n);
+                    }
+                    *pixel = d;
                 }
             }
-            if frags.is_empty() {
-                continue;
-            }
-            // Far → near; (near-)coplanar fragments in stack order (lower layer first).
-            for i in 1..frags.len() {
-                let mut j = i;
-                while j > 0 && before(&frags[j], &frags[j - 1]) {
-                    frags.swap(j, j - 1);
-                    j -= 1;
-                }
-            }
-            let mut d = row[x];
-            for (_, _, px, k) in &frags {
-                let it = active[*k];
-                let mut s = *px;
-                let op = it.opacity * if it.preserve { d[3] } else { 1.0 };
-                for c in s.iter_mut() {
-                    *c *= op;
-                }
-                let mode = it.layer.blend_mode;
-                let n = if matches!(mode, BlendMode::Dissolve | BlendMode::DancingDissolve) {
-                    hash_noise(x as u32, y as u32, seed ^ it.layer.id.0 as u32)
-                } else {
-                    0.5
-                };
-                d = blend_pixel(mode, d, s, n);
-            }
-            row[x] = d;
-        }
-    });
+        },
+    );
 }
 
 #[inline]
@@ -685,19 +761,35 @@ fn before(a: &(f64, usize, Px, usize), b: &(f64, usize, Px, usize)) -> bool {
 
 /// Shaded premultiplied fragment of a plane at an output pixel centre, with its depth.
 fn fragment(it: &Item, sx: f64, sy: f64, lights: &[LightState], casters: &[&Item]) -> Option<(f64, Px)> {
-    let n = it.geos.len();
+    // Each requested sub-sample weighs 1/n, including those dropped for having no geometry.
+    let n = it.samples.max(it.geos.len());
     let mut acc = [0.0f32; 4];
     let mut depth = None;
-    for g in &it.geos {
-        let Some((u, v, z)) = unproject(g, sx, sy) else { continue };
+    if it.repeat_texel && lights.is_empty() {
+        let (u, v, z) = unproject(it.geos.first()?, sx, sy)?;
         let t = it.texel(u, v);
         if t[3] <= 1e-6 {
-            continue;
+            return None;
         }
-        depth.get_or_insert(z);
-        let px = shade_texel(it, g, u, v, t, lights, casters);
-        for c in 0..4 {
-            acc[c] += px[c];
+        depth = Some(z);
+        // Repeat additions for surviving geometries only. Multiplication rounds differently.
+        for _ in 0..it.geos.len() {
+            for c in 0..4 {
+                acc[c] += t[c];
+            }
+        }
+    } else {
+        for g in &it.geos {
+            let Some((u, v, z)) = unproject(g, sx, sy) else { continue };
+            let t = it.texel(u, v);
+            if t[3] <= 1e-6 {
+                continue;
+            }
+            depth.get_or_insert(z);
+            let px = shade_texel(it, g, u, v, t, lights, casters);
+            for c in 0..4 {
+                acc[c] += px[c];
+            }
         }
     }
     let depth = depth?;
@@ -805,7 +897,7 @@ fn occlusion(c: &Item, p: Vec3, l: &LightState) -> [f32; 3] {
     out
 }
 
-// ------------------------------------------------------------------ accelerator export
+// accelerator export
 
 /// A Classic 3D run prepared for an accelerator ([`Renderer::prepare_3d_run`]): every plane
 /// with its geometry, material and buffer, ready for the per-pixel depth sort, lighting and
@@ -830,8 +922,11 @@ pub struct Plane3d {
     /// buffer's).
     pub dof: Option<PlaneDof>,
     pub bicubic: bool,
-    /// One per motion-blur sub-sample (equal weights).
+    /// One per motion-blur sub-sample that has geometry.
     pub geos: Vec<Geo>,
+    /// Motion-blur sub-samples requested (≥ `geos.len()`): each weighs `1 / samples`, so a
+    /// sub-sample missing from `geos` (the plane off the frame then) contributes nothing.
+    pub samples: usize,
     pub mat: Material,
     pub opacity: f32,
     pub draw: bool,
@@ -872,6 +967,7 @@ pub(crate) fn gpu_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], out: (u32, u3
             dof: it.dof,
             bicubic: it.bicubic,
             geos: it.geos,
+            samples: it.samples,
             mat: it.mat,
             opacity: it.opacity,
             draw: it.draw,
@@ -887,7 +983,7 @@ pub(crate) fn gpu_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], out: (u32, u3
     Some(Run3d { planes, casters, lights: g.lights, seed: run[0].id.0 as u32 })
 }
 
-// ------------------------------------------------------------------ auxiliary render pass
+// auxiliary render pass
 
 /// One surface seen through an output pixel (aux pass).
 #[derive(Clone, Copy)]
@@ -950,7 +1046,7 @@ pub(crate) fn aux_pass(r: &Renderer, ctx: &EvalCtx) -> effectcraft_raster::AuxCh
     let plane_z = cam.depth(vec3(ctx.comp.width as f64 * 0.5, ctx.comp.height as f64 * 0.5, 0.0)) as f32;
     for g in groups.iter().rev() {
         if g[0].is_3d() {
-            let items: Vec<Item> = g.iter().enumerate().flat_map(|(k, l)| prepare_all(r, ctx, l, k, out, true)).collect();
+            let items: Vec<Item> = g.iter().enumerate().flat_map(|(k, l)| prepare_all(r, ctx, l, k, out, true, None)).collect();
             let meta: Vec<(f32, f32, u32, u32, [f32; 3], [f64; 2])> = items
                 .iter()
                 .map(|it| {
@@ -1151,4 +1247,28 @@ pub(crate) fn draw_sky(r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas: &mut 
             *d = [p[0] * op + d[0] * k, p[1] * op + d[1] * k, p[2] * op + d[2] * k, p[3] * op + d[3] * k];
         }
     });
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::{FRAGMENT_SPAN, index_row};
+
+    #[test]
+    fn sparse_rows_only_visit_candidates_in_each_span() {
+        let width = 3839;
+        let mut active = vec![(-9, 3), (61, 65), (62, 130), (3829, 3872), (3840, 3900), (-40, -2)];
+        active.extend((1..25).map(|i| (i * 131, i * 131 + 100)));
+        let mut bins = Vec::new();
+        assert!(index_row(&active, width, |(left, right)| [left, right], &mut bins));
+        let visits: usize = bins.iter().map(Vec::len).sum();
+        assert!(visits * 12 < active.len() * bins.len());
+        for x in 0..width {
+            let covers = |(left, right): &&(i64, i64)| *left <= x as i64 && (x as i64) < *right;
+            let original: Vec<_> = active.iter().filter(covers).collect();
+            let indexed: Vec<_> = bins[x / FRAGMENT_SPAN].iter().filter(covers).collect();
+            assert_eq!(indexed, original, "pixel {x}");
+        }
+        let dense = vec![(0, width as i64); 16];
+        assert!(!index_row(&dense, width, |(left, right)| [left, right], &mut bins));
+    }
 }

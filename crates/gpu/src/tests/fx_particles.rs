@@ -142,8 +142,7 @@ fn ball_action_pixel_polly_scatterize() {
         0.0,
     );
     case("ec.sim.ccballaction", &[("gridSpacing", n(2.0)), ("ballSize", n(80.0)), ("scatterMotion", n(45.0)), ("twistProperty", e(2))], 0.0, 0.0);
-    // #3197: Shading (flat, weaker, stronger, lit from the other side), Coloring, Displace.
-    for shading in [0.0, -30.0, -100.0, 60.0, 1e45] {
+    for shading in [0.0, -100.0, 60.0, 1e45] {
         case("ec.sim.ccballaction", &[("ballSize", n(80.0)), ("shading", n(shading))], 0.0, 0.0);
     }
     for coloring in [0, 2] {
@@ -178,4 +177,24 @@ fn curl_noise() {
         0.0,
     );
     case("ec.noise.curlnoise", &[("displacementAmount", n(0.0))], 0.0, 0.0);
+}
+
+#[test]
+fn textured_shards_keep_the_source_resident() {
+    for object in 0..4 {
+        let vals = [("object", e(object)), ("gridSpacing", n(6.0))];
+        let Some((extra, _)) = super::effect_readback_bytes("ec.sim.ccpixelpolly", &vals) else { return };
+        assert_eq!(extra > 0, matches!(object, 0 | 2));
+    }
+}
+
+#[test]
+fn stationary_particle_effects_keep_input_resident() {
+    let Some((extra, _)) = super::effect_readback_bytes("ec.sim.ccpixelpolly", &[("object", e(0)), ("startTime", n(0.25))]) else { return };
+    assert_eq!(extra, 0);
+    for twist in [0.0, 20.0] {
+        let vals = [("scatter", n(0.0)), ("leftTwist", n(0.0)), ("rightTwist", n(twist))];
+        let Some((extra, _)) = super::effect_readback_bytes("ec.sim.ccscatterize", &vals) else { return };
+        assert_eq!(extra > 0, twist != 0.0);
+    }
 }

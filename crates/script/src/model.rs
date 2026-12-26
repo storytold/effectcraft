@@ -4,7 +4,8 @@
 
 use effectcraft_engine::Session;
 use effectcraft_engine::color::Label;
-use effectcraft_keyframe::{Interp, TextDoc, Value as KV};
+use effectcraft_engine::commands::key_comp_time;
+use effectcraft_keyframe::{Interp, Kerning, TextDoc, Value as KV};
 use effectcraft_project::ae_order::{self, AeChild};
 use effectcraft_project::{Comp, GroupKind, ItemId, ItemKind, Layer, LayerId, LayerSource, Node, ParamUi, PropGroup};
 use effectcraft_render::EvalCtx;
@@ -37,6 +38,17 @@ fn layer_of<'a>(s: &'a Session, a: &J) -> Result<(ItemId, &'a Comp, &'a Layer), 
 pub fn query(s: &mut Session, kind: &str, a: &J) -> R {
     match kind {
         "project" => Ok(project(s)),
+        "items" => {
+            let items = &s.project.items;
+            let id = collection_index(a, items.len()).and_then(|i| items.keys().nth(i)).map(|id| id.0);
+            Ok(json!({"count": items.len(), "id": id}))
+        }
+        "layers" => {
+            let id = ItemId(u(a, "id").ok_or("missing id")?);
+            let c = s.project.comp(id).ok_or("the item no longer exists (it was deleted)")?;
+            let id = collection_index(a, c.layers.len()).map(|i| c.layers[i].id.0);
+            Ok(json!({"count": c.layers.len(), "id": id}))
+        }
         "item" => item(s, a),
         "layer" => layer(s, a),
         "node" => node(s, a),
@@ -63,6 +75,11 @@ pub fn query(s: &mut Session, kind: &str, a: &J) -> R {
         )),
         _ => Err(format!("unknown query `{kind}`")),
     }
+}
+
+// Script collections are one-based. A missing index asks only for the count.
+fn collection_index(a: &J, len: usize) -> Option<usize> {
+    usize::try_from(u(a, "index")?).ok()?.checked_sub(1).filter(|&i| i < len)
 }
 
 fn project(s: &Session) -> J {
@@ -327,7 +344,7 @@ fn node_json(c: &Comp, l: &Layer, uid: u64) -> R {
     let node = *ch.last().ok_or("bad property")?;
     let parent_group: &PropGroup = if ch.len() >= 2 { ch[ch.len() - 2].as_group().ok_or("bad tree")? } else { &l.props };
     let top = if ch.len() == 1 { ae_order::ae_index(l, node.match_id()) } else { None };
-    let index = top.unwrap_or_else(|| parent_group.children.iter().position(|x| x.uid() == uid).map(|i| i + 1).unwrap_or(0));
+    let index = top.unwrap_or_else(|| matchnames::number_of(parent_group, uid).unwrap_or(0));
     let parent_uid = if ch.len() >= 2 { ch[ch.len() - 2].uid() } else { l.props.uid };
     let match_name = matchnames::node(&ch);
     let instance_parent = indexed_parade(parent_group) && ch.len() >= 2 || (ch.len() == 2 && ch[0].match_id() == "contents");
@@ -342,7 +359,7 @@ fn node_json(c: &Comp, l: &Layer, uid: u64) -> R {
             let instance = matches!(g.kind, GroupKind::Indexed | GroupKind::Effect { .. } | GroupKind::Mask { .. } | GroupKind::Tracker { .. });
             o["kind"] = json!("group");
             o["numProperties"] = json!(g.children.len());
-            o["children"] = json!(g.children.iter().map(Node::uid).collect::<Vec<_>>());
+            o["children"] = json!(matchnames::numbered(g).into_iter().map(Node::uid).collect::<Vec<_>>());
             o["propertyType"] = json!(if indexed_parade(g) { "INDEXED_GROUP" } else { "NAMED_GROUP" });
             o["enabled"] = json!(g.enabled);
             o["canSetEnabled"] = json!(instance);
@@ -493,7 +510,7 @@ fn child(s: &Session, a: &J) -> R {
         };
     }
     let found = match &key {
-        J::Number(n) => n.as_u64().and_then(|i| g.children.get((i as usize).checked_sub(1)?)),
+        J::Number(n) => n.as_u64().and_then(|i| matchnames::nth(g, usize::try_from(i).ok()?)),
         J::String(k) => find_child(l, g, k, NESTED_CHILD_DEPTH),
         _ => None,
     };
@@ -568,11 +585,19 @@ fn interp(i: Interp) -> &'static str {
 }
 
 fn keys(s: &Session, a: &J) -> R {
-    let (cid, c, l) = layer_of(s, a)?;
+    let (_, c, l) = layer_of(s, a)?;
     let uid = u(a, "uid").ok_or("missing uid")?;
     let p = l.props.find(uid).ok_or("the property no longer exists (it was deleted)")?;
+    let field = a.get("field").and_then(J::as_str);
+    match field {
+        Some("count") => return Ok(json!(p.keys.len())),
+        Some("times") => return Ok(J::Array(p.keys.iter().map(|k| json!(key_comp_time(l, k.time).seconds())).collect())),
+        _ => {}
+    }
     let sel: Vec<Tick> = s.state.selected_keys.iter().filter(|k| k.layer == l.id && k.prop == uid).map(|k| k.time).collect();
-    let _ = cid;
+    if field == Some("selected") {
+        return Ok(J::Array(p.keys.iter().enumerate().filter(|(_, k)| sel.contains(&k.time)).map(|(i, _)| json!(i + 1)).collect()));
+    }
     let dims = if p.spatial { 1 } else { p.value.dims().max(1) };
     // Each side's ease as it plays (After Effects reports linear and auto-Bezier sides this way
     // too), else as stored; influence is stored as a fraction, scripts see percent.
@@ -592,7 +617,7 @@ fn keys(s: &Session, a: &J) -> R {
         // Spatial tangents as the motion path plays (auto-Bezier and continuous keys too).
         let (spatial_in, spatial_out) = if p.spatial { effectcraft_keyframe::spatial_tangents(&p.keys, i) } else { (k.spatial_in, k.spatial_out) };
         json!({
-            "time": l.comp_time(k.time).seconds(),
+            "time": key_comp_time(l, k.time).seconds(),
             "layerTime": k.time.seconds(),
             "value": js_value(c, &k.value),
             "inInterp": interp(k.in_interp), "outInterp": interp(k.out_interp),
@@ -627,6 +652,15 @@ fn textdoc(s: &Session, a: &J) -> R {
         }
         for (k, v) in attrs {
             if k == "text" || v.is_null() {
+                continue;
+            }
+            // `autoKernType = NO_AUTO_KERN`: a character with a manual amount keeps it.
+            if k == "kerning" && v == "none" {
+                d.apply_style_all(|s| {
+                    if !matches!(s.kerning, Kerning::Manual(_)) {
+                        s.kerning = Kerning::Manual(0.0);
+                    }
+                });
                 continue;
             }
             match d.set_attr(k, v, None) {

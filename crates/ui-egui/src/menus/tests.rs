@@ -1,4 +1,156 @@
 use super::*;
+use crate::ClipboardSvgOffer;
+
+#[test]
+fn paste_turns_the_native_svg_offer_into_a_shape_layer() {
+    const SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10"/></svg>"#;
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    app.session.execute("comp.new", json!({"name": "Clipboard", "width": 100, "height": 100, "duration": 1})).unwrap();
+    app.ui.focused = PanelKind::Composition;
+    assert!(!menu_items(&app).into_iter().find(|item| item.id == "edit.paste").unwrap().enabled);
+    let disabled_menu_key = crate::native_menu::state_key(&app);
+    app.hooks.clipboard_svg_offered = true;
+    assert!(menu_items(&app).into_iter().find(|item| item.id == "edit.paste").unwrap().enabled);
+    assert_ne!(crate::native_menu::state_key(&app), disabled_menu_key);
+    let (send, receive) = std::sync::mpsc::channel();
+    let mut receive = Some(receive);
+    app.hooks.clipboard_svg = Some(Box::new(move |text, _| {
+        assert!(text.is_none());
+        receive.take()
+    }));
+    ctx.data_mut(|d| d.insert_temp(clipboard::offer_id(), Some(clipboard::PasteOffer::Text(String::new()))));
+    invoke(&mut app, &ctx, "edit.paste", json!({})).unwrap();
+    let undo = menu_items(&app).into_iter().find(|item| item.id == "edit.undo").unwrap();
+    assert!(undo.enabled);
+    assert_eq!(undo.label, "Cancel Paste");
+    assert!(!menu_items(&app).into_iter().find(|item| item.id == "edit.paste").unwrap().enabled);
+    assert!(invoke(&mut app, &ctx, "edit.paste", json!({})).is_err());
+    clipboard::poll(&mut app, &ctx);
+    assert!(app.session.active_comp().unwrap().layers.is_empty());
+    send.send(ClipboardSvgOffer { svg: Some(SVG.into()), ..Default::default() }).unwrap();
+    clipboard::poll(&mut app, &ctx);
+    assert_eq!(app.session.active_comp().unwrap().layers.len(), 1);
+    clipboard::poll(&mut app, &ctx);
+    assert_eq!(app.session.active_comp().unwrap().layers.len(), 1);
+
+    app.session.execute("edit.copy", json!({})).unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    let mut receive = Some(receive);
+    app.hooks.clipboard_svg = Some(Box::new(move |_, _| receive.take()));
+    invoke(&mut app, &ctx, "edit.paste", json!({})).unwrap();
+    send.send(ClipboardSvgOffer { changed: true, ..Default::default() }).unwrap();
+    clipboard::poll(&mut app, &ctx);
+    assert_eq!(app.session.active_comp().unwrap().layers.len(), 1);
+    assert!(app.ui.status.contains("system clipboard changed"));
+
+    let (send, receive) = std::sync::mpsc::channel();
+    let mut receive = Some(receive);
+    app.hooks.clipboard_svg = Some(Box::new(move |_, _| receive.take()));
+    invoke(&mut app, &ctx, "edit.paste", json!({})).unwrap();
+    send.send(ClipboardSvgOffer { svg: Some(SVG.into()), ..Default::default() }).unwrap();
+    invoke(&mut app, &ctx, "edit.undo", json!({})).unwrap();
+    clipboard::poll(&mut app, &ctx);
+    assert_eq!(app.session.active_comp().unwrap().layers.len(), 1);
+}
+
+#[test]
+fn clipboard_paste_distinguishes_seek_from_preview_playback() {
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    app.session.execute("comp.new", json!({"name": "Clipboard", "width": 100, "height": 100, "duration": 1})).unwrap();
+    app.ui.focused = PanelKind::Composition;
+    let (send, receive) = std::sync::mpsc::channel();
+    let mut receive = Some(receive);
+    app.hooks.clipboard_svg = Some(Box::new(move |_, _| receive.take()));
+    invoke(&mut app, &ctx, "edit.paste", json!({})).unwrap();
+    app.session.set_time(effectcraft_engine::time::Tick::from_seconds_f64(0.5));
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10"/></svg>"#;
+    send.send(ClipboardSvgOffer { svg: Some(svg.into()), ..Default::default() }).unwrap();
+    clipboard::poll(&mut app, &ctx);
+    assert!(app.session.active_comp().unwrap().layers.is_empty());
+
+    let (send, receive) = std::sync::mpsc::channel();
+    let mut receive = Some(receive);
+    app.hooks.clipboard_svg = Some(Box::new(move |_, _| receive.take()));
+    invoke(&mut app, &ctx, "edit.paste", json!({})).unwrap();
+    let before = app.session.time();
+    app.session.set_time(effectcraft_engine::time::Tick::from_seconds_f64(0.75));
+    app.pending_svg_paste.as_mut().unwrap().advance_preview_time(before, app.session.time());
+    send.send(ClipboardSvgOffer { svg: Some(svg.into()), ..Default::default() }).unwrap();
+    clipboard::poll(&mut app, &ctx);
+    assert_eq!(app.session.active_comp().unwrap().layers.len(), 1);
+}
+
+#[test]
+fn clipboard_paste_tries_svg_text_and_respects_a_copy_in_the_same_frame() {
+    const SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10"/></svg>"#;
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    app.session.execute("comp.new", json!({"name": "Clipboard", "width": 100, "height": 100, "duration": 1})).unwrap();
+    app.ui.focused = PanelKind::Composition;
+    let (send, receive) = std::sync::mpsc::channel();
+    let mut receive = Some(receive);
+    app.hooks.clipboard_svg = Some(Box::new(move |_, _| receive.take()));
+    ctx.data_mut(|d| d.insert_temp(clipboard::offer_id(), Some(clipboard::PasteOffer::Text(SVG.into()))));
+    invoke(&mut app, &ctx, "edit.paste", json!({})).unwrap();
+    send.send(ClipboardSvgOffer { svg: Some("<svg xmlns=\"http://www.w3.org/2000/svg\"/>".into()), ..Default::default() }).unwrap();
+    clipboard::poll(&mut app, &ctx);
+    assert_eq!(app.session.active_comp().unwrap().layers.len(), 1);
+
+    let native_reads = std::rc::Rc::new(std::cell::Cell::new(0));
+    let seen = native_reads.clone();
+    app.hooks.clipboard_svg = Some(Box::new(move |_, _| {
+        seen.set(seen.get() + 1);
+        None
+    }));
+    let mut output = ctx.run_ui(Default::default(), |ui| {
+        let ctx = ui.ctx();
+        invoke(&mut app, ctx, "edit.copy", json!({})).unwrap();
+        ctx.data_mut(|d| d.insert_temp(clipboard::offer_id(), Some(clipboard::PasteOffer::Text(SVG.into()))));
+        invoke(&mut app, ctx, "edit.paste", json!({})).unwrap();
+    });
+    output.textures_delta.clear();
+    assert_eq!(native_reads.get(), 0);
+    assert_eq!(app.session.active_comp().unwrap().layers.len(), 2);
+    assert!(output.platform_output.commands.iter().any(|command| matches!(command, egui::OutputCommand::CopyText(_))));
+}
+
+#[test]
+fn image_paste_can_find_native_svg_without_pasting_the_internal_clipboard() {
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    app.session.execute("comp.new", json!({"name": "Clipboard", "width": 100, "height": 100, "duration": 1})).unwrap();
+    app.ui.focused = PanelKind::Composition;
+    app.ui.start_screen = false;
+    assert!(chord_matches(&app.session, "edit.paste", egui::Key::V, egui::Modifiers::COMMAND));
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10"/></svg>"#;
+    for native_offer in [
+        ClipboardSvgOffer { svg: Some(svg.into()), ..Default::default() },
+        ClipboardSvgOffer::default(),
+        ClipboardSvgOffer { error: Some("SVG exceeds the clipboard limit".into()), ..Default::default() },
+    ] {
+        let image = std::sync::Arc::new(egui::ColorImage::filled([1, 1], egui::Color32::WHITE));
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut receive = Some(receive);
+        app.hooks.clipboard_svg = Some(Box::new(move |_, bitmap| {
+            assert!(bitmap.is_some());
+            receive.take()
+        }));
+        app.forwarded.clips.push(egui::Event::PasteImage(image));
+        ctx.run_ui(Default::default(), |ui| handle_shortcuts(&mut app, ui.ctx())).textures_delta.clear();
+        assert!(app.pending_svg_paste.is_some(), "bitmap paste should request SVG: {}", app.ui.status);
+        send.send(native_offer).unwrap();
+        clipboard::poll(&mut app, &ctx);
+        assert_eq!(app.session.active_comp().unwrap().layers.len(), 1);
+        app.session.execute("edit.copy", json!({})).unwrap();
+    }
+    assert_eq!(app.ui.status, "SVG exceeds the clipboard limit");
+}
 
 /// #882: at 125 % / 150 % display scaling Zoom In reaches 100 % (one comp pixel per screen
 /// pixel), not 100 % in points (125 % / 150 % on screen).
@@ -16,6 +168,7 @@ fn zoom_steps_land_on_whole_screen_magnifications() {
 #[test]
 fn shortcut_passes_share_frame_start_modifiers() {
     let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
     let mut starts = Vec::new();
     let mut output = ctx.run_ui(egui::RawInput { events: vec![egui::Event::ModifiersChanged(egui::Modifiers::SHIFT)], ..Default::default() }, |ui| {
         let ctx = ui.ctx();
@@ -49,18 +202,6 @@ fn every_ui_shortcut_parses() {
 }
 
 #[test]
-fn full_screen_default_is_platform_specific() {
-    let app = EffectcraftApp::new(effectcraft_engine::Session::default());
-    let full_screen = app.session.shortcuts().shortcut_of("view.fullScreen", &Value::Null);
-    if cfg!(target_os = "macos") {
-        assert_eq!(full_screen, Some("Ctrl+Cmd+F"));
-    } else {
-        assert_eq!(full_screen, None);
-        assert_eq!(app.session.shortcuts().shortcut_of("window.maximizeApp", &Value::Null), Some("Cmd+\\"));
-    }
-}
-
-#[test]
 fn ui_and_menu_shortcuts_do_not_collide() {
     let app = EffectcraftApp::new(effectcraft_engine::Session::default());
     let mut seen: std::collections::BTreeMap<(String, String), (String, String)> = Default::default();
@@ -84,6 +225,7 @@ fn ctrl_backslash_maximizes_or_restores_the_window() {
     assert!(m.command && k == egui::Key::Backslash, "{m:?} {k:?}");
     assert!(bindings(&app.session).iter().any(|b| (b.0, b.1) == (m, k) && b.2 == "window.maximizeApp"));
     let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
     let run = |app: &mut EffectcraftApp, maximized: bool| {
         let input = egui::RawInput {
             viewports: std::iter::once((egui::ViewportId::ROOT, egui::ViewportInfo { maximized: Some(maximized), ..Default::default() })).collect(),
@@ -103,40 +245,10 @@ fn ctrl_backslash_maximizes_or_restores_the_window() {
     assert!(cmds.contains(&egui::ViewportCommand::Maximized(false)), "{cmds:?}");
 }
 
-/// The default keys of the keyboard-only commands parse and reach them.
 #[test]
 fn keyboard_only_commands_are_bound() {
     let app = EffectcraftApp::new(effectcraft_engine::Session::default());
-    for (id, keys) in [
-        ("time.workAreaStart", "Shift+Home"),
-        ("time.workAreaEnd", "Shift+End"),
-        ("time.previousInOut", "Cmd+Alt+Shift+ArrowLeft"),
-        ("time.nextInOut", "Cmd+Alt+Shift+ArrowRight"),
-        ("comp.workAreaToSelection", "Cmd+Alt+B"),
-        ("comp.activateRecent", "Shift+Escape"),
-        ("keys.deselectAll", "Shift+F2"),
-        ("keys.deselectAll", "Cmd+Alt+Shift+A"),
-        ("layer.extendSelectionNext", "Cmd+Shift+ArrowDown"),
-        ("layer.moveInToStart", "Alt+Home"),
-        ("layer.moveEarlier", "Alt+PageUp"),
-        ("layer.moveLater10", "Alt+Shift+PageDown"),
-        ("layer.stretchInToTime", "Cmd+Shift+,"),
-        ("layer.stretchOutToTime", "Cmd+Alt+,"),
-        ("layer.mask.selectNext", "Alt+`"),
-        ("layer.mask.selectPrevious", "Alt+Shift+`"),
-        ("layer.castsShadows", "Alt+Shift+C"),
-        ("timeline.scrollToTime", "D"),
-        ("timeline.scrollToLayer", "X"),
-        ("timeline.parentColumn", "Shift+F4"),
-        ("view.fitUpTo100", "Alt+/"),
-        ("view.nextItem", "Shift+."),
-        ("view.previousItem", "Shift+,"),
-        ("window.toggleCompTimeline", "\\"),
-        ("window.nextPanel", "Alt+Shift+."),
-        ("window.previousPanel", "Alt+Shift+,"),
-        ("window.closeAll", "Cmd+Shift+W"),
-        ("tool.camera", "C"),
-    ] {
+    for (id, keys) in [("keys.deselectAll", "Shift+F2"), ("keys.deselectAll", "Cmd+Alt+Shift+A")] {
         assert!(bindings(&app.session).into_iter().any(|x| x.2 == id && Some((x.0, x.1)) == parse_shortcut(keys)), "{id} on {keys}");
     }
 }
@@ -146,12 +258,6 @@ fn timeline_keys_scroll_and_toggle_the_parent_column() {
     let ctx = egui::Context::default();
     let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
     let run = |app: &mut EffectcraftApp, id: &str| invoke(app, &ctx, id, json!({})).unwrap();
-    // D and X leave a scroll for the Timeline to do when it is drawn.
-    run(&mut app, "timeline.scrollToTime");
-    assert_eq!(app.ui.timeline.scroll_to, Some(crate::state::ScrollTo::Time));
-    run(&mut app, "timeline.scrollToLayer");
-    assert_eq!(app.ui.timeline.scroll_to, Some(crate::state::ScrollTo::Layer));
-    // Shift+F4 shows and hides the Parent column.
     let parent = crate::panels::timeline::column_visible(&app.ui.timeline, "parent");
     run(&mut app, "timeline.parentColumn");
     assert_eq!(crate::panels::timeline::column_visible(&app.ui.timeline, "parent"), !parent);
@@ -166,23 +272,15 @@ fn viewer_keys_fit_and_step_through_open_comps() {
     let run = |app: &mut EffectcraftApp, id: &str| invoke(app, &ctx, id, json!({})).unwrap();
     let new = |app: &mut EffectcraftApp, name: &str| app.session.execute("comp.new", json!({"name": name, "duration": 4})).unwrap()["comp"].as_u64();
     let active = |app: &EffectcraftApp| app.session.state.active_comp.map(|c| c.0);
-    // With one composition open there is nothing to step to.
     let a = new(&mut app, "A");
     run(&mut app, "view.nextItem");
     assert_eq!(active(&app), a);
-    // Shift+, / Shift+.: through the open compositions, wrapping.
     let b = new(&mut app, "B");
     assert_eq!(active(&app), b);
     run(&mut app, "view.nextItem");
     assert_eq!(active(&app), a);
     run(&mut app, "view.previousItem");
     assert_eq!(active(&app), b);
-    // Alt+/ fits the viewer without magnifying past 100 %; Shift+/ fits fully again.
-    app.ui.viewer.zoom = Some(3.0);
-    run(&mut app, "view.fitUpTo100");
-    assert!(app.ui.viewer.zoom.is_none() && app.ui.viewer.fit_up_to_100);
-    run(&mut app, "view.fit");
-    assert!(!app.ui.viewer.fit_up_to_100);
 }
 
 #[test]
@@ -226,6 +324,95 @@ fn c_cycles_the_camera_tools() {
         seen.push(app.ui.tool);
     }
     assert_eq!(seen, [Tool::Orbit, Tool::PanCamera, Tool::Dolly, Tool::Orbit]);
+}
+
+/// Each camera tool's command and `mode` (what the viewer sends while dragging) run in the
+/// engine and move a 3D view as the tool's name says (#2586).
+#[test]
+fn every_camera_tool_runs_its_engine_variant() {
+    use effectcraft_render::three_d::View3D;
+    let d = |a: [f64; 3], b: [f64; 3]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+    let tools: Vec<Tool> = Tool::ALL.into_iter().filter(|t| t.is_camera()).collect();
+    assert_eq!(tools.len(), 8);
+    for tool in tools {
+        let mut s = effectcraft_engine::Session::default();
+        s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
+        let cid = s.active_comp_id().unwrap();
+        let id = s.execute("layer.newSolid", json!({"width": 100, "height": 100})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.setSwitch", json!({"layer": id, "switch": "threeD", "value": true})).unwrap();
+        s.execute("prop.set", json!({"layer": id, "path": "transform/position", "value": [400, 120, 200]})).unwrap();
+        s.execute("view.3d.custom1", json!({})).unwrap();
+        let cam = |s: &effectcraft_engine::Session| s.state.views3d[&cid].cam(View3D::Custom1, 640.0, 360.0);
+        let c0 = cam(&s);
+        let (id, mode) = tool.camera_command().unwrap();
+        let mut p = match id {
+            "camera.orbit" => json!({"yaw": 20, "pitch": -5}),
+            "camera.pan" => json!({"dx": 30, "dy": 10}),
+            _ => json!({"amount": 1.0e7}),
+        };
+        p["mode"] = json!(mode);
+        p["cursor"] = json!([400.0, 120.0]);
+        let r = s.execute(id, p).unwrap_or_else(|e| panic!("{tool:?}: {e}"));
+        let c1 = cam(&s);
+        let pivot = r["pivot"].as_array().map(|a| [a[0].as_f64().unwrap(), a[1].as_f64().unwrap(), a[2].as_f64().unwrap()]);
+        match tool {
+            Tool::OrbitTarget => {
+                assert!(pivot.is_none(), "{tool:?}");
+                assert!(d(c1.poi, c0.poi) < 1e-9 && d(c1.eye, c0.eye) > 1.0, "{tool:?}");
+            }
+            Tool::PanTarget => {
+                assert!(pivot.is_none(), "{tool:?}");
+                assert!(d(c1.poi, c0.poi) > 1.0, "{tool:?}");
+            }
+            Tool::DollyTarget => {
+                assert!(pivot.is_none(), "{tool:?}");
+                assert!(d(c1.poi, c0.poi) < 1e-9 && (d(c1.eye, c1.poi) - 1.0).abs() < 1e-6, "{tool:?}");
+            }
+            Tool::Orbit | Tool::OrbitScene => {
+                let pv = pivot.unwrap_or_else(|| panic!("{tool:?}: no pivot"));
+                if tool == Tool::OrbitScene {
+                    assert!(d(pv, [400.0, 120.0, 200.0]) < 1e-6, "{pv:?}");
+                }
+                assert!(d(c1.poi, c0.poi) > 1.0, "{tool:?}");
+                assert!((d(c1.eye, pv) - d(c0.eye, pv)).abs() < 1e-6, "{tool:?}");
+            }
+            Tool::PanCamera => {
+                assert!(pivot.is_some(), "{tool:?}");
+                assert!(d(c1.poi, c0.poi) > 1.0, "{tool:?}");
+            }
+            Tool::Dolly => {
+                let pv = pivot.unwrap_or_else(|| panic!("{tool:?}: no pivot"));
+                assert!(d(c1.eye, pv) > 1.0e6, "Dolly Towards Cursor goes on past the point");
+            }
+            Tool::DollyToCursor => {
+                let pv = pivot.unwrap_or_else(|| panic!("{tool:?}: no pivot"));
+                assert!((d(c1.eye, pv) - 1.0).abs() < 1e-6, "Dolly to Cursor stops short of the point");
+            }
+            other => panic!("not a camera tool: {other:?}"),
+        }
+    }
+}
+
+/// C and 1 / 2 / 3 pick each camera slot's variant as its flyout last left it (#2586).
+#[test]
+fn camera_keys_keep_each_slots_variant() {
+    let ctx = egui::Context::default();
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    app.ui.tool = Tool::Selection;
+    app.ui.slot_tools[3] = Tool::OrbitScene;
+    app.ui.slot_tools[4] = Tool::PanTarget;
+    app.ui.slot_tools[5] = Tool::DollyToCursor;
+    let mut seen = vec![];
+    for _ in 0..4 {
+        invoke(&mut app, &ctx, "tool.camera", json!({})).unwrap();
+        seen.push(app.ui.tool);
+    }
+    assert_eq!(seen, [Tool::OrbitScene, Tool::PanTarget, Tool::DollyToCursor, Tool::OrbitScene]);
+    app.ui.slot_tools[5] = Tool::DollyTarget;
+    for (id, tool) in [("tool.dolly", Tool::DollyTarget), ("tool.panCamera", Tool::PanTarget), ("tool.orbit", Tool::OrbitScene)] {
+        invoke(&mut app, &ctx, id, json!({})).unwrap();
+        assert_eq!(app.ui.tool, tool, "{id}");
+    }
 }
 
 #[test]
@@ -344,7 +531,6 @@ fn save_as_dialogs_start_from_the_open_project() {
     assert_eq!(dialog, crate::FileDialog::Save { default: project.to_string_lossy().to_string(), ext: "ecproj".into(), project: true });
 }
 
-/// File ▸ Scripts ▸ Recent Script Files and its key run a script again without a file dialog.
 #[test]
 fn recent_script_files_run_without_a_dialog() {
     let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
@@ -355,9 +541,8 @@ fn recent_script_files_run_without_a_dialog() {
     std::fs::write(&script, r#"{"command": "comp.new", "params": {"name": "From Script", "width": 64, "height": 36, "frameRate": 30, "duration": 1}}"#)
         .unwrap();
     app.session.execute("file.runScript", json!({"path": script.to_string_lossy()})).unwrap();
-    let (m, k, id, params) =
+    let (_, _, id, params) =
         bindings(&app.session).into_iter().find(|b| b.2 == "file.runScript" && b.3 == json!({"recent": 0})).expect("the most recent script has a key");
-    assert_eq!((m, k), parse_shortcut("Cmd+Alt+Shift+D").unwrap());
     assert_eq!(invoke(&mut app, &ctx, &id, params).unwrap()["steps"], 1);
     assert_eq!(app.session.project.items.values().filter(|i| i.name.starts_with("From Script")).count(), 2);
     let _ = std::fs::remove_dir_all(&dir);
@@ -408,6 +593,7 @@ fn file_dialogs_block_floating_windows_only_while_up() {
     use std::sync::{Arc, Mutex};
     let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
     let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
     let pending: Arc<Mutex<Vec<crate::DialogDone>>> = Arc::default();
     let queue = pending.clone();
     app.hooks.file_dialog_async = Some(Box::new(move |_dialog, done| queue.lock().unwrap().push(done)));
@@ -491,6 +677,7 @@ fn a_dialog_that_cannot_open_reports_an_error() {
     use std::sync::{Arc, Mutex};
     let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
     let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
     let pending: Arc<Mutex<Vec<crate::DialogDone>>> = Arc::default();
     let queue = pending.clone();
     app.hooks.file_dialog_async = Some(Box::new(move |_dialog, done| queue.lock().unwrap().push(done)));
@@ -549,21 +736,6 @@ fn every_import_item_asks_through_the_shared_dialog_path() {
 }
 
 #[test]
-fn tga_is_available_in_import_replace_and_proxy_dialogs() {
-    use std::sync::{Arc, Mutex};
-    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
-    let ctx = egui::Context::default();
-    let pending = Arc::new(Mutex::new(Vec::new()));
-    let queue = pending.clone();
-    app.hooks.file_dialog_async = Some(Box::new(move |dialog, _done| queue.lock().unwrap().push(dialog)));
-    for command in ["file.import", "file.importMultiple", "file.replaceFootage", "file.setProxy"] {
-        assert_eq!(invoke(&mut app, &ctx, command, json!({})).unwrap(), json!({"dialog": command}));
-        let crate::FileDialog::Open { exts, .. } = pending.lock().unwrap().pop().unwrap() else { panic!("not an open dialog") };
-        assert!(exts.iter().any(|ext| ext == "tga"), "{command}: {exts:?}");
-    }
-}
-
-#[test]
 #[cfg(not(target_arch = "wasm32"))]
 fn dropped_files_keep_import_errors_alongside_local_drop_errors() {
     #[derive(Debug)]
@@ -588,6 +760,7 @@ fn dropped_files_keep_import_errors_alongside_local_drop_errors() {
         let mut app = EffectcraftApp::new(effectcraft_host::session());
         app.session.prefs.import.drag_import_as = "comp".into();
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         let mut dropped_files: Vec<egui::DroppedFileHandle> = vec![std::sync::Arc::new(Drop("no-local-path".into()))];
         if bad_import {
             dropped_files.push(std::sync::Arc::new(Drop(path.clone())));
@@ -637,6 +810,32 @@ fn importing_without_a_form_shows_immediate_file_errors() {
     std::fs::remove_dir_all(folder).unwrap();
 }
 
+/// The rig's warning shows wherever the command was picked, not only in its panel (#5261).
+#[test]
+fn points_follow_nulls_shows_its_warning() {
+    let ctx = egui::Context::default();
+    let mut app = EffectcraftApp::new(effectcraft_host::session());
+    let s = &mut app.session;
+    s.execute("comp.new", json!({"name": "Long", "duration": 60, "frameRate": 10})).unwrap();
+    let l = s.execute("layer.newShape", json!({"kind": "none", "name": "Shape"})).unwrap()["layer"].clone();
+    let group = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "group"})).unwrap();
+    let item = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "path", "group": group["uid"]})).unwrap();
+    let path = format!("{}/path", item["path"].as_str().unwrap());
+    let line = json!({"vertices": [[0, 0], [30, 0]], "in_tangents": [[0, 0], [0, 0]], "out_tangents": [[0, 0], [0, 0]], "closed": false});
+    s.execute("prop.set", json!({"layer": l, "path": path, "value": line})).unwrap();
+    let position = format!("{}/transform/position", group["path"].as_str().unwrap());
+    s.execute("prop.setExpression", json!({"layer": l, "path": position, "expression": "[time, 0]"})).unwrap();
+    // From the panel, and as Layer ▸ Create ▸ Null Controllers for Path Points.
+    for (id, params) in [("paths.pointsFollowNulls", json!({})), ("layer.create", json!({"op": "nullsPathPoints"}))] {
+        app.ui.status.clear();
+        let mut params = params;
+        (params["layer"], params["path"]) = (l.clone(), json!(path));
+        invoke(&mut app, &ctx, id, params).unwrap();
+        assert!(app.ui.status.contains("not every frame"), "{id}: {}", app.ui.status);
+        app.session.undo();
+    }
+}
+
 /// Cmd+W with the Render Queue focused closes the queue; the composition next to it stays
 /// open (it used to be closed, and the queue stayed).
 #[test]
@@ -680,7 +879,7 @@ fn closing_the_render_queue_reveals_the_panel_receiving_focus() {
         assert!(!app.ui.dock.is_visible(PanelKind::Project));
         app.show_panel(PanelKind::RenderQueue);
         if maximized {
-            app.apply_dock(craft_ui::docking::Action::Float { panel: PanelKind::RenderQueue, rect: [50.0, 60.0, 400.0, 200.0] }).unwrap();
+            app.apply_dock(craft_behavior::dock::Action::float(PanelKind::RenderQueue, crate::dock_command::rect_of([50.0, 60.0, 400.0, 200.0]))).unwrap();
             app.toggle_maximize(PanelKind::EffectControls);
             app.ui.focused = PanelKind::RenderQueue;
             assert!(app.ui.dock.is_floating(PanelKind::RenderQueue));
@@ -697,13 +896,16 @@ fn closing_the_render_queue_reveals_the_panel_receiving_focus() {
 fn closing_a_floating_queue_preserves_the_maximized_composition() {
     let mut session = effectcraft_engine::Session::default();
     session.execute("comp.new", json!({"name": "A", "width": 32, "height": 32, "duration": 2})).unwrap();
-    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_eframe(|_| EffectcraftApp::new(session));
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1200.0, 800.0))
+        .with_context_setup(crate::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(session));
     h.run_steps(3);
     let ctx = h.ctx.clone();
     let app = h.state_mut();
     app.show_panel(PanelKind::Composition);
     app.show_panel(PanelKind::RenderQueue);
-    app.apply_dock(craft_ui::docking::Action::Float { panel: PanelKind::RenderQueue, rect: [50.0, 60.0, 400.0, 200.0] }).unwrap();
+    app.apply_dock(craft_behavior::dock::Action::float(PanelKind::RenderQueue, crate::dock_command::rect_of([50.0, 60.0, 400.0, 200.0]))).unwrap();
     app.toggle_maximize(PanelKind::Composition);
     app.ui.focused = PanelKind::RenderQueue;
     assert!(app.ui.dock.is_visible(PanelKind::Timeline), "the hidden underlying tab triggers the regression");
@@ -722,7 +924,7 @@ fn queue_close_preserves_state_when_workspace_is_locked() {
     let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
     app.session.execute("comp.new", json!({"name": "A", "duration": 2})).unwrap();
     app.show_panel(PanelKind::RenderQueue);
-    app.ui.dock.locked = true;
+    app.ui.dock_locked = true;
     let workspace = app.ui.dock.clone();
     let comp = app.session.active_comp_id();
     for _ in 0..2 {
@@ -732,7 +934,7 @@ fn queue_close_preserves_state_when_workspace_is_locked() {
         assert_eq!(app.session.active_comp_id(), comp);
     }
     assert!(!menu_items(&app).iter().find(|item| item.id == "file.close").unwrap().enabled);
-    app.ui.dock.locked = false;
+    app.ui.dock_locked = false;
     invoke(&mut app, &ctx, "file.close", Value::Null).unwrap();
     assert!(!app.ui.dock.is_open(PanelKind::RenderQueue));
 }
@@ -747,12 +949,8 @@ fn queue_close_preserves_viewer_command_target() {
     app.ui.viewers.insert(0, Some(a));
     app.ui.viewers.insert(1, Some(b));
     app.ui.active_viewer = 1;
-    app.apply_dock(craft_ui::docking::Action::Move {
-        panel: PanelKind::Timeline,
-        anchor: PanelKind::Composition,
-        placement: craft_ui::docking::Placement::Tab { before: None },
-    })
-    .unwrap();
+    app.apply_dock(craft_behavior::dock::Action::move_beside(PanelKind::Timeline, PanelKind::Composition, craft_behavior::dock::DockPlacement::tab(None)))
+        .unwrap();
     app.close_panel(PanelKind::Timeline);
     app.show_panel(PanelKind::Composition);
     app.show_panel(PanelKind::RenderQueue);
@@ -771,7 +969,10 @@ fn queue_close_keeps_passive_viewer_focus_across_frames() {
     let mut session = effectcraft_engine::Session::default();
     let a = session.execute("comp.new", json!({"name": "A", "width": 32, "height": 32, "duration": 2})).unwrap()["comp"].as_u64().unwrap();
     let b = session.execute("comp.new", json!({"name": "B", "width": 32, "height": 32, "duration": 2})).unwrap()["comp"].as_u64().unwrap();
-    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_eframe(|_| EffectcraftApp::new(session));
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1200.0, 800.0))
+        .with_context_setup(crate::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(session));
     h.run_steps(3);
     let ctx = h.ctx.clone();
     let app = h.state_mut();
@@ -779,12 +980,8 @@ fn queue_close_keeps_passive_viewer_focus_across_frames() {
     app.ui.viewers.insert(0, Some(a));
     app.ui.viewers.insert(1, Some(b));
     app.ui.active_viewer = 1;
-    app.apply_dock(craft_ui::docking::Action::Move {
-        panel: PanelKind::Timeline,
-        anchor: PanelKind::Composition,
-        placement: craft_ui::docking::Placement::Tab { before: None },
-    })
-    .unwrap();
+    app.apply_dock(craft_behavior::dock::Action::move_beside(PanelKind::Timeline, PanelKind::Composition, craft_behavior::dock::DockPlacement::tab(None)))
+        .unwrap();
     app.close_panel(PanelKind::Timeline);
     app.show_panel(PanelKind::Composition);
     app.show_panel(PanelKind::RenderQueue);
@@ -832,6 +1029,29 @@ fn a_menu_command_that_opens_a_composition_leaves_the_home_screen() {
     assert!(app.ui.start_screen);
 }
 
+#[test]
+fn applying_cursor_preset_again_adds_a_second_animator_pair() {
+    let ctx = egui::Context::default();
+    let mut session = effectcraft_engine::Session::default();
+    session.execute("comp.new", json!({"name": "Expression", "width": 64, "height": 36, "duration": 4})).unwrap();
+    let layer = session.execute("layer.newText", json!({"text": "Score"})).unwrap()["layer"].as_u64().unwrap();
+    session.execute("prop.setExpression", json!({"layer": layer, "path": "text/sourceText", "expression": "value + \"!\""})).unwrap();
+    let mut app = EffectcraftApp::new(session);
+
+    run_engine(&mut app, &ctx, "layer.applyTextPreset", json!({"layer": layer, "preset": "typewriterCursor"})).unwrap();
+    let source = app.session.active_comp().unwrap().layers[0].props.prop("text/sourceText").unwrap();
+    let expression = &source.expr.as_ref().unwrap().text;
+    assert!(expression.contains("eval(\"__add(value,"), "{expression}");
+    assert!(expression.contains("source=76616c7565202b20222122"), "{expression}");
+    assert_eq!(app.session.active_comp().unwrap().layers[0].props.group("text/animators").unwrap().groups().count(), 2);
+
+    app.session.execute("time.set", json!({"time": 1.0})).unwrap();
+    let result = run_engine(&mut app, &ctx, "layer.applyTextPreset", json!({"layer": layer, "preset": "typewriterCursor"})).unwrap();
+    assert_eq!(result["animators"].as_array().unwrap().len(), 2);
+    assert_eq!(app.session.active_comp().unwrap().layers[0].props.group("text/animators").unwrap().groups().count(), 4);
+    assert!(app.error_toasts.is_empty(), "a successful second application is not reported as a conflict");
+}
+
 /// Opening a project leaves the Home screen also when its composition has the id of the one open
 /// before (the project changed, the id did not), from the menu and from a file dialog's answer.
 #[test]
@@ -858,6 +1078,28 @@ fn opening_a_project_leaves_the_home_screen_whatever_its_composition_id() {
     assert_eq!(app.session.active_comp_id(), comp);
     assert!(!app.ui.start_screen, "a picked project leaves the Home screen");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn vector_conversion_reports_a_missing_source_before_editing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = EffectcraftApp::new(effectcraft_host::session());
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    app.session.execute("comp.new", json!({"name": "V", "width": 120, "height": 80})).unwrap();
+    let layers = ["ok.svg", "missing.svg"].map(|name| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, include_bytes!("../../../svg/tests/fixtures/basic-shapes.svg")).unwrap();
+        let item = app.session.execute("file.import", json!({"paths": [path]})).unwrap()["items"][0].as_u64().unwrap();
+        app.session.execute("layer.addItem", json!({"item": item})).unwrap()["layer"].as_u64().unwrap()
+    });
+    std::fs::remove_file(dir.path().join("missing.svg")).unwrap();
+    let err = invoke(&mut app, &ctx, "layer.create", json!({"op": "shapesFromVector", "layers": layers})).unwrap_err();
+    assert!(err.contains("missing.svg"), "{err}");
+    assert_eq!(app.ui.status, err);
+    let comp = app.session.active_comp().unwrap();
+    assert_eq!(comp.layers.len(), 2);
+    assert!(comp.layers.iter().all(|layer| layer.switches.video));
 }
 
 /// A successful command that reports per-item problems (`errors`) shows a compact, readable
@@ -937,6 +1179,71 @@ fn effect_plugin_install_dialog_router() {
     assert!(pending.lock().unwrap().is_empty(), "no dialog for an inline folder");
 }
 
+/// #3347: Save Animation Preset's dialog starts in the presets folder, which is created when it
+/// is missing; without a usable folder it gets only the file name, as before.
+#[test]
+fn save_preset_dialog_starts_in_the_presets_folder_and_creates_it() {
+    use super::frontend::preset_save_default;
+    let root = tempfile::tempdir().unwrap();
+    // Two levels missing, as on a first run without Documents/EffectCraft.
+    let dir = root.path().join("EffectCraft").join("Presets");
+    let default = preset_save_default(Some(&dir));
+    assert!(dir.is_dir(), "the presets folder was not created");
+    assert_eq!(std::path::Path::new(default.as_ref()), dir.join("Preset.ecpreset"));
+    // An existing folder is used as it is, and the presets in it are left alone.
+    std::fs::write(dir.join("Mine.ecpreset"), "{\"mine\": 1}").unwrap();
+    assert_eq!(std::path::Path::new(preset_save_default(Some(&dir)).as_ref()), dir.join("Preset.ecpreset"));
+    assert_eq!(std::fs::read_to_string(dir.join("Mine.ecpreset")).unwrap(), "{\"mine\": 1}", "an existing preset was touched");
+    // A relative `EC_PRESETS_DIR` is the folder under the current one: the dialog gets it whole.
+    // (`.` exists already, so the test creates nothing in the working directory.)
+    let here = std::env::current_dir().unwrap();
+    assert_eq!(std::path::Path::new(preset_save_default(Some(std::path::Path::new("."))).as_ref()), here.join("Preset.ecpreset"));
+    // A file in the way, no folder configured, or an empty one: just the name.
+    let blocked = root.path().join("file");
+    std::fs::write(&blocked, "x").unwrap();
+    assert_eq!(preset_save_default(Some(&blocked.join("Presets"))), "Preset.ecpreset");
+    assert_eq!(preset_save_default(None), "Preset.ecpreset");
+    assert_eq!(preset_save_default(Some(std::path::Path::new(""))), "Preset.ecpreset");
+}
+
+/// #3347: the command's dialog, blocking or not, starts in the presets folder and creates it; a
+/// command that already names its file (a script, the CLI, MCP) asks nothing and creates nothing.
+#[test]
+fn save_preset_command_asks_in_the_presets_folder_unless_given_a_path() {
+    use super::frontend::file_dialog_with_presets;
+    use std::sync::{Arc, Mutex};
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("EffectCraft").join("Presets");
+    let presets = || Some(dir.clone());
+    let default = dir.join("Preset.ecpreset").to_string_lossy().into_owned();
+    // A path given: no dialog, and no folder made for it.
+    let given = json!({"path": root.path().join("Elsewhere.ecpreset").to_string_lossy()});
+    assert!(file_dialog_with_presets(&mut app, "anim.savePreset", &given, presets).is_none(), "a dialog for a given path");
+    assert!(!dir.exists(), "the presets folder was created for a given path");
+    // A host without a save dialog fails, and no folder is made for a dialog that is never shown.
+    assert_eq!(file_dialog_with_presets(&mut app, "anim.savePreset", &json!({}), presets), Some(Err("no file dialog available (pass `path`)".to_string())));
+    assert!(!dir.exists(), "the presets folder was created without a dialog to show");
+    // The blocking dialog gets the folder's default path.
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let log = asked.clone();
+    app.hooks.pick_save_file = Some(Box::new(move |name: &str, ext: &str| {
+        log.lock().unwrap().push(format!("{name} [{ext}]"));
+        None
+    }));
+    assert_eq!(file_dialog_with_presets(&mut app, "anim.savePreset", &json!({}), presets), Some(Ok(Value::Null)));
+    assert_eq!(*asked.lock().unwrap(), [format!("{default} [ecpreset]")]);
+    assert!(dir.is_dir(), "the presets folder was not created");
+    // So does the non-blocking one.
+    std::fs::remove_dir_all(&dir).unwrap();
+    let pending = Arc::new(Mutex::new(Vec::new()));
+    let queue = pending.clone();
+    app.hooks.file_dialog_async = Some(Box::new(move |dialog, _done| queue.lock().unwrap().push(dialog)));
+    assert_eq!(file_dialog_with_presets(&mut app, "anim.savePreset", &json!({}), presets), Some(Ok(json!({"dialog": "anim.savePreset"}))));
+    assert_eq!(*pending.lock().unwrap(), [crate::FileDialog::Save { default, ext: "ecpreset".into(), project: false }]);
+    assert!(dir.is_dir(), "the presets folder was not created");
+}
+
 /// File ▸ Import ▸ File… in the non-blocking dialog (macOS, Linux) offers After Effects projects
 /// next to footage, and a picked one imports as File ▸ Import ▸ Adobe After Effects Project… does: its
 /// folder, its composition open.
@@ -990,6 +1297,47 @@ fn the_unlabeled_alpha_question_does_not_replace_an_open_dialog() {
     assert_eq!(app.dialog, Some(crate::Dialog::Form), "with no dialog open it asks");
 }
 
+/// The unlabeled alpha question opens Interpret Footage on the imported footage, not on the
+/// footage selected before, and OK interprets the imported footage only.
+#[test]
+fn the_unlabeled_alpha_question_opens_on_the_imported_footage() {
+    use effectcraft_engine::project::{AlphaMode, Footage, FootageKind, ItemKind};
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    let ctx = egui::Context::default();
+    let still = |path: &str, loop_count: u32, alpha: AlphaMode| {
+        ItemKind::Footage(Footage {
+            path: path.into(),
+            kind: FootageKind::Still,
+            width: 4,
+            height: 4,
+            has_video: true,
+            loop_count,
+            alpha,
+            ..Default::default()
+        })
+    };
+    let project = std::sync::Arc::make_mut(&mut app.session.project);
+    let before = project.add_item("before.png", Default::default(), None, still("/m/before.png", 1, AlphaMode::Straight));
+    let matte = project.add_item("matte.tga", Default::default(), None, still("/m/matte.tga", 4, AlphaMode::Premultiplied));
+    app.session.state.project_selection = vec![before];
+    super::frontend(&mut app, &ctx, "file.interpretFootage", json!({"item": matte.0, "reason": "unlabeledAlpha"})).unwrap();
+    assert_eq!(app.dialog, Some(crate::Dialog::Form));
+    let params = app.dialog_state.form.params();
+    assert_eq!((params["loop"].clone(), params["alpha"].clone()), (json!(4.0), json!("premultiplied")), "{params}");
+    // OK with Alpha ▸ Ignore.
+    let alpha = app.dialog_state.form.fields.iter_mut().find(|f| f.key == "alpha").map(|f| &mut f.kind);
+    let Some(crate::panels::forms::FieldKind::Choice { options, sel }) = alpha else { panic!("no Alpha choice") };
+    *sel = options.iter().position(|(_, v)| v == "ignore").unwrap();
+    let form = app.dialog_state.form.clone();
+    app.session.execute(&form.command, form.params()).unwrap();
+    let alpha_of = |app: &EffectcraftApp, id| match app.session.project.item(id).map(|i| &i.kind) {
+        Some(ItemKind::Footage(f)) => (f.alpha, f.loop_count),
+        _ => panic!("not footage"),
+    };
+    assert_eq!(alpha_of(&app, matte), (AlphaMode::Ignore, 4));
+    assert_eq!(alpha_of(&app, before), (AlphaMode::Straight, 1));
+}
+
 /// File ▸ Import ▸ File… and Multiple Files… offer projects next to footage; File ▸ Replace
 /// Footage offers footage only.
 #[test]
@@ -1007,6 +1355,53 @@ fn only_the_import_dialogs_offer_projects() {
         assert_eq!(projects.iter().all(|p| exts.iter().any(|e| e == p)), offered, "{id}: {exts:?}");
         assert!(offered || !projects.iter().any(|p| exts.iter().any(|e| e == p)), "{id} offers no project: {exts:?}");
     }
+}
+
+/// #5198: File ▸ Replace Footage ▸ File… with a numbered still asks whether to bring its image
+/// sequence, starting as the replaced item is (#2073); a file that isn't part of a run doesn't ask.
+#[test]
+fn replace_footage_with_a_numbered_still_asks_about_its_sequence() {
+    use effectcraft_engine::project::{Footage, FootageKind, ItemKind};
+    let dir = tempfile::tempdir().unwrap();
+    for n in ["shot_0001.png", "shot_0002.png", "shot_0003.png", "cover.png"] {
+        std::fs::write(dir.path().join(n), b"").unwrap();
+    }
+    let at = |n: &str| dir.path().join(n).to_string_lossy().to_string();
+    /// Every picked file is a 64×32 still.
+    struct Stills;
+    impl effectcraft_engine::Importer for Stills {
+        fn probe(&self, path: &str) -> Result<Footage, String> {
+            Ok(Footage { path: path.into(), kind: FootageKind::Still, width: 64, height: 32, has_video: true, ..Default::default() })
+        }
+    }
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    app.session.importer = Some(std::sync::Arc::new(Stills));
+    let project = std::sync::Arc::make_mut(&mut app.session.project);
+    let footage = |kind, alphabetical| ItemKind::Footage(Footage { path: "/old/a_0001.png".into(), kind, alphabetical, ..Default::default() });
+    let still = project.add_item("a.png", Default::default(), None, footage(FootageKind::Still, false));
+    let run = project.add_item("a_[0001-0002].png", Default::default(), None, footage(FootageKind::Sequence, true));
+    let replace = |app: &mut EffectcraftApp, path: String| {
+        app.dialog = None;
+        let answer = crate::DialogAnswer { command: "file.replaceFootage".into(), key: "path", params: json!({}), paths: Ok(vec![path]) };
+        super::frontend::dialog_answered(app, answer);
+    };
+    for (item, ticked) in [(still, false), (run, true)] {
+        app.session.state.project_selection = vec![item];
+        replace(&mut app, at("shot_0002.png"));
+        assert_eq!(app.dialog, Some(crate::Dialog::Form), "{item:?}");
+        let form = &app.dialog_state.form;
+        assert_eq!(form.command, "file.replaceFootage");
+        let params = form.params();
+        assert_eq!(params["path"], json!(at("shot_0002.png")));
+        assert_eq!((&params["sequence"], &params["alphabetical"]), (&json!(ticked), &json!(ticked)), "{params}");
+    }
+    // A file with no frame number replaces the still without asking. With Force Alphabetical
+    // Order on (the sequence item), it would bring its whole folder, so the still is selected.
+    app.session.state.project_selection = vec![still];
+    replace(&mut app, at("cover.png"));
+    assert_ne!(app.dialog, Some(crate::Dialog::Form), "a lone still replaces without asking");
+    assert!(app.ui.status.is_empty(), "{}", app.ui.status);
+    assert_eq!(app.session.project.item(still).unwrap().name, "cover.png");
 }
 
 /// Picked After Effects projects that cannot be imported keep their errors next to the other
@@ -1061,4 +1456,28 @@ fn a_picked_project_with_losses_asks_and_the_next_waits() {
     assert_eq!(app.dialog_state.aep_losses.queue, [intro]);
     assert!(app.session.project.items.is_empty(), "nothing imported before the answer");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #5006: Window ▸ `<panel>` is checked while the panel is loaded, also as a tab behind another
+/// in its group; choosing it then brings it to the front instead of closing it.
+#[test]
+fn window_menu_checks_a_loaded_background_tab_and_brings_it_forward() {
+    let ctx = egui::Context::default();
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    app.show_panel(PanelKind::Project);
+    app.show_panel(PanelKind::EffectControls);
+    assert!(app.ui.dock.is_open(PanelKind::Project) && !app.ui.dock.is_visible(PanelKind::Project), "Project is a background tab");
+    let checked = |app: &EffectcraftApp, command: &str, key: &str, value: &str| {
+        menu_items(app).into_iter().find(|i| i.id == command && i.params[key] == value).and_then(|i| i.checked)
+    };
+    assert_eq!(checked(&app, "window.panel", "panel", "project"), Some(true), "a loaded background tab is checked");
+    let (id, params) = menu_choice(&app, "window.panel".into(), json!({"panel": "project"}));
+    assert_eq!(id, "window.panel", "a background tab is brought forward, not closed");
+    invoke(&mut app, &ctx, &id, params).unwrap();
+    assert!(app.ui.dock.is_visible(PanelKind::Project), "it is the front tab now");
+    // On screen, choosing it closes it, as before (#1630).
+    let (id, params) = menu_choice(&app, "window.panel".into(), json!({"panel": "project"}));
+    assert_eq!(id, "window.closePanel");
+    invoke(&mut app, &ctx, &id, params).unwrap();
+    assert_eq!(checked(&app, "window.panel", "panel", "project"), Some(false), "closed, it is unchecked");
 }

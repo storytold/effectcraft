@@ -1,18 +1,20 @@
 //! Properties, keyframes and expressions (Animation menu + timeline/Effect Controls gestures).
 
 use effectcraft_keyframe::{Ease, Interp, Keyframe, easy_ease, key_at, set_key};
-use effectcraft_project::{GroupKind, ItemId, Layer, LayerId, Property, Uid};
+use effectcraft_project::{GroupKind, ItemId, Layer, LayerId, MaskMode, Node, Property, Uid};
 use effectcraft_time::{FrameRate, Tick};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, b_p, bad, comp_id, f_p, has_comp, has_keys, has_layers, layer_mut, layer_p, layers_p, merge_p, selected_leaf_props, str_p};
+use super::{
+    CommandSpec, b_p, bad, comp_id, f_p, has_comp, has_keys, has_layers, layer_mut, layer_p, layers_p, merge_p, selected_leaf_props, str_p, uint_of, uint_p,
+};
 use crate::{EngineError, KeyRef, Result, Session, VertexRef, cmd, query};
 
 /// Resolve `{layer, path}` (or `{layer, prop: uid}`) to (comp, layer, prop uid).
 pub(crate) fn prop_ref(s: &Session, p: &Value, cmd: &str) -> Result<(ItemId, LayerId, Uid)> {
     let (cid, lid) = layer_p(s, p, cmd)?;
     let layer = s.project.comp(cid).and_then(|c| c.layer(lid)).ok_or(EngineError::NoComp)?;
-    if let Some(u) = p.get("prop").and_then(Value::as_u64) {
+    if let Some(u) = uint_p(p, "prop")? {
         return layer.props.find(u).map(|pr| (cid, lid, pr.uid)).ok_or_else(|| {
             if layer.props.find_group(u).is_some() {
                 bad(cmd, format!("@{u} is a property group; use layer.tree (MCP: get_layer) to inspect its children, then select a leaf property"))
@@ -45,14 +47,37 @@ fn with_prop<T>(
     uid: Uid,
     f: impl FnOnce(&mut Property, Tick) -> Result<T>,
 ) -> Result<T> {
+    let mut f = Some(f);
+    let mut out = None;
+    with_prop_inner(s, label, merge, cid, lid, uid, &mut |pr, lt| {
+        if let Some(f) = f.take() {
+            out = Some(f(pr, lt)?);
+        }
+        Ok(())
+    })?;
+    out.ok_or_else(|| EngineError::Other(String::new()))
+}
+
+fn with_prop_inner(
+    s: &mut Session,
+    label: &str,
+    merge: Option<&str>,
+    cid: ItemId,
+    lid: LayerId,
+    uid: Uid,
+    f: &mut dyn FnMut(&mut Property, Tick) -> Result<()>,
+) -> Result<()> {
     let t = s.time_of(cid);
     let linear = s.prefs.general.default_spatial_linear;
     s.edit(label, merge, |proj, state| {
         let l = layer_mut(proj, cid, lid)?;
         let lt = l.layer_time(t);
+        // Only an edit of this layer's Text Path Options ▸ Path can choose a mask as the path.
+        let path_before = l.props.prop("text/pathOptions/path").filter(|p| p.uid == uid).map(|p| p.value.as_enum());
         let pr = l.props.find_mut(uid).ok_or_else(|| bad("prop", "property vanished"))?;
         let before: Vec<Tick> = pr.keys.iter().map(|k| k.time).collect();
-        let r = f(pr, lt)?;
+        f(pr, lt)?;
+        let chosen_path = path_before.map(|_| pr.value.as_enum()).filter(|&after| Some(after) != path_before);
         // Settings ▸ General ▸ Default Spatial Interpolation to Linear: new keys of spatial
         // properties get straight motion paths instead of Auto Bezier.
         if linear && pr.spatial {
@@ -65,8 +90,22 @@ fn with_prop<T>(
         if pr.match_id == "type" {
             sync_polystar_property(proj, state, cid, lid, uid, t)?;
         }
-        Ok(r)
+        if let Some(k) = chosen_path {
+            stop_clipping_with_text_path_mask(layer_mut(proj, cid, lid)?, k);
+        }
+        Ok(())
     })
+}
+
+/// A mask newly chosen in Text Path Options ▸ Path (`k`, 1-based; 0 is None) no longer cuts
+/// the layer away: its mode becomes None, so the text running along it stays visible.
+fn stop_clipping_with_text_path_mask(layer: &mut Layer, k: u32) {
+    let Some(mask) = (k as usize).checked_sub(1).and_then(|i| layer.props.sub_mut("masks")?.children.iter_mut().filter_map(Node::as_group_mut).nth(i)) else {
+        return;
+    };
+    if let GroupKind::Mask { mode, .. } = &mut mask.kind {
+        *mode = MaskMode::None;
+    }
 }
 
 /// Keep Polystar controls and their selection references in the property's edit transaction.
@@ -155,7 +194,7 @@ impl KeyTimeBase {
     }
 }
 
-/// Convert a supplied time to stored layer ticks, snapping writes in the comp's frame grid.
+/// Convert a supplied time to stored layer ticks, optionally snapping to the comp's frame grid.
 pub(crate) fn key_time(layer: &Layer, frame_rate: FrameRate, p: &Value, param: &str, base: KeyTimeBase, cmd: &str, snap: bool) -> Result<Option<Tick>> {
     let Some(value) = p.get(param) else { return Ok(None) };
     let seconds = value
@@ -198,8 +237,24 @@ pub(crate) fn key_time(layer: &Layer, frame_rate: FrameRate, p: &Value, param: &
     Ok(Some(if !snap && matches!(base, KeyTimeBase::Layer) { t } else { lt }))
 }
 
+/// Choose a comp tick that maps back to this key when one exists.
+/// Scaling can round past the key in either direction. Search toward the key
+/// from the sampled layer time, accounting for reversed playback.
+pub fn key_comp_time(layer: &Layer, time: Tick) -> Tick {
+    let t = layer.comp_time(time);
+    let sampled = layer.layer_time(t);
+    if sampled == time {
+        return t;
+    }
+    let stretch = layer.effective_stretch();
+    let step = (time - sampled).0.signum();
+    let direction = if stretch < 0.0 { -step } else { step };
+    let span = (stretch.abs() / 100.0).ceil() as i64;
+    (1..=span).map(|i| t + Tick(i * direction)).find(|&ct| layer.layer_time(ct) == time).unwrap_or(t)
+}
+
 pub(crate) fn key_timing(layer: &Layer, t: Tick) -> Value {
-    let ct = layer.comp_time(t);
+    let ct = key_comp_time(layer, t);
     let mut out = json!({"time": t.seconds(), "layerTime": t.seconds(), "compTime": ct.seconds()});
     // A key exactly on the out point ends a fade normally: it is outside the half-open visible
     // range, but it is not a caller mistake, so it does not warn (#2084).
@@ -224,11 +279,11 @@ fn key_reply(p: &Value, mut timing: Value, field: &str, result: Value) -> Value 
     }
 }
 
-fn snapped_key_time(s: &Session, cid: ItemId, lid: LayerId, p: &Value, cmd: &str) -> Result<Option<Tick>> {
+fn write_key_time(s: &Session, cid: ItemId, lid: LayerId, p: &Value, cmd: &str, snap: bool) -> Result<Option<Tick>> {
     let base = KeyTimeBase::from_params(p, cmd)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let layer = comp.layer(lid).ok_or(EngineError::NoComp)?;
-    key_time(layer, comp.frame_rate, p, "time", base, cmd, true)
+    key_time(layer, comp.frame_rate, p, "time", base, cmd, snap)
 }
 
 fn property_reply(p: &Value, layer: &Layer, pr: &Property, time: Tick, value: Value) -> Value {
@@ -385,7 +440,7 @@ fn set_selected(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // Each layer's own value where `set` writes it (a `time` other than the CTI keys there).
     let typed = |s: &Session, q: &mut Value, olid: LayerId, ouid: Uid| {
-        let at = snapped_key_time(s, cid, olid, q, "prop.set").ok().flatten();
+        let at = write_key_time(s, cid, olid, q, "prop.set", true).ok().flatten();
         if scalar && let Some(v) = components_at(s, cid, olid, ouid, at).and_then(|c| c.first().copied()).and_then(own_step) {
             q["value"] = json!(v);
         }
@@ -544,7 +599,8 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!(out));
     }
     let v = p.get("value").ok_or_else(|| bad("prop.set", "missing `value`"))?.clone();
-    let at = snapped_key_time(s, cid, lid, p, "prop.set")?;
+    let at = write_key_time(s, cid, lid, p, "prop.set", true)?;
+    let selected: Vec<Tick> = s.state.selected_keys.iter().filter(|k| k.layer == lid && k.prop == uid).map(|k| k.time).collect();
     let out = with_prop(s, "Change Property", merge_p(p), cid, lid, uid, |pr, lt| {
         let cur = pr.value_at(lt);
         let mut nv = cur.coerce_json(&v).ok_or_else(|| bad("prop.set", format!("can't use {v} for a {} property", cur.kind_name())))?;
@@ -554,7 +610,30 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         {
             nv = effectcraft_keyframe::Value::Scalar(x.clamp(min, max));
         }
-        pr.set_value_at(at.unwrap_or(lt), nv.clone());
+        let target = at.unwrap_or(lt);
+        // After Effects: editing the value with the CTI on one of several selected keys moves all
+        // the selected keys by the same change, measured from the stored key (even a muted one); between keys, or at an explicit
+        // other time, it only edits that key.  Opt-in: a plain value edit must not silently
+        // overwrite other selected keys (a stale or marquee selection is easy to miss).
+        if b_p(p, "editAllSelected").unwrap_or(false)
+            && selected.len() > 1
+            && target == lt
+            && selected.contains(&target)
+            && key_at(&pr.keys, target).is_some()
+            && nv.interpolates()
+        {
+            let stored = key_at(&pr.keys, target).and_then(|i| pr.keys.get(i)).map(|k| k.value.components()).unwrap_or_default();
+            let delta: Vec<f64> = nv.components().iter().zip(&stored).map(|(n, o)| n - o).collect();
+            let range = if let effectcraft_project::ParamUi::Slider { min, max, .. } = pr.ui { Some((min, max)) } else { None };
+            for k in pr.keys.iter_mut().filter(|k| k.time != target && selected.contains(&k.time)) {
+                let moved: Vec<f64> = k.value.components().iter().zip(&delta).map(|(c, d)| c + d).collect();
+                k.value = k.value.with_components(&moved);
+                if let (Some((min, max)), effectcraft_keyframe::Value::Scalar(x)) = (range, &k.value) {
+                    k.value = effectcraft_keyframe::Value::Scalar(x.clamp(min, max));
+                }
+            }
+        }
+        pr.set_value_at(target, nv.clone());
         Ok(nv.to_json())
     })?;
     if p.get("timeBase").is_none() {
@@ -631,9 +710,14 @@ fn toggle_anim(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn add_key(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, lid, uid) = prop_ref(s, p, "prop.addKey")?;
-    let at = snapped_key_time(s, cid, lid, p, "prop.addKey")?;
+    let snap = match p.get("snapToFrame") {
+        None => true,
+        Some(Value::Bool(snap)) => *snap,
+        Some(_) => return Err(bad("prop.addKey", "`snapToFrame` must be a boolean")),
+    };
+    let at = write_key_time(s, cid, lid, p, "prop.addKey", snap)?;
     let value = p.get("value").cloned();
-    let count = with_prop(s, "Add Keyframe", None, cid, lid, uid, |pr, lt| {
+    let (count, index) = with_prop(s, "Add Keyframe", None, cid, lid, uid, |pr, lt| {
         if pr.static_only {
             return Err(bad("prop.addKey", "this property can't be animated"));
         }
@@ -647,14 +731,19 @@ fn add_key(s: &mut Session, p: &Value) -> Result<Value> {
         if pr.hold_only {
             k = k.hold();
         }
-        set_key(&mut pr.keys, k);
-        Ok(json!(pr.keys.len()))
+        let index = set_key(&mut pr.keys, k);
+        Ok((pr.keys.len(), index))
     })?;
     if p.get("timeBase").is_none() {
-        return Ok(count);
+        return Ok(json!(count));
     }
     let layer = s.project.comp(cid).and_then(|c| c.layer(lid)).ok_or(EngineError::NoComp)?;
-    Ok(key_reply(p, key_timing(layer, at.unwrap_or_else(|| layer.layer_time(s.time_of(cid)))), "count", count))
+    let mut timing = key_timing(layer, at.unwrap_or_else(|| layer.layer_time(s.time_of(cid))));
+    // On stretched layers the nearest comp time can belong to a different key.
+    if !snap {
+        timing["index"] = json!(index);
+    }
+    Ok(key_reply(p, timing, "count", json!(count)))
 }
 
 fn toggle_key(s: &mut Session, p: &Value) -> Result<Value> {
@@ -869,7 +958,7 @@ fn reset(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn select_prop(s: &mut Session, p: &Value) -> Result<Value> {
     let (_, lid) = layer_p(s, p, "prop.select")?;
-    let uid = match p.get("prop").and_then(Value::as_u64) {
+    let uid = match uint_p(p, "prop")? {
         Some(u) => u,
         None => prop_ref(s, p, "prop.select")?.2,
     };
@@ -906,7 +995,7 @@ fn select_prop(s: &mut Session, p: &Value) -> Result<Value> {
 fn deselect_prop(s: &mut Session, params: &Value) -> Result<Value> {
     // Groups (masks, effects) are selected by uid too, so resolve the uid as prop.select does.
     let (_, lid) = layer_p(s, params, "prop.deselect")?;
-    let uid = match params.get("prop").and_then(Value::as_u64) {
+    let uid = match uint_p(params, "prop")? {
         Some(u) => u,
         None => prop_ref(s, params, "prop.deselect")?.2,
     };
@@ -938,35 +1027,87 @@ fn path_points(l: &Layer, uid: Uid, lt: Tick) -> Option<(Uid, usize)> {
 
 // ---------------------------------------------------------------- keyframes
 
+/// The keys of a `keys` list (`{layer, prop: uid | path, time | index}` each), read in `comp`. A layer
+/// is a layer of that comp only, and anything that matches nothing is an error rather than a silently
+/// smaller list. Each time snaps to the stored key nearest to it; an `index` (0-based) is the stored
+/// key itself, for callers that hold the key and not a time (the script bridge).
+fn named_keys(comp: &effectcraft_project::Comp, keys: &[Value], base: KeyTimeBase, cmd: &str) -> Result<Vec<KeyRef>> {
+    let mut named = vec![];
+    for k in keys {
+        let lv = k.get("layer").ok_or_else(|| bad(cmd, format!("{k}: missing `layer`")))?;
+        let l = super::resolve_layer(comp, lv).ok_or_else(|| bad(cmd, format!("no layer {lv}")))?;
+        let ly = comp.layer(l).ok_or(EngineError::NoComp)?;
+        let pr = match (k.get("prop"), k.get("path").and_then(Value::as_str)) {
+            (Some(v @ Value::Number(_)), _) => uint_of(Some(v), "prop")?.and_then(|u| ly.props.find(u)),
+            (Some(Value::String(path)), _) => ly.props.prop(path),
+            (None, Some(path)) => ly.props.prop(path),
+            _ => return Err(bad(cmd, format!("{k}: give `prop` (uid) or `path`"))),
+        }
+        .ok_or_else(|| bad(cmd, format!("{k}: no such property on layer {lv}")))?;
+        let kt = match k.get("index") {
+            // A stored key by its place in the property: no time is read, so no conversion between
+            // layer and comp time can refuse a key that exists.
+            Some(index) => {
+                if k.get("time").is_some() {
+                    return Err(bad(cmd, format!("{k}: give `time` or `index`, not both")));
+                }
+                let i = uint_of(Some(index), "index")?
+                    .and_then(|i| usize::try_from(i).ok())
+                    .ok_or_else(|| bad(cmd, format!("{k}: `index` must be a 0-based key number")))?;
+                pr.keys.get(i).map(|key| key.time).ok_or_else(|| bad(cmd, format!("{k}: `{}` has no key {i}", pr.name)))?
+            }
+            None => {
+                let t = key_time(ly, comp.frame_rate, k, "time", base, cmd, false)?.ok_or_else(|| bad(cmd, format!("{k}: missing `time`")))?;
+                // Snap to the stored key time.
+                pr.keys.iter().map(|k| k.time).min_by_key(|kt| (kt.0 - t.0).abs()).ok_or_else(|| bad(cmd, format!("`{}` has no keyframes", pr.name)))?
+            }
+        };
+        named.push(KeyRef { layer: l, prop: pr.uid, time: kt });
+    }
+    Ok(named)
+}
+
+/// The keys an edit names with `keys` (read as `keys.select` reads them) and the composition they
+/// are in: `comp`, the active one when left out. `None` when the call names no keys and acts on
+/// the selection, which is the active comp's, so a `comp` naming another one is refused then.
+fn named_target(s: &Session, p: &Value, cmd: &str) -> Result<Option<(ItemId, Vec<KeyRef>)>> {
+    let keys = match p.get("keys") {
+        None | Some(Value::Null) => {
+            // The selection is the active comp's: a `comp` naming another one is not acted on.
+            if p.get("comp").is_some_and(|c| !c.is_null()) && Some(comp_id(s, p)?) != s.active_comp_id() {
+                return Err(bad(cmd, "`comp` is not the active composition: name the keys with `keys`, or open it first"));
+            }
+            return Ok(None);
+        }
+        Some(Value::Array(keys)) => keys,
+        Some(other) => return Err(bad(cmd, format!("`keys` must be a list of {{layer, prop | path, time}}, not {other}"))),
+    };
+    let cid = comp_id(s, p)?;
+    let base = KeyTimeBase::from_params(p, cmd)?;
+    let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+    Ok(Some((cid, named_keys(comp, keys, base, cmd)?)))
+}
+
+/// The key selection of comp `cid`: the live one of the active comp, or the one kept for another.
+fn comp_key_selection(st: &mut crate::EditorState, cid: ItemId) -> Option<&mut Vec<KeyRef>> {
+    if st.active_comp == Some(cid) { Some(&mut st.selected_keys) } else { st.comp_selections.get_mut(&cid).map(|sel| &mut sel.keys) }
+}
+
 fn select_keys(s: &mut Session, p: &Value) -> Result<Value> {
     let base = KeyTimeBase::from_params(p, "keys.select")?;
-    let comp = s.active_comp().ok_or(EngineError::NoComp)?;
-    let mut sel = vec![];
-    if let Some(Value::Array(keys)) = p.get("keys") {
-        for k in keys {
-            // `{layer, prop: uid | path, time}` (or `path`); anything that matches nothing is an
-            // error rather than a silently empty selection.
-            let lv = k.get("layer").ok_or_else(|| bad("keys.select", format!("{k}: missing `layer`")))?;
-            let l = super::resolve_layer(comp, lv).ok_or_else(|| bad("keys.select", format!("no layer {lv}")))?;
-            let ly = comp.layer(l).ok_or(EngineError::NoComp)?;
-            let pr = match (k.get("prop"), k.get("path").and_then(Value::as_str)) {
-                (Some(Value::Number(n)), _) => n.as_u64().and_then(|u| ly.props.find(u)),
-                (Some(Value::String(path)), _) => ly.props.prop(path),
-                (None, Some(path)) => ly.props.prop(path),
-                _ => return Err(bad("keys.select", format!("{k}: give `prop` (uid) or `path`"))),
-            }
-            .ok_or_else(|| bad("keys.select", format!("{k}: no such property on layer {lv}")))?;
-            let t = key_time(ly, comp.frame_rate, k, "time", base, "keys.select", false)?.ok_or_else(|| bad("keys.select", format!("{k}: missing `time`")))?;
-            // Snap to the stored key time.
-            let kt = pr
-                .keys
-                .iter()
-                .map(|k| k.time)
-                .min_by_key(|kt| (kt.0 - t.0).abs())
-                .ok_or_else(|| bad("keys.select", format!("`{}` has no keyframes", pr.name)))?;
-            sel.push(KeyRef { layer: l, prop: pr.uid, time: kt });
-        }
+    // The selection belongs to the active comp, so a `comp` naming another one would have the
+    // caller's layers read in the wrong comp.
+    if Some(comp_id(s, p)?) != s.active_comp_id() {
+        return Err(bad(
+            "keys.select",
+            "`comp` is not the active composition: open it first, or name the keys on `keys.delete`, `keys.velocity` or `keys.interpolation` with `comp`",
+        ));
     }
+    let comp = s.active_comp().ok_or(EngineError::NoComp)?;
+    let mut sel = match p.get("keys") {
+        Some(Value::Array(keys)) => named_keys(comp, keys, base, "keys.select")?,
+        _ => vec![],
+    };
     // Keys of locked layers can't be selected (so nothing edits them).
     sel.retain(|k| comp.layer(k.layer).is_some_and(|l| !l.switches.locked));
     if b_p(p, "toggle").unwrap_or(false) {
@@ -1041,8 +1182,35 @@ pub(crate) fn key_layer_editable(comp: &effectcraft_project::Comp, layer: LayerI
 
 /// Apply `f` to every selected key; keeps the selection pointing at moved keys.
 pub(crate) fn edit_keys(s: &mut Session, label: &str, merge: Option<&str>, f: impl Fn(&mut Vec<Keyframe>, usize, &mut Tick) -> bool) -> Result<Value> {
-    let cid = s.active_comp_id().ok_or(EngineError::NoComp)?;
-    let sel = s.state.selected_keys.clone();
+    edit_keys_inner(s, label, merge, None, &f)
+}
+
+/// [`edit_keys`] for a command that takes `keys` and `comp`: with `keys` it acts on those keys of
+/// that comp, and no selection or active comp is involved; without, on the selection.
+fn edit_keys_of(
+    s: &mut Session,
+    p: &Value,
+    cmd: &str,
+    label: &str,
+    merge: Option<&str>,
+    f: impl Fn(&mut Vec<Keyframe>, usize, &mut Tick) -> bool,
+) -> Result<Value> {
+    let named = named_target(s, p, cmd)?;
+    edit_keys_inner(s, label, merge, named, &f)
+}
+
+fn edit_keys_inner(
+    s: &mut Session,
+    label: &str,
+    merge: Option<&str>,
+    named: Option<(ItemId, Vec<KeyRef>)>,
+    f: &dyn Fn(&mut Vec<Keyframe>, usize, &mut Tick) -> bool,
+) -> Result<Value> {
+    let by_name = named.is_some();
+    let (cid, sel) = match named {
+        Some(named) => named,
+        None => (s.active_comp_id().ok_or(EngineError::NoComp)?, s.state.selected_keys.clone()),
+    };
     s.edit(label, merge, |proj, st| {
         let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
         let mut remapped: std::collections::HashMap<KeyRef, KeyRef> = Default::default();
@@ -1050,6 +1218,9 @@ pub(crate) fn edit_keys(s: &mut Session, label: &str, merge: Option<&str>, f: im
         for k in &sel {
             groups.entry((k.layer, k.prop)).or_default().push(k.time);
         }
+        // Keys selected in the comp that the call does not name: roving can retime them too, and
+        // the selection follows them. The edit itself never touches them.
+        let others: Vec<KeyRef> = if by_name { comp_key_selection(st, cid).map(|selected| selected.clone()).unwrap_or_default() } else { vec![] };
         for ((lid, uid), times) in groups {
             let Some(layer) = comp.layer_mut(lid) else { continue };
             // A locked layer's keys stay as they are, and stay selected.
@@ -1089,18 +1260,35 @@ pub(crate) fn edit_keys(s: &mut Session, label: &str, merge: Option<&str>, f: im
                     Err(j) => pr.keys.insert(j, k),
                 }
             }
+            // Selected keys the call does not name keep their place, unless a moved key landed on one.
+            let unnamed: Vec<(Tick, usize)> = others
+                .iter()
+                .filter(|k| k.layer == lid && k.prop == uid && !times.contains(&k.time) && !targets.contains_key(&k.time))
+                .filter_map(|k| key_at(&pr.keys, k.time).map(|i| (k.time, i)))
+                .collect();
             // Resolve exact stored indices before roving changes their times. Deleted or
             // stale references cannot select a neighbouring key.
             let tracked: Vec<(Tick, usize)> = targets.into_iter().filter_map(|(at, old)| key_at(&pr.keys, at).map(|i| (old, i))).collect();
             effectcraft_keyframe::retime_roving(&mut pr.keys, pr.spatial);
-            for (old, i) in tracked {
+            for (old, i) in tracked.into_iter().chain(unnamed) {
                 if let Some(key) = pr.keys.get(i) {
                     remapped.insert(KeyRef { layer: lid, prop: uid, time: old }, KeyRef { layer: lid, prop: uid, time: key.time });
                 }
             }
         }
         let mut seen = std::collections::HashSet::new();
-        st.selected_keys = sel.iter().filter_map(|k| remapped.get(k).copied()).filter(|k| seen.insert(*k)).collect();
+        let kept: Vec<KeyRef> = sel.iter().filter_map(|k| remapped.get(k).copied()).filter(|k| seen.insert(*k)).collect();
+        if by_name {
+            // The selection is not this call's: a selected key it moved is followed (or is gone,
+            // where another key took its place), nothing else changes.
+            if let Some(selected) = comp_key_selection(st, cid) {
+                let exists = |k: &KeyRef| comp.layer(k.layer).and_then(|l| l.props.find(k.prop)).is_some_and(|pr| key_at(&pr.keys, k.time).is_some());
+                let mut seen = std::collections::HashSet::new();
+                *selected = selected.iter().map(|k| remapped.get(k).copied().unwrap_or(*k)).filter(|k| exists(k) && seen.insert(*k)).collect();
+            }
+            return Ok(json!(kept.len()));
+        }
+        st.selected_keys = kept;
         Ok(json!(st.selected_keys.len()))
     })
 }
@@ -1121,17 +1309,66 @@ pub(crate) fn key_gesture(
     }
 }
 
+fn key_groups(keys: &[KeyRef]) -> std::collections::BTreeMap<(LayerId, Uid), Vec<Tick>> {
+    let mut groups = std::collections::BTreeMap::<_, Vec<Tick>>::new();
+    for k in keys {
+        groups.entry((k.layer, k.prop)).or_default().push(k.time);
+    }
+    groups
+}
+
+/// Return the original time of the key that won each destination.
+fn move_property_keys(keys: &mut Vec<Keyframe>, moves: Vec<(Tick, Tick)>) -> std::collections::HashMap<Tick, Tick> {
+    let mut targets = std::collections::HashMap::with_capacity(moves.len());
+    // For a small selection, shifting a few slices costs less than hashing the entire track.
+    if moves.len() <= 16 {
+        let mut moved = Vec::with_capacity(moves.len());
+        for (old, new) in moves {
+            if let Some(i) = key_at(keys, old) {
+                let mut k = keys.remove(i);
+                k.time = new;
+                moved.push((old, k));
+            }
+        }
+        for (old, k) in moved {
+            targets.insert(k.time, old);
+            match keys.binary_search_by_key(&k.time, |x| x.time) {
+                Ok(j) => keys[j] = k,
+                Err(j) => keys.insert(j, k),
+            }
+        }
+        return targets;
+    }
+    // Each source moves once. Only real sources claim a destination, and the last
+    // one in selection order wins, even when the destination itself moves away.
+    let mut destinations = std::collections::HashMap::with_capacity(moves.len());
+    for (old, new) in moves {
+        if key_at(keys, old).is_some()
+            && let std::collections::hash_map::Entry::Vacant(entry) = destinations.entry(old)
+        {
+            entry.insert(new);
+            targets.insert(new, old);
+        }
+    }
+    keys.retain_mut(|k| {
+        let Some(&new) = destinations.get(&k.time) else { return !targets.contains_key(&k.time) };
+        if targets.get(&new) != Some(&k.time) {
+            return false;
+        }
+        k.time = new;
+        true
+    });
+    keys.sort_unstable_by_key(|k| k.time);
+    targets
+}
+
 /// Move keys `from` to the layer times `to` gives (from a key's layer and layer time). A key
 /// landing on another key of its property replaces it, roving keys follow their neighbours and
 /// keys of locked layers stay. Returns the keys' new references in `from`'s order: the selection
 /// keeps the order it was made in.
 pub(crate) fn move_key_refs(comp: &mut effectcraft_project::Comp, from: &[KeyRef], to: impl Fn(&Layer, Tick) -> Result<Tick>) -> Result<Vec<KeyRef>> {
-    let mut remapped: std::collections::HashMap<KeyRef, KeyRef> = Default::default();
-    let mut groups: std::collections::BTreeMap<(LayerId, Uid), Vec<Tick>> = Default::default();
-    for k in from {
-        groups.entry((k.layer, k.prop)).or_default().push(k.time);
-    }
-    for ((lid, uid), times) in groups {
+    let mut remapped = std::collections::HashMap::with_capacity(from.len());
+    for ((lid, uid), times) in key_groups(from) {
         let Some(l) = comp.layer_mut(lid) else { continue };
         let at = |time| KeyRef { layer: lid, prop: uid, time };
         if l.switches.locked {
@@ -1140,24 +1377,7 @@ pub(crate) fn move_key_refs(comp: &mut effectcraft_project::Comp, from: &[KeyRef
         }
         let moves: Vec<(Tick, Tick)> = times.iter().map(|t| Ok((*t, to(l, *t)?))).collect::<Result<_>>()?;
         let Some(pr) = l.props.find_mut(uid) else { continue };
-        // Take the moving keys out, then put them back at their new times.
-        let mut moved = vec![];
-        for (old, new) in &moves {
-            if let Some(i) = key_at(&pr.keys, *old) {
-                let mut k = pr.keys.remove(i);
-                k.time = *new;
-                moved.push((*old, k));
-            }
-        }
-        // Target time -> the key's time before the move.
-        let mut targets: std::collections::HashMap<Tick, Tick> = Default::default();
-        for (old, k) in moved {
-            targets.insert(k.time, old);
-            match pr.keys.binary_search_by(|x| x.time.cmp(&k.time)) {
-                Ok(j) => pr.keys[j] = k,
-                Err(j) => pr.keys.insert(j, k),
-            }
-        }
+        let targets = move_property_keys(&mut pr.keys, moves);
         // Resolve stored indices before roving keys change their times.
         let tracked: Vec<(Tick, usize)> = targets.into_iter().filter_map(|(t, old)| key_at(&pr.keys, t).map(|i| (old, i))).collect();
         effectcraft_keyframe::retime_roving(&mut pr.keys, pr.spatial);
@@ -1167,8 +1387,8 @@ pub(crate) fn move_key_refs(comp: &mut effectcraft_project::Comp, from: &[KeyRef
             }
         }
     }
-    let mut seen = std::collections::HashSet::new();
-    Ok(from.iter().filter_map(|k| remapped.get(k).copied()).filter(|k| seen.insert(*k)).collect())
+    // Destinations are unique. Consume each source once, at its first selection position.
+    Ok(from.iter().filter_map(|k| remapped.remove(k)).collect())
 }
 
 /// A move of `d` in comp time as the move of `l`'s layer times (through its stretch, reversed
@@ -1204,39 +1424,68 @@ fn move_keys(s: &mut Session, p: &Value) -> Result<Value> {
     shift_keys(s, "Move Keyframes", merge_p(p), d)
 }
 
-fn delete_keys(s: &mut Session, _: &Value) -> Result<Value> {
-    let cid = s.active_comp_id().ok_or(EngineError::NoComp)?;
-    let sel = s.state.selected_keys.clone();
-    let time = s.time();
+fn delete_keys(s: &mut Session, p: &Value) -> Result<Value> {
+    let named = named_target(s, p, "keys.delete")?;
+    let by_name = named.is_some();
+    let (cid, sel) = match named {
+        Some(named) => named,
+        None => (s.active_comp_id().ok_or(EngineError::NoComp)?, s.state.selected_keys.clone()),
+    };
+    let time = s.time_of(cid);
     s.edit("Delete Keyframes", None, |proj, st| {
         let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
-        let mut removed = 0usize;
+        let mut gone = std::collections::HashSet::with_capacity(sel.len());
+        let mut locked = std::collections::HashSet::new();
         let mut changed = std::collections::BTreeSet::new();
-        for k in &sel {
-            // A layer locked after its keys were selected keeps them (the selection stays too).
-            if comp.layer(k.layer).is_some_and(|l| l.switches.locked) {
+        for ((layer, prop), times) in key_groups(&sel) {
+            let Some(index) = comp.layers.iter().position(|l| l.id == layer) else { continue };
+            if comp.layers[index].switches.locked {
+                locked.insert(layer);
                 continue;
             }
-            if let Some(pr) = comp.layer_mut(k.layer).and_then(|l| l.props.find_mut(k.prop))
-                && let Some(i) = key_at(&pr.keys, k.time)
-            {
-                if pr.keys.len() == 1 {
-                    pr.value = pr.keys[0].value.clone();
-                }
-                pr.keys.remove(i);
-                removed += 1;
-                if pr.match_id == "type" {
-                    changed.insert((k.layer, k.prop));
+            let Some(pr) = comp.layers[index].props.find_mut(prop) else { continue };
+            let at = |time| KeyRef { layer, prop, time };
+            let before = gone.len();
+            let mut last = None;
+            for time in times {
+                if let Some(i) = key_at(&pr.keys, time)
+                    && gone.insert(at(time))
+                {
+                    last = Some(i);
                 }
             }
+            let Some(last) = last else { continue };
+            // When all keys go, the final distinct deletion in request order sets the static value.
+            let count = gone.len() - before;
+            if count == pr.keys.len() {
+                pr.value = pr.keys[last].value.clone();
+                pr.keys.clear();
+            } else if count == 1 {
+                pr.keys.remove(last);
+            } else {
+                pr.keys.retain(|k| !gone.contains(&at(k.time)));
+            }
+            if pr.match_id == "type" {
+                changed.insert((layer, prop));
+            }
         }
-        st.selected_keys.retain(|k| comp.layer(k.layer).is_some_and(|l| l.switches.locked));
+        if by_name {
+            // The selection of the comp stays as it was, minus the keys that are gone.
+            if let Some(selected) = comp_key_selection(st, cid) {
+                selected.retain(|k| !gone.contains(k));
+            }
+            if st.active_comp != Some(cid) && st.comp_selections.get(&cid).is_some_and(|sel| sel.is_empty()) {
+                st.comp_selections.remove(&cid);
+            }
+        } else {
+            st.selected_keys.retain(|k| locked.contains(&k.layer));
+        }
         for (layer, prop) in changed {
             sync_polystar_property(proj, st, cid, layer, prop, time)?;
         }
         // The keys actually removed: a selected key that is gone (or listed twice) isn't counted,
         // so a caller can tell that a delete changed nothing.
-        Ok(json!(removed))
+        Ok(json!(gone.len()))
     })
 }
 
@@ -1278,7 +1527,7 @@ fn interpolation(s: &mut Session, p: &Value) -> Result<Value> {
     let out = if matches!(temporal.as_deref(), Some("autobezier" | "auto" | "continuousbezier" | "continuous")) { out.or(Some(Interp::Bezier)) } else { out };
     let spatial = str_p(p, "spatial").map(|v| v.to_ascii_lowercase());
     let roving = b_p(p, "roving");
-    edit_keys(s, "Keyframe Interpolation", None, move |keys, i, _| {
+    edit_keys_of(s, p, "keys.interpolation", "Keyframe Interpolation", None, move |keys, i, _| {
         if let Some(sp) = spatial.as_deref() {
             // (Bezier keeps the current handles, with handles where the path left straight.)
             let (tin, tout) = effectcraft_keyframe::spatial_handles(keys, i);
@@ -1404,7 +1653,7 @@ fn velocity(s: &mut Session, p: &Value) -> Result<Value> {
             in_inf = out_inf.clone();
         }
     }
-    edit_keys(s, "Keyframe Velocity", merge_p(p), move |keys, i, _| {
+    edit_keys_of(s, p, "keys.velocity", "Keyframe Velocity", merge_p(p), move |keys, i, _| {
         let n = keys[i].value.dims().max(1);
         // Current presentation of each side, so unspecified parts keep their values.
         let cur = |keys: &[Keyframe], out: bool| -> Vec<Ease> {
@@ -1457,7 +1706,7 @@ fn convert_expr_to_keys(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(CMD, "no `path` given and no selected property has an expression"));
         }
         // Every layer is checked before the first is converted: a refusal leaves them all as they were.
-        let step = comp.frame_duration().0;
+        let step = sampling_step(comp)?;
         for (lid, _) in &sel {
             if let Some(l) = comp.layer(*lid) {
                 check_convertible(step, l)?;
@@ -1477,6 +1726,17 @@ fn convert_expr_to_keys(s: &mut Session, p: &Value) -> Result<Value> {
 /// compositions run to 3 hours, 648,000 frames at 60 fps).
 const MAX_CONVERTED_KEYS: u64 = 1 << 20;
 const _: () = assert!(MAX_CONVERTED_KEYS >= 3 * 3600 * 60);
+
+/// The step Convert Expression to Keyframes samples at: the composition's frame duration. Refused
+/// for a rate that isn't positive, which craft-time times at its 23.976 fps fallback rather than the
+/// composition's own rate.
+fn sampling_step(comp: &effectcraft_project::Comp) -> Result<i64> {
+    let rate = comp.frame_rate;
+    if rate.sane() != rate {
+        return Err(bad("prop.convertExpressionToKeyframes", format!("the composition's frame rate, {}/{}, is not positive", rate.num, rate.den)));
+    }
+    Ok(comp.frame_duration().0)
+}
 
 /// One evaluation and one key per frame of the layer: its In and Out points and the composition's
 /// frame duration are saved data, so the step must advance and the count (a partial last frame
@@ -1505,7 +1765,7 @@ fn convert_one_expr(s: &mut Session, cid: ItemId, lid: LayerId, uid: Uid) -> Res
         return Err(bad("prop.convertExpressionToKeyframes", format!("{} can't be animated", pr.name)));
     }
     let fd = comp.frame_duration();
-    check_convertible(fd.0, &layer)?;
+    check_convertible(sampling_step(&comp)?, &layer)?;
     let mut keys = vec![];
     let mut t = layer.in_point;
     while t < layer.out_point {
@@ -1544,12 +1804,20 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Property Value",
             [],
             None,
-            "{layer?, path|prop, value, time? (layer s by default), timeBase?: layer|comp, merge?, selected? (also the other selected layers), offset? (them by the same change), proportional? (with offset: Proportional Scrubbing, each layer by its share in selection order, the first none, the last all), dims? (with selected, a typed value: the components edited, e.g. [2] for Z; the other layers keep the rest of their own value), follow? (with dims: components that move on each other layer by the change its first typed component takes), factor? (with selected, a typed `*` or `/`: the other layers take their own value times it, in the dims components of a vector), addend? (the same for a typed `+`: their own value plus it)}",
+            "{layer?, path|prop, value, time? (layer s by default), timeBase?: layer|comp, merge?, selected? (also the other selected layers), offset? (them by the same change), editAllSelected? (with the CTI on a selected key: offset the other selected keys too), proportional? (with offset: Proportional Scrubbing, each layer by its share in selection order, the first none, the last all), dims? (with selected, a typed value: the components edited, e.g. [2] for Z; the other layers keep the rest of their own value), follow? (with dims: components that move on each other layer by the change its first typed component takes), factor? (with selected, a typed `*` or `/`: the other layers take their own value times it, in the dims components of a vector), addend? (the same for a typed `+`: their own value plus it)}",
             has_layers,
             set_selected
         ),
         cmd!("prop.toggleAnimation", "Toggle Stopwatch", [], None, "{layer?, path|prop, value?, merge?, selected?}", has_layers, toggle_anim_selected),
-        cmd!("prop.addKey", "Add Keyframe", [], None, "{layer?, path|prop, time? (layer s by default), timeBase?: layer|comp, value?}", has_layers, add_key),
+        cmd!(
+            "prop.addKey",
+            "Add Keyframe",
+            [],
+            None,
+            "{layer?, path|prop, time? (layer s by default), timeBase?: layer|comp, snapToFrame?: bool (default true), value?}",
+            has_layers,
+            add_key
+        ),
         cmd!("prop.toggleKey", "Add or Remove Keyframe at Current Time", [], None, "{layer?, path|prop, selected?}", has_layers, toggle_key_selected),
         cmd!(
             "keys.toggleTransform",
@@ -1594,12 +1862,20 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Keyframes",
             [],
             None,
-            "{keys: [{layer, prop: uid | path (or `path`), time (layer s by default)}], timeBase?: layer|comp, add?, toggle?: bool (Shift+click: in or out of the selection), selectProperties?: bool (their properties and layers too, as a Timeline click does)}",
+            "{keys: [{layer, prop: uid | path (or `path`), time (layer s by default) | index (0-based stored key, instead of time)}], timeBase?: layer|comp, add?, toggle?: bool (Shift+click: in or out of the selection), selectProperties?: bool (their properties and layers too, as a Timeline click does), comp? (only the active composition)}",
             has_comp,
             select_keys
         ),
         cmd!("keys.move", "Move Keyframes", [], None, "{delta (s), merge?}", has_keys, move_keys),
-        cmd!("keys.delete", "Delete Keyframes", [], None, "{}", has_keys, delete_keys),
+        cmd!(
+            "keys.delete",
+            "Delete Keyframes",
+            [],
+            None,
+            "{keys?: [{layer, prop: uid | path (or `path`), time | index (0-based stored key, instead of time)}] (these keys of `comp` (default the active one) instead of the selection; the selection and the active composition stay as they are), timeBase?: layer|comp, comp?}",
+            has_keys,
+            delete_keys
+        ),
         cmd!("keys.easyEase", "Easy Ease", ["Animation", "Keyframe Assistant"], Some("F9"), "{which?: both|in|out}", has_keys, ease),
         cmd!("keys.easyEaseIn", "Easy Ease In", ["Animation", "Keyframe Assistant"], Some("Shift+F9"), "{}", has_keys, |s, _| ease(s, &json!({"which": "in"}))),
         cmd!("keys.easyEaseOut", "Easy Ease Out", ["Animation", "Keyframe Assistant"], Some("Cmd+Shift+F9"), "{}", has_keys, |s, _| ease(
@@ -1613,7 +1889,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Keyframe Interpolation...",
             ["Animation"],
             Some("Cmd+Alt+K"),
-            "{interpolation?: linear|bezier|continuousBezier|autoBezier|hold, in?|out?: linear|bezier|hold, autoBezier?, continuous?, spatial?: linear|bezier|continuousBezier|autoBezier, roving?}",
+            "{interpolation?: linear|bezier|continuousBezier|autoBezier|hold, in?|out?: linear|bezier|hold, autoBezier?, continuous?, spatial?: linear|bezier|continuousBezier|autoBezier, roving?, keys?: [{layer, prop: uid | path (or `path`), time | index (0-based stored key, instead of time)}] (these keys of `comp` (default the active one) instead of the selection; the selection and the active composition stay as they are), timeBase?: layer|comp, comp?}",
             has_keys,
             interpolation
         ),
@@ -1622,7 +1898,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Keyframe Velocity...",
             ["Animation"],
             Some("Cmd+Shift+K"),
-            "{inSpeed?, inInfluence? %, outSpeed?, outInfluence? % (numbers or per-dimension arrays), continuous?}",
+            "{inSpeed?, inInfluence? %, outSpeed?, outInfluence? % (numbers or per-dimension arrays), continuous?, keys?: [{layer, prop: uid | path (or `path`), time | index (0-based stored key, instead of time)}] (these keys of `comp` (default the active one) instead of the selection; the selection and the active composition stay as they are), timeBase?: layer|comp, comp?}",
             has_keys,
             velocity
         ),

@@ -13,7 +13,7 @@ use crate::{Backend, Error, base64};
 /// Protocol revisions we speak, newest first. We answer with the client's if we know it.
 pub const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
-const INSTRUCTIONS: &str = "EffectCraft is an After Effects-class motion graphics compositor. Everything is an engine command: command_list discovers ids and params, command_run {id, params} runs them (undoable; command_batch runs several in order). Typical flow: command_run comp.new -> command_run layer.newText / layer.newSolid (returns the layer id) -> set_property / add_keyframe -> command_run effect.apply -> render_preview to look at the result. Inspect with doc_inspect, get_project, get_comp and get_layer (every property node carries its `path`, e.g. `transform/position`, `effects/#1/blurriness`). Times are seconds. In bridge mode (app started with `--control <port>`) screenshot and the ui_* tools show and operate the live window.";
+const INSTRUCTIONS: &str = "EffectCraft is an After Effects-class motion graphics compositor. Everything is an engine command: command_list discovers ids and params, command_run {id, params} runs them (undoable; command_batch runs several in order). Typical flow: command_run comp.new -> command_run layer.newText / layer.newSolid (returns the layer id) -> set_property / add_keyframe -> command_run effect.apply -> render_preview to look at the result. Inspect with doc_inspect, get_project, get_comp and get_layer (every property node carries its `path`, e.g. `transform/position`, `effects/#1/blurriness`). Times are seconds. In the open window (plain `mcp` while the ArtCraft Launcher lets agents use EffectCraft) screenshot and the ui_* tools show and operate it. agent_folders names the folders files may be opened from and saved to.";
 
 // JSON-RPC error codes.
 const PARSE_ERROR: i64 = -32700;
@@ -33,11 +33,31 @@ impl McpServer {
     }
 
     /// Opt in to durable headless checkpoints in a separate folder per server.
-    /// `root` is the platform config directory; settings are read by the caller.
+    /// `root` is the platform config directory; settings are read by the caller. A session
+    /// confined to a write root keeps its checkpoints inside it instead, whatever the Auto-Save
+    /// preferences say, so it writes nothing outside its roots (#4364).
     pub fn with_autosave(mut self, root: &Path) -> crate::Result<Self> {
+        // A confined session's checkpoints go under its first write root, and only there: the
+        // auto-save folder may be a link that leads outside the roots, which the check resolves.
+        let confined_base = match self.backend.confinement() {
+            Some(c) => match c.write_roots().first() {
+                Some(write_root) => {
+                    let base = crate::autosave::confined_base_folder(write_root);
+                    let path = base.to_str().ok_or_else(|| crate::Error::Other(format!("MCP auto-save: {} is not UTF-8", base.display())))?;
+                    c.check(path, crate::confine::Access::Write)?;
+                    Some(base)
+                }
+                None => None,
+            },
+            None => None,
+        };
         let s = self.backend.session().ok_or_else(|| crate::Error::BadArgs("--autosave is for headless MCP; the bridged app owns its auto-saves".into()))?;
         s.autosave.background = false;
-        let autosave = AutoSave::new(root, &s.prefs).map_err(|e| crate::Error::Other(format!("MCP auto-save: {e}")))?;
+        let base = match confined_base {
+            Some(base) => base,
+            None => crate::autosave::base_folder(root, &s.prefs),
+        };
+        let autosave = AutoSave::in_folder(&base).map_err(|e| crate::Error::Other(format!("MCP auto-save: {e}")))?;
         s.autosave_folder_override = Some(autosave.folder().to_path_buf());
         self.autosave = Some(autosave);
         Ok(self)
@@ -146,7 +166,13 @@ impl McpServer {
             "initialize" => {
                 let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or("");
                 let version = PROTOCOL_VERSIONS.iter().find(|v| **v == asked).copied().unwrap_or(PROTOCOL_VERSIONS.first().copied().unwrap_or("2025-06-18"));
-                let mode = if self.backend.is_bridge() { "bridge" } else { "headless" };
+                let mode = if self.backend.is_live() {
+                    "open window or headless"
+                } else if self.backend.is_bridge() {
+                    "bridge"
+                } else {
+                    "headless"
+                };
                 let instructions = if self.autosave.is_some() {
                     format!("{INSTRUCTIONS} Headless auto-save and recovery: {}", self.autosave_info())
                 } else {

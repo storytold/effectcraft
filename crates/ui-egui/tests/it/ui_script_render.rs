@@ -11,12 +11,13 @@ use effectcraft_ui_egui::{ControlRequest, EffectcraftApp};
 use egui_kittest::Harness;
 use serde_json::{Value, json};
 
-struct Gate(AtomicBool);
+struct Gate(AtomicBool, std::sync::OnceLock<bool>);
 impl Exporter for Gate {
     fn formats(&self) -> Vec<OutputFormat> {
         vec![OutputFormat::H264]
     }
     fn export(&self, job: &ExportJob, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String> {
+        let _ = self.1.set(job.strict_footage);
         let end = Instant::now() + Duration::from_secs(3);
         while !self.0.load(Ordering::SeqCst) {
             if !progress(0, 10) {
@@ -32,7 +33,7 @@ impl Exporter for Gate {
 }
 
 fn harness() -> (Harness<'static, EffectcraftApp>, Arc<Gate>, std::sync::mpsc::Sender<ControlRequest>) {
-    let gate = Arc::new(Gate(AtomicBool::new(false)));
+    let gate = Arc::new(Gate(AtomicBool::new(false), Default::default()));
     let mut s = effectcraft_host::session();
     s.exporter = Some(gate.clone());
     s.prefs.auto_save.enabled = false;
@@ -40,7 +41,10 @@ fn harness() -> (Harness<'static, EffectcraftApp>, Arc<Gate>, std::sync::mpsc::S
     let path = std::env::temp_dir().join(format!("ec-ui-script-render-{}.mp4", std::process::id()));
     s.execute("renderQueue.add", json!({"output": path.to_string_lossy()})).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
-    let h = Harness::builder().with_size(egui::vec2(1000.0, 700.0)).build_eframe(|_| EffectcraftApp::new(s).with_control(rx));
+    let h = Harness::builder()
+        .with_size(egui::vec2(1000.0, 700.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s).with_control(rx));
     (h, gate, tx)
 }
 
@@ -147,6 +151,44 @@ fn closing_on_the_completion_frame_cannot_skip_the_unsaved_changes_guard() {
     assert!(h.output().viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| v.commands.contains(&egui::ViewportCommand::CancelClose)));
     assert_eq!(reply.try_recv().unwrap()["result"]["result"], 23);
     assert!(h.state().session.is_dirty());
+}
+
+#[test]
+fn render_menu_and_panel_refuse_missing_footage_unless_explicitly_allowed() {
+    for (params, strict) in [(json!({}), true), (json!({"wait":false}), true), (json!({"wait":true}), true), (json!({"allowMissing":true}), false)] {
+        let (mut h, gate, tx) = harness();
+        gate.0.store(true, Ordering::SeqCst);
+        let reply = send(&tx, "ui.menu.invoke", json!({"command":"renderQueue.render", "params":params}));
+        let done = finish(&mut h, &reply);
+        assert_eq!(done["ok"], true, "{done}");
+        wait_worker(&h);
+        assert_eq!(gate.1.get(), Some(&strict), "{params}");
+    }
+}
+
+/// A strict render refuses an item whose footage cannot be read. The panel then offers Render
+/// Anyway, which queues the refused item again and renders it with the footage left out.
+#[test]
+fn render_anyway_renders_an_item_refused_for_its_footage() {
+    use effectcraft_engine::project::render_queue::RenderStatus;
+    let (mut h, gate, _tx) = harness();
+    gate.0.store(true, Ordering::SeqCst);
+    h.state_mut().ui.start_screen = false;
+    h.state_mut().show_panel(effectcraft_ui_egui::dock::PanelKind::RenderQueue);
+    h.state_mut().toggle_maximize(effectcraft_ui_egui::dock::PanelKind::RenderQueue);
+    h.run_steps(3);
+    assert!(h.state().auto.find("renderQueue.renderAnyway").is_none(), "nothing was refused yet");
+    {
+        let item = &mut std::sync::Arc::make_mut(&mut h.state_mut().session.project).render_queue[0];
+        item.render = false;
+        item.status = RenderStatus::Failed(format!("{} clip.mov is missing. Relink it.", RenderStatus::FOOTAGE_REFUSAL));
+    }
+    h.run_steps(3);
+    let e = h.state().auto.find("renderQueue.renderAnyway").expect("Render Anyway is offered after a footage refusal").clone();
+    crate::ui_menus::click_at(&mut h, egui::pos2(e.rect[0] + e.rect[2] / 2.0, e.rect[1] + e.rect[3] / 2.0));
+    wait_worker(&h);
+    h.run_steps(2);
+    assert_eq!(gate.1.get(), Some(&false), "the refused item rendered with allowMissing");
 }
 
 #[test]
@@ -257,4 +299,57 @@ fn replacing_project_before_render_poll_returns_an_explicit_error() {
     let reply = waiter.finish(h.state_mut());
     assert_eq!(reply["ok"], false, "{reply}");
     assert!(reply["error"].as_str().unwrap().contains("replaced before completion"));
+}
+
+#[test]
+fn active_exports_suspend_automatic_preview_requests_and_completion_resumes_them() {
+    use effectcraft_engine::render::RenderOpts;
+    use effectcraft_time::Tick;
+    use effectcraft_ui_egui::frames::{FrameKey, RemoteDone, RemoteFrames, RemoteJob, RenderSource, opts_hash};
+
+    struct PausedWorker;
+    impl RemoteFrames for PausedWorker {
+        fn slots(&self) -> usize {
+            0
+        }
+        fn start(&self, _: RemoteJob, _: RemoteDone) {
+            panic!("no worker slots")
+        }
+    }
+
+    for scripted in [false, true] {
+        let (mut h, gate, tx) = harness();
+        h.state_mut().frames.set_remote(Some(Arc::new(PausedWorker)));
+        let params = if scripted {
+            json!({"command": "script.run", "params": {"code": "app.project.renderQueue.render();"}})
+        } else {
+            json!({"command": "renderQueue.render"})
+        };
+        let reply = send(&tx, "engine.execute", params);
+        h.run_steps(3);
+        assert!(h.state().session.is_rendering());
+        let app = h.state();
+        let s = &app.session;
+        let cid = s.active_comp_id().unwrap();
+        let opts = RenderOpts::default();
+        let key = FrameKey { revision: s.revision, content: 987654, comp: cid.0, frame: 100, scale: 1000, view: 0, opts: opts_hash(&opts) };
+        let src = RenderSource {
+            project: s.project.clone(),
+            footage: s.footage.clone(),
+            expr: None,
+            layer_cache: Arc::default(),
+            gpu: None,
+            gpu_display: false,
+            disk: None,
+        };
+        let before = app.frames.inflight();
+        app.frames.request_background(&src, key, cid, Tick::ZERO, opts);
+        assert_eq!(app.frames.inflight(), before, "automatic previews must not compete with an export (scripted={scripted})");
+        gate.0.store(true, Ordering::SeqCst);
+        assert_eq!(finish(&mut h, &reply)["ok"], true);
+        h.run_steps(2);
+        let before = h.state().frames.inflight();
+        h.state().frames.request_background(&src, key, cid, Tick::ZERO, opts);
+        assert_eq!(h.state().frames.inflight(), before + 1, "preview caching resumes when the export finishes");
+    }
 }

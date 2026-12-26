@@ -3,15 +3,66 @@
 //! Keyframe times are stored in **layer time** (they move with the layer), so evaluating a
 //! property at comp time `t` first maps `t` through the layer's start time and stretch.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
 use effectcraft_geom::{Mat3, Mat4, Vec3, vec2, vec3};
-use effectcraft_keyframe::Value;
-use effectcraft_project::{Comp, ItemId, Layer, LayerId, LayerSource, Project, PropGroup, Property};
+use effectcraft_keyframe::{Value, evaluate, evaluate_orientation};
+use effectcraft_project::{Comp, ItemId, Layer, LayerId, LayerSource, Project, PropGroup, Property, Uid};
 use effectcraft_time::Tick;
+
+/// Shared by shutter samples of one immutable composition draw. (A collapsed precomp in an Advanced
+/// 3D run builds its own for each sample's scene.)
+pub(crate) struct FrameLookup<'a> {
+    comp: &'a Comp,
+    indices: OnceLock<HashMap<LayerId, usize>>,
+    pub(crate) reads_pixels: OnceLock<bool>,
+}
+
+impl<'a> FrameLookup<'a> {
+    pub(crate) fn new(comp: &'a Comp) -> Self {
+        Self { comp, indices: OnceLock::new(), reads_pixels: OnceLock::new() }
+    }
+
+    fn layer(&self, id: LayerId) -> Option<&'a Layer> {
+        let indices = self.indices.get_or_init(|| {
+            let mut indices = HashMap::with_capacity(self.comp.layers.len());
+            for (i, layer) in self.comp.layers.iter().enumerate() {
+                // Match Comp::layer even for duplicate IDs.
+                indices.entry(layer.id).or_insert(i);
+            }
+            indices
+        });
+        self.comp.layers.get(*indices.get(&id)?)
+    }
+}
+
+impl crate::Renderer<'_> {
+    pub(crate) fn lookup_for(&self, ctx: &EvalCtx) -> Option<&FrameLookup<'_>> {
+        self.frame_lookup.filter(|lookup| std::ptr::eq(lookup.comp, ctx.comp))
+    }
+
+    pub(crate) fn world_matrix(&self, ctx: &EvalCtx, layer: &Layer) -> Mat4 {
+        ctx.world_matrix_with(layer, self.lookup_for(ctx))
+    }
+
+    pub(crate) fn layer_to_comp(&self, ctx: &EvalCtx, layer: &Layer) -> (Mat3, f64) {
+        ctx.project_world(layer, self.world_matrix(ctx, layer))
+    }
+}
 
 /// Expression evaluation hook (implemented by `effectcraft-expr`).
 pub trait ExprHost: Send + Sync {
     /// Evaluate the expression of `prop` (on `layer`, comp time `t`), given the keyframed value.
     fn eval(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, value: &Value) -> Result<Value, String>;
+    /// Whether evaluating the expression of `prop` (on `layer`, at `ctx.time`) meets a cycle through
+    /// the one of the property `watched`: one that needs its own value at the same time, `watched`
+    /// or one that `watched` needs. `None` when it did not, but an expression on the way stopped with
+    /// an error (out of time, for one), or this host can't tell.
+    fn cycles_through(&self, _ctx: &EvalCtx, _layer: &Layer, _prop: &Property, _watched: Uid) -> Option<bool> {
+        None
+    }
     /// Evaluate a text Expression Selector's Amount expression (on `prop`) for one unit:
     /// `textIndex` (1-based), `textTotal` and `selectorValue` (percent, per dimension) are
     /// defined. Returns the amount in percent per dimension.
@@ -57,12 +108,21 @@ impl<'a> EvalCtx<'a> {
     pub fn at(&self, time: Tick) -> EvalCtx<'a> {
         EvalCtx { time, ..*self }
     }
+    /// The property as this context evaluates it: a collapsed Essential Property override
+    /// replaces its value and keyframes, while a Font override merges only the font. The
+    /// expression stays on the property and is not evaluated here.
+    pub fn effective_property<'p>(&self, layer: &Layer, prop: &'p Property) -> Cow<'p, Property> {
+        let Some(o) = self.property_overrides.iter().rev().find(|o| o.layer == layer.id && o.prop == prop.uid) else {
+            return Cow::Borrowed(prop);
+        };
+        Cow::Owned(o.effective_property(prop))
+    }
     /// Value of a property at the context time (keyframes, then expression).
     pub fn value(&self, layer: &Layer, prop: &Property) -> Value {
         // A collapsed precomp instance's Essential Property override replaces the base value;
         // its expression (if any) still runs, and sees the overrides of this context.
         if let Some(o) = self.property_overrides.iter().rev().find(|o| o.layer == layer.id && o.prop == prop.uid) {
-            let v = o.value(layer, prop, self.time);
+            let v = o.value_at_layer_time(prop, layer.layer_time(self.time));
             if prop.has_expression()
                 && let Some(h) = self.expr
             {
@@ -87,7 +147,12 @@ impl<'a> EvalCtx<'a> {
     /// fractional stretch: a Hold key at `lt` could read its previous value). An expression
     /// still runs at the context time.
     pub fn value_at_layer_time(&self, layer: &Layer, prop: &Property, lt: Tick) -> Value {
-        let v = prop.value_at(lt);
+        let v = self
+            .property_overrides
+            .iter()
+            .rev()
+            .find(|o| o.layer == layer.id && o.prop == prop.uid)
+            .map_or_else(|| prop.value_at(lt), |o| o.value_at_layer_time(prop, lt));
         if prop.has_expression()
             && let Some(h) = self.expr
         {
@@ -212,6 +277,10 @@ impl<'a> EvalCtx<'a> {
 
     /// Layer space → comp (world) space, including parents.
     pub fn world_matrix(&self, layer: &Layer) -> Mat4 {
+        self.world_matrix_with(layer, None)
+    }
+
+    fn world_matrix_with(&self, layer: &Layer, lookup: Option<&FrameLookup>) -> Mat4 {
         let mut m = self.local_matrix_par(layer, self.par_ratio(layer));
         let mut cur = layer.parent;
         let mut guard = 0;
@@ -220,7 +289,7 @@ impl<'a> EvalCtx<'a> {
             if guard > 64 {
                 break;
             }
-            let Some(p) = self.comp.layer(pid) else { break };
+            let Some(p) = lookup.map_or_else(|| self.comp.layer(pid), |index| index.layer(pid)) else { break };
             m = self.local_matrix(p) * m;
             cur = p.parent;
         }
@@ -240,7 +309,10 @@ impl<'a> EvalCtx<'a> {
     /// Layer space → comp pixel space as a 2D projective matrix, plus camera-space depth of the
     /// layer's anchor (for 3D sorting). 2D layers ignore the camera.
     pub fn layer_to_comp(&self, layer: &Layer) -> (Mat3, f64) {
-        let world = self.world_matrix(layer);
+        self.project_world(layer, self.world_matrix(layer))
+    }
+
+    fn project_world(&self, layer: &Layer, world: Mat4) -> (Mat3, f64) {
         if layer.is_3d() {
             let (cam, _, _) = self.camera();
             let full = cam * world;
@@ -273,26 +345,64 @@ impl<'a> EvalCtx<'a> {
 
     /// [`effect_bounds`] of a layer of this comp.
     pub fn effect_bounds(&self, layer: &Layer) -> ([f64; 2], [f64; 2]) {
+        effect_bounds_for(self.comp, layer, self.source_size(layer))
+    }
+    /// A 2D shape is transformed before its active effects, whose points are composition points.
+    /// Adjustment layers already run on the comp below; 3D layers keep their plane pipeline.
+    pub fn effects_in_comp(&self, layer: &Layer) -> bool {
+        comp_space_effects(layer) && layer.switches.effects && layer.effects().is_some_and(|effects| effects.groups().any(|effect| effect.enabled))
+    }
+    /// Raw source reads keep their layer-local coordinates before placement and effects.
+    pub(crate) fn source_effect_bounds(&self, layer: &Layer) -> ([f64; 2], [f64; 2]) {
         effect_bounds_of(self.comp, self.source_size(layer))
     }
     /// Effect space (see [`effect_bounds`]) → comp matrix.
     pub fn effect_to_comp(&self, layer: &Layer) -> Mat3 {
+        // Authored effect points keep their domain even when raster processing is bypassed.
+        if comp_space_effects(layer) {
+            return Mat3::IDENTITY;
+        }
         let o = self.effect_bounds(layer).1;
         self.layer_to_comp(layer).0 * Mat3::translate(vec2(o[0], o[1]))
     }
 }
 
 impl crate::PropertyOverride {
-    pub(crate) fn value(&self, layer: &Layer, prop: &Property, time: Tick) -> Value {
+    /// The target property with this override applied, without evaluating its expression.
+    fn effective_property(&self, prop: &Property) -> Property {
+        let mut property = prop.clone();
         if self.font {
             // A Font control merges only the font into the target text, as
-            // `essential::with_overrides` does.
-            let mut value = prop.value_at(layer.layer_time(time));
-            effectcraft_project::essential::merge_font(&mut value, &self.value);
-            value
+            // `essential::with_overrides` does. The target's own text and keyframes stay.
+            effectcraft_project::essential::merge_font(&mut property.value, &self.value);
+            for key in &mut property.keys {
+                effectcraft_project::essential::merge_font(&mut key.value, &self.value);
+            }
         } else {
-            self.value.clone()
+            property.keys = self.keys.clone();
+            property.value = self.value.clone();
         }
+        property
+    }
+    /// The overridden value at the target layer's exact `layer_time`.
+    pub(crate) fn value_at_layer_time(&self, prop: &Property, layer_time: Tick) -> Value {
+        if self.font {
+            // A Font override leaves the target's history in place and merges its font into the
+            // value that history selects. The same font is merged into every key, so merging
+            // after evaluation is equivalent and avoids cloning all the target's keys.
+            let mut value = prop.value_at(layer_time);
+            effectcraft_project::essential::merge_font(&mut value, &self.value);
+            return value;
+        }
+        if self.keys.is_empty() {
+            return self.value.clone();
+        }
+        // Match `Property::value_at` for the replacement history, including orientation's
+        // shortest-arc interpolation and spatial position paths.
+        if prop.match_id == "orientation" && matches!(self.value, Value::Vec3(_)) {
+            return evaluate_orientation(&self.keys, layer_time).unwrap_or_else(|| self.value.clone());
+        }
+        evaluate(&self.keys, layer_time, prop.spatial).unwrap_or_else(|| self.value.clone())
     }
 }
 
@@ -364,12 +474,29 @@ pub fn responsive_source_time(comp: &Comp, stretch: f64, elapsed: f64) -> Option
 }
 
 /// A layer's effect bounds ([`effectcraft_effects::EffectCtx::layer_size`]) and their top-left
-/// corner in layer coordinates: the source rectangle at (0, 0), or for layers without one
-/// (shape, text) a comp-sized rectangle centred on the layer's origin, which their content
-/// surrounds. Effects work in **effect space**, measured from that corner (After Effects' layer
-/// space for effect points: a shape layer's default effect point is its bounds' centre).
+/// corner. Effected 2D shapes use the composition rectangle at (0, 0). Other layers use their
+/// source rectangle, or a comp-sized rectangle centred on the layer origin when they have no
+/// fixed source size. Effect points are measured from the returned corner.
 pub fn effect_bounds(project: &Project, comp: &Comp, layer: &Layer) -> ([f64; 2], [f64; 2]) {
+    effect_bounds_for(comp, layer, source_size(project, layer))
+}
+
+/// The source-space effect domain, before layer placement. Historical project migrations
+/// use this domain even when current rendering places shape effects in composition space.
+pub fn source_effect_bounds(project: &Project, comp: &Comp, layer: &Layer) -> ([f64; 2], [f64; 2]) {
     effect_bounds_of(comp, source_size(project, layer))
+}
+
+fn comp_space_effects(layer: &Layer) -> bool {
+    matches!(layer.source, LayerSource::Shape)
+        && !layer.is_3d()
+        && !layer.switches.adjustment
+        && layer.effects().is_some_and(|effects| effects.groups().next().is_some())
+}
+
+fn effect_bounds_for(comp: &Comp, layer: &Layer, size: (u32, u32)) -> ([f64; 2], [f64; 2]) {
+    // This is the coordinate domain for authored effect points, not a clip of painted input.
+    if comp_space_effects(layer) { ([comp.width as f64, comp.height as f64], [0.0; 2]) } else { effect_bounds_of(comp, size) }
 }
 
 fn effect_bounds_of(comp: &Comp, size: (u32, u32)) -> ([f64; 2], [f64; 2]) {

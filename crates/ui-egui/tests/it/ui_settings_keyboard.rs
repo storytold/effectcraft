@@ -2,29 +2,25 @@
 //! Tab stop worked with the arrow keys, Home and End; every control on a page has the name its
 //! label shows, with its value; Escape still cancels.
 
+use crate::support::key;
 use effectcraft_engine::Session;
 use effectcraft_ui_egui::EffectcraftApp;
 use egui::accesskit::{Role, Toggled};
-use egui::{Event, Key, Modifiers};
+use egui::{Key, Modifiers};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 
 fn harness(page: &str) -> Harness<'static, EffectcraftApp> {
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(Session::default()));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(Session::default()));
     h.run_steps(3);
     let ctx = h.ctx.clone();
     effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "app.settings", json!({"page": page})).unwrap();
     h.run_steps(4);
     h
-}
-
-fn key(h: &mut Harness<'_, EffectcraftApp>, key: Key, modifiers: Modifiers) {
-    for pressed in [true, false] {
-        h.input_mut().events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
-        h.step();
-    }
-    h.run_steps(3);
 }
 
 fn focused(h: &Harness<'_, EffectcraftApp>) -> Option<(Role, String)> {
@@ -110,4 +106,19 @@ fn escape_still_cancels_with_the_keyboard_on_the_page_list() {
     h.run_steps(3);
     key(&mut h, Key::Escape, Modifiers::NONE);
     assert!(h.state().dialog.is_none(), "Escape closes the dialog");
+}
+
+#[test]
+fn playback_value_freeze_is_named_and_can_be_enabled_from_the_keyboard() {
+    let mut h = harness("previews");
+    let name = "Freeze Property Values During Playback";
+    let control = h.get_by_role_and_label(Role::CheckBox, name);
+    assert_eq!(control.accesskit_node().toggled(), Some(Toggled::False));
+    control.focus();
+    h.run_steps(3);
+    key(&mut h, Key::Space, Modifiers::NONE);
+    assert_eq!(h.get_by_role_and_label(Role::CheckBox, name).accesskit_node().toggled(), Some(Toggled::True));
+    h.get_by_label("   OK   ").click();
+    h.run_steps(3);
+    assert!(h.state().session.prefs.previews.freeze_property_values_during_playback);
 }
