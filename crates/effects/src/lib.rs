@@ -100,7 +100,7 @@ pub use distort3::{
 pub use distort4::liquify_mesh;
 use effectcraft_keyframe::Value;
 use effectcraft_project::build::Ids;
-use effectcraft_project::{GroupKind, ParamUi, PropGroup, Property};
+use effectcraft_project::{GroupKind, Node, ParamUi, PropGroup, Property};
 pub use effectcraft_raster::{AuxChannels, Image};
 pub use misc::{
     GLOW_GAIN, GLOW_KNEE, INVERT_ALPHA, INVERT_CHANNELS, drop_shadow_pad, glow_ab_t, glow_operation, glow_sigma, linear_wipe_axis, linear_wipe_sigma,
@@ -1057,6 +1057,13 @@ pub const LAYER_SOURCE_OPTIONS: [&str; 3] = ["Source", "Masks", "Effects & Masks
 /// into [`LAYER_SOURCE_OPTIONS`]).
 pub fn layer_source_id(id: &str) -> String {
     format!("{id}Source")
+}
+
+pub use effectcraft_project::matchnames::{is_layer_source, param_number};
+
+/// `g`'s children as After Effects numbers them (1-based): without layer source companions.
+pub fn ae_params(g: &PropGroup) -> impl Iterator<Item = &Node> {
+    g.children.iter().filter(move |n| !is_layer_source(g, n))
 }
 
 /// Build the property group for a new instance of an effect.

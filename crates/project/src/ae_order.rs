@@ -45,7 +45,7 @@ const AV: &[AeSlot] = &[
     slot("materialOptions", "Material Options", "ADBE Material Options Group"),
     slot("audio", "Audio", "ADBE Audio Group"),
     slot("", "Data", "ADBE Data Group"),
-    slot("", "Essential Properties", "ADBE Layer Overrides"),
+    slot(crate::essential::GROUP, "Essential Properties", "ADBE Layer Overrides"),
     slot("", "Sets", "ADBE Layer Sets"),
     slot("", "Source Options", "ADBE Source Options Group"),
 ];
