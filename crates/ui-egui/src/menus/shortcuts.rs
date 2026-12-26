@@ -326,15 +326,22 @@ fn waiting_axis_keys_id() -> egui::Id {
 /// X, Y and Z held back by the frame's pass ([`crate::panels::viewer::axis_key_waits`]), with the keys
 /// that came after them: after the panels, the viewer has started the layer drag this frame's
 /// pointer move may start, so a key that keeps that drag on an axis runs no shortcut and any other
-/// runs its shortcut now, in the order they came.
+/// runs its shortcut now, in the order they came. A Delete or Backspace a panel took out of the input
+/// meanwhile is done: it deleted something there.
 pub fn handle_waiting_axis_keys(app: &mut EffectcraftApp, ctx: &egui::Context) {
-    if let Some(keys) = ctx.data_mut(|d| d.remove_temp::<Vec<KeyEvent>>(waiting_axis_keys_id())) {
+    if let Some(mut keys) = ctx.data_mut(|d| d.remove_temp::<Vec<KeyEvent>>(waiting_axis_keys_id())) {
+        keys.retain(|(key, mods, ..)| {
+            !matches!(key, egui::Key::Delete | egui::Key::Backspace)
+                || mods.any()
+                || ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: k, pressed: true, .. } if k == key)))
+        });
         handle_shortcuts_impl(app, ctx, Pass::Waiting(keys));
     }
 }
 
 /// X, Y and Z pressed during a layer drag in a comp with 3D layers keep the drag on that axis: they
-/// run no shortcut then (true). In the frame's pass, a press that may come with the pointer move
+/// run no shortcut then (true), unless the button came up before the key in the same input. In the
+/// frame's pass, a press that may come with the pointer move
 /// that starts the drag is held back in `waiting` until the viewer has started it, and so is every
 /// key after it, or it would run before it (also true).
 fn axis_key_taken(app: &EffectcraftApp, ctx: &egui::Context, event: &KeyEvent, frame_pass: bool, waiting: &mut Vec<KeyEvent>) -> bool {
@@ -346,7 +353,7 @@ fn axis_key_taken(app: &EffectcraftApp, ctx: &egui::Context, event: &KeyEvent, f
     if !crate::panels::viewer::AXIS_KEYS.contains(&key) || !crate::panels::viewer::axis_key_mods(mods) {
         return false;
     }
-    if crate::panels::viewer::axis_keys_live(app, ctx) {
+    if crate::panels::viewer::axis_keys_live(app, ctx) && !ctx.input(|i| crate::panels::viewer::pressed_after_release(i, key)) {
         return true;
     }
     if frame_pass && crate::panels::viewer::axis_key_waits(app, ctx) {

@@ -659,3 +659,172 @@ fn a_layer_whose_arrow_is_clipped_keeps_its_free_drag_with_that_key() {
     // Its free drag: in the view's plane, so along the world's X and Y and not in depth.
     assert!(q1[0] != q0[0] && q1[1] != q0[1] && q1[2] == q0[2], "the layer behind the camera moved freely: {q0:?} -> {q1:?}");
 }
+
+fn key_event(key: egui::Key, pressed: bool) -> egui::Event {
+    egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE }
+}
+
+fn button_event(pos: egui::Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE }
+}
+
+/// A point on `layer`'s body, away from its anchor point and arrows.
+fn body(h: &Harness<'_, EffectcraftApp>, layer: u64) -> egui::Pos2 {
+    centre(h, &format!("viewer.anchor.{layer}")) + egui::vec2(-50.0, -50.0)
+}
+
+/// Starts a drag of `layer` with `button`, which stays down, and returns where the pointer is.
+fn start_layer_drag(h: &mut Harness<'_, EffectcraftApp>, layer: u64, button: egui::PointerButton) -> egui::Pos2 {
+    let from = body(h, layer);
+    h.event(egui::Event::PointerMoved(from));
+    h.step();
+    h.event(button_event(from, button, true));
+    h.step();
+    let to = from + egui::vec2(40.0, 25.0);
+    for k in 1..=4 {
+        h.event(egui::Event::PointerMoved(from + (to - from) * (k as f32 / 4.0)));
+        h.step();
+    }
+    to
+}
+
+fn release(h: &mut Harness<'_, EffectcraftApp>, pos: egui::Pos2) {
+    h.event(button_event(pos, egui::PointerButton::Primary, false));
+    h.step();
+}
+
+/// Presses Z and lets it go: the tool it leaves.
+fn tool_after_z(h: &mut Harness<'_, EffectcraftApp>) -> Tool {
+    h.event(key_event(egui::Key::Z, true));
+    h.step();
+    h.event(key_event(egui::Key::Z, false));
+    h.step();
+    h.state().ui.tool
+}
+
+/// A dialog opened during a layer drag takes the button's release from the viewer. Once it is closed
+/// X, Y and Z are shortcuts again, and the next drag is an undo step of its own.
+#[test]
+fn after_a_drag_whose_release_a_dialog_took_the_axis_keys_are_shortcuts_again() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    let p0 = transform(&mut h, solid, "position");
+    let lose_release = |h: &mut Harness<'_, EffectcraftApp>| {
+        let to = start_layer_drag(h, solid, egui::PointerButton::Primary);
+        h.state_mut().dialog = Some(effectcraft_ui_egui::Dialog::CompSettings);
+        h.step();
+        release(h, to);
+        h.state_mut().dialog = None;
+        h.run_steps(2);
+    };
+    lose_release(&mut h);
+    let p1 = transform(&mut h, solid, "position");
+    assert_ne!(p1, p0, "the drag ran");
+    let from = body(&h, solid);
+    drag(&mut h, from, from + egui::vec2(40.0, 0.0));
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(transform(&mut h, solid, "position"), p1, "the next drag is its own undo step");
+    settle(&mut h);
+    lose_release(&mut h);
+    assert_eq!(tool_after_z(&mut h), Tool::Zoom, "Z picks its tool");
+}
+
+/// The same when another panel is maximized during the drag, so the viewer is not drawn at all.
+#[test]
+fn after_a_drag_whose_viewer_was_hidden_the_axis_keys_are_shortcuts_again() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    let to = start_layer_drag(&mut h, solid, egui::PointerButton::Primary);
+    h.state_mut().ui.maximized = Some(effectcraft_ui_egui::dock::PanelKind::Timeline);
+    h.step();
+    release(&mut h, to);
+    assert_eq!(tool_after_z(&mut h), Tool::Zoom, "Z picks its tool with the viewer hidden");
+}
+
+/// The check for a missed release asks about every button: a layer drag held by another one than
+/// the left still follows the pointer to its release.
+#[test]
+fn a_layer_drag_with_another_button_goes_the_pointer_s_whole_way() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    let a0 = centre(&h, &format!("viewer.anchor.{solid}"));
+    let to = start_layer_drag(&mut h, solid, egui::PointerButton::Secondary);
+    h.event(button_event(to, egui::PointerButton::Secondary, false));
+    h.run_steps(3);
+    let went = centre(&h, &format!("viewer.anchor.{solid}")) - a0;
+    // (snapping may add a few points)
+    assert!((went - egui::vec2(40.0, 25.0)).length() < 12.0, "{went:?}");
+}
+
+/// A key pressed after the button came up is no axis key of the drag that ended, even when both
+/// come in one input: it runs its shortcut, and the drag ends where the pointer left it.
+#[test]
+fn a_key_pressed_after_the_release_in_the_same_input_runs_its_shortcut() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    let p0 = transform(&mut h, solid, "position");
+    let to = start_layer_drag(&mut h, solid, egui::PointerButton::Primary);
+    h.input_mut().events.extend([button_event(to, egui::PointerButton::Primary, false), key_event(egui::Key::Y, true)]);
+    h.step();
+    h.event(key_event(egui::Key::Y, false));
+    h.run_steps(3);
+    assert_eq!(h.state().ui.tool, Tool::PanBehind, "Y picked its tool");
+    let p1 = transform(&mut h, solid, "position");
+    assert!((p1[0] - p0[0]).abs() > 1.0 && (p1[1] - p0[1]).abs() > 1.0, "the drag stayed free to its end: {p0:?} -> {p1:?}");
+}
+
+/// Drags `layer`'s body with X pressed on the way; the drag ends in the input `end`, given the
+/// point the pointer is at. Returns how far the layer moved, and takes it back.
+fn x_drag_ended_by(h: &mut Harness<'_, EffectcraftApp>, layer: u64, end: impl Fn(egui::Pos2) -> Vec<egui::Event>) -> Vec<f64> {
+    settle(h);
+    let p0 = transform(h, layer, "position");
+    let to = start_layer_drag(h, layer, egui::PointerButton::Primary);
+    h.event(key_event(egui::Key::X, true));
+    h.step();
+    h.input_mut().events.extend(end(to));
+    h.step();
+    h.input_mut().events.extend([
+        egui::Event::WindowFocused(true),
+        key_event(egui::Key::X, false),
+        egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+        button_event(to, egui::PointerButton::Primary, false),
+    ]);
+    h.run_steps(3);
+    let d = transform(h, layer, "position").iter().zip(&p0).map(|(a, b)| a - b).collect();
+    h.state_mut().session.execute("prop.set", json!({"layer": layer, "path": "transform/position", "value": p0})).unwrap();
+    d
+}
+
+/// What ends a drag kept on an axis leaves the layer on that axis: the key let go (or a Cmd pressed
+/// for a shortcut) after the button's release in the same input is not the drag's any more, nor is
+/// the clearing of all keys when the window loses focus. A key let go before the button in that
+/// input frees the drag. Breaks if the keys are read as they are at the end of the input.
+#[test]
+fn a_drag_kept_on_an_axis_ends_on_it_whatever_follows_the_release_in_its_input() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    let up = |pos| button_event(pos, egui::PointerButton::Primary, false);
+    for whole_path in [false, true] {
+        h.state_mut().session.execute("prefs.set", json!({"key": "composition.moveEntireMotionPath", "value": whole_path})).unwrap();
+        let mut drag = |end: &dyn Fn(egui::Pos2) -> Vec<egui::Event>| x_drag_ended_by(&mut h, solid, end);
+        let kept = drag(&|p| vec![up(p)]);
+        assert!(kept[0] > 10.0 && kept[1..] == [0.0; 2], "kept on X: {kept:?}");
+        assert_eq!(drag(&|p| vec![up(p), key_event(egui::Key::X, false)]), kept, "X let go after the button, whole path {whole_path}");
+        assert_eq!(drag(&|p| vec![up(p), egui::Event::ModifiersChanged(egui::Modifiers::COMMAND)]), kept, "Cmd after the button, whole path {whole_path}");
+        assert_eq!(drag(&|_| vec![egui::Event::WindowFocused(false)]), kept, "focus lost, whole path {whole_path}");
+        let freed = drag(&|p| vec![key_event(egui::Key::X, false), up(p)]);
+        assert!(freed[0] > 10.0 && freed[1] > 10.0, "X let go before the button, whole path {whole_path}: {freed:?}");
+    }
+}
+
+/// Shift takes nothing off a drag an axis key holds: the layer goes as far along its axis as without
+/// it, also when the pointer goes further across the screen than along that axis.
+#[test]
+fn shift_leaves_a_drag_an_axis_key_holds_its_whole_travel() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    let p0 = transform(&mut h, solid, "position");
+    let from = body(&h, solid);
+    let [plain, shift] = [egui::Modifiers::NONE, egui::Modifiers::SHIFT].map(|mods| {
+        drag_with_keys_and(&mut h, from, from + egui::vec2(15.0, 40.0), &[(4, egui::Key::X, true)], mods);
+        let p1 = transform(&mut h, solid, "position");
+        h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+        settle(&mut h);
+        p1[0] - p0[0]
+    });
+    assert!(plain > 10.0 && (plain - shift).abs() < 1e-6, "{plain} {shift}");
+}
