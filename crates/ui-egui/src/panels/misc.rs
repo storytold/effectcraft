@@ -537,6 +537,7 @@ pub fn history(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         } else if resp.hovered() {
             p.rect_filled(r, 0.0, t.hover);
         }
+        crate::panels::panel_kit::row_rule(&p, r.x_range(), r.max.y, t.separator);
         let x = r.min.x + 12.0 + n.depth as f32 * 14.0;
         if n.depth > 0 {
             // Branch marker.

@@ -120,6 +120,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             }
             transform_row(app, ui, &p, &layer, pr, &ectx, Rect::from_min_size(pos2(x0, y), vec2(w, ROW_H)), &mut actions);
             y += ROW_H;
+            crate::panels::panel_kit::row_rule(&p, egui::Rangef::new(x0, x0 + w), y, t.separator);
         }
         y += 10.0;
     }

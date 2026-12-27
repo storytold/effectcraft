@@ -812,6 +812,10 @@ pub(super) fn group_rows(
                         }
                     }
                 }
+                // Under the property's slider or dial when that is open: they are one row's worth.
+                if *y >= rect.min.y && r.min.y <= rect.max.y {
+                    crate::panels::panel_kit::row_rule(p, rect.x_range(), *y, t.separator);
+                }
             }
             Node::Group(sg) => {
                 // Paint strokes live in the Timeline only (AE's Paint shows Paint on Transparent).
@@ -829,6 +833,7 @@ pub(super) fn group_rows(
                     }
                     let name = p.text(pos2(tw.max.x + 6.0, r.center().y), Align2::LEFT_CENTER, &sg.name, Tokens::ui(12.0), t.text);
                     app.auto.add(&format!("effectControls.group.{}.name", sg.uid), name, &sg.name);
+                    crate::panels::panel_kit::row_rule(p, rect.x_range(), *y, t.separator);
                 }
                 if open {
                     let sub = fx.sub(&sg.match_id);

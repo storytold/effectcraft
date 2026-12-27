@@ -1,5 +1,6 @@
 //! Small immediate-mode controls shared by the Lumetri Scopes, Footage, Media Browser, Metadata,
-//! Progress and Content-Aware Fill panels. Each registers its automation id.
+//! Progress and Content-Aware Fill panels, each registering its automation id, and the line that
+//! keeps the rows of a list apart.
 
 use egui::{Align2, Rect, pos2, vec2};
 
@@ -69,4 +70,10 @@ pub fn exec(app: &mut EffectcraftApp, id: &str, p: serde_json::Value) -> Option<
 pub fn seconds(s: f64) -> String {
     let m = (s / 60.0).floor();
     format!("{}:{:05.2}", m as i64, s - m * 60.0)
+}
+
+/// A line just inside the lower edge (`bottom`) of a row, so the rows of a list read apart.
+/// Decoration only: draw it after the row's background.
+pub fn row_rule(p: &egui::Painter, x: egui::Rangef, bottom: f32, color: egui::Color32) {
+    p.hline(x, bottom - 0.5, egui::Stroke::new(1.0, color));
 }
