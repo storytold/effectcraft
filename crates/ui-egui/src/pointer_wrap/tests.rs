@@ -6,6 +6,8 @@ struct Scrub {
     value: f64,
     bounds: Rect,
     time: f64,
+    /// How long a frame takes.
+    pace: f64,
     accept_warp: bool,
     warps: Vec<Pos2>,
     standard: bool,
@@ -25,6 +27,7 @@ impl Scrub {
             value: 0.0,
             bounds: Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)),
             time: 0.0,
+            pace: 0.02,
             accept_warp: true,
             warps: Vec::new(),
             standard: false,
@@ -38,7 +41,7 @@ impl Scrub {
     }
 
     fn frame(&mut self, events: Vec<Event>, focused: bool) {
-        self.time += 0.02;
+        self.time += self.pace;
         let mut raw =
             RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), time: Some(self.time), events, focused, ..Default::default() };
         raw.events.push(Event::ModifiersChanged(self.modifiers));
@@ -271,8 +274,8 @@ fn monitor_rect_can_extend_beyond_the_app_and_have_a_negative_origin() {
     assert_eq!(s.value, value + 10.0);
 }
 
-/// The system can lose a warp (a tablet's or a remote mouse's next position undoes it): a drag left at the edge asks
-/// again after a moment, and whichever warp lands, however late, is no movement.
+/// A warp can be lost once (a position already on its way is applied after it): a drag left at the edge asks again
+/// after a moment, and whichever warp lands, however late, is no movement.
 #[test]
 fn a_warp_that_got_lost_is_asked_for_again_without_a_jump() {
     let mut s = Scrub::new();
@@ -294,6 +297,54 @@ fn a_warp_that_got_lost_is_asked_for_again_without_a_jump() {
     assert_eq!(s.value, value, "nor does the warp that lands");
     s.move_to(target + vec2(25.0, 0.0));
     assert_eq!(s.value, value + 25.0, "and the drag goes on from there");
+}
+
+/// Windows and X11 send no position while the pointer stands still against the edge; only the raw motion of the hand
+/// that keeps pushing arrives, and it shows the loss too.
+#[test]
+fn a_lost_warp_is_asked_for_again_while_the_hand_pushes_into_the_edge() {
+    let mut s = Scrub::new();
+    s.object = true;
+    s.begin();
+    s.move_to(pos2(799.0, 108.0));
+    let (target, value) = (s.warps[0], s.value);
+    for _ in 0..20 {
+        s.frame(vec![Event::MouseMoved(vec2(3.0, 0.0))], true);
+    }
+    assert_eq!(s.warps, [target, target], "the hand still pushes: once more");
+    assert_eq!(s.value, value, "asking again moves nothing");
+    s.move_to(target);
+    assert_eq!(s.value, value, "nor does the warp that lands");
+}
+
+/// A slow frame is no lost warp: the frame after the warp still holds the positions from before it, however late it is.
+#[test]
+fn a_warp_in_slow_frames_is_not_asked_for_twice_at_once() {
+    let mut s = Scrub::new();
+    s.object = true;
+    s.begin();
+    let edge = pos2(799.0, 108.0);
+    s.pace = 0.3;
+    s.move_to(edge);
+    s.move_to(edge);
+    assert_eq!(s.warps.len(), 1, "the first frame after the warp tells nothing about it");
+    s.move_to(edge);
+    assert_eq!(s.warps.len(), 2, "the next one does");
+}
+
+/// After a lost warp a hand that turns back crosses the middle of the screen: that is no landing.
+#[test]
+fn a_hand_that_turns_back_after_a_lost_warp_crosses_the_screen_without_a_jump() {
+    let mut s = Scrub::new();
+    s.object = true;
+    s.begin();
+    s.move_to(pos2(799.0, 108.0));
+    let value = s.value;
+    for step in 1..=10_u8 {
+        let x = 799.0 - 70.0 * f32::from(step);
+        s.move_to(pos2(x, 108.0));
+        assert_eq!(s.value, value - 70.0 * f64::from(step), "at {x}");
+    }
 }
 
 /// A hand that left the edge by itself before the warp landed gets no second warp from the middle of the screen.

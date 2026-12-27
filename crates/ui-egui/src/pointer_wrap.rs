@@ -10,9 +10,11 @@ struct State {
     numeric: Option<(Id, u64)>,
     offset: Vec2,
     pending: Option<(Pos2, Pos2)>,
-    /// When the pending warp was asked for (egui's time).
+    /// The real pointer's last position.
+    last: Option<Pos2>,
+    /// When the pending warp's wait began (egui's time): the first frame after it, as a warp goes out at a frame's end.
     #[cfg(any(not(target_arch = "wasm32"), test))]
-    asked: f64,
+    waits_since: Option<f64>,
     /// A number scrub ends its Undo group when it ends; a viewer drag keeps its own merge key.
     closes_undo: bool,
     /// The gesture runs on the middle button.
@@ -28,9 +30,13 @@ impl State {
 
     /// Move an event's position onto the continuous drag line. Rebase first when the OS has
     /// acknowledged a warp: events from before it must not count as another monitor-width move.
+    /// A landed warp is a leap to the other side; a hand that crosses the screen by itself gets
+    /// there in steps.
     fn shift(&mut self, p: &mut Pos2) {
+        let last = self.last.replace(*p);
         if let Some((from, to)) = self.pending
             && p.distance_sq(to) < p.distance_sq(from)
+            && last.is_none_or(|last| p.distance_sq(to) < p.distance_sq(last))
         {
             self.offset += from - to;
             self.pending = None;
@@ -39,8 +45,8 @@ impl State {
     }
 }
 
-/// How long a warp gets to land, in seconds. A pointer that moves after that and still stands at the
-/// edge has lost the warp (a position sent next, by a tablet or a remote mouse, can undo it).
+/// How long a warp gets to land, in seconds. A hand that moves after that while the pointer still
+/// stands at the edge shows that the warp was lost (a position already on its way can undo it).
 #[cfg(any(not(target_arch = "wasm32"), test))]
 const WARP_LANDS: f64 = 0.25;
 
@@ -275,7 +281,8 @@ fn finish_frame(ctx: &Context, bounds: Rect, warp: impl FnOnce(Pos2) -> Option<P
     let active = state.numeric.is_some_and(|(id, pass)| pass == ctx.cumulative_pass_nr() && ctx.is_being_dragged(id));
     let button = state.button();
     let (down, focused, virtual_pos, now, moved) = ctx.input(|i| {
-        let moved = i.events.iter().any(|e| matches!(e, Event::PointerMoved(_)));
+        // Raw motion too: Windows and X11 send no position while the pointer stands against the edge.
+        let moved = i.events.iter().any(|e| matches!(e, Event::PointerMoved(_) | Event::MouseMoved(_)));
         (i.pointer.button_down(button), i.focused, i.pointer.latest_pos(), i.time, moved)
     });
     if !active || !down || !focused {
@@ -290,15 +297,19 @@ fn finish_frame(ctx: &Context, bounds: Rect, warp: impl FnOnce(Pos2) -> Option<P
     // A lost warp is asked for again, and only a movement shows the loss: macOS sends no position
     // for a warp, so a resting hand's last one stays at the edge. Whichever of the two warps lands
     // is acknowledged once, so neither counts as movement.
-    if state.pending.is_some() && (!moved || now - state.asked < WARP_LANDS) {
-        return;
+    if state.pending.is_some() {
+        let since = state.waits_since.unwrap_or(now);
+        if !moved || now - since < WARP_LANDS {
+            ctx.data_mut(|d| d.get_temp_mut_or_default::<State>(state_id()).waits_since = Some(since));
+            return;
+        }
     }
     let destination = warp(to);
     ctx.data_mut(|d| {
         let state = d.get_temp_mut_or_default::<State>(state_id());
         if let Some(to) = destination {
             state.pending = Some((from, to));
-            state.asked = now;
+            state.waits_since = None;
         } else {
             // Unsupported backends keep ordinary dragging; do not retry/log every frame.
             state.disabled = true;
