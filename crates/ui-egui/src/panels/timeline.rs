@@ -6915,7 +6915,10 @@ fn prop_menu(
             row = row.check(selected);
         }
         let response = row.show(ui);
-        auto.add_response(&format!("timeline.prop.{uid}.menu.{key}"), &response.response, label);
+        // A menu laid out only to measure it reports an empty rect: only the shown item is registered.
+        if response.response.rect.is_positive() {
+            auto.add_response(&format!("timeline.prop.{uid}.menu.{key}"), &response.response, label);
+        }
         if response.ran {
             actions.push((cmd.into(), params));
         }
