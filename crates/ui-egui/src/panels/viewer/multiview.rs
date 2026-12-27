@@ -16,6 +16,7 @@ use serde_json::json;
 
 use super::{VIEW_CAM, ViewerMap, gizmo3d, gv2, layer_outline, layer_quad, snap_to_pixels};
 use crate::EffectcraftApp;
+use crate::panels::viewer_overlays::editing_path;
 use crate::state::PaneFrame;
 
 /// Space between neighbouring panes, in points.
@@ -189,7 +190,7 @@ pub(super) fn fit_map(area: Rect, comp: [f32; 2], frame: PaneFrame, fit_up_to_10
 /// part of its gizmo can be aimed at before the press that activates the pane. Registers
 /// `viewer.pane.{pos}.anchor.{layer}`, `viewer.pane.{pos}.gizmo.{layer}.{x|y|z}` and the rings' and
 /// scale handles' `viewer.pane.{pos}.gizmo.{layer}.{ring|scale}.{x|y|z}` where they show inside
-/// the pane.
+/// the pane. A layer whose path is being edited ([`editing_path`]) gets its outline only.
 pub(super) fn draw_selection(app: &mut EffectcraftApp, painter: &egui::Painter, map: &ViewerMap, ectx: &EvalCtx, pos: usize, view: Option<CameraState>) {
     if !app.layer_controls_visible() {
         return;
@@ -212,6 +213,11 @@ pub(super) fn draw_selection(app: &mut EffectcraftApp, painter: &egui::Painter, 
             continue;
         };
         painter.add(egui::Shape::closed_line(q.iter().map(|p| map.to_screen(*p)).collect(), Stroke::new(1.0, col)));
+        // While the layer's path is edited the press that activates the pane finds no gizmo there
+        // (as in the active pane), so none is offered here.
+        if editing_path(app, ectx, l) {
+            continue;
+        }
         let Some(tr) = l.transform() else { continue };
         let a = ectx.v3(l, tr, "anchor", [0.0; 3]);
         let c = m.apply(gv2(a[0], a[1]));

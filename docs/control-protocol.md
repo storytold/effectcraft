@@ -256,7 +256,8 @@ position: 0 top-left, 1 top-right, 2 bottom-left, 3 bottom-right; a press in any
 with 3D layers makes it the active pane), a side pane's `viewer.view.<n>.type` (its view selector,
 `n` = position + 1, entries `viewer.view.<n>.typeItem.<k>`), `viewer.pane.<pos>.anchor.<layer>` and
 `viewer.pane.<pos>.gizmo.<layer>.<x|y|z>`, `….ring.<x|y|z>` and `….scale.<x|y|z>` (the selected
-layers' controls a side pane shows); the
+layers' controls a side pane shows, no gizmo for a layer whose mask or shape path is being
+edited); the
 Graph Editor adds `timeline.graph.transformBox[.<i>]`,
 `timeline.graph.snap` and `timeline.graph.reference`. Use `ui.elements` to see what is on screen.
 

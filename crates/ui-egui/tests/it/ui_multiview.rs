@@ -817,3 +817,24 @@ fn a_focused_pane_leaves_the_keys_to_the_app() {
     h.run_steps(2);
     assert_eq!(h.state().ui.tool, effectcraft_ui_egui::state::Tool::Hand, "a tool shortcut runs");
 }
+
+/// While a layer's mask points are selected, a press finds no gizmo on it, so a side pane shows
+/// none (the press that activates the pane would not take it). Deselecting the points brings it
+/// back.
+#[test]
+fn a_side_pane_shows_no_gizmo_while_the_layers_mask_points_are_selected() {
+    let (mut h, solid) = harness(4);
+    let corners = [[10.0, 10.0], [50.0, 10.0], [50.0, 50.0], [10.0, 50.0]];
+    let mask = h.state_mut().session.execute("mask.new", json!({"layer": solid, "vertices": corners, "closed": true})).unwrap()["mask"].as_u64().unwrap();
+    h.state_mut().session.execute("layer.select", json!({"layers": [solid]})).unwrap();
+    let all: Vec<_> = (0..4).map(|i| json!({"layer": solid, "mask": mask, "index": i})).collect();
+    h.state_mut().session.execute("mask.selectVertices", json!({"vertices": all})).unwrap();
+    for (mode, part) in [("move", "x"), ("rotate", "ring.z"), ("scale", "scale.x")] {
+        h.state_mut().session.execute("view.gizmoMode", json!({"value": mode})).unwrap();
+        settle(&mut h);
+        assert!(h.state().auto.find(&format!("viewer.pane.1.gizmo.{solid}.{part}")).is_none(), "{part} is offered while the path is edited");
+    }
+    h.state_mut().session.execute("mask.selectVertices", json!({"vertices": []})).unwrap();
+    settle(&mut h);
+    assert!(h.state().auto.find(&format!("viewer.pane.1.gizmo.{solid}.scale.x")).is_some(), "back once no point is selected");
+}

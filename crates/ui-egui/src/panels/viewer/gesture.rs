@@ -69,8 +69,8 @@ pub(super) enum Gesture {
         others: Vec<(LayerId, f64, f64)>,
     },
     /// A rotation ring of the 3D gizmo (`gizmo3d`): turns X Rotation (`axis` 0), Y Rotation (1)
-    /// or Rotation (2, Z) of `layer` by the angle the pointer goes round the anchor point in the
-    /// ring's own plane.
+    /// or Rotation (2, Z) of `layer` and of `others` by the angle the pointer goes round the
+    /// anchor point of `layer` in the ring's own plane.
     RotateAxis {
         layer: LayerId,
         axis: usize,
@@ -82,17 +82,22 @@ pub(super) enum Gesture {
         turned: f64,
         /// The Rotation as the drag began.
         start: f64,
+        /// The other selected layers that turn too: their Rotation as the drag began and the way
+        /// their value goes for `layer`'s (−1: the other way).
+        others: Vec<(LayerId, f64, f64)>,
         /// The ring's plane seen from the view (`gizmo3d::PartKind::Ring`): takes a comp pixel to
         /// the point of the plane it shows.
         plane: [[f64; 3]; 3],
     },
-    /// A scale handle of the 3D gizmo: scales axis `axis` (Shift: all three) by 1 + the pointer's
+    /// A scale handle of the 3D gizmo: scales axis `axis` (Shift: all three) of `layer` and of
+    /// `others`, each from its own Scale, by 1 + the pointer's
     /// travel along `dir` (its unit direction on screen) / 72 points, never by less than 0.01 (a
     /// hundredth of its Scale as the drag began); an axis at 0 grows from 0 instead.
     ScaleAxis {
         layer: LayerId,
         axis: usize,
         start_scale: [f64; 3],
+        others: Vec<(LayerId, [f64; 3])>,
         dir: [f32; 2],
         /// Where the button went down (screen points): the travel is counted from here, so the
         /// frame of the release, which has the pointer's place but no total drag, counts too.

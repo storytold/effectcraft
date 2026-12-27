@@ -1,8 +1,8 @@
 //! The rotation rings and scale handles of a selected 3D layer's gizmo, beside its axis arrows
 //! (`phase_layers`): a ring turns the layer's X, Y or Z Rotation about the anchor point, a scale
-//! handle scales one of its axes. A press takes an arrow first, then a scale handle, then a ring,
-//! then the box handles and the layer itself; the middle of the gizmo stays the anchor point's,
-//! which drags the layer freely.
+//! handle scales one of its axes; both act on the other selected layers too ([`begin`]). A press
+//! takes an arrow first, then a scale handle, then a ring, then the box handles and the layer
+//! itself; the middle of the gizmo stays the anchor point's, which drags the layer freely.
 
 use std::f64::consts::TAU;
 
@@ -13,7 +13,10 @@ use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, Vec2, vec2};
 use serde_json::json;
 
 use super::tools::{AXIS_COLORS, Arrow, axis_arrows};
-use super::{EffectcraftApp, Gesture, Tool, ViewerMap, alt_copies, cam_state, project_segment, resize_cursor, rotate_value, three_d, turn_delta};
+use super::{
+    EffectcraftApp, Gesture, Tool, ViewerMap, alt_copies, anchor_in_comp, cam_state, project_segment, resize_cursor, rotate_value, rotation_sign,
+    selected_others, three_d, turn_delta,
+};
 
 const NAMES: [&str; 3] = ["x", "y", "z"];
 /// The property each ring turns: X Rotation, Y Rotation and Rotation (Z). Rings set Rotation, not
@@ -282,16 +285,27 @@ fn rings(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap) -> Vec<Part> {
     out
 }
 
+/// The columns of the 3 x 3 matrix that takes `(a, b, 1)`, the point `centre + a·u + b·v` of a
+/// plane, to `(x·w, y·w, w)` through the projection `pc` ([`plane_from_comp`]).
+fn plane_columns(pc: &Mat4, centre: Vec3, u: Vec3, v: Vec3) -> [[f64; 3]; 3] {
+    let [r0, r1, _, r3] = pc.0;
+    let column = |p: Vec3, one: f64| [r0, r1, r3].map(|r| r[0] * p.x + r[1] * p.y + r[2] * p.z + r[3] * one);
+    [column(u, 0.0), column(v, 0.0), column(centre, 1.0)]
+}
+
+fn determinant([[a, d, g], [b, e, h], [c, f, i]]: [[f64; 3]; 3]) -> f64 {
+    a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+}
+
 /// The plane through `centre` spanned by the ring radii `u` and `v` (world), traced back from the
 /// projection `pc` (to comp pixels): `pc` takes the plane's point `centre + a·u + b·v` to
 /// `(x·w, y·w, w)`, comp pixel `(x, y)` with `w` positive in front of the camera, which is a 3 x 3
 /// matrix times `(a, b, 1)`. Its inverse, returned, takes `(x, y, 1)` back to `(a, b, 1) / w`.
 /// None when it has no inverse (the plane seen edge-on).
 fn plane_from_comp(pc: &Mat4, centre: Vec3, u: Vec3, v: Vec3) -> Option<[[f64; 3]; 3]> {
-    let [r0, r1, _, r3] = pc.0;
-    let column = |p: Vec3, one: f64| [r0, r1, r3].map(|r| r[0] * p.x + r[1] * p.y + r[2] * p.z + r[3] * one);
-    let ([a, d, g], [b, e, h], [c, f, i]) = (column(u, 0.0), column(v, 0.0), column(centre, 1.0));
-    let det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+    let columns = plane_columns(pc, centre, u, v);
+    let [[a, d, g], [b, e, h], [c, f, i]] = columns;
+    let det = determinant(columns);
     let inv = [[e * i - f * h, c * h - b * i, b * f - c * e], [f * g - d * i, a * i - c * g, c * d - a * f], [d * h - e * g, b * g - a * h, a * e - b * d]]
         .map(|row| row.map(|x| x / det));
     (det != 0.0 && inv.iter().flatten().all(|x| x.is_finite())).then_some(inv)
@@ -434,70 +448,120 @@ pub(super) fn register(app: &mut EffectcraftApp, prefix: &str, parts: &[Part], a
     }
 }
 
+/// −1 when a growing (Z) Rotation turns `l` counter-clockwise in the current view, otherwise 1: a
+/// 3D layer by the side of it the view sees, through its own turn and its parents' (1 when it is
+/// seen edge-on), a 2D one by its parent ([`rotation_sign`]).
+fn z_turn_sign(ectx: &EvalCtx, l: &Layer) -> f64 {
+    if !l.is_3d() {
+        return rotation_sign(ectx, l);
+    }
+    let Some((tr, [_, _, frame])) = l.transform().zip(rotation_frames(ectx, l)) else { return 1.0 };
+    let turned = ectx.parents_matrix(l) * frame * Mat4::rotate_z(ectx.f(l, tr, "rotation", 0.0));
+    let pc = cam_state(ectx).projection(ectx.comp.width as f64, ectx.comp.height as f64);
+    let centre = ectx.world_matrix(l).apply(Vec3::from(ectx.v3(l, tr, "anchor", [0.0; 3])));
+    let columns = plane_columns(&pc, centre, turned.apply_vec(vec3(1.0, 0.0, 0.0)), turned.apply_vec(vec3(0.0, 1.0, 0.0)));
+    // (edge-on the determinant is 0 but for rounding)
+    let size: f64 = columns.iter().map(|c| c.iter().map(|x| x * x).sum::<f64>().sqrt()).product();
+    if determinant(columns) < -1e-9 * size { -1.0 } else { 1.0 }
+}
+
 /// The drag a press at `press` on `part` starts: a ring turns its Rotation about the anchor point,
-/// a scale handle scales. With `alt` (Option) the layer is copied first and the copy turns or
-/// scales, as an Option-drag on the layer or an arrow moves a copy (`alt_copies`); when the copy
-/// fails the layer itself turns or scales.
+/// a scale handle scales, and every other selected, unlocked 3D layer in front of the camera that
+/// has the property turns or scales with it, each from its own value. The Z ring turns selected 2D
+/// layers too, and each layer the same way on screen ([`z_turn_sign`]). With `alt` (Option) the
+/// layers are copied first and the copies turn or scale, as an Option-drag on a layer or an arrow
+/// moves copies (`alt_copies`); when the copy fails the layers themselves turn or scale.
 pub(super) fn begin(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, map: &ViewerMap, part: &Part, press: Pos2, alt: bool) -> Option<Gesture> {
     let l = ectx.comp.layer(part.layer)?;
-    let tr = l.transform()?;
+    l.transform()?;
     let rotation = ROTATIONS.get(part.axis)?;
-    // (read off the layer as the press found it: its copy starts out the same)
-    let copy = if alt { alt_copies(app, ui, &[l.id.0]).and_then(|c| c.first().copied()) } else { None };
-    let layer = copy.map_or(l.id, LayerId);
+    let property = match part.kind {
+        PartKind::Ring { .. } => *rotation,
+        PartKind::Scale { .. } => "scale",
+    };
+    let z_ring = property == "rotation";
+    // (A layer at or behind the camera stays: turning the camera the view looks through would
+    // swing the whole view.)
+    let others: Vec<&Layer> = selected_others(app, ectx.comp, l.id)
+        .into_iter()
+        .filter(|o| if o.is_3d() { anchor_in_comp(ectx, o).is_some() } else { z_ring })
+        .filter(|o| o.transform().is_some_and(|tr| tr.get(property).is_some()))
+        .collect();
+    // (read off the layers as the press found them: their copies start out the same)
+    let mut ids: Vec<u64> = std::iter::once(l.id).chain(others.iter().map(|o| o.id)).map(|id| id.0).collect();
+    if alt {
+        let n = ids.len();
+        ids = alt_copies(app, ui, &ids).filter(|copies| copies.len() == n).unwrap_or(ids);
+    }
+    let layer = LayerId(*ids.first()?);
+    let rest = ids.iter().skip(1).map(|id| LayerId(*id)).zip(others);
+    let turned_from = |o: &Layer| o.transform().map_or(0.0, |tr| ectx.f(o, tr, rotation, 0.0));
+    let scaled_from = |o: &Layer| o.transform().map_or([100.0; 3], |tr| ectx.v3(o, tr, "scale", [100.0; 3]));
     Some(match &part.kind {
         // (the pointer in comp pixels, not screen points, as the Rotation tool keeps it, so zooming
         // mid-drag doesn't turn the layer)
         PartKind::Ring { plane, .. } => {
             let last = map.to_comp(press);
+            let lead_sign = if z_ring { z_turn_sign(ectx, l) } else { 1.0 };
             Gesture::RotateAxis {
                 layer,
                 axis: part.axis,
                 last,
                 last_angle: plane_angle(plane, last),
                 turned: 0.0,
-                start: ectx.f(l, tr, rotation, 0.0),
+                start: turned_from(l),
+                others: rest.map(|(id, o)| (id, turned_from(o), if z_ring { z_turn_sign(ectx, o) * lead_sign } else { 1.0 })).collect(),
                 plane: *plane,
             }
         }
-        PartKind::Scale { dir, .. } => {
-            Gesture::ScaleAxis { layer, axis: part.axis, start_scale: ectx.v3(l, tr, "scale", [100.0; 3]), dir: [dir.x, dir.y], press }
-        }
+        PartKind::Scale { dir, .. } => Gesture::ScaleAxis {
+            layer,
+            axis: part.axis,
+            start_scale: scaled_from(l),
+            others: rest.map(|(id, o)| (id, scaled_from(o))).collect(),
+            dir: [dir.x, dir.y],
+            press,
+        },
     })
 }
 
 /// One frame of a ring drag `g` (`Gesture::RotateAxis`) with the pointer at `at` (comp pixels):
 /// the turn round the anchor point in the ring's plane since the last frame is added, as the
 /// Rotation tool counts it (on past a full turn), the gesture is stored back under `gid`, and the
-/// Rotation is set (Shift snaps it to 45° steps, as with the Rotation tool). In the ring's middle
-/// the pointer's angle round the anchor point means nothing (it swings half a turn as the pointer
-/// passes the anchor point): a step that goes into or through the middle adds nothing, even when a
-/// fast drag carries the pointer across it between two frames, so the turn waits and goes on from
-/// where the pointer comes out. A step from or to where no point of the ring's plane in front of
-/// the camera shows adds nothing either ([`turn_delta`] of an angle that is not a number).
+/// Rotation is set (Shift snaps it to 45° steps, as with the Rotation tool); the drag's other
+/// layers turn by the same angle. In the ring's middle the pointer's angle round the anchor point
+/// means nothing (it swings half a turn as the pointer passes the anchor point): a step that goes
+/// into or through the middle adds nothing, even when a fast drag carries the pointer across it
+/// between two frames, so the turn waits and goes on from where the pointer comes out. A step from
+/// or to where no point of the ring's plane in front of the camera shows adds nothing either
+/// ([`turn_delta`] of an angle that is not a number).
 pub(super) fn turn(app: &mut EffectcraftApp, ui: &egui::Ui, gid: egui::Id, g: Gesture, at: [f64; 2], shift: bool, merge: &str) {
-    let Gesture::RotateAxis { layer, axis, last, last_angle, turned, start, plane } = g else { return };
+    let Gesture::RotateAxis { layer, axis, last, last_angle, turned, start, others, plane } = g else { return };
     let angle = plane_angle(&plane, at);
     let middle = crosses_middle(&plane, last, at);
     let turned = if middle { turned } else { turned + turn_delta(last_angle, angle) };
-    ui.data_mut(|d| d.insert_temp(gid, Gesture::RotateAxis { layer, axis, last: at, last_angle: angle, turned, start, plane }));
+    ui.data_mut(|d| d.insert_temp(gid, Gesture::RotateAxis { layer, axis, last: at, last_angle: angle, turned, start, others: others.clone(), plane }));
     if middle {
         return;
     }
     let Some(rotation) = ROTATIONS.get(axis) else { return };
     let value = rotate_value(start, turned, shift);
-    let _ = app
-        .session
-        .execute("prop.set", json!({"layer": layer.0, "path": format!("transform/{rotation}"), "value": value, "merge": merge, "editAllSelected": true}));
+    let path = format!("transform/{rotation}");
+    for (lid, from, sign) in std::iter::once((layer, start, 1.0)).chain(others) {
+        let v = from + (value - start) * sign;
+        let _ = app.session.execute("prop.set", json!({"layer": lid.0, "path": path, "value": v, "merge": merge, "editAllSelected": true}));
+    }
 }
 
 /// One frame of a scale handle drag `g` (`Gesture::ScaleAxis`) with the pointer at `at` (screen
 /// points), the frame of the release included: the Scale [`scaled`] gives for the way from where
-/// the button went down.
+/// the button went down, for every layer of the drag from its own Scale.
 pub(super) fn scale(app: &mut EffectcraftApp, g: Gesture, at: Pos2, all: bool, merge: &str) {
-    let Gesture::ScaleAxis { layer, axis, start_scale, dir, press } = g else { return };
-    let value = scaled(start_scale, axis, at - press, dir, all);
-    let _ = app.session.execute("prop.set", json!({"layer": layer.0, "path": "transform/scale", "value": value, "merge": merge, "editAllSelected": true}));
+    let Gesture::ScaleAxis { layer, axis, start_scale, others, dir, press } = g else { return };
+    for (lid, start) in std::iter::once((layer, start_scale)).chain(others) {
+        let value = scaled(start, axis, at - press, dir, all);
+        let _ = app.session.execute("prop.set", json!({"layer": lid.0, "path": "transform/scale", "value": value, "merge": merge, "editAllSelected": true}));
+    }
 }
 
 /// The Scale for a scale handle dragged `d` points: `start` with axis `axis` (every axis with

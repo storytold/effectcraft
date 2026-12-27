@@ -749,10 +749,7 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
             }
             // Path editing keeps vertices and tangents visible without the layer's transform
             // box competing with them (#1220). The path's own free-transform box is separate.
-            let editing_path = paths.iter().any(|p| {
-                p.layer == l.id && (app.ui.tool.is_pen() || (app.ui.tool == Tool::Selection && sel_vertices.iter().any(|v| v.layer == l.id && v.mask == p.uid)))
-            });
-            if editing_path {
+            if ov::editing_path(app, ectx, l) {
                 continue;
             }
             let Some((m, q, _)) = layer_quad(ectx, l) else {
@@ -1345,7 +1342,8 @@ fn phase_press(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
         ui.data_mut(|d| d.remove::<Gesture>(egui::Id::unique("viewer-gesture")));
     }
     // On-canvas text editing (Type tool, double-click a text layer) owns its clicks and drags.
-    let text_owns = super::viewer_text::hook(app, ui, &painter, &map, ectx, resp, space_pan);
+    let on_gizmo = resp.interact_pointer_pos().is_some_and(|pos| gizmo3d::part_at(&v.gizmo_hits, pos).is_some());
+    let text_owns = super::viewer_text::hook(app, ui, &painter, &map, ectx, resp, (space_pan, on_gizmo));
     v.mods = mods;
     v.space_pan = space_pan;
     v.text_owns = text_owns;
@@ -2456,6 +2454,8 @@ fn phase_clicked(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Response
                     let _ = app.session.execute("mask.selectVertices", json!({"vertices": [me], "add": mods.shift, "toggle": mods.shift}));
                 }
             }
+            // A click on a gizmo ring or scale handle, wherever it lies, keeps the selection.
+            _ if gizmo3d::part_at(&v.gizmo_hits, pos).is_some() => {}
             // The Roto Brush paints in the Layer panel only: select as usual and say so.
             rt if rt.roto_kind(false).is_some() => {
                 if click_pick(app, ectx, cpt, mods.shift).is_none() {
@@ -2508,6 +2508,8 @@ fn phase_dblclick(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Respons
     {
         return;
     }
+    // A double-click on a gizmo ring or scale handle reaches no path, precomp or layer under it.
+    let on_gizmo = resp.interact_pointer_pos().is_some_and(|pos| gizmo3d::part_at(&v.gizmo_hits, pos).is_some());
     let handle_hits = std::mem::take(&mut v.handle_hits);
     let vertex_hits = std::mem::take(&mut v.vertex_hits);
     let paths = std::mem::take(&mut v.paths);
@@ -2520,7 +2522,8 @@ fn phase_dblclick(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Respons
         && !text_owns
         && app.ui.tool == Tool::Selection
         && let Some(pos) = resp.interact_pointer_pos()
-        && let Some((l, m)) = vertex_at(pos, false).map(|h| (h.layer, h.mask)).or_else(|| ov::segment_at(&paths, &map, pos, 6.0).map(|s| (s.0, s.1)))
+        && let Some((l, m)) =
+            vertex_at(pos, false).map(|h| (h.layer, h.mask)).or_else(|| ov::segment_at(&paths, &map, pos, 6.0).filter(|_| !on_gizmo).map(|s| (s.0, s.1)))
     {
         // Double-click a path: all its points selected in a free-transform box (Layer ▸ Mask and
         // Shape Path ▸ Free Transform Points), so dragging any of them, or inside the box, moves
@@ -2532,6 +2535,7 @@ fn phase_dblclick(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Respons
         ov::begin_free_transform(&ctx, l, m);
     } else if resp.double_clicked()
         && !text_owns
+        && !on_gizmo
         && !app.ui.tool.is_pen()
         && let Some(pos) = resp.interact_pointer_pos()
     {

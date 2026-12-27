@@ -632,3 +632,144 @@ fn a_locked_layer_keeps_its_arrows_in_every_mode() {
         assert_eq!(paths, 0, "a locked layer in {mode} with {tool:?} shows no ring");
     }
 }
+
+/// A click at `at`: pressed and released where it is.
+fn click_at(h: &mut Harness<'_, EffectcraftApp>, at: Pos2) {
+    drag_through(h, &[at, at]);
+}
+
+/// A click on a ring or a scale handle outside the layer keeps the selection, with the Selection
+/// tool and with the Rotation tool; a click beside the gizmo still deselects.
+#[test]
+fn a_click_on_a_ring_or_a_scale_handle_keeps_the_selection() {
+    for (mode, tool, part) in [("rotate", Tool::Selection, "ring.z"), ("scale", Tool::Selection, "scale.x"), ("move", Tool::Rotate, "ring.z")] {
+        let (mut h, solid) = harness(mode);
+        h.state_mut().ui.tool = tool;
+        run(&mut h, "view.3d.custom1");
+        // Small enough that the rings and handles lie outside it.
+        h.state_mut().session.execute("prop.set", json!({"layer": solid, "path": "transform/scale", "value": [10.0, 10.0, 100.0]})).unwrap();
+        settle(&mut h);
+        let selected = h.state().session.state.selected_layers.clone();
+        let on = centre(&h, &format!("viewer.gizmo.{solid}.{part}"));
+        click_at(&mut h, on);
+        assert_eq!(h.state().session.state.selected_layers, selected, "a click on {part} with {tool:?}");
+        let a = centre(&h, &format!("viewer.anchor.{solid}"));
+        click_at(&mut h, a + vec2(150.0, 90.0));
+        assert!(h.state().session.state.selected_layers.is_empty(), "a click beside the gizmo with {tool:?} deselects");
+    }
+}
+
+/// A double-click on a ring over a precomp opens nothing, and over a text layer starts no text
+/// editing: the press is the gizmo's.
+#[test]
+fn a_double_click_on_a_ring_opens_nothing_under_it() {
+    for under in ["precomp", "text"] {
+        let mut s = Session::default();
+        let inner = s.execute("comp.new", json!({"name": "Inner", "width": 640, "height": 360, "duration": 2})).unwrap()["comp"].as_u64().unwrap();
+        s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
+        if under == "precomp" {
+            s.execute("layer.addItem", json!({"item": inner})).unwrap();
+        } else {
+            s.execute("layer.newText", json!({"text": "MMMMMMMMMM\nMMMMMMMMMM\nMMMMMMMMMM", "size": 72, "position": [100, 120]})).unwrap();
+        }
+        let solid = s.execute("layer.newSolid", json!({"color": "#ff0000", "width": 20, "height": 20})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.setSwitch", json!({"layer": solid, "switch": "threeD", "value": true})).unwrap();
+        s.execute("layer.select", json!({"layers": [solid]})).unwrap();
+        s.execute("view.gizmoMode", json!({"value": "rotate"})).unwrap();
+        let mut h = Harness::builder()
+            .with_size(vec2(1600.0, 1000.0))
+            .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+            .build_eframe(|_| EffectcraftApp::new(s));
+        settle(&mut h);
+        let comp = h.state().session.active_comp_id();
+        let at = centre(&h, &format!("viewer.gizmo.{solid}.ring.z"));
+        h.event(Event::PointerMoved(at));
+        h.step();
+        // Both clicks in one frame, so they count as a double-click at the harness's long steps.
+        for pressed in [true, false, true, false] {
+            h.input_mut().events.push(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        }
+        h.run_steps(3);
+        assert_eq!(h.state().session.active_comp_id(), comp, "{under}: the comp stays");
+        assert!(h.state().session.state.text_edit.is_none(), "{under}: no text editing");
+        assert_eq!(h.state().session.state.selected_layers.iter().map(|l| l.0).collect::<Vec<_>>(), [solid], "{under}: the selection stays");
+    }
+}
+
+/// A selected solid away from the middle of the comp, for tests that drag several layers.
+fn add_solid(h: &mut Harness<'_, EffectcraftApp>, x: f64, three_d: bool) -> u64 {
+    let s = &mut h.state_mut().session;
+    let id = s.execute("layer.newSolid", json!({"color": "#00ff00", "width": 40, "height": 40})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layer": id, "switch": "threeD", "value": three_d})).unwrap();
+    s.execute("prop.set", json!({"layer": id, "path": "transform/position", "value": [x, 60.0, 0.0]})).unwrap();
+    id
+}
+
+/// A ring drag turns every selected, unlocked layer that has that Rotation, as the Rotation tool's
+/// drag on a layer does, in one undo step: the Z ring 2D layers too, each the same way on screen
+/// (one seen from behind the other way in value). Option/Alt turns copies of them all.
+#[test]
+fn a_ring_drag_turns_every_selected_layer() {
+    for (mode, tool) in [("rotate", Tool::Selection), ("move", Tool::Rotate)] {
+        let (mut h, solid) = harness(mode);
+        let other = add_solid(&mut h, 80.0, true);
+        let back = add_solid(&mut h, 560.0, true);
+        let flat = add_solid(&mut h, 200.0, false);
+        let locked = add_solid(&mut h, 440.0, true);
+        let s = &mut h.state_mut().session;
+        s.execute("prop.set", json!({"layer": back, "path": "transform/rotationY", "value": 180.0})).unwrap();
+        s.execute("prop.set", json!({"layer": other, "path": "transform/rotation", "value": 10.0})).unwrap();
+        s.execute("layer.setSwitch", json!({"layer": locked, "switch": "locked", "value": true})).unwrap();
+        s.execute("layer.select", json!({"layers": [solid, other, back, flat, locked]})).unwrap();
+        h.state_mut().ui.tool = tool;
+        run(&mut h, "view.3d.default");
+        let layers = [solid, other, back, flat, locked];
+        let before = layers.map(|l| rot(&mut h, l, "rotation"));
+        turn_ring(&mut h, solid, "z", Modifiers::NONE);
+        let after = layers.map(|l| rot(&mut h, l, "rotation"));
+        let [lead, o, b, f, l] = std::array::from_fn(|i| after[i] - before[i]);
+        assert!(lead.abs() > 20.0, "{tool:?}: the ring turned: {lead}");
+        assert!((o - lead).abs() < 1e-6 && (f - lead).abs() < 1e-6, "{tool:?}: 3D and 2D layers turn alike: {lead} {o} {f}");
+        assert!((b + lead).abs() < 1e-6, "{tool:?}: seen from behind, the value goes the other way: {lead} {b}");
+        assert_eq!(l, 0.0, "{tool:?}: a locked layer stays");
+        h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(layers.map(|l| rot(&mut h, l, "rotation")), before, "{tool:?}: one undo step");
+    }
+    let (mut h, solid) = harness("rotate");
+    let other = add_solid(&mut h, 80.0, true);
+    let flat = add_solid(&mut h, 200.0, false);
+    h.state_mut().session.execute("layer.select", json!({"layers": [solid, other, flat]})).unwrap();
+    run(&mut h, "view.3d.custom1");
+    let count = layer_count(&h);
+    turn_ring(&mut h, solid, "x", Modifiers::ALT);
+    assert_eq!(layer_count(&h), count + 2, "copies of the two 3D layers");
+    assert_eq!([solid, other].map(|l| rot(&mut h, l, "rotationX")), [0.0; 2], "the originals stay");
+    let copies: Vec<u64> = h.state().session.state.selected_layers.iter().map(|l| l.0).collect();
+    let turned: Vec<f64> = copies.iter().map(|&l| rot(&mut h, l, "rotationX")).collect();
+    assert!(turned.len() == 2 && turned[0].abs() > 20.0 && turned[0] == turned[1], "both copies turned: {turned:?}");
+}
+
+/// A scale handle scales every selected, unlocked 3D layer by the same factor, each from its own
+/// Scale, in one undo step; 2D and locked layers stay.
+#[test]
+fn a_scale_handle_scales_every_selected_3d_layer() {
+    let (mut h, solid) = harness("scale");
+    let other = add_solid(&mut h, 80.0, true);
+    let flat = add_solid(&mut h, 200.0, false);
+    let locked = add_solid(&mut h, 440.0, true);
+    let s = &mut h.state_mut().session;
+    s.execute("prop.set", json!({"layer": other, "path": "transform/scale", "value": [50.0, 80.0, 100.0]})).unwrap();
+    s.execute("layer.setSwitch", json!({"layer": locked, "switch": "locked", "value": true})).unwrap();
+    s.execute("layer.select", json!({"layers": [solid, other, flat, locked]})).unwrap();
+    run(&mut h, "view.3d.custom1");
+    let layers = [solid, other, flat, locked];
+    let before = layers.map(|l| vec3(&mut h, l, "scale"));
+    pull_handle(&mut h, solid, "x", Modifiers::NONE);
+    let after = layers.map(|l| vec3(&mut h, l, "scale"));
+    let factor = after[0][0] / before[0][0];
+    assert!(factor > 1.2, "the handle scaled: {factor}");
+    assert!((after[1][0] / before[1][0] - factor).abs() < 1e-6 && after[1][1..] == before[1][1..], "the other 3D layer's X alike: {:?}", after[1]);
+    assert_eq!(after[2..], before[2..], "the 2D and the locked layer stay");
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(layers.map(|l| vec3(&mut h, l, "scale")), before, "one undo step");
+}
