@@ -109,6 +109,9 @@ struct Grabs {
     roi: Vec<Pos2>,
     /// Visible, unlocked guides on screen: (x or y, vertical).
     guides: Vec<(f32, bool)>,
+    /// The mask outlines a press takes (none locked), and the view that shows them.
+    outlines: Vec<ov::PathInfo>,
+    map: Option<ViewerMap>,
 }
 
 /// The egui data key of the viewer's [`Grabs`] for the current pass.
@@ -117,8 +120,8 @@ fn grabs_id() -> egui::Id {
 }
 
 /// Whether a Selection-tool press at `pos` grabs one of the viewer's own controls (a layer's
-/// bounding-box handle or gizmo arrow, a mask vertex or tangent, a motion-path key, a guide, a
-/// region-of-interest handle) instead of the layer under it, with the reach the viewer gives
+/// bounding-box handle or gizmo arrow, a mask vertex, tangent or outline, a motion-path key, a
+/// guide, a region-of-interest handle) instead of the layer under it, with the reach the viewer gives
 /// them. An overlay that takes presses on a layer leaves these to the viewer.
 pub(crate) fn grabs_at(ctx: &egui::Context, pos: Pos2) -> bool {
     ctx.data(|d| {
@@ -131,6 +134,7 @@ pub(crate) fn grabs_at(ctx: &egui::Context, pos: Pos2) -> bool {
             || axis_at(&g.axes, pos).is_some()
             || g.roi.iter().any(|h| h.distance(pos) < 6.0)
             || g.guides.iter().any(|&(at, vertical)| (if vertical { pos.x } else { pos.y } - at).abs() < 4.0)
+            || g.map.is_some_and(|map| ov::mask_edge_at(&g.outlines, &map, pos, 6.0).is_some())
     })
 }
 
@@ -1418,8 +1422,8 @@ fn begin_vertex_drag(app: &mut EffectcraftApp, map: &ViewerMap, h: &VertexHit, p
 /// Drag the whole mask `p`, taken on its outline at comp point `edge`, selecting all its points
 /// first (Shift: adding them).
 fn begin_outline_drag(app: &mut EffectcraftApp, map: &ViewerMap, p: &ov::PathInfo, edge: [f64; 2], press: Pos2, add: bool) -> Option<Gesture> {
-    // As for a point: a layer with no inverse (scaled to nothing) is not dragged.
-    let inv = p.m.inverse()?;
+    // A layer with no inverse (scaled to nothing) or seen edge-on is not dragged.
+    let inv = drag_inverse(&p.m)?;
     let held = app.session.state.selected_vertices.iter().filter(|v| v.layer == p.layer && v.mask == p.uid).count();
     if held != p.sp.vertices.len() {
         let _ = app.session.execute("mask.selectVertices", json!({"vertices": all_points(p), "add": add}));
@@ -1498,7 +1502,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
         let reach = vertex_grab_radius(pos, handle_hits.iter().map(|(_, _, h, _)| *h));
         vertex_hits.iter().rev().filter(|h| h.tangent.is_some() == tangents).find(|h| h.pos.distance(pos) < reach).copied()
     };
-    let outline_at = |pos: Pos2| tools::outline_at(&paths, &map, &axis_hits, handle_hits.iter().map(|(_, _, h, _)| *h), pos);
+    let outline_at = |pos: Pos2| tools::outline_at(&paths, comp, &map, &axis_hits, handle_hits.iter().map(|(_, _, h, _)| *h), pos);
     let puppet_layer = |app: &mut EffectcraftApp, cpt: [f64; 2]| -> Option<LayerId> {
         if puppet_layers.is_empty() {
             return pick(app, ectx, cpt, false);
@@ -2257,7 +2261,7 @@ fn phase_clicked(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Response
         let reach = vertex_grab_radius(pos, handle_hits.iter().map(|(_, _, h, _)| *h));
         vertex_hits.iter().rev().filter(|h| h.tangent.is_some() == tangents).find(|h| h.pos.distance(pos) < reach).copied()
     };
-    let outline_at = |pos: Pos2| tools::outline_at(&paths, &map, &v.axis_hits, handle_hits.iter().map(|(_, _, h, _)| *h), pos);
+    let outline_at = |pos: Pos2| tools::outline_at(&paths, comp, &map, &v.axis_hits, handle_hits.iter().map(|(_, _, h, _)| *h), pos);
     let puppet_layer = |app: &mut EffectcraftApp, cpt: [f64; 2]| -> Option<LayerId> {
         if puppet_layers.is_empty() {
             return pick(app, ectx, cpt, false);
@@ -2501,6 +2505,8 @@ fn phase_tail(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
         axes: v.axis_hits.clone(),
         roi: roi.unwrap_or_default(),
         guides,
+        outlines: tools::outline_paths(comp, &v.paths).filter(|p| p.is_mask && !p.locked).cloned().collect(),
+        map: Some(map),
     };
     ctx.data_mut(|d| d.insert_temp(grabs_id(), grabs));
     // 3D Camera Tracker points, targets and their menu (on top of the viewer's gestures while
@@ -2563,12 +2569,12 @@ mod view;
 use frame::{empty_state, rect_of, show_frame};
 pub(crate) use frame::{extended_region, minify_factor, snap_to_pixels, styled_line, zoom_sampler, zoom_texture_options};
 use geometry::{
-    HandleDrag, anchor_in_comp, cam_state, drag_axis, drag_ratio, handle_axes, handle_cursor, handle_point, one_axis, quad_intersects_box, rotate_value,
-    rotation_sign, selected_others, snap_handle, turn_delta,
+    HandleDrag, anchor_in_comp, cam_state, drag_axis, drag_inverse, drag_ratio, handle_axes, handle_cursor, handle_point, one_axis, quad_intersects_box,
+    rotate_value, rotation_sign, selected_others, snap_handle, turn_delta,
 };
 #[cfg(test)]
 use geometry::{box_corners, project_clipped, project_segment};
-pub(crate) use geometry::{from_effect_space, fx2c, l2c, layer_outline, layer_quad, path_vertex_delta};
+pub(crate) use geometry::{from_effect_space, fx2c, in_front, l2c, layer_outline, layer_quad, path_vertex_delta};
 use gesture::{Gesture, HANDLE, ROTO_HINT, VERTEX_GRAB, pen_id, roi_drag, roi_handles, vertex_grab_radius};
 pub(crate) use shapes::{click_pick, layer_at, layer_at_including_locked, layer_hit, layers_at, pick, selectable_layers};
 use shapes::{create_shape, draw_shape_ghost, shape_drag};

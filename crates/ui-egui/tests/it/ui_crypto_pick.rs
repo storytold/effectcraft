@@ -1892,3 +1892,24 @@ fn losing_the_focus_drops_a_held_press() {
     assert_eq!((selection(&h, &ids), pick_steps(&h)), (String::new(), 0));
     let _ = std::fs::remove_dir_all(&ids.dir);
 }
+
+/// With the Cryptomatte effect selected (the Selection tool picks then), a press on a mask's
+/// outline is the mask's, not a matte pick.
+#[test]
+fn a_press_on_a_mask_outline_picks_no_matte() {
+    let (mut s, ids) = crypto_session("outline", 370, 290, false);
+    let corners = [[60.0, 60.0], [300.0, 60.0], [300.0, 220.0], [60.0, 220.0]];
+    s.execute("mask.new", json!({"layer": ids.layer, "vertices": corners, "closed": true})).unwrap();
+    let fx = s.active_comp().unwrap().layers[0].effects().unwrap().groups().last().unwrap().uid;
+    s.state.selected_layers = vec![LayerId(ids.layer)];
+    s.state.selected_props = vec![(LayerId(ids.layer), fx)];
+    s.state.selected_vertices.clear();
+    let mut h = harness(s, vec2(1600.0, 1000.0), 1.0, 400.0);
+    h.state_mut().ui.viewer.show_layer_controls = true;
+    settle(&mut h);
+    assert_eq!(selection(&h, &ids), "");
+    let edge = comp_to_screen(&h.ctx, [180.0, 60.0]).unwrap();
+    click(&mut h, edge, Modifiers::NONE);
+    assert_eq!(selection(&h, &ids), "", "no matte picked");
+    assert_eq!(h.state().session.state.selected_vertices.len(), 4, "the mask's points are selected");
+}

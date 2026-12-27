@@ -108,9 +108,15 @@ pub(crate) fn insert_at(paths: &[PathInfo], map: &ViewerMap, pos: Pos2, tol: f32
 /// The mask (not a shape path) whose outline passes within `tol` points of `pos`, and the comp point
 /// of the outline nearest `pos`: a press there selects that mask and a drag moves it. Every unlocked
 /// mask of the layer counts, the nearest outline wins.
-pub(crate) fn mask_edge_at<'a>(paths: &'a [PathInfo], map: &ViewerMap, pos: Pos2, tol: f32) -> Option<(&'a PathInfo, [f64; 2])> {
-    let (layer, uid, i, t) = segment_at(paths.iter().filter(|p| p.is_mask && !p.locked), map, pos, tol)?;
-    let p = paths.iter().find(|p| p.is_mask && p.layer == layer && p.uid == uid)?;
+pub(crate) fn mask_edge_at<'a>(
+    paths: impl IntoIterator<Item = &'a PathInfo, IntoIter: Clone>,
+    map: &ViewerMap,
+    pos: Pos2,
+    tol: f32,
+) -> Option<(&'a PathInfo, [f64; 2])> {
+    let masks = paths.into_iter().filter(|p| p.is_mask && !p.locked);
+    let (layer, uid, i, t) = segment_at(masks.clone(), map, pos, tol)?;
+    let p = masks.clone().find(|p| p.layer == layer && p.uid == uid)?;
     let c = segment(&p.sp, i)?;
     let q = cubic(c[0], c[1], c[2], c[3], t);
     let at = p.m.apply(gv2(q[0], q[1]));
@@ -136,7 +142,8 @@ pub(crate) fn segment_at<'a>(paths: impl IntoIterator<Item = &'a PathInfo>, map:
 /// The screen distance from `pos` to the cubic `c` (path space, `m` takes it to the comp) and the
 /// Bezier parameter of the nearest point. An affine `m` keeps it a cubic on screen, so the nearest
 /// point is exact however big or magnified the curve is. A projective one (a 3D layer) is measured to
-/// straight pieces, split until none lies more than about half a point off its chord.
+/// straight pieces, split until none lies more than about half a point off its chord; what reaches
+/// behind the camera is left out.
 fn nearest_on_segment(c: [[f64; 2]; 4], m: &Mat3, map: &ViewerMap, pos: Pos2) -> Option<(f32, f64)> {
     let screen = |q: [f64; 2]| {
         let cq = m.apply(gv2(q[0], q[1]));
@@ -171,7 +178,18 @@ fn nearest_on_segment(c: [[f64; 2]; 4], m: &Mat3, map: &ViewerMap, pos: Pos2) ->
     work.reverse();
     while let Some((t0, p0, t1, p1, depth)) = work.pop() {
         let tm = (t0 + t1) / 2.0;
+        // Which of the piece's five samples are in front of the camera.
+        let seen = [0.0, 0.25, 0.5, 0.75, 1.0].map(|part| super::viewer::in_front(m, cubic(c[0], c[1], c[2], c[3], t0 + (t1 - t0) * part)));
+        if !seen.contains(&true) {
+            continue;
+        }
         let pm = at(tm);
+        // A piece that crosses the near plane is split down to it.
+        if seen.contains(&false) && depth < MAX_DEPTH {
+            work.push((tm, pm, t1, p1, depth + 1));
+            work.push((t0, p0, tm, pm, depth + 1));
+            continue;
+        }
         let off = |part: f32| at(t0 + (t1 - t0) * f64::from(part)).distance(p0.lerp(p1, part));
         let dev = pm.distance(p0.lerp(p1, 0.5)).max(off(0.25)).max(off(0.75));
         if !(dev <= 0.25 || depth >= MAX_DEPTH) {
@@ -186,7 +204,10 @@ fn nearest_on_segment(c: [[f64; 2]; 4], m: &Mat3, map: &ViewerMap, pos: Pos2) ->
             work.push((t0, p0, tm, pm, depth + 1));
             continue;
         }
-        for (from, to, ta, tb) in [(p0, pm, t0, tm), (pm, p1, tm, t1)] {
+        for (from, to, ta, tb, drawn) in [(p0, pm, t0, tm, seen[0] && seen[2]), (pm, p1, tm, t1, seen[2] && seen[4])] {
+            if !drawn {
+                continue;
+            }
             let piece = to - from;
             let len2 = piece.length_sq();
             let s = if len2 > 0.0 { ((pos - from).dot(piece) / len2).clamp(0.0, 1.0) } else { 0.0 };
@@ -1231,6 +1252,24 @@ mod tests {
         assert!(mask_edge_at(std::slice::from_ref(&mask), &map, on_the_edge, 6.0).is_some());
         mask.locked = true;
         assert!(mask_edge_at(std::slice::from_ref(&mask), &map, on_the_edge, 6.0).is_none());
+    }
+
+    /// A mask outline reaching behind the camera is not hit at the mirrored place its hidden part
+    /// would project to; its part in front still is.
+    #[test]
+    fn a_mask_outline_behind_the_camera_is_not_hit() {
+        // w = 1 + y / 100: behind the camera from y = -100 up
+        let m = Mat3([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.01, 1.0]]);
+        let mut mask = info(vec![[50.0, 50.0], [50.0, -150.0]], false);
+        mask.m = m;
+        let map = ViewerMap { origin: Pos2::ZERO, zoom: 1.0, comp: [100.0, 100.0], area: Rect::EVERYTHING };
+        let at = |y: f64| {
+            let q = m.apply(gv2(50.0, y));
+            map.to_screen([q.x, q.y])
+        };
+        let paths = [mask];
+        assert!(mask_edge_at(&paths, &map, at(0.0), 6.0).is_some(), "the part in front");
+        assert!(mask_edge_at(&paths, &map, at(-150.0), 6.0).is_none(), "behind the camera there");
     }
 
     /// A piece of a 3D layer's outline that bends one way and then the other has its middle on its

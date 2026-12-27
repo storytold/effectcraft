@@ -230,6 +230,43 @@ fn drag(h: &mut Harness<'_, EffectcraftApp>, from: egui::Pos2, to: egui::Pos2) {
     h.run_steps(3);
 }
 
+/// A layer turned a quarter turn is seen edge-on: its mask outline is not dragged, where a step of
+/// the pointer used to throw the points very far away.
+#[test]
+fn a_mask_outline_of_a_layer_seen_edge_on_is_not_dragged() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    h.state_mut().session.execute("prop.set", json!({"layer": solid, "path": "transform/rotationY", "value": 90.0})).unwrap();
+    h.state_mut().session.execute("view.3d.front", json!({})).unwrap();
+    settle(&mut h);
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    let top = centre(&h, &format!("viewer.handle.{solid}.4"));
+    let vertices = [[100.0, 20.0], [160.0, 20.0], [160.0, 180.0], [100.0, 180.0]];
+    let s = &mut h.state_mut().session;
+    let mask = s.execute("mask.new", json!({"layer": solid, "vertices": vertices, "closed": true})).unwrap()["mask"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [solid]})).unwrap();
+    s.execute("mask.selectVertices", json!({"vertices": []})).unwrap();
+    settle(&mut h);
+    let points = |h: &Harness<'_, EffectcraftApp>| {
+        let comp = h.state().session.active_comp().unwrap();
+        let l = comp.layer(effectcraft_engine::project::LayerId(solid)).unwrap();
+        l.masks().unwrap().groups().find(|g| g.uid == mask).unwrap().get("path").unwrap().value.as_path().unwrap().vertices.clone()
+    };
+    let before = points(&h);
+    // Halfway up to the top edge: on the collapsed outline, clear of its points and the handles.
+    let at = a + (top - a) * 0.5;
+    h.event(egui::Event::PointerMoved(at));
+    h.step();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        h.step();
+    }
+    h.run_steps(3);
+    assert_eq!(h.state().session.state.selected_vertices.len(), 4, "premise: the press is on the outline");
+    settle(&mut h);
+    drag(&mut h, at, at + egui::vec2(40.0, 0.0));
+    assert_eq!(points(&h), before, "the mask stays");
+}
+
 /// A selected 3D solid (`w` x `h`) in an empty 640x360 comp seen by the default camera.
 fn gizmo_harness(w: u32, h: u32) -> (Harness<'static, EffectcraftApp>, u64) {
     let mut s = Session::default();

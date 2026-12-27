@@ -1504,6 +1504,23 @@ fn a_mask_outline_taken_beside_it_snaps_itself_to_a_guide() {
     assert!((points[0][1] - 120.0).abs() < 0.01, "the top edge is on the guide: {points:?}");
 }
 
+/// A locked layer can be selected (from the Timeline), but the outlines of its masks are no target.
+#[test]
+fn a_mask_outline_of_a_locked_layer_is_not_dragged() {
+    let mut h = harness();
+    let uid = long_edge_mask(&mut h);
+    let plate = layer_id(&h, "Plate");
+    h.state_mut().session.execute("layer.setSwitch", json!({"layer": plate, "switch": "locked", "value": true})).unwrap();
+    h.state_mut().session.execute("layer.select", json!({"layers": [plate]})).unwrap();
+    h.run_steps(2);
+    rect(&h, &format!("viewer.mask.{uid}.vertex.0"));
+    let before = mask_points(&h, uid);
+    let at = screen(&h, [250.0, 100.0]);
+    drag(&mut h, at, at + vec2(0.0, 30.0));
+    assert_eq!(mask_points(&h, uid), before, "the mask stays where it was");
+    assert!(h.state().session.state.selected_vertices.is_empty(), "nothing is selected by the press");
+}
+
 /// A layer scaled to nothing across has no inverse: a press on its collapsed outline moves nothing.
 #[test]
 fn a_mask_outline_of_a_collapsed_layer_is_not_dragged() {
