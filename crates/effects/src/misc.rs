@@ -1,13 +1,12 @@
 //! Blur & Sharpen, Stylize, Perspective, Channel, Noise and Transition effects.
 
-use effectcraft_color::luminance;
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 use effectcraft_raster::{Image, gaussian_blur, gaussian_blur_unbounded_at, hash_noise};
 use rayon::prelude::*;
 
 use crate::keying::spec;
-use crate::util::dims_xy;
+use crate::util::{dims_xy, luminance};
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
 
 /// AE's Blurriness is roughly a radius; our Gaussian uses sigma = blurriness / 2.

@@ -4,12 +4,11 @@
 use std::sync::Arc;
 
 use crate::file_cache::{self, Registered};
-use effectcraft_color::luminance;
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 use rayon::prelude::*;
 
-use crate::util::{premul, unpremul};
+use crate::util::{luminance, premul, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, Params, col, num, p, popup, slider};
 
 fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {

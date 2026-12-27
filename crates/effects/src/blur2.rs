@@ -2,13 +2,12 @@
 //! blurs (Channel, Compound, CC Vector), bokeh (Camera Lens Blur), radial streaks and small
 //! utilities (Reduce Interlace Flicker, Cross Blur).
 
-use effectcraft_color::luminance;
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 use effectcraft_raster::{Image, Px, gaussian_blur};
 use rayon::prelude::*;
 
-use crate::util::{Plane, dims_xy, gauss_plane, premul, unpremul};
+use crate::util::{Plane, dims_xy, gauss_plane, luminance, premul, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, num, p, popup, slider};
 
 pub(crate) fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {

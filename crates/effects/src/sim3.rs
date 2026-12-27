@@ -292,7 +292,7 @@ impl Affects {
         }
         if let Some(m) = &self.selection {
             let c = m.at(q.p[0], q.p[1]);
-            w *= effectcraft_color::luminance(c[0], c[1], c[2]).clamp(0.0, 1.0) * c[3];
+            w *= crate::util::luminance(c[0], c[1], c[2]).clamp(0.0, 1.0) * c[3];
         }
         w
     }
@@ -1109,7 +1109,7 @@ pub(crate) fn hair_plan(ctx: &EffectCtx, b: &Buf) -> Option<SpritePlan> {
             if let Some(m) = &map {
                 let lum = |x: f32, y: f32| {
                     let c = m.at(x, y);
-                    (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) * c[3]
+                    crate::util::luminance(c[0], c[1], c[2]) * c[3]
                 };
                 let d = map_soft.max(1.0);
                 let (gx, gy) = (lum(rx + d, ry) - lum(rx - d, ry), lum(rx, ry + d) - lum(rx, ry - d));

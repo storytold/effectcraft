@@ -142,7 +142,7 @@ fn fxs_point(@builtin(global_invocation_id) gid: vec3<u32>) {
             textureStore(out, p, vec4<f32>(o * a, a));
         }
         case 2u: {
-            let v = select(0.0, 1.0, luminance(fxs_qdiv(px.xyz, a)) >= P.f[0].x);
+            let v = select(0.0, 1.0, luma601(fxs_qdiv(px.xyz, a)) >= P.f[0].x);
             textureStore(out, p, vec4<f32>(vec3<f32>(v) * a, a));
         }
         case 3u: {
@@ -164,7 +164,7 @@ fn fxs_point(@builtin(global_invocation_id) gid: vec3<u32>) {
                     na = fxs_bin(u.w, t, inv);
                 }
                 default: {
-                    o = vec3<f32>(fxs_bin(luminance(c), t, inv));
+                    o = vec3<f32>(fxs_bin(luma601(c), t, inv));
                 }
             }
             o = o + (c - o) * blend;
@@ -197,7 +197,7 @@ fn fxs_point(@builtin(global_invocation_id) gid: vec3<u32>) {
             var k = 1.0 - P.f[0].w * (1.0 - f);
             let pin = P.f[1].x;
             if (pin > 0.0) {
-                let l = clamp(luminance(u.xyz), 0.0, 1.0);
+                let l = clamp(luma601(u.xyz), 0.0, 1.0);
                 k += (1.0 - k) * pin * l;
             }
             textureStore(out, p, vec4<f32>(max(u.xyz * k, vec3<f32>(0.0)) * u.w, u.w));
@@ -940,7 +940,7 @@ fn fxs_tex_luma(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let w = P.u[0].x;
     let t = sample_bilinear(aux, data[u32(p.x)], data[w + u32(p.y)]);
-    let l = luminance(fxs_unpremul(t).xyz);
+    let l = luma601(fxs_unpremul(t).xyz);
     textureStore(out, p, vec4<f32>(l));
 }
 
@@ -975,7 +975,7 @@ fn fxs_glow_map(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let thr = P.f[0].x;
-    var l = luminance(unpremul_rgb(px.xyz, a));
+    var l = luma601(unpremul_rgb(px.xyz, a));
     if (P.u[0].y != 0u) {
         l = a;
     }

@@ -2,7 +2,7 @@
 //! Gaussian blur, O(1)-per-pixel min/max filters, box means for guided filtering), channel
 //! pickers, a small deterministic RNG and per-pixel helpers.
 
-use effectcraft_color::{luminance, rgb_to_hsl};
+use effectcraft_color::rgb_to_hsl;
 use effectcraft_keyframe::Value;
 use effectcraft_project::build::Ids;
 use effectcraft_project::{ParamUi, Property};
@@ -11,6 +11,14 @@ use rayon::prelude::*;
 
 use crate::warp_stab::param;
 use crate::{Buf, EffectCtx, Params};
+
+/// The luminance After Effects' effects read: Rec. 601 weights on the stored (not linearised) values.
+/// Tint, Tritone, Luma Key and Extract were measured against After Effects 2026; Threshold, Leave Color,
+/// Auto Contrast, Multi-Tone Tint, Channel Threshold and Channel Combiner agree in published After Effects results
+/// (<https://aaee.link>). Lumetri, Screen Color Key, OCIO, grain and the VR effects keep Rec. 709.
+pub fn luminance(r: f32, g: f32, b: f32) -> f32 {
+    crate::color_fx::luma_601([r, g, b])
+}
 
 /// Below this many pixels, `Plane::transpose` and `Plane::map_rows` run on the calling thread:
 /// the rayon dispatch costs more than the work on small crops (the Match Grain sample boxes).
@@ -35,11 +43,18 @@ impl Plane {
     pub fn alpha(img: &Image) -> Plane {
         Plane::from_image(img, |p| p[3])
     }
-    /// Straight-colour Rec. 709 luminance (0 where transparent).
+    /// Straight-colour Rec. 601 [`luminance`] (0 where transparent).
     pub fn luma(img: &Image) -> Plane {
         Plane::from_image(img, |p| {
             let (c, _) = unpremul(p);
             luminance(c[0], c[1], c[2])
+        })
+    }
+    /// Straight-colour Rec. 709 luminance (0 where transparent).
+    pub fn luma_709(img: &Image) -> Plane {
+        Plane::from_image(img, |p| {
+            let (c, _) = unpremul(p);
+            effectcraft_color::luminance(c[0], c[1], c[2])
         })
     }
     #[inline]
@@ -1051,6 +1066,29 @@ pub(crate) fn s<'a>(params: &'a Params, id: &str) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rec. 601 reads this green and this magenta as equally bright; Rec. 709 puts them 0.36 and 0.20,
+    /// so whatever an effect does by luminance alone told them apart.
+    #[test]
+    fn effects_read_rec_601_luminance() {
+        let green = [0.0, 0.5, 0.0, 1.0];
+        let magenta = [0.5 * 0.587 / 0.413, 0.0, 0.5 * 0.587 / 0.413, 1.0];
+        assert!((luminance(green[0], green[1], green[2]) - luminance(magenta[0], magenta[1], magenta[2])).abs() < 1e-6);
+        let num = Value::Scalar;
+        let cases: [(&str, Vec<(&str, Value)>); 6] = [
+            ("ec.stylize.threshold", vec![("level", num(0.27 * 255.0))]),
+            ("ec.stylize.threshold", vec![("level", num(0.32 * 255.0))]),
+            ("ec.stylize.ccthreshold", vec![("threshold", num(0.32 * 255.0))]),
+            ("ec.color.cctoner", vec![]),
+            ("ec.color.leavecolor", vec![("amount", num(100.0)), ("color", Value::Color([0.0, 0.0, 1.0, 1.0])), ("tolerance", num(0.0))]),
+            // From Luminance to Grayscale.
+            ("ec.channel.combiner", vec![("from", Value::Enum(11)), ("to", Value::Enum(7))]),
+        ];
+        for (id, vals) in cases {
+            let [g, m] = [green, magenta].map(|c| crate::run_fx(id, &vals, Image::filled(4, 4, c), 0.0, Default::default()).img.get(2, 2));
+            assert!((0..4).all(|k| (g[k] - m[k]).abs() < 1e-3), "{id} {vals:?}: {g:?} {m:?}");
+        }
+    }
 
     #[test]
     fn sim_cache_is_seek_consistent() {

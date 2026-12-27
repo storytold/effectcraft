@@ -147,7 +147,7 @@ fn gen_lens_pre(@builtin(global_invocation_id) gid: vec3<u32>) {
         let u = gen_unpremul(px);
         let c = u.xyz;
         let a = u.w;
-        if (a > 0.0 && luminance(c) >= P.f[0].x) {
+        if (a > 0.0 && luma601(c) >= P.f[0].x) {
             let boost = P.f[0].y;
             let sat = P.f[0].z;
             let m = max(max(c.x, c.y), c.z);
@@ -344,7 +344,7 @@ fn gen_gradient_wipe(@builtin(global_invocation_id) gid: vec3<u32>) {
     let done = P.f[0].x;
     let soft = P.f[0].y;
     let g = gen_unpremul(textureLoad(aux, p, 0));
-    var t = clamp(luminance(g.xyz), 0.0, 1.0);
+    var t = clamp(luma601(g.xyz), 0.0, 1.0);
     if (P.u[0].x != 0u) {
         t = 1.0 - t;
     }

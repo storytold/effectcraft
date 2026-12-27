@@ -201,7 +201,7 @@ fn height_field(ctx: &EffectCtx, b: &Buf) -> Plane {
             1 => c[1],
             2 => c[2],
             3 => return a,
-            4 => effectcraft_color::luminance(c[0], c[1], c[2]),
+            4 => crate::util::luminance(c[0], c[1], c[2]),
             _ => rgb_to_hsl(c[0], c[1], c[2]).2,
         };
         v * a
@@ -473,7 +473,7 @@ fn smoothie(ctx: &EffectCtx, mut b: Buf) -> Buf {
             1 => c[1],
             2 => c[2],
             3 => a,
-            4 => effectcraft_color::luminance(c[0], c[1], c[2]),
+            4 => crate::util::luminance(c[0], c[1], c[2]),
             5 => rgb_to_hsl(c[0], c[1], c[2]).2,
             6 => rgb_to_hsl(c[0], c[1], c[2]).0,
             _ => rgb_to_hsl(c[0], c[1], c[2]).1,

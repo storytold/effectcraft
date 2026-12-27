@@ -1,9 +1,10 @@
 //! Color Correction effects.
 
-use effectcraft_color::{hsl_to_rgb, luminance, rgb_to_hsl};
+use effectcraft_color::{hsl_to_rgb, rgb_to_hsl};
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 
+use crate::util::luminance;
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
 
 pub(crate) fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {

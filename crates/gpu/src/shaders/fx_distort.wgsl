@@ -328,7 +328,7 @@ fn dst_pick(s: u32, c: vec3<f32>, a: f32) -> f32 {
         case 1u: { return c.y; }
         case 2u: { return c.z; }
         case 3u: { return a; }
-        case 4u: { return luminance(c); }
+        case 4u: { return luma601(c); }
         case 5u: { return rgb_to_hsl(c).x; }
         case 6u: { return rgb_to_hsl(c).z; }
         case 7u: { return rgb_to_hsl(c).y; }
@@ -516,7 +516,7 @@ fn dst_blend_with(orig: vec4<f32>, fx: vec4<f32>, k: f32) -> vec4<f32> {
 }
 
 fn dst_lum_at(x: i32, y: i32) -> f32 {
-    return luminance(tex_get_clamped(src, x, y).xyz);
+    return luma601(tex_get_clamped(src, x, y).xyz);
 }
 
 // u[0].x = invert; f[0].x = blend with original.
@@ -553,7 +553,7 @@ fn dst_emboss(@builtin(global_invocation_id) gid: vec3<u32>) {
     let d = P.f[0].xy;
     let a = sample_bilinear_clamped(src, q.x + d.x, q.y + d.y);
     let c = sample_bilinear_clamped(src, q.x - d.x, q.y - d.y);
-    let l = luminance(a.xyz) - luminance(c.xyz);
+    let l = luma601(a.xyz) - luma601(c.xyz);
     let v = clamp(0.5 + l * P.f[0].z, 0.0, 1.0);
     let px = textureLoad(src, p, 0);
     let al = px.w;

@@ -317,7 +317,7 @@ pub(crate) fn sample_boxes(img: &Image, count: usize, size: usize) -> Vec<(usize
     if w < size || h < size || count == 0 {
         return vec![];
     }
-    let low = Plane::luma(img);
+    let low = Plane::luma_709(img);
     let step = (size / 2).max(1);
     // Transparent pixels (alpha 0.5 or less) in a summed-area table: `sat[y * (w + 1) + x]`
     // counts them above and left of (x, y).

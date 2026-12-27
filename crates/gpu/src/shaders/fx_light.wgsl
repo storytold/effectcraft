@@ -61,7 +61,7 @@ fn flt_rays(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     var ray = acc / 32.0 * P.f[0].w;
     if (P.u[0].y == 0u) {
-        let l = luminance(flt_unpremul(ray)) * ray.w;
+        let l = luma601(flt_unpremul(ray)) * ray.w;
         ray = vec4<f32>(P.f[2].xyz * l, ray.w);
     }
     let la = min(ray.w, 1.0);
@@ -108,7 +108,7 @@ fn flt_burst(@builtin(global_invocation_id) gid: vec3<u32>) {
         let q = rel * s;
         let v = sample_bilinear(src, c.x + q.x, c.y + q.y);
         if (mode == 0u) {
-            let l = luminance(v.xyz) + v.w * 1e-3;
+            let l = luma601(v.xyz) + v.w * 1e-3;
             if (l > best_l) {
                 best_l = l;
                 best = v;
@@ -128,7 +128,7 @@ fn flt_burst(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     if (P.u[0].y != 0u) {
         let a = max(o.w, 0.0);
-        let l = luminance(flt_unpremul(o)) * a;
+        let l = luma601(flt_unpremul(o)) * a;
         o = vec4<f32>(P.f[1].xyz * l, a);
     }
     let k = P.f[0].w;

@@ -64,6 +64,7 @@ the GPU is performance, not parity.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-26 | minor | Effects that read a luminance read Rec. 601, as Tint, Tritone, Luma Key and Extract already did: Threshold, CC Threshold, Leave Color, CC Toner, Channel Combiner, Gradient Wipe and CC Image Wipe compared with After Effects 26.0, the others by the same rule (CPU and GPU). Lumetri, Video Limiter, Key Light, OCIO, grain, the VR effects, matte refinement, track mattes and blend modes keep Rec. 709 (not measured) |
 | 2026-11-17 | minor | Drop Shadow: Softness takes After Effects' recorded valid range, 0..30000 (default and 0..250 slider unchanged). Where the padding budget cuts the margin, the shadow keeps its full blur (σ = Softness / 2) up to the buffer's edge, where it is cut; that case renders on the CPU |
 | 2026-11-17 | minor | Radial Blur: Amount takes After Effects' valid range 0..1000 (slider and default unchanged); Zoom past 200 spreads its samples from the centre outwards instead of sampling the layer mirrored through the centre (CPU and GPU; not yet measured against After Effects past Amount 200) |
 | 2026-11-17 | minor | Gaussian Blur: Blurriness takes After Effects' recorded valid range 0..30000 (was 0..3000; default and 0..50 slider unchanged). Padding stays within the effect pixel budget at the top of the range (CPU and GPU), and Roto Brush analyses 0.24 saved below a Gaussian Blur still match (#3460) |

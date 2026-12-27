@@ -427,7 +427,7 @@ fn fxw_luma(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (!fxw_inside(p)) {
         return;
     }
-    let l = luminance(fxw_unpremul(textureLoad(src, p, 0)));
+    let l = luma601(fxw_unpremul(textureLoad(src, p, 0)));
     textureStore(out, p, vec4<f32>(l));
 }
 
@@ -507,7 +507,7 @@ fn fxw_cartoon(@builtin(global_invocation_id) gid: vec3<u32>) {
     let c = fxw_unpremul(textureLoad(aux, p, 0));
     let steps = P.f[0].x;
     let smoothness = P.f[0].y;
-    let l = luminance(c);
+    let l = luma601(c);
     let t = max(l, 0.0) * steps;
     let fr = t - floor(t);
     var f2 = 0.0;

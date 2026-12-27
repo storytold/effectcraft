@@ -345,9 +345,9 @@ fn color_link_average_weights_visible_pixels_in_source_order() {
 fn color_link_extremes_preserve_ties_and_ignore_transparent_pixels() {
     // Swapping the red and green luminance coefficients gives distinct colours with equal luma.
     let mut img = Image::new(4, 1);
-    img.data.copy_from_slice(&[[4.0, 2.0, 1.0, 0.001], [0.7152, 0.0, 0.0, 1.0], [0.0, 0.2126, 0.0, 1.0], [-1.0; 4]]);
-    assert_eq!(sample_color(&img, 2, 0.0).0, [0.0, 0.2126, 0.0]);
-    assert_eq!(sample_color(&img, 3, 0.0).0, [0.7152, 0.0, 0.0]);
+    img.data.copy_from_slice(&[[4.0, 2.0, 1.0, 0.001], [0.587, 0.0, 0.0, 1.0], [0.0, 0.299, 0.0, 1.0], [-1.0; 4]]);
+    assert_eq!(sample_color(&img, 2, 0.0).0, [0.0, 0.299, 0.0]);
+    assert_eq!(sample_color(&img, 3, 0.0).0, [0.587, 0.0, 0.0]);
     for how in [2, 3] {
         for extra in [[-0.0, -0.0, -0.0, 1.0], [f32::MAX, -2.0, 0.0, 0.5], [f32::NAN, f32::INFINITY, 0.0, 1.0]] {
             img.data[0] = extra;

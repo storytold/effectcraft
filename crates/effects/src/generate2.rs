@@ -6,13 +6,12 @@
 
 use std::f64::consts::PI;
 
-use effectcraft_color::luminance;
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 use effectcraft_raster::Px;
 use rayon::prelude::*;
 
-use crate::util::{Plane, Rng, gauss_plane, hash1, layer_rect, lerp3, map_xy, over, smoothstep, unpremul};
+use crate::util::{Plane, Rng, gauss_plane, hash1, layer_rect, lerp3, luminance, map_xy, over, smoothstep, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, pct, popup, pt, slider};
 
 pub(crate) fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {

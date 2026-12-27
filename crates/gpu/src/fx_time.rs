@@ -138,7 +138,7 @@ fn time_displacement(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
         .iter()
         .map(|p| {
             let (c, a) = unpremul(*p);
-            let l = if a > 0.0 { effectcraft_color::luminance(c[0], c[1], c[2]) } else { 0.5 };
+            let l = if a > 0.0 { effectcraft_effects::luminance_601(c[0], c[1], c[2]) } else { 0.5 };
             (((l as f64 - 0.5) * 2.0 * max) / step).round() as i32
         })
         .collect();

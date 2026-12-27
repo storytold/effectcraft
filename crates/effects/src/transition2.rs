@@ -35,7 +35,7 @@ fn prop_plane(img: &Image, prop: u32) -> Plane {
             1 => c[1] * a,
             2 => c[2] * a,
             3 => a,
-            4 => effectcraft_color::luminance(c[0], c[1], c[2]) * a,
+            4 => crate::util::luminance(c[0], c[1], c[2]) * a,
             5 => rgb_to_hsl(c[0], c[1], c[2]).2 * a,
             _ => rgb_to_hsl(c[0], c[1], c[2]).1 * a,
         }
