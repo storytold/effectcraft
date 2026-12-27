@@ -218,7 +218,7 @@
       "direction": "in",
       "description": "Tiles open like small doors from the centre outwards.",
       "effects": [
-        { "effect": "ec.transition.ccgridwipe", "set": { "shape": 0, "tiles": 12, "reverse": true }, "keys": { "completion": [[0, 100], [1, 0]] }, "ease": true }
+        { "effect": "ec.transition.ccgridwipe", "set": { "shape": 0, "tiles": 12, "rotation": 0, "reverse": true }, "keys": { "completion": [[0, 100], [1, 0]] }, "ease": true }
       ]
     },
     {
@@ -248,7 +248,7 @@
       "direction": "in",
       "description": "Toothed edges close in from the top and bottom until the layer is whole.",
       "effects": [
-        { "effect": "ec.transition.ccjaws", "set": { "shape": 2, "height": 30, "width": 40 }, "keys": { "completion": [[0, 100], [1, 0]] }, "ease": true }
+        { "effect": "ec.transition.ccjaws", "set": { "shape": 2, "height": 2.5, "width": 2 }, "keys": { "completion": [[0, 100], [1, 0]] }, "ease": true }
       ]
     }
   ]

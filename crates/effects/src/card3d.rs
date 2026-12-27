@@ -274,7 +274,7 @@ pub(crate) fn projection(ctx: &EffectCtx, b: &Buf) -> Proj {
         _ => {
             let zpos = f("cameraPosition/cameraZ", 2.0).max(0.05);
             let focal = f("cameraPosition/focalLength", 70.0).max(1.0);
-            let base = Proj::simple(c, size * zpos * focal / 140.0);
+            let base = Proj::simple(c, size * zpos * focal / 70.0);
             let order = pr.e("cameraPosition/transformOrder");
             let r = rot_ordered(
                 f("cameraPosition/xRotation", 0.0).to_radians(),
