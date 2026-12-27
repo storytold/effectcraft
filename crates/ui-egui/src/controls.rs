@@ -320,17 +320,15 @@ impl Widget for Action {
             pad.x = pad.x.max(ui.spacing().item_spacing.x);
         }
         let available = (ui.available_width() - 2. * pad.x).max(1.);
+        // A small button (`compact_action`) is as high as a line of Body text,
+        // as egui's small button was: its label in Body with no vertical
+        // margin. Measured in Small it lost two points of height and its
+        // width, and moved the rows below it.
         let text = std::mem::take(&mut self.label).into_galley(
             ui,
             Some(if self.wrap { TextWrapMode::Wrap } else { TextWrapMode::Extend }),
             available,
-            if glyph {
-                TextStyle::Body
-            } else if self.small {
-                TextStyle::Small
-            } else {
-                TextStyle::Button
-            },
+            if glyph || self.small { TextStyle::Body } else { TextStyle::Button },
         );
         let mut size = text.size() + 2. * pad;
         if !self.small {

@@ -493,6 +493,42 @@ fn essential_graphics_row_glyph_buttons_stay_compact_and_reorder() {
     assert_eq!(ids(&h), vec![rotation, scale], "the up arrow moves the row up");
 }
 
+/// An overridden Essential Graphics instance control's Revert and Push are small buttons as large
+/// as egui's small button: a line of Body text high with the button padding at the sides (they
+/// were two points lower and narrower, measured in Small). Revert still drops the override.
+#[test]
+fn essential_graphics_instance_revert_and_push_keep_the_small_button_size() {
+    let mut h = harness();
+    let (inst, rotation) = {
+        let s = &mut h.state_mut().session;
+        let plate = s.active_comp().unwrap().layers[0].id.0;
+        let rotation = s.execute("essential.addProperty", json!({"layer": plate, "path": "transform/rotation"})).unwrap()["controls"][0].as_u64().unwrap();
+        s.execute("comp.new", json!({"name": "Top", "width": 320, "height": 180, "duration": 4})).unwrap();
+        let inst = s.execute("layer.addItem", json!({"item": "Panels", "time": 0.0})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.select", json!({"layers": [inst]})).unwrap();
+        s.execute("essential.set", json!({"layer": inst, "control": rotation, "value": 30.0})).unwrap();
+        (inst, rotation)
+    };
+    open(&mut h, "essentialGraphics");
+    let style = h.ctx.global_style();
+    let font = egui::TextStyle::Body.resolve(&style);
+    let pad = style.spacing.button_padding.x;
+    for (part, label) in [("revert", "Revert"), ("push", "Push")] {
+        let id = format!("essential.instance.{rotation}.{part}");
+        let r = h.state().auto.find(&id).unwrap_or_else(|| panic!("{id} is drawn")).rect;
+        let text = h.ctx.fonts_mut(|f| f.layout_no_wrap(label.into(), font.clone(), egui::Color32::WHITE).size());
+        assert!((r[3] - text.y).abs() < 0.5, "{part} is a line of Body text high: {r:?} vs {text:?}");
+        assert!((r[2] - (text.x + 2.0 * pad)).abs() < 0.5, "{part} is its Body label plus the button padding wide: {r:?} vs {text:?}");
+    }
+    let overridden = |h: &mut Harness<'_, EffectcraftApp>| {
+        let out = h.state_mut().session.execute("essential.instance", json!({"layer": inst})).unwrap();
+        out["controls"].as_array().unwrap().iter().find(|c| c["control"] == rotation).unwrap()["overridden"].as_bool().unwrap()
+    };
+    assert!(overridden(&mut h));
+    click(&mut h, &format!("essential.instance.{rotation}.revert"));
+    assert!(!overridden(&mut h), "Revert drops the instance's override");
+}
+
 /// #956: the Properties panel's Scale chain link shares the Timeline's Constrain Proportions
 /// state: unlinking in Properties unlinks the Timeline row too, and X/Y scale together only
 /// while linked.
