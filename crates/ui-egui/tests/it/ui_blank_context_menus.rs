@@ -352,3 +352,26 @@ fn timeline_layer_menu_is_exclusive_and_dismisses_before_the_next_click() {
     assert!(h.state().auto.find("timeline.context.graph.new").is_some());
     assert!(h.state().auto.find("timeline.layerMenu.new").is_none());
 }
+
+/// A Timeline cell menu (opened by a click on the Parent dropdown) is dismissed by Escape,
+/// as the old popup was, and a second Escape does nothing.
+#[test]
+fn timeline_cell_menu_dismisses_on_escape() {
+    let mut h = harness();
+    let a = h.state_mut().session.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
+    let _b = h.state_mut().session.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
+    h.run_steps(3);
+    let cell = rect(&h, &format!("timeline.layer.{a}.parent")).center();
+    let closed = h.query_all_by_label_contains("Null").count();
+    for pressed in [true, false] {
+        h.input_mut().events.push(Event::PointerMoved(cell));
+        h.input_mut().events.push(Event::PointerButton { pos: cell, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.step();
+    }
+    h.run_steps(3);
+    let open = h.query_all_by_label_contains("Null").count();
+    assert!(open > closed, "the parent choices are listed");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert_eq!(h.query_all_by_label_contains("Null").count(), closed, "Escape closed the cell menu");
+}

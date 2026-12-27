@@ -4287,7 +4287,13 @@ fn cell_menu(ui: &mut egui::Ui, opener: &egui::Response, title: &str, mut rows: 
             ui,
             |env| env.motion = Some(craft_behavior::MotionMode::Off),
             |ui| {
-                Menu::new(literal(title)).id(opener.id.with("choices")).opened_by(opener, Trigger::Click).show(ui, |ui, _| rows(ui));
+                Menu::new(literal(title)).id(opener.id.with("choices")).opened_by(opener, Trigger::Click).show(ui, |ui, cx| {
+                    // As in track_menu: Escape dismisses a pointer-opened cell menu (the dropdown keeps the focus).
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        cx.request_close();
+                    }
+                    rows(ui)
+                });
             },
         );
     }
