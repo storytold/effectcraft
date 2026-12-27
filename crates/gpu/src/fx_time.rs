@@ -19,14 +19,13 @@ use effectcraft_effects::{Buf, EffectCtx, TwStep};
 use effectcraft_keyframe::Value;
 
 use crate::context::{Enc, GpuImage, Params};
-use crate::effects::GBuf;
+use crate::effects::{GBuf, kernel};
 
 /// Compute entry points in `fx_time.wgsl`.
 pub(crate) const KERNELS: &[&str] = &["ftm_acc", "ftm_mix", "ftm_layer", "ftm_difference", "ftm_displace", "ftm_motion"];
 
 /// Effect ids implemented here.
-pub(crate) const IDS: &[&str] =
-    &["ec.time.timedifference", "ec.time.timedisplacement", "ec.time.ccforcemotionblur", "ec.time.ccwidetime", "ec.time.pixelmotionblur", "ec.time.timewarp"];
+pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::TIME;
 
 /// Run effect `id` (one of [`IDS`]); `None` = this parameter combination runs on the CPU.
 pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
@@ -37,7 +36,8 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
             let n = ctx.params.f("motionBlurLevels").round().clamp(2.0, 64.0) as usize;
             let angle = if ctx.params.b("overrideShutterAngle") { ctx.params.f("shutterAngle") } else { 180.0 };
             let span = angle.clamp(0.0, 3600.0) / 360.0 / ctx.fps();
-            mean_of(e, ctx, b, &(0..n).map(|i| ctx.time + span * i as f64 / n as f64).collect::<Vec<_>>())
+            let start = ctx.time + ctx.params.f("shutterPhase").clamp(-3600.0, 3600.0) / 360.0 / ctx.fps();
+            mean_of(e, ctx, b, &(0..n).map(|i| start + span * i as f64 / n as f64).collect::<Vec<_>>())
         }
         "ec.time.ccwidetime" => {
             let fwd = ctx.params.f("forwardSteps").round().clamp(0.0, 45.0) as i64;
@@ -60,12 +60,6 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
         "ec.time.timewarp" => timewarp(e, ctx, b),
         _ => None,
     }
-}
-
-fn kernel(e: &mut Enc, entry: &str, p: &Params, src: &GpuImage, aux: Option<&GpuImage>, data: Option<&wgpu::Buffer>) -> GpuImage {
-    let out = e.scratch(src.width, src.height);
-    e.pixels(entry, p, src, aux, &out, data);
-    out
 }
 
 /// time_fx::average: Σ frame × weight, one frame per pass in the CPU's order.
@@ -96,8 +90,6 @@ fn mean_of(e: &mut Enc, ctx: &EffectCtx, b: GBuf, times: &[f64]) -> Option<GBuf>
     Some(on_grid(img, &grid))
 }
 
-// ---------------------------------------------------------------- Time Difference
-
 fn time_difference(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let Some(host) = ctx.env.host else { return Some(b) };
     let pr = ctx.params;
@@ -124,8 +116,6 @@ fn time_difference(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let img = kernel(e, "ftm_difference", &p, &cur, Some(&target), None);
     Some(on_grid(img, &grid))
 }
-
-// ---------------------------------------------------------------- Time Displacement
 
 fn time_displacement(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     if ctx.env.host.is_none() {
@@ -176,8 +166,6 @@ fn time_displacement(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     }
     Some(on_grid(acc, &grid))
 }
-
-// ---------------------------------------------------------------- Timewarp
 
 fn timewarp(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     if ctx.env.host.is_none() {

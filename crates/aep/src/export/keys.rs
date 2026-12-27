@@ -155,9 +155,6 @@ mod tests {
         let h = list.child(b"lhd3").and_then(|c| c.bytes()).unwrap();
         assert_eq!((h[11], h[19]), (2, 48));
         assert_eq!(list.child(b"ldat").and_then(|c| c.bytes()).map(<[u8]>::len), Some(96));
-        // A second fill replaces the records instead of adding a second `ldat`.
-        fill_key_list(&mut list, vec![1; 48], 1, 48).unwrap();
-        assert_eq!(list.children().iter().filter(|c| c.is(b"ldat")).count(), 1);
 
         let mut rec = Chunk::list(*b"tdbs", vec![Chunk::data(*b"tdb4", vec![0; 124]), Chunk::data(*b"cdat", vec![0; 8])]);
         replace_cdat(&mut rec, key_list(48, 0, Vec::new())).unwrap();

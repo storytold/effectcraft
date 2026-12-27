@@ -136,7 +136,7 @@ pub fn viewer_hook(
                 {
                     let key = super::effect_controls::gesture_key(ui, id, resp.drag_started());
                     let value = range_value_of(f, r.offset, index, n);
-                    actions.push(("prop.set".into(), json!({"layer": layer.id.0, "prop": pr.uid, "value": value, "merge": key})));
+                    actions.push(("prop.set".into(), json!({"layer": layer.id.0, "prop": pr.uid, "value": value, "merge": key, "editAllSelected": true})));
                 }
             }
         }

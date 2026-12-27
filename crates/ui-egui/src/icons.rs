@@ -54,6 +54,7 @@ pub enum Icon {
     Collapse,
     Quality,
     Fx,
+    FxOff,
     FrameBlend,
     MotionBlur,
     Adjustment,
@@ -434,11 +435,14 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             }
         }
         Quality => pen.line(&[(4.0, 2.5), (12.0, 13.5)]),
-        Fx => {
+        Fx | FxOff => {
             pen.line(&[(7.0, 3.0), (5.6, 3.0), (4.6, 4.2), (4.6, 13.0)]);
             pen.line(&[(3.0, 7.0), (7.0, 7.0)]);
             pen.line(&[(8.5, 7.0), (13.0, 13.0)]);
             pen.line(&[(13.0, 7.0), (8.5, 13.0)]);
+            if icon == FxOff {
+                pen.line(&[(2.0, 14.0), (14.0, 2.0)]);
+            }
         }
         FrameBlend => {
             pen.rect(2.0, 4.0, 9.0, 11.0);
@@ -754,7 +758,7 @@ pub fn keyframe_bounds(center: Pos2, size: f32, left: effectcraft_engine::keyfra
 /// The halves of a [`keyframe`] glyph. Flat, without a dark outline (as in After Effects), so
 /// keys that overlap read as one shape instead of a tangle of borders (#284); the hairline in
 /// the fill colour closes the seam between the halves.
-fn keyframe_shapes(
+pub(crate) fn keyframe_shapes(
     center: Pos2,
     size: f32,
     left: effectcraft_engine::keyframe::KeyHalf,

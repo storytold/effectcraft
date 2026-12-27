@@ -3,6 +3,7 @@
 //! colour map and Reshape's correspondence points (Effect Controls buttons and viewer handles).
 //! Each edit goes through `prop.set` and undoes in one step.
 
+use crate::support::click_n;
 use effectcraft_engine::Session;
 use effectcraft_engine::keyframe::Value as KV;
 use effectcraft_engine::project::{LayerId, Node, PropGroup};
@@ -91,24 +92,6 @@ fn rect(h: &Harness<'_, EffectcraftApp>, id: &str) -> egui::Rect {
 
 fn at(r: egui::Rect, fx: f32, fy: f32) -> Pos2 {
     pos2(r.min.x + r.width() * fx, r.min.y + r.height() * fy)
-}
-
-/// `n` clicks at `p`, one press per step as the runtime takes them (each press is its step's last
-/// pointer event): the releases are one step apart, within egui's double-click interval.
-fn click_n(h: &mut Harness<'_, EffectcraftApp>, p: Pos2, n: u32) {
-    h.event(Event::PointerMoved(p));
-    h.step();
-    let button = |pressed| Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-    for i in 0..n {
-        if i > 0 {
-            h.input_mut().events.push(button(false));
-        }
-        h.input_mut().events.push(button(true));
-        h.step();
-    }
-    h.input_mut().events.push(button(false));
-    h.step();
-    h.run_steps(2);
 }
 
 fn click_id(h: &mut Harness<'_, EffectcraftApp>, id: &str) {

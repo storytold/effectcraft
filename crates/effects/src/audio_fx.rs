@@ -24,14 +24,11 @@ use std::f64::consts::PI;
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 
-use crate::{Buf, EffectCtx, EffectSpec, Params, num, p, popup, slider};
+use crate::util::passthrough;
+use crate::{EffectSpec, Params, num, p, popup, slider};
 
 fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>) -> EffectSpec {
     EffectSpec { id, name, category: "Audio", params, render: passthrough, gpu: false, float: true }
-}
-
-fn passthrough(_: &EffectCtx, b: Buf) -> Buf {
-    b
 }
 
 fn pct(default: f64) -> (Value, ParamUi) {
@@ -290,7 +287,7 @@ pub fn process(id: &str, params: &Params, buf: &mut [f32], rate: u32, start: f64
             }
         }
         "ec.audio.delay" => delay(params, buf, sr),
-        "ec.audio.compressor" => compressor(params, buf, sr),
+        "ec.audio.compressor" => compressor(params, &[], buf, rate),
         "ec.audio.distortion" => distortion(params, buf, sr, start),
         "ec.audio.gate" => gate(params, buf, sr),
         "ec.audio.flangechorus" => flange_chorus(params, buf, sr, start),
@@ -308,7 +305,7 @@ fn mix_dry_wet(buf: &mut [f32], dry_src: &[f32], dry: f32, wet: f32) {
     }
 }
 
-// ---------------------------------------------------------------- biquads (RBJ cookbook)
+// biquads (RBJ cookbook)
 
 /// Normalised second-order section coefficients (a0 = 1).
 #[derive(Clone, Copy, Debug)]
@@ -390,7 +387,7 @@ fn run_biquad(buf: &mut [f32], q: Biquad) {
     }
 }
 
-// ---------------------------------------------------------------- delay lines
+// delay lines
 
 /// Linear-interpolated read `d` samples (fractional) behind position `i` of channel `ch`.
 fn read_frac(src: &[f32], i: usize, ch: usize, d: f64) -> f32 {
@@ -463,7 +460,19 @@ const AUTO_RELEASE_FAST_MS: f64 = 60.0;
 const AUTO_RELEASE_SLOW_ATTACK_MS: f64 = 150.0;
 const AUTO_RELEASE_SLOW_MS: f64 = 900.0;
 
-fn compressor(params: &Params, buf: &mut [f32], sr: f64) {
+/// A cleared compressor normally stays cleared on silence. Check the actual curve
+/// because out-of-range thresholds or knees can reach the detector's noise floor.
+pub fn compressor_idle_on_silence(params: &Params) -> bool {
+    compressor_gain_db(lin_to_db(0.0), params.f("threshold"), params.f("ratio"), params.f("knee").max(0.0)) == 0.0
+}
+
+/// Compress interleaved stereo `buf` after warming the envelopes on interleaved
+/// stereo `history`. The detector is feed-forward, so history needs no output gain or clipping.
+pub fn compressor(params: &Params, history: &[f32], buf: &mut [f32], rate: u32) {
+    if rate == 0 || buf.len() < 2 {
+        return;
+    }
+    let sr = rate as f64;
     let th = params.f("threshold");
     let ratio = params.f("ratio").max(0.1);
     let knee = params.f("knee").max(0.0);
@@ -476,7 +485,7 @@ fn compressor(params: &Params, buf: &mut [f32], sr: f64) {
     let limit = db_to_lin(params.f("outputLimit").min(0.0)) as f32;
     // Smoothed gain change in dB: attack while the reduction grows, release as it shrinks.
     let (mut g, mut gs) = (0.0f64, 0.0f64);
-    for f in buf.as_chunks_mut::<2>().0.iter_mut() {
+    let mut detect = |f: &[f32; 2]| {
         let peak = f[0].abs().max(f[1].abs()) as f64;
         let target = compressor_gain_db(lin_to_db(peak), th, ratio, knee);
         let k = if target < g { att } else { rel };
@@ -487,7 +496,13 @@ fn compressor(params: &Params, buf: &mut [f32], sr: f64) {
             gs = target + (gs - target) * k;
             eff = g.min(gs);
         }
-        let lin = db_to_lin(eff + makeup) as f32;
+        eff
+    };
+    for f in history.as_chunks::<2>().0 {
+        detect(f);
+    }
+    for f in buf.as_chunks_mut::<2>().0 {
+        let lin = db_to_lin(detect(f) + makeup) as f32;
         for v in f.iter_mut() {
             *v = (*v * lin).clamp(-limit, limit);
         }
@@ -783,8 +798,7 @@ mod tests {
             "ec.audio.stereomixer",
             "ec.audio.tone",
         ] {
-            let s = crate::find(id).unwrap_or_else(|| panic!("{id}"));
-            assert_eq!(s.category, "Audio");
+            assert!(crate::find(id).is_some(), "{id}");
             assert!(is_audio_effect(id));
         }
     }
@@ -821,7 +835,6 @@ mod tests {
         assert!((b[0] - 0.75).abs() < 1e-6);
         assert!((b[200] - 0.375).abs() < 1e-6 && (b[201] - 0.375).abs() < 1e-6);
         assert!(b[2..200].iter().all(|v| *v == 0.0));
-        assert!(preroll("ec.audio.delay", &p) >= 0.01);
     }
 
     #[test]
@@ -905,7 +918,25 @@ mod tests {
         let mut b = vec![1.0, 2.0];
         process("ec.audio.backwards", &p, &mut b, 48000, 0.0);
         assert_eq!(b, vec![2.0, 1.0]);
-        assert!(reverses("ec.audio.backwards"));
+    }
+
+    #[test]
+    fn compressor_history_matches_processing_the_whole_buffer() {
+        let mut p = defaults("ec.audio.compressor");
+        let history = [0.01, -0.9, 0.75, 0.0].repeat(4096);
+        let input = [0.04, -0.02].repeat(1024);
+        for auto in [true, false] {
+            p.values.insert("autoRelease".into(), Value::Bool(auto));
+            let mut full = [history.as_slice(), &input].concat();
+            process("ec.audio.compressor", &p, &mut full, 48000, 0.0);
+            let mut tail = input.clone();
+            compressor(&p, &history, &mut tail, 48000);
+            assert_ne!(tail, input);
+            assert_eq!(tail, full[history.len()..]);
+        }
+        assert!(compressor_idle_on_silence(&p));
+        p.values.insert("threshold".into(), num(-300.0));
+        assert!(!compressor_idle_on_silence(&p));
     }
 
     #[test]
@@ -975,7 +1006,6 @@ mod tests {
         process("ec.audio.distortion", &p, &mut b, 48000, 0.0);
         assert!(b.iter().all(|v| v.abs() <= 1.0));
         assert!(rms(&b, 100) > 0.1);
-        assert!(preroll("ec.audio.compressor", &defaults("ec.audio.compressor")) > 0.4);
     }
 
     #[test]

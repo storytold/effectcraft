@@ -3,16 +3,16 @@
 //! | Format | Container / files | Video | Alpha | Audio |
 //! |---|---|---|---|---|
 //! | H.264 | MP4 | `craft_video::h264` High, 8-bit 4:2:0 BT.709 limited, VBR | no | AAC-LC (`craft_audio::aac`), mono/stereo |
-//! | ProRes | QuickTime MOV | FilmCraft ProRes 422 Proxy/LT/422/HQ, 10-bit; 4444/4444 XQ 4:4:4 | 4444 (16-bit alpha coding) | PCM 16/24-bit or 32-bit float, mono/stereo |
+//! | ProRes | QuickTime MOV | FilmCraft ProRes 422 Proxy/LT/422/HQ, 10-bit; 4444/4444 XQ 12-bit 4:4:4 | 4444 (16-bit alpha coding) | PCM 16/24-bit or 32-bit float, mono/stereo |
 //! | Uncompressed | QuickTime MOV (`raw `) | 8-bit RGB (depth 24, rows padded to even bytes) or ARGB (depth 32) | RGB + Alpha (straight or premultiplied) | PCM 16/24-bit or 32-bit float, mono/stereo |
-//! | PNG / JPEG / TIFF sequence | one file per frame | 8-bit | PNG, TIFF | — |
+//! | PNG / JPEG / TIFF sequence | one file per frame | 8-bit, optionally 16-bit for PNG and TIFF | PNG, TIFF | — |
 //! | OpenEXR sequence | one file per frame, scan lines | 32-bit float (default) or half float, linear light, premultiplied; compression None, RLE, ZIPS, ZIP (default), PIZ, PXR24, B44, B44A, DWAA, DWAB | yes | — |
 //! | Targa sequence | one file per frame | uncompressed 8-bit: 24-bit RGB, 32-bit RGB + Alpha (8 alpha bits), 8-bit grey for Alpha; top-left origin | yes (straight or premultiplied) | — |
 //! | Animated GIF | GIF89a | 256-colour palette per frame (NeuQuant) | 1-bit | — |
 //! | WebM | WebM (Matroska) | VP9 profile 0 (`craft_video::vp9`: key + inter frames, a key frame every 2 s, loop filter), 8-bit 4:2:0; or AV1 (`craft_video::av1`) | VP9 alpha (BlockAdditional) | Opus (`craft_audio::opus::Encoder`: SILK / hybrid / CELT by bitrate and application), 48 kHz |
 //! | HEVC | MP4 (`hvc1`) | `craft_video::hevc` Main / Main 10 4:2:0, I + P slices, bitrate or constant quality, level, key-frame interval | no | AAC-LC (`craft_audio::aac`) |
 //! | AV1 | MP4 (`av01`) | `craft_video::av1` Main 8/10-bit 4:2:0, key + inter frames | no | AAC-LC (`craft_audio::aac`) |
-//! | WAV / AIFF | RIFF WAVE / AIFF (AIFF-C for float) | — | — | PCM 16/24-bit or 32-bit float, mono/stereo (audio only) |
+//! | WAV / AIFF | RIFF WAVE (RF64 past 4 GiB) / AIFF (AIFF-C for float; past 4 GiB an error) | — | — | PCM 16/24-bit or 32-bit float, mono/stereo (audio only) |
 //!
 //! Every frame goes through the internal `pipeline` module: the Render Settings overrides (Effects, Solo Switches,
 //! Guide Layers, Frame Blending, Motion Blur, Color Depth), field rendering (two fields half a
@@ -22,9 +22,10 @@
 //! Overflow and a [`StorageQuota`] hook, files that don't fit go to the overflow folders. A
 //! render log (Errors Only / Plus Settings / Plus Per Frame Info) is written next to the output.
 //!
-//! Frames are rendered in parallel batches (rayon; one batch ≈ one frame per core) and handed to
+//! Frames render in batches limited by thread count and estimated memory, then go to
 //! the encoder in order. They share the job's layer cache, as viewer frames share the viewer's:
-//! static and transform-only layers render once per job. Progress is reported after each batch through a callback that can cancel
+//! static and transform-only layers render once per job. Progress is reported after each batch (and, while closed GOPs
+//! encode in parallel, after each pass over them, counting the frames encoded) through a callback that can cancel
 //! the job by returning `false`. Codecs and the MP4/MOV muxer are FilmCraft's pure-Rust crates
 //! (plan ADR 0001); nothing outside this crate touches them.
 //!
@@ -33,11 +34,17 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod admission;
+mod deep;
 mod encode;
 pub mod exr_out;
+mod gop;
 mod hevc_av1;
 mod out;
 mod pipeline;
+mod reuse;
+#[doc(hidden)]
+pub use reuse::REUSE_HITS;
 mod uncompressed;
 mod webm;
 mod webm_av1;
@@ -53,7 +60,7 @@ use effectcraft_render::{ExprHost, FootageSource};
 
 pub use effectcraft_project::render_queue;
 pub use effectcraft_project::render_queue::StorageQuota;
-pub use out::Sink;
+pub use out::{Sink, SinkBudget};
 pub(crate) use pipeline::Cx;
 pub use pipeline::{CACHE_BUDGET, GPU_INFLIGHT_MAX, RENDERER_ENV, auto_gpu_frames, pick_renderer};
 
@@ -118,10 +125,20 @@ pub struct Job<'a> {
 /// Job options beyond the Render Settings and Output Module.
 #[derive(Default)]
 pub struct JobOptions<'a> {
+    /// Stop when neither the continuous vector nor its fallback produced a frame, or a
+    /// required movie (footage or proxy) could not be opened or decoded.
+    pub strict_footage: bool,
+    /// Render Queue stop requests can arrive after the last progress callback,
+    /// while an export is replacing existing files. HEVC also checks it between
+    /// progress callbacks, while it re-encodes a reused group's frames.
+    pub stop: Option<&'a std::sync::atomic::AtomicBool>,
     /// The render log written next to the output.
     pub log: RenderLog,
     /// What the log calls the job (e.g. "#2 Main Comp").
     pub label: String,
+    /// A staged timeline movie can acquire another owner before the encoder returns.
+    /// Keep the staging folder's contents on cancellation or failure.
+    pub staged_timeline: bool,
     /// Free-space hook for Use Storage Overflow (`None`: never full).
     pub storage: Option<&'a dyn StorageQuota>,
     /// Overflow folders, in order.
@@ -137,19 +154,35 @@ pub struct JobOptions<'a> {
     /// the compositor it chose there, so the item's other output modules encode the same
     /// frames. `None`: the job decides alone.
     pub renderer: Option<&'a std::sync::Mutex<Option<effectcraft_render::Backend>>>,
+    /// The saved-matte warning shared by the output modules of one item. One-off jobs keep
+    /// their own warning.
+    pub object_matte_warning: Option<&'a std::sync::Once>,
     /// Settings ▸ Memory & CPU ▸ GPU Frames Rendered at Once: 1 to 3, or `None` for Auto (from
     /// the device memory a frame measured, #3335). `EFFECTCRAFT_GPU_INFLIGHT` overrides it.
     pub gpu_frames: Option<usize>,
-    /// Reads the bytes of memory the system can hand out now (`None`: unknown), for Auto's CPU
-    /// frames in flight (#1615): read at most once per job, when a job renders on the CPU after
-    /// a GPU frame measured a frame's working memory. `None`: CPU frames are capped only by
-    /// `EFFECTCRAFT_CPU_INFLIGHT`.
+    /// Available system RAM in bytes, read fresh. Read when Auto settles its CPU frames in
+    /// flight, after a GPU frame has measured its memory and the job's caches, batch and
+    /// footage have taken theirs. Unknown memory leaves CPU frames uncapped.
     pub free_memory: Option<&'a (dyn Fn() -> Option<u64> + Sync)>,
+    /// Like [`JobOptions::free_memory`], but it may answer from a reading a few seconds old, so
+    /// a job need not start a system query. Only batch admission reads it, once per job, before
+    /// the job allocates; never the CPU frames cap. Unknown memory uses a conservative batch
+    /// budget. `None`: admission reads `free_memory`.
+    pub recent_free_memory: Option<&'a (dyn Fn() -> Option<u64> + Sync)>,
     /// What each of the job's own two layer caches (one per compositor) may hold when it has no
     /// Render Queue run's caches (#3941): the session's budget for an export's caches. Both are
     /// in the memory accountant's common budget, so together with the other caches they stay
     /// within it. `None`: [`CACHE_BUDGET`].
     pub cache_budget: Option<usize>,
+    /// Most bytes a strict job with a [`Sink`] may hold before its module succeeds, counting
+    /// files still being encoded (`None`: no limit). Going past it fails the job with no
+    /// media delivery. Diagnostic logs, non-strict jobs and file-system jobs are exempt.
+    pub strict_sink_budget: Option<u64>,
+    /// Memory the job's [`Sink`] files may grow to, shared with any other job given the same
+    /// budget (`None`: no limit). A write past it fails the job and nothing over budget is
+    /// delivered. If rendering already failed, a diagnostic that does not fit is omitted
+    /// without replacing that error. File-system jobs ignore the budget.
+    pub sink_budget: Option<&'a SinkBudget>,
 }
 
 /// The layer caches of a Render Queue run (see [`JobOptions::caches`]): one per compositor,
@@ -172,7 +205,7 @@ pub enum JobRenderer {
     Cpu,
 }
 
-/// Progress after a batch of frames.
+/// Progress after a batch of frames, or after a pass of parallel GOP encoding.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Progress {
     pub done: u64,
@@ -219,7 +252,8 @@ pub fn output_size(comp: &Comp, settings: &RenderSettings, output: &OutputModule
     output.output_size(comp, settings)
 }
 
-/// Whether the job writes an audio track.
+/// Whether the format and audio settings request an audio track. MP4 omits
+/// the track if the selected time span contains no complete audio sample.
 pub fn wants_audio(job: &Job) -> bool {
     job.output.format.supports_audio()
         && match job.output.audio {
@@ -229,7 +263,9 @@ pub fn wants_audio(job: &Job) -> bool {
         }
 }
 
-/// Run the export (blocking). `progress` is called after every batch; returning `false` cancels.
+/// Run the export (blocking). `progress` is called after every batch and, while closed GOPs encode
+/// in parallel, after each pass within one: `done` then includes frames encoded ahead of the muxer.
+/// Returning `false` cancels.
 pub fn export(job: &Job, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
     effectcraft_render::passes::block_on(export_async(job, progress))
 }
@@ -246,6 +282,20 @@ pub async fn export_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> 
     // (dropped before `render`: an export that panics leaves none of the files it opened)
     let mut outputs = RemoveOutputs(Some(&cx));
     let mut r = export_with(&cx, progress, t0).await;
+    if let Err(error) = check_vector_draw(&cx.vector_failure) {
+        // A parent composition or effect may have cached a partial frame.
+        if let Some(caches) = &job.options.caches {
+            caches.cpu.clear();
+            caches.gpu.clear();
+        }
+        r = r.and(Err(error));
+    }
+    if r.is_ok()
+        && (job.sink.is_none() || job.options.strict_footage)
+        && let Err(e) = cx.publish_replacements()
+    {
+        r = Err(e);
+    }
     outputs.0 = None;
     drop(render);
     let wall = t0.elapsed().as_secs_f64();
@@ -258,10 +308,10 @@ pub async fn export_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> 
         log::info!(target: "effectcraft_export", "{}: {}", cx.job.options.label, t.summary_of_unfinished(how));
         unfinished = Some(t);
     }
-    // A cancelled or failed export leaves none of the files it opened: a file at the output
-    // path means a finished render. Removed before the log is written, which is not a render.
+    // Remove partial outputs before writing the separate diagnostic log.
+    // A staged replacement leaves the previous deliverable in place.
     let cancelled = matches!(r, Err(ExportError::Cancelled));
-    r = r.map_err(|e| match cx.remove_written_outputs() {
+    r = r.map_err(|e| match cleanup_outputs(&cx) {
         None => e,
         Some(why) => e.with_unremoved(&why),
     });
@@ -272,7 +322,7 @@ pub async fn export_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> 
     if let Some(t) = &timing {
         log::info!(target: "effectcraft_export", "{}: {}", cx.job.options.label, t.summary());
     }
-    let log = cx.write_log(&r, wall, timing.as_ref().or(unfinished.as_ref()));
+    let log = cx.write_log(&r, wall, timing.as_ref().or(unfinished.as_ref()))?;
     if let Ok(rep) = &mut r {
         rep.timing = timing.unwrap_or_default();
         rep.log = log;
@@ -298,10 +348,17 @@ impl Drop for RenderEnd<'_> {
 /// `export_with` returns; `export_async` handles its result itself.
 struct RemoveOutputs<'a, 'b>(Option<&'a Cx<'b>>);
 
+fn cleanup_outputs(cx: &Cx<'_>) -> Option<String> {
+    if cx.job.options.staged_timeline {
+        return None;
+    }
+    cx.remove_written_outputs()
+}
+
 impl Drop for RemoveOutputs<'_, '_> {
     fn drop(&mut self) {
         if let Some(cx) = self.0
-            && let Some(why) = cx.remove_written_outputs()
+            && let Some(why) = cleanup_outputs(cx)
         {
             log::warn!(target: "effectcraft_export", "{}: cannot remove partial output {why}", cx.job.options.label);
         }
@@ -311,7 +368,7 @@ impl Drop for RemoveOutputs<'_, '_> {
 async fn export_with(cx: &Cx<'_>, progress: &mut dyn FnMut(&Progress) -> bool, t0: Instant) -> Result<Report> {
     let comp = cx.comp().ok_or(ExportError::NoComp)?;
     let total = cx.settings.frame_count(comp);
-    let mut st = State { t0, total, done: 0, progress };
+    let mut st = State { t0, total, done: 0, progress, vector_failure: &cx.vector_failure };
     st.advance(0)?;
     let (w, h) = output_size(comp, cx.settings, cx.output);
     let mut report = match cx.output.format {
@@ -331,7 +388,21 @@ async fn export_with(cx: &Cx<'_>, progress: &mut dyn FnMut(&Progress) -> bool, t
     Ok(report)
 }
 
+/// A strict render fails on a movie or picture it cannot decode or draw. The message starts as the
+/// render preflight's refusal does, so a queue item can tell it apart and offer to render it anyway.
+fn check_vector_draw(failure: &std::sync::OnceLock<String>) -> Result<()> {
+    match failure.get() {
+        Some(why) => Err(ExportError::Unsupported(format!(
+            "{} {}. Relink it, or render it anyway: use Render Anyway in the Render Queue panel, or render with allowMissing (--allow-missing in the CLI).",
+            effectcraft_project::render_queue::RenderStatus::FOOTAGE_REFUSAL,
+            why.trim_end_matches('.')
+        ))),
+        None => Ok(()),
+    }
+}
+
 pub(crate) struct State<'p> {
+    vector_failure: &'p std::sync::OnceLock<String>,
     t0: Instant,
     total: u64,
     done: u64,
@@ -344,15 +415,11 @@ impl State<'_> {
     }
     /// Count `n` more frames; `Err(Cancelled)` when the callback says stop.
     pub(crate) fn advance(&mut self, n: u64) -> Result<()> {
+        check_vector_draw(self.vector_failure)?;
         self.done += n;
         let p = self.snapshot();
         if (self.progress)(&p) { Ok(()) } else { Err(ExportError::Cancelled) }
     }
-}
-
-/// Frames per parallel batch.
-pub(crate) fn batch_size() -> u64 {
-    rayon::current_num_threads().clamp(2, 16) as u64
 }
 
 /// Crop/pad 8-bit RGBA to `w`×`h` (codec rounding).
@@ -380,27 +447,76 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         Channels::Rgba if !fmt.supports_alpha() => Channels::Rgb,
         c => c,
     };
-    let batch = batch_size();
+    cx.check_replacement_room(f0, st.total)?;
+    let window = admission::admit(cx, comp, st.total);
+    // All frames in a batch borrow the same previous PNG. Budget a second
+    // pair until every write has succeeded and the replacement can take over.
+    let mut reuse = reuse::Reuse::<Vec<u8>>::new(cx, w, h, st.total, window.frames);
     let mut bytes = 0u64;
     let mut i = 0;
     while i < st.total {
-        let end = (i + batch).min(st.total);
+        let end = (i + window.frames).min(st.total);
         let ks: Vec<u64> = (i..end).filter(|k| !(cx.settings.skip_existing && cx.frame_exists(&sequence_path(cx.path, f0 + *k as i64)))).collect();
+        let last = ks.last().copied();
+        let hit = std::sync::atomic::AtomicBool::new(false);
+        // The last frame's pixels and PNG when it missed (`None` inside: too large to keep).
+        let staged = std::sync::OnceLock::new();
         let written: Vec<Result<u64>> = cx
             .frames(comp, ks, |k, img| {
+                // Do not open a file for a failed draw.
+                check_vector_draw(&cx.vector_failure)?;
                 let path = sequence_path(cx.path, f0 + k as i64);
+                let output = StillOutput { format: fmt, channels, size: (w, h), quality: cx.output.quality };
+                if cx.sink.is_some() && cx.options.strict_footage {
+                    // Charge parallel encoders as they grow, before holding a complete frame.
+                    let mut file = cx.create(&path)?;
+                    write_still(cx, &mut file, &img, comp, output)?;
+                    if let out::Out::Mem { path, cur, .. } = &mut file {
+                        *path = cx.place(path, cur.get_ref().len() as u64);
+                    }
+                    return file.finish();
+                }
+                if let Some(slot) = &reuse {
+                    let rgba = cx.pixels(&img, comp, channels, w, h);
+                    let write = |data: &[u8]| cx.write_frame(&cx.place(&path, data.len() as u64), data);
+                    if let Some(data) = slot.lookup(&rgba) {
+                        let n = write(data)?;
+                        hit.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return Ok(n);
+                    }
+                    let mut data = Vec::new();
+                    write_png(&mut data, &rgba, w, h, image::ExtendedColorType::Rgba8)?;
+                    let n = write(&data)?;
+                    if Some(k) == last {
+                        let fits = reuse::Reuse::<Vec<u8>>::fits(rgba.capacity(), data.capacity());
+                        let _ = staged.set(fits.then_some((rgba, data)));
+                    }
+                    return Ok(n);
+                }
                 // Encode in memory first: the storage hook decides where it fits.
                 let mut buf = std::io::Cursor::new(Vec::new());
-                write_still(cx, &mut buf, &img, comp, StillOutput { format: fmt, channels, size: (w, h), quality: cx.output.quality })?;
+                write_still(cx, &mut buf, &img, comp, output)?;
                 let data = buf.into_inner();
                 let path = cx.place(&path, data.len() as u64);
-                let mut f = cx.create(&path)?;
-                std::io::Write::write_all(&mut f, &data).map_err(io)?;
-                f.finish()
+                cx.write_frame(&path, &data)
             })
             .await;
         for r in written {
             bytes += r?;
+        }
+        // A hit on any frame of the batch ends a run of misses, so record it before replacing
+        // the stored frame. Only a miss at the last scheduled frame replaces it: otherwise (a
+        // hit there, or an entirely skipped batch) it stays.
+        if let Some(slot) = &mut reuse
+            && hit.into_inner()
+        {
+            slot.hit();
+        }
+        if let Some(pair) = staged.into_inner() {
+            reuse = reuse.zip(pair).and_then(|(slot, (rgba, data))| {
+                let capacity = data.capacity();
+                slot.replacement(rgba, data, capacity)
+            });
         }
         st.advance(end - i)?;
         i = end;
@@ -424,6 +540,11 @@ struct StillOutput {
     channels: Channels,
     size: (u32, u32),
     quality: u8,
+}
+
+fn write_png(file: impl std::io::Write, data: &[u8], w: u32, h: u32, ct: image::ExtendedColorType) -> Result<()> {
+    use image::ImageEncoder;
+    image::codecs::png::PngEncoder::new(file).write_image(data, w, h, ct).map_err(|e| ExportError::Encode(e.to_string()))
 }
 
 fn write_still<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, img: &Image, comp: &Comp, output: StillOutput) -> Result<()> {
@@ -475,14 +596,19 @@ fn write_still<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, img: &I
                 .map_err(|e| ExportError::Encode(e.to_string()))
         }
         OutputFormat::PngSequence | OutputFormat::TiffSequence | OutputFormat::TargaSequence => {
-            let px = cx.pixels(img, comp, channels, w, h);
-            let (data, ct) = match channels {
-                Channels::Rgba => (px, ExtendedColorType::Rgba8),
-                Channels::Alpha => (px.as_chunks::<4>().0.iter().map(|p| p[0]).collect(), ExtendedColorType::L8),
-                Channels::Rgb => (px.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect(), ExtendedColorType::Rgb8),
+            let (data, ct) = if cx.output.output_bits() == 16 {
+                let source = deep::Source { img, channels, mode: cx.output.alpha_mode, bg: comp.background };
+                source.still(w, h)
+            } else {
+                let px = cx.pixels(img, comp, channels, w, h);
+                match channels {
+                    Channels::Rgba => (px, ExtendedColorType::Rgba8),
+                    Channels::Alpha => (px.as_chunks::<4>().0.iter().map(|p| p[0]).collect(), ExtendedColorType::L8),
+                    Channels::Rgb => (px.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect(), ExtendedColorType::Rgb8),
+                }
             };
             match fmt {
-                OutputFormat::PngSequence => image::codecs::png::PngEncoder::new(file).write_image(&data, w, h, ct),
+                OutputFormat::PngSequence => return write_png(file, &data, w, h, ct),
                 // The shared footerless writer: uncompressed, top-left origin, the alpha bits in the
                 // image descriptor: 8 for RGB + Alpha, 0 otherwise.
                 OutputFormat::TargaSequence => {
@@ -506,7 +632,7 @@ async fn gif_export(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_
     use craft_gif::write::{AnimationWriter, Disposal, Options, PreparedFrame};
 
     validate_gif_dimensions(w, h)?;
-    let path = job.place(job.path, 1);
+    let path = job.place_stream(w, h, st.total, job.settings.rate(comp).as_f64(), false);
     // Each write is timed before its error is passed on: a failed export's line keeps the time.
     let mut file = job.timed(pipeline::Stage::EncodeWrite, || job.create(&path))?;
     let t = Instant::now();
@@ -528,10 +654,10 @@ async fn gif_export(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_
     let cs_per_frame = 100.0 * rate.den as f64 / rate.num as f64;
     let mut clock = 0.0f64;
     let mut emitted = 0u64;
-    let batch = batch_size();
+    let window = admission::admit(job, comp, st.total);
     let mut i = 0;
     while i < st.total {
-        let end = (i + batch).min(st.total);
+        let end = (i + window.frames).min(st.total);
         let frames: Vec<std::result::Result<PreparedFrame, craft_gif::write::Error>> = job
             .frames(comp, (i..end).collect(), |_, img| craft_gif::write::prepare_frame(w, h, job.pixels_with(&img, comp, job.output.channels, w, h, false), 10))
             .await;

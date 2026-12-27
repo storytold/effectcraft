@@ -1,22 +1,15 @@
 //! #1190: the shared drag gesture also reaches real dialog controls.
+use crate::support::pointer;
 use effectcraft_engine::Session;
 use effectcraft_ui_egui::{EffectcraftApp, menus};
-use egui::{Event, Modifiers, PointerButton, Pos2, vec2};
+use egui::vec2;
 use egui_kittest::{Harness, kittest::Queryable as _};
 use serde_json::json;
 
-fn pointer(h: &mut Harness<'_, EffectcraftApp>, at: Pos2, pressed: Option<bool>) {
-    h.event(Event::PointerMoved(at));
-    h.step();
-    if let Some(pressed) = pressed {
-        h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
-        h.step();
-    }
-    h.run_steps(2);
-}
-
 #[test]
 fn view_options_drag_checks_and_unchecks_neighbours() {
+    // Renders a screenshot when CHECKBOX_REVIEW_PNG is set.
+    let _device = crate::gpu_test::lock();
     let mut session = Session::default();
     session.prefs.disk.disk_cache_enabled = false;
     session.execute("comp.new", json!({"width":32,"height":32,"duration":1})).unwrap();

@@ -220,7 +220,10 @@ fn the_modes_column_sets_the_whole_selection() {
 
     click(&mut h, &format!("timeline.layer.{}.mode", ids[0]));
     let entry = h.query_by_label("Multiply").expect("the blend mode menu is open").rect();
-    click_at(&mut h, entry.center());
+    let longer = h.query_by_label("Classic Color Burn").expect("the blend mode menu has a longer entry").rect();
+    assert!((entry.right() - longer.right()).abs() < 0.5, "mode rows share the popup's right edge");
+    assert!(entry.width() < 240.0, "short blend-mode labels should produce a compact menu");
+    click_at(&mut h, pos2(entry.right() - 4.0, entry.center().y));
     let mode = |id: u64| h.state().session.active_comp().unwrap().layer(LayerId(id)).unwrap().blend_mode;
     assert_eq!([mode(ids[0]), mode(ids[1]), mode(ids[2]), mode(ids[3])], [BlendMode::Multiply, BlendMode::Normal, BlendMode::Multiply, BlendMode::Normal]);
 

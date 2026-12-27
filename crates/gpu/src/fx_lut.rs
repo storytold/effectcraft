@@ -15,6 +15,9 @@
 //! LUTs and matrices, built-in curves, with colour space / look / display-view transforms
 //! resolved) to the same program; one longer than the kernel's 255 ops renders on the CPU.
 
+use std::collections::VecDeque;
+use std::sync::{Arc, OnceLock, Weak};
+
 use effectcraft_effects::{ColorOp, EffectCtx, Lut, Straight, Tf};
 
 use crate::context::{Enc, Params};
@@ -24,15 +27,7 @@ use crate::effects::GBuf;
 pub(crate) const KERNELS: &[&str] = &["fxl_point"];
 
 /// Effect ids implemented here.
-pub(crate) const IDS: &[&str] = &[
-    "ec.utility.applylut",
-    "ec.color.ociocdl",
-    "ec.color.ociocolorspace",
-    "ec.color.ociodisplay",
-    "ec.color.ociofile",
-    "ec.color.ociolook",
-    "ec.utility.colorprofileconverter",
-];
+pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::LUT;
 
 /// Largest LUT the kernels take (floats in the storage buffer); bigger ones render on the CPU.
 const MAX_FLOATS: usize = 1 << 24;
@@ -55,13 +50,15 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
     if ops.is_empty() {
         return Some(b);
     }
-    let (data, steps) = encode(&ops)?;
+    let mut tables = Tables::default();
+    let (data, steps) = encode(&ops, &mut tables)?;
+    let tables = tables.buffer(e);
     let buf = e.data(&data);
     let mut p = Params::default();
     p.u[0][0] = (straight == Straight::Divide) as u32;
     p.u[0][1] = steps;
     let out = e.scratch(b.img.width, b.img.height);
-    e.pixels("fxl_point", &p, &b.img, None, &out, Some(&buf));
+    e.color_pixels("fxl_point", &p, &b.img, &out, &buf, tables.as_ref());
     Some(GBuf { img: out, ..b })
 }
 
@@ -79,30 +76,147 @@ fn tf_code(t: Tf) -> [f32; 2] {
 /// Most ops `fxl_run` interprets (its loop guard); longer programs render on the CPU.
 const MAX_OPS: usize = 255;
 
-/// A LUT in the layout `fxl_lut_*` read at the returned offset: n1, n3, domain min (3), domain
-/// max (3), the 1D table (n1 × RGB), then the lattice (n3³ × RGB, red fastest).
-pub(crate) fn push_lut(d: &mut Vec<f32>, lut: &Lut) -> f32 {
-    let at = d.len() as f32;
-    d.extend([lut.n1 as f32, lut.n3 as f32]);
-    d.extend(lut.dmin);
-    d.extend(lut.dmax);
-    for v in lut.d1.iter().chain(&lut.d3) {
-        d.extend(v);
-    }
-    at
+type Shaper = [Vec<(f32, f32)>; 3];
+
+/// LUTs and optional shapers in shader order. The CPU file caches keep the same Arcs until
+/// a source changes. Computing offsets needs only the table lengths, even on a cache hit.
+#[derive(Default)]
+pub(crate) struct Tables<'a> {
+    sources: Vec<(&'a Arc<Lut>, Option<&'a Arc<Shaper>>)>,
+    floats: usize,
 }
 
-/// Program layout: a stream of (opcode, arguments…) ending in 0, followed by LUT data; and the
-/// halvings the kernel's partition searches need for this program's tables.
-fn encode(ops: &[ColorOp]) -> Option<(Vec<f32>, u32)> {
+impl<'a> Tables<'a> {
+    /// Offsets of the LUT and shaper (−1 for no shaper), in floats.
+    pub(crate) fn push(&mut self, lut: &'a Arc<Lut>, shaper: Option<&'a Arc<Shaper>>) -> (f32, f32) {
+        let start = self.floats;
+        self.floats = self.floats.saturating_add(8 + (lut.d1.len() + lut.d3.len()) * 3);
+        let shaper_start = shaper.map_or(-1.0, |s| {
+            let at = self.floats;
+            self.floats = self.floats.saturating_add(3 + 2 * s.iter().map(Vec::len).sum::<usize>());
+            at as f32
+        });
+        self.sources.push((lut, shaper));
+        (start as f32, shaper_start)
+    }
+
+    pub(crate) fn buffer(&self, e: &Enc) -> Option<wgpu::Buffer> {
+        if self.sources.is_empty() {
+            return None;
+        }
+        let slot = {
+            let mut cache = e.g.lut_tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.reserve(self, e.g.upload_budget())
+        };
+        // Same-key callers share the first upload. Packing other LUTs, clearing the cache, and
+        // rendering an oversized (uncached) LUT never wait for it under the cache mutex.
+        Some(match slot {
+            Some(slot) => slot.get_or_init(|| self.upload(e)).clone(),
+            None => self.upload(e),
+        })
+    }
+
+    fn upload(&self, e: &Enc) -> wgpu::Buffer {
+        let mut data = Vec::with_capacity(self.floats);
+        for &(lut, shaper) in &self.sources {
+            data.extend([lut.n1 as f32, lut.n3 as f32]);
+            data.extend(lut.dmin);
+            data.extend(lut.dmax);
+            data.extend_from_slice(lut.d1.as_flattened());
+            data.extend_from_slice(lut.d3.as_flattened());
+            if let Some(s) = shaper {
+                data.extend(s.iter().map(|c| c.len() as f32));
+                for &(x, y) in s.iter().flatten() {
+                    data.extend([x, y]);
+                }
+            }
+        }
+        // The shader reads little-endian floats. Upload the packed allocation directly.
+        let words: &mut [u32] = bytemuck::cast_slice_mut(&mut data);
+        for w in &mut *words {
+            *w = w.to_le();
+        }
+        #[cfg(test)]
+        {
+            e.g.lut_tables.lock().unwrap().uploads += 1;
+        }
+        e.g.buffer_init(Some("color LUT tables"), bytemuck::cast_slice(words), wgpu::BufferUsages::STORAGE)
+    }
+}
+
+struct Resident {
+    // Weak pointers keep addresses unique without retaining the CPU-side table data.
+    sources: Vec<(Weak<Lut>, Option<Weak<Shaper>>)>,
+    buffer: Arc<OnceLock<wgpu::Buffer>>,
+    bytes: u64,
+}
+
+impl Resident {
+    fn matches(&self, tables: &Tables) -> bool {
+        self.sources.len() == tables.sources.len()
+            && self
+                .sources
+                .iter()
+                .zip(&tables.sources)
+                .all(|((key, shape_key), &(lut, shaper))| key.as_ptr() == Arc::as_ptr(lut) && shape_key.as_ref().map(Weak::as_ptr) == shaper.map(Arc::as_ptr))
+    }
+}
+
+/// Device-local immutable storage buffers, least recently used first.
+#[derive(Default)]
+pub(crate) struct ResidentTables {
+    entries: VecDeque<Resident>,
+    #[cfg(test)]
+    pub(crate) uploads: u64,
+}
+
+impl ResidentTables {
+    // At most a quarter of the upload budget, up to the largest supported colour program.
+    fn budget(upload_budget: usize) -> u64 {
+        (upload_budget / 4).min(MAX_FLOATS * 4) as u64
+    }
+
+    pub(crate) fn trim(&mut self, upload_budget: usize) {
+        while self.bytes() > Self::budget(upload_budget) {
+            self.entries.pop_front();
+        }
+    }
+
+    fn reserve(&mut self, tables: &Tables, upload_budget: usize) -> Option<Arc<OnceLock<wgpu::Buffer>>> {
+        if let Some(i) = self.entries.iter().position(|t| t.matches(tables))
+            && let Some(entry) = self.entries.remove(i)
+        {
+            let slot = entry.buffer.clone();
+            self.entries.push_back(entry);
+            return Some(slot);
+        }
+        let bytes = tables.floats as u64 * 4;
+        if bytes > Self::budget(upload_budget) {
+            return None;
+        }
+        self.entries.retain(|entry| entry.sources.iter().all(|(lut, _)| lut.strong_count() > 0));
+        if self.entries.len() >= 64 {
+            self.entries.pop_front();
+        }
+        let sources = tables.sources.iter().map(|&(lut, shaper)| (Arc::downgrade(lut), shaper.map(Arc::downgrade))).collect();
+        let buffer = Arc::new(OnceLock::new());
+        self.entries.push_back(Resident { sources, bytes, buffer: buffer.clone() });
+        self.trim(upload_budget);
+        Some(buffer)
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        self.entries.iter().map(|r| r.bytes).sum()
+    }
+}
+
+/// A stream of (opcode, arguments…) ending in 0, and the halvings its table searches need.
+fn encode<'a>(ops: &'a [ColorOp], tables: &mut Tables<'a>) -> Option<(Vec<f32>, u32)> {
     if ops.len() > MAX_OPS {
         return None;
     }
     let mut steps = 0;
     let mut prog: Vec<f32> = vec![];
-    let mut tables: Vec<Vec<f32>> = vec![];
-    // LUT offsets are patched once the program's length is known.
-    let mut patches: Vec<(usize, usize)> = vec![];
     for op in ops {
         match op {
             ColorOp::Decode(Tf::Linear) | ColorOp::Encode(Tf::Linear) => {}
@@ -164,42 +278,14 @@ fn encode(ops: &[ColorOp]) -> Option<(Vec<f32>, u32)> {
                 for channel in shaper.iter().flat_map(|s| s.iter()) {
                     steps = steps.max(search_steps(channel.len()));
                 }
-                prog.extend([8.0, 0.0, *interp as f32, *inverse as u32 as f32, -1.0]);
-                let mut t = vec![];
-                push_lut(&mut t, lut);
-                let lut_at = prog.len() - 4;
-                patches.push((lut_at, tables.len()));
-                tables.push(t);
-                if let Some(s) = shaper {
-                    // Shaper: three point counts, then each channel's (x, y) points.
-                    let mut t: Vec<f32> = s.iter().map(|c| c.len() as f32).collect();
-                    for c in s.iter() {
-                        for (x, y) in c {
-                            t.extend([*x, *y]);
-                        }
-                    }
-                    patches.push((prog.len() - 1, tables.len()));
-                    tables.push(t);
-                }
+                let (lut_at, shaper_at) = tables.push(lut, shaper.as_ref());
+                prog.extend([8.0, lut_at, *interp as f32, *inverse as u32 as f32, shaper_at]);
             }
         }
     }
     prog.push(0.0);
-    let mut starts = vec![];
-    let mut at = prog.len();
-    for t in &tables {
-        starts.push(at);
-        at += t.len();
-    }
-    if at > MAX_FLOATS {
+    if prog.len().saturating_add(tables.floats) > MAX_FLOATS {
         return None;
-    }
-    // Offsets travel as f32: exact below 2^24.
-    for (slot, table) in patches {
-        prog[slot] = starts[table] as f32;
-    }
-    for t in tables {
-        prog.extend(t);
     }
     Some((prog, steps))
 }

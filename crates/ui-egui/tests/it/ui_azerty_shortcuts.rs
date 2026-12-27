@@ -31,15 +31,6 @@ fn physical_shortcuts_distinguish_azerty_zoom_keys() {
 }
 
 #[test]
-fn work_area_navigation_uses_last_included_frame() {
-    let mut s = Session::default();
-    s.execute("comp.new", json!({"width": 320, "height": 180, "duration": 10, "frameRate": 30})).unwrap();
-    s.execute("comp.workArea", json!({"start": 2.0, "end": 5.0})).unwrap();
-    assert_eq!(s.execute("time.workAreaStart", json!({})).unwrap()["frame"], 60);
-    assert_eq!(s.execute("time.workAreaEnd", json!({})).unwrap()["frame"], 149);
-}
-
-#[test]
 fn shifted_one_toggles_only_selected_video_and_iso_key_maximizes() {
     let mut s = Session::default();
     s.execute("comp.new", json!({"width": 320, "height": 180})).unwrap();

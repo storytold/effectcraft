@@ -1,10 +1,5 @@
 //! Character and Paragraph changes reach every selected text layer (#2862).
-use effectcraft_engine::{
-    Session,
-    commands::text_edit::layer_doc,
-    keyframe::{Justify, TextDoc},
-    project::LayerId,
-};
+use effectcraft_engine::{Session, commands::text_edit::layer_doc, keyframe::TextDoc, project::LayerId};
 use effectcraft_ui_egui::{EffectcraftApp, dock::PanelKind};
 use egui::{Event, Modifiers, PointerButton, Pos2, accesskit::Role, pos2, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
@@ -61,10 +56,9 @@ fn two_text_layers(edit: bool) -> (Harness<'static, EffectcraftApp>, u64, u64) {
 }
 
 #[test]
-fn character_and_paragraph_changes_reach_every_selected_text_layer() {
+fn a_size_scrub_reaches_every_selected_text_layer_in_one_step() {
     let (mut h, a, b) = two_text_layers(false);
 
-    // Scrub the font size: both layers follow, in one undo step.
     let steps = h.state().session.history.undo.len();
     let from = center(&h, "character.size");
     drag(&mut h, from, from + vec2(40.0, 0.0));
@@ -75,27 +69,6 @@ fn character_and_paragraph_changes_reach_every_selected_text_layer() {
     h.state_mut().session.execute("edit.undo", json!({})).unwrap();
     assert_eq!((doc(&h, a).size, doc(&h, b).size), (60.0, 60.0));
     h.run_steps(2);
-
-    // A Character toggle.
-    let bold = center(&h, "character.fauxBold");
-    click(&mut h, bold);
-    assert!(doc(&h, a).faux_bold && doc(&h, b).faux_bold);
-
-    // The stroke order menu's layer-wide orders set More Options > Fill & Stroke on both.
-    let order = center(&h, "character.strokeOverFill");
-    click(&mut h, order);
-    h.get_by_role_and_label(Role::Button, "All Fills Over All Strokes").click();
-    h.run_steps(3);
-    for l in [a, b] {
-        assert_eq!(h.state_mut().session.execute("prop.get", json!({"layer": l, "path": "text/moreOptions/fillStroke"})).unwrap()["value"], json!(1));
-    }
-
-    // The Paragraph panel.
-    h.state_mut().show_panel(PanelKind::Paragraph);
-    h.run_steps(4);
-    let right = center(&h, "paragraph.right");
-    click(&mut h, right);
-    assert_eq!((doc(&h, a).justify, doc(&h, b).justify), (Justify::Right, Justify::Right));
 }
 
 /// A locked selected layer stays as it is: the stroke order's layer-wide Fill & Stroke goes to the

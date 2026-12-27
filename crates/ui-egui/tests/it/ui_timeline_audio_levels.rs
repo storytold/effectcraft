@@ -1,4 +1,4 @@
-//! Audio Levels' channel link in the Timeline (#2485): off by default; linked, an edit to one
+//! Audio Levels' channel link in the Timeline (#2485, #4077): on by default; linked, an edit to one
 //! channel moves the other by the same dB, so the stereo balance stays, typed or scrubbed, on a
 //! static or animated property, and one Undo takes it back.
 
@@ -91,12 +91,7 @@ fn linked_audio_levels_move_both_channels_by_the_same_db() {
     assert_eq!(h.state().auto.find(&link).unwrap().label, "Link Channels");
 
     type_value(&mut h, &left, "-3");
-    assert_eq!(levels(&h).value.components(), vec![-3.0, -12.0], "unlinked by default, one channel moves alone");
-    set(&mut h, [-6.0, -12.0]);
-
-    click(&mut h, &link);
-    type_value(&mut h, &left, "-3");
-    assert_eq!(levels(&h).value.components(), vec![-3.0, -9.0], "linked, both rise 3 dB and keep their 6 dB balance");
+    assert_eq!(levels(&h).value.components(), vec![-3.0, -9.0], "linked by default, both rise 3 dB and keep their 6 dB balance");
     undo(&mut h);
     assert_eq!(levels(&h).value.components(), vec![-6.0, -12.0], "one Undo takes back both channels");
 
@@ -126,7 +121,26 @@ fn linked_audio_levels_move_both_channels_by_the_same_db() {
     click(&mut h, &link);
     type_value(&mut h, &left, "-4");
     let keys: Vec<Vec<f64>> = levels(&h).keys.iter().map(|k| k.value.components()).collect();
-    assert_eq!(keys[0], vec![-4.0, -16.0], "unlinked again, the right channel stays");
+    assert_eq!(keys[0], vec![-4.0, -16.0], "unlinked by the click, the right channel stays");
+}
+
+/// An expression that offsets the channels differently shows other values than the stored ones. A
+/// linked typed Left sets the stored Left as typed and moves the stored Right by the same change, so
+/// the stored balance stays (as in the Audio panel).
+#[test]
+fn linked_typing_into_expression_driven_levels_keeps_the_stored_balance() {
+    // The host session has the expression runtime.
+    let mut s = effectcraft_host::session();
+    comps(&mut s);
+    let (l, uid) = add_sound_layer(&mut s, [-6.0, -12.0]);
+    s.execute("prop.setExpression", json!({"layer": l, "path": "audio/levels", "expression": "value + [10, 0]"})).unwrap();
+    let mut h = Harness::builder()
+        .with_size(vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
+    reveal(&mut h, l, uid);
+    type_value(&mut h, &format!("timeline.prop.{uid}.value.0"), "-5");
+    assert_eq!(levels_of(&h, l), vec![-5.0, -11.0], "both stored channels rise 1 dB; the shown +10 dB offset on Left is not written into Right");
 }
 
 /// With several layers selected, a linked typed Left sets each layer's Left and moves its Right
@@ -144,15 +158,14 @@ fn linked_typing_keeps_each_selected_layers_own_balance() {
         .build_eframe(|_| EffectcraftApp::new(s));
     reveal(&mut h, a, uid);
     reveal(&mut h, b, other);
-    click(&mut h, &format!("timeline.prop.{uid}.link"));
     type_value(&mut h, &format!("timeline.prop.{uid}.value.0"), "-3");
     assert_eq!(levels_of(&h, a), vec![-3.0, -9.0]);
     assert_eq!(levels_of(&h, b), vec![-3.0, -13.0], "B rises 17 dB on both channels, keeping its 10 dB balance");
 }
 
-/// A link turned on does not carry into a new project whose Audio Levels reuse the property uid.
+/// A link turned off does not carry into a new project whose Audio Levels reuse the property uid.
 #[test]
-fn a_new_project_starts_with_its_audio_levels_unlinked() {
+fn a_new_project_starts_with_its_audio_levels_linked() {
     let mut s = Session::default();
     comps(&mut s);
     let (l, uid) = add_sound_layer(&mut s, [0.0, 0.0]);
@@ -162,14 +175,14 @@ fn a_new_project_starts_with_its_audio_levels_unlinked() {
         .build_eframe(|_| EffectcraftApp::new(s));
     reveal(&mut h, l, uid);
     click(&mut h, &format!("timeline.prop.{uid}.link"));
-    assert!(h.state().ui.timeline.is_linked(uid, false));
+    assert!(!h.state().ui.timeline.is_linked(uid, true), "the click unlinked them");
 
     h.state_mut().session.execute("file.newProject", json!({})).unwrap();
     comps(&mut h.state_mut().session);
     let (l, again) = add_sound_layer(&mut h.state_mut().session, [0.0, 0.0]);
     assert_eq!(again, uid, "the new project reuses the property uid");
     reveal(&mut h, l, again);
-    assert!(!h.state().ui.timeline.is_linked(again, false), "the new project's levels start unlinked");
+    assert!(h.state().ui.timeline.is_linked(again, true), "the new project's levels start linked");
     type_value(&mut h, &format!("timeline.prop.{again}.value.0"), "-3");
-    assert_eq!(levels_of(&h, l), vec![-3.0, 0.0]);
+    assert_eq!(levels_of(&h, l), vec![-3.0, -3.0]);
 }

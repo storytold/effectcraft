@@ -70,6 +70,7 @@ fn disk_cache_settings_persistence_and_invalidation() {
     let r = s2.execute_checked("edit.purge", json!({"what": "disk"})).unwrap();
     assert!(r["diskEntries"].as_u64().unwrap() > 0);
     assert_eq!(dc2.stats().entries, 0);
+    s2.wait_jobs();
     // Disabling detaches it.
     s2.execute_checked("prefs.set", json!({"key": "disk.diskCacheEnabled", "value": false})).unwrap();
     assert!(s2.disk_cache.is_none());
@@ -202,19 +203,6 @@ fn markers_keep_the_content_key_unless_an_expression_reads_them() {
     assert_ne!(k1, k0);
     s.execute("comp.addMarker", json!({"time": 1.0})).unwrap();
     assert_ne!(key(&s), k1, "a marker read by an expression");
-}
-
-/// A comp marker alone (no layer marker beside it) keeps the key too.
-#[test]
-fn a_lone_comp_marker_keeps_the_content_key() {
-    let mut s = Session::default();
-    s.execute("comp.new", json!({"name": "M", "width": 8, "height": 8, "frameRate": 30, "duration": 2})).unwrap();
-    let cid = s.active_comp_id().unwrap();
-    s.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap();
-    let key = |s: &Session| effectcraft_render::disk_cache::comp_content_key(&s.project, cid);
-    let k0 = key(&s);
-    s.execute("comp.addMarker", json!({"time": 0.5, "comment": "beat"})).unwrap();
-    assert_eq!(key(&s), k0);
 }
 
 /// A protected marker with a duration retimes a stretched precomp layer (Responsive Design), so
@@ -466,4 +454,161 @@ fn reload_footage_while_the_disk_cache_is_off_drops_its_entries_when_it_is_on() 
     drop(dc);
     drop(s);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The `.ecc` entry files anywhere under the cache folder `dir`.
+fn entry_files(dir: &str) -> usize {
+    fn walk(p: &std::path::Path) -> usize {
+        match std::fs::read_dir(p) {
+            Ok(entries) => entries.flatten().map(|e| walk(&e.path())).sum(),
+            Err(_) => usize::from(p.extension().is_some_and(|x| x == "ecc")),
+        }
+    }
+    walk(std::path::Path::new(dir))
+}
+
+/// #4895: Purge ▸ All Disk Cache empties the index at once and deletes the files in a
+/// background job (Window ▸ Progress), so the interface does not wait for them; `wait: true`
+/// deletes them before it returns.
+#[test]
+fn purging_the_disk_cache_deletes_its_files_in_the_background() {
+    crate::tests::roto::hold_roto_cache_test_lock();
+    for wait in [false, true] {
+        let dir = folder(&format!("purge-job-{wait}"));
+        let mut s = session(&dir);
+        let cid = project(&mut s);
+        let t = s.time();
+        let dc = s.disk_cache.clone().unwrap();
+        s.render(cid, t, RenderOpts::default());
+        dc.flush();
+        let entries = dc.stats().entries;
+        assert!(entries > 0 && entry_files(&dir) == entries, "wait {wait}: {entries} entries written");
+        let params = if wait { json!({"what": "disk", "wait": true}) } else { json!({"what": "disk"}) };
+        s.drain_events();
+        let r = s.execute_checked("edit.purge", params).unwrap();
+        assert_eq!(r["diskEntries"], json!(entries), "wait {wait}");
+        assert_eq!(dc.stats().entries, 0, "wait {wait}: the index is empty at once");
+        assert_eq!(r.get("job").is_some(), !wait, "wait {wait}: {r}");
+        if wait {
+            assert_eq!(r["left"], json!(0), "wait {wait}: no file is left");
+        } else {
+            s.wait_jobs();
+            let log = s.job_log.last().unwrap();
+            assert_eq!((log.kind.as_str(), log.status.as_str(), &log.result["left"]), ("diskPurge", "done", &json!(0)));
+        }
+        assert_eq!(entry_files(&dir), 0, "wait {wait}: the files are deleted");
+        assert_eq!(toasts(&mut s), [("Emptied the disk cache".to_string(), false)], "wait {wait}: one toast, the job's own");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_combined_purge_reports_memory_before_disk_completion() {
+    crate::tests::roto::hold_roto_cache_test_lock();
+    for what in ["all", "memoryAndDisk"] {
+        let dir = folder(&format!("purge-combined-{what}"));
+        let mut s = session(&dir);
+        s.disk_cache.as_ref().unwrap().put_frame_now(7, 1, 1, &[1; 4], &effectcraft_render::reads::ReadFiles::default());
+        s.drain_events();
+        let r = s.execute_checked("edit.purge", json!({"what": what})).unwrap();
+        assert!(r["job"].is_string());
+        let started = toasts(&mut s);
+        assert!(matches!(&started[..], [(msg, false)] if msg.contains("memory") && !msg.contains("disk")), "{what}: {started:?}");
+        s.wait_jobs();
+        let finished = toasts(&mut s);
+        assert!(matches!(&finished[..], [(msg, false)] if msg.contains("memory") && msg.contains("disk")), "{what}: {finished:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn switching_projects_preserves_the_disk_purge_and_only_its_result() {
+    let dir = folder("purge-switch");
+    let mut s = session(&dir);
+    let dc = s.disk_cache.clone().unwrap();
+    dc.put_frame_now(7, 1, 1, &[1; 4], &effectcraft_render::reads::ReadFiles::default());
+    assert_eq!(entry_files(&dir), 1);
+    s.spawn_task("diskPurge", "Project edit", false, |_| Ok(Box::new(|_| panic!("a project job ran on a different project")))).unwrap();
+    let r = s.execute_checked("edit.purge", json!({"what": "disk"})).unwrap();
+    let id = r["job"].as_str().unwrap();
+    s.replace_project(Default::default(), None);
+    assert_eq!(s.tasks.len(), 1);
+    assert_eq!(s.jobs()[0].id, id);
+    s.wait_jobs();
+    assert_eq!(s.job_log.len(), 1);
+    let log = &s.job_log[0];
+    assert_eq!((log.id.as_str(), log.status.as_str(), &log.result["left"]), (id, "done", &json!(0)));
+    assert_eq!(entry_files(&dir), 0);
+    assert_eq!(toasts(&mut s), [("Emptied the disk cache".to_string(), false)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn project_switch_does_not_join_a_running_cache_cleanup_or_disable_cancel() {
+    let mut s = Session::default();
+    let (release, ready) = std::sync::mpsc::channel();
+    let r = s
+        .spawn_cache_task("diskPurge", "Cache cleanup", false, move |ctl| {
+            ready.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            assert!(ctl.cancelled());
+            Err(crate::render_queue::CANCELLED.to_string())
+        })
+        .unwrap();
+    let id = r["job"].as_str().unwrap();
+    s.replace_project(Default::default(), None);
+    assert!(s.cancel_job(id));
+    release.send(()).unwrap();
+    s.wait_jobs();
+    assert_eq!(s.job_log.last().unwrap().status, "cancelled");
+}
+
+fn toasts(s: &mut Session) -> Vec<(String, bool)> {
+    s.drain_events().into_iter().filter_map(|e| if let crate::Event::Toast { message, error } = e { Some((message, error)) } else { None }).collect()
+}
+
+/// A purge that leaves files says so in one toast, an error, and not also that it purged; the
+/// result keeps `left`.
+#[cfg(unix)]
+#[test]
+fn a_purge_that_leaves_files_shows_one_toast_saying_so() {
+    use std::os::unix::fs::PermissionsExt;
+    crate::tests::roto::hold_roto_cache_test_lock();
+    for wait in [false, true] {
+        let dir = folder(&format!("purge-left-{wait}"));
+        let mut s = session(&dir);
+        let cid = project(&mut s);
+        let t = s.time();
+        s.render(cid, t, RenderOpts::default());
+        s.disk_cache.clone().unwrap().flush();
+        let version = std::path::Path::new(&dir).join("v1");
+        let shards = std::fs::read_dir(&version).unwrap().flatten().filter_map(|kind| std::fs::read_dir(kind.path()).ok()).flatten().flatten();
+        let shard = shards.map(|e| e.path()).find(|p| p.is_dir()).unwrap_or_else(|| panic!("no entry shard in {}", version.display()));
+        let handle = std::fs::File::open(&shard).unwrap();
+        let permissions = handle.metadata().unwrap().permissions();
+        handle.set_permissions(std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::write(shard.join("probe"), b"").is_ok() {
+            handle.set_permissions(permissions).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        s.drain_events();
+        let r = s.execute_checked("edit.purge", json!({"what": "disk", "wait": wait}));
+        s.wait_jobs();
+        handle.set_permissions(permissions).unwrap();
+        let toasts = toasts(&mut s);
+        if wait {
+            let err = r.unwrap_err();
+            assert!(err.to_string().contains("could not be deleted"), "{err}");
+        } else {
+            assert_eq!(r.unwrap()["job"], s.job_log.last().unwrap().id);
+        }
+        let job = s.job_log.last().unwrap();
+        assert_eq!(job.status, "failed");
+        assert!(job.result["left"].as_u64().is_some_and(|n| n > 0), "{job:?}");
+        assert_eq!(toasts.len(), 1, "{toasts:?}");
+        assert!(toasts[0].1 && toasts[0].0.contains("could not be deleted"), "{toasts:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -3,11 +3,13 @@
 //! the cursor; rows are tree items with a name, a selected state, a depth and (folders) an open
 //! state; the favourite star is a named button.
 
+use crate::support::click;
+use crate::support::key;
 use effectcraft_engine::Session;
 use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::dock::PanelKind;
 use egui::accesskit::Role;
-use egui::{Event, Key, Modifiers, Pos2, pos2};
+use egui::{Key, Modifiers, pos2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
@@ -23,30 +25,6 @@ fn harness() -> Harness<'static, EffectcraftApp> {
     h.state_mut().show_panel(PanelKind::EffectsPresets);
     h.run_steps(4);
     h
-}
-
-fn center(h: &Harness<'_, EffectcraftApp>, id: &str) -> Pos2 {
-    let e = h.state().auto.find(id).unwrap_or_else(|| panic!("no {id}")).clone();
-    pos2(e.rect[0] + e.rect[2] / 2.0, e.rect[1] + e.rect[3] / 2.0)
-}
-
-fn click(h: &mut Harness<'_, EffectcraftApp>, id: &str) {
-    let p = center(h, id);
-    h.input_mut().events.push(Event::PointerMoved(p));
-    h.step();
-    for pressed in [true, false] {
-        h.input_mut().events.push(Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
-        h.step();
-    }
-    h.run_steps(3);
-}
-
-fn key(h: &mut Harness<'_, EffectcraftApp>, key: Key, modifiers: Modifiers) {
-    for pressed in [true, false] {
-        h.input_mut().events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
-        h.step();
-    }
-    h.run_steps(3);
 }
 
 /// The role and name of the node that has the keyboard focus.

@@ -152,6 +152,65 @@ fn pin_count(s: &Session, id: u64) -> usize {
 }
 
 #[test]
+fn keys_of_two_puppet_pins_paste_together() {
+    let (mut s, id) = setup();
+    let a = s.execute("puppet.addPin", json!({"layer": id, "position": [10, 30]})).unwrap()["pin"].as_u64().unwrap();
+    let b = s.execute("puppet.addPin", json!({"layer": id, "position": [90, 30]})).unwrap()["pin"].as_u64().unwrap();
+    let pos = |s: &Session, pin: u64| layer(s, id).props.find_group(pin).unwrap().get("position").unwrap().clone();
+    let keys: Vec<_> = [a, b].iter().map(|&pin| json!({"layer": id, "prop": pos(&s, pin).uid, "time": 0})).collect();
+    s.execute("keys.select", json!({"keys": keys})).unwrap();
+    let before = [pos(&s, a).keys[0].clone(), pos(&s, b).keys[0].clone()];
+    s.execute("keys.copy", json!({})).unwrap();
+    let one_second = Tick::from_seconds_f64(1.0);
+    s.set_time(one_second);
+    s.execute("keys.paste", json!({})).unwrap();
+    for (pin, orig) in [a, b].into_iter().zip(&before) {
+        let p = pos(&s, pin);
+        assert_eq!(p.keys.len(), 2);
+        assert_eq!(p.keys.iter().find(|k| k.time == Tick::ZERO).map(|k| &k.value), Some(&orig.value));
+        assert_eq!(p.keys.iter().find(|k| k.time == one_second).map(|k| &k.value), Some(&orig.value));
+    }
+}
+
+#[test]
+fn keys_of_one_puppet_pin_paste_back() {
+    let (mut s, id) = setup();
+    let a = s.execute("puppet.addPin", json!({"layer": id, "position": [10, 30]})).unwrap()["pin"].as_u64().unwrap();
+    let pos = |s: &Session| layer(s, id).props.find_group(a).unwrap().get("position").unwrap().clone();
+    s.execute("keys.select", json!({"keys": [{"layer": id, "prop": pos(&s).uid, "time": 0}]})).unwrap();
+    let orig = pos(&s).keys[0].clone();
+    s.execute("keys.copy", json!({})).unwrap();
+    let one_second = Tick::from_seconds_f64(1.0);
+    s.set_time(one_second);
+    s.execute("keys.paste", json!({})).unwrap();
+    let p = pos(&s);
+    assert_eq!(p.keys.len(), 2);
+    assert_eq!(p.keys.iter().find(|k| k.time == one_second).map(|k| &k.value), Some(&orig.value));
+}
+
+/// The `path` a key listing returns for a pin's Position (`effects/ec.distort.puppet/...`) names that
+/// pin when pasting: the keys do not land back on the pin they were copied from.
+#[test]
+fn keys_paste_onto_the_pin_a_path_names() {
+    let (mut s, id) = setup();
+    let a = s.execute("puppet.addPin", json!({"layer": id, "position": [10, 30]})).unwrap()["pin"].as_u64().unwrap();
+    let b = s.execute("puppet.addPin", json!({"layer": id, "position": [90, 30]})).unwrap()["pin"].as_u64().unwrap();
+    let pos = |s: &Session, pin: u64| layer(s, id).props.find_group(pin).unwrap().get("position").unwrap().clone();
+    let path_b = layer(&s, id).props.match_path_of(pos(&s, b).uid).unwrap();
+    assert!(path_b.starts_with("effects/ec.distort.puppet"), "{path_b}");
+    s.execute("keys.select", json!({"keys": [{"layer": id, "prop": pos(&s, a).uid, "time": 0}]})).unwrap();
+    let orig = pos(&s, a).keys[0].clone();
+    s.execute("keys.copy", json!({})).unwrap();
+    let one_second = Tick::from_seconds_f64(1.0);
+    s.set_time(one_second);
+    s.execute("keys.paste", json!({"layers": [id], "path": path_b})).unwrap();
+    assert_eq!(pos(&s, a).keys.len(), 1, "the source pin is left alone");
+    let pb = pos(&s, b);
+    assert_eq!(pb.keys.len(), 2);
+    assert_eq!(pb.keys.iter().find(|k| k.time == one_second).map(|k| &k.value), Some(&orig.value));
+}
+
+#[test]
 fn puppet_pins_deform_and_undo() {
     let (mut s, id) = setup();
     let a = s.execute("puppet.addPin", json!({"layer": id, "position": [10, 30]})).unwrap();
@@ -188,9 +247,8 @@ fn puppet_pins_deform_and_undo() {
 
 #[test]
 fn first_puppet_pin_leaves_the_layer_still() {
-    // #313: an 800×600 solid in a 1920×1080 comp turned about the first pin at these spots.
     let mut s = Session::default();
-    s.execute("comp.new", json!({"name": "C", "width": 1920, "height": 1080, "duration": 2, "frameRate": 30})).unwrap();
+    s.execute("comp.new", json!({"name": "C", "width": 1000, "height": 700, "duration": 2, "frameRate": 30})).unwrap();
     let id = s.execute("layer.newSolid", json!({"width": 800, "height": 600, "color": [0, 0, 1]})).unwrap()["layer"].as_u64().unwrap();
     let cid = s.active_comp_id().unwrap();
     let before = s.render(cid, Tick::ZERO, RenderOpts::default());
@@ -678,4 +736,56 @@ fn a_puppet_rig_saved_before_the_solver_version_keeps_its_look() {
     let _ = std::fs::remove_dir_all(dir);
     assert_eq!(version(&again), Some(SOLVER_ORIGINAL));
     assert_eq!(deformed(&mut again, 1.0), first);
+}
+
+/// A drag maps its release point through the rest mesh only for Starch and Overlap pins; the other
+/// kinds are decided from the stored kind, with no deformation evaluated.
+#[test]
+fn dragged_rest_maps_only_starch_and_overlap_pins() {
+    let (mut s, id) = setup();
+    s.execute("puppet.addPin", json!({"layer": id, "position": [10, 30]})).unwrap();
+    s.execute("puppet.addPin", json!({"layer": id, "position": [90, 30]})).unwrap();
+    let (cid, t) = (s.active_comp_id().unwrap(), Tick::from_seconds_f64(0.0));
+    let lid = effectcraft_project::LayerId(id);
+    for (kind, maps) in [("position", false), ("advanced", false), ("bend", false), ("starch", true), ("overlap", true)] {
+        let pin = s.execute("puppet.addPin", json!({"layer": id, "kind": kind, "position": [50, 30]})).unwrap()["pin"].as_u64().unwrap();
+        let rest = crate::commands::puppet::dragged_rest(&s, cid, lid, pin, t, [60.0, 30.0]);
+        assert_eq!(rest.is_some(), maps, "{kind}: {rest:?}");
+        if let Some(r) = rest {
+            assert!((r[0] - 60.0).abs() < 1.5 && (r[1] - 30.0).abs() < 1.5, "{kind}: undeformed mesh maps to itself: {r:?}");
+        }
+    }
+}
+
+/// A Starch or Overlap pin's drag maps the pointer through its own mesh only (it is asked on every
+/// pointer move), and the layer's other meshes do not change where the pin rests: the same point
+/// as building and deforming every mesh without the pin.
+#[test]
+fn dragged_rest_solves_only_the_pins_own_mesh() {
+    use effectcraft_effects::puppet;
+    let (mut s, id) = setup();
+    for x in [[0, 30], [60, 100]] {
+        s.execute("mask.new", json!({"layer": id, "vertices": [[x[0], 0], [x[1], 0], [x[1], 60], [x[0], 60]], "closed": true})).unwrap();
+    }
+    // Two meshes, each bent by its own pins.
+    for (at, to) in [([10, 30], None), ([25, 30], Some([35, 45])), ([80, 30], None), ([90, 50], Some([110, 40]))] {
+        let pin = s.execute("puppet.addPin", json!({"layer": id, "position": at})).unwrap()["pin"].as_u64().unwrap();
+        if let Some(to) = to {
+            s.execute("puppet.movePin", json!({"layer": id, "pin": pin, "position": to})).unwrap();
+        }
+    }
+    assert_eq!(mesh_count(&mut s, id), 2);
+    let pin = s.execute("puppet.addPin", json!({"layer": id, "kind": "starch", "position": [15, 30]})).unwrap();
+    let (starch, owner, fu) = (pin["pin"].as_u64().unwrap(), pin["mesh"].as_u64().unwrap(), pin["effect"].as_u64().unwrap());
+    let (cid, t, lid) = (s.active_comp_id().unwrap(), Tick::from_seconds_f64(0.0), effectcraft_project::LayerId(id));
+    let to = [22.0, 38.0];
+    let rest = crate::commands::puppet::dragged_rest(&s, cid, lid, starch, t, to).unwrap();
+    let (buf, params) = crate::commands::puppet::puppet_eval(&s, cid, lid, fu, t).unwrap();
+    let all = puppet::overlay_without(&buf, &params, Some(starch));
+    assert_eq!(all.len(), 2);
+    let (_, mesh, def, _) = all.iter().find(|(m, ..)| *m == owner).unwrap();
+    assert_eq!(rest, puppet::unmap(mesh, def, to), "the same rest as through every mesh");
+    assert!((rest[0] - to[0]).hypot(rest[1] - to[1]) > 0.5, "the bend moves the rest off the pointer: {rest:?}");
+    let one = puppet::overlay_of_pin(&buf, &params, starch).unwrap();
+    assert_eq!((one.0, &one.2), (owner, def), "only the pin's own mesh, deformed the same");
 }

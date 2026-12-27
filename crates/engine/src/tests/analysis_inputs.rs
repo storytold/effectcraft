@@ -8,9 +8,9 @@ use effectcraft_keyframe::Value;
 use effectcraft_project::{ItemId, LayerId, Project};
 use serde_json::{Value as Json, json};
 
+use super::{COMP, open};
 use crate::Session;
 
-const COMP: ItemId = ItemId(2);
 const CLIP: LayerId = LayerId(3);
 const WARP: u64 = 26;
 const TRACKER: u64 = 54;
@@ -18,13 +18,6 @@ const TRACKER: u64 = 54;
 /// `analysed-0.24.ecproj`: the clip of `tracked-0.22.ecproj` with a mask and, in order, a Warp Stabilizer, a 3D Camera
 /// Tracker, a Gaussian Blur and a Roto Brush.
 const ANALYSED: &str = include_str!("fixtures/analysed-0.24.ecproj");
-
-fn open(json: &str) -> Session {
-    let mut s = Session::default();
-    s.replace_project(Project::from_json(json).unwrap(), None);
-    s.open_comp(COMP);
-    s
-}
 
 /// Which keys an analysis saves.
 #[derive(Clone, Copy, Debug)]

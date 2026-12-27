@@ -47,6 +47,30 @@ fn homogeneous(m: &Mat3, p: [f64; 2]) -> [f64; 3] {
     [r(0), r(1), r(2)]
 }
 
+/// A comp point through `inv` (comp → layer), or None at or past the horizon of a tilted 3D
+/// layer, where the divide would put it on the opposite side of the layer.
+pub(super) fn unproject(inv: &Mat3, p: [f64; 2]) -> Option<[f64; 2]> {
+    let [x, y, w] = homogeneous(inv, p);
+    (w > 1e-12).then_some([x / w, y / w])
+}
+
+/// A comp-space vertex step mapped to layer space at its projected position. Perspective
+/// transforms depend on the position, so both endpoints need the homogeneous divide.
+pub(crate) fn path_vertex_delta(inv: &Mat3, origin: [f64; 2], delta: [f64; 2]) -> Option<[f64; 2]> {
+    if inv.is_affine() {
+        let d = inv.apply_vec(gv2(delta[0], delta[1]));
+        return Some([d.x, d.y]);
+    }
+    let end = [origin[0] + delta[0], origin[1] + delta[1]];
+    let [a, b] = [homogeneous(inv, origin), homogeneous(inv, end)];
+    // Points at or behind the camera horizon cannot produce an editable layer position.
+    if a[2] <= 1e-12 || b[2] <= 1e-12 {
+        return None;
+    }
+    let d = [b[0] / b[2] - a[0] / a[2], b[1] / b[2] - a[1] / a[2]];
+    d.iter().all(|v| v.is_finite()).then_some(d)
+}
+
 /// The closed polygon `poly` (layer pixels) through `m`, clipped to the part in front of the
 /// camera's near plane (comp pixels; empty when none of it is).
 pub(super) fn project_clipped(m: &Mat3, poly: &[[f64; 2]]) -> Vec<[f64; 2]> {

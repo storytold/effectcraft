@@ -2,14 +2,19 @@
 //! of expression controls) arrives as an effect group that renders nothing, as a missing plug-in
 //! does. Its effect id is the After Effects match name, so Find Missing Effects lists it. It holds
 //! the effect's parameters, flat and named as in After Effects, each with its value, keys and
-//! expression, so expressions that read them (`effect("Settings")("Speed")`) keep working. It is
-//! still reported, once per match name.
+//! expression, so expressions that read them (`effect("Settings")("Speed")`) keep working. A
+//! third-party one is still reported, once per match name (a pseudo effect is not, see below).
 //!
 //! The values keep After Effects' units, the ones its expressions read: sliders and angles as
 //! stored, points in layer pixels, colours RGBA 0..1, checkboxes on / off, popups as EffectCraft's
 //! 0-based items over the file's items in order (expressions read them 1-based, as After Effects
 //! does). Layer parameters name their layer (their keys and expression are reported). Paths and
 //! arbitrary data are not kept (reported when they hold something).
+//!
+//! A kept third-party effect is reported as a loss, once per match name. A pseudo effect (the
+//! expression controls a rig defines) renders nothing in After Effects either, so keeping it is
+//! no loss while its controls stay addressable; one that cannot be addressed as After Effects
+//! addressed it (a twirl-down group's index, a match name) is a control-reference fidelity loss.
 //!
 //! The parameters placeholders walk, kept or not, and their popup items (by name length) are
 //! bounded per import ([`MAX_COST`]): definitions can be shared by many instances, so a small file
@@ -27,6 +32,26 @@ use crate::{Effect as AepEffect, EffectParam, ParamKind, ParamValue};
 
 /// Most placeholder parameters (kept or not) and popup items one import walks.
 pub(crate) const MAX_COST: usize = 200_000;
+
+/// Whether `match_name` is a pseudo effect: the expression controls a rig or template defines in
+/// the project (`Pseudo/…`). After Effects renders nothing for them, so a kept one loses nothing.
+pub(crate) fn is_pseudo(match_name: &str) -> bool {
+    match_name.starts_with("Pseudo/")
+}
+
+/// Whether every control in `params` can still be addressed as After Effects addresses it: no
+/// twirl-down group boundary (After Effects counts it in a numeric control index, the flat
+/// placeholder drops it) and no match name with characters a property path segment cannot hold
+/// (the control is then named `param<index>`, and an expression naming its match name misses it).
+pub(crate) fn fully_addressable(params: &[EffectParam<'_, '_>]) -> bool {
+    params.iter().all(|p| {
+        if carries_nothing(p) {
+            !matches!(p.kind, ParamKind::GroupStart | ParamKind::GroupEnd)
+        } else {
+            p.match_name.is_empty() || p.match_name.chars().all(plain)
+        }
+    })
+}
 
 /// Most items read from one placeholder popup.
 const MAX_POPUP_ITEMS: usize = 1024;

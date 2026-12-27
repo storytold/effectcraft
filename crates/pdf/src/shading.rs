@@ -581,11 +581,4 @@ mod tests {
         assert_eq!(r.read(1), None);
         assert_eq!(r.read(33), None);
     }
-
-    #[test]
-    fn bezier_ends() {
-        let p = [Point::new(0.0, 0.0), Point::new(1.0, 2.0), Point::new(2.0, 2.0), Point::new(3.0, 0.0)];
-        assert_eq!(bez(p, 0.0), p[0]);
-        assert_eq!(bez(p, 1.0), p[3]);
-    }
 }

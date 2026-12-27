@@ -23,7 +23,7 @@ assert camera.animation_data.action is not None
 assert camera.data.animation_data.action is not None
 assert camera.data.sensor_fit == 'HORIZONTAL'
 metadata = json.loads(bpy.data.texts[scene["effectcraft_metadata_text"]].as_string())
-assert metadata["solve"]["averageError"] == 0.12
+assert math.isclose(metadata["solve"]["averageError"], 0.12, rel_tol=0.0, abs_tol=1e-9)
 cloud = scene.objects["Solved Track Points"]
 assert len(cloud.data.vertices) == 2
 assert cloud.hide_render

@@ -5,6 +5,13 @@ name: FreeBSD
 # The VM build is slow, so it runs nightly on main and on pushes to `release`, not on every pull
 # request: a drifted dependency still shows up within a day, and always before a release ships.
 # PRs that change the FreeBSD workflow or packaging itself still run it.
+#
+# Its Cargo cache entries are not kept. Each was 2.3-3.3 GB per architecture against the
+# repository's 10 GB Actions cache budget, and the entries the pull-request gates restore every hour
+# pushed them out anyway (12 of the 14 FreeBSD jobs in the week to 2026-12-07 built cold, 44-110
+# minutes, inside the 300-minute job limit). The shared workflow always saves on main, so each
+# architecture runs as its own call and drop-caches.yml deletes its entry as soon as the call ends:
+# one architecture's entry at a time, for a minute or two. The VM image entry (about 1 GB) stays.
 on:
   push:
     branches: [release]
@@ -31,6 +38,7 @@ jobs:
     # Intentionally tracked at @main (not SHA-pinned) so org-wide CI improvements, security fixes, and build optimizations propagate without PR churn across all craftapp repos.
     uses: storytold/craft-common-actions/.github/workflows/freebsd.yml@main
     with:
+      architectures: '["x86_64"]'
       # Serial libtest still accumulates UI process state until the VM runs out of RAM.
       # Keep every test, but release process-owned caches after each one, as the main gate does.
       custom-test-command: |
@@ -47,3 +55,30 @@ jobs:
         cargo nextest run --workspace --locked --no-fail-fast --test-threads=1 || failed=1
         cargo test --workspace --locked --doc --no-fail-fast || failed=1
         exit "$failed"
+
+  # Cross-compiled on x86_64 and runs no tests, so it needs no test command. Pull requests build
+  # x86_64 only, as the shared workflow does when no architectures are given.
+  freebsd-aarch64:
+    if: github.event_name != 'pull_request'
+    uses: storytold/craft-common-actions/.github/workflows/freebsd.yml@main
+    with:
+      architectures: '["aarch64"]'
+
+  drop-cargo-cache:
+    needs: freebsd
+    if: ${{ always() && github.event_name != 'pull_request' }}
+    uses: ./.github/workflows/drop-caches.yml
+    permissions:
+      actions: write
+    with:
+      # freebsd-cargo-cache's keys; the VM image's (freebsd-<release>-...) does not match.
+      key-pattern: '^freebsd-cargo-'
+
+  drop-cargo-cache-aarch64:
+    needs: freebsd-aarch64
+    if: ${{ always() && github.event_name != 'pull_request' }}
+    uses: ./.github/workflows/drop-caches.yml
+    permissions:
+      actions: write
+    with:
+      key-pattern: '^freebsd-cargo-'
