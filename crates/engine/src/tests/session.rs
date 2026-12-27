@@ -1457,3 +1457,26 @@ fn a_read_from_disk_keeps_the_undone_branches() {
         assert!(s.goto_history(&branch), "{command}, gone {gone}: the undone branch can be reached");
     }
 }
+
+/// A footage check that finds nothing new keeps the very project: undoing the next edit is back at the saved one.
+#[test]
+fn a_footage_check_that_changes_nothing_keeps_an_undone_edit_saved() {
+    struct Still;
+    impl crate::Importer for Still {
+        fn probe(&self, path: &str) -> Result<effectcraft_project::Footage, String> {
+            Ok(effectcraft_project::Footage { path: path.into(), kind: effectcraft_project::FootageKind::Still, width: 8, height: 8, ..Default::default() })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.png");
+    std::fs::write(&file, b"a").unwrap();
+    let mut s = Session { importer: Some(std::sync::Arc::new(Still)), ..Default::default() };
+    s.execute("file.import", json!({"paths": [file.to_string_lossy()]})).unwrap();
+    s.mark_saved();
+    let checked = s.execute("footage.check", json!({"wait": true})).unwrap();
+    assert_eq!((&checked["checked"], &checked["missing"], &checked["probed"]), (&json!(1), &json!(0), &json!(0)), "the premise: nothing new");
+    s.execute("comp.new", json!({"width": 64, "height": 64, "duration": 1})).unwrap();
+    assert!(s.is_dirty(), "the premise: an edit");
+    assert!(s.undo());
+    assert!(!s.is_dirty(), "back at the saved project");
+}

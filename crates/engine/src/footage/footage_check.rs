@@ -284,8 +284,8 @@ fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>, serv
     let (mut missing, mut probed, mut moved, mut changed) = (0, 0, 0, false);
     let mut unreadable = vec![];
     let mut unverified = vec![];
-    // (undone branches hang on this very project: they go on to its copy below)
-    let fork = s.history.branches.iter().find(|b| std::sync::Arc::ptr_eq(&b.parent, &s.project)).map(|b| b.parent.clone());
+    // (the saved project and the parent of undone branches may be this very project, not only equal to it)
+    let before = s.project.clone();
     for (source, f) in found {
         let Some(cur) = source.current(std::sync::Arc::make_mut(&mut s.project)) else { continue };
         let unavailable = match f {
@@ -352,10 +352,8 @@ fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>, serv
             changed = true;
         }
     }
-    if let Some(before) = fork {
-        s.history.retarget_branches(&before, &s.project);
-    }
     if changed {
+        s.history.retarget_branches(&before, &s.project);
         let dirty = s.is_dirty();
         s.bump();
         if !dirty {
@@ -363,6 +361,9 @@ fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>, serv
             s.mark_saved();
         }
         s.events.push(crate::Event::PurgeCaches);
+    } else {
+        // The items were looked at in a copy: the project itself goes on.
+        s.project = before;
     }
     if moved > 0 {
         s.toast(format!("Found {moved} footage item(s) in the project's new folder"));
