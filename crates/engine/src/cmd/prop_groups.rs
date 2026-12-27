@@ -304,16 +304,17 @@ pub(crate) fn paste_masks(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"masks": pasted.iter().map(|(_, u)| *u).collect::<Vec<_>>()}))
 }
 
-/// Edit ▸ Cut's removal of the effects, masks or shape items Copy just captured, in one undo step;
-/// refused, changing nothing, when one of them is on a locked layer.
+/// Edit ▸ Cut's removal of the effects, layer styles, masks or shape items Copy just captured, in
+/// one undo step; refused, changing nothing, when one of them is on a locked layer.
 pub(crate) fn cut_rows(s: &mut Session, kind: &str, rows: &[(LayerId, Uid)]) -> Result<Value> {
     let (Some(cid), Some(comp)) = (s.active_comp_id(), s.active_comp()) else { return Err(EngineError::NoComp) };
     if let Some(message) = rows.iter().find_map(|(l, _)| comp.layer(*l).and_then(locked)) {
         return Err(bad("edit.cut", message));
     }
-    let rows: Vec<(LayerId, Uid, Deletion)> = rows.iter().map(|&(l, u)| (l, u, Deletion::Node)).collect();
+    let deletion = if kind == "styles" { Deletion::Style } else { Deletion::Node };
+    let rows: Vec<(LayerId, Uid, Deletion)> = rows.iter().map(|&(l, u)| (l, u, deletion)).collect();
     delete_rows(s, cid, "Cut", &rows)?;
-    // Shape items answer with their kind; effects and masks with the plain count.
+    // Shape items answer with their kind; effects, styles and masks with the plain count.
     Ok(if kind == "contents" { json!({"contents": rows.len()}) } else { json!(rows.len()) })
 }
 
