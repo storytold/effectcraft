@@ -686,6 +686,29 @@ fn pcraft_note() -> Field {
     Field::note("pcraftNote", "Composition uses canvas-sized saved pixels. Masks, effects and profiles may differ; use Footage for the saved appearance.")
 }
 
+/// The layer a property dialog edits: `layer` (id) when given, else the first selected layer
+/// (the engine's `layer_p` default), so a command sent with a property `path` and no layer id
+/// opens the same dialog as the context menu does.
+fn form_layer<'a>(
+    comp: Option<&'a effectcraft_engine::project::Comp>,
+    selected: Option<&'a effectcraft_engine::project::Layer>,
+    p: &Value,
+) -> Option<&'a effectcraft_engine::project::Layer> {
+    match p.get("layer").and_then(Value::as_u64) {
+        Some(l) => comp?.layer(effectcraft_engine::project::LayerId(l)),
+        None => selected,
+    }
+}
+
+/// The property a dialog edits: `prop` (uid) or, like the engine commands, a `path` such as
+/// `transform/opacity`.
+fn form_prop<'a>(layer: &'a effectcraft_engine::project::Layer, p: &Value) -> Option<&'a effectcraft_engine::project::Property> {
+    match p.get("prop").and_then(Value::as_u64) {
+        Some(uid) => layer.props.find(uid),
+        None => layer.props.prop(p.get("path").and_then(Value::as_str)?),
+    }
+}
+
 /// If `id` is a dialog command invoked without its parameters, open its form and return true.
 pub fn open_form(app: &mut EffectcraftApp, id: &str, p: &Value) -> bool {
     let s = &app.session;
@@ -760,8 +783,8 @@ pub fn open_form(app: &mut EffectcraftApp, id: &str, p: &Value) -> bool {
         // Double-click a keyframe (or its context menu ▸ Edit Value…): the property's value at
         // that key, like After Effects' value dialog.
         "keys.set" if !has(p, &["value", "newTime"]) => {
-            let l = p.get("layer").and_then(Value::as_u64).and_then(|l| comp?.layer(effectcraft_engine::project::LayerId(l)));
-            let pr = l.and_then(|l| l.props.find(p.get("prop").and_then(Value::as_u64)?));
+            let l = form_layer(comp, layer, p);
+            let pr = l.and_then(|l| form_prop(l, p));
             let t = p.get("time").and_then(Value::as_f64).map(effectcraft_engine::time::Tick::from_seconds_f64);
             let Some((pr, t)) = pr.zip(t) else { return false };
             let Some(k) = pr.keys.iter().min_by_key(|k| (k.time.0 - t.0).abs()) else { return false };
@@ -770,8 +793,8 @@ pub fn open_form(app: &mut EffectcraftApp, id: &str, p: &Value) -> bool {
         }
         // A property's context menu ▸ Edit Value…: its value at the current time.
         "prop.set" if !has(p, &["value"]) => {
-            let l = p.get("layer").and_then(Value::as_u64).and_then(|l| comp?.layer(effectcraft_engine::project::LayerId(l)));
-            let Some((l, pr)) = l.and_then(|l| Some((l, l.props.find(p.get("prop").and_then(Value::as_u64)?)?))) else { return false };
+            let l = form_layer(comp, layer, p);
+            let Some((l, pr)) = l.and_then(|l| Some((l, form_prop(l, p)?))) else { return false };
             let Some(fields) = value_fields(&pr.name, &pr.value_at(l.layer_time(t))) else { return false };
             (pr.name.clone(), fields)
         }
@@ -2136,5 +2159,20 @@ mod tests {
         assert!(open_form(&mut app, "file.interpretFootage", &json!({})));
         let white = app.dialog_state.form.fields.iter().find(|f| f.key == "convertedWhite").map(|f| f.kind.clone());
         assert!(matches!(white, Some(FieldKind::Number { value, .. }) if (value - 255.0).abs() < 1e-6), "{white:?}");
+    }
+
+    /// A property dialog sent with a property `path` (as every engine command takes it) and no ids
+    /// resolves the selected layer and that property, like the context menu's uid form.
+    #[test]
+    fn the_value_dialogs_resolve_a_property_path_on_the_selected_layer() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.session.execute("comp.new", json!({"name": "Comp", "width": 640, "height": 360, "frameRate": 24, "duration": 2})).unwrap();
+        app.session.execute("layer.newSolid", json!({"color": "#406080"})).unwrap();
+        app.session.execute("prop.addKey", json!({"path": "transform/opacity", "time": 0.0, "value": 40})).unwrap();
+        assert!(open_form(&mut app, "keys.set", &json!({"time": 0, "path": "transform/opacity"})));
+        assert_eq!(app.dialog_state.form.fields.len(), 1);
+        assert!(matches!(&app.dialog_state.form.fields[0].kind, FieldKind::Number { value, .. } if (value - 40.0).abs() < 1e-6));
+        assert!(open_form(&mut app, "prop.set", &json!({"path": "transform/opacity"})));
+        assert!(!open_form(&mut app, "prop.set", &json!({"path": "transform/nonexistent"})), "an unknown path opens nothing");
     }
 }
