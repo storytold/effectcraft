@@ -4278,6 +4278,10 @@ fn layer_switches(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &
 /// cells, with a whole composition's worth of candidates in each menu.
 fn cell_menu(ui: &mut egui::Ui, opener: &egui::Response, title: &str, mut rows: impl FnMut(&mut egui::Ui)) {
     use craft_ui::contract::overlay::opened_from;
+    if opener.is_pointer_button_down_on() && opener.ctx.input(|i| i.pointer.primary_pressed()) {
+        // The press that opens the menu is the cell's, not the start of a marquee on the row behind.
+        marquee::cancel(&opener.ctx);
+    }
     if opener.is_pointer_button_down_on() || opener.clicked() || opener.has_focus() || opened_from(ui.ctx(), opener.id) {
         craft_ui::runtime::env::with_env(
             ui,

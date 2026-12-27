@@ -1052,7 +1052,11 @@ fn phase_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
         if let Some(at) = point {
             menu = menu.anchor(craft_ui::contract::overlay::Anchor::Point(at)).open(Bind::bound(&mut showing));
         }
-        menu.show(ui, |ui, _| {
+        menu.show(ui, |ui, cx| {
+            // Escape dismisses a pointer-opened menu, as the old popup did (see `track_menu`).
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                cx.request_close();
+            }
             let hits = ui.data(|d| d.get_temp::<Vec<(u64, String)>>(menu_hits_id)).unwrap_or_default();
             if !hits.is_empty() {
                 Menu::submenu_row(ui, crate::i18n::tr("Select"), |ui, _| {
