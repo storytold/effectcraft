@@ -37,6 +37,10 @@ pub(crate) fn environment(ctx: &egui::Context, t: Tokens) -> RootEnv {
             (C::AccentSoft, t.row_selected),
             (C::AccentBorder, t.accent),
             (C::StateSelected, t.row_selected),
+            // Selected text as egui's `visuals.selection` (theme.rs `apply_visuals`): the accent behind white text,
+            // not Craft's faded accent behind the normal ink.
+            (C::StateTextSelection, t.accent),
+            (C::StateTextSelectionInk, egui::Color32::WHITE),
         ]
         .into_iter()
         .map(|(key, color)| (key, Rgba(color.to_srgba_unmultiplied())))

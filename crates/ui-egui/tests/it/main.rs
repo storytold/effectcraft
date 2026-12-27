@@ -110,6 +110,7 @@ mod ui_tabs;
 mod ui_tail;
 mod ui_text_edit;
 mod ui_text_range_handles;
+mod ui_text_selection;
 mod ui_theme_favorites;
 mod ui_time_zoom_controls;
 mod ui_timeline_audio_levels;
