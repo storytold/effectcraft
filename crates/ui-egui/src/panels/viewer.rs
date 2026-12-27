@@ -4,7 +4,6 @@
 //! 3D views (Active Camera / Front / … / Custom View 3), camera tools (orbit, pan, dolly) and
 //! camera/light wireframes.
 
-use crate::controls::EditorUi as _;
 use craft_keymap::mnemonic::literal;
 use craft_ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
 use craft_ui::menu::{Menu, MenuItem};
