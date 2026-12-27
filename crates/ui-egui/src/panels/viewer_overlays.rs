@@ -784,7 +784,8 @@ pub(super) fn point_in_quad(p: Pos2, q: &[Pos2; 4]) -> bool {
             return false;
         }
     }
-    true
+    // Scaled to a line or a point the quad has no side to be on: only what lies on it counts.
+    sign != 0.0 || Rect::from_points(q).expand(0.5).contains(p)
 }
 
 /// Overlay drags owned by this module.
@@ -1109,6 +1110,28 @@ pub(crate) fn update(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::pos2;
+
+    /// The free-transform box of a layer scaled to nothing took a press anywhere, and that of one seen edge-on a press
+    /// anywhere in line with it.
+    #[test]
+    fn a_free_transform_box_drawn_as_a_point_or_a_line_is_hit_only_there() {
+        let hit = |quad: [Pos2; 4], at: Pos2| {
+            let middle = |i: usize| quad[i].lerp(quad[(i + 1) % 4], 0.5);
+            let handles = [quad[0], quad[1], quad[2], quad[3], middle(0), middle(1), middle(2), middle(3)];
+            FtBox { layer: LayerId(1), uid: 1, b: [0.0, 0.0, 1.0, 1.0], m: Mat3::IDENTITY, handles, quad }.hit(at).is_some()
+        };
+        let (a, b) = (pos2(100.0, 100.0), pos2(100.0, 300.0));
+        assert!(hit([a; 4], a));
+        assert!(!hit([a; 4], pos2(400.0, 250.0)), "a point");
+        let line = [a, a, b, b];
+        assert!(hit(line, pos2(100.0, 150.0)));
+        assert!(!hit(line, pos2(100.0, 400.0)), "past the end of the line");
+        assert!(!hit(line, pos2(400.0, 150.0)), "beside the line");
+        let square = [a, pos2(300.0, 100.0), pos2(300.0, 300.0), b];
+        assert!(hit(square, pos2(170.0, 230.0)));
+        assert!(!hit(square, pos2(400.0, 150.0)));
+    }
 
     #[test]
     fn long_3d_motion_path_samples_reach_the_last_key_within_the_budget() {

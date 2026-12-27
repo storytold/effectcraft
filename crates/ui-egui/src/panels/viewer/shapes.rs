@@ -1,4 +1,4 @@
-use super::geometry::{drag_inverse, l2c, layer_quad, point_in_quad};
+use super::geometry::{drag_inverse, l2c, layer_quad, point_in_quad, unproject};
 use super::{
     Color32, Comp, EffectcraftApp, EvalCtx, Layer, LayerId, LayerSource, Mat3, PaintKind, Pos2, Rect, Stroke, Tick, Tokens, Tool, ViewerMap, gv2, json, ov,
     pos2,
@@ -280,22 +280,28 @@ pub(super) fn create_shape(app: &mut EffectcraftApp, ectx: &EvalCtx, tool: Tool,
         app.ui.status = crate::i18n::tr("Nothing drawn: the layer is seen edge-on or scaled to nothing.").to_string();
         return;
     };
-    let at = |x: f64, y: f64| inv.apply(gv2(x, y));
-    let result = if d.target == ShapeTarget::Mask {
+    // A point past the horizon of a tilted layer is nowhere on it.
+    let at = |x: f64, y: f64| unproject(&inv, [x, y]);
+    let (x0, x1, y0, y1) = (cx - w / 2.0, cx + w / 2.0, cy - h / 2.0, cy + h / 2.0);
+    let request = if d.target == ShapeTarget::Mask {
         // A mask on the selected layer, as the ghost showed.
-        let (p0, p1) = (at(cx - w / 2.0, cy - h / 2.0), at(cx + w / 2.0, cy + h / 2.0));
-        let rect = [p0.x.min(p1.x), p0.y.min(p1.y), (p1.x - p0.x).abs(), (p1.y - p0.y).abs()];
-        app.session.execute("layer.addMask", json!({"layer": id.0, "shape": kind, "rect": rect}))
-    } else {
+        at(x0, y0).zip(at(x1, y1)).map(|(p0, p1)| {
+            let rect = [p0[0].min(p1[0]), p0[1].min(p1[1]), (p1[0] - p0[0]).abs(), (p1[1] - p0[1]).abs()];
+            ("layer.addMask", json!({"layer": id.0, "shape": kind, "rect": rect}))
+        })
+    } else if let (Some(centre), Some(left), Some(right), Some(top), Some(bottom)) = (at(cx, cy), at(x0, cy), at(x1, cy), at(cx, y0), at(cx, y1)) {
         // Into the shape layer's Contents as a new group. The size is measured across the box,
         // which also holds through a perspective view.
-        let centre = at(cx, cy);
-        let (left, right) = (at(cx - w / 2.0, cy), at(cx + w / 2.0, cy));
-        let (top, bottom) = (at(cx, cy - h / 2.0), at(cx, cy + h / 2.0));
-        let size = [(right.x - left.x).hypot(right.y - left.y), (bottom.x - top.x).hypot(bottom.y - top.y)];
-        app.session.execute("shape.newShape", json!({"kind": kind, "layer": id.0, "space": "layer", "size": size, "position": [centre.x, centre.y]}))
+        let size = [(right[0] - left[0]).hypot(right[1] - left[1]), (bottom[0] - top[0]).hypot(bottom[1] - top[1])];
+        Some(("shape.newShape", json!({"kind": kind, "layer": id.0, "space": "layer", "size": size, "position": centre})))
+    } else {
+        None
     };
-    if let Err(e) = result {
+    let Some((command, args)) = request else {
+        app.ui.status = crate::i18n::tr("Nothing drawn: the drag goes past the horizon of the tilted layer.").to_string();
+        return;
+    };
+    if let Err(e) = app.session.execute(command, args) {
         app.ui.status = e.to_string();
     }
 }

@@ -439,6 +439,27 @@ fn a_shape_drag_into_a_shape_layer_follows_the_panes_view() {
     assert!(h.state().ui.status.contains("edge-on"), "{}", h.state().ui.status);
 }
 
+/// A shape tool drag that starts past the horizon of a steeply turned layer adds no group (it wrote one of an
+/// absurd size). A drag beside the horizon still does.
+#[test]
+fn a_shape_drag_past_the_horizon_of_a_layer_adds_nothing() {
+    let (mut h, _) = gizmo_harness(10, 10);
+    let s = &mut h.state_mut().session;
+    let id = s.execute("layer.newShape", json!({"kind": "rect", "size": [100, 100], "position": [320, 180]})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layer": id, "switch": "threeD", "value": true})).unwrap();
+    s.execute("prop.set", json!({"layer": id, "path": "transform/anchor", "value": [0, 0, 0]})).unwrap();
+    s.execute("prop.set", json!({"layer": id, "path": "transform/position", "value": [320, 180, 0]})).unwrap();
+    s.execute("layer.select", json!({"layers": [id]})).unwrap();
+    h.state_mut().ui.tool = Tool::Rectangle;
+    // Turned 80°, the layer's plane meets its horizon near x = 163 through the default camera.
+    turn(&mut h, id, 80.0);
+    drag_picture(&mut h, [120.0, 160.0], [240.0, 200.0]);
+    assert_eq!(top_group(&h, id).1, 1, "past the horizon");
+    assert!(h.state().ui.status.contains("horizon"), "{}", h.state().ui.status);
+    drag_picture(&mut h, [280.0, 160.0], [340.0, 200.0]);
+    assert_eq!(top_group(&h, id).1, 2, "in front of it");
+}
+
 /// Effect points and Puppet pins of a layer seen edge-on are not dragged (a step of the pointer
 /// wrote an absurd coordinate). A turned layer's still move.
 #[test]
