@@ -220,10 +220,10 @@ pub(crate) fn draw_form_preview(app: &mut EffectcraftApp, painter: &egui::Painte
     }
 }
 
-/// The masks of `l` whose paths the viewer shows, evaluated: all but a mask the open dialog
-/// previews and, with Hide Locked Masks, the locked ones.
-fn shown_masks<'a>(app: &EffectcraftApp, ectx: &EvalCtx, l: &'a Layer) -> Vec<(&'a PropGroup, ShapePath, [u8; 3], bool)> {
-    let previewed = previewed_mask(app, ectx.comp_id).filter(|(layer, _)| *layer == l.id.0).map(|(_, mask)| mask);
+/// The masks of `l` whose paths the viewer shows, with the path property, unevaluated: all but a
+/// mask the open dialog previews and, with Hide Locked Masks, the locked ones.
+fn shown_masks<'a>(app: &EffectcraftApp, comp: effectcraft_engine::project::ItemId, l: &'a Layer) -> Vec<(&'a PropGroup, &'a Property, [u8; 3], bool)> {
+    let previewed = previewed_mask(app, comp).filter(|(layer, _)| *layer == l.id.0).map(|(_, mask)| mask);
     let Some(masks) = l.masks() else { return Vec::new() };
     masks
         .groups()
@@ -233,22 +233,23 @@ fn shown_masks<'a>(app: &EffectcraftApp, ectx: &EvalCtx, l: &'a Layer) -> Vec<(&
             if locked && app.session.state.hide_locked_masks {
                 return None;
             }
-            let sp = g.get("path").map(|pr| ectx.value(l, pr)).and_then(|v| v.as_path().cloned())?;
-            Some((g, sp, color, locked))
+            Some((g, g.get("path")?, color, locked))
         })
         .collect()
 }
 
 /// Whether a path of the selected layer `l` is being edited: a Pen tool with a shown path on the
 /// layer, or the Selection tool with a selected point of a shown path. The layer's transform
-/// controls (box, anchor point, 3D gizmo) then stay away, in every pane.
+/// controls (box, anchor point, 3D gizmo) then stay away, in every pane. Every pane asks this each
+/// frame, so it reads which paths are shown without evaluating them (no expression runs).
 pub(crate) fn editing_path(app: &EffectcraftApp, ectx: &EvalCtx, l: &Layer) -> bool {
     let pen = app.ui.tool.is_pen();
-    if !app.ui.viewer.show_masks || !(pen || app.ui.tool == Tool::Selection) {
+    let selected = &app.session.state.selected_vertices;
+    if !app.ui.viewer.show_masks || !(pen || app.ui.tool == Tool::Selection && selected.iter().any(|v| v.layer == l.id)) {
         return false;
     }
-    let edited = |uid: u64| pen || app.session.state.selected_vertices.iter().any(|v| v.layer == l.id && v.mask == uid);
-    shown_masks(app, ectx, l).iter().any(|(g, ..)| edited(g.uid)) || effectcraft_engine::viewer::shape_paths(ectx, l).iter().any(|(uid, _)| edited(*uid))
+    let edited = |uid: u64| pen || selected.iter().any(|v| v.layer == l.id && v.mask == uid);
+    shown_masks(app, ectx.comp_id, l).iter().any(|(g, ..)| edited(g.uid)) || effectcraft_engine::viewer::shape_path_props(l).iter().any(|(uid, _)| edited(*uid))
 }
 
 /// Draw the masks and (on shape layers) shape paths of a selected layer with their vertices;
@@ -270,7 +271,8 @@ pub(crate) fn draw_paths(
 ) {
     let (m, _) = super::viewer::l2c(ectx, l);
     let mut list: Vec<(u64, String, ShapePath, Mat3, Color32, bool, bool)> = vec![];
-    for (g, sp, color, locked) in shown_masks(app, ectx, l) {
+    for (g, pr, color, locked) in shown_masks(app, ectx.comp_id, l) {
+        let Some(sp) = ectx.value(l, pr).as_path().cloned() else { continue };
         list.push((g.uid, g.name.clone(), sp, m, Color32::from_rgb(color[0], color[1], color[2]), true, locked));
     }
     for (uid, sp) in effectcraft_engine::viewer::shape_paths(ectx, l) {
