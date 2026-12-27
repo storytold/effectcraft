@@ -55,6 +55,7 @@ mod motion_blur_depth;
 mod offload;
 mod paint;
 mod panels;
+mod param_defaults_text;
 mod project_items;
 mod project_release;
 mod proxy;
