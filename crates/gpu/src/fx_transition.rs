@@ -538,12 +538,12 @@ fn bender(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     if amount == 0.0 {
         return Some(b);
     }
-    let top = b.to_px(pr.v2("top"));
-    let base = b.to_px(pr.v2("base"));
+    let top = b.to_px_corner(pr.v2("top"));
+    let base = b.to_px_corner(pr.v2("base"));
     let (ax, ay) = (top.0 - base.0, top.1 - base.1);
     let len = (ax * ax + ay * ay).sqrt().max(1e-6);
     let (ux, uy) = (ax / len, ay / len);
-    let reference = if pr.b("adjustToDistance") { len } else { ctx.layer_size[1] * b.scale };
+    let reference = effectcraft_effects::bender_reference(ctx, len, b.scale);
     let mut p = Params::default();
     p.u[0][0] = pr.e("style");
     p.f[0] = f4([base.0, base.1, ux, uy]);

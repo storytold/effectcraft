@@ -31,9 +31,32 @@ use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
 
 // Dual Lens Warp
 
+/// CC Flo Motion's pull at Amount 100 and the squared radius of its core, both in square layer pixels,
+/// for `falloff`: a knot takes the picture at distance `d` from `Amount × pull / (d² + core²)` of `d`
+/// farther out. Falloff widens the core 32 times a step, so the pull dies away; measured on After
+/// Effects 26.0 frames of a coordinate ramp at Falloff 1 and 2, to 0.1 %. Shared with the GPU kernel.
+pub fn flo_motion_pull(falloff: f64, [lw, lh]: [f64; 2]) -> (f64, f64) {
+    let f = falloff.clamp(0.0, 10.0);
+    (lw * lh * 0.25636 * (falloff + 0.5), (0.9655 + 0.0412 * (f - 1.0).clamp(0.0, 1.0)) * 1024f64.powf(f))
+}
+
+/// Where CC Flo Motion takes the picture at `p` (layer px) from. Every knot (its place and Amount, 1 =
+/// 100) draws the picture around it in: the pixel shows what lies farther out, and the knots add up. A
+/// negative Amount blows it out.
+pub fn flo_motion_source(p: [f64; 2], knots: &[([f64; 2], f64); 2], (pull, core): (f64, f64)) -> (f64, f64) {
+    let (mut x, mut y) = (p[0], p[1]);
+    for (k, a) in knots {
+        let (dx, dy) = (p[0] - k[0], p[1] - k[1]);
+        let g = pull * a / (dx * dx + dy * dy + core);
+        x += dx * g;
+        y += dy * g;
+    }
+    (x, y)
+}
+
 fn flo_motion(ctx: &EffectCtx, mut b: Buf) -> Buf {
     // Finer Controls: both Amounts act at a tenth of their strength, for precise adjustment.
-    let finer = if ctx.params.b("finerControls") { 0.1 } else { 1.0 };
+    let finer = if ctx.params.b("finerControls") { 0.05 } else { 1.0 };
     let knots = [(ctx.params.v2("knot1"), ctx.params.f("amount1") / 100.0 * finer), (ctx.params.v2("knot2"), ctx.params.f("amount2") / 100.0 * finer)];
     if knots.iter().all(|k| k.1 == 0.0) {
         return b;
@@ -44,27 +67,17 @@ fn flo_motion(ctx: &EffectCtx, mut b: Buf) -> Buf {
         1 => 2,
         _ => 3,
     };
-    let falloff = ctx.params.f("falloff").max(0.01);
     let (lw, lh) = (ctx.layer_size[0].max(1.0), ctx.layer_size[1].max(1.0));
-    let radius = (lw * lw + lh * lh).sqrt() * 0.5;
+    let pull = flo_motion_pull(ctx.params.f("falloff"), [lw, lh]);
     let src = b.img.clone();
     let (scale, off) = (b.scale, b.offset);
-    let map = |lx: f64, ly: f64| -> (f64, f64) {
-        let (mut x, mut y) = (lx, ly);
-        for (k, a) in knots {
-            if a == 0.0 {
-                continue;
-            }
-            let (dx, dy) = (x - k[0], y - k[1]);
-            let r = (dx * dx + dy * dy).sqrt() / radius;
-            // Weight 1 at the knot, falling off with distance.
-            let w = (1.0 - r.min(1.0)).powf(falloff);
-            // Pull: sample closer to the knot (content flows out of it); push: farther.
-            let s = (1.0 - a.clamp(-4.0, 0.95) * w).max(0.02);
-            x = k[0] + dx * s;
-            y = k[1] + dy * s;
-        }
-        (x, y)
+    let map = |lx: f64, ly: f64| flo_motion_source([lx, ly], &knots, pull);
+    // Tile Edges mirrors the layer past its edges.
+    let fold = |v: f64, w: f64| {
+        // The mirrors run through the middle of the outer pixels, which are not repeated.
+        let l = (w - 1.0).max(1e-6);
+        let m = (v - 0.5).rem_euclid(2.0 * l);
+        (if m < l { m } else { 2.0 * l - m }) + 0.5
     };
     b.img.rows_mut().for_each(|(y, row)| {
         for (x, o) in row.iter_mut().enumerate() {
@@ -73,9 +86,14 @@ fn flo_motion(ctx: &EffectCtx, mut b: Buf) -> Buf {
                 for sx in 0..ss {
                     let px = x as f64 + (sx as f64 + 0.5) / ss as f64;
                     let py = y as f64 + (sy as f64 + 0.5) / ss as f64;
+                    let at = |px: f64, py: f64| {
+                        let (lx, ly) = map((px - off[0]) / scale, (py - off[1]) / scale);
+                        Some((lx * scale, ly * scale))
+                    };
+                    let window = crate::util::area_window(px, py, 1.0, at);
                     let (lx, ly) = map((px - off[0]) / scale, (py - off[1]) / scale);
-                    let (lx, ly) = if tile { (lx.rem_euclid(lw), ly.rem_euclid(lh)) } else { (lx, ly) };
-                    let q = src.sample_bilinear(lx * scale + off[0], ly * scale + off[1]);
+                    let (lx, ly) = if tile { (fold(lx, lw), fold(ly, lh)) } else { (lx, ly) };
+                    let q = crate::util::area_sample(&src, false, (lx * scale + off[0], ly * scale + off[1]), window);
                     for c in 0..4 {
                         acc[c] += q[c];
                     }
@@ -864,26 +882,22 @@ mod tests {
     #[test]
     fn flo_motion_pulls_and_pushes() {
         let img = grid_img(64, 64);
-        let out = run_fx(
-            "ec.distort.ccflomotion",
-            &[("knot1", Value::Vec2([32.0, 32.0])), ("amount1", num(80.0)), ("amount2", num(0.0))],
-            img.clone(),
-            0.0,
-            EffectEnv::default(),
-        );
-        // The knot itself is fixed; pixels near it are magnified (sampled closer to the knot).
-        assert!((out.img.get(32, 32)[2] - img.get(32, 32)[2]).abs() < 0.01);
-        assert!((out.img.get(40, 32)[2] - img.get(40, 32)[2]).abs() > 0.01);
-        assert!(out.img.get(40, 32)[2] < img.get(40, 32)[2]);
+        let with = |amount: f64| {
+            run_fx(
+                "ec.distort.ccflomotion",
+                &[("knot1", Value::Vec2([32.0, 32.0])), ("amount1", num(amount)), ("amount2", num(0.0)), ("falloff", num(1.0))],
+                img.clone(),
+                0.0,
+                EffectEnv::default(),
+            )
+        };
+        // The knot draws the picture in: a pixel shows what lies farther out, and a negative Amount blows it out.
+        let (out, away) = (with(100.0), with(-20.0));
+        assert!(out.img.get(36, 32)[2] > img.get(36, 32)[2] + 0.05, "{:?} {:?}", out.img.get(36, 32), img.get(36, 32));
+        assert!(away.img.get(48, 32)[2] < img.get(48, 32)[2] - 0.02, "{:?} {:?}", away.img.get(48, 32), img.get(48, 32));
         let none = run_fx("ec.distort.ccflomotion", &[("amount1", num(0.0)), ("amount2", num(0.0))], img.clone(), 0.0, EffectEnv::default());
         assert_eq!(none.img.data, img.data);
-        let again = run_fx(
-            "ec.distort.ccflomotion",
-            &[("knot1", Value::Vec2([32.0, 32.0])), ("amount1", num(80.0)), ("amount2", num(0.0))],
-            img,
-            0.0,
-            EffectEnv::default(),
-        );
+        let again = with(100.0);
         assert_eq!(out.img.data, again.img.data);
     }
 

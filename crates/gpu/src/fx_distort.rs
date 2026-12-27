@@ -63,7 +63,7 @@ fn twirl(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let ang = ctx.params.f("angle").to_radians();
     let (lw, lh) = layer_wh(ctx);
     let r = (ctx.params.f("radius") / 100.0 * lw.max(lh) * b.scale).max(1.0);
-    let c = b.to_px(ctx.params.v2("center"));
+    let c = b.to_px_corner(ctx.params.v2("center"));
     let mut p = Params::default();
     p.f[0] = [c.0 as f32, c.1 as f32, r as f32, ang as f32];
     run_no_aux(e, "dst_twirl", &p, b, None)
@@ -76,15 +76,14 @@ fn bulge(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     }
     let rx = (ctx.params.f("hradius") * b.scale).max(1.0);
     let ry = (ctx.params.f("vradius") * b.scale).max(1.0);
-    let c = b.to_px(ctx.params.v2("center"));
+    let c = b.to_px_corner(ctx.params.v2("center"));
     let h = ctx.params.f("height");
-    let taper = 1.0 + ctx.params.f("taperRadius").max(0.0) / 100.0 * 3.0;
+    let taper = (ctx.params.f("taperRadius").max(0.0) * b.scale / rx).min(1.0);
     let pin = ctx.params.b("pinAllEdges");
     let (x0, y0, lw, lh) = util::layer_rect_at(ctx, b.offset, b.scale);
-    let edge = (lw.min(lh) * 0.1).max(1.0);
     let mut p = Params::default();
     p.f[0] = [c.0 as f32, c.1 as f32, rx as f32, ry as f32];
-    p.f[1] = [h as f32, taper as f32, if pin { 1.0 } else { 0.0 }, edge as f32];
+    p.f[1] = [h as f32, taper as f32, if pin { 1.0 } else { 0.0 }, (0.5 * b.scale) as f32];
     p.f[2] = [x0 as f32, y0 as f32, lw as f32, lh as f32];
     run_no_aux(e, "dst_bulge", &p, b, None)
 }
@@ -134,11 +133,11 @@ fn wave_warp(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
 
 fn ripple(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let (lw, lh) = layer_wh(ctx);
-    let r = (ctx.params.f("radius") / 100.0 * lw.max(lh) * 0.5 * b.scale).max(1.0);
+    let r = (ctx.params.f("radius") / 100.0 * lw.hypot(lh) * b.scale).max(1.0);
     let asymmetric = ctx.params.e("conversion") == 0;
-    let c = b.to_px(ctx.params.v2("center"));
-    let w = (ctx.params.f("waveWidth") * b.scale).max(1.0);
-    let h = ctx.params.f("waveHeight") * b.scale;
+    let c = b.to_px_corner(ctx.params.v2("center"));
+    let w = (ctx.params.f("waveWidth") * b.scale).max(1.0) * 2.0;
+    let h = ctx.params.f("waveHeight") * b.scale * 0.25;
     let phase = ctx.params.f("phase").to_radians() - ctx.time * ctx.params.f("speed") * TAU;
     let mut p = Params::default();
     p.u[0][0] = asymmetric as u32;

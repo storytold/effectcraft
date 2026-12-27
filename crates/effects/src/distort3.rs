@@ -14,7 +14,9 @@ use effectcraft_raster::{Image, Px};
 use rayon::prelude::*;
 
 use crate::distort::spec;
-use crate::util::{Plane, dist_to_poly, gauss_plane, layer_or_self, norm3, pick, point_in_poly, poly_length, poly_point_at, premul, remap, src_at, unpremul};
+use crate::util::{
+    Plane, dist_to_poly, gauss_plane, layer_or_self, norm3, pick, point_in_poly, poly_length, poly_point_at, premul, remap, remap_area, src_at, unpremul,
+};
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, pt, slider};
 
 mod power_pin;
@@ -57,33 +59,50 @@ fn elastic_exp(i: u32) -> f64 {
 
 // Flexible Bend
 
+/// How far CC Bender pushes the picture sideways at `t` (0 at Base, 1 at Top), as a share of its
+/// reach. All four read off After Effects 26.0 frames of a coordinate ramp, to 0.2 %.
+fn bend_shape(style: u32, t: f64) -> f64 {
+    let c = t.clamp(0.0, 1.0);
+    match style {
+        // Marilyn: the middle billows out and both ends stay.
+        1 => {
+            let v = 1.0 - (2.0 * c - 1.0).abs();
+            v * v * (3.0 - 2.0 * v)
+        }
+        // Sharp: a straight-sided kink half way up.
+        2 => 1.0 - (2.0 * c - 1.0).abs(),
+        // Boxer: an S that holds past Top.
+        3 => c * c * (3.0 - 2.0 * c),
+        // Bend: a parabola that goes on straight past Top.
+        _ if t > 1.0 => 2.0 * t - 1.0,
+        _ => c * c,
+    }
+}
+
+/// Flexible Bend's reach at Amount 100, in buffer pixels: a quarter of the layer's diagonal, or half of
+/// Base to Top with Adjust To Distance. Shared with the GPU kernel.
+pub fn bender_reference(ctx: &EffectCtx, len: f64, scale: f64) -> f64 {
+    if ctx.params.b("adjustToDistance") { len * 0.5 } else { ctx.layer_size[0].hypot(ctx.layer_size[1]) * scale * 0.25 }
+}
+
 fn cc_bender(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let amount = ctx.params.f("amount") / 100.0;
     if amount == 0.0 {
         return b;
     }
     let style = ctx.params.e("style");
-    let top = b.to_px(ctx.params.v2("top"));
-    let base = b.to_px(ctx.params.v2("base"));
+    let top = b.to_px_corner(ctx.params.v2("top"));
+    let base = b.to_px_corner(ctx.params.v2("base"));
     let (ax, ay) = (top.0 - base.0, top.1 - base.1);
     let len = (ax * ax + ay * ay).sqrt().max(1e-6);
     let (ux, uy) = (ax / len, ay / len);
     // Perpendicular (to the right of the axis when it points up).
     let (nx, ny) = (-uy, ux);
-    let reference = if ctx.params.b("adjustToDistance") { len } else { ctx.layer_size[1] * b.scale };
-    let f = move |t: f64| -> f64 {
-        let t = t.clamp(0.0, 1.0);
-        match style {
-            1 => 0.5 * (PI * t).sin() * t,                              // Marilyn: billowing middle
-            2 => 0.5 * t,                                               // Sharp: straight lean from the base
-            3 => 0.25 * (1.0 - (PI * t).cos()) - 0.1 * (TAU * t).sin(), // Boxer: S-shaped
-            _ => 0.5 * t * t,                                           // Bend: smooth curve
-        }
-    };
-    b.img = remap(&b.img, false, |x, y| {
+    let reference = bender_reference(ctx, len, b.scale);
+    b.img = remap_area(&b.img, false, 1.0, |x, y| {
         let (rx, ry) = (x - base.0, y - base.1);
         let t = (rx * ux + ry * uy) / len;
-        let d = amount * reference * f(t);
+        let d = amount * reference * bend_shape(style, t);
         Some((x - nx * d, y - ny * d))
     });
     b
@@ -373,41 +392,37 @@ fn cc_ripple_pulse(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
+/// CC Slant's height, one over it, and the sideways shift per pixel of height, for Slant `k` (1 = 100).
+/// Stretching keeps the height and shears the layer, so its sides grow longer; without it the sides
+/// keep their length, so the layer comes down as it leans (After Effects 26.0: Slant 70 leaves
+/// √(1 − 0.7²) of the height). Shared with the GPU kernel.
+pub fn slant_shape(k: f64, height: f64, stretch: bool) -> (f64, f64, f64) {
+    let height = if stretch { height } else { height * (1.0 - k * k).max(0.0).sqrt() };
+    let hinv = if height.abs() < 1e-6 { 1e6 } else { 1.0 / height };
+    (height, hinv, k * hinv)
+}
+
 fn cc_slant(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let k = ctx.params.f("slant") / 100.0;
     let height = ctx.params.f("height") / 100.0;
     if k == 0.0 && (height - 1.0).abs() < 1e-12 {
         return b;
     }
-    let stretch = ctx.params.b("stretching");
-    let xs = if stretch { 1.0 / (1.0 + k * k).sqrt() } else { 1.0 };
-    let hinv = if height.abs() < 1e-6 { 1e6 } else { 1.0 / height };
+    let (height, hinv, shear) = slant_shape(k, height, ctx.params.b("stretching"));
     if !ctx.adjustment {
         let lean = (k * ctx.layer_size[1] * b.scale * height.max(1.0)).abs();
         let grow = ((height - 1.0).max(0.0) * ctx.layer_size[1] * b.scale).max(lean);
         b.pad(grow.ceil().min(4096.0) as u32);
     }
-    let floor = b.to_px(ctx.params.v2("floor"));
-    let to_src = |x: f64, y: f64| (floor.0 + (x - floor.0 - (floor.1 - y) * k) / xs, floor.1 + (y - floor.1) * hinv);
-    b.img = remap(&b.img, false, |x, y| Some(to_src(x, y)));
-    // Set Color: the part of the layer rectangle the slant uncovers is filled with Color.
+    let floor = b.to_px_corner(ctx.params.v2("floor"));
+    let to_src = |x: f64, y: f64| (x - (floor.1 - y) * shear, floor.1 + (y - floor.1) * hinv);
+    b.img = remap_area(&b.img, false, 2.0, |x, y| Some(to_src(x, y)));
+    // Set Color: the slanted picture becomes a shape of one colour (a cast shadow).
     if ctx.params.b("setColor") {
         let c = ctx.params.color("color");
-        let (lx, ly, lw, lh) = crate::util::layer_rect(ctx, &b);
-        for (y, row) in b.img.rows_mut().collect::<Vec<_>>() {
-            for (x, px) in row.iter_mut().enumerate() {
-                let (fx, fy) = (x as f64 + 0.5, y as f64 + 0.5);
-                if fx < lx || fy < ly || fx > lx + lw || fy > ly + lh {
-                    continue;
-                }
-                let (sx, sy) = to_src(fx, fy);
-                if sx < lx || sy < ly || sx > lx + lw || sy > ly + lh {
-                    let under = premul([c[0], c[1], c[2]], c[3]);
-                    let k = 1.0 - px[3];
-                    for i in 0..4 {
-                        px[i] += under[i] * k;
-                    }
-                }
+        for (_, row) in b.img.rows_mut().collect::<Vec<_>>() {
+            for px in row.iter_mut() {
+                *px = premul([c[0], c[1], c[2]], c[3] * px[3]);
             }
         }
     }
@@ -464,6 +479,18 @@ pub fn cc_smear_pad(ctx: &EffectCtx, size: [u32; 2], offset: [f64; 2], scale: f6
 
 // Split Warp / Dual Split Warp
 
+/// How far Split Warp moves the picture apart, as a share of Point A to B, for Split `s` (1 = 100), at `t`
+/// along the line (0 at Point A, 1 at Point B) and `d` from it (in the same lengths): two smooth steps,
+/// read off After Effects 26.0 frames of a coordinate ramp to 0.1 %. The gap opens where it reaches past
+/// the line.
+fn split_push(s: f64, t: f64, d: f64) -> f64 {
+    let step = |v: f64| {
+        let v = v.clamp(0.0, 1.0);
+        v * v * (3.0 - 2.0 * v)
+    };
+    s * 0.5 * step(1.0 - (2.0 * t - 1.0).abs()) * step(1.0 - d)
+}
+
 fn split_impl(ctx: &EffectCtx, mut b: Buf, s1: f64, s2: f64) -> Buf {
     if s1 == 0.0 && s2 == 0.0 {
         return b;
@@ -477,24 +504,18 @@ fn split_impl(ctx: &EffectCtx, mut b: Buf, s1: f64, s2: f64) -> Buf {
     }
     let (ux, uy) = (dx / len, dy / len);
     let (nx, ny) = (-uy, ux);
-    let reach = len * 0.5;
+    let half = 0.5 * b.scale;
     b.img = remap(&b.img, false, |x, y| {
-        let (rx, ry) = (x - a.0, y - a.1);
+        // The push is taken at the pixel's corner.
+        let (rx, ry) = (x - half - a.0, y - half - a.1);
         let t = (rx * ux + ry * uy) / len;
         let s = rx * nx + ry * ny;
-        if !(0.0..=1.0).contains(&t) {
-            return Some((x, y));
-        }
-        let amt = if s >= 0.0 { s1 } else { s2 };
-        let g = amt * reach * (PI * t).sin();
-        let ad = s.abs();
-        if ad < g {
+        let push = split_push(if s >= 0.0 { s1 } else { s2 }, t, s.abs() / len) * len;
+        if push > 0.0 && s.abs() < push {
             return None;
         }
-        // Push the sides apart, fading out over `reach` beyond the gap.
-        let push = g * (1.0 - (ad - g) / reach).max(0.0);
-        let ns = s.signum() * (ad - push);
-        Some((x + nx * (ns - s), y + ny * (ns - s)))
+        let k = -s.signum() * push;
+        Some((x + nx * k, y + ny * k))
     });
     b
 }

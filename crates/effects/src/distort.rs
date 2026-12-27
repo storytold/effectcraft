@@ -6,7 +6,7 @@ use effectcraft_project::ParamUi;
 use effectcraft_raster::Image;
 use rayon::prelude::*;
 
-use crate::util::layer_rect;
+use crate::util::{layer_rect, map_xy};
 use crate::{Buf, EffectCtx, EffectSpec, num, p, popup, slider};
 
 pub(crate) fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
@@ -30,36 +30,77 @@ fn remap_hq(src: &Image, repeat: bool, high: bool, f: impl Fn(f64, f64) -> (f64,
     if high { crate::util::remap_q(src, repeat, true, |x, y| Some(f(x, y))) } else { remap(src, repeat, f) }
 }
 
+/// How Twirl and Ripple fade towards their radius, at `t` (distance / radius) in 0..=1: a bell
+/// cut and stretched so it ends at 0 at the radius. Fitted on After Effects 2026 frames of a
+/// position ramp (Twirl at Radius 5 to 100, Ripple at Wave Height 100).
+pub fn bell_fall(t: f64) -> f64 {
+    (((-2.35 * t * t).exp() - 0.0915) / 0.9085).max(0.0)
+}
+
 fn twirl(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let ang = ctx.params.f("angle").to_radians();
     // Twirl Radius is a percentage of the layer's larger dimension: 50 reaches the edges.
     let r = (ctx.params.f("radius") / 100.0 * b.layer_w(ctx).max(b.layer_h(ctx)) * b.scale).max(1.0);
-    let c = b.to_px(ctx.params.v2("center"));
-    b.img = remap(&b.img, false, |x, y| {
+    let c = b.to_px_corner(ctx.params.v2("center"));
+    let at = |x: f64, y: f64| {
         let (dx, dy) = (x - c.0, y - c.1);
         let d = (dx * dx + dy * dy).sqrt();
         if d >= r {
             return (x, y);
         }
-        let t = 1.0 - d / r;
-        let a = -ang * t * t;
+        let a = -ang * bell_fall(d / r);
         let (s, co) = a.sin_cos();
         (c.0 + dx * co - dy * s, c.1 + dx * s + dy * co)
+    };
+    // Averaged over a square as wide as the pixel's footprint is at most.
+    let src = b.img.clone();
+    map_xy(&mut b.img, |x, y, px| {
+        let (x, y) = (x as f64 + 0.5, y as f64 + 0.5);
+        if (x - c.0).hypot(y - c.1) >= r + 1.0 {
+            return px;
+        }
+        let apart = |dx: f64, dy: f64| {
+            let (a, b) = (at(x + dx, y + dy), at(x - dx, y - dy));
+            ((a.0 - b.0).abs(), (a.1 - b.1).abs())
+        };
+        let (a, b) = (apart(0.5, 0.0), apart(0.0, 0.5));
+        let w = (a.0 + b.0).max(a.1 + b.1).max(1.0);
+        crate::util::area_sample(&src, false, at(x, y), (w, w))
     });
     b
 }
 
+/// How far After Effects' round swellings (Spherize, and Bulge at Height 1) pull a point towards
+/// their centre, as a share of its distance: `t2` is the squared distance over the radius. Fitted
+/// on After Effects 2026 frames of a position ramp.
+pub fn swell(t2: f64) -> f64 {
+    let t = t2.clamp(0.0, 1.0);
+    (1.0 - t) * (0.36288 + t * (0.10514 + t * (0.01148 + t * (0.03031 - t * 0.01174))))
+}
+
+/// Bulge's Taper Radius: `s` runs from 1 where the taper starts to 0 on the rim.
+pub fn bulge_taper(s: f64) -> f64 {
+    let (s, r) = (s.clamp(0.0, 1.0), 1.0 - s.clamp(0.0, 1.0));
+    s.powf(2.2021) * (1.0 + r * (1.71572 + r * 1.67053))
+}
+
+/// Bulge's Pinning: how much of the bulge is left `d` from the layer's edge, `quarter` a quarter
+/// of the layer's size.
+pub fn bulge_pin(d: f64, quarter: f64) -> f64 {
+    let v = (d / quarter.max(1e-6)).clamp(0.0, 1.0);
+    v * v * (3.0 - 2.0 * v)
+}
+
 fn spherize(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let r = (ctx.params.f("radius") * b.scale).max(1.0);
-    let c = b.to_px(ctx.params.v2("center"));
+    let c = b.to_px_corner(ctx.params.v2("center"));
     b.img = remap(&b.img, false, |x, y| {
         let (dx, dy) = (x - c.0, y - c.1);
-        let d = (dx * dx + dy * dy).sqrt();
-        if d >= r || d == 0.0 {
+        let t2 = (dx * dx + dy * dy) / (r * r);
+        if t2 >= 1.0 {
             return (x, y);
         }
-        let nd = d / r;
-        let k = (nd.asin() / std::f64::consts::FRAC_PI_2) / nd;
+        let k = 1.0 - swell(t2);
         (c.0 + dx * k, c.1 + dy * k)
     });
     b
@@ -68,27 +109,29 @@ fn spherize(ctx: &EffectCtx, mut b: Buf) -> Buf {
 fn bulge(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let rx = (ctx.params.f("hradius") * b.scale).max(1.0);
     let ry = (ctx.params.f("vradius") * b.scale).max(1.0);
-    let c = b.to_px(ctx.params.v2("center"));
+    let c = b.to_px_corner(ctx.params.v2("center"));
     let h = ctx.params.f("height");
-    // Taper Radius: higher values make the sides of the bulge shallower (a more peaked profile).
-    let taper = 1.0 + ctx.params.f("taperRadius").max(0.0) / 100.0 * 3.0;
+    // Taper Radius: how far from the rim, in layer pixels along the horizontal radius, the bulge
+    // starts to flatten.
+    let taper = (ctx.params.f("taperRadius").max(0.0) * b.scale / rx).min(1.0);
     let pin = ctx.params.b("pinAllEdges");
     let (lx, ly, lw, lh) = layer_rect(ctx, &b);
-    let edge = (lw.min(lh) * 0.1).max(1.0);
-    b.img = remap_hq(&b.img, false, ctx.params.e("antialiasing") == 1, |x, y| {
+    let half = 0.5 * b.scale;
+    b.img = crate::util::remap_q(&b.img, false, ctx.params.e("antialiasing") == 1, |x, y| {
         let (dx, dy) = ((x - c.0) / rx, (y - c.1) / ry);
-        let d2 = dx * dx + dy * dy;
-        if d2 >= 1.0 {
-            return (x, y);
+        let t2 = dx * dx + dy * dy;
+        if t2 >= 1.0 {
+            return Some((x, y));
         }
-        let mut amt = h * (1.0 - d2).powf(taper) * 0.5;
+        let mut amt = h * swell(t2);
+        if taper > 0.0 {
+            amt *= bulge_taper((1.0 - t2.sqrt()) / taper);
+        }
         if pin {
-            let ex = ((x - lx - 0.5).min(lx + lw - 0.5 - x) / edge).clamp(0.0, 1.0);
-            let ey = ((y - ly - 0.5).min(ly + lh - 0.5 - y) / edge).clamp(0.0, 1.0);
-            amt *= ex.min(ey);
+            amt *= bulge_pin((x - lx - half).min(lx + lw + half - x), lw * 0.25) * bulge_pin((y - ly - half).min(ly + lh + half - y), lh * 0.25);
         }
         let k = 1.0 - amt;
-        (c.0 + dx * rx * k, c.1 + dy * ry * k)
+        Some((c.0 + dx * rx * k, c.1 + dy * ry * k))
     });
     b
 }
@@ -188,12 +231,14 @@ fn wave_warp(ctx: &EffectCtx, mut b: Buf) -> Buf {
 }
 
 fn ripple(ctx: &EffectCtx, mut b: Buf) -> Buf {
-    // Radius is a percentage of the layer: 100 from the layer centre reaches the edge.
-    let r = (ctx.params.f("radius") / 100.0 * b.layer_w(ctx).max(b.layer_h(ctx)) * 0.5 * b.scale).max(1.0);
+    // Radius is a percentage of the layer's diagonal; a wave is two Wave Widths long and moves
+    // the picture a quarter of the Wave Height each way (measured on an After Effects frame:
+    // 640 × 360, Radius 100, Width 36, Height 20).
+    let r = (ctx.params.f("radius") / 100.0 * b.layer_w(ctx).hypot(b.layer_h(ctx)) * b.scale).max(1.0);
     let asymmetric = ctx.params.e("conversion") == 0;
-    let c = b.to_px(ctx.params.v2("center"));
-    let w = (ctx.params.f("waveWidth") * b.scale).max(1.0);
-    let h = ctx.params.f("waveHeight") * b.scale;
+    let c = b.to_px_corner(ctx.params.v2("center"));
+    let w = (ctx.params.f("waveWidth") * b.scale).max(1.0) * 2.0;
+    let h = ctx.params.f("waveHeight") * b.scale * 0.25;
     let phase = ctx.params.f("phase").to_radians() - ctx.time * ctx.params.f("speed") * std::f64::consts::TAU;
     b.img = remap(&b.img, false, |x, y| {
         let (dx, dy) = (x - c.0, y - c.1);
@@ -201,19 +246,29 @@ fn ripple(ctx: &EffectCtx, mut b: Buf) -> Buf {
         if d >= r || d == 0.0 {
             return (x, y);
         }
-        let fall = 1.0 - d / r;
-        let arg = d / w * std::f64::consts::TAU + phase;
-        let o = arg.sin() * h * fall;
-        // Asymmetric ripples also move sideways (a quarter wave out of step).
-        let t = if asymmetric { arg.cos() * h * fall * 0.5 } else { 0.0 };
-        let (ux, uy) = (dx / d, dy / d);
-        (x + ux * o - uy * t, y + uy * o + ux * t)
+        let u = d / r;
+        let o = (d / w * std::f64::consts::TAU + phase).cos() * h;
+        if asymmetric {
+            // The whole ring shifts the same way, down and to the right, and fades more slowly (After
+            // Effects 26.0 frame of a coordinate ramp).
+            let o = o * bell_fall(u);
+            return (x + o, y + o);
+        }
+        let k = o * bell_fall(u) / d;
+        (x + dx * k, y + dy * k)
     });
     b
 }
 
+/// Mirror's Reflection Center on the buffer: After Effects reflects about the middle of the pixel at
+/// those coordinates (frame at 321, 180: columns 321 and 322 show 321 and 320).
+pub fn mirror_center(ctx: &EffectCtx, b: &Buf) -> (f64, f64) {
+    let c = ctx.params.v2("center");
+    b.to_px([c[0] + 0.5, c[1] + 0.5])
+}
+
 fn mirror(ctx: &EffectCtx, mut b: Buf) -> Buf {
-    let c = b.to_px(ctx.params.v2("center"));
+    let c = mirror_center(ctx, &b);
     let a = ctx.params.f("angle").to_radians();
     let n = (a.cos(), a.sin());
     b.img = remap(&b.img, false, |x, y| {
@@ -561,6 +616,39 @@ mod tests {
         crate::apply(s, &ctx, Buf { img: im, offset: [0.0, 0.0], scale: 1.0 })
     }
 
+    /// Where the picture at a point of a 640 × 360 layer comes from. The numbers agree with
+    /// After Effects 26.0 frames of the same coordinate ramp.
+    #[test]
+    fn twirl_and_ripple_place_the_picture_as_after_effects() {
+        let im = crate::util::gen_image(640, 360, |x, y| [(x as f32 + 0.5) / 640.0, (y as f32 + 0.5) / 360.0, 0.0, 1.0]);
+        let num = Value::Scalar;
+        let cases: [(&str, Vec<(&str, Value)>, (i64, i64), (f64, f64)); 2] = [
+            ("ec.distort.twirl", vec![("angle", num(90.0)), ("radius", num(30.0))], (320, 120), (263.5, 159.5)),
+            (
+                "ec.distort.ripple",
+                vec![("radius", num(100.0)), ("waveWidth", num(36.0)), ("waveHeight", num(20.0)), ("conversion", Value::Enum(0))],
+                (320, 120),
+                (323.8, 122.8),
+            ),
+        ];
+        for (id, vals, at, from) in cases {
+            let o = run(id, &vals, im.clone());
+            let p = o.img.get(at.0 + o.offset[0] as i64, at.1 + o.offset[1] as i64);
+            let (x, y) = (f64::from(p[0]) * 640.0, f64::from(p[1]) * 360.0);
+            assert!((x - from.0).abs() < 3.0 && (y - from.1).abs() < 3.0, "{id}: from ({x:.1}, {y:.1}), not {from:?}");
+        }
+    }
+
+    /// Mirror reflects about the middle of the pixel at Reflection Center.
+    #[test]
+    fn mirror_reflects_about_the_centre_pixel() {
+        let img = crate::util::gen_image(40, 8, |x, _| [x as f32 / 40.0, 0.0, 0.0, 1.0]);
+        let out = crate::run_fx("ec.distort.mirror", &[("center", Value::Vec2([20.0, 4.0]))], img.clone(), 0.0, Default::default()).img;
+        for d in 0..10 {
+            assert!((out.get(20 + d, 4)[0] - img.get(20 - d, 4)[0]).abs() < 1e-3, "{d}: {:?}", out.get(20 + d, 4));
+        }
+    }
+
     #[test]
     fn corner_pin_draws_outside_the_layer_rectangle() {
         // A 20×10 layer pinned to a quad that lies entirely right of and below it.
@@ -637,6 +725,18 @@ mod tests {
         assert_eq!(o.img.get(0, 0), im.get(0, 0));
     }
 
+    /// After Effects: near Spherize's middle the source is at 0.64 of the distance, at half the radius at
+    /// 0.71 of it, and at the rim nothing moves.
+    #[test]
+    fn spherize_pulls_as_after_effects() {
+        let im = crate::util::gen_image(256, 3, |x, _| [(x as f32 + 0.5) / 256.0, 0.0, 0.0, 1.0]);
+        let vals = [("radius", Value::Scalar(100.0)), ("center", Value::Vec2([128.0, 1.0]))];
+        let o = run("ec.distort.spherize", &vals, im);
+        for (d, k) in [(5, 0.638), (50, 0.707), (75, 0.812), (99, 0.99)] {
+            let from = f64::from(o.img.get(128 + d, 1)[0]) * 256.0 - 128.5;
+            assert!((from / d as f64 - k).abs() < 0.02, "{d}: from {from:.2}");
+        }
+    }
     #[test]
     fn ripple_radius_reaches_the_edge_at_100_and_conversion_matters() {
         let im = img(40, 40);
@@ -646,8 +746,11 @@ mod tests {
         sym_set.push(("conversion", Value::Enum(1)));
         let sym = run("ec.distort.ripple", &sym_set, im.clone());
         assert!(asym.img.data.iter().zip(&sym.img.data).any(|(a, b)| differs(*a, *b)));
-        // Corners lie beyond radius 100 % (half the layer) and stay put.
-        assert_eq!(asym.img.get(0, 0), im.get(0, 0));
+        // Radius 100 % is the layer's diagonal: at 40 % the waves around its middle stop short of the
+        // corners.
+        let small = run("ec.distort.ripple", &[("radius", num(40.0)), base[1].clone(), base[2].clone()], im.clone());
+        assert_eq!(small.img.get(0, 0), im.get(0, 0));
+        assert!(differs(asym.img.get(0, 0), im.get(0, 0)));
     }
 
     #[test]

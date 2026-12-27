@@ -519,6 +519,31 @@ fn ftr_rshadow(@builtin(global_invocation_id) gid: vec3<u32>) {
 // u[0].x = style; f[0] = (base x, y, axis x, y); f[1] = (axis length, normal x, y, amount ×
 // reference).
 
+fn ftr_bend(f: vec2<f32>) -> vec2<f32> {
+    let r = f - P.f[0].xy;
+    // distort3::bend_shape.
+    let v = dot(r, P.f[0].zw) / P.f[1].x;
+    let t = clamp(v, 0.0, 1.0);
+    var b: f32;
+    switch P.u[0].x {
+        case 1u: {
+            let m = 1.0 - abs(2.0 * t - 1.0);
+            b = m * m * (3.0 - 2.0 * m);
+        }
+        case 2u: {
+            b = 1.0 - abs(2.0 * t - 1.0);
+        }
+        case 3u: {
+            b = t * t * (3.0 - 2.0 * t);
+        }
+        default: {
+            b = select(t * t, 2.0 * v - 1.0, v > 1.0);
+        }
+    }
+    let d = P.f[1].w * b;
+    return f - P.f[1].yz * d;
+}
+
 @compute @workgroup_size(16, 16)
 fn ftr_bender(@builtin(global_invocation_id) gid: vec3<u32>) {
     let p = vec2<i32>(gid.xy);
@@ -526,26 +551,9 @@ fn ftr_bender(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let f = ftr_centre(p);
-    let r = f - P.f[0].xy;
-    let t = clamp(dot(r, P.f[0].zw) / P.f[1].x, 0.0, 1.0);
-    let pi = 3.141592653589793;
-    var b: f32;
-    switch P.u[0].x {
-        case 1u: {
-            b = 0.5 * sin(pi * t) * t;
-        }
-        case 2u: {
-            b = 0.5 * t;
-        }
-        case 3u: {
-            b = 0.25 * (1.0 - cos(pi * t)) - 0.1 * sin(2.0 * pi * t);
-        }
-        default: {
-            b = 0.5 * t * t;
-        }
-    }
-    let d = P.f[1].w * b;
-    textureStore(out, p, sample_bilinear(src, f.x - P.f[1].y * d, f.y - P.f[1].z * d));
+    let h = vec2<f32>(0.5, 0.0);
+    let window = area_window(ftr_bend(f + h) - ftr_bend(f - h), ftr_bend(f + h.yx) - ftr_bend(f - h.yx), 1.0);
+    textureStore(out, p, area_sample(src, ftr_bend(f), window));
 }
 
 // ---------------------------------------------------------------- CC Blobbylize (distort3::cc_blobbylize)

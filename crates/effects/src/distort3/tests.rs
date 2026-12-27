@@ -439,7 +439,7 @@ fn split_opens_a_gap() {
 #[test]
 fn slant_shears_from_floor() {
     let im = img(20, 20);
-    let o = run("ec.distort.ccslant", &[("slant", num(50.0))], im.clone(), &[]);
+    let o = run("ec.distort.ccslant", &[("slant", num(50.0)), ("stretching", Value::Bool(true))], im.clone(), &[]);
     let pad = o.offset[0] as i64;
     // Bottom row stays put; the top row shifts right by ~10 px.
     assert!((o.img.get(pad + 5, pad + 19)[0] - im.get(5, 19)[0]).abs() < 0.05);
@@ -604,4 +604,42 @@ fn power_pin_source_sheet_boundary_uses_a_shared_precision_band() {
             assert_eq!(alpha, 0.0, "back-facing and f32-ambiguous samples remain transparent: delta {delta}");
         }
     }
+}
+
+/// Without Stretching the slanted layer keeps its length, so it comes out lower; with it, it keeps its height.
+#[test]
+fn slant_stretching_keeps_the_height() {
+    let im = Image::filled(60, 60, [1.0, 1.0, 1.0, 1.0]);
+    let rows = |stretch: bool| {
+        let o = run("ec.distort.ccslant", &[("slant", num(100.0)), ("stretching", Value::Bool(stretch))], im.clone(), &[]).img;
+        (0..o.height).filter(|y| (0..o.width).any(|x| o.get(i64::from(x), i64::from(*y))[3] > 0.5)).count()
+    };
+    let (kept, lower) = (rows(true), rows(false));
+    assert!((59..=61).contains(&kept), "{kept}");
+    assert!(lower < 46, "{lower}");
+}
+
+/// Marilyn billows in the middle: both ends of the axis stay.
+#[test]
+fn bender_marilyn_keeps_both_ends() {
+    let im = crate::util::gen_image(80, 80, |x, _| [x as f32 / 80.0, 0.0, 0.0, 1.0]);
+    let vals = [("amount", num(50.0)), ("style", Value::Enum(1)), ("top", Value::Vec2([40.0, 0.0])), ("base", Value::Vec2([40.0, 80.0]))];
+    let o = run("ec.distort.ccbender", &vals, im.clone(), &[]).img;
+    let moved = |y: i64| (o.get(40, y)[0] - im.get(40, y)[0]).abs() * 80.0;
+    assert!(moved(1) < 0.5 && moved(78) < 0.5, "{} {}", moved(1), moved(78));
+    assert!(moved(40) > 10.0, "{}", moved(40));
+}
+
+/// The gap opens less and less as Split grows, and the picture beyond it is pushed aside, not cut.
+#[test]
+fn split_gap_flattens_out() {
+    let im = Image::filled(200, 200, [1.0, 1.0, 1.0, 1.0]);
+    let gap = |s: f64| {
+        let vals = [("split", num(s)), ("pointA", Value::Vec2([50.0, 100.0])), ("pointB", Value::Vec2([150.0, 100.0]))];
+        let o = run("ec.distort.ccsplit", &vals, im.clone(), &[]).img;
+        (0..200).filter(|y| o.get(100, *y)[3] < 0.5).count() as f64
+    };
+    let (half, full) = (gap(50.0), gap(100.0));
+    assert!(full > 1.4 * half && full < 1.8 * half, "{half} {full}");
+    assert!(full < 90.0, "narrower than Point A to B: {full}");
 }

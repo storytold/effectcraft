@@ -14,8 +14,22 @@ fn dst_inside(p: vec2<i32>) -> bool {
     return p.x < d.x && p.y < d.y;
 }
 
-// ---------------------------------------------------------------- Twirl (distort::twirl)
-// f[0] = (cx, cy, radius, angle in radians)
+// distort::bell_fall.
+fn dst_bell_fall(t: f32) -> f32 {
+    return max((exp(-2.35 * t * t) - 0.0915) / 0.9085, 0.0);
+}
+
+fn dst_twirl_at(q: vec2<f32>) -> vec2<f32> {
+    let c = P.f[0].xy;
+    let d = q - c;
+    let l = length(d);
+    if (l >= P.f[0].z) {
+        return q;
+    }
+    let a = -P.f[0].w * dst_bell_fall(l / P.f[0].z);
+    return c + vec2<f32>(d.x * cos(a) - d.y * sin(a), d.x * sin(a) + d.y * cos(a));
+}
+
 @compute @workgroup_size(16, 16)
 fn dst_twirl(@builtin(global_invocation_id) gid: vec3<u32>) {
     let p = vec2<i32>(gid.xy);
@@ -23,24 +37,30 @@ fn dst_twirl(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let q = dst_centre(p);
-    let c = P.f[0].xy;
-    let r = P.f[0].z;
-    let dx = q.x - c.x;
-    let dy = q.y - c.y;
-    let d = sqrt(dx * dx + dy * dy);
-    var s = q;
-    if (d < r) {
-        let t = 1.0 - d / r;
-        let a = -P.f[0].w * t * t;
-        let sn = sin(a);
-        let co = cos(a);
-        s = vec2<f32>(c.x + dx * co - dy * sn, c.y + dx * sn + dy * co);
+    if (distance(q, P.f[0].xy) >= P.f[0].z + 1.0) {
+        textureStore(out, p, textureLoad(src, p, 0));
+        return;
     }
-    textureStore(out, p, sample_bilinear(src, s.x, s.y));
+    let h = vec2<f32>(0.5, 0.0);
+    let s = abs(dst_twirl_at(q + h) - dst_twirl_at(q - h)) + abs(dst_twirl_at(q + h.yx) - dst_twirl_at(q - h.yx));
+    textureStore(out, p, area_sample(src, dst_twirl_at(q), vec2<f32>(max(max(s.x, s.y), 1.0))));
+}
+
+// distort::swell.
+fn dst_swell(t2: f32) -> f32 {
+    let t = clamp(t2, 0.0, 1.0);
+    return (1.0 - t) * (0.36288 + t * (0.10514 + t * (0.01148 + t * (0.03031 - t * 0.01174))));
+}
+
+// distort::bulge_taper.
+fn dst_bulge_taper(v: f32) -> f32 {
+    let s = clamp(v, 0.0, 1.0);
+    let r = 1.0 - s;
+    return pow(max(s, 1e-9), 2.2021) * (1.0 + r * (1.71572 + r * 1.67053));
 }
 
 // ---------------------------------------------------------------- Bulge (distort::bulge)
-// f[0] = (cx, cy, rx, ry); f[1] = (height, taper, pin, edge); f[2] = layer rect (x, y, w, h)
+// f[0] = (cx, cy, rx, ry); f[1] = (height, taper / rx, pin, half a layer pixel); f[2] = layer rect (x, y, w, h)
 @compute @workgroup_size(16, 16)
 fn dst_bulge(@builtin(global_invocation_id) gid: vec3<u32>) {
     let p = vec2<i32>(gid.xy);
@@ -56,13 +76,15 @@ fn dst_bulge(@builtin(global_invocation_id) gid: vec3<u32>) {
     let d2 = dx * dx + dy * dy;
     var s = q;
     if (d2 < 1.0) {
-        var amt = P.f[1].x * pow(1.0 - d2, P.f[1].y) * 0.5;
+        var amt = P.f[1].x * dst_swell(d2);
+        if (P.f[1].y > 0.0) {
+            amt *= dst_bulge_taper((1.0 - sqrt(d2)) / P.f[1].y);
+        }
         if (P.f[1].z > 0.5) {
             let l = P.f[2];
-            let edge = P.f[1].w;
-            let ex = clamp(min(q.x - l.x - 0.5, l.x + l.z - 0.5 - q.x) / edge, 0.0, 1.0);
-            let ey = clamp(min(q.y - l.y - 0.5, l.y + l.w - 0.5 - q.y) / edge, 0.0, 1.0);
-            amt *= min(ex, ey);
+            let half = P.f[1].w;
+            amt *= smoothstep(0.0, 1.0, min(q.x - l.x - half, l.x + l.z + half - q.x) / (l.z * 0.25));
+            amt *= smoothstep(0.0, 1.0, min(q.y - l.y - half, l.y + l.w + half - q.y) / (l.w * 0.25));
         }
         let k = 1.0 - amt;
         s = vec2<f32>(c.x + dx * rx * k, c.y + dy * ry * k);
@@ -180,17 +202,13 @@ fn dst_ripple(@builtin(global_invocation_id) gid: vec3<u32>) {
     let d = sqrt(dx * dx + dy * dy);
     var s = q;
     if (d < r && d != 0.0) {
-        let h = P.f[1].x;
-        let fall = 1.0 - d / r;
-        let arg = d / P.f[0].w * DST_TAU + P.f[1].y;
-        let o = sin(arg) * h * fall;
-        var t = 0.0;
+        let u = d / r;
+        let o = cos(d / P.f[0].w * DST_TAU + P.f[1].y) * P.f[1].x;
         if (P.u[0].x != 0u) {
-            t = cos(arg) * h * fall * 0.5;
+            s = q + o * dst_bell_fall(u);
+        } else {
+            s = q + vec2<f32>(dx, dy) * (o * dst_bell_fall(u) / d);
         }
-        let ux = dx / d;
-        let uy = dy / d;
-        s = vec2<f32>(q.x + ux * o - uy * t, q.y + uy * o + ux * t);
     }
     textureStore(out, p, sample_bilinear(src, s.x, s.y));
 }

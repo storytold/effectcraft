@@ -550,24 +550,41 @@ pub fn bezier_grid(ctx: &EffectCtx, offset: [f64; 2], scale: f64) -> (usize, Vec
     let (lw, lh) = (ctx.layer_size[0], ctx.layer_size[1]);
     let mut dest = Vec::with_capacity((n + 1) * (n + 1));
     let mut srcp = Vec::with_capacity((n + 1) * (n + 1));
-    for j in 0..=n {
-        let v = j as f64 / n as f64;
-        let d0 = bez(tl, ltt, lbt, bl, v);
-        let d1 = bez(tr, rtt, rbt, br, v);
-        for i in 0..=n {
-            let u = i as f64 / n as f64;
-            let c0 = bez(tl, tlt, trt, tr, u);
-            let c1 = bez(bl, blt, brt, br, u);
-            let mut s = [0.0; 2];
-            for k in 0..2 {
-                let bil = (1.0 - u) * (1.0 - v) * tl[k] + u * (1.0 - v) * tr[k] + (1.0 - u) * v * bl[k] + u * v * br[k];
-                s[k] = (1.0 - v) * c0[k] + v * c1[k] + (1.0 - u) * d0[k] + u * d1[k] - bil;
-            }
-            dest.push(to_px(s));
-            srcp.push(to_px([u * lw, v * lh]));
-        }
+    // After Effects warps a bicubic Bézier patch whose four inner points complete the parallelograms
+    // of the corners' tangents (read back from its frames to a fifth of a pixel).
+    let inner = |a: [f64; 2], b: [f64; 2], o: [f64; 2]| [a[0] + b[0] - o[0], a[1] + b[1] - o[1]];
+    let patch =
+        [[tl, tlt, trt, tr], [ltt, inner(tlt, ltt, tl), inner(trt, rtt, tr), rtt], [lbt, inner(blt, lbt, bl), inner(brt, rbt, br), rbt], [bl, blt, brt, br]];
+    for (u, v) in patch_nodes(n, [lw * scale, lh * scale]) {
+        dest.push(to_px(patch_point(&patch, u, v)));
+        srcp.push(to_px([u * lw, v * lh]));
     }
     (n, dest, srcp)
+}
+
+/// A bicubic Bézier patch: `patch[row][column]`, rows down the layer and columns across it.
+type Patch = [[[f64; 2]; 4]; 4];
+
+/// The point of a patch at `u` across and `v` down (0..=1).
+fn patch_point(p: &Patch, u: f64, v: f64) -> [f64; 2] {
+    let [a, b, c, d] = [0, 1, 2, 3].map(|r| bez(p[r][0], p[r][1], p[r][2], p[r][3], u));
+    bez(a, b, c, d, v)
+}
+
+/// The nodes (across, down) of an n × n grid over a layer of `size` pixels, row by row. The outer
+/// nodes lie a pixel outside the layer, so its edge is drawn as softly as the picture is sampled.
+fn patch_nodes(n: usize, size: [f64; 2]) -> impl Iterator<Item = (f64, f64)> {
+    let at = move |i: usize, k: usize| {
+        let out = 1.0 / size[k].max(1.0);
+        if i == 0 {
+            -out
+        } else if i == n {
+            1.0 + out
+        } else {
+            i as f64 / n as f64
+        }
+    };
+    (0..=n).flat_map(move |j| (0..=n).map(move |i| (at(i, 0), at(j, 1))))
 }
 
 // Two-Point Bend
