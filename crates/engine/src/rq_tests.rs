@@ -592,45 +592,6 @@ fn a_timing_measured_across_a_pause_loses_the_pause_and_its_rate_follows() {
 }
 
 #[test]
-fn undo_during_a_first_background_render_keeps_the_runs_outputs() {
-    use effectcraft_project::render_queue::OutputState;
-    let (mut s, ready, advance) = gif_gate_session();
-    s.execute("renderQueue.setLog", json!({"item":1, "log":"plusSettings"})).unwrap();
-    s.execute("renderQueue.render", json!({"wait":false})).unwrap();
-    ready.recv().unwrap();
-    // The earlier snapshot has no outcomes for this item: the run has not been planned in it.
-    assert!(s.undo());
-    assert!(s.project.render_queue[0].last_outputs.is_empty());
-    advance.send(()).unwrap();
-    finish_background_render(&mut s);
-    let states: Vec<_> = s.project.render_queue[0].last_outputs.iter().map(|o| o.state.clone()).collect();
-    assert_eq!(states, vec![OutputState::Done; 3]);
-    assert!(matches!(s.project.render_queue[0].status, RenderStatus::Done));
-}
-
-#[test]
-fn undo_during_a_repeated_background_render_does_not_bring_back_the_earlier_outcomes() {
-    use effectcraft_project::render_queue::OutputState;
-    let (mut s, ready, advance) = gif_gate_session();
-    // The first run completes in full: its outcomes are all Done.
-    advance.send(()).unwrap();
-    s.execute("renderQueue.render", json!({})).unwrap();
-    ready.recv().unwrap();
-    assert!(s.project.render_queue[0].last_outputs.iter().all(|o| o.state == OutputState::Done));
-    // The edit's undo snapshot still holds those outcomes.
-    s.execute("renderQueue.setRender", json!({"item":1, "render":true})).unwrap();
-    s.execute("renderQueue.render", json!({"wait":false})).unwrap();
-    ready.recv().unwrap();
-    assert!(s.undo());
-    assert!(s.project.render_queue[0].last_outputs.iter().all(|o| o.state == OutputState::Done));
-    s.execute("renderQueue.stop", json!({})).unwrap();
-    advance.send(()).unwrap();
-    finish_background_render(&mut s);
-    let states: Vec<_> = s.project.render_queue[0].last_outputs.iter().map(|o| o.state.clone()).collect();
-    assert_eq!(states, vec![OutputState::Done, OutputState::UserStopped, OutputState::NotRun]);
-}
-
-#[test]
 fn the_render_threads_setting_reaches_every_job_and_follows_a_change_mid_run() {
     // Reads the limit its job was given, waits to be let go, reads it again.
     struct Seen(Mutex<Vec<usize>>, Mutex<std::sync::mpsc::Receiver<()>>);
@@ -678,4 +639,43 @@ fn the_render_threads_setting_reaches_every_job_and_follows_a_change_mid_run() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert_eq!(*ex.0.lock().unwrap(), [2, 5]);
+}
+
+#[test]
+fn undo_during_a_first_background_render_keeps_the_runs_outputs() {
+    use effectcraft_project::render_queue::OutputState;
+    let (mut s, ready, advance) = gif_gate_session();
+    s.execute("renderQueue.setLog", json!({"item":1, "log":"plusSettings"})).unwrap();
+    s.execute("renderQueue.render", json!({"wait":false})).unwrap();
+    ready.recv().unwrap();
+    // The earlier snapshot has no outcomes for this item: the run has not been planned in it.
+    assert!(s.undo());
+    assert!(s.project.render_queue[0].last_outputs.is_empty());
+    advance.send(()).unwrap();
+    finish_background_render(&mut s);
+    let states: Vec<_> = s.project.render_queue[0].last_outputs.iter().map(|o| o.state.clone()).collect();
+    assert_eq!(states, vec![OutputState::Done; 3]);
+    assert!(matches!(s.project.render_queue[0].status, RenderStatus::Done));
+}
+
+#[test]
+fn undo_during_a_repeated_background_render_does_not_bring_back_the_earlier_outcomes() {
+    use effectcraft_project::render_queue::OutputState;
+    let (mut s, ready, advance) = gif_gate_session();
+    // The first run completes in full: its outcomes are all Done.
+    advance.send(()).unwrap();
+    s.execute("renderQueue.render", json!({})).unwrap();
+    ready.recv().unwrap();
+    assert!(s.project.render_queue[0].last_outputs.iter().all(|o| o.state == OutputState::Done));
+    // The edit's undo snapshot still holds those outcomes.
+    s.execute("renderQueue.setRender", json!({"item":1, "render":true})).unwrap();
+    s.execute("renderQueue.render", json!({"wait":false})).unwrap();
+    ready.recv().unwrap();
+    assert!(s.undo());
+    assert!(s.project.render_queue[0].last_outputs.iter().all(|o| o.state == OutputState::Done));
+    s.execute("renderQueue.stop", json!({})).unwrap();
+    advance.send(()).unwrap();
+    finish_background_render(&mut s);
+    let states: Vec<_> = s.project.render_queue[0].last_outputs.iter().map(|o| o.state.clone()).collect();
+    assert_eq!(states, vec![OutputState::Done, OutputState::UserStopped, OutputState::NotRun]);
 }
