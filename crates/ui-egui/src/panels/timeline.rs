@@ -7042,6 +7042,7 @@ pub(crate) fn new_layer_menu(
 /// A layer row's or bar's context menu. As in After Effects, right-clicking a layer that is part
 /// of the selection keeps the selection and the menu acts on all of it; right-clicking an
 /// unselected layer selects only that layer.
+#[allow(clippy::too_many_arguments)] // the menu needs the ui, response, comp, layer, selection, project, registry and action queue
 fn layer_context_menu(
     ui: &mut egui::Ui,
     resp: &egui::Response,
