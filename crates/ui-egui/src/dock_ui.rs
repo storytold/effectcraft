@@ -491,10 +491,11 @@ impl EffectcraftApp {
         panels::panel_menu_popup(self, ui);
     }
 
-    /// Keys, clipboard events and dropped files that reach a floating panel's own OS window go to
-    /// the main window's next frame ([`crate::EffectcraftApp::raw_input_hook`]), so its shortcuts
-    /// and file import handle them. No key or clipboard event goes from a window of `focused`
-    /// (one of its widgets has the keyboard), or while a text field has the keyboard.
+    /// Keys and clipboard events that reach a floating panel's own OS window go to the main
+    /// window's next frame ([`crate::EffectcraftApp::raw_input_hook`]), so its shortcuts handle
+    /// them, and dropped files to this pass's file import. No key or clipboard event goes from a
+    /// window of `focused` (one of its widgets has the keyboard), or while a text field has the
+    /// keyboard.
     fn forward_window_input(
         &mut self,
         ctx: &egui::Context,
@@ -508,14 +509,23 @@ impl EffectcraftApp {
                 self.forwarded.events.extend(events);
             }
         }
+        // The runtime hands a drop over in a later frame, and offers one on the main window to the
+        // floating windows too: only a drop the OS sent to a floating window is theirs (#5598).
+        let files = if self.forwarded.dropped_on_main { Vec::new() } else { files };
+        let dropped_on = |viewport| ctx.input_for(viewport, |i| !i.raw.dropped_files.is_empty());
+        if windows.iter().any(|(_, viewport)| dropped_on(*viewport)) {
+            self.forwarded.dropped_on_main = false;
+        } else if dropped_on(egui::ViewportId::ROOT) {
+            self.forwarded.dropped_on_main = true;
+        }
         if handed_over_to_the_timeline(files.iter().map(|drop| (drop.panel, !drop.files.is_empty()))) {
             self.forwarded.dropped_on_timeline = true;
         }
         #[cfg(not(target_arch = "wasm32"))]
-        self.forwarded.files.extend(files.into_iter().flat_map(|drop| drop.files).map(|file| Arc::new(WindowFile(file)) as egui::DroppedFileHandle));
+        self.forwarded.files.extend(files.into_iter().flat_map(|drop| drop.files).map(|file| file.path.unwrap_or_else(|| file.name.into())));
         #[cfg(target_arch = "wasm32")]
         let _ = files;
-        if !self.forwarded.events.is_empty() || !self.forwarded.files.is_empty() {
+        if !self.forwarded.events.is_empty() {
             ctx.request_repaint();
         }
     }
@@ -766,26 +776,6 @@ impl DockPanels<PanelKind> for EffectPanels<'_> {
         if response.clicked() {
             self.app.ui.focused = active;
             self.menu = Some((active, rect.left_bottom(), ui.ctx().viewport_id()));
-        }
-    }
-}
-
-/// A file dropped on a floating panel's OS window, handed to the main window's file import.
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Debug)]
-struct WindowFile(craft_ui::runtime::drag::OsFile);
-
-#[cfg(not(target_arch = "wasm32"))]
-impl egui::DroppedFile for WindowFile {
-    fn path(&self) -> &std::path::Path {
-        self.0.path.as_deref().unwrap_or_else(|| std::path::Path::new(&self.0.name))
-    }
-
-    fn bytes(&self) -> Result<Vec<u8>, String> {
-        match (&self.0.bytes, &self.0.path) {
-            (Some(bytes), _) => Ok(bytes.to_vec()),
-            (None, Some(path)) => std::fs::read(path).map_err(|error| error.to_string()),
-            (None, None) => Err(format!("{}: no path or contents", self.0.name)),
         }
     }
 }

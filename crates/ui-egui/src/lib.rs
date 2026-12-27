@@ -663,7 +663,12 @@ pub(crate) struct ForwardedInput {
     /// Copy, Cut and Paste the runtime took from a window with no canvas ([`crate::framework`]), for the
     /// next pass of the shortcuts to read after that pass's own events.
     pub(crate) clips: Vec<egui::Event>,
-    pub(crate) files: Vec<egui::DroppedFileHandle>,
+    /// Paths dropped on a floating window, for this pass's file import. They stay out of egui's input: the
+    /// runtime would offer them to the floating windows again (#5598).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) files: Vec<std::path::PathBuf>,
+    /// The OS dropped its last files on the main window, which imports them itself.
+    pub(crate) dropped_on_main: bool,
     /// Files handed over by a floating window whose panel under the pointer was the Timeline. The
     /// paths lose the window they came from, so this keeps the one thing the import still needs
     /// (#2661); each drop clears it.
