@@ -330,3 +330,25 @@ fn layer_context_menu_adds_a_layer_marker() {
     assert!(comp.markers.is_empty(), "no composition marker");
     assert_eq!(h.state().session.history.undo.last().map(|u| u.0.as_str()), Some("Add Marker"));
 }
+
+/// The background spans the layer rows. Only the winning hit target
+/// should own New, and Escape must release it before the next click.
+#[test]
+fn timeline_layer_menu_is_exclusive_and_dismisses_before_the_next_click() {
+    let mut h = harness();
+    let layer = h.state_mut().session.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
+    h.run_steps(3);
+    let row = rect(&h, &format!("timeline.layer.{layer}.row"));
+    right_click(&mut h, pos2(row.min.x + 210.0, row.center().y));
+    assert!(h.state().auto.find("timeline.layerMenu.new").is_some());
+    assert!(h.state().auto.find("timeline.context.outline.new").is_none());
+    assert!(h.get_by_label("Markers").rect().is_positive());
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by_label("Markers").is_none());
+    assert!(h.state().auto.find("timeline.layerMenu.new").is_none());
+    let empty = rect(&h, "timeline.empty").center();
+    right_click(&mut h, empty);
+    assert!(h.state().auto.find("timeline.context.graph.new").is_some());
+    assert!(h.state().auto.find("timeline.layerMenu.new").is_none());
+}
