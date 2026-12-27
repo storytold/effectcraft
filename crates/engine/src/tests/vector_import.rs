@@ -255,35 +255,77 @@ fn create_shapes_from_text_matches_text_render() {
     assert!((p[0] - 1.0).abs() < 0.02 && (p[1] - 0.8).abs() < 0.02 && p[2] < 0.02, "{p:?}");
 }
 
+/// The character groups of an outline layer, by name.
+fn outline_characters(s: &Session, layer: u64) -> Vec<String> {
+    let l = s.active_comp().unwrap().layer(effectcraft_project::LayerId(layer)).unwrap();
+    l.props.sub("contents").unwrap().groups().map(|g| g.name.clone()).collect()
+}
+
+fn set_source_text(s: &mut Session, layer: u64, expression: &str) {
+    s.execute_checked("prop.setExpression", json!({"layer": layer, "path": "text/sourceText", "expression": expression})).unwrap();
+}
+
 /// Create Shapes from Text takes the text an expression shows, not the text typed under it.
 #[test]
 fn create_shapes_from_text_uses_the_text_an_expression_shows() {
-    /// Shows other characters than the typed ones.
-    struct OtherText;
-    impl effectcraft_render::ExprHost for OtherText {
-        fn eval(&self, _: &effectcraft_render::EvalCtx, _: &Layer, prop: &effectcraft_project::Property, value: &KV) -> Result<KV, String> {
-            let mut shown = value.clone();
-            if prop.match_id == "sourceText"
-                && let KV::Text(doc) = &mut shown
-            {
-                doc.text = "Lo4".into();
-            }
-            Ok(shown)
+    let (mut s, lid) = text_session();
+    let cid = s.active_comp_id().unwrap();
+    s.expr = Some(std::sync::Arc::new(effectcraft_expr::Expressions));
+    set_source_text(&mut s, lid, "\"Lo4\"");
+    let text_img = s.render(cid, s.time(), RenderOpts::default());
+    let r = s.execute_checked("layer.create", json!({"op": "shapesFromText", "layers": [lid]})).unwrap();
+    assert_eq!(outline_characters(&s, r["layers"][0].as_u64().unwrap()), ["L", "o", "4"], "one group for each character shown");
+    let (d, mass) = alpha_diff(&text_img, &s.render(cid, s.time(), RenderOpts::default()));
+    assert!(mass > 500.0, "text drew something");
+    assert!(d < 0.01, "the shapes cover the text as it was shown: mean alpha difference {d}");
+}
+
+/// With several layers selected, each gets the text it showed when the command was given: the
+/// layer added for the first one does not change what the second one is read as.
+#[test]
+fn create_shapes_from_text_reads_every_layer_as_it_was_shown() {
+    let (mut s, lower) = text_session();
+    let upper = s.execute_checked("layer.newText", json!({"text": "x"})).unwrap()["layer"].as_u64().unwrap();
+    s.expr = Some(std::sync::Arc::new(effectcraft_expr::Expressions));
+    set_source_text(&mut s, lower, "\"\" + index");
+    set_source_text(&mut s, upper, "\"\" + index");
+    // The upper layer first: its outlines go in above the lower one.
+    let r = s.execute_checked("layer.create", json!({"op": "shapesFromText", "layers": [upper, lower]})).unwrap();
+    assert_eq!(outline_characters(&s, r["layers"][0].as_u64().unwrap()), ["1"]);
+    assert_eq!(outline_characters(&s, r["layers"][1].as_u64().unwrap()), ["2"]);
+}
+
+/// An expression that samples footage gets the footage's pixels, as it does on screen.
+#[test]
+fn create_shapes_from_text_lets_the_expression_sample_footage() {
+    /// Every footage frame is white.
+    struct White;
+    impl effectcraft_render::FootageSource for White {
+        fn frame(
+            &self,
+            _: effectcraft_project::ItemId,
+            f: &effectcraft_project::Footage,
+            _: effectcraft_time::Tick,
+        ) -> Option<std::sync::Arc<effectcraft_raster::Image>> {
+            Some(std::sync::Arc::new(effectcraft_raster::Image::filled(f.width, f.height, [1.0; 4])))
         }
     }
     let (mut s, lid) = text_session();
     let cid = s.active_comp_id().unwrap();
-    s.expr = Some(std::sync::Arc::new(OtherText));
-    s.execute("prop.setExpression", json!({"layer": lid, "path": "text/sourceText", "expression": "other"})).unwrap();
-    let text_img = s.render(cid, s.time(), RenderOpts::default());
-    s.execute("layer.select", json!({"layers": [lid]})).unwrap();
-    s.execute_checked("layer.create", json!({"op": "shapesFromText"})).unwrap();
-    let c = s.active_comp().unwrap();
-    let groups: Vec<String> = c.layers[0].props.sub("contents").unwrap().groups().map(|g| g.name.clone()).collect();
-    assert_eq!(groups, ["L", "o", "4"], "one group for each character shown");
-    let (d, mass) = alpha_diff(&text_img, &s.render(cid, s.time(), RenderOpts::default()));
-    assert!(mass > 500.0, "text drew something");
-    assert!(d < 0.01, "the shapes cover the text as it was shown: mean alpha difference {d}");
+    s.edit("clip", None, |p, _| {
+        let footage = effectcraft_project::Footage { path: "clip.png".into(), width: 8, height: 8, has_video: true, ..Default::default() };
+        let item = p.add_item("clip", effectcraft_color::Label::Aqua, None, ItemKind::Footage(footage));
+        let comp = p.comp(cid).unwrap().clone();
+        let l = effectcraft_project::build::layer(p, &comp, "Clip", LayerSource::Footage { item }, (8, 8), None);
+        p.comp_mut(cid).unwrap().layers.push(l);
+        Ok(())
+    })
+    .unwrap();
+    s.footage = std::sync::Arc::new(White);
+    s.expr = Some(std::sync::Arc::new(effectcraft_expr::Expressions));
+    set_source_text(&mut s, lid, "thisComp.layer(\"Clip\").sampleImage([4, 4])[0] > 0.5 ? \"on\" : \"off\"");
+    let r = s.execute_checked("layer.create", json!({"op": "shapesFromText", "layers": [lid]})).unwrap();
+    assert_eq!(outline_characters(&s, r["layers"][0].as_u64().unwrap()), ["o", "n"]);
 }
 
 #[test]

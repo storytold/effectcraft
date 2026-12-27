@@ -67,6 +67,9 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("layer.create", "select a layer first"));
     }
     let time = s.time();
+    // The project before anything is converted. Text is read from it: a layer added for one
+    // selected layer moves the `index` of the next, which its expression may show.
+    let shown = s.project.clone();
     let mut created = vec![];
     let mut skipped = vec![];
     // All the selected models in one edit: one undo (or redo) removes (or restores) every
@@ -235,11 +238,11 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
                     skipped.push(format!("{}: not a text layer", src.name));
                     continue;
                 }
-                let (snapshot, expr, footage) = (s.project.clone(), s.expr.clone(), s.footage.clone());
+                let (expr, frames) = (s.expr.clone(), s.footage.clone());
                 let ctx = effectcraft_render::EvalCtx {
                     expr: expr.as_deref(),
-                    footage: Some(footage.as_ref()),
-                    ..effectcraft_render::EvalCtx::new(&snapshot, cid, &comp, time)
+                    footage: Some(frames.as_ref()),
+                    ..effectcraft_render::EvalCtx::new(&shown, cid, shown.comp(cid).ok_or(EngineError::NoComp)?, time)
                 };
                 let id = s.edit("Create Shapes from Text", None, |proj, st| {
                     let l = crate::vector::shapes_from_text(proj, &comp, &ctx, &src).ok_or_else(|| bad("layer.create", "the text layer has no glyphs"))?;
