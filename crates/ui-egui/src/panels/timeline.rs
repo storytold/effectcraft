@@ -3274,10 +3274,10 @@ fn work_area_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Tl) {
     let bresp = ui.interact(bar, egui::Id::unique("wa-bar"), Sense::click_and_drag());
     app.auto.add("timeline.workArea.bar", bar, "Work area");
     // Right-click: the work area's commands (After Effects).
-    crate::widgets::context_menu(&bresp, |ui| {
+    track_menu(ui, &bresp, tr("Work Area"), |ui| {
         let mut chosen = None;
         for id in ["comp.trimToWorkArea", "edit.liftWorkArea", "edit.extractWorkArea"] {
-            crate::menus::entry_for(app, ui, id, &mut chosen);
+            crate::menus::craft_entry_for(app, ui, id, &mut chosen);
         }
         actions.extend(chosen);
     });

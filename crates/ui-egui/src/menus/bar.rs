@@ -290,6 +290,26 @@ pub(crate) fn entry_for(app: &EffectcraftApp, ui: &mut egui::Ui, command: &str, 
     }
 }
 
+/// [`entry_for`] as a Craft `MenuItem` row, for panel context menus built on Craft's
+/// `Menu::context`: the same label, check, shortcut text and enabled state as the menu bar.
+pub(crate) fn craft_entry_for(app: &EffectcraftApp, ui: &mut egui::Ui, command: &str, clicked: &mut Option<(String, Value)>) {
+    use craft_keymap::mnemonic::literal;
+    use craft_ui::menu::MenuItem;
+    let Some((_, e)) = effectcraft_engine::menus::entries().into_iter().find(|(_, e)| e.command == command) else {
+        return;
+    };
+    let mut row = MenuItem::new(literal(entry_label(app, e))).enabled(entry_enabled(app, e));
+    if let Some(on) = entry_checked(app, e) {
+        row = row.check(on);
+    }
+    if let Some(s) = entry_shortcut(app, e) {
+        row = row.shortcut(shortcut_text(&s));
+    }
+    if row.show(ui).ran {
+        *clicked = Some((e.command.clone(), e.params_or_empty()));
+    }
+}
+
 /// Frontend state for dynamic menus (the current workspace and the saved ones).
 pub(crate) fn dyn_ctx<'a>(workspace: &'a str, saved_workspaces: &'a [String]) -> effectcraft_engine::menus::DynCtx<'a> {
     effectcraft_engine::menus::DynCtx { workspace: Some(workspace), saved_workspaces }
