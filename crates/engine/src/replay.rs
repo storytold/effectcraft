@@ -42,6 +42,11 @@ pub const MAX_SCRIPT_BYTES: usize = 64 << 20;
 pub const MAX_LINES: usize = 100_000;
 /// Exported scripts stay below this size: the oldest steps are dropped (and counted).
 const MAX_EXPORT_BYTES: usize = 32 << 20;
+/// Most steps the journal keeps.
+const MAX_JOURNAL_STEPS: usize = 10_000;
+/// Most memory the journal's steps hold, about ([`step_bytes`]). One step can be large: a drag in the
+/// Graph Editor writes one per frame, with every handle it moves.
+const MAX_JOURNAL_BYTES: usize = 64 << 20;
 /// Folder of saved repros in the settings store (next to `Logs`).
 pub const REPRO_DIR: &str = "Repros";
 /// Automatic crash repros kept (the oldest are removed).
@@ -161,6 +166,60 @@ pub fn save_repro(s: &Session, path: Option<&str>) -> Result<(String, usize)> {
     Ok((store_path(store.as_ref(), &name), steps))
 }
 
+// journal
+
+/// Adds `step` to the journal and lets go of the oldest steps when it holds too many or too much.
+/// The newest step always stays.
+pub(crate) fn record(s: &mut Session, step: (String, Value)) {
+    s.journal_bytes = s.journal_bytes.saturating_add(step_bytes(&step));
+    s.journal.push(step);
+    if s.journal.len() <= MAX_JOURNAL_STEPS && s.journal_bytes <= MAX_JOURNAL_BYTES {
+        return;
+    }
+    // Counted again from the steps there are: the journal is a public list.
+    let sizes: Vec<usize> = s.journal.iter().map(step_bytes).collect();
+    let mut gone = if sizes.len() > MAX_JOURNAL_STEPS { MAX_JOURNAL_STEPS / 10 } else { 0 };
+    let mut held: usize = sizes.iter().skip(gone).sum();
+    if held > MAX_JOURNAL_BYTES {
+        // Down to well below the limit, so that not every step after this one counts again.
+        for size in sizes.iter().take(sizes.len() - 1).skip(gone) {
+            if held <= MAX_JOURNAL_BYTES / 4 * 3 {
+                break;
+            }
+            held -= size;
+            gone += 1;
+        }
+    }
+    s.journal_bytes = held;
+    for (id, _) in s.journal.drain(..gone) {
+        if PROJECT_STARTS.contains(&id.as_str()) {
+            s.journal_dropped = 0;
+        }
+        if !skipped_in_export(&id) {
+            s.journal_dropped += 1;
+        }
+    }
+}
+
+/// About how much memory a step of the journal holds.
+fn step_bytes((id, params): &(String, Value)) -> usize {
+    std::mem::size_of::<(String, Value)>() + id.capacity() + heap_bytes(params)
+}
+
+/// About how much memory `v` holds outside itself.
+fn heap_bytes(v: &Value) -> usize {
+    match v {
+        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
+        Value::String(s) => s.capacity(),
+        Value::Array(a) => a.capacity() * std::mem::size_of::<Value>() + a.iter().map(heap_bytes).sum::<usize>(),
+        // A map allocates its entries in nodes with room for 11, at least about half full.
+        Value::Object(o) => {
+            let nodes = o.len().div_ceil(6) * 11 * std::mem::size_of::<(String, Value)>();
+            nodes + o.iter().map(|(k, v)| k.capacity() + heap_bytes(v)).sum::<usize>()
+        }
+    }
+}
+
 // export
 
 /// Serialize one command without including an empty parameter object.
@@ -182,15 +241,27 @@ fn skipped_in_export(id: &str) -> bool {
 /// replaced (`file.newProject` / `file.open` / `file.openDemoProject`; successful Revert records a resolved `file.open`). `crash` (the failing
 /// command and its error) marks a crash repro, which tolerates errors on replay.
 pub fn export(s: &Session, crash: Option<Value>) -> String {
-    let from = s.journal.iter().rposition(|(id, _)| PROJECT_STARTS.contains(&id.as_str())).unwrap_or(0);
-    let mut lines: Vec<String> =
-        s.journal.get(from..).unwrap_or_default().iter().filter(|(id, _)| !skipped_in_export(id)).map(|(id, p)| command_line(id, p)).collect();
-    let mut size: usize = lines.iter().map(|l| l.len().saturating_add(1)).sum();
-    let mut dropped = 0usize;
-    while size > MAX_EXPORT_BYTES && !lines.is_empty() {
-        size = size.saturating_sub(lines.remove(0).len().saturating_add(1));
+    // Without a start in it the journal has let go of steps of this project, if of any.
+    let (from, mut dropped) = match s.journal.iter().rposition(|(id, _)| PROJECT_STARTS.contains(&id.as_str())) {
+        Some(start) => (start, 0),
+        None => (0, s.journal_dropped),
+    };
+    let steps = s.journal.get(from..).unwrap_or_default().iter().filter(|(id, _)| !skipped_in_export(id));
+    // From the newest step back, so that the steps there is no room for are only counted.
+    let mut lines: Vec<String> = vec![];
+    let mut size = 0usize;
+    for (id, params) in steps.rev() {
+        if size <= MAX_EXPORT_BYTES {
+            let line = command_line(id, params);
+            size = size.saturating_add(line.len().saturating_add(1));
+            if size <= MAX_EXPORT_BYTES {
+                lines.push(line);
+                continue;
+            }
+        }
         dropped += 1;
     }
+    lines.reverse();
     let mut head = Map::new();
     head.insert("start".into(), json!("new"));
     head.insert("version".into(), json!(VERSION));
@@ -656,6 +727,36 @@ mod tests {
         assert!(std::fs::read_to_string(&path).unwrap().contains("layer.newSolid"));
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(s.journal.iter().filter(|(id, _)| id.starts_with("journal.")).count(), 0);
+    }
+
+    /// #5714: a few large steps are let go like many small ones, the newest never, and the export
+    /// counts the steps of this project it lacks.
+    #[test]
+    fn large_steps_leave_the_journal_oldest_first_and_the_export_counts_them() {
+        let head = |s: &Session| serde_json::from_str::<serde_json::Value>(super::export(s, None).lines().next().unwrap()).unwrap();
+        let mut s = Session::new();
+        s.execute("comp.new", json!({"name": "Comp"})).unwrap();
+        let large = "x".repeat(super::MAX_JOURNAL_BYTES / 10);
+        let made = 25;
+        for i in 0..made {
+            s.execute("layer.newNull", json!({"name": format!("Null {i}"), "large": large})).unwrap();
+        }
+        let held: usize = s.journal.iter().map(|(_, p)| p["large"].as_str().map_or(0, str::len)).sum();
+        assert!(held <= super::MAX_JOURNAL_BYTES, "{held} bytes held");
+        assert!(s.journal.len() > 1 && s.journal.last().unwrap().1["name"] == format!("Null {}", made - 1));
+        let text = super::export(&s, None);
+        let exported = text.lines().count() - 1;
+        assert!(text.lines().last().unwrap().contains(&format!("Null {}", made - 1)));
+        assert_eq!(head(&s)["dropped"], made + 1 - exported, "the steps left out by the journal and by the export");
+
+        // A step too large for the journal on its own still stays while it is the newest.
+        s.execute("layer.newNull", json!({"large": "x".repeat(super::MAX_JOURNAL_BYTES + 1)})).unwrap();
+        assert_eq!(s.journal.len(), 1);
+
+        // What was let go belongs to the project before.
+        s.execute("file.newProject", json!({})).unwrap();
+        s.execute("comp.new", json!({"name": "New"})).unwrap();
+        assert_eq!(head(&s).get("dropped"), None);
     }
 
     #[test]
