@@ -3671,7 +3671,14 @@ pub(super) fn track_menu(ui: &mut egui::Ui, opener: &egui::Response, title: &str
         ui,
         |env| env.motion = Some(craft_behavior::MotionMode::Off),
         |ui| {
-            Menu::context(literal(title), opener).id(opener.id.with("context")).show(ui, |ui, _| entries(ui));
+            Menu::context(literal(title), opener).id(opener.id.with("context")).show(ui, |ui, cx| {
+                // An Escape pressed while a pointer-opened track menu is up dismisses it, as the
+                // old popup did; the library alone left it open here (focus sits on a child).
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    cx.request_close();
+                }
+                entries(ui)
+            });
         },
     );
 }
