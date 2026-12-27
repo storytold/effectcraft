@@ -448,7 +448,7 @@ fn merge_light_edits(before: &Comp, comp: &mut Comp) {
             .enumerate()
             .filter_map(|(i, l)| {
                 let p = light(l)?;
-                let held = was.get(&l.id).and_then(|&j| before.layers.get(j)).and_then(&light)?;
+                let held = was.get(&l.id).and_then(|&j| before.layers.get(j)).and_then(light)?;
                 (!same_anim(&p, cur) && same_anim(&held, old)).then_some((i, p))
             })
             .collect();
