@@ -669,10 +669,10 @@ pub fn shapes_from_text(proj: &mut Project, comp: &Comp, ctx: &effectcraft_rende
     Some(l)
 }
 
-/// Glyph outlines of a text layer in comp space (for Create Masks from Text).
-pub fn text_outlines_in_comp(project: &Project, cid: ItemId, comp: &Comp, src: &Layer, time: effectcraft_time::Tick) -> Vec<ShapePath> {
-    let ctx = effectcraft_render::EvalCtx::new(project, cid, comp, time);
-    let Some(geom) = effectcraft_render::text::text_geom(&ctx, src) else { return vec![] };
+/// Glyph outlines of a text layer in comp space, as `ctx` lays them out and places them (for
+/// Create Masks from Text).
+pub fn text_outlines_in_comp(ctx: &effectcraft_render::EvalCtx, src: &Layer) -> Vec<ShapePath> {
+    let Some(geom) = effectcraft_render::text::text_geom(ctx, src) else { return vec![] };
     let (m, _) = ctx.layer_to_comp(src);
     let mut out = vec![];
     for g in &geom.glyphs {

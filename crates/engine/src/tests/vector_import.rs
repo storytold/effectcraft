@@ -349,6 +349,40 @@ fn create_masks_from_text() {
     assert!(s.execute_checked("layer.create", json!({"op": "nullTracing", "layers": [lid]})).is_err());
 }
 
+/// Create Masks from Text makes masks of the text as it is shown: what the expression on Source
+/// Text says, where the expression on Position puts it.
+#[test]
+fn create_masks_from_text_uses_the_text_as_it_is_shown() {
+    let (mut s, lid) = text_session();
+    let cid = s.active_comp_id().unwrap();
+    s.expr = Some(std::sync::Arc::new(effectcraft_expr::Expressions));
+    set_source_text(&mut s, lid, "\"Lo4\"");
+    s.execute_checked("prop.setExpression", json!({"layer": lid, "path": "transform/position", "expression": "[110, 60]"})).unwrap();
+    let text_img = s.render(cid, s.time(), RenderOpts::default());
+    s.execute_checked("layer.create", json!({"op": "masksFromText", "layers": [lid]})).unwrap();
+    let (d, mass) = alpha_diff(&text_img, &s.render(cid, s.time(), RenderOpts::default()));
+    assert!(mass > 500.0, "text drew something");
+    assert!(d < 0.01, "the masks cover the text as it was shown: mean alpha difference {d}");
+}
+
+/// Masks too are made from the text each selected layer showed when the command was given.
+#[test]
+fn create_masks_from_text_reads_every_layer_as_it_was_shown() {
+    let (mut s, lower) = text_session();
+    let cid = s.active_comp_id().unwrap();
+    let upper = s.execute_checked("layer.newText", json!({"text": "x", "size": 64, "position": [60, 40]})).unwrap()["layer"].as_u64().unwrap();
+    s.expr = Some(std::sync::Arc::new(effectcraft_expr::Expressions));
+    for layer in [lower, upper] {
+        set_source_text(&mut s, layer, "index == 2 ? \"WWW\" : \"o\"");
+    }
+    let text_img = s.render(cid, s.time(), RenderOpts::default());
+    // The upper layer first: its masks go in above the lower one.
+    s.execute_checked("layer.create", json!({"op": "masksFromText", "layers": [upper, lower]})).unwrap();
+    let (d, mass) = alpha_diff(&text_img, &s.render(cid, s.time(), RenderOpts::default()));
+    assert!(mass > 500.0, "text drew something");
+    assert!(d < 0.01, "mean alpha difference {d}");
+}
+
 /// Edit ▸ Paste of SVG markup (After Effects 26.3): a shape layer with the SVG's shapes, its
 /// canvas centred in the comp, above the selected layer, one undo step.
 #[test]
