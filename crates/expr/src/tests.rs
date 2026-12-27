@@ -2931,3 +2931,36 @@ fn a_cycle_is_still_found_while_a_frame_memo_is_open() {
     assert_eq!(evaluations() - before, 2, "a watching host is asked for every read");
     assert!(!watch.cycle.load(Ordering::Relaxed) && !watch.failed.load(Ordering::Relaxed));
 }
+
+/// A chain of expressions longer than the nesting limit is cut at the same place whoever was
+/// worked out first: a value remembered for a middle layer must not answer a reader that is too
+/// deep to have worked it out.
+#[test]
+fn a_frame_memo_cuts_a_long_chain_of_expressions_where_it_is_cut_without_one() {
+    let mut f = fx();
+    let comp = f.p.comp(f.cid).unwrap().clone();
+    let mut chain = Vec::new();
+    for i in 0..=24usize {
+        let mut layer = solid(&mut f.p, &comp, &format!("C{i}"), [1.0; 3], 4, 4);
+        layer.props.prop_mut(OPA).unwrap().value = Value::Scalar(0.0);
+        chain.push(layer.id);
+        f.p.comp_mut(f.cid).unwrap().layers.push(layer);
+    }
+    for (i, id) in chain.iter().enumerate().skip(1) {
+        f.set_expr(*id, OPA, &format!("thisComp.layer(\"C{}\").transform.opacity + 1", i - 1));
+    }
+    let c = f.p.comp(f.cid).unwrap();
+    let ctx = EvalCtx { expr: Some(&Expressions), ..EvalCtx::new(&f.p, f.cid, c, Tick::ZERO) };
+    let opacity = |i: usize| {
+        let l = c.layer(chain[i]).unwrap();
+        ctx.value(l, l.props.prop(OPA).unwrap()).as_f64()
+    };
+    let (long, short) = (opacity(24), opacity(12));
+    assert!(long < 24.0 && short == 12.0, "the fixture's long chain is cut and the short one is not: {long}, {short}");
+    for order in [[24, 12], [12, 24]] {
+        let _memo = effectcraft_render::three_d::EvalMemo::scope(&f.p);
+        let want = order.map(|i| if i == 24 { long } else { short });
+        assert_eq!(order.map(opacity), want, "asked for in the order {order:?}");
+        assert_eq!(order.map(opacity), want, "and again, remembered");
+    }
+}

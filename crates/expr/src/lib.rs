@@ -98,6 +98,18 @@ impl ExprHost for Expressions {
         Some(runtime::FAULTS.with(|n| n.get()))
     }
 
+    fn nesting(&self) -> usize {
+        FRAMES.with(|f| f.borrow().len())
+    }
+
+    fn nesting_limit(&self) -> usize {
+        MAX_DEPTH
+    }
+
+    fn swap_deepest_nesting(&self, deepest: usize) -> usize {
+        runtime::DEEPEST.with(|d| d.replace(deepest))
+    }
+
     fn cycles_through(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, watched: Uid) -> Option<bool> {
         let watch = Watch { watched, cycle: AtomicBool::new(false), failed: AtomicBool::new(false) };
         // Its own value doesn't matter, only what it asks for on the way.
@@ -174,6 +186,18 @@ impl ExprHost for Watch {
 
     fn faults(&self) -> Option<u64> {
         Expressions.faults()
+    }
+
+    fn nesting(&self) -> usize {
+        Expressions.nesting()
+    }
+
+    fn nesting_limit(&self) -> usize {
+        Expressions.nesting_limit()
+    }
+
+    fn swap_deepest_nesting(&self, deepest: usize) -> usize {
+        Expressions.swap_deepest_nesting(deepest)
     }
 
     /// A read answered from a frame memo would skip [`Watch::look`], and a cycle with it.
@@ -309,6 +333,7 @@ fn run_expression(
         frame.memo.insert(req, r);
     }
     FRAMES.with(|f| f.borrow_mut().push(frame));
+    runtime::DEEPEST.with(|d| d.set(d.get().max(depth + 1)));
     let _guard = FrameGuard;
     for _ in 0..MAX_PASSES {
         budget_left()?;

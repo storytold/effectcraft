@@ -485,9 +485,12 @@ impl Drop for EvalMemo<'_> {
 
 /// What an [`EvalMemo`] scope remembers. Shared by every thread working on the scope's
 /// project. A value is kept only when it is the same for every reader: see [`put`] for one
-/// worked out inside an expression and [`tracked`] for one that read a file.
+/// worked out inside an expression and [`tracked`] for one that read a file or whose render was
+/// called off. A reader inside an expression also gets one only where working it out itself
+/// would stay inside the host's nesting limit ([`get`]).
 pub(crate) mod memo {
     use super::{CameraState, EvalCtx, Layer, Vec3};
+    use crate::ExprHost;
     use effectcraft_project::Property;
     use effectcraft_time::Tick;
     use std::collections::{HashMap, HashSet};
@@ -533,10 +536,18 @@ pub(crate) mod memo {
     struct Memo {
         project: usize,
         scopes: usize,
-        /// Each value, and whether it is the property's own whoever asks ([`Mark::clean`]).
-        entries: HashMap<Key, (Value, bool)>,
+        entries: HashMap<Key, Entry>,
         /// What was found to be the project's own ([`key`]). It stays that for the whole scope.
         own: HashSet<Own>,
+    }
+
+    /// A remembered value.
+    struct Entry {
+        value: Value,
+        /// Whether it is the property's own whoever asks ([`Mark::clean`]).
+        clean: bool,
+        /// How many expressions ran one inside another to work it out.
+        levels: usize,
     }
 
     /// A comp (its id and address), a layer of it and a property of that layer (their addresses,
@@ -646,10 +657,12 @@ pub(crate) mod memo {
     /// of an earlier one got that one's value without its files.)
     ///
     /// A camera or frame built from a read that fell back to the keyframed value ([`failed_read`])
-    /// is not kept either.
+    /// is not kept either, nor is anything worked out while the footage was called off
+    /// ([`FootageSource::called_off`](crate::FootageSource::called_off)): what it sampled may
+    /// have come back empty, with no file noted.
     pub(crate) fn tracked<T>(ctx: &EvalCtx, work: impl FnOnce(&EvalCtx) -> T) -> (T, bool) {
         let failed = FAILED_READS.with(|n| n.get());
-        let whole = || FAILED_READS.with(|n| n.get()) == failed;
+        let whole = || FAILED_READS.with(|n| n.get()) == failed && !ctx.footage.is_some_and(|f| f.called_off());
         let Some(own) = ctx.reads else {
             let out = work(ctx);
             return (out, whole());
@@ -677,39 +690,87 @@ pub(crate) mod memo {
     }
 
     /// What is known before a value is looked up or worked out: whether another expression is
-    /// running on this thread, and how many expressions had failed until then.
+    /// running on this thread (and how many), and how many expressions had failed until then.
+    /// While it lives, the host's deepest nesting is that of the work done under it; dropping it
+    /// hands that on to whatever is watching outside.
     ///
     /// An expression that needs its own result (directly or round a circle of others) fails, and
     /// its reader gets the keyframed value instead. So a value can depend on who asks: read at
     /// the top it is one thing, read from inside an expression that it reads in turn it is
     /// another. Only a value worked out with no expression failing is the same for everyone.
-    pub(crate) struct Mark {
+    ///
+    /// Expressions also fail past the host's nesting limit, so a value that needed several
+    /// levels is cut for a reader that is already deep: see [`get`].
+    pub(crate) struct Mark<'a> {
         nested: bool,
         faults: Option<u64>,
+        host: Option<&'a dyn ExprHost>,
+        /// Expressions running when the mark was taken.
+        depth: usize,
+        /// The deepest nesting seen until then.
+        outer: usize,
     }
 
     /// The [`Mark`] of `ctx` now.
-    pub(crate) fn mark(ctx: &EvalCtx) -> Mark {
+    pub(crate) fn mark<'a>(ctx: &EvalCtx<'a>) -> Mark<'a> {
         match ctx.expr {
-            Some(h) => Mark { nested: h.busy(), faults: h.faults() },
-            None => Mark { nested: false, faults: None },
+            Some(h) => {
+                let depth = h.nesting();
+                Mark { nested: h.busy(), faults: h.faults(), host: Some(h), depth, outer: h.swap_deepest_nesting(depth) }
+            }
+            None => Mark { nested: false, faults: None, host: None, depth: 0, outer: 0 },
         }
     }
 
-    impl Mark {
+    /// Count `depth` as reached on this thread.
+    fn reach(h: &dyn ExprHost, depth: usize) {
+        let was = h.swap_deepest_nesting(depth);
+        if was > depth {
+            h.swap_deepest_nesting(was);
+        }
+    }
+
+    impl Drop for Mark<'_> {
+        fn drop(&mut self) {
+            if let Some(h) = self.host {
+                reach(h, self.outer);
+            }
+        }
+    }
+
+    impl Mark<'_> {
         /// No expression has failed since the mark was taken, as far as the host can tell (one
         /// that does not count failures never can).
         fn clean(&self, ctx: &EvalCtx) -> bool {
             matches!((self.faults, ctx.expr.and_then(|h| h.faults())), (Some(then), Some(now)) if then == now)
         }
+
+        /// How many levels of expressions the work since the mark ran.
+        fn levels(&self) -> usize {
+            let Some(h) = self.host else { return 0 };
+            let deepest = h.swap_deepest_nesting(0);
+            h.swap_deepest_nesting(deepest);
+            deepest.saturating_sub(self.depth)
+        }
     }
 
     /// The value remembered under `key`: at the top any, inside an expression only one that is
-    /// the same for everyone.
+    /// the same for everyone and that this reader could work out inside the nesting limit.
     pub(crate) fn get((project, key): (usize, Key), mark: &Mark) -> Option<Value> {
-        let m = memos();
-        let (value, clean) = m.iter().find(|m| m.project == project)?.entries.get(&key)?;
-        (*clean || !mark.nested).then(|| value.clone())
+        let (value, levels) = {
+            let m = memos();
+            let e = m.iter().find(|m| m.project == project)?.entries.get(&key)?;
+            let fits = || mark.host.is_none_or(|h| mark.depth.saturating_add(e.levels) <= h.nesting_limit());
+            if mark.nested && !(e.clean && fits()) {
+                return None;
+            }
+            (e.value.clone(), e.levels)
+        };
+        // What is being worked out round this read needed those levels too.
+        if let Some(h) = mark.host {
+            reach(h, mark.depth.saturating_add(levels));
+        }
+        Some(value)
     }
 
     /// Remember `value`, worked out since `mark` was taken, under `key`: at the top always (a
@@ -720,11 +781,12 @@ pub(crate) mod memo {
         if mark.nested && !clean {
             return;
         }
+        let levels = mark.levels();
         if let Some(m) = memos().iter_mut().find(|m| m.project == project) {
             if m.entries.len() >= ENTRIES {
                 m.entries.clear();
             }
-            m.entries.entry(key).or_insert((value, clean));
+            m.entries.entry(key).or_insert(Entry { value, clean, levels });
         }
     }
 }

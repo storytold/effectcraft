@@ -53,6 +53,9 @@ thread_local! {
     pub static RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Expressions that have failed on this thread (it only grows): see `ExprHost::faults`.
     pub static FAULTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The most evaluation frames stacked on this thread since it was last replaced: see
+    /// `ExprHost::swap_deepest_nesting`.
+    pub static DEEPEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Evaluations begun on this thread, to number them (`Begin::evaluation`).
     pub static EVALUATIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Stack address where the current script run began (0: none; see [`native_stack`]).

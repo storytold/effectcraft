@@ -1325,6 +1325,40 @@ fn a_memo_never_keeps_a_camera_built_on_a_failed_expressions_stand_in() {
     assert_eq!(host.0.load(std::sync::atomic::Ordering::Relaxed), 2, "and that one is kept");
 }
 
+/// A called-off frame reads no footage, so what an expression makes of it is a stand-in. The
+/// memo keeps neither that value nor a camera built on it: the next good read of the same
+/// snapshot works both out again.
+#[test]
+fn a_memo_keeps_nothing_worked_out_while_the_footage_was_called_off() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    /// Moves the camera right when its footage can be read.
+    struct Sampling;
+    impl crate::ExprHost for Sampling {
+        fn eval(&self, ctx: &EvalCtx, layer: &Layer, prop: &effectcraft_project::Property, value: &Value) -> Result<Value, String> {
+            if !layer.is_camera() || prop.match_id != "position" || ctx.footage.is_some_and(|f| f.called_off()) {
+                return Ok(value.clone());
+            }
+            let mut v = value.as_vec3();
+            v[0] += 100.0;
+            Ok(Value::Vec3(v))
+        }
+    }
+    let (p, cid, _) = moving_camera_comp(1);
+    let c = p.comp(cid).unwrap();
+    let cam = c.layers.iter().find(|l| l.is_camera()).unwrap();
+    let position = cam.props.prop("transform/position").unwrap();
+    let cancel = Arc::new(AtomicBool::new(true));
+    let source = crate::CancellableFootage { inner: &NoFootage, cancel: cancel.clone(), pictured: None };
+    let ctx = EvalCtx { expr: Some(&Sampling), footage: Some(&source), ..EvalCtx::new(&p, cid, c, Tick::ZERO) };
+    let _memo = EvalMemo::scope(&p);
+    let off = active_camera(&ctx);
+    cancel.store(false, Relaxed);
+    let good = active_camera(&ctx);
+    assert!(good.eye.x > off.eye.x, "the camera is worked out again: {:?}, then {:?}", off.eye, good.eye);
+    assert!((ctx.value(cam, position).as_vec3()[0] - good.eye.x).abs() < 1e-9, "and so is the position under it");
+}
+
 /// #3845: each pane of a 2- or 4-view layout is a layout position; the active one's view is
 /// `current`, so activating another pane moves no view, and the layouts show positions 0 and 3
 /// (2 views), all four, or the active one alone.

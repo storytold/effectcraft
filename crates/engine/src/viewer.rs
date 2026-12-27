@@ -375,6 +375,18 @@ impl ExprHost for SnapExpressions<'_> {
         self.inner.faults()
     }
 
+    fn nesting(&self) -> usize {
+        self.inner.nesting()
+    }
+
+    fn nesting_limit(&self) -> usize {
+        self.inner.nesting_limit()
+    }
+
+    fn swap_deepest_nesting(&self, deepest: usize) -> usize {
+        self.inner.swap_deepest_nesting(deepest)
+    }
+
     fn eval_text_selector(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, index: usize, total: usize, selector: [f64; 3]) -> Result<[f64; 3], String> {
         self.inner.eval_text_selector(ctx, layer, prop, index, total, selector)
     }
