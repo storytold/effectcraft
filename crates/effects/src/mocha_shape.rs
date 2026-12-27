@@ -24,7 +24,7 @@ use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 use rayon::prelude::*;
 
-use crate::util::{Plane, gauss_plane, point_in_poly};
+use crate::util::{Plane, gauss_plane, polygon_plane};
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -141,23 +141,14 @@ fn load(src: &str) -> Option<Arc<Vec<MochaShape>>> {
 
 fn mocha_shape(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let Some(shapes) = load(ctx.params.s("shapeData")) else { return b };
-    let (w, h) = (b.img.width as usize, b.img.height as usize);
     let blend = ctx.params.e("blendMode");
-    let inv = 1.0 / b.scale.max(1e-9);
     let mut matte: Option<Plane> = None;
     for s in shapes.iter() {
         let outline = s.at(ctx.time);
         if outline.len() < 3 || !s.closed {
             continue;
         }
-        let mut cov = Plane::new(w, h);
-        cov.data.par_chunks_mut(w.max(1)).enumerate().for_each(|(y, row)| {
-            for (x, v) in row.iter_mut().enumerate() {
-                let lx = (x as f64 + 0.5 - b.offset[0]) * inv;
-                let ly = (y as f64 + 0.5 - b.offset[1]) * inv;
-                *v = if point_in_poly(&outline, lx, ly) != s.inverted { 1.0 } else { 0.0 };
-            }
-        });
+        let mut cov = polygon_plane(&b, &outline, s.inverted);
         if s.feather > 0.0 {
             let f = s.feather * b.scale * 0.5;
             cov = gauss_plane(&cov, f, f);

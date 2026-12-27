@@ -174,14 +174,7 @@ pub fn dynamic(s: &Session, name: &str, cx: &DynCtx) -> (Vec<MenuEntry>, Option<
         "scripts" | "scriptPanels" => {
             let panels = name == "scriptPanels";
             let cmd = if panels { "window.scriptPanel" } else { "file.runScript" };
-            (
-                crate::commands::scripts::scripts(s)
-                    .into_iter()
-                    .filter(|e| e.panel == panels)
-                    .map(|e| dyn_entry(e.name.clone(), cmd, json!({"name": e.name})))
-                    .collect(),
-                None,
-            )
+            (crate::commands::scripts::discover(s, Some(panels)).into_iter().map(|e| dyn_entry(e.name.clone(), cmd, json!({"name": e.name}))).collect(), None)
         }
         _ => (vec![], None),
     }

@@ -33,18 +33,20 @@ fn fxl_lut_apply(o: u32, c0: vec3<f32>, interp: u32) -> vec3<f32> {
     var c = c0;
     if (n1 > 1u) {
         let t = fxl_lut_norm(o, c);
+        var ca = array<f32, 3>(c.x, c.y, c.z);
         for (var i = 0u; i < 3u; i++) {
             let x = t[i] * f32(n1 - 1u);
             if (interp == 0u) {
-                c[i] = lut_tables[b1 + min(u32(round_away(x)), n1 - 1u) * 3u + i];
+                ca[i] = lut_tables[b1 + min(u32(round_away(x)), n1 - 1u) * 3u + i];
             } else {
                 let i0 = min(u32(floor(x)), n1 - 2u);
                 let f = x - f32(i0);
                 let a = lut_tables[b1 + i0 * 3u + i];
                 let b = lut_tables[b1 + (i0 + 1u) * 3u + i];
-                c[i] = a + (b - a) * f;
+                ca[i] = a + (b - a) * f;
             }
         }
+        c = vec3<f32>(ca[0], ca[1], ca[2]);
     }
     if (n3 > 1u) {
         let t = fxl_lut_norm(o, c);
@@ -371,7 +373,7 @@ fn fxl_cdl(a: u32, c0: vec3<f32>) -> vec3<f32> {
     let zero = vec3<f32>(0.0);
     let one = vec3<f32>(1.0);
     if (data[a + 11u] == 0.0) {
-        var o = vec3<f32>(0.0);
+        var o = array<f32, 3>(0.0, 0.0, 0.0);
         for (var i = 0u; i < 3u; i++) {
             let v = c0[i] * slope[i] + offset[i];
             if (clampo) {
@@ -382,12 +384,13 @@ fn fxl_cdl(a: u32, c0: vec3<f32>) -> vec3<f32> {
                 o[i] = v;
             }
         }
-        let l = o.x * FXL_LUMA.x + o.y * FXL_LUMA.y + o.z * FXL_LUMA.z;
-        o = l + sat * (o - l);
+        let ov = vec3<f32>(o[0], o[1], o[2]);
+        let l = ov.x * FXL_LUMA.x + ov.y * FXL_LUMA.y + ov.z * FXL_LUMA.z;
+        var ores = l + sat * (ov - l);
         if (clampo) {
-            o = clamp(o, zero, one);
+            ores = clamp(ores, zero, one);
         }
-        return o;
+        return ores;
     }
     var c = c0;
     if (clampo) {
@@ -399,7 +402,7 @@ fn fxl_cdl(a: u32, c0: vec3<f32>) -> vec3<f32> {
         s = 1e-9;
     }
     let o = l + (c - l) / s;
-    var r = vec3<f32>(0.0);
+    var r = array<f32, 3>(0.0, 0.0, 0.0);
     for (var i = 0u; i < 3u; i++) {
         var v = o[i];
         if (clampo) {
@@ -416,10 +419,11 @@ fn fxl_cdl(a: u32, c0: vec3<f32>) -> vec3<f32> {
         }
         r[i] = (u - offset[i]) / sl;
     }
+    var rv = vec3<f32>(r[0], r[1], r[2]);
     if (clampo) {
-        r = clamp(r, zero, one);
+        rv = clamp(rv, zero, one);
     }
-    return r;
+    return rv;
 }
 
 fn fxl_tonemap(v: f32, inverse: bool) -> f32 {
@@ -555,18 +559,22 @@ fn fxl_run(c0: vec3<f32>) -> vec3<f32> {
                 let lio = fxl_d3(pc + 11u);
                 let lnb = log(base);
                 if (data[pc + 14u] != 0.0) {
+                    var ca = array<f32, 3>(c.x, c.y, c.z);
                     for (var i = 0u; i < 3u; i++) {
-                        c[i] = (exp((c[i] - lo[i]) / ls[i] * lnb) - lio[i]) / lis[i];
+                        ca[i] = (exp((ca[i] - lo[i]) / ls[i] * lnb) - lio[i]) / lis[i];
                     }
+                    c = vec3<f32>(ca[0], ca[1], ca[2]);
                 } else {
+                    var ca = array<f32, 3>(c.x, c.y, c.z);
                     for (var i = 0u; i < 3u; i++) {
-                        let v = lis[i] * c[i] + lio[i];
+                        let v = lis[i] * ca[i] + lio[i];
                         var ln = data[pc + 15u];
                         if (v >= 1.1754944e-38) {
                             ln = log(v);
                         }
-                        c[i] = ls[i] * (ln / lnb) + lo[i];
+                        ca[i] = ls[i] * (ln / lnb) + lo[i];
                     }
+                    c = vec3<f32>(ca[0], ca[1], ca[2]);
                 }
                 pc += 16u;
             }
@@ -576,9 +584,11 @@ fn fxl_run(c0: vec3<f32>) -> vec3<f32> {
                 let o = fxl_d3(pc + 4u);
                 let inv = data[pc + 7u] != 0.0;
                 let mirror = data[pc + 8u] != 0.0;
+                var ca = array<f32, 3>(c.x, c.y, c.z);
                 for (var i = 0u; i < 3u; i++) {
-                    c[i] = fxl_moncurve(c[i], g[i], o[i], inv, mirror);
+                    ca[i] = fxl_moncurve(ca[i], g[i], o[i], inv, mirror);
                 }
+                c = vec3<f32>(ca[0], ca[1], ca[2]);
                 pc += 9u;
             }
             case 13u: {

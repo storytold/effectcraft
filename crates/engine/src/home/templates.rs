@@ -30,7 +30,7 @@ use effectcraft_time::Tick;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::commands::essential::{TEMPLATE_FORMAT, TEMPLATE_VERSION, read_template};
+use crate::commands::essential::{TEMPLATE_FORMAT, TEMPLATE_VERSION, parse_template, read_template};
 use crate::commands::{CommandSpec, always, bad, str_p};
 use crate::{EngineError, Result, Session, cmd, query};
 
@@ -510,7 +510,7 @@ pub fn thumbnail(s: &Session, id: &str) -> Result<String> {
         if let Some((_, t)) = entries.iter().find(|(k, _)| k == "thumb.txt") {
             return Ok(String::from_utf8_lossy(t).into_owned());
         }
-        let (_, p, _) = read_template(&bytes).map_err(|e| bad("templates.thumbnail", e))?;
+        let (_, p) = parse_template(&entries).map_err(|e| bad("templates.thumbnail", e))?;
         return render_thumb(&p).ok_or_else(|| bad("templates.thumbnail", "nothing to render"));
     }
     if let Some(Some(t)) = cache().lock().ok().and_then(|c| c.get(id).map(|e| e.1.clone())) {
@@ -534,11 +534,11 @@ fn user_dir(s: &Session) -> Option<PathBuf> {
 /// File names of the user templates (`*.ectemplate`), sorted.
 pub fn user_files(s: &Session) -> Vec<String> {
     let Some(cfg) = &s.config else { return vec![] };
+    let is_template = |name: &str| name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case(EXT));
     let mut v: Vec<String> = match user_dir(s) {
-        Some(d) => cfg.files().list(&d).into_iter().map(|(n, _)| n).collect(),
-        None => cfg.list(TEMPLATES_DIR),
+        Some(d) => cfg.files().list_matching(&d, &is_template).into_iter().map(|(n, _)| n).collect(),
+        None => cfg.list(TEMPLATES_DIR).into_iter().filter(|n| is_template(n)).collect(),
     };
-    v.retain(|n| n.to_ascii_lowercase().ends_with(&format!(".{EXT}")));
     v.sort();
     v
 }
@@ -898,8 +898,10 @@ fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
         manifest["linkedFootage"] = json!(e.skipped);
     }
     let t = s.time_of(cid);
-    let mut entries: Vec<(String, Vec<u8>)> =
-        vec![("manifest.json".into(), serde_json::to_vec_pretty(&manifest).unwrap_or_default()), ("project.ecproj".into(), proj.to_json().into_bytes())];
+    let mut entries: Vec<(String, Vec<u8>)> = vec![
+        ("manifest.json".into(), serde_json::to_vec_pretty(&manifest).unwrap_or_default()),
+        ("project.ecproj".into(), proj.to_json_compact().into_bytes()),
+    ];
     entries.extend(media_entries);
     if let Ok((w, h, rgba)) = s.render_rgba8(cid, t, 320) {
         if let Ok(png) = crate::commands::comp_more::encode_png(&rgba, w, h) {
@@ -1105,6 +1107,47 @@ mod tests {
     }
 
     #[test]
+    fn missing_thumbnail_validates_the_first_project_entry_and_renders_legacy_json() {
+        let mut s = Session { config: Some(Arc::new(MemoryConfig::default())), ..Default::default() };
+        s.execute("comp.new", json!({"name":"Legacy","width":16,"height":16})).unwrap();
+        let thumb = |entries: &[(String, Vec<u8>)]| {
+            write_user(&s, "old.ectemplate", &effectcraft_lottie::zip::try_store(entries).unwrap()).unwrap();
+            thumbnail(&s, "user/old.ectemplate")
+        };
+        let mut entries = vec![("manifest.json".into(), json!({"format": TEMPLATE_FORMAT, "version": TEMPLATE_VERSION}).to_string().into_bytes())];
+        assert!(thumb(&entries).unwrap_err().to_string().contains("no project.ecproj"));
+        entries.push(("project.ecproj".into(), s.project.to_json().into_bytes()));
+        let expected = render_thumb(&s.project).unwrap();
+        assert_eq!(thumb(&entries).unwrap(), expected);
+        // The writer refuses duplicate names, but the reader may encounter them.
+        entries.push(("project.ecproj".into(), vec![0xff]));
+        assert_eq!(render_thumb(&parse_template(&entries).unwrap().1).unwrap(), expected);
+        entries.swap(1, 2);
+        assert!(parse_template(&entries).is_err());
+        entries.pop();
+        assert!(thumb(&entries).is_err());
+        entries.push(("thumb.txt".into(), b"stored".to_vec()));
+        assert_eq!(thumb(&entries).unwrap(), "stored");
+    }
+
+    #[test]
+    fn template_listing_filters_files_and_sorts_like_the_memory_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Session { config: Some(Arc::new(DirConfig::new(dir.path()))), ..Default::default() };
+        let memory = Session { config: Some(Arc::new(MemoryConfig::default())), ..Default::default() };
+        for file in ["z.ectemplate", "A.eCTemplate", "thumbnail.png", "ectemplate", "old.ectemplate.bak"] {
+            write_user(&disk, file, &[]).unwrap();
+            write_user(&memory, file, &[]).unwrap();
+        }
+        let folder = dir.path().join(TEMPLATES_DIR);
+        std::fs::create_dir(folder.join("folder.ectemplate")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("z.ectemplate", folder.join("link.ectemplate")).unwrap();
+        assert_eq!(user_files(&disk), ["A.eCTemplate", "z.ectemplate"]);
+        assert_eq!(user_files(&memory), user_files(&disk));
+    }
+
+    #[test]
     fn user_templates_in_the_config_folder() {
         let dir = std::env::temp_dir().join(format!("ec-templates-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1112,6 +1155,9 @@ mod tests {
         s.execute("templates.create", json!({"id": "lower-third"})).unwrap();
         s.execute("templates.saveAs", json!({"name": "On Disk"})).unwrap();
         let f = dir.join(TEMPLATES_DIR).join("On Disk.ectemplate");
+        let entries = effectcraft_lottie::zip::read_stored(&std::fs::read(&f).unwrap());
+        let project = &entries.iter().find(|(n, _)| n == "project.ecproj").unwrap().1;
+        assert!(project.len() < serde_json::to_vec_pretty(&serde_json::from_slice::<Value>(project).unwrap()).unwrap().len());
         // A real template file: the Essential Graphics reader understands it too.
         let info = s.execute("essential.templateInfo", json!({"path": f.to_string_lossy()})).unwrap();
         assert_eq!((info["kind"].as_str(), info["name"].as_str()), (Some("project"), Some("On Disk")));

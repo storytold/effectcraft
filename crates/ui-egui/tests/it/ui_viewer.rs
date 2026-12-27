@@ -1536,6 +1536,34 @@ fn a_mask_outline_of_a_collapsed_layer_is_not_dragged() {
     assert_eq!(mask_points(&h, uid), before, "a drag on a collapsed outline leaves the mask where it was");
 }
 
+/// With a Liquify effect selected, a drag that starts on a mask outline away from its points
+/// brushes the layer (#4719) and leaves the mask; a point is still taken before the brush.
+#[test]
+fn a_liquify_stroke_along_a_mask_outline_leaves_the_mask() {
+    let mut h = harness();
+    let uid = long_edge_mask(&mut h);
+    let plate = layer_id(&h, "Plate");
+    h.state_mut().session.execute("effect.apply", json!({"layers": [plate], "effect": "Liquify"})).unwrap();
+    h.run_steps(2);
+    let strokes = |h: &Harness<'_, EffectcraftApp>| {
+        let l = h.state().session.active_comp().unwrap().layers.iter().find(|l| l.name == "Plate").unwrap().clone();
+        let fx = l.effects().unwrap().groups().next().unwrap().clone();
+        match &fx.get("distortionMesh").unwrap().value {
+            effectcraft_engine::keyframe::Value::Str(s) => effectcraft_engine::effects::distort4::parse_strokes(s).len(),
+            _ => 0,
+        }
+    };
+    let before = mask_points(&h, uid);
+    let from = screen(&h, [250.0, 100.0]);
+    drag(&mut h, from, from + vec2(60.0, 0.0));
+    assert_eq!(mask_points(&h, uid), before, "the brush leaves the mask where it was");
+    assert_eq!(strokes(&h), 1, "and paints a stroke");
+    let corner = screen(&h, [20.0, 100.0]);
+    drag(&mut h, corner, corner - vec2(0.0, 20.0));
+    assert_ne!(mask_points(&h, uid)[0], before[0], "a point is dragged");
+    assert_eq!(strokes(&h), 1, "with no further stroke");
+}
+
 /// #999: a mask vertex dragged against the edge of the Composition panel pans the view, and the
 /// vertex keeps moving while the pointer is held there, as in After Effects.
 #[test]

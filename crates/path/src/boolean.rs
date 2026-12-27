@@ -382,6 +382,24 @@ fn exact_merge(run: &[Seg], tidy: &Tidy) -> Option<CubicBez> {
     None
 }
 
+/// Each nonzero winding in Multi represents exactly one filled input, regardless of
+/// its magnitude or sign. Merge Paths can therefore skip building a dense mask.
+pub(crate) fn merge_nonzero(paths: &[BezPath], mode: crate::ops::MergeMode) -> BezPath {
+    use crate::ops::MergeMode;
+    let inputs: Vec<_> = paths.iter().filter(|p| !p.elements().is_empty()).map(|p| (p.clone(), FillRule::NonZero)).collect();
+    if inputs.is_empty() {
+        return BezPath::new();
+    }
+    let Some(arr) = Arrangement::new(&inputs) else { return BezPath::new() };
+    let contours = arr.top.contours(|w| match mode {
+        MergeMode::Add | MergeMode::Merge => !w.0.is_empty(),
+        MergeMode::Subtract => matches!(w.0.as_slice(), [(0, _)]),
+        MergeMode::Intersect => w.0.len() == inputs.len(),
+        MergeMode::Exclude => w.0.len() % 2 == 1,
+    });
+    all_contours(&contours, &arr.tidy)
+}
+
 /// N-ary boolean: the region where `pred(inside_flags)` holds, `inside_flags[i]` telling whether a
 /// point is inside `paths[i]` under its fill rule. Returns one compound path.
 pub fn boolean_n(paths: &[(BezPath, FillRule)], pred: impl Fn(&[bool]) -> bool) -> BezPath {
