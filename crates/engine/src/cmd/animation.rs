@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use effectcraft_keyframe::{Interp, Keyframe, Value as KV};
 use effectcraft_project::build::{self, Ids};
-use effectcraft_project::{GroupKind, Layer, LayerId, LayerSource, Node, Project, PropGroup, Property, Uid};
+use effectcraft_project::{GroupKind, Layer, LayerId, LayerSource, Node, ParamUi, Project, PropGroup, Property, Uid};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
@@ -599,11 +599,14 @@ fn add_selector(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn remove_all_animators(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
-    s.edit("Remove All Text Animators", None, |proj, _| {
+    s.edit("Remove All Text Animators", None, |proj, st| {
         for lid in &ids {
-            if let Some(a) = layer_mut(proj, cid, *lid)?.props.group_mut("text/animators") {
-                a.children.clear();
-            }
+            super::prop_groups::remove_and_deselect(st, layer_mut(proj, cid, *lid)?, |l| {
+                if let Some(a) = l.props.group_mut("text/animators") {
+                    a.children.clear();
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     })?;
@@ -661,19 +664,68 @@ fn default_group(top: &PropGroup, l: &Layer, fresh: &Layer) -> Option<PropGroup>
 
 /// Static properties of `g` whose value differs from the same property of `default` (matched by
 /// match id; properties `default` lacks have no known default and are left out).
-fn changed_from(g: &PropGroup, default: &PropGroup, out: &mut Vec<Uid>) {
+fn changed_from(g: &PropGroup, default: &PropGroup, add: &mut impl FnMut(&Property)) {
     for c in &g.children {
         match c {
             Node::Prop(pr) => {
-                if default.get(&pr.match_id).is_some_and(|d| d.value != pr.value) && !out.contains(&pr.uid) {
-                    out.push(pr.uid);
+                if !pr.is_animated() && pr.expr.is_none() && default.get(&pr.match_id).is_some_and(|d| d.value != pr.value) {
+                    add(pr);
                 }
             }
             Node::Group(sg) => {
                 if let Some(d) = default.sub(&sg.match_id) {
-                    changed_from(sg, d, out);
+                    changed_from(sg, d, add);
                 }
             }
+        }
+    }
+}
+
+const PER_CORNER_RADII: [&str; 4] = ["topLeftRoundness", "topRightRoundness", "bottomRightRoundness", "bottomLeftRoundness"];
+
+/// Static changes inside shape Contents, comparing each item with its own Add-menu defaults.
+/// A group can hold more than one item of the same kind, including nested groups.
+fn changed_shape_contents(contents: &PropGroup, add: &mut impl FnMut(&Property)) {
+    let mut defaults = BTreeMap::new();
+    let mut items: Vec<_> = contents.children.iter().rev().filter_map(Node::as_group).collect();
+    while let Some(item) = items.pop() {
+        let kind = item.match_id.as_str();
+        let polygon_default = kind == "star" && !item.polystar_created_as_star.unwrap_or_else(|| item.get("innerRadius").is_some());
+        let merge_as_add = item.merge_created_as_add.unwrap_or(false);
+        let default = defaults.entry((kind, polygon_default, merge_as_add)).or_insert_with(|| {
+            let mut next = 0;
+            let mut ids = Ids(&mut next);
+            let mut group = super::layer::default_shape_item(&mut ids, kind, merge_as_add).or_else(|| {
+                // Surface properties are added separately to Front, Bevel, Side and Back.
+                Some(build::shape_surface(&mut ids, kind)?.with(build::shape_surface_prop(&mut ids, "color")?))
+            })?;
+            if polygon_default {
+                // Keep the Star template's inner controls: a Polygon can gain and edit them later.
+                group.get_mut("type")?.value = KV::Enum(1);
+            }
+            Some(group)
+        });
+        if let Some(default) = default {
+            // The four per-corner radii start from the rectangle's Roundness (the rounded
+            // rectangle tool) and draw nothing while Per-Corner Roundness is static and off.
+            let corners_unused = kind == "rect" && item.get("perCorner").is_none_or(|p| !p.is_animated() && p.expr.is_none() && !p.value.as_bool());
+            changed_from(item, default, &mut |pr| {
+                if !(corners_unused && PER_CORNER_RADII.contains(&pr.match_id.as_str())) {
+                    add(pr);
+                }
+            });
+        }
+        // Extra dash/gap pairs exist only after the user adds them to a stroke.
+        if matches!(kind, "stroke" | "gstroke")
+            && let Some(dashes) = item.sub("dashes")
+        {
+            let extra = build::EXTRA_DASHES.into_iter().flat_map(|(dash, gap)| [dash, gap]).filter_map(|id| dashes.get(id));
+            for pr in extra.filter(|p| !p.is_animated() && p.expr.is_none()) {
+                add(pr);
+            }
+        }
+        if let Some(nested) = item.sub("contents") {
+            items.extend(nested.children.iter().rev().filter_map(Node::as_group));
         }
     }
 }
@@ -732,11 +784,22 @@ fn reveal(s: &mut Session, p: &Value) -> Result<Value> {
                 _ => modified(pr, &top.match_id, anchor, center),
             };
             let mut found = vec![];
-            top.walk("", &mut |_, pr| {
-                if hit(pr) {
+            let modified_contents = kind == "modified" && top.match_id == "contents";
+            // Hidden shape properties (e.g. Fill Blend Mode) have no Timeline row.
+            // Counting one as a UU match would open an empty layer.
+            let mut add = |pr: &Property| {
+                if !modified_contents || !matches!(pr.ui, ParamUi::Hidden) {
                     found.push(pr.uid);
                 }
+            };
+            top.walk("", &mut |_, pr| {
+                if hit(pr) {
+                    add(pr);
+                }
             });
+            if modified_contents {
+                changed_shape_contents(top, &mut add);
+            }
             // Modified: masks count as modifications in full (AE reveals them).
             if kind == "modified" && top.match_id == "masks" {
                 for g in top.groups() {
@@ -768,7 +831,7 @@ fn reveal(s: &mut Session, p: &Value) -> Result<Value> {
             }
             if let Some(fresh) = &fresh {
                 if let Some(default) = default_group(top, l, fresh) {
-                    changed_from(top, &default, &mut found);
+                    changed_from(top, &default, &mut |pr| found.push(pr.uid));
                 }
                 // Every layer style counts in full, like an effect; so does each overridden
                 // Essential Property.

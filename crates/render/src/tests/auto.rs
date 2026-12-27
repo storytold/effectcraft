@@ -100,6 +100,9 @@ fn auto_backend_moves_light_comps_to_the_cpu() {
     let asked = measured_frames(&slow.pick, key, 1.0, 20.0, n);
     assert!((3..=5).contains(&asked), "asked the slow accelerator {asked} times in {n} frames");
     let s = slow.pick.stats(key).unwrap();
+    assert!(slow.pick.prefers_cpu(key));
+    assert!(!slow.pick.prefers_cpu(AutoKey::new(cid, 1.0, true)));
+    assert_eq!(slow.pick.stats(key).unwrap().since_probe, s.since_probe);
     assert!(s.gpu_ms.unwrap() > s.cpu_ms.unwrap(), "{s:?}");
     // Check renderer wiring with known history before a real measurement can change it.
     assert_eq!(frames(&p, cid, &slow, Backend::Auto, 1), 0);

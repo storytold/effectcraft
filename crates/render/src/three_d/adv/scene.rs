@@ -507,7 +507,7 @@ fn model_layer(r: &Renderer, ctx: &EvalCtx, layer: &Layer, b: &mut Builder) {
         }
         _ => return,
     };
-    let world = b.outer * ctx.world_matrix(layer) * model_to_layer(unit);
+    let world = b.outer * r.world_matrix(ctx, layer) * model_to_layer(unit);
     // Materials of the model (one default when it has none).
     let mut mats: Vec<u32> = vec![];
     let defaults = [model::Material::plain([0.8, 0.8, 0.8, 1.0], 0.0, 0.5)];
@@ -656,7 +656,7 @@ pub fn extruded_meshes(ctx: &EvalCtx, layer: &Layer, p: &model::extrude::Extrude
 fn extruded_layer(r: &Renderer, ctx: &EvalCtx, layer: &Layer, p: &model::extrude::ExtrudeParams, b: &mut Builder) {
     let base = card_material(ctx, layer);
     let opacity = (ctx.opacity(layer) as f32 * r.opacity_mul()).clamp(0.0, 1.0);
-    let world = b.outer * ctx.world_matrix(layer);
+    let world = b.outer * r.world_matrix(ctx, layer);
     let lin = b.s.linear_io;
     for (mesh, c, local) in extruded_meshes(&r.with_reads(ctx), layer, p) {
         let l = |v: f32| if lin { v } else { srgb_to_linear(v) };
@@ -700,7 +700,7 @@ fn card(b: &mut Builder, buf: &Buf, world: Mat4, mut mat: Material) {
 fn card_layer(r: &Renderer, ctx: &EvalCtx, layer: &Layer, b: &mut Builder) {
     let mut mat = card_material(ctx, layer);
     mat.opacity = (ctx.opacity(layer) as f32 * r.opacity_mul()).clamp(0.0, 1.0);
-    let world = b.outer * ctx.world_matrix(layer);
+    let world = b.outer * r.world_matrix(ctx, layer);
     if crate::text::per_char_3d(ctx, layer) {
         for (buf, m) in crate::text::per_char_planes(&r.with_reads(ctx), layer, r.opts.scale) {
             let buf = r.to_blend(Arc::new(buf), None, &Arc::default());
@@ -1046,8 +1046,10 @@ fn emit_layer<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, layer: &Layer, b: &mut Bu
 fn collapsed_layer<'a>(r: &Renderer<'a>, ctx: &EvalCtx<'a>, layer: &Layer, collapsed: &crate::Collapsed, b: &mut Builder) {
     let op = ctx.opacity(layer) as f32 * r.opacity_mul();
     let Some((sub, nctx)) = r.collapse_into(ctx, layer, collapsed, op) else { return };
+    let lookup = crate::eval::FrameLookup::new(nctx.comp);
+    let sub = Renderer { frame_lookup: Some(&lookup), ..sub };
     let saved = b.outer;
-    b.outer = saved * ctx.world_matrix(layer);
+    b.outer = saved * r.world_matrix(ctx, layer);
     let t = nctx.time;
     let any_solo = nctx.comp.any_solo();
     for l in nctx.comp.layers.iter().rev() {
@@ -1069,8 +1071,8 @@ pub(crate) fn build(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], out: (u32, u32)
     build_at(r, ctx, None, run, out)
 }
 
-/// Whether a layer's motion is blurred (the renderer's gate: Motion Blur switch, comp setting,
-/// render option and the precomp layers above).
+/// Whether a layer's motion is blurred (the renderer's gate: Motion Blur switch, the comp's
+/// switch in effect and the render option; see `Renderer::mb_on`).
 pub(crate) fn motion_blurred(r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> bool {
     r.mb_on(ctx, layer)
 }

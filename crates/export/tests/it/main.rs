@@ -4,6 +4,8 @@ mod av1_encoder;
 mod banding;
 mod export_timing;
 mod exr_scene_linear;
+#[cfg(not(target_arch = "wasm32"))]
+mod frame_reuse;
 mod h264_gpu_yuv;
 mod hevc_av1_roundtrip;
 mod hevc_encoder;
@@ -16,6 +18,7 @@ mod ms_rounded_footage;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_audio_sample_positions;
 mod opus_roundtrip;
+mod parallel_gops;
 mod prores_color;
 mod render_settings;
 mod roundtrip;
@@ -23,6 +26,7 @@ mod support;
 mod targa_sequence;
 mod uncompressed_mov;
 mod vp9_roundtrip;
+mod webm_color;
 
 /// Prints why an ffmpeg/ffprobe oracle check is skipped (the tool is missing, or this build of it
 /// lacks a codec the check needs). With `EFFECTCRAFT_FFMPEG_REQUIRED` set (to anything but an empty

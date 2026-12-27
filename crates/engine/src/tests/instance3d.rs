@@ -5,11 +5,12 @@
 use std::sync::Arc;
 
 use effectcraft_keyframe::Value as KV;
-use effectcraft_project::{Footage, FootageKind, ItemId, Layer, LayerId, Project};
+use effectcraft_project::{Footage, FootageKind, ItemId, ItemKind, Layer, LayerId, Project};
 use effectcraft_render::{FootageSource, RenderOpts};
 use effectcraft_time::{FrameRate, Tick};
 use serde_json::json;
 
+use super::tmp;
 use crate::{Importer, Session};
 
 fn session() -> Session {
@@ -73,18 +74,34 @@ const TRIANGLE: &str = r#"{
   ]
 }"#;
 
-fn triangle_model(s: &mut Session) -> u64 {
-    let dir = std::env::temp_dir().join(format!("ec-instance3d-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("Triangle.gltf");
+/// A Triangle model layer whose file sits in a folder of its own: tests run as threads of one
+/// process, and a file they shared could be rewritten while another test renders from it. Keep
+/// the returned guard to the end of the test; the folder goes with it.
+fn triangle_model(s: &mut Session) -> (tempfile::TempDir, u64) {
+    let (dir, path) = tmp("Triangle.gltf");
     std::fs::write(&path, TRIANGLE).unwrap();
-    s.execute("layer.newModel", json!({"path": path.to_string_lossy(), "name": "Triangle"})).unwrap()["layer"].as_u64().unwrap()
+    let layer = s.execute("layer.newModel", json!({"path": path, "name": "Triangle"})).unwrap()["layer"].as_u64().unwrap();
+    (dir, layer)
+}
+
+#[test]
+fn each_triangle_model_has_a_file_of_its_own() {
+    let mut a = session();
+    let (_a_dir, _) = triangle_model(&mut a);
+    let mut b = session();
+    let (_b_dir, b_model) = triangle_model(&mut b);
+    let item = layer_in(&b, cid(&b), b_model).source.item().unwrap();
+    let ItemKind::Footage(f) = &b.project.item(item).unwrap().kind else { panic!("a model layer reads a footage item") };
+    // A write truncates the file first, which is what a concurrent test's write looks like to a reader.
+    std::fs::write(&f.path, "").unwrap();
+    let img = a.render(cid(&a), Tick::ZERO, RenderOpts::default());
+    assert!(px(&img, 320, 180)[3] > 0.9, "the model renders from a file the other session does not touch: {:?}", px(&img, 320, 180));
 }
 
 #[test]
 fn instance3d_creates_a_2d_copy_of_the_model() {
     let mut s = session();
-    let model = triangle_model(&mut s);
+    let (_dir, model) = triangle_model(&mut s);
     let before = s.render(cid(&s), Tick::ZERO, RenderOpts::default());
     assert!(px(&before, 320, 180)[3] > 0.9, "the model covers the centre: {:?}", px(&before, 320, 180));
     assert!(px(&before, 4, 4)[3] < 0.1, "the comp is transparent around it: {:?}", px(&before, 4, 4));
@@ -177,7 +194,7 @@ fn instance3d_creates_every_selected_copy_in_one_undo() {
 #[test]
 fn instance3d_in_a_mixed_selection_only_takes_the_models() {
     let mut s = session();
-    let model = triangle_model(&mut s);
+    let (_dir, model) = triangle_model(&mut s);
     let solid = s.execute("layer.newSolid", json!({"color": "#808080", "width": 100, "height": 100})).unwrap()["layer"].as_u64().unwrap();
     let r = s.execute("layer.create", json!({"op": "instance3d", "layers": [model, solid]})).unwrap();
     let copies = r["layers"].as_array().unwrap();
@@ -198,7 +215,7 @@ fn instance3d_in_a_mixed_selection_only_takes_the_models() {
 #[test]
 fn instance3d_shows_nothing_outside_the_source_layer_range() {
     let mut s = session();
-    let model = triangle_model(&mut s);
+    let (_dir, model) = triangle_model(&mut s);
     // The model's range ends at 1 s; the comp runs to 2 s.
     let comp = cid(&s);
     s.edit("trim", None, |p, _| {
@@ -220,7 +237,7 @@ fn instance3d_shows_nothing_outside_the_source_layer_range() {
 #[test]
 fn instance3d_keeps_the_copy_visible_when_the_source_is_soloed() {
     let mut s = session();
-    let model = triangle_model(&mut s);
+    let (_dir, model) = triangle_model(&mut s);
     let comp = cid(&s);
     // Solo the model, then create the instance: any_solo hides non-soloed layers and the
     // source's video goes off, so the copy has to take the Solo over.

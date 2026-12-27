@@ -79,7 +79,7 @@ pub fn import(
     let fc_opts = filmcraft_interchange::ImportOptions {
         base_dir: opts.base_dir.clone(),
         edl_frame_rate: opts.edl_frame_rate.map(|f| {
-            let r = FrameRate::from_f64(f);
+            let r = effectcraft_project::limits::decimal_rate(f);
             crate::rate_out(r)
         }),
         name: Some(opts.name.trim_end_matches(|c| c != '.').trim_end_matches('.').to_string()).filter(|s| !s.is_empty()),
@@ -423,7 +423,7 @@ impl Importer<'_> {
                 self.warn("graphics (titles, shapes) are not imported");
                 None
             }
-            fp::ItemKind::Subclip { .. } => None,
+            fp::ItemKind::Subclip { .. } | fp::ItemKind::Script(_) => None,
         }
     }
 
