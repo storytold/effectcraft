@@ -20,7 +20,7 @@ fn gain_manifest(id: &str) -> String {
 }
 
 /// A plug-in in WebAssembly text: multiplies RGB by `gain`, adds `lift` × `tint` when `on`.
-fn gain_module(id: &str, render_body: &str) -> String {
+pub(crate) fn gain_module(id: &str, render_body: &str) -> String {
     module_with(&gain_manifest(id), render_body)
 }
 
@@ -324,7 +324,7 @@ fn wasm_rendering_is_deterministic() {
 
 /// An ABI 2 module whose `ec_render2` writes what it got from the host into each pixel: red is
 /// |next.red − prev.red|, green `flags / 8`, blue `prev_time`, alpha 1.
-fn neighbour_module(id: &str) -> String {
+pub(crate) fn neighbour_module(id: &str) -> String {
     let manifest = format!(r#"{{"api":2,"id":"{id}","name":"Neighbours {id}","category":"Test Plug-ins","version":"1","params":[]}}"#);
     let len = manifest.len();
     let escaped = manifest.replace('\\', "\\\\").replace('"', "\\\"");

@@ -312,6 +312,40 @@ installed with File ▸ Scripts ▸ Install ScriptUI Panel….
 Any language that compiles to WebAssembly works (C, Zig, AssemblyScript…) as long as the module
 has no imports. `crates/plugin/src/tests.rs` has a plug-in written directly in WebAssembly text.
 
+#### Testing compiled WebAssembly effects on desktop
+
+The optional `wasm-jit` feature lets developers compare a compiled effect with the
+interpreter. A normal build does not include Wasmtime. To build a native CLI with
+both engines from the workspace root, run
+
+```sh
+cargo build --release --locked -p effectcraft-cli -p effectcraft-plugin --features effectcraft-plugin/wasm-jit
+```
+
+Set the following environment variables **before** launching that build. With the
+variables unset, it still uses the interpreter. The interpreter checks each module
+at registration. Only registered binary effects are eligible for compilation, on
+the first render that needs them. Text modules and library previews stay interpreted.
+
+1. Set `EFFECTCRAFT_WASM_MODE=verify` and render representative frames. Both engines
+   receive the same parameters, pixels and neighbouring frames. Each successful
+   compiled result is compared with the interpreter bit for bit across all four
+   float channels. This mode returns the interpreter's result and costs extra time.
+   Standard error reports the module's SHA-256 on its first match and any fallback.
+   Check the entire run for failures before approving a module.
+2. For timing runs, set `EFFECTCRAFT_WASM_MODE=fast` and put the tested SHA-256 values
+   in `EFFECTCRAFT_WASM_APPROVED`, separated by commas. Only those exact binaries
+   can run compiled. Each must match the interpreter on first use in the new process.
+   Later frames skip the comparison. A first match cannot guarantee equivalence on
+   other inputs or machines. Use `verify` whenever every frame must be checked.
+
+Compilation errors, traps, invalid outputs and detected differences disable the
+compiled path for that effect until it is reloaded. The interpreter has the original
+input for a retry. Its own errors still propagate. Both engines reject imports and
+apply the same memory and fuel limits, though they count instructions differently.
+First use can be slower and keeping both engines available takes extra memory.
+Measure a cold render separately from subsequent frames in the same process.
+
 ### Rust plug-ins
 
 ```rust

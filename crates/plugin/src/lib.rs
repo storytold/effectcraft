@@ -26,6 +26,8 @@
 //! fuel limit per frame, so a plug-in can't escape its sandbox, hang the app, or render
 //! differently on another machine. The runtime is the `wasm` feature (on for the desktop app and
 //! the CLI); without it [`load_wasm`] says plug-ins are unavailable.
+//! Native builds can additionally enable `wasm-jit` for opt-in, checked compilation of
+//! binary modules on first use. See `docs/plugins.md` for the two modes and their limits.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -48,6 +50,8 @@ pub fn load_wasm(bytes: &[u8], source: &str) -> Result<&'static EffectSpec, Stri
     #[cfg(feature = "wasm")]
     {
         let p = wasm::WasmPlugin::new(bytes, source)?;
+        #[cfg(all(feature = "wasm-jit", not(target_arch = "wasm32")))]
+        let p = wasm::guarded::configure(p, bytes);
         register_plugin(std::sync::Arc::new(p))
     }
     #[cfg(not(feature = "wasm"))]
