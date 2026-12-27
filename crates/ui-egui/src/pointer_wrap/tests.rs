@@ -332,18 +332,33 @@ fn a_warp_in_slow_frames_is_not_asked_for_twice_at_once() {
     assert_eq!(s.warps.len(), 2, "the next one does");
 }
 
-/// After a lost warp a hand that turns back crosses the middle of the screen: that is no landing.
+/// After a lost warp a hand that turns back crosses the whole screen, in small steps or large ones: no position on the way
+/// is the landing, and the opposite edge asks for a jump of its own.
 #[test]
 fn a_hand_that_turns_back_after_a_lost_warp_crosses_the_screen_without_a_jump() {
-    let mut s = Scrub::new();
-    s.object = true;
-    s.begin();
-    s.move_to(pos2(799.0, 108.0));
-    let value = s.value;
-    for step in 1..=10_u8 {
-        let x = 799.0 - 70.0 * f32::from(step);
-        s.move_to(pos2(x, 108.0));
-        assert_eq!(s.value, value - 70.0 * f64::from(step), "at {x}");
+    for step in [5.0_f32, 70.0] {
+        let mut s = Scrub::new();
+        s.object = true;
+        s.begin();
+        let right = pos2(799.0, 108.0);
+        s.move_to(right);
+        let value = s.value;
+        let mut x = right.x;
+        while x > 1.0 {
+            x = (x - step).max(1.0);
+            s.move_to(pos2(x, 108.0));
+            assert_eq!(s.value, value - f64::from(right.x - x), "steps of {step}, at {x}");
+        }
+        let value = s.value;
+        for _ in 0..20 {
+            s.move_to(pos2(x, 108.0));
+        }
+        assert_eq!(s.warps.len(), 2, "steps of {step}: the left edge asks for its own jump");
+        let target = s.warps[1];
+        assert!(target.x > s.bounds.center().x, "to the right side");
+        assert_eq!(s.value, value, "asking moves nothing");
+        s.move_to(target);
+        assert_eq!(s.value, value, "nor does landing");
     }
 }
 

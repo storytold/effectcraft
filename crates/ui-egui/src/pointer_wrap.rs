@@ -12,7 +12,8 @@ struct State {
     pending: Option<(Pos2, Pos2)>,
     /// The real pointer's last position.
     last: Option<Pos2>,
-    /// When the pending warp's wait began (egui's time): the first frame after it, as a warp goes out at a frame's end.
+    /// When the pending warp's wait began (egui's time): the first frame after it that still stands at an edge, as a warp goes out at a
+    /// frame's end.
     #[cfg(any(not(target_arch = "wasm32"), test))]
     waits_since: Option<f64>,
     /// A number scrub ends its Undo group when it ends; a viewer drag keeps its own merge key.
@@ -30,13 +31,14 @@ impl State {
 
     /// Move an event's position onto the continuous drag line. Rebase first when the OS has
     /// acknowledged a warp: events from before it must not count as another monitor-width move.
-    /// A landed warp is a leap to the other side; a hand that crosses the screen by itself gets
-    /// there in steps.
+    /// A landed warp is a leap from the side it left to the other one. A hand that crosses the
+    /// screen by itself, in steps under a quarter of it, is past the middle before it is nearer to
+    /// the target than to its last position, so after a lost warp it is not taken for the landing.
     fn shift(&mut self, p: &mut Pos2) {
         let last = self.last.replace(*p);
         if let Some((from, to)) = self.pending
             && p.distance_sq(to) < p.distance_sq(from)
-            && last.is_none_or(|last| p.distance_sq(to) < p.distance_sq(last))
+            && last.is_none_or(|last| last.distance_sq(from) < last.distance_sq(to) && p.distance_sq(to) < p.distance_sq(last))
         {
             self.offset += from - to;
             self.pending = None;
