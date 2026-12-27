@@ -746,7 +746,7 @@ fn a_key_menu_edit_selects_the_clicked_key_before_applying_the_command() {
         // A Craft menu row runs inside an open menu, so host the rows in one.
         let mut open = true;
         let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).build_ui(|ui| {
-            use craft_ui::contract::{Bind, Show as _};
+            use craft_ui::contract::Bind;
             let opener = ui.allocate_response(egui::vec2(40.0, 20.0), egui::Sense::click());
             Menu::context(literal("Keyframe"), &opener)
                 .anchor(craft_ui::contract::overlay::Anchor::Point(egui::pos2(20.0, 20.0)))
