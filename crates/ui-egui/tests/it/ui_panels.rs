@@ -440,6 +440,27 @@ fn essential_graphics_scale_keeps_constrain_proportions() {
     assert!(unlinked[0] > linked[0] && unlinked[1] == linked[1], "unlinked, X moves alone: {unlinked:?}");
 }
 
+/// An Essential Graphics Angle control is a scrubbable field in degrees: dragging it changes the
+/// layer's rotation through the session.
+#[test]
+fn essential_graphics_angle_scrubs_the_rotation() {
+    let mut h = harness();
+    let layer = h.state().session.active_comp().unwrap().layers[0].id.0;
+    h.state_mut().session.execute("prop.set", json!({"layer": layer, "path": "transform/rotation", "value": 10.0})).unwrap();
+    let c =
+        h.state_mut().session.execute("essential.addProperty", json!({"layer": layer, "path": "transform/rotation"})).unwrap()["controls"][0].as_u64().unwrap();
+    open(&mut h, "essentialGraphics");
+    let value = format!("essential.control.{c}.value");
+    let rotation = |h: &Harness<'_, EffectcraftApp>| {
+        let comp = h.state().session.active_comp().unwrap();
+        let l = comp.layers.iter().find(|l| l.id.0 == layer).unwrap();
+        l.props.prop("transform/rotation").unwrap().value.as_f64()
+    };
+    assert_eq!(rotation(&h), 10.0);
+    drag_x(&mut h, &value, 30.0);
+    assert!(rotation(&h) > 10.0, "dragging right raises the angle: {}", rotation(&h));
+}
+
 /// #956: the Properties panel's Scale chain link shares the Timeline's Constrain Proportions
 /// state: unlinking in Properties unlinks the Timeline row too, and X/Y scale together only
 /// while linked.
