@@ -312,6 +312,29 @@ installed with File ▸ Scripts ▸ Install ScriptUI Panel….
 Any language that compiles to WebAssembly works (C, Zig, AssemblyScript…) as long as the module
 has no imports. `crates/plugin/src/tests.rs` has a plug-in written directly in WebAssembly text.
 
+#### Compare WebAssembly host performance across builds
+
+Use the same module and machine for both runs. From the repository root, record a
+reference on the baseline build, then check it on the candidate build. Both builds
+need the [wasm_frames example](../crates/plugin/examples/wasm_frames.rs).
+
+```sh
+cargo run --release -p effectcraft-plugin --features wasm --example wasm_frames -- record effect.wasm baseline.rgba
+cargo run --release -p effectcraft-plugin --features wasm --example wasm_frames -- check effect.wasm baseline.rgba
+```
+
+The example uses default parameters and five synthetic 641 × 359 frames at 30 fps.
+ABI 2 effects receive neighbouring frames when available. The first frame has no
+previous input and the last has no next input. Recording creates a new file of
+little-endian RGBA floats (about 18 MiB). Checking stops at the first pixel with
+different bits. Both modes reject non-finite output.
+
+The timer measures registration, the first render and the mean of the next four
+renders separately. Rendering includes requests for neighbouring frames. Input
+generation and reference file I/O are outside the timer. Repeat the comparison
+before drawing conclusions. An effect that leaves the input unchanged at its
+defaults may mainly measure the cost of moving pixels.
+
 ### Rust plug-ins
 
 ```rust

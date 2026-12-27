@@ -22,3 +22,7 @@ wasmi = { workspace = true, optional = true }
 [dev-dependencies]
 effectcraft-keyframe = { workspace = true }
 effectcraft-project = { workspace = true }
+
+[[example]]
+name = "wasm_frames"
+required-features = ["wasm"]
