@@ -22,7 +22,7 @@
 //!
 //! This module is plain Rust (no browser APIs) so it is unit-tested natively.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -162,6 +162,53 @@ pub enum PriorCollapse {
     Superseded,
 }
 
+/// Optional accelerator for a single batch. Bound both bucket count and copied
+/// key bytes. Any allocation failure leaves the ordered vector authoritative.
+#[derive(Default)]
+enum DirtyIndex {
+    #[default]
+    Small,
+    Indexed {
+        keys: HashSet<String>,
+        bytes: usize,
+    },
+    Scan,
+}
+
+impl DirtyIndex {
+    const MAX_BYTES: usize = 2 << 20;
+
+    fn insert(keys: &mut HashSet<String>, bytes: &mut usize, key: &str) -> bool {
+        if keys.len() >= 65536 || key.len() > Self::MAX_BYTES - *bytes || keys.try_reserve(1).is_err() {
+            return false;
+        }
+        let mut owned = String::new();
+        if owned.try_reserve_exact(key.len()).is_err() {
+            return false;
+        }
+        owned.push_str(key);
+        *bytes += key.len();
+        keys.insert(owned)
+    }
+
+    fn contains_or_insert(&mut self, dirty: &[String], key: &str) -> bool {
+        if matches!(self, Self::Small) && dirty.len() >= 128 {
+            let (mut keys, mut bytes) = (HashSet::new(), 0);
+            *self = if dirty.iter().all(|k| Self::insert(&mut keys, &mut bytes, k)) { Self::Indexed { keys, bytes } } else { Self::Scan };
+        }
+        if let Self::Indexed { keys, bytes } = self {
+            if keys.contains(key) {
+                return true;
+            }
+            if !Self::insert(keys, bytes, key) {
+                *self = Self::Scan;
+            }
+            return false;
+        }
+        dirty.iter().any(|k| k == key)
+    }
+}
+
 /// The in-memory copy of the store plus the writes not yet flushed.
 #[derive(Default)]
 pub struct Mirror {
@@ -169,6 +216,7 @@ pub struct Mirror {
     /// Keys changed since the last [`Mirror::take_pending`], in first-change order. A key a
     /// prior gate holds back stays here until the gate lets it flush.
     dirty: Vec<String>,
+    dirty_index: DirtyIndex,
     /// Replacements held back until their kept prior revision is confirmed stored, by
     /// canonical path ([`PriorGate`]).
     prior_gates: BTreeMap<String, PriorGate>,
@@ -375,7 +423,16 @@ impl Mirror {
     /// A key a prior gate holds back from this flush: the replacement until both the prior
     /// bytes and their identity are confirmed stored, the identity until the bytes are.
     fn held(&self, key: &str) -> bool {
-        self.prior_gates.iter().any(|(path, gate)| key == file_key(path) || (gate.stage == PriorStage::Prior && key == prior_against_key(path)))
+        if self.prior_gates.is_empty() {
+            return false;
+        }
+        if let Some(path) = key_path(key) {
+            return self.prior_gates.contains_key(path);
+        }
+        key.strip_prefix(PRIOR_AGAINST)
+            .filter(|path| path.starts_with('/'))
+            .and_then(|path| self.prior_gates.get(path))
+            .is_some_and(|gate| gate.stage == PriorStage::Prior)
     }
 
     fn next_version(&mut self) -> u64 {
@@ -389,7 +446,7 @@ impl Mirror {
     }
 
     fn touch(&mut self, key: &str) {
-        if !self.dirty.iter().any(|k| k == key) {
+        if !self.dirty_index.contains_or_insert(&self.dirty, key) {
             self.dirty.push(key.to_string());
         }
     }
@@ -398,13 +455,31 @@ impl Mirror {
         self.entries.get(key)
     }
 
+    fn under<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = (&'a String, &'a Entry)> {
+        self.entries.range(prefix.to_string()..).take_while(move |(k, _)| k.starts_with(prefix))
+    }
+
     /// Entries under `prefix`: (key, size, modified, persisted).
     pub fn list(&self, prefix: &str) -> Vec<(String, usize, f64, bool)> {
-        self.entries
-            .range(prefix.to_string()..)
-            .take_while(|(k, _)| k.starts_with(prefix))
-            .map(|(k, e)| (k.clone(), e.data.len(), e.modified, e.persist))
-            .collect()
+        self.under(prefix).map(|(k, e)| (k.clone(), e.data.len(), e.modified, e.persist)).collect()
+    }
+
+    /// Exclude this flush's failures until retry, preserving first-change order.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn take_unfailed(&mut self, failed: &[String]) -> Vec<Pending> {
+        let mut pending = self.take_pending();
+        if failed.is_empty() {
+            return pending;
+        }
+        // Avoid building a large index for a small wave of edits.
+        let mut keys = HashSet::new();
+        if failed.len() >= 128 && pending.len() >= 128 && pending.len() >= failed.len().div_ceil(8) && keys.try_reserve(failed.len()).is_ok() {
+            keys.extend(failed.iter().map(String::as_str));
+            pending.retain(|p| !keys.contains(p.key.as_str()));
+        } else {
+            pending.retain(|p| !failed.contains(&p.key));
+        }
+        pending
     }
 
     /// The writes to flush, one per changed key with its latest state (a put, or a delete when
@@ -414,6 +489,7 @@ impl Mirror {
     pub fn take_pending(&mut self) -> Vec<Pending> {
         let (ready, held): (Vec<String>, Vec<String>) = std::mem::take(&mut self.dirty).into_iter().partition(|key| !self.held(key));
         self.dirty = held;
+        self.dirty_index = DirtyIndex::Small;
         ready
             .into_iter()
             .map(|key| match self.entries.get(&key) {
@@ -661,7 +737,12 @@ impl Store {
 
     /// The file under `path` with its [`Entry::version`].
     pub fn file_versioned(&self, path: &str) -> Option<(Arc<[u8]>, u64)> {
-        self.lock().get(&file_key(path)).map(|e| (e.data.clone(), e.version))
+        self.canonical_file_if_changed(&canonical_path(path), None)
+    }
+
+    /// Check the version and take the matching bytes under the same lock.
+    pub(crate) fn canonical_file_if_changed(&self, path: &str, sent: Option<u64>) -> Option<(Arc<[u8]>, u64)> {
+        self.lock().get(&format!("{FILES}{path}")).filter(|e| sent != Some(e.version)).map(|e| (e.data.clone(), e.version))
     }
 
     /// Use the table's write version in place of a filesystem modification time.
@@ -818,25 +899,67 @@ impl Store {
         self.lock().list(FILES).into_iter().filter_map(|(k, n, m, p)| Some((key_path(&k)?.to_string(), n, m, p))).collect()
     }
 
+    /// Direct siblings for sequence imports, including transient files. Compare
+    /// literal table paths here: a relative directory must not become absolute.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn files_in_dir(&self, dir: &str) -> Vec<String> {
+        let dir = dir.trim_end_matches('/');
+        self.lock()
+            .under(&format!("{FILES}{dir}/"))
+            .filter_map(|(key, _)| {
+                let path = key_path(key)?;
+                (path.rsplit_once('/')?.0 == dir).then(|| path.to_owned())
+            })
+            .collect()
+    }
+
+    /// Snapshot just the files needed to rebuild a Media Browser subtree. An
+    /// exact file can shadow a folder inferred from its descendants.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn browser_files(&self, path: &str) -> Vec<(String, usize, f64, bool)> {
+        if path.is_empty() {
+            return self.files();
+        }
+        let key = format!("{FILES}{path}");
+        let prefix = format!("{key}/");
+        let m = self.lock();
+        m.entries
+            .get_key_value(&key)
+            .into_iter()
+            .chain(m.under(&prefix))
+            .filter_map(|(k, e)| Some((key_path(k)?.to_owned(), e.data.len(), e.modified, e.persist)))
+            .collect()
+    }
+
     /// Stored (persisted) files by kind: `{projects, media, autoSaves}`, each `{count, bytes}`
     /// (the storage manager, `storage.info`).
     pub fn usage(&self) -> serde_json::Value {
+        let mut projects = (0u64, 0u64);
+        let mut media = (0u64, 0u64);
+        let mut autosaves = (0u64, 0u64);
+        {
+            let m = self.lock();
+            for (key, entry) in m.under(FILES) {
+                if !entry.persist {
+                    continue;
+                }
+                let Some(path) = key_path(key) else { continue };
+                let totals = match FileKind::of(path) {
+                    FileKind::Project => &mut projects,
+                    FileKind::Media => &mut media,
+                    FileKind::AutoSave => &mut autosaves,
+                };
+                totals.0 += 1;
+                totals.1 += entry.data.len() as u64;
+            }
+            // Count every kept prior, including orphans, without reading its identity.
+            for (_, entry) in m.under(&format!("{PRIOR}/")) {
+                media.0 += 1;
+                media.1 += entry.data.len() as u64;
+            }
+        }
         let mut out = serde_json::Map::new();
-        for k in [FileKind::Project, FileKind::Media, FileKind::AutoSave] {
-            let (mut count, mut bytes) = (0u64, 0u64);
-            for (path, n, _, persisted) in self.files() {
-                if persisted && FileKind::of(&path) == k {
-                    count += 1;
-                    bytes += n as u64;
-                }
-            }
-            if k == FileKind::Media {
-                // Kept prior revisions are media the storage holds too.
-                for (_, data, _) in self.priors() {
-                    count += 1;
-                    bytes += data.len() as u64;
-                }
-            }
+        for (k, (count, bytes)) in [(FileKind::Project, projects), (FileKind::Media, media), (FileKind::AutoSave, autosaves)] {
             out.insert(k.name().into(), serde_json::json!({"count": count, "bytes": bytes}));
         }
         out.into()
@@ -986,11 +1109,11 @@ impl FileOps for WebFiles {
         let dir = path_str(dir);
         let dir = dir.trim_end_matches('/');
         self.0
-            .files()
-            .into_iter()
-            .filter_map(|(p, _, m, _)| {
-                let (parent, name) = p.rsplit_once('/')?;
-                (parent == dir).then(|| (name.to_string(), std::time::UNIX_EPOCH + std::time::Duration::from_secs_f64(m.max(0.0) / 1000.0)))
+            .lock()
+            .under(&format!("{FILES}{dir}/"))
+            .filter_map(|(key, entry)| {
+                let (parent, name) = key_path(key)?.rsplit_once('/')?;
+                (parent == dir).then(|| (name.to_string(), std::time::UNIX_EPOCH + std::time::Duration::from_secs_f64(entry.modified.max(0.0) / 1000.0)))
             })
             .collect()
     }
@@ -1043,6 +1166,152 @@ impl SnapshotMeta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_batches_coalesce_in_order_across_holds_and_fallback() {
+        for oversized in [false, true] {
+            let mut m = Mirror::default();
+            let mut keys: Vec<_> = (0..256).map(|i| format!("files/{i}")).collect();
+            if oversized {
+                keys[200].push_str(&"x".repeat(DirtyIndex::MAX_BYTES));
+            }
+            for key in &keys {
+                m.put(key, Arc::from([1]), 1.0, true);
+            }
+            m.gate_prior("/1", 1, 2, PriorStage::Prior);
+            for key in keys.iter().rev() {
+                m.remove(key);
+                m.retry(key);
+            }
+            m.put(&keys[0], Arc::from([2]), 2.0, true);
+            let pending = m.take_pending();
+            assert_eq!(pending.iter().map(|p| &p.key).collect::<Vec<_>>(), keys.iter().filter(|k| *k != &keys[1]).collect::<Vec<_>>());
+            assert_eq!(pending[0].version, m.get(&keys[0]).unwrap().version);
+            assert!(pending[1..].iter().all(|p| p.data.is_none()));
+            m.retry(&keys[1]);
+            assert!(m.take_pending().is_empty());
+            m.remove("prior/1");
+            m.retry(&keys[0]);
+            assert_eq!(m.take_pending().into_iter().map(|p| p.key).collect::<Vec<_>>(), [keys[1].clone(), keys[0].clone()]);
+        }
+    }
+
+    #[test]
+    fn only_exact_replacement_and_identity_keys_are_held() {
+        let mut m = Mirror::default();
+        for stage in [PriorStage::Prior, PriorStage::Against] {
+            m.gate_prior("α/x", 3, 4, stage);
+            for key in ["files/α/x", "filesα/x", "files//α/x", "prior-against/α/x", "prior/α/x", "prior-againstα/x", "files/α/x/"] {
+                assert_eq!(m.held(key), key == "files/α/x" || (stage == PriorStage::Prior && key == "prior-against/α/x"), "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn failed_edits_wait_for_retry_and_send_the_latest_state_in_order() {
+        for n in [4, 512] {
+            let mut m = Mirror::default();
+            let failed: Vec<_> = (0..n).map(|i| format!("files/{i}")).collect();
+            for (i, key) in failed.iter().enumerate() {
+                m.put(key, Arc::from([1]), 1.0, true);
+                if i % 2 == 0 {
+                    m.remove(key);
+                }
+                m.retry(&format!("other/{i}"));
+            }
+            let ready = m.take_unfailed(&failed);
+            assert_eq!(ready.len(), n);
+            for (i, p) in ready.iter().enumerate() {
+                assert_eq!(p.key, format!("other/{i}"));
+            }
+            for key in &failed {
+                m.retry(key);
+            }
+            let retry = m.take_unfailed(&[]);
+            assert_eq!(retry.len(), n);
+            for (i, p) in retry.iter().enumerate() {
+                assert_eq!(p.key, failed[i]);
+                assert_eq!(p.data.is_some(), i % 2 != 0);
+            }
+        }
+    }
+
+    #[test]
+    fn template_and_autosave_ranges_match_direct_file_children() {
+        let s = store();
+        for (i, k) in ["files", "filesA/foo", "files/", "files/A/", "files/A/a", "files/A/子/b", "files/Aa/x", "files//A/y", "files/A//c"].iter().enumerate() {
+            s.lock().put(k, Arc::from([]), i as f64, i % 2 == 0);
+        }
+        for raw in ["/", "", "A", "/A", "/A//", r"\A\子", "//A", "/missing"] {
+            let dir = path_str(Path::new(raw));
+            let expected: Vec<_> = s
+                .files()
+                .into_iter()
+                .filter_map(|(path, _, m, _)| {
+                    let (parent, name) = path.rsplit_once('/')?;
+                    (parent == dir.trim_end_matches('/')).then(|| (name.to_owned(), std::time::UNIX_EPOCH + std::time::Duration::from_millis(m as u64)))
+                })
+                .collect();
+            assert_eq!(WebFiles(s.clone()).list(Path::new(raw)), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn sequence_siblings_match_literal_parents_in_table_order() {
+        let s = store();
+        for (i, k) in ["filesA/a", "files/", "files/A/", "files/A/b", "files/A/a", "files/A/子/c", "files/AB/z", "files//A/b", r"files/A\B/c", "files/clip"]
+            .iter()
+            .enumerate()
+        {
+            s.lock().put(k, Arc::from([]), i as f64, i % 2 == 0);
+        }
+        for dir in ["", "/", "A", "/A", "//A", "/A//", r"/A\B", "/A/子", "/missing"] {
+            let expected: Vec<_> = s.files().into_iter().map(|(p, ..)| p).filter(|p| p.rsplit_once('/').unwrap().0 == dir.trim_end_matches('/')).collect();
+            assert_eq!(s.files_in_dir(dir), expected, "{dir}");
+        }
+    }
+
+    #[test]
+    fn browser_subtrees_match_full_listings_with_collisions_and_aliases() {
+        use effectcraft_engine::media_browser::VirtualTree;
+        let s = store();
+        for k in
+            ["files", "files/A", "files/A/clip.png", "files/AB/x", "files//a/b", "files/子/x.mov", "files/子/y.unknown", "files/子//z", "files/Folders/a/b"]
+        {
+            s.lock().load(k, Arc::from([1]), 2000.0);
+        }
+        s.put_file("/子/render.gif", Arc::from([1]), false);
+        let tree = |path| {
+            let mut t = VirtualTree::default();
+            t.add_dir("/root");
+            for (p, n, m, persisted) in s.browser_files(path) {
+                if persisted && !p.starts_with("/Folders") {
+                    t.add_file(&format!("/root{p}"), &p, n as u64, Some((m / 1000.0) as u64));
+                }
+            }
+            t
+        };
+        let full = tree("");
+        for path in ["/A", "/AB", "//a", "/子", "/missing", "/Folders"] {
+            let dir = format!("/root{path}");
+            for filter in [true, false] {
+                assert_eq!(tree(path).list(&dir, filter), full.list(&dir, filter));
+            }
+        }
+    }
+
+    #[test]
+    fn usage_counts_orphan_priors_but_excludes_identities_and_malformed_keys() {
+        let s = store();
+        for key in ["files/a.ECPROJ", "files/b Auto-Save 2.ecproj", "files", "filesX/a", "prior-against/a", "prior/a"] {
+            s.lock().load(key, Arc::from([1, 2]), 0.0);
+        }
+        s.lock().put("prior/b", Arc::from([1]), 0.0, false);
+        let u = s.usage();
+        assert_eq!(u["projects"], serde_json::json!({"count": 1, "bytes": 2}));
+        assert_eq!(u["autoSaves"], u["projects"]);
+        assert_eq!(u["media"], serde_json::json!({"count": 2, "bytes": 3}));
+    }
 
     #[test]
     fn typed_save_names() {

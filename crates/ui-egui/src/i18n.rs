@@ -38,21 +38,61 @@ pub(crate) fn has_arabic_catalog() -> bool {
     ARABIC_CATALOG.get().is_some()
 }
 
+/// An optional Hindi menu catalog. Nothing registers one yet: the loader that does adds the
+/// setter (like `set_arabic_catalog`) together with its caller, so until then Hindi falls back
+/// to English everywhere.
+static HINDI_CATALOG: std::sync::OnceLock<&'static [(&'static str, &'static str, &'static str)]> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_HINDI_CATALOG: std::cell::Cell<Option<&'static [(&'static str, &'static str, &'static str)]>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a Hindi catalog has been loaded into the runtime.
+pub(crate) fn has_hindi_catalog() -> bool {
+    #[cfg(test)]
+    if TEST_HINDI_CATALOG.with(|c| c.get().is_some()) {
+        return true;
+    }
+    HINDI_CATALOG.get().is_some()
+}
+
 /// Every language with a catalog, in the order Settings ▸ General ▸ Language lists them.
-const CATALOG_CODES: [&str; 14] = ["cs", "de", "es", "fr", "pl", "pt-br", "sv", "ru", "uk", "ka", "ar", "ja", "zh-hans", "zh-hant"];
+const CATALOG_CODES: [&str; 15] = ["cs", "de", "es", "fr", "pl", "pt-br", "sv", "ru", "uk", "ka", "ar", "hi", "ja", "zh-hans", "zh-hant"];
 
 /// The active interface language: the stored preference when it names a catalog, otherwise `en`
 /// (English is the source of every label and needs no lookup).
 pub(crate) fn language(app: &EffectcraftApp) -> &'static str {
     match app.session.prefs.general.language.as_str() {
-        "system" => system_language(),
+        // The catalog and web gates apply on every read: `system_language` caches its answer on
+        // native, so that answer must not depend on which catalogs are loaded.
+        "system" => code(system_language()),
         stored => code(stored),
     }
 }
 
+/// Hindi cannot be shown on this platform (`is_web`): the web build never draws it, and native
+/// needs a loaded catalog.
+pub(crate) fn hindi_unavailable(is_web: bool) -> bool {
+    is_web || !has_hindi_catalog()
+}
+
+/// What Settings ▸ General ▸ Language's closed control (and its accessible value) says for the
+/// `stored` choice whose own label is `label`: a stored Hindi choice that cannot be shown says so
+/// instead of naming a language the interface is not in.
+pub(crate) fn language_choice_text<'a>(stored: &str, label: &'a str, is_web: bool) -> &'a str {
+    if stored == "hi" && hindi_unavailable(is_web) { HINDI_UNAVAILABLE } else { label }
+}
+
+/// The closed Language control's text for a stored Hindi choice with no catalog to show it.
+const HINDI_UNAVAILABLE: &str = "Hindi unavailable · using English";
+
 /// Resolve the interface language for `stored` preference on a specific platform (`is_web`).
 pub(crate) fn resolve_language(stored: &str, is_web: bool) -> &'static str {
     if stored == "ar" && (is_web || !has_arabic_catalog()) {
+        return "en";
+    }
+    if stored == "hi" && hindi_unavailable(is_web) {
         return "en";
     }
     if stored == "system" {
@@ -121,6 +161,12 @@ pub(crate) fn arabic(app: &EffectcraftApp) -> bool {
     language(app) == "ar"
 }
 
+/// The UI is in Hindi.
+#[cfg(test)]
+pub(crate) fn hindi(app: &EffectcraftApp) -> bool {
+    language(app) == "hi"
+}
+
 /// Whether `language` reads right-to-left.
 pub(crate) fn is_rtl_language(language: &str) -> bool {
     matches!(language, "ar" | "he")
@@ -165,9 +211,10 @@ pub fn set_system_locales(requested: Option<String>, browser: Vec<String>) {
     let _ = SYSTEM_LOCALES.set((requested, browser));
 }
 
-/// `requested` when EffectCraft has a catalog for it, else the first of `browser` it has a
-/// catalog for and `drawable` accepts (English counts), else English: someone who prefers Dutch,
-/// then Czech, gets Czech.
+/// `requested` when EffectCraft has a catalog for it that the web build shows, else the first of
+/// `browser` it has such a catalog for and `drawable` accepts (English counts), else English:
+/// someone who prefers Dutch, then Czech, gets Czech. A language [`resolve_language`] never shows
+/// on web (`hi`) is passed over even when requested.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn first_supported(requested: Option<&str>, browser: &[String], drawable: impl Fn(&str) -> bool) -> &'static str {
     let english = |t: &str| t.split(['-', '_']).next().is_some_and(|p| p.eq_ignore_ascii_case("en"));
@@ -176,21 +223,24 @@ fn first_supported(requested: Option<&str>, browser: &[String], drawable: impl F
         .into_iter()
         .chain(browser.iter().map(|t| (t.as_str(), false)))
         .map(|(t, asked)| (t, asked, supported(Some(t))))
-        .find(|(t, asked, code)| (*code != "en" && (*asked || drawable(code))) || english(t))
+        .find(|(t, asked, code)| (*code != "en" && resolve_language(code, true) == *code && (*asked || drawable(code))) || english(t))
         .map_or("en", |(_, _, code)| code)
 }
 
 /// Whether the web build can draw `language`'s interface. It installs no system fonts and its
-/// bundled faces have no CJK or Georgian glyphs, so Match System skips those browser languages
-/// rather than draw boxes; `?lang=` and a language chosen in Settings still select them.
+/// bundled faces have no CJK, Georgian, Arabic or Devanagari glyphs, so Match System skips those
+/// browser languages rather than draw boxes. `?lang=` and a language chosen in Settings still
+/// select the CJK and Georgian ones; `ar` and `hi` are never shown on web (Settings hides them and
+/// [`resolve_language`] falls back to English).
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn web_draws(language: &str) -> bool {
-    !matches!(language, "ja" | "zh-hans" | "zh-hant" | "ka" | "ar")
+    !matches!(language, "ja" | "zh-hans" | "zh-hant" | "ka" | "ar" | "hi")
 }
 
 /// The language EffectCraft shows for a BCP 47 locale (`ja-JP` → `ja`, `zh-Hans-CN` → `zh-hans`,
 /// `zh-TW` → `zh-hant`, `uk-UA` → `uk`, `es-ES` → `es`, `pt-BR` → `pt-br`, `cs-CZ` → `cs`,
-/// `ka-GE` → `ka`, `ru-RU` → `ru`, `de-AT` → `de`, `fr-CA` → `fr`, `sv-SE` → `sv`).
+/// `ka-GE` → `ka`, `ru-RU` → `ru`, `de-AT` → `de`, `fr-CA` → `fr`, `sv-SE` → `sv`,
+/// `hi-IN` → `hi`, which [`code`] then shows only where a Hindi catalog is loaded).
 fn supported(locale: Option<&str>) -> &'static str {
     let Some(locale) = locale else { return "en" };
     let mut parts = locale.split(['-', '_']);
@@ -207,6 +257,9 @@ fn supported(locale: Option<&str>) -> &'static str {
         "de" => "de",
         "fr" => "fr",
         "sv" => "sv",
+        // Whether a Hindi catalog exists is decided when the language is read ([`code`]), not here:
+        // the native lookup is cached. The web build passes over `hi` in [`first_supported`].
+        "hi" => "hi",
         // The only Portuguese catalog: Brazil's, also for Portugal rather than English.
         "pt" => "pt-br",
         "zh" => {
@@ -233,6 +286,7 @@ const REVEAL_FINDER: &[(&str, &str, &str)] = &[
     ("pt-br", "Mostrar no Explorador", "Mostrar no gerenciador de arquivos"),
     ("fr", "Afficher dans l’Explorateur", "Afficher dans le gestionnaire de fichiers"),
     ("ru", "Показать в Проводнике", "Показать в файловом менеджере"),
+    ("hi", "एक्सप्लोरर में दिखाएँ", "फ़ाइल प्रबंधक में दिखाएँ"),
 ];
 
 pub(crate) fn label<'a>(app: &EffectcraftApp, command: &str, source: &'a str) -> &'a str {
@@ -270,6 +324,13 @@ fn menu_catalog(language: &str) -> Option<&'static [(&'static str, &'static str,
             return Some(cat);
         }
         return ARABIC_CATALOG.get().copied();
+    }
+    if language == "hi" {
+        #[cfg(test)]
+        if let Some(cat) = TEST_HINDI_CATALOG.with(|c| c.get()) {
+            return Some(cat);
+        }
+        return HINDI_CATALOG.get().copied();
     }
     Some(match language {
         "ja" => JAPANESE,
@@ -372,6 +433,7 @@ pub(crate) fn entry(app: &EffectcraftApp, e: &MenuEntry, shown: String) -> Strin
         // A colon before the history's (untranslated) action name: "Отменить: Comp1".
         "ru" => Some(("Отменить:", "Нечего отменять", "Повторить:", "Нечего повторять")),
         "sv" => Some(("Ångra", "Det går inte att ångra", "Gör om", "Det går inte att göra om")),
+        "hi" => Some(("पूर्ववत करें", "पूर्ववत नहीं किया जा सकता", "पुनः करें", "पुनः नहीं किया जा सकता")),
         _ => None,
     };
     match e.command.as_str() {
@@ -8984,7 +9046,7 @@ mod tests {
             keys(&parse(TREE, mac).unwrap(), &mut actual);
         }
         for code in CATALOG_CODES {
-            if code == "ar" && menu_catalog(code).is_none() {
+            if (code == "ar" || code == "hi") && menu_catalog(code).is_none() {
                 continue;
             }
             let catalog = menu_catalog(code).unwrap_or_else(|| panic!("{code}: missing shipped menu catalog"));
@@ -9035,6 +9097,9 @@ mod tests {
     fn the_reveal_command_names_the_file_manager_in_every_catalog() {
         let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
         for (code, explorer, manager) in REVEAL_FINDER {
+            if *code == "hi" && !has_hindi_catalog() {
+                continue;
+            }
             app.session.execute("prefs.set", json!({"key":"general.language", "value": code})).unwrap();
             assert_eq!(label(&app, "file.revealInFinder", "Reveal in Explorer"), *explorer, "{code}");
             assert_eq!(label(&app, "layer.revealInFinder", "Reveal in File Manager"), *manager, "{code}");
@@ -9118,6 +9183,9 @@ mod tests {
             (Some("sv-SE"), "sv"),
             (Some("sv-FI"), "sv"),
             (Some("sv_SE.UTF-8"), "sv"),
+            (Some("hi"), "hi"),
+            (Some("hi-IN"), "hi"),
+            (Some("hi_IN.UTF-8"), "hi"),
             (Some("en-US"), "en"),
             (Some("jv-ID"), "en"),
             (Some("nl-NL"), "en"),
@@ -9256,7 +9324,7 @@ mod tests {
         let new_comp = menu_entry("comp.new", "New Composition...");
         let closed_path = menu_entry("path.toggleClosed", "Closed");
         for code in CATALOG_CODES {
-            if code == "ar" && menu_catalog(code).is_none() {
+            if (code == "ar" || code == "hi") && menu_catalog(code).is_none() {
                 continue;
             }
             assert!(menu_catalog(code).is_some(), "{code}: missing shipped menu catalog");
@@ -9331,5 +9399,105 @@ mod tests {
 
         set_current("en");
         assert!(!is_rtl());
+    }
+
+    #[test]
+    fn web_hindi_preference_falls_back_to_english() {
+        assert_eq!(resolve_language("hi", true), "en");
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.session.execute("prefs.set", json!({"key": "general.language", "value": "hi"})).unwrap();
+        // On web, stored "hi" preference must fall back to "en".
+        assert_eq!(resolve_language(&app.session.prefs.general.language, true), "en");
+    }
+
+    /// The closed Language control keeps a stored `hi` choice but says so when the interface is
+    /// in English instead: on the web, and on native without a catalog.
+    #[test]
+    fn stored_hindi_choice_says_when_it_is_unavailable() {
+        let unavailable = "Hindi unavailable · using English";
+        assert_eq!(language_choice_text("hi", "हिन्दी", false), unavailable, "native, no catalog");
+        assert_eq!(language_choice_text("hi", "हिन्दी", true), unavailable, "web");
+        assert_eq!(language_choice_text("de", "Deutsch", false), "Deutsch", "other languages keep their label");
+        assert_eq!(language_choice_text("system", "Match System", true), "Match System");
+
+        static HI_TEST_CATALOG: &[(&str, &str, &str)] = &[("file.new", "New", "नया")];
+        struct Reset(Option<&'static [(&'static str, &'static str, &'static str)]>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_HINDI_CATALOG.with(|c| c.set(self.0));
+            }
+        }
+        let prev = TEST_HINDI_CATALOG.with(|c| c.replace(Some(HI_TEST_CATALOG)));
+        let _reset = Reset(prev);
+        assert_eq!(language_choice_text("hi", "हिन्दी", false), "हिन्दी", "native with a catalog");
+        assert_eq!(language_choice_text("hi", "हिन्दी", true), unavailable, "web with a catalog");
+    }
+
+    /// Match System on a Hindi locale: `supported` names `hi` whatever is loaded, and the catalog
+    /// and web gates apply when the language is read, so a cached answer cannot skip them. The web
+    /// build passes over a Hindi `?lang=` to the browser's languages.
+    #[test]
+    fn match_system_hindi_is_gated_when_read() {
+        let czech = ["cs".to_string()];
+        assert_eq!(first_supported(Some("hi"), &czech, web_draws), "cs", "?lang=hi falls through");
+        assert_eq!(first_supported(Some("hi-IN"), &[], web_draws), "en", "nothing to fall through to");
+        assert_eq!(supported(Some("hi-IN")), "hi");
+        assert_eq!(code(supported(Some("hi-IN"))), "en", "no Hindi catalog");
+        assert_eq!(resolve_language(supported(Some("hi-IN")), true), "en", "web");
+
+        static HI_TEST_CATALOG: &[(&str, &str, &str)] = &[("file.new", "New", "नया")];
+        struct Reset(Option<&'static [(&'static str, &'static str, &'static str)]>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_HINDI_CATALOG.with(|c| c.set(self.0));
+            }
+        }
+        let prev = TEST_HINDI_CATALOG.with(|c| c.replace(Some(HI_TEST_CATALOG)));
+        let _reset = Reset(prev);
+        assert_eq!(resolve_language(supported(Some("hi-IN")), false), "hi", "native with a catalog");
+        assert_eq!(resolve_language(supported(Some("hi-IN")), true), "en", "web with a catalog");
+        assert_eq!(first_supported(Some("hi"), &czech, web_draws), "cs", "?lang=hi with a catalog");
+    }
+
+    #[test]
+    fn native_hindi_availability_is_gated_on_catalog_and_verifies_real_translations() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        assert!(!hindi(&app));
+        assert!(!is_rtl_language("hi"));
+
+        // When the catalog is not loaded, native resolution falls back to "en".
+        assert_eq!(resolve_language("hi", false), "en");
+
+        // Now load a Hindi catalog on native (scoped to this test thread so parallel tests remain isolated).
+        static HI_TEST_CATALOG: &[(&str, &str, &str)] = &[("comp.new", "New Composition...", "नया कम्पोज़िशन..."), ("file.new", "New", "नया")];
+        struct Reset(Option<&'static [(&'static str, &'static str, &'static str)]>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_HINDI_CATALOG.with(|c| c.set(self.0));
+            }
+        }
+        let prev = TEST_HINDI_CATALOG.with(|c| c.replace(Some(HI_TEST_CATALOG)));
+        let _reset = Reset(prev);
+        assert!(has_hindi_catalog());
+        assert_eq!(resolve_language("hi", false), "hi");
+
+        // With catalog loaded on native, selecting Hindi activates "hi", LTR, and real translations.
+        set_current("hi");
+        app.session.execute("prefs.set", json!({"key": "general.language", "value": "hi"})).unwrap();
+        assert!(hindi(&app));
+        assert!(!is_rtl());
+        assert_eq!(language(&app), "hi");
+        assert_eq!(label(&app, "comp.new", "New Composition..."), "नया कम्पोज़िशन...");
+        // The rows that bypass the catalog: the platform's file-manager names, and the history.
+        assert_eq!(label(&app, "file.revealInFinder", "Reveal in Explorer"), "एक्सप्लोरर में दिखाएँ");
+        assert_eq!(label(&app, "layer.revealInFinder", "Reveal in File Manager"), "फ़ाइल प्रबंधक में दिखाएँ");
+        let entry_of = |app: &EffectcraftApp, command: &str| {
+            let (_, e) = effectcraft_engine::menus::entries().into_iter().find(|(_, e)| e.command == command).unwrap();
+            entry(app, e, e.label.clone())
+        };
+        assert_eq!(entry_of(&app, "edit.undo"), "पूर्ववत नहीं किया जा सकता");
+        assert_eq!(entry_of(&app, "edit.redo"), "पुनः नहीं किया जा सकता");
+
+        set_current("en");
     }
 }
