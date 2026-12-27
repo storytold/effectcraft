@@ -3,10 +3,16 @@
 
 use std::sync::Arc;
 
-use effectcraft_project::Project;
+use effectcraft_keyframe::ShapePath;
+use effectcraft_project::{LayerId, Project};
+use effectcraft_raster::Image;
+use effectcraft_track::{PointResult, Status};
 use serde_json::{Value, json};
 
 use crate::history::{Branch, History};
+use crate::mask_track::{MaskInfo, MaskTrackJob};
+use crate::tests::track::{H, W, frame_time, setup};
+use crate::tracking::{Direction, FrameResult, TrackInfo, TrackJob, lock};
 use crate::{EngineError, Session};
 
 fn names(s: &Session) -> Vec<String> {
@@ -206,6 +212,66 @@ fn roto_propagate_preserves_branches_at_current_fork() {
     solid(&mut s, "Next"); // Prunes unreachable branches.
     s.execute("edit.history.goto", json!({"id": alternate})).unwrap();
     assert_eq!(names(&s), ["Alternate", "S"]);
+}
+
+/// A frame that a running analysis writes while the current state is a fork keeps both undone lines.
+/// `start` puts a running job into the session; `add_frame` stands in for its worker.
+fn check_tracked_frame_at_fork<J>(start: impl FnOnce(&mut Session, LayerId) -> J, add_frame: impl FnOnce(J), poll: fn(&mut Session) -> bool) {
+    let (mut s, clip, _) = setup(|_| Image::new(W, H));
+    let job = start(&mut s, clip);
+    solid(&mut s, "Alternate");
+    let alternate = current_id(&mut s);
+    assert!(s.undo());
+    solid(&mut s, "Other");
+    assert!(s.undo());
+    let before = ids(&mut s);
+    let untracked = s.project.to_json();
+
+    add_frame(job);
+    assert!(poll(&mut s));
+    assert_ne!(s.project.to_json(), untracked, "the frame was written");
+    assert_eq!(ids(&mut s), before);
+    solid(&mut s, "Next"); // Prunes unreachable branches.
+    s.execute("edit.history.goto", json!({"id": alternate})).unwrap();
+    assert!(names(&s).contains(&"Alternate".to_string()));
+}
+
+#[test]
+fn a_tracked_frame_preserves_branches_at_current_fork() {
+    check_tracked_frame_at_fork(
+        |s, clip| {
+            s.execute("track.motion", json!({})).unwrap();
+            let (tracker, point) = {
+                let (g, _) = s.active_comp().unwrap().layer(clip).unwrap().trackers().next().unwrap();
+                (g.uid, g.track_points().next().unwrap().uid)
+            };
+            let job = TrackJob::new(s.active_comp_id().unwrap(), clip, TrackInfo { tracker, direction: Direction::Forward });
+            let shared = job.shared.clone();
+            s.track_job = Some(job);
+            (shared, point)
+        },
+        |(shared, point)| {
+            let result = PointResult { center: [5.0, 5.0], confidence: 100.0, rotation: 0.0, scale: 1.0, status: Status::Tracked };
+            lock(&shared.out).push(FrameResult { comp_time: frame_time(1), layer_time: frame_time(1), points: vec![(point, result, [5.0, 5.0])] });
+        },
+        Session::poll_track,
+    );
+}
+
+#[test]
+fn a_tracked_mask_preserves_branches_at_current_fork() {
+    check_tracked_frame_at_fork(
+        |s, clip| {
+            let made = s.execute("mask.new", json!({"layer": clip.0, "vertices": [[10, 10], [200, 10], [200, 150]], "closed": true})).unwrap();
+            let info = MaskInfo { mask: made["mask"].as_u64().unwrap(), direction: Direction::Forward };
+            let job = MaskTrackJob::new(s.active_comp_id().unwrap(), clip, info);
+            let shared = job.shared.clone();
+            s.mask_job = Some(job);
+            shared
+        },
+        |shared| lock(&shared.out).push((frame_time(1), frame_time(1), ShapePath::ellipse([50.0, 40.0], 40.0, 20.0), None)),
+        Session::poll_mask_track,
+    );
 }
 
 #[test]
