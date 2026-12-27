@@ -43,7 +43,7 @@ thread_local! {
 }
 
 /// Run `f` with no sampled buffers from before, and forget those it makes: for a project that may
-/// be taken back, whose address the one that is put in its place can get.
+/// be taken back in place, which keeps its identity and so its cache keys.
 pub fn apart<T>(f: impl FnOnce() -> T) -> T {
     let kept = CACHE.take();
     let out = f();

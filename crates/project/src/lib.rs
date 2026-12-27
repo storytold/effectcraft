@@ -88,8 +88,8 @@ pub struct Project {
 
 /// The identity of one [`Project`] value, for caches that outlive a render: no two values made in
 /// this process have the same number, whereas the address of a dropped project is given out again.
-/// A new, loaded or cloned project takes a number of its own. It is no part of the content: it
-/// always compares equal, prints the same and is not saved.
+/// A new, loaded or cloned project takes a number of its own; a value changed in place keeps it. It
+/// is no part of the content: it always compares equal, prints the same and is not saved.
 pub struct ProjectIdentity(u64);
 
 impl ProjectIdentity {

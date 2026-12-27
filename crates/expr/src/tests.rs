@@ -2076,6 +2076,117 @@ fn sample_image_reads_a_changed_copy_of_the_project_by_itself() {
     assert!(before > 0.9 && after < 0.5, "the copy's own mask opacity is read: {before} then {after}");
 }
 
+/// Two instances of one template side by side in the returned outer comp (32×16). Inside, the
+/// hidden layer "Source" is red or green by the slider on "Control", which the instances override
+/// with 20 and 80, and "Reader" shows what `sampleImage` reads of "Source".
+fn sampled_template() -> (Project, ItemId) {
+    use effectcraft_project::essential::{self, EgControl, EgKind, EssentialGraphics};
+
+    let mut p = Project::default();
+    let mut inner = Comp::new(16, 16, FrameRate::FPS_30, secs(1.0));
+
+    let mut control = solid(&mut p, &inner, "Control", [1.0; 3], 16, 16);
+    control.switches.video = false;
+    let spec = effectcraft_effects::find("ec.control.slider").unwrap();
+    let slider = group_push(&mut p, |ids| effectcraft_effects::instantiate(spec, ids, "Slider Control", [16.0, 16.0]));
+    let (control_layer, slider_prop) = (control.id, slider.prop("slider").unwrap().uid);
+    control.props.sub_mut("effects").unwrap().children.push(slider.into());
+
+    let fill = effectcraft_effects::find("ec.generate.fill").unwrap();
+    let filled = |p: &mut Project, comp: &Comp, name: &str, expression: &str| {
+        let mut layer = solid(p, comp, name, [0.0, 0.0, 1.0], 16, 16);
+        let mut effect = group_push(p, |ids| effectcraft_effects::instantiate(fill, ids, fill.name, [16.0, 16.0]));
+        effect.prop_mut("color").unwrap().expr = Some(Expression { text: expression.into(), enabled: true });
+        layer.props.sub_mut("effects").unwrap().children.push(effect.into());
+        layer
+    };
+    let mut source = filled(&mut p, &inner, "Source", "thisComp.layer(\"Control\").effect(\"Slider Control\")(\"Slider\") > 50 ? [0, 1, 0, 1] : [1, 0, 0, 1]");
+    source.switches.video = false;
+    let reader = filled(&mut p, &inner, "Reader", "thisComp.layer(\"Source\").sampleImage([8, 8])");
+    inner.layers = vec![reader, source, control].into();
+    inner.essential = Some(EssentialGraphics {
+        controls: vec![EgControl {
+            id: 1,
+            name: "Slider".into(),
+            kind: EgKind::Property { layer: control_layer, prop: slider_prop, links: vec![] },
+            as_type: None,
+        }],
+        ..Default::default()
+    });
+    let inner_id = p.add_item("Template", Label::Sandstone, None, ItemKind::Comp(inner.into()));
+
+    let mut outer = Comp::new(32, 16, FrameRate::FPS_30, secs(1.0));
+    let instances: Vec<Layer> = [(20.0, 8.0), (80.0, 24.0)]
+        .into_iter()
+        .map(|(value, x)| {
+            let mut instance = build::layer(&mut p, &outer, "Template", LayerSource::Comp { item: inner_id }, (16, 16), None);
+            instance.props.prop_mut(POS).unwrap().value = Value::Vec3([x, 8.0, 0.0]);
+            let group = group_push(&mut p, |ids| {
+                let control = ids.prop(&essential::match_id(1), "Slider", Value::Scalar(value));
+                let mut group = ids.group(essential::GROUP, "Essential Properties");
+                group.kind = GroupKind::Essential { overridden: vec![control.uid] };
+                group.children.push(control.into());
+                group
+            });
+            instance.props.children.push(group.into());
+            instance
+        })
+        .collect();
+    outer.layers = instances.into();
+    let outer_id = p.add_item("Outer", Label::Sandstone, None, ItemKind::Comp(outer.into()));
+    (p, outer_id)
+}
+
+/// The instances render temporary copies of the project, one after the other: what was sampled in
+/// the first copy must not answer the second, which differs outside the sampled layer.
+#[test]
+fn sample_image_keeps_template_instances_apart() {
+    let (p, outer) = sampled_template();
+    let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    r.expr = Some(&Expressions);
+    let frame = r.comp_frame_cpu(outer, Tick::ZERO);
+    let (first, second) = (frame.get(8, 8), frame.get(24, 8));
+    assert!(first[0] > 0.9 && first[1] < 0.1, "the first instance is red: {first:?}");
+    assert!(second[0] < 0.1 && second[1] > 0.9, "the second instance is green: {second:?}");
+}
+
+/// The other side of telling project values apart: the same value is rendered once, however often
+/// it is sampled.
+#[test]
+fn sample_image_renders_an_unchanged_project_once() {
+    use effectcraft_render::reads::ReadLog;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    /// A grey picture of any footage, counting the reads.
+    struct Counted(AtomicUsize);
+    impl effectcraft_render::FootageSource for Counted {
+        fn frame(&self, _: ItemId, f: &effectcraft_project::Footage, _: Tick) -> Option<std::sync::Arc<effectcraft_render::Image>> {
+            self.0.fetch_add(1, Relaxed);
+            let mut img = effectcraft_render::Image::new(f.width, f.height);
+            img.data.fill([0.5, 0.5, 0.5, 1.0]);
+            Some(std::sync::Arc::new(img))
+        }
+        fn recording(&self, _: &ReadLog, f: &mut dyn FnMut()) {
+            f();
+        }
+    }
+    let mut p = Project::default();
+    let comp = Comp::new(20, 20, FrameRate::FPS_30, secs(1.0));
+    let footage =
+        effectcraft_project::Footage { path: "/clip.png".into(), width: 8, height: 8, has_video: true, frame_rate: FrameRate::FPS_30, ..Default::default() };
+    let item = p.add_item("Clip", Label::Aqua, None, ItemKind::Footage(footage));
+    let layer = build::layer(&mut p, &comp, "Clip", LayerSource::Footage { item }, (8, 8), None);
+    let cid = p.add_item("C", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+    let source = Counted(AtomicUsize::new(0));
+    let ctx = EvalCtx { footage: Some(&source), ..EvalCtx::new(&p, cid, p.comp(cid).unwrap(), Tick::ZERO) };
+    let read = || {
+        crate::sample::sample_image(ctx, cid, &layer, [4.0, 4.0], [0.5, 0.5], false, 0.0).unwrap();
+        source.0.load(Relaxed)
+    };
+    let first = read();
+    assert!(first > 0, "the clip was read");
+    assert_eq!(read(), first, "the second sample comes from the cache");
+}
+
 /// Looking for a cycle in a project that may be taken back leaves no sampled pixels behind, though
 /// they depend on more than the sampled layer (here on how many layers there are).
 #[test]
