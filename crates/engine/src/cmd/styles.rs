@@ -102,7 +102,9 @@ fn clear_other_clipboards(s: &mut Session) {
 fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "layer.style.copy";
     let rows = styles_p(s, p, CMD)?;
-    let comp = s.active_comp().ok_or(EngineError::NoComp)?;
+    // Named styles resolve through `layer_p`, which honours `comp`; the selection path uses the active comp.
+    let cid = if p.get("style").is_some() || p.get("styles").is_some() { layer_p(s, p, CMD)?.0 } else { s.active_comp_id().ok_or(EngineError::NoComp)? };
+    let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let mut groups = Vec::new();
     for (lid, uid) in rows {
         let layer = comp.layer(lid).ok_or(EngineError::NoComp)?;
@@ -118,6 +120,7 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     clear_other_clipboards(s);
     let n = groups.len();
     s.state.style_clipboard = groups;
+    s.copies = s.copies.wrapping_add(1);
     Ok(json!({"styles": n}))
 }
 
@@ -247,8 +250,13 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(CMD, "select an unlocked layer that can have layer styles"));
         }
         proj.next_id = next;
-        st.selected_layers = targets.clone();
-        st.selected_props = sel.clone();
+        // Selection belongs to the active composition. Writing another comp's ids here would
+        // make the next Clear / Cut / Copy act on nothing in the open Timeline.
+        if st.active_comp == Some(cid) {
+            st.selected_layers = targets.clone();
+            st.selected_props = sel.clone();
+            st.selected_keys.retain(|k| !targets.contains(&k.layer));
+        }
         Ok(sel)
     })?;
     Ok(json!({"styles": pasted.iter().map(|(_, u)| *u).collect::<Vec<_>>()}))

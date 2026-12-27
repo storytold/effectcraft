@@ -110,8 +110,11 @@ fn cut_of_a_style_row_removes_the_style_and_replaces_the_system_clipboard() {
     assert!(layer(&h, id).is_some(), "the layer stays");
     assert!(group(&h, id, "layerStyles/dropShadow").is_none(), "the Drop Shadow is gone");
     assert!(group(&h, id, "layerStyles/stroke").is_some(), "the Stroke stays");
-    let copied = h.output().platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(_)));
-    assert!(copied, "the system clipboard is replaced");
+    let copied = h.output().platform_output.commands.iter().find_map(|c| match c {
+        egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+        _ => None,
+    });
+    assert!(copied.is_some_and(|t| t.contains("layer style")), "system clipboard names the copied style: {copied:?}");
 }
 
 /// A Cut that copies and then refuses still replaces the system clipboard, so that SVG left there

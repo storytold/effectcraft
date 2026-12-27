@@ -548,3 +548,78 @@ fn paste_whole_group_replaces_the_targets_styles() {
     assert_eq!(styles_of(&s, b), vec![("dropShadow".into(), true)]);
     assert_eq!(distance(&s, b), 11.0);
 }
+
+#[test]
+fn copy_named_style_from_another_comp() {
+    let (mut s, a, b) = session();
+    let home = s.active_comp_id().unwrap().0;
+    s.execute("layer.style.dropShadow", json!({"layers": [a]})).unwrap();
+    s.execute("prop.set", json!({"layer": a, "path": "layerStyles/dropShadow/distance", "value": 13})).unwrap();
+    let src = s.execute("comp.new", json!({"name": "Src", "width": 200, "height": 100, "frameRate": 30, "duration": 2})).unwrap()["comp"].as_u64().unwrap();
+    s.execute("comp.open", json!({"comp": src})).unwrap();
+    let c = s.execute("layer.newSolid", json!({"color": "#ffffff", "width": 40, "height": 40})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.style.dropShadow", json!({"layers": [c]})).unwrap();
+    s.execute("prop.set", json!({"layer": c, "path": "layerStyles/dropShadow/distance", "value": 28})).unwrap();
+    s.execute("comp.open", json!({"comp": home})).unwrap();
+    s.execute("layer.style.copy", json!({"comp": src, "layer": c, "style": "dropShadow"})).unwrap();
+    assert_eq!(s.state.style_clipboard.len(), 1);
+    assert_eq!(s.state.style_clipboard[0].match_id, "dropShadow");
+    s.execute("layer.select", json!({"layers": [b]})).unwrap();
+    s.execute("edit.paste", json!({})).unwrap();
+    assert_eq!(distance(&s, b), 28.0);
+}
+
+#[test]
+fn paste_clears_stale_keys_so_clear_removes_the_pasted_style() {
+    let (mut s, a, b) = session();
+    s.execute("layer.style.dropShadow", json!({"layers": [a]})).unwrap();
+    s.execute("layer.style.dropShadow", json!({"layers": [b]})).unwrap();
+    let uid = layer_of(&s, b).props.prop("layerStyles/dropShadow/distance").unwrap().uid;
+    s.execute("prop.addKey", json!({"layer": b, "prop": uid, "time": 0.0, "value": 8})).unwrap();
+    s.execute("prop.select", json!({"layer": b, "prop": uid, "selectKeys": true})).unwrap();
+    assert!(!s.state.selected_keys.is_empty());
+    let shadow = group_uid(&s, a, "layerStyles/dropShadow");
+    select_row(&mut s, a, shadow);
+    s.execute("edit.copy", json!({})).unwrap();
+    s.execute("layer.select", json!({"layers": [b]})).unwrap();
+    s.execute("prop.select", json!({"layer": b, "prop": uid, "selectKeys": true})).unwrap();
+    assert!(!s.state.selected_keys.is_empty());
+    s.execute("edit.paste", json!({})).unwrap();
+    assert!(s.state.selected_keys.is_empty(), "paste replaces the style, so old keys must not stay selected");
+    s.execute("edit.clear", json!({})).unwrap();
+    assert!(layer_of(&s, b).props.group("layerStyles/dropShadow").is_none(), "the first Clear removes the pasted style");
+}
+
+#[test]
+fn paste_into_another_comp_leaves_the_active_selection() {
+    let (mut s, a, b) = session();
+    let home = s.active_comp_id().unwrap().0;
+    s.execute("layer.style.dropShadow", json!({"layers": [a]})).unwrap();
+    s.execute("prop.set", json!({"layer": a, "path": "layerStyles/dropShadow/distance", "value": 17})).unwrap();
+    let shadow = group_uid(&s, a, "layerStyles/dropShadow");
+    select_row(&mut s, a, shadow);
+    s.execute("edit.copy", json!({})).unwrap();
+    let dest = s.execute("comp.new", json!({"name": "Dest", "width": 200, "height": 100, "frameRate": 30, "duration": 2})).unwrap()["comp"].as_u64().unwrap();
+    s.execute("comp.open", json!({"comp": dest})).unwrap();
+    let c = s.execute("layer.newSolid", json!({"color": "#000000", "width": 40, "height": 40})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("comp.open", json!({"comp": home})).unwrap();
+    s.execute("layer.select", json!({"layers": [b]})).unwrap();
+    let before_layers = s.state.selected_layers.clone();
+    let before_props = s.state.selected_props.clone();
+    s.execute("layer.style.paste", json!({"comp": dest, "layers": [c]})).unwrap();
+    assert_eq!(s.state.selected_layers, before_layers);
+    assert_eq!(s.state.selected_props, before_props);
+    s.execute("comp.open", json!({"comp": dest})).unwrap();
+    assert_eq!(distance(&s, c), 17.0);
+}
+
+#[test]
+fn style_copy_advances_the_copies_counter() {
+    let (mut s, a, _) = session();
+    s.execute("layer.style.dropShadow", json!({"layers": [a]})).unwrap();
+    let shadow = group_uid(&s, a, "layerStyles/dropShadow");
+    select_row(&mut s, a, shadow);
+    let before = s.copies;
+    s.execute("layer.style.copy", json!({})).unwrap();
+    assert_ne!(s.copies, before);
+}

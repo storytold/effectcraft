@@ -2,8 +2,16 @@ use super::{EffectcraftApp, PanelKind, Resolution, Value, json};
 
 /// Run an engine command and perform the frontend events it emitted right away.
 /// Commands that fill the internal clipboard.
-const COPY_COMMANDS: &[&str] =
-    &["edit.copy", "edit.cut", "edit.copyWithPropertyLinks", "edit.copyWithRelativePropertyLinks", "edit.copyExpressionOnly", "keys.copy", "effect.copy"];
+const COPY_COMMANDS: &[&str] = &[
+    "edit.copy",
+    "edit.cut",
+    "edit.copyWithPropertyLinks",
+    "edit.copyWithRelativePropertyLinks",
+    "edit.copyExpressionOnly",
+    "keys.copy",
+    "effect.copy",
+    "layer.style.copy",
+];
 
 /// Text for the system clipboard: copied keyframes and values as After Effects keyframe text,
 /// for other applications (#1908), else a line naming what EffectCraft copied. The system
@@ -19,6 +27,8 @@ pub(super) fn clipboard_text(s: &effectcraft_engine::Session) -> String {
         n(st.key_clipboard.iter().map(|c| c.keys.len()).sum(), "keyframe", "keyframes")
     } else if !st.effect_clipboard.is_empty() {
         n(st.effect_clipboard.len(), "effect", "effects")
+    } else if !st.style_clipboard.is_empty() {
+        n(st.style_clipboard.len(), "layer style", "layer styles")
     } else if !st.contents_clipboard.is_empty() {
         n(st.contents_clipboard.len(), "shape item", "shape items")
     } else if !st.mask_clipboard.is_empty() {
