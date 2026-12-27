@@ -284,6 +284,17 @@ impl Session {
         }
     }
 
+    /// Write Snapping alone into the saved settings: a control client can turn it on or off while
+    /// the Settings dialog holds edits in `prefs` that are not confirmed yet.
+    pub(crate) fn save_snapping(&self) {
+        let Some(c) = &self.config else { return };
+        let mut saved = c.read(PREFS_FILE).map_or_else(Prefs::default, |t| Prefs::from_json(&t));
+        saved.snapping = self.prefs.snapping;
+        if let Err(e) = c.write(PREFS_FILE, &saved.to_json()) {
+            log::warn!("saving settings: {e}");
+        }
+    }
+
     /// Shortcut presets changed: rebuild the table and save them.
     pub fn shortcuts_changed(&mut self) {
         self.shortcut_table = std::sync::OnceLock::new();

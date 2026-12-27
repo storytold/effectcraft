@@ -396,6 +396,39 @@ fn settings_buttons_stay_in_view_at_200_percent() {
     }
 }
 
+/// Snapping can change while Settings is open (a control client): it is saved without the dialog's
+/// unconfirmed edits, and Cancel, with the button or Escape, drops those edits only.
+#[test]
+fn snapping_changed_while_settings_is_open_saves_no_unconfirmed_edit() {
+    use effectcraft_engine::config::{ConfigStore, MemoryConfig};
+    use effectcraft_engine::prefs::{PREFS_FILE, Prefs};
+    for escape in [false, true] {
+        let store = std::sync::Arc::new(MemoryConfig::default());
+        let mut h = harness();
+        h.state_mut().session.config = Some(store.clone());
+        h.state_mut().session.prefs.disk.disk_cache_enabled = false;
+        // (nothing is saved yet, as on a first start)
+        let saved = || {
+            let p = Prefs::from_json(&store.read(PREFS_FILE).unwrap());
+            (p.snapping, p.appearance.ui_scale)
+        };
+        open_settings(&mut h);
+        type_scale(&mut h, "150");
+        h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
+        assert_eq!(scale(&h).0, 150, "the edit stays live");
+        assert_eq!(saved(), (true, 100), "Snapping alone is saved");
+        if escape {
+            key(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
+        } else {
+            click(&mut h, "settings.cancel");
+        }
+        h.run_steps(2);
+        assert_eq!(h.state().dialog, None, "escape {escape}: Settings closed");
+        assert_eq!((h.state().session.state.snapping, scale(&h).0), (true, 100), "escape {escape}: only the edit is dropped");
+        assert_eq!(saved(), (true, 100), "escape {escape}");
+    }
+}
+
 /// Drag the automation element `id` horizontally by `dx` points.
 fn drag_x(h: &mut Harness<'_, EffectcraftApp>, id: &str, dx: f32) {
     let e = h.state().auto.find(id).unwrap_or_else(|| panic!("no {id}")).clone();
