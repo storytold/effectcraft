@@ -461,6 +461,38 @@ fn essential_graphics_angle_scrubs_the_rotation() {
     assert!(rotation(&h) > 10.0, "dragging right raises the angle: {}", rotation(&h));
 }
 
+/// An Essential Graphics row's reorder arrows and remove cross are frameless glyphs that take no
+/// more room than the glyph, so a narrow panel still shows the row's value fields and trailing
+/// buttons; the arrows still reorder the rows.
+#[test]
+fn essential_graphics_row_glyph_buttons_stay_compact_and_reorder() {
+    let mut h = harness();
+    let layer = h.state().session.active_comp().unwrap().layers[0].id.0;
+    let add = |h: &mut Harness<'_, EffectcraftApp>, path: &str| {
+        let out = h.state_mut().session.execute("essential.addProperty", json!({"layer": layer, "path": path})).unwrap();
+        out["controls"][0].as_u64().unwrap()
+    };
+    let scale = add(&mut h, "transform/scale");
+    let rotation = add(&mut h, "transform/rotation");
+    open(&mut h, "essentialGraphics");
+    // [x, y, width, height]
+    let rect = |h: &Harness<'_, EffectcraftApp>, id: &str| h.state().auto.find(id).unwrap_or_else(|| panic!("{id} is drawn")).rect;
+    let row_height = rect(&h, &format!("essential.control.{rotation}.value"))[3];
+    for part in ["up", "down", "remove"] {
+        let r = rect(&h, &format!("essential.control.{rotation}.{part}"));
+        assert!(r[2] > 0.0 && r[2] < row_height, "{part} is a glyph, not a padded button: {r:?} vs row {row_height}");
+    }
+    let up = rect(&h, &format!("essential.control.{rotation}.up"));
+    let name = rect(&h, &format!("essential.control.{rotation}.name"));
+    assert!(name[0] - up[0] < 2.5 * row_height, "the name follows the arrows closely: up {up:?}, name {name:?}");
+    let ids = |h: &Harness<'_, EffectcraftApp>| -> Vec<u64> {
+        h.state().session.active_comp().unwrap().essential.as_ref().unwrap().controls.iter().map(|c| c.id).collect()
+    };
+    assert_eq!(ids(&h), vec![scale, rotation]);
+    click(&mut h, &format!("essential.control.{rotation}.up"));
+    assert_eq!(ids(&h), vec![rotation, scale], "the up arrow moves the row up");
+}
+
 /// #956: the Properties panel's Scale chain link shares the Timeline's Constrain Proportions
 /// state: unlinking in Properties unlinks the Timeline row too, and X/Y scale together only
 /// while linked.

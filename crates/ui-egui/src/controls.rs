@@ -305,6 +305,15 @@ impl Widget for Action {
             || self.swatch.is_some()
             || (!ui.layout().is_horizontal() && (in_menu || (ui.layout().horizontal_justify() && ui.layout().horizontal_align() == egui::Align::LEFT)))
             || self.key.is_some();
+        // A small frameless glyph in a row (a reorder arrow, a remove cross, a
+        // tree disclosure) takes no more room than its glyph, at the size the
+        // row asks for, as egui's frameless button did. Craft's face pads and
+        // sizes its label for a control, which pushes a narrow inspector row's
+        // trailing buttons out of the panel.
+        let glyph = self.small && !self.frame && !in_menu && !menu && self.selected.is_none() && self.fill.is_none();
+        if glyph {
+            pad = Vec2::ZERO;
+        }
         // Menus reduce egui's padding to almost zero. Their inline controls
         // still need room for Craft's button face on both sides of the text.
         if in_menu && !menu {
@@ -315,7 +324,13 @@ impl Widget for Action {
             ui,
             Some(if self.wrap { TextWrapMode::Wrap } else { TextWrapMode::Extend }),
             available,
-            if self.small { TextStyle::Small } else { TextStyle::Button },
+            if glyph {
+                TextStyle::Body
+            } else if self.small {
+                TextStyle::Small
+            } else {
+                TextStyle::Button
+            },
         );
         let mut size = text.size() + 2. * pad;
         if !self.small {
@@ -347,6 +362,28 @@ impl Widget for Action {
             size.x = size.x.min(ui.available_width());
         }
         let (id, rect) = ui.allocate_space(size.max(self.minimum));
+        if glyph {
+            // Craft keeps the activation, focus and the accessible name; the face
+            // paints the glyph's own galley in the state's ink, so hover, press
+            // and disabled read as they did.
+            let mut response = Button::new(label)
+                .painted(String::new())
+                .tight()
+                .variant(craft_theme::Variant::GHOST)
+                .size(craft_theme::ControlSize::Sm)
+                .id(id)
+                .show_at(ui, rect)
+                .response;
+            if response.enabled() && !response.clicked() && ui.ctx().read_response(response.id).is_some_and(|r| r.clicked()) {
+                response.flags.insert(egui::response::Flags::FAKE_PRIMARY_CLICKED);
+            }
+            if ui.is_rect_visible(rect) {
+                let ink = ui.style().interact(&response).text_color();
+                let at = ui.layout().align_size_within_rect(text.size(), rect).min;
+                ui.painter().galley(at, text, ink);
+            }
+            return response;
+        }
         if menu {
             self.menu_row(ui, id, rect, &label, text)
         } else if let Some(selected) = self.selected {
