@@ -52,6 +52,15 @@ pub fn rgba_to_yuv420(rgba: &[u8], w: usize, h: usize, y: &mut Vec<u8>, u: &mut 
     });
 }
 
+#[test]
+fn zero_width_resizes_prefilled_planes_without_chunking_zero() {
+    let (mut y, mut u, mut v) = (vec![1, 2], vec![3], vec![4, 5]);
+    rgba_to_yuv420(&[], 0, 3, &mut y, &mut u, &mut v);
+    assert!(y.is_empty());
+    assert!(u.is_empty());
+    assert!(v.is_empty());
+}
+
 /// The H.264 export's planes of `img` over `bg` (opaque): Y, then U and V, as
 /// [`crate::Image::to_rgba8_over`] + [`rgba_to_yuv420`] produce them.
 pub fn yuv420_over(img: &crate::Image, bg: [f32; 3]) -> Vec<u8> {
@@ -60,18 +69,4 @@ pub fn yuv420_over(img: &crate::Image, bg: [f32; 3]) -> Vec<u8> {
     y.extend_from_slice(&u);
     y.extend_from_slice(&v);
     y
-}
-
-#[cfg(test)]
-mod tests {
-    use super::rgba_to_yuv420;
-
-    #[test]
-    fn zero_width_resizes_prefilled_planes_without_chunking_zero() {
-        let (mut y, mut u, mut v) = (vec![1, 2], vec![3], vec![4, 5]);
-        rgba_to_yuv420(&[], 0, 3, &mut y, &mut u, &mut v);
-        assert!(y.is_empty());
-        assert!(u.is_empty());
-        assert!(v.is_empty());
-    }
 }
