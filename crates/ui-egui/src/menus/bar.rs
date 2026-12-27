@@ -294,11 +294,12 @@ pub(crate) fn entry_for(app: &EffectcraftApp, ui: &mut egui::Ui, command: &str, 
 /// `Menu::context`: the same label, check, shortcut text and enabled state as the menu bar.
 pub(crate) fn craft_entry_for(app: &EffectcraftApp, ui: &mut egui::Ui, command: &str, clicked: &mut Option<(String, Value)>) {
     use craft_keymap::mnemonic::literal;
+    use craft_ui::contract::{Props as _, Show as _};
     use craft_ui::menu::MenuItem;
     let Some((_, e)) = effectcraft_engine::menus::entries().into_iter().find(|(_, e)| e.command == command) else {
         return;
     };
-    let mut row = MenuItem::new(literal(entry_label(app, e))).enabled(entry_enabled(app, e));
+    let mut row = MenuItem::new(literal(&entry_label(app, e))).enabled(entry_enabled(app, e));
     if let Some(on) = entry_checked(app, e) {
         row = row.check(on);
     }
