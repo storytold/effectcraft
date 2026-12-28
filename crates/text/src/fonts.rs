@@ -126,10 +126,7 @@ fn walk(roots: &[PathBuf], out: &mut Vec<PathBuf>) {
                 if depth < 8 {
                     queue.push_back((p, depth + 1));
                 }
-            } else if p
-                .extension()
-                .and_then(std::ffi::OsStr::to_str)
-                .is_some_and(|x| matches!(x.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc" | "otc"))
+            } else if p.extension().and_then(std::ffi::OsStr::to_str).is_some_and(|x| matches!(x.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc" | "otc"))
             {
                 out.push(p);
             }
@@ -358,21 +355,19 @@ struct Db {
 /// Keep the compiled-in regular face available independently of discovery results.
 fn bundled_default_face() -> Arc<Face> {
     let info =
-        read_faces_bytes(INTER_REGULAR).into_iter().next().map(|n| info_from(n, FaceData::Static(INTER_REGULAR), "bundled")).unwrap_or_else(|| {
-            FaceInfo {
-                family: DEFAULT_FAMILY.into(),
-                style: "Regular".into(),
-                weight: 400,
-                italic: false,
-                index: 0,
-                data: FaceData::Static(INTER_REGULAR),
-                origin: "bundled",
-                native_family: None,
-                full_name: "Inter Regular".into(),
-                postscript: Some("Inter-Regular".into()),
-                variable: false,
-                instances: Vec::new(),
-            }
+        read_faces_bytes(INTER_REGULAR).into_iter().next().map(|n| info_from(n, FaceData::Static(INTER_REGULAR), "bundled")).unwrap_or_else(|| FaceInfo {
+            family: DEFAULT_FAMILY.into(),
+            style: "Regular".into(),
+            weight: 400,
+            italic: false,
+            index: 0,
+            data: FaceData::Static(INTER_REGULAR),
+            origin: "bundled",
+            native_family: None,
+            full_name: "Inter Regular".into(),
+            postscript: Some("Inter-Regular".into()),
+            variable: false,
+            instances: Vec::new(),
         });
     Arc::new(Face { id: 0, info, bytes: OnceLock::new(), file_meta: OnceLock::new(), shaper: OnceLock::new() })
 }
@@ -656,8 +651,7 @@ pub fn resolve(family: &str, style: &str) -> Resolved {
         return r;
     }
     // Inter is bundled; face 0 (the first bundled face) is the last resort.
-    let mut r =
-        resolve_in(DEFAULT_FAMILY, style).unwrap_or(Resolved { face: 0, synth_bold: false, synth_italic: false, missing: true, instance: None });
+    let mut r = resolve_in(DEFAULT_FAMILY, style).unwrap_or(Resolved { face: 0, synth_bold: false, synth_italic: false, missing: true, instance: None });
     r.missing = !family.is_empty() && !family.eq_ignore_ascii_case(DEFAULT_FAMILY);
     r
 }
@@ -690,8 +684,7 @@ fn resolve_in(family: &str, style: &str) -> Option<Resolved> {
     if fam.is_empty() {
         return None;
     }
-    let instance_named =
-        |f: &Face, name: &str| f.info.instances.iter().position(|i| i.style.eq_ignore_ascii_case(name)).and_then(|i| u16::try_from(i).ok());
+    let instance_named = |f: &Face, name: &str| f.info.instances.iter().position(|i| i.style.eq_ignore_ascii_case(name)).and_then(|i| u16::try_from(i).ok());
     // A face's own style (a variable face's is its default instance) needs no axis values.
     if let Some(f) = fam.iter().find(|f| f.info.style.eq_ignore_ascii_case(style)) {
         return Some(Resolved { face: f.id, synth_bold: false, synth_italic: false, missing: false, instance: None });
@@ -848,19 +841,9 @@ const SIMPLIFIED_CHINESE_FAMILIES: &[&str] = &[
 /// the glyph forms (`东` against `東`'s neighbours, `直`, `骨`), so one list for both drew a
 /// Traditional interface with Simplified forms - the faces do not differ in *coverage*, which is
 /// what the fallback search checks, so the script has to pick the list.
-const TRADITIONAL_CHINESE_FAMILIES: &[&str] = &[
-    "Microsoft JhengHei",
-    "MingLiU",
-    "PingFang TC",
-    "Heiti TC",
-    "Hiragino Sans CNS",
-    "Songti TC",
-    "Noto Sans CJK TC",
-    "Noto Sans TC",
-    "Source Han Sans TC",
-];
-const KOREAN_FAMILIES: &[&str] =
-    &["Malgun Gothic", "Gulim", "Apple SD Gothic Neo", "Noto Sans CJK KR", "Noto Sans KR", "Source Han Sans KR", "NanumGothic"];
+const TRADITIONAL_CHINESE_FAMILIES: &[&str] =
+    &["Microsoft JhengHei", "MingLiU", "PingFang TC", "Heiti TC", "Hiragino Sans CNS", "Songti TC", "Noto Sans CJK TC", "Noto Sans TC", "Source Han Sans TC"];
+const KOREAN_FAMILIES: &[&str] = &["Malgun Gothic", "Gulim", "Apple SD Gothic Neo", "Noto Sans CJK KR", "Noto Sans KR", "Source Han Sans KR", "NanumGothic"];
 /// The platforms' plain text families for the other scripts the bundled fonts lack, in the same
 /// order (Windows, macOS, then the Linux/Noto names).
 const ARABIC_FAMILIES: &[&str] = &["Segoe UI", "Tahoma", "Geeza Pro", "Noto Sans Arabic", "Noto Naskh Arabic", "DejaVu Sans", "Arial"];
