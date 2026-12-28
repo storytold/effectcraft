@@ -1095,6 +1095,44 @@ fn a_confined_session_lists_no_earlier_checkpoint_outside_its_roots() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// CodeRabbit on #5388: a session folder, or its `session.json`, that is a link leading out of the roots is not
+/// read, so an earlier session listed there can't come from outside. The same record inside is listed.
+#[cfg(unix)]
+#[test]
+fn a_session_folder_or_manifest_linked_from_outside_is_not_read() {
+    let dir = autosave_test_dir("confined-linked-manifest");
+    let (settings, write_root, outside) = (dir.join("settings"), dir.join("write-root"), dir.join("outside"));
+    for d in [&settings, &write_root, &outside] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let base = crate::autosave::confined_base_folder(&write_root);
+    std::fs::create_dir_all(&base).unwrap();
+    let record = |saved: &std::path::Path| json!({"pid": 1, "project": saved, "autosave": saved, "dirty": true, "revision": 1, "ended": false}).to_string();
+    let (kept, via_folder, via_file) = (write_root.join("kept.ecproj"), write_root.join("via-folder.ecproj"), write_root.join("via-file.ecproj"));
+    for f in [&kept, &via_folder, &via_file] {
+        std::fs::write(f, "{}").unwrap();
+    }
+    // Inside: listed.
+    std::fs::create_dir_all(base.join("1-1-0")).unwrap();
+    std::fs::write(base.join("1-1-0").join("session.json"), record(&kept)).unwrap();
+    // A session folder that is a link to a folder outside.
+    std::fs::create_dir_all(outside.join("folder")).unwrap();
+    std::fs::write(outside.join("folder").join("session.json"), record(&via_folder)).unwrap();
+    std::os::unix::fs::symlink(outside.join("folder"), base.join("2-2-0")).unwrap();
+    // A session.json that is a link to a file outside.
+    std::fs::write(outside.join("manifest.json"), record(&via_file)).unwrap();
+    std::fs::create_dir_all(base.join("3-3-0")).unwrap();
+    std::os::unix::fs::symlink(outside.join("manifest.json"), base.join("3-3-0").join("session.json")).unwrap();
+    let mut backend = Backend::headless(Session::default());
+    backend.confine(crate::confine::Confinement::new(&[], std::slice::from_ref(&write_root)).unwrap());
+    let mut s = McpServer::new(backend).with_autosave(&settings).unwrap();
+    let listed = autosave_status(&mut s)["previousSessions"].to_string();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(listed.contains("kept.ecproj"), "the record inside is listed: {listed}");
+    assert!(!listed.contains("via-folder.ecproj"), "a session folder linked from outside is not read: {listed}");
+    assert!(!listed.contains("via-file.ecproj"), "a manifest linked from outside is not read: {listed}");
+}
+
 /// #4364 follow-up: the session folder replaced by a link that leads outside the write root after
 /// the server started: the next checkpoint is refused, and nothing is written outside.
 #[cfg(unix)]
@@ -1131,15 +1169,25 @@ fn a_path_through_a_link_that_leads_out_is_refused_at_the_link() {
     std::os::unix::fs::symlink(&outside, root.join("out")).unwrap();
     std::os::unix::fs::symlink("inner", root.join("in")).unwrap();
     let roots = [root.as_path()];
-    assert!(!crate::autosave::stays_inside(&root.join("out").join("project.ecproj"), &roots), "the link leads out");
-    assert!(crate::autosave::stays_inside(&root.join("in").join("project.ecproj"), &roots), "the link stays inside");
-    assert!(crate::autosave::stays_inside(&root.join("inner").join("project.ecproj"), &roots));
-    assert!(!crate::autosave::stays_inside(&outside.join("project.ecproj"), &roots), "written outside");
+    assert!(!crate::autosave::resolve_inside(&root.join("out").join("project.ecproj"), &roots).is_some(), "the link leads out");
+    assert!(crate::autosave::resolve_inside(&root.join("in").join("project.ecproj"), &roots).is_some(), "the link stays inside");
+    assert!(crate::autosave::resolve_inside(&root.join("inner").join("project.ecproj"), &roots).is_some());
+    assert!(!crate::autosave::resolve_inside(&outside.join("project.ecproj"), &roots).is_some(), "written outside");
     // `..` in a link's target goes up from where the link before it led, not from the text.
     std::fs::create_dir_all(outside.join("x")).unwrap();
     std::os::unix::fs::symlink(outside.join("x"), root.join("a")).unwrap();
     std::os::unix::fs::symlink("a/../y", root.join("dots")).unwrap();
-    assert!(!crate::autosave::stays_inside(&root.join("dots").join("project.ecproj"), &roots), "a/.. is outside");
+    assert!(!crate::autosave::resolve_inside(&root.join("dots").join("project.ecproj"), &roots).is_some(), "a/.. is outside");
+    // A link that climbs out of the root into a folder beside it, and links that point at each other.
+    std::fs::create_dir_all(dir.join("beside")).unwrap();
+    std::os::unix::fs::symlink("../beside", root.join("up")).unwrap();
+    assert!(!crate::autosave::resolve_inside(&root.join("up").join("project.ecproj"), &roots).is_some(), "../beside is outside");
+    std::os::unix::fs::symlink("loop-b", root.join("loop-a")).unwrap();
+    std::os::unix::fs::symlink("loop-a", root.join("loop-b")).unwrap();
+    assert!(!crate::autosave::resolve_inside(&root.join("loop-a").join("project.ecproj"), &roots).is_some(), "a link loop ends");
+    // A link that climbs and comes back into the root is followed.
+    std::os::unix::fs::symlink("../root/inner", root.join("round")).unwrap();
+    assert!(crate::autosave::resolve_inside(&root.join("round").join("project.ecproj"), &roots).is_some(), "../root/inner is inside");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

@@ -121,18 +121,20 @@ fn unique_folder(base: &Path) -> std::io::Result<PathBuf> {
     Err(std::io::Error::other("cannot reserve a unique MCP auto-save folder"))
 }
 
-/// Whether `path`, written under one of `roots`, stays under them as the filesystem resolves it. The path is walked a
+/// `path`, written under one of `roots`, if it stays under them as the filesystem resolves it. The path is walked a
 /// component at a time, as the system walks it: a link is replaced by its target (an absolute one starts again at
-/// `/`), and `..` goes up from the folder reached so far, not from the text. Nothing outside the roots is looked at:
+/// its root), and `..` goes up from the folder reached so far, not from the text. Nothing outside the roots is looked at:
 /// the walk is refused at the first step that would leave them (CodeRabbit on #5388). A path that is not absolute, has
 /// `..`, or is not written under a root is refused as it is.
-pub(crate) fn stays_inside(path: &Path, roots: &[&Path]) -> bool {
+///
+/// Returns the path the walk reached, `path` with every link replaced, or `None` when the walk was refused.
+pub(crate) fn resolve_inside(path: &Path, roots: &[&Path]) -> Option<PathBuf> {
     use std::path::Component;
     let under = |p: &Path| roots.iter().any(|root| p.starts_with(root));
     // A folder above a root, on the way down to it: roots are resolved already, so it needs no look.
     let above = |p: &Path| roots.iter().any(|root| root.starts_with(p) && *root != p);
     if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) || !under(path) {
-        return false;
+        return None;
     }
     // The steps still to take, the next one last: a name, or `None` for `..`.
     let steps = |p: &Path| -> Vec<Option<std::ffi::OsString>> {
@@ -145,14 +147,16 @@ pub(crate) fn stays_inside(path: &Path, roots: &[&Path]) -> bool {
             .rev()
             .collect()
     };
+    // Where an absolute path starts: its drive or share prefix (Windows) and root.
+    let anchor = |p: &Path| -> PathBuf { p.components().take_while(|c| matches!(c, Component::Prefix(_) | Component::RootDir)).collect() };
     let mut todo = steps(path);
-    let mut at = PathBuf::from("/");
+    let mut at = anchor(path);
     let mut links = 0;
     while let Some(step) = todo.pop() {
         let Some(name) = step else {
             at.pop();
             if !under(&at) && !above(&at) {
-                return false;
+                return None;
             }
             continue;
         };
@@ -162,23 +166,23 @@ pub(crate) fn stays_inside(path: &Path, roots: &[&Path]) -> bool {
             continue;
         }
         if !under(&next) {
-            return false;
+            return None;
         }
         if std::fs::symlink_metadata(&next).is_ok_and(|m| m.file_type().is_symlink()) {
             links += 1;
-            let Ok(target) = std::fs::read_link(&next) else { return false };
+            let Ok(target) = std::fs::read_link(&next) else { return None };
             if links > 40 {
-                return false;
+                return None;
             }
             if target.is_absolute() {
-                at = PathBuf::from("/");
+                at = anchor(&target);
             }
             todo.extend(steps(&target));
             continue;
         }
         at = next;
     }
-    under(&at)
+    under(&at).then_some(at)
 }
 
 fn previous_sessions(base: &Path, confinement: Option<&Confinement>) -> Vec<Value> {
@@ -186,19 +190,24 @@ fn previous_sessions(base: &Path, confinement: Option<&Confinement>) -> Vec<Valu
     // a manifest may name any path, and even testing whether it exists would tell what is there.
     // A path not written under one of the roots is refused as it is, before anything resolves it
     // (CodeRabbit on #5388); one written under a root is still resolved, since a link inside may lead out.
-    let inside = |path: &str| {
-        confinement.is_none_or(|c| {
-            let roots: Vec<&Path> = c.read_roots().iter().chain(c.write_roots()).map(PathBuf::as_path).collect();
-            stays_inside(Path::new(path), &roots) && c.check(path, Access::Read).is_ok()
-        })
+    let roots: Vec<&Path> = confinement.map(|c| c.read_roots().iter().chain(c.write_roots()).map(PathBuf::as_path).collect()).unwrap_or_default();
+    // `path` as it is looked at: in a confined session, resolved by the walk and only if it stays inside the roots,
+    // so nothing past a link that leads out is touched, and nothing is resolved a second time.
+    let reach = |path: &Path| -> Option<PathBuf> {
+        match confinement {
+            None => Some(path.to_path_buf()),
+            Some(c) => resolve_inside(path, &roots).filter(|real| real.to_str().is_some_and(|r| c.check(r, Access::Read).is_ok())),
+        }
     };
+    let inside = |path: &str| reach(Path::new(path)).is_some();
     // Scan directory metadata with bounded memory, then read only the newest 200 small
     // manifests. Limiting read_dir before sorting could hide a newly killed session once
     // older folders accumulated. Recovery is explicit, so running sessions are safe to list.
     let Ok(entries) = std::fs::read_dir(base) else { return vec![] };
     let mut records = std::collections::BTreeSet::new();
     for entry in entries.flatten() {
-        let path = entry.path().join("session.json");
+        // A session folder or its manifest may be a link that leads out of the roots: it is read only where it stays.
+        let Some(path) = reach(&entry.path().join("session.json")) else { continue };
         let Ok(meta) = path.metadata() else { continue };
         if !meta.is_file() || meta.len() > 64 * 1024 {
             continue;
@@ -220,7 +229,7 @@ fn previous_sessions(base: &Path, confinement: Option<&Confinement>) -> Vec<Valu
             }
             let record: Value = serde_json::from_slice(&bytes).ok()?;
             let saved = record.get("autosave")?.as_str()?;
-            if saved.len() > 4096 || record.get("dirty") != Some(&Value::Bool(true)) || !inside(saved) || !Path::new(saved).is_file() {
+            if saved.len() > 4096 || record.get("dirty") != Some(&Value::Bool(true)) || !reach(Path::new(saved)).is_some_and(|real| real.is_file()) {
                 return None;
             }
             let project = record.get("project").and_then(Value::as_str).filter(|p| p.len() <= 4096 && inside(p));
