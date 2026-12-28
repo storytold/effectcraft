@@ -953,7 +953,9 @@ fn rect_per_corner_roundness_rounds_the_named_corners() {
 #[test]
 fn a_repeater_shares_its_budget_with_what_it_repeats() {
     use super::{MAX_REPEATED, repeater_copies};
-    assert_eq!(repeater_copies(usize::MAX), 1, "one copy is always made");
+    assert_eq!(repeater_copies(MAX_REPEATED), 1, "a copy that fits exactly is kept");
+    assert_eq!(repeater_copies(MAX_REPEATED + 1), 0, "one oversized copy would exceed the budget");
+    assert_eq!(repeater_copies(usize::MAX), 0);
     assert!(repeater_copies(1) > 100_000, "ordinary repeaters are far below the budget");
     let (a, b) = (repeater_copies(1000), repeater_copies(2000));
     assert!(b < a && a * 1000 <= MAX_REPEATED, "{a} {b}");
