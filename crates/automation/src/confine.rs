@@ -1827,6 +1827,7 @@ mod tests {
 
     /// The link tests need Windows' right to make symbolic links. Without it they fail, so that a run which could not
     /// build the link never counts as a pass; `EFFECTCRAFT_SKIP_LINK_TESTS=1` skips them knowingly.
+    #[cfg(windows)]
     fn no_link_fixture(why: &str) {
         assert!(
             std::env::var("EFFECTCRAFT_SKIP_LINK_TESTS").as_deref() == Ok("1"),
