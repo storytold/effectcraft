@@ -12,7 +12,7 @@
 use std::sync::{Arc, OnceLock};
 
 use craft_host::target::ShellInfo;
-use craft_host::{AppInfo, Host};
+use craft_host::{AppIconSource, AppInfo, Host};
 use craft_keymap::Overrides;
 use craft_ui::fonts::{I18nScripts, SystemFonts, UiFonts};
 use craft_ui::runtime::commands::{CommandInput, CommandSet as _, NavCommand, QuitCommand};
@@ -65,7 +65,7 @@ pub fn install_headless(ctx: &egui::Context) {
 pub(crate) fn host() -> Arc<Host> {
     Arc::new(
         Host::builder(AppInfo { id: "effectcraft", name: "EffectCraft", version: env!("CARGO_PKG_VERSION") })
-            .icon_png(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.effectcraft.png"))
+            .app_icon(AppIconSource::new(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.effectcraft.png")))
             .build(),
     )
 }

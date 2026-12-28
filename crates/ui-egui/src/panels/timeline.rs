@@ -6,6 +6,7 @@
 //! keyframe navigator, scrubbable values). Right: time navigator, ruler with work area and cache
 //! bar, layer duration bars, keyframes, the CTI, and the value graph editor.
 
+use effectcraft_engine::KeyRef;
 use effectcraft_engine::color::BlendMode;
 use effectcraft_engine::keyframe::{Interp, Value};
 use effectcraft_engine::project::{
@@ -140,6 +141,24 @@ fn expr_buf_id(prop: u64) -> egui::Id {
     egui::Id::unique(("expr-buf", prop))
 }
 
+/// Match PropGroup::find's first depth-first hit, even when it has no expression.
+/// Only requested UIDs are indexed, and traversal stops once all are resolved, so a
+/// sparsely expanded layer never pays to index its closed tail.
+fn index_properties<'a>(group: &'a PropGroup, wanted: &std::collections::HashSet<u64>, index: &mut std::collections::HashMap<u64, &'a Property>) {
+    for node in &group.children {
+        if index.len() == wanted.len() {
+            return;
+        }
+        match node {
+            Node::Group(g) => index_properties(g, wanted, index),
+            Node::Prop(p) if wanted.contains(&p.uid) => {
+                index.entry(p.uid).or_insert(p);
+            }
+            Node::Prop(_) => {}
+        }
+    }
+}
+
 /// Insert an expression editor row after every property that has an expression: as many lines
 /// as its text (the text being edited, so it grows while typing), up to 8, or the height its
 /// bottom edge was dragged to.
@@ -148,8 +167,18 @@ fn with_expr_rows(rows: Vec<Row>, comp: &Comp, tl: &crate::state::TimelineState,
     // Rows come grouped by layer: look each layer up once (a linear search per property row
     // made twirling open many layers of a big comp quadratic).
     // build_rows emits a subsequence of comp order, including for shy and filtered layers.
+    // Requested UIDs per layer, so a bounded index never walks a closed tail.
+    let mut wanted: std::collections::HashMap<u64, std::collections::HashSet<u64>> = std::collections::HashMap::new();
+    for r in &rows {
+        if let RowKind::Prop { uid } = r.kind
+            && !tl.expr_closed.contains(&uid)
+        {
+            wanted.entry(r.layer.0).or_default().insert(uid);
+        }
+    }
     let mut layers = comp.layers.iter();
     let mut cur: Option<&Layer> = None;
+    let mut index = None;
     for r in rows {
         let mut extra = None;
         if let RowKind::Prop { uid } = r.kind
@@ -157,8 +186,21 @@ fn with_expr_rows(rows: Vec<Row>, comp: &Comp, tl: &crate::state::TimelineState,
         {
             if cur.is_none_or(|l| l.id != r.layer) {
                 cur = layers.find(|l| l.id == r.layer);
+                index = None;
             }
-            extra = cur.and_then(|l| l.props.find(uid)).and_then(|p| p.expr.as_ref()).map(|e| {
+            let prop = cur.and_then(|l| {
+                // Avoid indexing a layer for a few revealed properties.
+                let Some(want) = wanted.get(&r.layer.0).filter(|w| w.len() >= 32) else {
+                    return l.props.find(uid);
+                };
+                let props = index.get_or_insert_with(|| {
+                    let mut props = std::collections::HashMap::with_capacity(want.len());
+                    index_properties(&l.props, want, &mut props);
+                    props
+                });
+                props.get(&uid).copied()
+            });
+            extra = prop.and_then(|p| p.expr.as_ref()).map(|e| {
                 let lines = tl.expr_lines.get(&uid).copied().unwrap_or_else(|| {
                     let edited = ctx.data(|d| d.get_temp::<String>(expr_buf_id(uid)));
                     edited.as_deref().unwrap_or(&e.text).split('\n').count().min(EXPR_AUTO_LINES)
@@ -1340,6 +1382,43 @@ fn timeline_rows_reuse_and_invalidation() {
     assert_eq!(timeline_rows(&app, &changed, &ctx, None).len(), 3);
 }
 
+#[test]
+fn expression_rows_on_large_layers_follow_first_match_and_live_text() {
+    use effectcraft_engine::project::{Expression, build};
+    use effectcraft_engine::time::FrameRate;
+
+    let mut comp = Comp::new(64, 64, FrameRate::FPS_30, Tick::from_seconds_f64(1.0));
+    let mut layer = build::layer(&mut Project::default(), &comp, "Layer", LayerSource::Null, (64, 64), None);
+    let id = layer.id;
+    let prop = |uid| Property::new(uid, "amount", "Amount", Value::Scalar(0.0));
+    let mut group = PropGroup::new(100, "effects", "Effects");
+    let mut rows = Vec::new();
+    for uid in 101..2101 {
+        group.children.push(prop(uid).into());
+        rows.push(Row { layer: id, depth: 1, kind: RowKind::Prop { uid } });
+    }
+    // The first matching property has no expression, even though a later duplicate does.
+    let mut duplicate = prop(2100);
+    duplicate.expr = Some(Expression { text: "value".into(), enabled: true });
+    layer.props = PropGroup::new(1, "layer", "Layer").with(group).with(duplicate);
+    rows.push(Row { layer: id, depth: 1, kind: RowKind::Prop { uid: 9999 } });
+    comp.layers.push(layer);
+    let before = comp.clone();
+    let uid = 2099;
+    comp.layers[0].props.find_mut(uid).unwrap().expr = Some(Expression { text: "value".into(), enabled: false });
+    let ctx = egui::Context::default();
+    let mut tl = crate::state::TimelineState::default();
+    let project = |comp: &Comp, tl: &crate::state::TimelineState| with_expr_rows(rows.clone(), comp, tl, &ctx);
+    let first = project(&comp, &tl);
+    assert_eq!(first.len(), rows.len() + 1);
+    let editor = first.iter().position(|r| r.kind == RowKind::Expr { uid, lines: 1 }).unwrap();
+    ctx.data_mut(|d| d.insert_temp(expr_buf_id(uid), "value\n+ 1".to_owned()));
+    assert_eq!(project(&comp, &tl)[editor].kind, RowKind::Expr { uid, lines: 2 });
+    assert_eq!(project(&before, &tl), rows);
+    tl.expr_closed.insert(uid);
+    assert_eq!(project(&comp, &tl), rows);
+}
+
 /// Project the property tree into Timeline rows; explicit search takes precedence over collapse and shortcut reveals.
 fn build_rows(app: &EffectcraftApp, comp: &Comp) -> Vec<Row> {
     build_rows_in(app, comp, session_eval_ctx(app, comp).as_ref())
@@ -1555,7 +1634,7 @@ fn reveal_rows(app: &EffectcraftApp, l: &Layer, kinds: &[String], rows: &mut Vec
         }
         wanted.extend(picked.iter().copied());
     }
-    revealed_rows(rows, l, &wanted, &shown_groups, &tl.open_groups, tl.full_groups.get(&l.id.0));
+    revealed_rows(rows, l, &wanted, &shown_groups, &tl.open_groups, tl.full_groups.get(&l.id.0), has("shapeContents"));
     if has("waveform")
         && let Some(item) = super::waveform::audio_item(&app.session.project, l)
     {
@@ -1565,9 +1644,9 @@ fn reveal_rows(app: &EffectcraftApp, l: &Layer, kinds: &[String], rows: &mut Vec
 
 /// Rows for the revealed properties `shown` of `l`, in tree order. Those inside an effect show
 /// under the effect and its groups, as in After Effects (Puppet ▸ Mesh 1 ▸ Deform ▸ Puppet
-/// Pin 1 ▸ Position: every pin's Position is told apart, #273); the others (Transform, masks…)
-/// on their own. Groups in `skip` already show with their contents; those in `full` (twirled
-/// open by hand since the reveal) show all of theirs.
+/// Pin 1 ▸ Position: every pin's Position is told apart, #273). UU also keeps the shape Contents
+/// hierarchy. Other properties (Transform, masks…) appear on their own. Groups in `skip` already
+/// show with their contents; those in `full` (twirled open by hand since the reveal) show all of theirs.
 fn revealed_rows(
     rows: &mut Vec<Row>,
     l: &Layer,
@@ -1575,39 +1654,42 @@ fn revealed_rows(
     skip: &[u64],
     open: &std::collections::BTreeSet<u64>,
     full: Option<&std::collections::BTreeSet<u64>>,
+    show_shape_groups: bool,
 ) {
     struct Tree<'a> {
         l: &'a Layer,
         wanted: &'a dyn Fn(&Property) -> bool,
+        matching_groups: std::collections::BTreeSet<u64>,
         skip: &'a [u64],
         open: &'a std::collections::BTreeSet<u64>,
         full: Option<&'a std::collections::BTreeSet<u64>>,
     }
-    fn holds(g: &PropGroup, wanted: &dyn Fn(&Property) -> bool) -> bool {
-        g.children.iter().any(|c| match c {
-            Node::Prop(p) => wanted(p),
-            Node::Group(sg) => holds(sg, wanted),
-        })
-    }
     // A group holding revealed properties (twirled as the user left it), then those inside.
-    fn group(rows: &mut Vec<Row>, t: &Tree<'_>, g: &PropGroup, depth: usize) {
-        if t.skip.contains(&g.uid) || !holds(g, t.wanted) {
+    fn group(rows: &mut Vec<Row>, t: &Tree<'_>, g: &PropGroup, depth: usize, shape_parent: Option<&PropGroup>) {
+        if t.skip.contains(&g.uid) || !t.matching_groups.contains(&g.uid) {
             return;
         }
-        let o = t.open.contains(&g.uid);
-        let fx = matches!(g.kind, GroupKind::Effect { .. }).then_some(g.enabled);
-        rows.push(Row { layer: t.l.id, depth, kind: RowKind::Group { uid: g.uid, name: g.name.clone(), open: o, has_children: true, fx, eye: None } });
-        if !o {
-            return;
-        }
-        if t.full.is_some_and(|f| f.contains(&g.uid)) {
-            push_group(rows, t.l, g, depth + 1, t.open);
-            return;
-        }
+        // A shape group's inner Contents is transparent, just as when twirled open by hand.
+        let child_depth = if g.match_id == "contents" && shape_parent.is_some_and(|p| p.match_id == "group") {
+            depth
+        } else {
+            let open = t.open.contains(&g.uid);
+            let fx = matches!(g.kind, GroupKind::Effect { .. }).then_some(g.enabled);
+            let eye = shape_parent.and_then(|p| eye_of(p, g));
+            rows.push(Row { layer: t.l.id, depth, kind: RowKind::Group { uid: g.uid, name: g.name.clone(), open, has_children: true, fx, eye } });
+            if !open {
+                return;
+            }
+            if t.full.is_some_and(|f| f.contains(&g.uid)) {
+                push_group(rows, t.l, g, depth + 1, t.open);
+                return;
+            }
+            depth + 1
+        };
         for c in &g.children {
             match c {
-                Node::Prop(p) if (t.wanted)(p) => rows.push(Row { layer: t.l.id, depth: depth + 1, kind: RowKind::Prop { uid: p.uid } }),
-                Node::Group(sg) => group(rows, t, sg, depth + 1),
+                Node::Prop(p) if (t.wanted)(p) => rows.push(Row { layer: t.l.id, depth: child_depth, kind: RowKind::Prop { uid: p.uid } }),
+                Node::Group(sg) => group(rows, t, sg, child_depth, shape_parent.map(|_| g)),
                 Node::Prop(_) => {}
             }
         }
@@ -1626,14 +1708,16 @@ fn revealed_rows(
         }
     }
     let wanted = |p: &Property| shown.contains(&p.uid) && prop_visible(p, l);
-    let tree = Tree { l, wanted: &wanted, skip, open, full };
+    let matching_groups = reveal_group_paths(l, show_shape_groups, skip, None, |n| matches!(n, Node::Prop(p) if wanted(p)));
+    let tree = Tree { l, wanted: &wanted, matching_groups, skip, open, full };
     for c in &l.props.children {
         match c {
             Node::Group(fx) if fx.match_id == "effects" => {
                 for e in fx.groups() {
-                    group(rows, &tree, e, 1);
+                    group(rows, &tree, e, 1, None);
                 }
             }
+            Node::Group(g) if show_shape_groups && g.match_id == "contents" => group(rows, &tree, g, 1, Some(&l.props)),
             Node::Group(g) => props(rows, &tree, g),
             Node::Prop(p) if wanted(p) => rows.push(Row { layer: l.id, depth: 1, kind: RowKind::Prop { uid: p.uid } }),
             Node::Prop(_) => {}
@@ -1641,27 +1725,53 @@ fn revealed_rows(
     }
 }
 
-/// Uids of the groups that hold property `uid` of `l`, outermost first.
-fn enclosing_groups(l: &Layer, uid: u64) -> Vec<u64> {
-    let path = l.props.path_of(uid).unwrap_or_default();
-    let mut ids: Vec<u64> = path.split('/').filter_map(|s| s.strip_prefix('@')?.parse().ok()).collect();
-    ids.pop();
-    ids
-}
-
-/// Twirl open the groups holding `props` of `layer` that sit inside effects, so their rows show
-/// (a U reveal, an EE reveal, a puppet pin placed or moved in the viewer).
-pub(crate) fn open_effect_paths(app: &mut EffectcraftApp, layer: u64, props: &[u64]) {
-    let Some(l) = app.session.active_comp().and_then(|c| c.layer(LayerId(layer))) else { return };
-    let Some(fx) = l.effects().map(|g| g.uid) else { return };
-    let mut open = vec![];
-    for p in props {
-        let path = enclosing_groups(l, *p);
-        if path.first() == Some(&fx) {
-            open.extend(path);
+/// Ancestors of matching nodes inside effects and (for UU) shape Contents. When replacing
+/// this layer's previous picks, evict its node IDs in the same walk. Groups already shown
+/// in full own their rows, so their leaves must not open an empty parent after a viewer pick.
+pub(crate) fn reveal_group_paths(
+    l: &Layer,
+    modified: bool,
+    skip: &[u64],
+    mut previous: Option<&mut std::collections::BTreeSet<u64>>,
+    picked: impl Fn(&Node) -> bool,
+) -> std::collections::BTreeSet<u64> {
+    let mut groups = std::collections::BTreeSet::new();
+    if let Some(old) = &mut previous {
+        old.remove(&l.props.uid);
+    }
+    for root in &l.props.children {
+        if let Some(old) = &mut previous {
+            old.remove(&root.uid());
+        }
+        let Node::Group(g) = root else { continue };
+        let nested = g.match_id == "effects" || (modified && g.match_id == "contents");
+        if !nested && previous.as_ref().is_none_or(|old| old.is_empty()) {
+            continue;
+        }
+        let mut path = vec![(g, g.children.iter())];
+        while let Some((_, children)) = path.last_mut() {
+            let Some(node) = children.next() else {
+                path.pop();
+                continue;
+            };
+            if let Some(old) = &mut previous {
+                old.remove(&node.uid());
+            }
+            if nested && picked(node) {
+                for (ancestor, _) in path.iter().rev() {
+                    if !groups.insert(ancestor.uid) {
+                        break; // Its ancestors already have a match.
+                    }
+                }
+            }
+            if let Node::Group(child) = node
+                && !skip.contains(&child.uid)
+            {
+                path.push((child, child.children.iter()));
+            }
         }
     }
-    app.ui.timeline.open_groups.extend(open);
+    groups
 }
 
 /// After a reveal shortcut that picks properties by state (EE expressions): those inside effects
@@ -1670,9 +1780,8 @@ pub(crate) fn open_revealed(app: &mut EffectcraftApp, layers: &[u64], kinds: &[S
     for kind in kinds.iter().filter(|k| matches!(k.as_str(), "animated" | "expressions")) {
         for id in layers {
             let Some(l) = app.session.active_comp().and_then(|c| c.layer(LayerId(*id))) else { continue };
-            let mut found = vec![];
-            collect_props(&l.props, &mut found, &|p| prop_visible(p, l) && reveal_matches(p, &[], kind));
-            open_effect_paths(app, *id, &found);
+            let groups = reveal_group_paths(l, false, &[], None, |n| matches!(n, Node::Prop(p) if prop_visible(p, l) && reveal_matches(p, &[], kind)));
+            app.ui.timeline.open_groups.extend(groups);
         }
     }
 }
@@ -1684,7 +1793,9 @@ pub fn keep_in_view(app: &mut EffectcraftApp, layer: LayerId, prop: u64) {
     if !app.ui.timeline.open_layers.contains(&layer.0) {
         return;
     }
-    open_effect_paths(app, layer.0, &[prop]);
+    if let Some(l) = app.session.active_comp().and_then(|c| c.layer(layer)) {
+        app.ui.timeline.open_groups.extend(reveal_group_paths(l, false, &[], None, |n| n.uid() == prop));
+    }
     let tl = &mut app.ui.timeline;
     if tl.layer_reveal.get(&layer.0).is_some_and(|k| k.iter().any(|k| k == "props")) {
         tl.reveal_props.insert(prop);
@@ -2082,6 +2193,27 @@ struct Tl {
     actions: Vec<(String, serde_json::Value)>,
 }
 
+/// Keep the snapshot ordered for Quick Offset. Index it only if a row or curve
+/// actually queries a large selection, after any marquee preview has replaced it.
+pub(super) struct KeySelection<T> {
+    keys: T,
+    index: std::cell::OnceCell<std::collections::HashSet<KeyRef>>,
+}
+
+impl<T: AsRef<[KeyRef]>> KeySelection<T> {
+    pub(super) fn new(keys: T) -> Self {
+        Self { keys, index: Default::default() }
+    }
+
+    pub(super) fn contains(&self, key: &KeyRef) -> bool {
+        let keys = self.keys.as_ref();
+        if keys.len() <= 16 {
+            return keys.contains(key);
+        }
+        self.index.get_or_init(|| keys.iter().copied().collect()).contains(key)
+    }
+}
+
 /// [`Tl`] plus what the layer rows and the interactions after them share.
 struct Rw {
     tl: Tl,
@@ -2096,7 +2228,7 @@ struct Rw {
     outline_empty: egui::Response,
     /// The selection the rows show: the engine's, or a box's preview while one is dragged.
     selected: Vec<LayerId>,
-    sel_keys: Vec<effectcraft_engine::KeyRef>,
+    sel_keys: KeySelection<Vec<KeyRef>>,
     sel_props: Vec<(LayerId, u64)>,
     ui_actions: Vec<UiAct>,
     hit_rows: Vec<(Rect, Row)>,
@@ -2404,7 +2536,7 @@ fn begin_rows(app: &mut EffectcraftApp, ui: &mut egui::Ui, tl: Tl) -> Rw {
         empty,
         outline_empty,
         selected: app.session.state.selected_layers.clone(),
-        sel_keys: app.session.state.selected_keys.clone(),
+        sel_keys: KeySelection::new(app.session.state.selected_keys.clone()),
         sel_props: app.session.state.selected_props.clone(),
         ui_actions: Vec::new(),
         hit_rows: Vec::new(),
@@ -5519,7 +5651,7 @@ fn key_drag_begin(app: &mut EffectcraftApp, g: &Rw, kh: &KeyHit<'_>) {
     let KeyHit { ct, ks, mods, ref kresp, .. } = *kh;
     let ctx = g.tl.ctx.clone();
     let comp = g.tl.comp.clone();
-    let sel_keys = &g.sel_keys;
+    let sel_keys = &g.sel_keys.keys;
     // Alt-drag the first or last key of a selected group: scale the group in time.
     if kresp.drag_started()
         && mods.alt

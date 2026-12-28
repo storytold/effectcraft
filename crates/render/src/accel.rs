@@ -271,7 +271,10 @@ impl<'a> Renderer<'a> {
                 if self.depth > MAX_FX_DEPTH || self.project.comp_contains(*item, ctx.comp_id) {
                     return None;
                 }
-                self.nested().comp_aux(*item, ctx.nested_time(layer)).map(Arc::new)
+                // The precomp follows this comp's Enable Motion Blur switch as its rendered
+                // pixels do, so its channels (Coverage) match them.
+                let sub = Renderer { inherited: self.inherited_into(ctx), ..self.nested() };
+                sub.comp_aux(*item, ctx.nested_time(layer)).map(Arc::new)
             }
             _ => None,
         }

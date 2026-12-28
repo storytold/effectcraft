@@ -1260,7 +1260,7 @@ fn stroke_regions_are_rings() {
     let r = crate::shapes::stroke_region(std::slice::from_ref(&sq), &st).unwrap();
     let a = effectcraft_path::boolean::filled_area(&r, effectcraft_path::FillRule::NonZero);
     assert!((a - (110.0 * 110.0 - 90.0 * 90.0)).abs() < 20.0, "{a}");
-    let outlines = effectcraft_model::extrude::group_contours(scene::contours(&r, 0.25));
+    let outlines = effectcraft_model::extrude::group_contours(&scene::contours(&r, 0.25)).unwrap();
     assert_eq!(outlines.len(), 1);
     assert_eq!(outlines[0].holes.len(), 1);
 }

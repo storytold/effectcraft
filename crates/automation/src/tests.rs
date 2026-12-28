@@ -1430,6 +1430,55 @@ fn command_tools_accept_id_as_an_alias() {
     assert!(err, "neither key is an error");
 }
 
+/// A link re-pointed after a save was allowed doesn't take it out of the write roots (#2873). The
+/// session here has the confined services and no check of its commands, which is what a save meets
+/// when the link changed after that check.
+#[cfg(unix)]
+#[test]
+fn a_save_checks_the_write_roots_where_its_links_lead_when_it_writes() {
+    use crate::confine::{ConfinedServices, Confinement};
+    use std::os::unix::fs::symlink;
+    let base = std::env::temp_dir().join(format!("ec-mcp-save-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (write, outside) = (base.join("out"), base.join("elsewhere"));
+    std::fs::create_dir_all(write.join("links")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let (inside, other) = (write.join("real.ecproj"), outside.join("other.ecproj"));
+    std::fs::write(&inside, b"before").unwrap();
+    std::fs::write(&other, b"before").unwrap();
+    symlink("../real.ecproj", write.join("links/inside.ecproj")).unwrap();
+    symlink(&other, write.join("links/file.ecproj")).unwrap();
+    symlink(&outside, write.join("links/folder")).unwrap();
+    let mut s = effectcraft_engine::Session::default();
+    s.services = std::sync::Arc::new(ConfinedServices::new(s.services.clone(), Confinement::new(&[], std::slice::from_ref(&write)).unwrap()));
+    let mut save = |link: &str| s.execute("file.saveAs", json!({"path": write.join("links").join(link).to_string_lossy()}));
+    for link in ["file.ecproj", "folder/other.ecproj", "folder/new.ecproj"] {
+        let e = save(link).expect_err(link).to_string();
+        assert!(e.contains("outside the automation roots"), "{link}: {e}");
+    }
+    assert_eq!(std::fs::read(&other).unwrap(), b"before", "the save left the write root");
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1, "nothing was written outside");
+    // a link that stays inside is followed, through `..` too
+    save("inside.ecproj").unwrap();
+    assert_ne!(std::fs::read(&inside).unwrap(), b"before");
+    // The entry a project write replaces is what is judged, not where a link at that entry leads:
+    // a link outside the roots that leads inside them is refused, and one inside that leads
+    // outside is replaced, leaving its target alone.
+    let saved = std::fs::read(&inside).unwrap();
+    let (outward, inward) = (outside.join("to-inside.ecproj"), write.join("to-outside.ecproj"));
+    symlink(&inside, &outward).unwrap();
+    symlink(&other, &inward).unwrap();
+    let e = s.services.write_project(&outward.to_string_lossy(), b"after").expect_err("the entry is outside the write roots");
+    assert!(e.to_string().contains("outside the automation roots"), "{e}");
+    assert_eq!(std::fs::read(&inside).unwrap(), saved);
+    assert!(std::fs::symlink_metadata(&outward).unwrap().file_type().is_symlink(), "the link outside was replaced");
+    s.services.write_project(&inward.to_string_lossy(), b"after").unwrap();
+    assert_eq!(std::fs::read(&inward).unwrap(), b"after");
+    assert!(!std::fs::symlink_metadata(&inward).unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read(&other).unwrap(), b"before");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// #500: `--automation-read-root` / `--automation-write-root` confine the files an agent reads
 /// and writes: inside the roots works, outside (or relative, `..`, through a symbolic link, by
 /// a batch step, by Save to the project's own file, from a script) is refused.
@@ -1498,6 +1547,17 @@ fn automation_roots_confine_file_access() {
         std::os::unix::fs::symlink(&outside, write.join("link")).unwrap();
         denied(&mut s, "save_project", json!({"path": p(&write.join("link"), "escaped.ecproj")}));
         assert!(!outside.join("escaped.ecproj").exists());
+        // A project save follows a link to its file (#2873), so a link inside the write root
+        // to a file outside it is refused as that file would be, and the file is as it was.
+        let free = std::fs::read(outside.join("free.ecproj")).unwrap();
+        std::os::unix::fs::symlink(outside.join("free.ecproj"), write.join("alias.ecproj")).unwrap();
+        denied(&mut s, "save_project", json!({"path": p(&write, "alias.ecproj")}));
+        assert_eq!(std::fs::read(outside.join("free.ecproj")).unwrap(), free, "the save wrote through the link");
+        // A link to a file that doesn't exist yet is refused too: the save would create it outside.
+        std::os::unix::fs::symlink(outside.join("ghost.ecproj"), write.join("ghost.ecproj")).unwrap();
+        denied(&mut s, "save_project", json!({"path": p(&write, "ghost.ecproj")}));
+        assert!(!outside.join("ghost.ecproj").exists(), "the save created the link's target outside the roots");
+        assert!(std::fs::symlink_metadata(write.join("ghost.ecproj")).unwrap().file_type().is_symlink());
     }
     // Scripts can read and write anything: refused.
     denied(&mut s, "run_script", json!({"code": "1 + 1"}));
@@ -1666,6 +1726,85 @@ fn blender_export_requires_an_absolute_path_in_a_write_root() {
         assert!(confinement.check_command("engine.batch", &batch).is_err());
     }
     std::fs::remove_dir_all(&base).unwrap();
+}
+
+/// #1227: importing a template extracts its media into `<name> Media` next to it, so with file
+/// access confined that folder must be inside a write root; a template without media only needs
+/// to be readable.
+#[test]
+fn a_confined_template_import_writes_its_media_only_inside_a_write_root() {
+    use crate::confine::Confinement;
+    use effectcraft_engine::project::{Footage, FootageKind, ItemKind, LayerSource, build};
+    let base = std::env::temp_dir().join(format!("ec-mcp-template-media-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (read, write) = (base.join("in"), base.join("out"));
+    for d in [&read, &write] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let p = |d: &std::path::Path, f: &str| d.join(f).to_string_lossy().into_owned();
+    // Two templates in the read root: one carrying a picture, one with nothing to extract.
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255])).save(read.join("pic.png")).unwrap();
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "WithMedia", "width": 16, "height": 16, "frameRate": 30, "duration": 1})).unwrap();
+    let with_media = s.active_comp_id().unwrap();
+    {
+        let proj = std::sync::Arc::make_mut(&mut s.project);
+        let foot = Footage { path: p(&read, "pic.png"), kind: FootageKind::Still, width: 4, height: 4, has_video: true, ..Default::default() };
+        let item = proj.add_item("pic.png", Default::default(), None, ItemKind::Footage(foot));
+        let comp = proj.comp(with_media).unwrap().clone();
+        let layer = build::layer(proj, &comp, "pic.png", LayerSource::Footage { item }, (4, 4), None);
+        let ItemKind::Comp(c) = &mut proj.item_mut(with_media).unwrap().kind else { panic!("comp") };
+        std::sync::Arc::make_mut(c).layers.push(layer);
+    }
+    // A template needs an Essential Graphics control.
+    let pic = s.project.comp(with_media).unwrap().layers[0].id.0;
+    s.execute("essential.addProperty", json!({"layer": pic, "path": "transform/opacity"})).unwrap();
+    s.execute("comp.new", json!({"name": "Plain", "width": 16, "height": 16, "frameRate": 30, "duration": 1})).unwrap();
+    let plain = s.active_comp_id().unwrap();
+    let solid = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("essential.addProperty", json!({"layer": solid, "path": "transform/opacity"})).unwrap();
+    s.execute("essential.exportTemplate", json!({"comp": with_media.0, "path": p(&read, "media.ectemplate")})).unwrap();
+    s.execute("essential.exportTemplate", json!({"comp": plain.0, "path": p(&read, "plain.ectemplate")})).unwrap();
+    let info = s.execute("essential.templateInfo", json!({"path": p(&read, "media.ectemplate")})).unwrap();
+    assert_eq!(info["mediaFiles"], 1, "{info}");
+    assert_eq!(info["mediaFolder"], p(&read, "media Media"));
+
+    // The decision comes from the template file, never from the app's reply: an older app
+    // answers with the template's own manifest, so its author could write any `mediaFiles` and
+    // `mediaFolder` (a write root's folder, or no media at all).
+    {
+        use crate::confine::Lookup;
+        let c = Confinement::new(std::slice::from_ref(&read), std::slice::from_ref(&write)).unwrap();
+        let forged = json!({"mediaFiles": 0, "mediaFolder": p(&write, "media Media")});
+        let media = Lookup::TemplateMedia(p(&read, "media.ectemplate"));
+        assert!(c.check_lookup(&media, &forged).is_err(), "a template with media in a read-only root is refused whatever the reply says");
+        assert!(c.check_lookup(&media, &json!({})).is_err());
+        let plain = Lookup::TemplateMedia(p(&read, "plain.ectemplate"));
+        let outside = json!({"mediaFiles": 1, "mediaFolder": p(&base, "nowhere")});
+        assert!(c.check_lookup(&plain, &outside).is_ok(), "a template with no media needs only to be readable");
+        let gone = Lookup::TemplateMedia(p(&read, "missing.ectemplate"));
+        assert!(c.check_lookup(&gone, &forged).is_err(), "a template that can't be read is refused");
+    }
+
+    let mut s = McpServer::new(Backend::headless(Session::default()));
+    s.backend().confine(Confinement::new(std::slice::from_ref(&read), std::slice::from_ref(&write)).unwrap());
+    call_json(&mut s, "execute_command", json!({"command": "comp.new", "params": {"name": "Show", "width": 16, "height": 16}}));
+    // Media into a read-only root: refused, and nothing is extracted.
+    let (c, err) = call(&mut s, "execute_command", json!({"command": "essential.importTemplate", "params": {"path": p(&read, "media.ectemplate")}}));
+    assert!(err, "{c:?}");
+    assert!(c[0]["text"].as_str().unwrap_or_default().contains("cannot write"), "{c:?}");
+    assert!(!read.join("media Media").exists());
+    // In a batch it can't be checked step by step: refused too.
+    let (_, err) = call(&mut s, "batch", json!({"steps": [{"command": "essential.importTemplate", "params": {"path": p(&read, "media.ectemplate")}}]}));
+    assert!(err);
+    assert!(!read.join("media Media").exists());
+    // No media: reading is enough.
+    call_json(&mut s, "execute_command", json!({"command": "essential.importTemplate", "params": {"path": p(&read, "plain.ectemplate")}}));
+    // The same template in a write root extracts its media there.
+    std::fs::copy(read.join("media.ectemplate"), write.join("media.ectemplate")).unwrap();
+    call_json(&mut s, "execute_command", json!({"command": "essential.importTemplate", "params": {"path": p(&write, "media.ectemplate")}}));
+    assert!(write.join("media Media").is_dir());
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// `render_frame` writes the frame to the `path` it is given, and never over a file the open
@@ -2883,4 +3022,41 @@ fn bridged_multi_step_undo_is_one_guarded_request() {
     assert!(err && text.contains(&format!("`{held}`")) && text.contains(&format!("`{d}`")), "{r:?}");
     assert_eq!(current_state(&mut s), d, "the other edit was not taken back");
     assert_eq!(requests("edit.undo").len(), 2, "the refused call was one request too");
+}
+
+#[test]
+fn closing_the_input_of_a_paused_render_stops_the_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("paused.mp4");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (in_r, mut in_w) = std::io::pipe().unwrap();
+    let (out_r, out_w) = std::io::pipe().unwrap();
+    let server = std::thread::spawn(move || {
+        let session = Session { exporter: Some(std::sync::Arc::new(SlowExporter { steps: 3, gate: Some(std::sync::Mutex::new(rx)) })), ..Default::default() };
+        McpServer::new(Backend::headless(session)).serve(BufReader::new(in_r), out_w).unwrap();
+    });
+    let mut lines = BufReader::new(out_r).lines();
+    let mut next = || -> Value { serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap() };
+    for (id, command, params) in [
+        (1, "comp.new", json!({"width":16,"height":16})),
+        (2, "renderQueue.add", json!({"output":path})),
+        (3, "renderQueue.render", json!({})),
+        (4, "renderQueue.pause", json!({})),
+    ] {
+        let call = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"command_run","arguments":{"id":command,"params":params}}});
+        writeln!(in_w, "{call}").unwrap();
+        if id != 3 {
+            let reply = next();
+            assert_eq!(reply["id"], id, "{reply}");
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+        }
+    }
+    drop(in_w);
+    // The worker can pause either before opening the file or at a callback.
+    let _ = tx.send(());
+    let reply = next();
+    assert_eq!(reply["id"], 3);
+    assert!(reply.to_string().contains("UserStopped"), "{reply}");
+    assert!(!path.exists());
+    server.join().unwrap();
 }
