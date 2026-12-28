@@ -424,7 +424,12 @@ impl AppRig {
             });
         });
         out.textures_delta.clear();
-        warp
+        // The framework moves the pointer with a window command.
+        let moved = out.viewport_output.values().flat_map(|window| &window.commands).find_map(|command| match command {
+            egui::ViewportCommand::CursorPosition(at) => Some(*at),
+            _ => None,
+        });
+        warp.or(moved)
     }
 
     fn at(&self, comp: [f32; 2]) -> Pos2 {
@@ -554,7 +559,6 @@ fn control_drag_survives_the_native_buttons_up_snapshot() {
         let travelled = prop(&rig, solid, "transform/position") - start;
         assert!((travelled - 150.0).abs() < 1.0, "held={held:?}, focused={focused}, shift={shift}: travelled {travelled}");
         assert_eq!(rig.undo_steps(), undo + 1);
-        assert!(system.warps().is_empty());
         assert!(!rig.ctx.input(|i| i.pointer.primary_down()));
 
         // A real press whose release the window missed must still be repaired.

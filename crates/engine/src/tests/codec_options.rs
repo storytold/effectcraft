@@ -4,11 +4,48 @@ use effectcraft_project::render_queue::{Channels, CodecProfile, OpusApplication,
 use serde_json::json;
 
 use crate::Session;
+use crate::render_queue::PlannedOutput;
 
 fn session() -> Session {
     let mut s = Session::default();
     s.execute("file.openDemoProject", json!({})).unwrap();
     s
+}
+
+#[test]
+fn h264_preset_checks_the_final_output_format() {
+    use effectcraft_project::render_queue::H264Preset;
+    let mut s = session();
+    let item = s.execute("renderQueue.add", json!({"format":"prores"})).unwrap();
+    let id = &item["item"];
+    let set = "renderQueue.setOutputModule";
+    s.execute(set, json!({"item":id, "output":"clip.mp4", "h264Preset":"speed"})).unwrap();
+    let output = &s.project.render_queue[0].output;
+    assert_eq!(output.format, OutputFormat::H264);
+    assert_eq!(output.h264_preset, H264Preset::Speed);
+
+    assert!(s.execute(set, json!({"item":id, "output":"clip.mov", "h264Preset":"quality"})).is_err());
+    assert_eq!(s.project.render_queue[0].output.format, OutputFormat::H264);
+    assert!(s.execute(set, json!({"item":id, "format":"hevc", "output":"clip.mp4", "h264Preset":"speed"})).is_err());
+    s.execute(set, json!({"item":id, "format":"h264", "output":"clip.mov", "h264Preset":"quality"})).unwrap();
+    assert_eq!(s.project.render_queue[0].output.h264_preset, H264Preset::Quality);
+}
+
+#[test]
+fn h264_preset_survives_edits_and_rejects_invalid_options() {
+    use effectcraft_project::render_queue::H264Preset;
+    let mut s = session();
+    let item = s.execute("renderQueue.add", json!({"format":"h264", "h264Preset":"speed"})).unwrap();
+    let id = &item["item"];
+    let set = "renderQueue.setOutputModule";
+    s.execute(set, json!({"item":id, "bitrate":5000})).unwrap();
+    assert_eq!(s.project.render_queue[0].output.h264_preset, H264Preset::Speed);
+    for bad in [json!("fastest"), json!(42), json!({})] {
+        assert!(s.execute(set, json!({"item":id, "h264Preset":bad})).is_err());
+    }
+    assert!(s.execute(set, json!({"item":id, "format":"hevc", "h264Preset":"speed"})).is_err());
+    s.execute(set, json!({"item":id, "h264Preset":"Quality"})).unwrap();
+    assert_eq!(s.project.render_queue[0].output.h264_preset, H264Preset::Quality);
 }
 
 #[test]
@@ -216,6 +253,184 @@ fn append_bit_depth_follows_the_exr_bit_depth() {
     for (depth, tag) in [(ExrBitDepth::Half, "_16bpc"), (ExrBitDepth::Float, "_32bpc")] {
         item.output.exr_bit_depth = depth;
         let outs = s.outputs_of(&item, None).unwrap();
-        assert!(outs.iter().all(|(_, p)| p.contains(tag)), "{depth:?}: {outs:?}");
+        assert!(outs.iter().all(|o| o.path.contains(tag)), "{depth:?}: {outs:?}");
+    }
+}
+
+#[test]
+fn project_link_is_unavailable_and_cannot_be_enabled() {
+    let mut s = session();
+    let added = s.execute("renderQueue.add", json!({"format": "h264"})).unwrap();
+    let err = s.execute("renderQueue.setOutputModule", json!({"item": added["item"], "includeProjectLink": true, "bitrate": 1234})).unwrap_err();
+    assert!(err.to_string().contains("includeProjectLink"));
+    let current = s.execute("renderQueue.list", json!({})).unwrap();
+    assert_eq!(current["items"][0]["output"], added["output"]);
+    assert_eq!(added["output"]["include_project_link"], false);
+    let mut legacy = added["output"].clone();
+    legacy["include_project_link"] = json!(true);
+    let restored: effectcraft_project::render_queue::OutputModule = serde_json::from_value(legacy).unwrap();
+    assert!(!restored.include_project_link);
+}
+
+#[test]
+fn webm_opus_rate_follows_the_resolved_format() {
+    let mut s = session();
+    for params in [json!({"format": "webm", "sampleRate": 44100}), json!({"output": "movie.webm", "sampleRate": 96000})] {
+        let err = s.execute("renderQueue.add", params).unwrap_err();
+        assert!(err.to_string().contains("48000"), "{err}");
+    }
+    assert!(s.project.render_queue.is_empty());
+    let a = s.execute("renderQueue.add", json!({"format": "wav", "sampleRate": 44100})).unwrap();
+    assert_eq!(a["output"]["audio_sample_rate"], 44100);
+    let b = s.execute("renderQueue.setOutput", json!({"item": a["item"], "path": "movie.webm"})).unwrap();
+    assert_eq!(b["output"]["audio_sample_rate"], 48000);
+    let log = s.project.render_queue[0].output.describe();
+    assert!(log.iter().any(|(_, line)| line.contains("48000 Hz") && line.contains("Opus")), "{log:?}");
+    let back = s.execute("renderQueue.setOutput", json!({"item": a["item"], "path": "sound.wav"})).unwrap();
+    assert_eq!(back["output"]["audio_sample_rate"], a["output"]["audio_sample_rate"]);
+    let c = s.execute("renderQueue.add", json!({"format": "webm", "webmCodec": "av1", "sampleRate": 48000})).unwrap();
+    assert_eq!(c["output"]["audio_sample_rate"], b["output"]["audio_sample_rate"]);
+}
+
+#[test]
+fn audio_bitrate_is_an_opus_option_only() {
+    let mut s = session();
+    for format in ["h264", "hevc", "av1"] {
+        let err = s.execute("renderQueue.add", json!({"format": format, "audioBitrate": 96})).unwrap_err();
+        assert!(err.to_string().contains("AAC"), "{err}");
+    }
+    assert!(s.project.render_queue.is_empty());
+    let a = s.execute("renderQueue.add", json!({"output": "movie.webm", "audioBitrate": 96})).unwrap();
+    assert_eq!(a["output"]["opus_bitrate_kbps"], 96);
+    let err = s.execute("renderQueue.setOutputModule", json!({"item": a["item"], "format": "wav", "audioBitrate": 128})).unwrap_err();
+    assert!(err.to_string().contains("audioBitrate"));
+    assert_eq!(s.project.render_queue[0].output.format, OutputFormat::WebM);
+    let mono = s.execute("renderQueue.add", json!({"format": "h264", "audioChannels": "mono"})).unwrap();
+    let stereo = s.execute("renderQueue.add", json!({"format": "hevc", "audioChannels": "stereo"})).unwrap();
+    let target = mono["output"]["aac_target_kbps"].as_u64().unwrap();
+    assert_eq!(stereo["output"]["aac_target_kbps"], target * 2);
+    let log = s.project.render_queue[1].output.describe();
+    assert!(log.iter().any(|(_, line)| line.contains(&format!("AAC target {target} kbps"))), "{log:?}");
+}
+
+#[test]
+fn audio_options_skip_the_items_whose_format_cannot_use_them() {
+    let mut s = session();
+    let h = s.execute("renderQueue.add", json!({"format": "h264"})).unwrap()["item"].clone();
+    let w = s.execute("renderQueue.add", json!({"format": "webm"})).unwrap()["item"].clone();
+    let before = s.project.render_queue.clone();
+    let (hi, wi) = (0, 1);
+    s.execute("renderQueue.setOutputModule", json!({"items": [h, w], "sampleRate": 44100})).unwrap();
+    assert_eq!(s.project.render_queue[hi].output.audio_sample_rate, 44100);
+    assert_eq!(s.project.render_queue[wi].output.audio_sample_rate, before[wi].output.audio_sample_rate);
+
+    s.execute("renderQueue.setOutputModule", json!({"items": [h, w], "audioBitrate": 33})).unwrap();
+    assert_eq!(s.project.render_queue[wi].output.opus_bitrate_kbps, 33);
+    assert_eq!(s.project.render_queue[hi].output.opus_bitrate_kbps, before[hi].output.opus_bitrate_kbps);
+
+    let other = if before[wi].output.opus_application == OpusApplication::Voip { "audio" } else { "voice" };
+    s.execute("renderQueue.setOutputModule", json!({"items": [h, w], "opusApplication": other})).unwrap();
+    assert_ne!(s.project.render_queue[wi].output.opus_application, before[wi].output.opus_application);
+    assert_eq!(s.project.render_queue[hi].output.opus_application, before[hi].output.opus_application);
+
+    // An option no selected item can use still fails with the single-item error, changing nothing.
+    let h2 = s.execute("renderQueue.add", json!({"format": "h264"})).unwrap()["item"].clone();
+    let snapshot = s.project.render_queue.clone();
+    let err = s.execute("renderQueue.setOutputModule", json!({"items": [h, h2], "audioBitrate": 33})).unwrap_err();
+    assert!(err.to_string().contains("AAC"), "{err}");
+    let err = s.execute("renderQueue.setOutputModule", json!({"items": [h, h2], "opusApplication": "voice"})).unwrap_err();
+    assert!(err.to_string().contains("opusApplication"), "{err}");
+    assert_eq!(s.project.render_queue, snapshot);
+}
+
+#[test]
+fn output_depth_follows_each_writer_even_when_the_render_is_deep() {
+    use effectcraft_project::render_queue::{AudioFormat, OutputModule, RenderQueueItem};
+    let mut s = session();
+    s.execute("file.projectSettings", json!({"bitDepth":32})).unwrap();
+    s.execute("prefs.set", json!({"values": {"export.appendBitsToName": true}})).unwrap();
+    let mut item = RenderQueueItem::new(1, s.active_comp_id().unwrap());
+    let module = |format, codec, audio| {
+        let mut om = OutputModule::for_format(format);
+        om.codec.profile = CodecProfile::Main10;
+        om.webm_codec = codec;
+        om.audio_format = audio;
+        om
+    };
+    use AudioFormat::{F32, S24};
+    use OutputFormat::*;
+    use WebmVideoCodec::{Av1 as WebAv1, Vp9};
+    item.output = module(PngSequence, Vp9, S24);
+    item.extra_outputs = vec![
+        module(TiffSequence, Vp9, S24),
+        module(Hevc, Vp9, S24),
+        module(Av1, Vp9, S24),
+        module(WebM, Vp9, S24),
+        module(WebM, WebAv1, S24),
+        module(Wav, Vp9, S24),
+        module(Aiff, Vp9, F32),
+    ];
+    let paths = s.outputs_of(&item, None).unwrap();
+    let depths = [8, 8, 10, 10, 8, 10, 24, 32];
+    assert_eq!(paths.len(), depths.len());
+    for (PlannedOutput { item: om, path, .. }, bits) in paths.iter().zip(depths) {
+        assert!(path.contains(&format!("_{bits}bpc")), "{:?} {path}", om.output.format);
+    }
+}
+
+#[test]
+fn format_depths_and_selected_depth_distinguish_main10_from_vp9() {
+    let mut s = session();
+    let formats = s.execute("renderQueue.formats", json!({})).unwrap();
+    let depths = |id| formats["formats"].as_array().unwrap().iter().find(|f| f["id"] == id).unwrap()["bitDepths"].clone();
+    assert_eq!(depths("Hevc"), json!([8, 10]));
+    assert_eq!(formats["webmBitDepths"]["vp9"], json!([8]));
+    assert_eq!(formats["webmBitDepths"]["av1"], depths("Av1"));
+    assert_eq!(depths("TargaSequence"), json!([8]));
+    assert_eq!(depths("Wav"), json!([16, 24, 32]));
+    let a = s.execute("renderQueue.add", json!({"format":"webm","webmCodec":"av1","profile":"main10"})).unwrap();
+    assert_eq!(a["outputBits"], 10);
+    let b = s.execute("renderQueue.setOutputModule", json!({"item": a["item"],"webmCodec":"vp9"})).unwrap();
+    assert_eq!(b["outputBits"], 8);
+}
+
+#[test]
+fn sixteen_bit_sequences_are_opt_in_and_independent_of_render_depth() {
+    let mut s = session();
+    let a = s.execute("renderQueue.add", json!({"format":"png","colorDepth":"32"})).unwrap();
+    assert_eq!((&a["renderBits"], &a["outputBits"]), (&json!(32), &json!(8)));
+    let b = s.execute("renderQueue.setOutputModule", json!({"item":a["item"],"stillBitDepth":16})).unwrap();
+    assert_eq!(b["outputBits"], 16);
+    let c = s.execute("render.addOutputModule", json!({"item":a["item"],"format":"tiff","stillBitDepth":16})).unwrap();
+    assert_eq!(c["extraOutputs"][0]["outputBits"], 16);
+    for (format, depth) in [("png", 32), ("jpeg", 16), ("tga", 16)] {
+        assert!(s.execute("renderQueue.setOutputModule", json!({"item":a["item"],"format":format,"stillBitDepth":depth})).is_err());
+    }
+}
+
+#[test]
+fn queue_reports_the_depth_tagged_destinations_the_writer_uses() {
+    let mut s = session();
+    s.execute("prefs.set", json!({"values": {"export.appendBitsToName": true}})).unwrap();
+    let a = s.execute("renderQueue.add", json!({"format":"hevc","profile":"main10","log":"plusSettings"})).unwrap();
+    s.execute("render.addOutputModule", json!({"item":a["item"],"format":"tiff","stillBitDepth":16})).unwrap();
+    let list = s.execute("renderQueue.list", json!({})).unwrap();
+    let item = &list["items"][0];
+    let paths = s.outputs_of(&s.project.render_queue[0], None).unwrap();
+    assert_eq!(item["outputPath"], paths[0].path);
+    assert_eq!(item["extraOutputs"][0]["outputPath"], paths[1].path);
+    assert_eq!(item["logPath"], effectcraft_project::render_queue::log_path(&paths[0].path));
+}
+
+#[test]
+fn queued_frames_and_proxies_report_the_tag_without_changing_the_template() {
+    let mut s = session();
+    s.execute("prefs.set", json!({"values": {"export.appendBitsToName": true}})).unwrap();
+    for (command, params) in [("comp.saveFrameAs", json!({"queue":true})), ("file.createProxy", json!({"kind":"movie"}))] {
+        let result = s.execute(command, params).unwrap();
+        let item = s.project.render_queue.last().unwrap();
+        let destination = &s.outputs_of(item, None).unwrap()[0].path;
+        assert_eq!(result["output"], *destination, "{command}");
+        assert_ne!(s.resolve_output(item).as_ref(), Some(destination), "{command}");
     }
 }

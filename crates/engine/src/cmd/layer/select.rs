@@ -75,7 +75,8 @@ pub(crate) fn select_layers(st: &mut crate::EditorState, ids: Vec<LayerId>) {
 
 // Return the existing anchor and the next selectable index (not the boundary fallback).
 fn layer_step(comp: &Comp, selected: &[LayerId], add: bool, dir: i64) -> (Option<(usize, LayerId)>, Option<usize>) {
-    let mut placed = selected.iter().filter_map(|id| comp.layers.iter().position(|l| l.id == *id).map(|i| (i, *id)));
+    let position = crate::doc_state::layer_positions(comp, if add { selected.len() } else { 1 });
+    let mut placed = selected.iter().filter_map(|id| position(*id).map(|i| (i, *id)));
     // A plain step goes on from the first selected layer. Extending grows the end it steps from:
     // the lowest selected layer going down, the topmost going up.
     let from = match (add, dir > 0) {

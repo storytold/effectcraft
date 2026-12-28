@@ -38,6 +38,42 @@ impl EffectcraftApp {
         Ok(())
     }
 
+    /// Change a setting the app keeps up to date itself (the Video Preview window's position and
+    /// its closing), not one the user edits in Settings. While the Settings dialog holds its copy
+    /// for Cancel, the change goes into both the live settings and that copy, so Cancel keeps
+    /// it, and only that one key is written into the saved settings (the document in the config
+    /// store, not the dialog's copy, which predates settings other writers saved since it opened):
+    /// the dialog's unconfirmed edits stay out of the config store until OK, and what was saved
+    /// meanwhile stays saved.
+    pub fn set_app_pref(&mut self, key: &str, value: serde_json::Value) -> Result<(), String> {
+        let Some(mut confirmed) = self.dialog_state.prefs_snapshot.take() else {
+            return self.set_pref(key, value);
+        };
+        let result = confirmed.set(key, value.clone()).and_then(|()| self.session.prefs.set(key, value.clone()));
+        if result.is_ok() {
+            confirmed.normalize();
+            self.session.prefs_changed();
+            self.save_saved_pref(key, value, &confirmed);
+        }
+        self.dialog_state.prefs_snapshot = Some(confirmed);
+        result
+    }
+
+    /// Write `key` into the settings document in the config store. `confirmed` (the settings the
+    /// Settings dialog opened with) stands in for a document that is missing.
+    fn save_saved_pref(&self, key: &str, value: serde_json::Value, confirmed: &effectcraft_engine::prefs::Prefs) {
+        use effectcraft_engine::prefs::{PREFS_FILE, Prefs};
+        let Some(config) = &self.session.config else { return };
+        let mut saved = config.read(PREFS_FILE).map_or_else(|| confirmed.clone(), |text| Prefs::from_json(&text));
+        if saved.set(key, value).is_err() {
+            return;
+        }
+        saved.normalize();
+        if let Err(e) = config.write(PREFS_FILE, &saved.to_json()) {
+            log::warn!("saving settings: {e}");
+        }
+    }
+
     /// Show theme `k`: the appearance mode becomes its family's (Dark or Light), and `k` that
     /// family's theme.
     pub fn set_theme(&mut self, ctx: &egui::Context, k: theme::ThemeKind) {

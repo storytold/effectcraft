@@ -22,6 +22,7 @@ mod mask_feather;
 mod motion_tile;
 mod nested;
 mod paint;
+mod placement;
 mod plugin_params;
 mod proxy_cache;
 mod raster_clip;
@@ -44,6 +45,42 @@ fn setup() -> (Project, ItemId, Comp) {
 fn solid(p: &mut Project, comp: &Comp, color: [f32; 3], w: u32, h: u32) -> effectcraft_project::Layer {
     let sid = p.add_item("Solid", Label::Red, None, ItemKind::Solid(Solid { color, width: w, height: h, pixel_aspect: 1.0 }));
     build::layer(p, comp, "Solid", LayerSource::Solid { item: sid }, (w, h), None)
+}
+
+#[test]
+fn frame_lookup_matches_parent_walk_across_edits_and_samples() {
+    let (mut p, cid, mut comp) = setup();
+    let mut child = solid(&mut p, &comp, [1.0; 3], 10, 10);
+    let mut parent = build::layer(&mut p, &comp, "Parent", LayerSource::Null, (10, 10), None);
+    parent.props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([1.0; 3])), Keyframe::new(Tick::from_seconds_f64(1.0), Value::Vec3([5.0; 3]))];
+    child.parent = Some(parent.id);
+    comp.layers.push(child);
+    comp.layers.push(parent);
+
+    let check = |c: &Comp| {
+        let lookup = crate::eval::FrameLookup::new(c);
+        let r = crate::Renderer { frame_lookup: Some(&lookup), ..crate::Renderer::new(&p, &crate::NoFootage, Default::default()) };
+        for t in [Tick::ZERO, Tick::from_seconds_f64(0.5)] {
+            let ctx = crate::EvalCtx::new(&p, cid, c, t);
+            for layer in &c.layers {
+                assert_eq!(r.world_matrix(&ctx, layer), ctx.world_matrix(layer));
+            }
+        }
+    };
+    check(&comp);
+    // A malformed stack can repeat an ID. The first matching parent still wins.
+    let mut duplicate = comp.layers[1].clone();
+    duplicate.props.prop_mut("transform/position").unwrap().keys.clear();
+    comp.layers.push(duplicate);
+    check(&comp);
+    comp.layers.pop();
+    comp.layers.reverse();
+    check(&comp);
+    comp.layers[0].parent = Some(comp.layers[1].id);
+    check(&comp);
+    comp.layers.remove(0);
+    check(&comp);
 }
 
 #[test]
@@ -1422,6 +1459,8 @@ fn set_channels_samples_a_transformed_shape_in_composition_space() {
                 ("setRedTo", Value::Enum(3)),
                 ("sourceLayer4", Value::Layer(Some(shape_id))),
                 ("sourceLayer4Source", Value::Enum(source)),
+                // Placed through the receiver in the comp, not stretched into it.
+                ("stretchLayersToFit", Value::Bool(false)),
             ],
         );
         p.comp_mut(cid).unwrap().layers = vec![receiver, shape, parent].into();
@@ -1495,7 +1534,7 @@ fn set_channels_cache_key_follows_the_receiver_parent_at_echoed_times() {
         &mut receiver,
         "ec.channel.setchannels",
         [100.0, 50.0],
-        &[("sourceLayer4", Value::Layer(Some(shape_id))), ("sourceLayer4Source", Value::Enum(0))],
+        &[("sourceLayer4", Value::Layer(Some(shape_id))), ("sourceLayer4Source", Value::Enum(0)), ("stretchLayersToFit", Value::Bool(false))],
     );
     add_effect(
         &mut p,
@@ -1567,6 +1606,88 @@ fn set_channels_on_a_small_adjustment_layer_keeps_comp_coordinates() {
         };
         assert!(at(150.0, 40.0) > 0.99, "mode {source}: the source stays at its comp position");
         assert!(at(100.0, 40.0) < 0.01, "mode {source}: nothing is shifted by the size difference");
+    }
+}
+
+/// Pixel bounds `[x0, y0, x1, y1]` (inclusive) of what is more than half opaque in `img`.
+fn opaque_bounds(img: &crate::Image) -> Option<[f64; 4]> {
+    let mut bounds: Option<[f64; 4]> = None;
+    for y in 0..img.height {
+        for x in 0..img.width {
+            if img.get(i64::from(x), i64::from(y))[3] > 0.5 {
+                let (x, y) = (f64::from(x), f64::from(y));
+                bounds = Some(bounds.map_or([x, y, x, y], |[x0, y0, x1, y1]| [x0.min(x), y0.min(y), x1.max(x), y1.max(y)]));
+            }
+        }
+    }
+    bounds
+}
+
+/// #5285: with Stretch Layers to Fit, a text or shape source's comp-sized canvas (the source
+/// placed in the comp) is scaled into a receiver smaller than the comp. Without it, the source
+/// stays where the receiver covers it in the comp.
+#[test]
+fn set_channels_stretches_a_text_or_shape_source_into_a_smaller_receiver() {
+    // `setup`'s 200×100 comp; the 100×50 receiver covers comp pixels [50, 150) × [25, 75).
+    let (cw, ch) = (200.0, 100.0);
+    let (rx, ry, rw, rh) = (50.0, 25.0, 100.0, 50.0);
+    for text in [true, false] {
+        let kind = if text { "text" } else { "shape" };
+        // The source drawn on its own (`None`), or read by the receiver's Set Channels alpha.
+        let scene = |stretch: Option<bool>| {
+            let (mut p, cid, comp) = setup();
+            let mut source = if text {
+                let doc = TextDoc { text: "HI".into(), size: 30.0, ..Default::default() };
+                let mut layer = build::layer(&mut p, &comp, "Source", LayerSource::Text, (200, 100), None);
+                layer.props.prop_mut("text/sourceText").unwrap().value = Value::Text(Box::new(doc));
+                layer
+            } else {
+                hidden_rectangle(&mut p, &comp, 40.0, 30.0)
+            };
+            source.props.prop_mut("transform/anchor").unwrap().value = Value::Vec3([0.0; 3]);
+            source.props.prop_mut("transform/position").unwrap().value = Value::Vec3([40.0, 40.0, 0.0]);
+            source.switches.video = stretch.is_none();
+            let source_id = source.id.0;
+            let layers = match stretch {
+                None => vec![source],
+                Some(stretch) => {
+                    let mut receiver = solid(&mut p, &comp, [0.0, 0.0, 1.0], 100, 50);
+                    receiver.props.prop_mut("transform/position").unwrap().value = Value::Vec3([rx + rw / 2.0, ry + rh / 2.0, 0.0]);
+                    add_effect(
+                        &mut p,
+                        &mut receiver,
+                        "ec.channel.setchannels",
+                        [rw, rh],
+                        &[("sourceLayer4", Value::Layer(Some(source_id))), ("stretchLayersToFit", Value::Bool(stretch))],
+                    );
+                    vec![receiver, source]
+                }
+            };
+            p.comp_mut(cid).unwrap().layers = layers.into();
+            opaque_bounds(&render_frame(&p, cid, Tick::ZERO, 1.0))
+        };
+
+        let drawn = scene(None).unwrap_or_else(|| panic!("{kind}: the source is drawn"));
+        let covered = [drawn[0].max(rx), drawn[1].max(ry), drawn[2].min(rx + rw - 1.0), drawn[3].min(ry + rh - 1.0)];
+        assert!(
+            drawn[0] < rx && covered[0] < covered[2] && covered[1] < covered[3],
+            "{kind}: the source should cross the receiver's left edge, away from the comp centre: {drawn:?}"
+        );
+
+        // The comp's pixel edges land on the receiver at its scale, from its corner.
+        let (sx, sy) = (rw / cw, rh / ch);
+        let expected = [rx + drawn[0] * sx, ry + drawn[1] * sy, rx + (drawn[2] + 1.0) * sx - 1.0, ry + (drawn[3] + 1.0) * sy - 1.0];
+        let stretched = scene(Some(true)).unwrap_or_else(|| panic!("{kind}: the stretched source reaches the receiver"));
+        assert!(
+            stretched.iter().zip(expected).all(|(got, want)| (got - want).abs() <= 1.5),
+            "{kind}: stretched to {stretched:?}, but the comp scaled into the receiver puts it at {expected:?}"
+        );
+
+        let unstretched = scene(Some(false)).unwrap_or_else(|| panic!("{kind}: the unstretched source reaches the receiver"));
+        assert!(
+            unstretched.iter().zip(covered).all(|(got, want)| (got - want).abs() <= 1.0),
+            "{kind}: unstretched at {unstretched:?}, but the receiver covers the source at {covered:?}"
+        );
     }
 }
 
@@ -1656,7 +1777,13 @@ fn set_channels_keeps_a_source_that_crosses_a_3d_receivers_horizon() {
     floor.switches.three_d = true;
     floor.props.prop_mut("transform/position").unwrap().value = Value::Vec3([100.0, 90.0, 0.0]);
     floor.props.prop_mut("transform/rotationX").unwrap().value = Value::Scalar(90.0);
-    add_effect(&mut p, &mut floor, "ec.channel.setchannels", [200.0, 200.0], &[("sourceLayer4", Value::Layer(Some(shape_id)))]);
+    add_effect(
+        &mut p,
+        &mut floor,
+        "ec.channel.setchannels",
+        [200.0, 200.0],
+        &[("sourceLayer4", Value::Layer(Some(shape_id))), ("stretchLayersToFit", Value::Bool(false))],
+    );
     p.comp_mut(cid).unwrap().layers = vec![floor, shape].into();
     let frame = render_frame(&p, cid, Tick::ZERO, 1.0);
     for y in [85, 92] {
@@ -1702,7 +1829,13 @@ fn set_channels_keeps_a_source_over_a_3d_receiver_wider_than_its_effect_domain()
     receiver.switches.three_d = true;
     receiver.props.prop_mut("transform/scale").unwrap().value = Value::Vec3([50.0, 50.0, 100.0]);
     receiver.props.prop_mut("transform/rotationY").unwrap().value = Value::Scalar(10.0);
-    add_effect(&mut p, &mut receiver, "ec.channel.setchannels", [200.0, 100.0], &[("sourceLayer4", Value::Layer(Some(cover_id)))]);
+    add_effect(
+        &mut p,
+        &mut receiver,
+        "ec.channel.setchannels",
+        [200.0, 100.0],
+        &[("sourceLayer4", Value::Layer(Some(cover_id))), ("stretchLayersToFit", Value::Bool(false))],
+    );
     p.comp_mut(cid).unwrap().layers = vec![receiver, cover].into();
     let frame = render_frame(&p, cid, Tick::ZERO, 1.0);
     for x in [5, 100, 195] {
@@ -1890,8 +2023,22 @@ fn layer_dependencies_remain_cacheable_and_invalidate_only_related_edits() {
     let owner_id = p.comp(cid).unwrap().layers[0].id;
     p.comp_mut(cid).unwrap().layers[1].props.prop_mut("effects/#1/blendWithLayer").unwrap().value = Value::Layer(Some(owner_id.0));
     let comp = p.comp(cid).unwrap();
-    let ctx = crate::EvalCtx::new(&p, cid, comp, Tick::ZERO);
+    let mut ctx = crate::EvalCtx::new(&p, cid, comp, Tick::ZERO);
     assert!(crate::cache::layer_key(&ctx, &comp.layers[0], 1.0, false, false).is_none(), "cycles decline caching without recursion");
+
+    // An instance override or key can replace the back edge with a safe self read.
+    let source = &comp.layers[1];
+    let prop = source.props.prop("effects/#1/blendWithLayer").unwrap().uid;
+    let value = Value::Layer(Some(source.id.0));
+    let overrides = [crate::PropertyOverride { layer: source.id, prop, value: value.clone(), keys: vec![], font: false }];
+    ctx.property_overrides = &overrides;
+    assert!(crate::cache::layer_key(&ctx, &comp.layers[0], 1.0, false, false).is_some());
+
+    let reference = p.comp_mut(cid).unwrap().layers[1].props.prop_mut("effects/#1/blendWithLayer").unwrap();
+    reference.keys.push(Keyframe::new(Tick::ZERO, value));
+    let comp = p.comp(cid).unwrap();
+    let ctx = crate::EvalCtx::new(&p, cid, comp, Tick::ZERO);
+    assert!(crate::cache::layer_key(&ctx, &comp.layers[0], 1.0, false, false).is_some());
 }
 
 #[test]
@@ -2547,4 +2694,67 @@ fn elongated_solids_stay_within_the_pixel_cap_after_rounding() {
     assert_eq!(solid_size(4000, 4000, 1.0), (1.0, 4000, 4000));
     let (s, pw, ph) = solid_size(5000, 5000, 1.0);
     assert!((s - 0.8).abs() < 0.01 && pw * ph <= 16_000_000);
+}
+
+#[test]
+fn precomp_cycle_checks_distinguish_direction_and_snapshot() {
+    let (mut p, root, comp) = setup();
+    let mut parent = root;
+    for _ in 0..64 {
+        let child = p.add_item("Nested", Label::Sandstone, None, ItemKind::Comp(comp.clone().into()));
+        let layer = build::layer(&mut p, &comp, "Child", LayerSource::Comp { item: child }, (200, 100), None);
+        p.comp_mut(parent).unwrap().layers.push(layer);
+        parent = child;
+    }
+    let mut cyclic = p.clone();
+    let back = build::layer(&mut cyclic, &comp, "Back", LayerSource::Comp { item: root }, (200, 100), None);
+    cyclic.comp_mut(parent).unwrap().layers.push(back);
+    for project in [&p, &cyclic] {
+        let checks = crate::pipeline::CycleChecks::default();
+        let r = crate::Renderer { cycle_checks: Some(&checks), ..crate::Renderer::new(project, &crate::NoFootage, Default::default()) };
+        for (outer, inner) in [(root, parent), (parent, root), (root, root), (root, ItemId(u64::MAX))] {
+            let expected = project.comp_contains(outer, inner);
+            assert_eq!(r.comp_contains(outer, inner), expected);
+            assert_eq!(r.nested().comp_contains(outer, inner), expected);
+        }
+    }
+}
+
+#[test]
+fn track_matte_bounds_match_full_frame_bits() {
+    use effectcraft_project::{Quality, Sampling};
+    let (mut p, cid, comp) = setup();
+    let mut matte = solid(&mut p, &comp, [0.1, 0.8, 0.6], 16, 13);
+    matte.props.prop_mut("transform/position").unwrap().value = Value::Vec3([6.25, 7.5, 0.0]);
+    matte.switches.video = false;
+    let mut fill = solid(&mut p, &comp, [0.25, 0.4, 1.0], 11, 9);
+    fill.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(73.0);
+    let c = p.comp_mut(cid).unwrap();
+    c.layers.push(matte);
+    c.layers.push(fill);
+    let r = crate::Renderer::new(&p, &crate::NoFootage, Default::default());
+    let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+    let mut layer = ctx.comp.layers[1].clone();
+    for kind in [MatteKind::Alpha, MatteKind::Luma, MatteKind::AlphaInverted, MatteKind::LumaInverted] {
+        layer.track_matte = Some(TrackMatte { layer: ctx.comp.layers[0].id, kind });
+        for (quality, sampling) in [(Quality::Draft, Sampling::Bilinear), (Quality::Best, Sampling::Bilinear), (Quality::Best, Sampling::Bicubic)] {
+            layer.switches.quality = quality;
+            layer.switches.sampling = sampling;
+            for (x, preserve) in [(0.25, true), (12.75, false), (1e9, false)] {
+                layer.preserve_transparency = preserve;
+                layer.props.prop_mut("transform/position").unwrap().value = Value::Vec3([x, 5.25, 0.0]);
+                let mut actual = crate::Image::filled(200, 100, [0.2, -0.0, -0.1, 0.63]);
+                let mut full = actual.clone();
+                let mut iso = crate::Image::new(200, 100);
+                let st = r.styled_to_blend(r.styled(&ctx, &layer, None).unwrap());
+                r.place(&ctx, &layer, &st.body, &mut iso, BlendMode::Normal, 1.0);
+                r.composite_iso(&ctx, &layer, iso, &mut full, ctx.opacity(&layer) as f32);
+                r.draw_layer(&ctx, &layer, &mut actual, false);
+                assert!(
+                    actual.data.iter().zip(&full.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)),
+                    "{kind:?} {quality:?} {sampling:?} at {x}"
+                );
+            }
+        }
+    }
 }

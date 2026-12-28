@@ -234,6 +234,86 @@ fn shape_group_inner_contents_is_elided() {
     );
 }
 
+/// UU shows modified shape properties under their owners, alongside the layer's own Position.
+#[test]
+fn uu_reveals_modified_shape_contents_under_their_groups() {
+    let mut session = effectcraft_engine::Session::default();
+    session.execute("comp.new", json!({"width": 1000, "height": 900, "duration": 2})).unwrap();
+    session.execute("layer.newShape", json!({"kind": "rect", "size": [200, 200], "fill": "#ff0000"})).unwrap();
+    let size = "contents/group/contents/rect/size";
+    let color = "contents/group/contents/fill/color";
+    for (path, value) in [(size, json!([500, 800])), (color, json!([0, 1, 0, 1])), ("transform/position", json!([310, 450]))] {
+        session.execute("prop.set", json!({"layer": "#1", "path": path, "value": value})).unwrap();
+    }
+    let mut app = EffectcraftApp::new(session);
+    let ctx = egui::Context::default();
+    let press_u = |app: &mut EffectcraftApp| crate::menus::invoke(app, &ctx, "anim.reveal", json!({"kind": "keyframes"})).unwrap();
+    press_u(&mut app);
+    assert_eq!(labels(&app), ["Shape Layer 1"]);
+    press_u(&mut app);
+    assert_eq!(
+        labels(&app),
+        ["Shape Layer 1", "  >Contents", "    >Rectangle 1", "      >Rectangle Path 1", "        Size", "      >Fill 1", "        Color", "  Position"]
+    );
+    // Pressing U outside the double-press interval hides the reveal.
+    app.last_reveal = Some(("keyframes".into(), -10.0));
+    press_u(&mut app);
+    assert_eq!(labels(&app), ["Shape Layer 1"]);
+
+    // A later single U still lists keyframes as flat rows, even after UU opened their groups.
+    app.session.execute("prop.toggleAnimation", json!({"layer": "#1", "path": size})).unwrap();
+    app.last_reveal = Some(("keyframes".into(), -10.0));
+    press_u(&mut app);
+    assert_eq!(labels(&app), ["Shape Layer 1", "  Size"]);
+}
+
+#[test]
+fn uu_omits_empty_contents_when_the_viewer_reveals_whole_shape_groups() {
+    let mut s = effectcraft_engine::Session::default();
+    s.execute("comp.new", json!({"width": 640, "height": 360, "duration": 2})).unwrap();
+    let left = s.execute("shape.newShape", json!({"kind": "rect", "position": [200, 150], "size": [100, 100]})).unwrap();
+    let right = s.execute("shape.newShape", json!({"layer": left["layer"], "kind": "ellipse", "position": [400, 150], "size": [100, 100]})).unwrap();
+    let mut app = EffectcraftApp::new(s);
+    crate::menus::invoke(&mut app, &egui::Context::default(), "anim.reveal", json!({"kind": "modified"})).unwrap();
+
+    // A viewer pick reveals the whole group alongside the UIDs already shown by UU.
+    let has_contents = |app: &EffectcraftApp| labels(app).iter().any(|row| row == "  >Contents");
+    app.ui.timeline.reveal_props.insert(left["group"].as_u64().unwrap());
+    assert!(has_contents(&app), "the other group's edits still need their parent");
+    app.ui.timeline.reveal_props.insert(right["group"].as_u64().unwrap());
+    let rows = labels(&app);
+    assert!(!has_contents(&app), "both groups already have their own rows: {rows:?}");
+    assert_eq!(rows.iter().filter(|r| r.trim() == "Size").count(), 2);
+}
+
+#[test]
+fn uu_does_not_open_an_empty_layer_for_hidden_shape_edits() {
+    let mut s = effectcraft_engine::Session::default();
+    s.execute("comp.new", json!({"width": 640, "height": 360, "duration": 2})).unwrap();
+    let shape = s.execute("layer.newShape", json!({"kind": "rect", "size": [200, 200], "fill": "#ff0000", "fillBlend": "multiply"})).unwrap();
+    let id = shape["layer"].as_u64().unwrap();
+    let size = s.active_comp().unwrap().layer(LayerId(id)).unwrap().props.prop("contents/group/contents/rect/size").unwrap().uid;
+    let mut app = EffectcraftApp::new(s);
+    let ctx = egui::Context::default();
+    let reveal = |app: &mut EffectcraftApp| crate::menus::invoke(app, &ctx, "anim.reveal", json!({"kind": "modified"})).unwrap();
+    let check_closed = |app: &mut EffectcraftApp| {
+        assert_eq!(reveal(app)["props"], json!([]));
+        assert!(!app.ui.timeline.open_layers.contains(&id));
+        assert!(app.ui.timeline.reveal_props.is_empty());
+    };
+
+    // Fill Blend Mode affects the picture but has no Timeline row.
+    check_closed(&mut app);
+    app.session.execute("prop.set", json!({"layer": id, "prop": size, "value": [500, 800]})).unwrap();
+    assert_eq!(reveal(&mut app)["props"], json!([{"layer": id, "prop": size}]));
+    assert!(labels(&app).iter().any(|label| label.trim() == "Size"));
+
+    app.session.execute("prop.set", json!({"layer": id, "prop": size, "value": [200, 200]})).unwrap();
+    check_closed(&mut app);
+    app.session.execute("prop.setExpression", json!({"layer": id, "path": "contents/group/contents/fill/blend", "expression": "value"})).unwrap();
+    check_closed(&mut app);
+}
+
 #[test]
 fn columns_toggle_and_layout() {
     let mut app = app();

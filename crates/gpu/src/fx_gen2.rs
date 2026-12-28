@@ -8,7 +8,8 @@
 //! segments (`effects::paint_plan`), audio marks (`effects::marks_plan`: the FFT and peak
 //! analysis), glyph strokes (`effects::text_passes`), live waves and their contour
 //! (`effects::radio_plan`), Paint Bucket's flood-filled region and Eyedropper Fill's sampled
-//! colour (both over the read-back layer). The plans' segments and polygons are binned into
+//! colour (Paint Bucket reads back the whole layer, Eyedropper Fill only its sample
+//! rectangle). The plans' segments and polygons are binned into
 //! 16 × 16 tiles on the CPU and rasterised here with the CPU's coverage functions
 //! (`raster_segs`' smooth round caps, `raster_convex`'s 4 × 4 samples); the colouring, glows
 //! (util::gauss_plane) and compositing run here too. Beam, Lens Flare, CC Glue Gun and CC
@@ -536,8 +537,9 @@ fn paint_bucket(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
 }
 
 fn eyedropper(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
-    let cpu = cpu_buf(e, &b, true)?;
-    let fill = effectcraft_effects::eyedropper_color(ctx, &cpu);
+    let sample = effectcraft_effects::EyedropperSample::new(ctx, &cpu_buf(e, &b, false)?);
+    let rect @ [x, y, w, h] = sample.rect();
+    let fill = if w == 0 || h == 0 { [0.0; 4] } else { sample.color(&e.download_rect(&b.img, rect)?, [x, y]) };
     let mut p = Params::default();
     p.u[0][0] = ctx.params.b("maintainOriginalAlpha") as u32;
     p.f[0] = fill;

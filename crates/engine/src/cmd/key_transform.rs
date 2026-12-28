@@ -89,6 +89,7 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
                 if (stretch - 100.0).abs() < 1e-9 { d } else { Tick((d.0 as f64 * 100.0 / stretch) as i64) }
             };
             let Some(pr) = layer.props.find_mut(uid) else { continue };
+            let mut times: std::collections::HashSet<_> = times.into_iter().collect();
             let (mut moved, mut kept): (Vec<Keyframe>, Vec<Keyframe>) = pr.keys.drain(..).partition(|k| times.contains(&k.time));
             for k in &mut moved {
                 k.time = to_layer(map_t(to_comp(k.time)));
@@ -103,7 +104,11 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
             // Transformed keys win over unselected keys at the same time.
-            kept.retain(|k| !moved.iter().any(|m| m.time == k.time));
+            if !kept.is_empty() {
+                times.clear();
+                times.extend(moved.iter().map(|k| k.time));
+                kept.retain(|k| !times.contains(&k.time));
+            }
             moved.sort_by_key(|k| k.time);
             moved.dedup_by_key(|k| k.time);
             for k in &moved {

@@ -64,7 +64,7 @@ pub fn errors_in(ctx: &EvalCtx, check: Option<fn(&str) -> std::result::Result<()
             return None;
         }
         let mut props: Vec<(&Property, &Expression)> = vec![];
-        l.props.walk("", &mut |_, p| {
+        l.props.visit_props(&mut |p| {
             if let Some(e) = p.expr.as_ref().filter(|e| !e.text.trim().is_empty()) {
                 props.push((p, e));
             }

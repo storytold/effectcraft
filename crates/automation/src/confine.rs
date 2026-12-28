@@ -6,8 +6,8 @@
 //! `engine.batch`) is checked before it runs: its file parameters must be absolute paths inside
 //! the roots (symbolic links resolved, no `..`), any other absolute path in its parameters too,
 //! and commands that write to a file they are not given (Save, Increment and Save, rendering the
-//! Render Queue) are checked against where they would write. Queueing a render without naming
-//! its output needs a saved project, because the default output of an unsaved one is the home
+//! Render Queue, the media a template import extracts beside the template) are checked against
+//! where they would write. Queueing a render without naming its output needs a saved project, because the default output of an unsaved one is the home
 //! folder. In a headless session the footage and other files a project or an imported file names
 //! are read only inside the roots ([`ConfinedFootage`], [`ConfinedServices`]). The desktop app
 //! lists folders itself, so over the bridge a command that would take a file outside the read
@@ -236,6 +236,11 @@ pub enum Lookup {
     /// `output` (Render Queue, Pre-render, Create Proxy) writes beside it, or to the home folder
     /// before the first save.
     QueueDefault,
+    /// Where importing the template at this path extracts its media: the `<name> Media` folder
+    /// beside it, written to (#2121). Needs no app query: the template is read and the folder
+    /// worked out here, because the app's `essential.templateInfo` reply can be the template's
+    /// own manifest.
+    TemplateMedia(String),
 }
 
 impl Confinement {
@@ -295,11 +300,13 @@ impl Confinement {
             let empty = Value::Object(Default::default());
             let params = if params.is_null() { &empty } else { params };
             for lookup in self.check_command(id, params).map_err(|e| e.to_string())? {
-                let query = match lookup {
+                let query = match &lookup {
                     Lookup::ProjectFile | Lookup::ProjectRead | Lookup::QueueDefault => "project.summary",
                     Lookup::RenderOutputs => "renderQueue.list",
+                    // Checked from the template file itself, not from a reply.
+                    Lookup::TemplateMedia(_) => "",
                 };
-                let found = session.execute(query, empty.clone()).map_err(|e| e.to_string())?;
+                let found = if query.is_empty() { Value::Null } else { session.execute(query, empty.clone()).map_err(|e| e.to_string())? };
                 self.check_lookup(&lookup, &found).map_err(|e| e.to_string())?;
             }
             Ok(())
@@ -336,6 +343,16 @@ impl Confinement {
 
     /// `path` resolved, if it is inside the roots for `access`.
     pub fn check(&self, path: &str, access: Access) -> Result<PathBuf> {
+        self.check_path(path, access, true)
+    }
+
+    /// Like [`Confinement::check`] for a path whose last part is replaced, not followed: a link
+    /// there is judged by where it sits, not by where it leads. Its folder is resolved.
+    pub fn check_entry(&self, path: &str, access: Access) -> Result<PathBuf> {
+        self.check_path(path, access, false)
+    }
+
+    fn check_path(&self, path: &str, access: Access, follow_last: bool) -> Result<PathBuf> {
         let denied = |why: &str| {
             let kind = if access == Access::Read { "read" } else { "write" };
             let roots: Vec<String> = self.roots(access).map(|r| r.display().to_string()).collect();
@@ -349,7 +366,8 @@ impl Confinement {
         if p.components().any(|c| matches!(c, Component::ParentDir)) {
             return Err(denied("`..` is not allowed"));
         }
-        let real = resolve(p).ok_or_else(|| denied("it can't be resolved"))?;
+        let real = if follow_last { resolve(p) } else { p.file_name().and_then(|name| p.parent().and_then(resolve).map(|dir| dir.join(name))) };
+        let real = real.ok_or_else(|| denied("it can't be resolved"))?;
         if self.roots(access).any(|r| real.starts_with(r)) { Ok(real) } else { Err(denied("it is outside the automation roots")) }
     }
 
@@ -498,7 +516,9 @@ impl Confinement {
                     return Err(Error::BadArgs(format!("`{inner}` in a batch: file paths can't be `$N` references while file access is confined")));
                 }
                 if !self.check_command_for_target(inner, &inner_params, bridge)?.is_empty() {
-                    return Err(Error::BadArgs(format!("`{inner}` writes to its project's or queue's files: run it on its own while file access is confined")));
+                    return Err(Error::BadArgs(format!(
+                        "`{inner}` writes to its project's or queue's files, or extracts a template's media: run it on its own while file access is confined"
+                    )));
                 }
             }
             return Ok(vec![]);
@@ -585,12 +605,20 @@ impl Confinement {
         }
         // Save with a `path` writes there, checked above; with anything else (an array, which it
         // ignores) it writes the open project's file.
-        if IMPLICIT_WRITES.contains(&id) && !(gave_a_file && id == "file.save") {
+        // Dry runs also inspect output paths. Apply the same grants as dispatch.
+        if (IMPLICIT_WRITES.contains(&id) || id == "renderQueue.preflight") && !(gave_a_file && id == "file.save") {
             lookups.push(if id == "file.save" || id == "file.incrementAndSave" { Lookup::ProjectFile } else { Lookup::RenderOutputs });
         }
         // Revert reads the open project's file again, wherever it is.
         if id == "file.revert" {
             lookups.push(Lookup::ProjectRead);
+        }
+        // Importing a template extracts its media into a folder beside it, which it is not given
+        // (#2121, #1227); the path itself was checked for reading above.
+        if id == "essential.importTemplate"
+            && let Some(path) = params.get("path").and_then(Value::as_str)
+        {
+            lookups.push(Lookup::TemplateMedia(path.to_string()));
         }
         Ok(lookups)
     }
@@ -711,7 +739,8 @@ impl Confinement {
         Ok(())
     }
 
-    /// Check what a [`Lookup`] found: `project.summary` or `renderQueue.list`'s result.
+    /// Check what a [`Lookup`] found: `project.summary` or `renderQueue.list`'s result (nothing
+    /// for [`Lookup::TemplateMedia`], which reads the template itself).
     pub fn check_lookup(&self, lookup: &Lookup, found: &Value) -> Result<()> {
         match lookup {
             Lookup::ProjectFile => match found.get("path").and_then(Value::as_str) {
@@ -745,6 +774,22 @@ impl Confinement {
                     }
                 }
                 Ok(())
+            }
+            // A template with nothing to extract only needs to be readable. Nothing is taken from
+            // `found`: it is the template's own manifest, which any connected app older than
+            // `mediaFiles`/`mediaFolder` returns as written, so its author would decide both. The
+            // folder and the count come from the template file and the engine's own rules.
+            Lookup::TemplateMedia(path) => {
+                // Fail closed: a template that can't be read or parsed is not imported.
+                let cannot = |why: String| Error::BadArgs(format!("cannot import `{path}`: where its media would be extracted can't be checked: {why}"));
+                let read = self.check(path, Access::Read)?;
+                let bytes = std::fs::read(&read).map_err(|e| cannot(e.to_string()))?;
+                let media = effectcraft_engine::commands::essential::template_media_files(path, &bytes).map_err(cannot)?;
+                if media == 0 {
+                    return Ok(());
+                }
+                let folder = effectcraft_engine::commands::essential::template_media_dir(path);
+                self.check(&folder.to_string_lossy(), Access::Write).map(drop)
             }
         }
     }
@@ -1006,6 +1051,19 @@ impl Services for ConfinedServices {
     fn file_fingerprint(&self, path: &str) -> std::io::Result<[u8; 32]> {
         self.confinement.check(path, Access::Read).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
         self.inner.file_fingerprint(path)
+    }
+    /// The command was checked before it ran, and the save has followed links since: check the file
+    /// it is about to replace. The write replaces the entry `path` names without following it, so
+    /// the real folder is what decides where it lands, and writing by that path leaves no link in
+    /// it to follow again. That entry itself must be inside the write roots, whatever it is or
+    /// leads to: a link outside them that points inside is replaced, so it is refused.
+    fn write_project(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
+        let p = Path::new(path);
+        let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { return Err(std::io::ErrorKind::InvalidInput.into()) };
+        let real = dir.canonicalize()?.join(name);
+        let real = real.to_str().ok_or(std::io::ErrorKind::InvalidInput)?;
+        self.confinement.check_entry(real, Access::Write).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
+        self.inner.write_project(real, data)
     }
     fn write_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
         self.inner.write_file(path, data)
@@ -1626,6 +1684,8 @@ mod tests {
         std::os::unix::fs::symlink(outside.join("victim"), write.join("frames_00001.png")).unwrap();
         assert!(c.check_command("renderQueue.add", &add).is_err());
         assert!(c.check_command("render.preRender", &add).is_err());
+        let checks = c.check_command("renderQueue.preflight", &serde_json::json!({})).unwrap();
+        assert!(checks.iter().any(|lookup| c.check_lookup(lookup, &queue).is_err()));
         let e = c.check_lookup(&Lookup::RenderOutputs, &queue).unwrap_err().to_string();
         assert!(e.contains("frames_00001.png"), "{e}");
         let _ = std::fs::remove_dir_all(&base);
