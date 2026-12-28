@@ -156,6 +156,9 @@ impl<T: Scalar> egui::Widget for Number<'_, T> {
 
 /// Keep the track and editable value separate. Layer style bounds apply only
 /// to the track, so typed values outside the track can round-trip unchanged.
+/// A value the track sets (pointer, keys, wheel, assistive action) is rounded
+/// to the field's `places`, as egui's `Slider::max_decimals` rounded every
+/// value it set: the document gets 50, not 49.538 from where the pointer fell.
 pub fn slider(ui: &mut egui::Ui, value: &mut f64, range: RangeInclusive<f64>, places: usize, unit: &str, label: &str, bounded: bool) -> egui::Response {
     let mut thumb = value.clamp(*range.start(), *range.end());
     let size = egui::vec2(ui.spacing().slider_width, ui.spacing().interact_size.y);
@@ -168,7 +171,7 @@ pub fn slider(ui: &mut egui::Ui, value: &mut f64, range: RangeInclusive<f64>, pl
             .show_at(ui, rect);
         if track.events.landed().is_some() {
             track.response.mark_changed();
-            *value = thumb;
+            *value = egui::emath::round_to_decimals(thumb, places);
         }
         let mut number = Number::new(value).precision(places).unit(unit);
         if bounded {

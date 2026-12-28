@@ -237,6 +237,32 @@ fn layer_style_buttons_stay_in_view() {
     }
 }
 
+/// The Layer Style sliders store what egui's `Slider::max_decimals` stored: a value the track sets is
+/// rounded to the row's decimals (Opacity: whole percent), not wherever along the track the pointer fell.
+#[test]
+fn layer_style_slider_sets_values_at_the_rows_decimals() {
+    let mut h = harness(1400.0);
+    let lid = open_drop_shadow(&mut h, 100);
+    let row = rect(&h, "dialog.layerStyle.prop.dropShadow/opacity");
+    let track = h
+        .query_all_by_role(egui::accesskit::Role::Slider)
+        .filter(|n| n.accesskit_node().label().as_deref() == Some("Opacity"))
+        .map(|n| n.rect())
+        .find(|r| r.min.x > row.max.x && r.y_range().contains(row.center().y))
+        .expect("the Opacity row's slider track");
+    assert_eq!(style_value(&mut h, lid, "opacity"), 75.0);
+    let mut seen = vec![];
+    for f in [0.137, 0.4537, 0.711] {
+        click(&mut h, pos2(track.min.x + track.width() * f, track.center().y));
+        let v = style_value(&mut h, lid, "opacity");
+        assert!(v.fract() == 0.0 && (v - 100.0 * f64::from(f)).abs() < 10.0, "a click {f} along the track {track:?} set {v}");
+        seen.push(v);
+    }
+    drag(&mut h, pos2(track.min.x + track.width() * 0.2, track.center().y), pos2(track.min.x + track.width() * 0.6383, track.center().y));
+    let v = style_value(&mut h, lid, "opacity");
+    assert!(v.fract() == 0.0 && v != seen[2], "a drag along the track set {v} (after {seen:?})");
+}
+
 /// #2057: Gradient Overlay's gradient has an Edit Gradient… button in the Layer Style dialog. It
 /// opens the Gradient Editor on that property, and closing the editor goes back to the dialog.
 #[test]
