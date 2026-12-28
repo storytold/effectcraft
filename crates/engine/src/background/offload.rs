@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use effectcraft_keyframe::ShapePath;
-use effectcraft_project::render_queue::{RenderQueueItem, RenderStatus};
+use effectcraft_project::render_queue::{ProxyUse, RenderStatus};
 use effectcraft_project::tracking::TrackerSettings;
 use effectcraft_project::{ItemId, ItemKind, LayerId, Project, PropGroup, Uid};
 use effectcraft_render::{Accelerator, Backend, RenderOpts};
@@ -54,7 +54,7 @@ use crate::{Event, Session};
 #[serde(rename_all = "camelCase")]
 pub struct WorkerRequest {
     pub id: u64,
-    /// The project ([`Project::to_json`]).
+    /// The project ([`Project::to_json_compact`]).
     pub project: String,
     /// Footage files the job reads; the host ships their bytes before the request.
     pub files: Vec<String>,
@@ -64,10 +64,11 @@ pub struct WorkerRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum WorkerJob {
-    /// Render Queue: per item, one (item with that output module, resolved output path) per
-    /// output module.
+    /// Render Queue: one dispatch per output module and segment.
     Render {
-        items: Vec<Vec<(RenderQueueItem, String)>>,
+        #[serde(default)]
+        strict_footage: bool,
+        items: Vec<Vec<crate::render_queue::PlannedOutput>>,
     },
     Warp {
         comp: ItemId,
@@ -312,17 +313,34 @@ pub fn next_id() -> u64 {
 
 /// Footage files a project reads (paths, sequence frames; missing items read none).
 pub fn footage_files(p: &Project) -> Vec<String> {
-    let mut v: Vec<String> = p
-        .items
-        .values()
-        .filter_map(|i| match &i.kind {
-            ItemKind::Footage(f) if !f.path.is_empty() && !f.missing => {
-                Some(std::iter::once(f.path.clone()).chain(f.sequence.iter().cloned()).collect::<Vec<_>>())
-            }
-            _ => None,
-        })
-        .flatten()
-        .collect();
+    files_with_proxies(p, &[])
+}
+
+/// A worker may render several items with different Proxy Use settings.
+pub(crate) fn files_with_proxies(p: &Project, modes: &[ProxyUse]) -> Vec<String> {
+    let mut v = Vec::new();
+    let mut add = |f: &effectcraft_project::Footage| {
+        if !f.path.is_empty() && !f.missing {
+            v.push(f.path.clone());
+            v.extend(f.sequence.iter().cloned());
+        }
+    };
+    // Only these two flags affect proxy selection. Scan on demand so a
+    // short-circuiting first mode stays cheap even for a long queue.
+    let mut decisions = [[None; 2]; 2];
+    let mut uses_proxy = |comp: bool, enabled: bool| {
+        *decisions[usize::from(comp)][usize::from(enabled)].get_or_insert_with(|| modes.iter().any(|mode| mode.uses(comp, enabled)))
+    };
+    for item in p.items.values() {
+        if let ItemKind::Footage(f) = &item.kind {
+            add(f);
+        }
+        if let Some(proxy) = &item.proxy
+            && uses_proxy(matches!(item.kind, ItemKind::Comp(_)), proxy.enabled)
+        {
+            add(&proxy.footage);
+        }
+    }
     v.sort();
     v.dedup();
     v
@@ -454,7 +472,9 @@ pub async fn run_request_async(s: &mut Session, req: WorkerRequest, post: &Post)
     }
     JOB_ACCEL.with(|a| *a.borrow_mut() = accel);
     QUEUED.with(|q| *q.borrow_mut() = Some(vec![]));
-    match Project::from_json(&req.project) {
+    // The app's own copy of the open project, not a file: it may have allocated past the file-open
+    // id limit since it was opened.
+    match Project::from_json_transfer(&req.project) {
         Ok(p) => {
             s.replace_project(p, None);
             if let Err(e) = run_job(s, req.job, post.clone()).await {
@@ -472,7 +492,7 @@ async fn run_job(s: &mut Session, job: WorkerJob, post: Post) -> Result<(), Stri
     let kind = job.kind();
     let target = job.target();
     match job {
-        WorkerJob::Render { items } => {
+        WorkerJob::Render { items, strict_footage } => {
             let exporter = s.exporter.clone().ok_or("export is not available in this build")?;
             let shared = JobShared::default();
             // Item updates and progress go out as they happen (progress at most every 100 ms).
@@ -487,7 +507,7 @@ async fn run_job(s: &mut Session, job: WorkerJob, post: Post) -> Result<(), Stri
                     post(WorkerReply::Render { state: sh.snapshot() });
                 }
             };
-            crate::render_queue::run_items(s, exporter, items, &shared, &mut |sh| notify(sh, false)).await;
+            crate::render_queue::run_items(s, strict_footage, exporter, items, &shared, &mut |sh| notify(sh, false)).await;
             notify(&shared, true);
             Ok(())
         }
@@ -720,6 +740,8 @@ pub struct OffloadedJob {
     /// The analysed group as the job started: its result is merged with what changed since
     /// ([`merge_group`]).
     base: Option<Box<PropGroup>>,
+    /// What a Roto Brush Freeze started from: its result is refused when that changed.
+    roto_started: Option<crate::roto::Started>,
 }
 
 /// A Render Queue job running in a worker (see [`crate::render_queue::RenderJob`]).
@@ -752,7 +774,14 @@ impl Session {
         let id = next_id();
         let inbox = Arc::new(Inbox::default());
         let base = self.project.comp(comp).and_then(|c| c.layer(layer)).and_then(|l| l.props.find_group(uid)).cloned().map(Box::new);
-        let req = WorkerRequest { id, project: self.project.to_json(), files: footage_files(&self.project), job };
+        let roto_started = (kind == JobKind::RotoFreeze)
+            .then(|| {
+                let l = self.project.comp(comp)?.layer(layer)?;
+                let g = l.props.find_group(uid)?;
+                Some(crate::roto::Started::of(&self.project, comp, l, uid, g))
+            })
+            .flatten();
+        let req = WorkerRequest { id, project: self.project.to_json_compact(), files: footage_files(&self.project), job };
         off.start(req, inbox.clone())?;
         self.offloaded.push(OffloadedJob {
             id,
@@ -765,6 +794,7 @@ impl Session {
             segs: 0,
             started: web_time::Instant::now(),
             base,
+            roto_started,
         });
         self.events.push(Event::ProjectChanged { revision: self.revision });
         Ok(())
@@ -827,6 +857,18 @@ impl Session {
         }
         for (id, kind, comp, layer, group, message, base) in results {
             let uid = group.uid;
+            // The merge takes a Freeze although its frames or strokes changed since: that edit
+            // left the frozen mattes as they were when the job started, empty.
+            let refused = self
+                .offloaded
+                .iter()
+                .find(|j| j.id == id)
+                .and_then(|j| j.roto_started.as_ref())
+                .and_then(|started| crate::roto::result_refused(&self.project, comp, layer, uid, started));
+            if let Some(what) = refused {
+                self.events.push(crate::roto::freeze_refused(crate::roto::is_object_matte(&group), what));
+                continue;
+            }
             let r = self.edit(kind.label(), None, |p, _| {
                 let g = p
                     .comp_mut(comp)
@@ -906,13 +948,16 @@ impl Session {
                 WorkerReply::Item { update } => crate::render_queue::lock(&shared.updates).push(update),
                 WorkerReply::Failed { error } => {
                     log::warn!("render worker: {error}");
-                    let cur = crate::render_queue::lock(&shared.state).current;
-                    if let Some(id) = cur {
+                    // Items run in job order and each ends with one Finished reply, so the
+                    // failing item is the first without one. Throttled progress snapshots can
+                    // still name the previous item.
+                    if let Some(&id) = remote.ids.iter().find(|id| !shared.ended(**id)) {
                         crate::render_queue::lock(&shared.updates).push(ItemUpdate::Finished {
                             id,
                             status: RenderStatus::Failed(error),
                             seconds: 0.0,
                             output: None,
+                            timing: None,
                         });
                     }
                 }

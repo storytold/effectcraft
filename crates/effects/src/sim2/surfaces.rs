@@ -1,6 +1,6 @@
 use super::{Acc, Buf, EffectCtx, Image, IntoParallelIterator, ParallelIterator, Plane, Px, Shape, SimCache, Sprite, Value, gauss_plane, params_key, unpremul};
 
-// ------------------------------------------------------------------ Caustics
+// Caustics
 
 /// Sample with repeat mode: 0 Once (transparent outside), 1 Tiled, 2 Reflected.
 fn sample_repeat(img: &Image, x: f64, y: f64, mode: u32) -> Px {
@@ -247,8 +247,6 @@ pub(super) fn caustics(ctx: &EffectCtx, mut b: Buf) -> Buf {
     });
     b
 }
-
-// ------------------------------------------------------------------ Wave World
 
 /// Wave World's simulated surface: an `nx` × `ny` grid of heights `u` and velocities `v`.
 #[derive(Clone, Debug)]

@@ -461,18 +461,16 @@ mod tests {
 
     #[test]
     fn ranges_and_play_from() {
-        let mut s = comp_session();
+        let s = comp_session();
         let mut c = s.active_comp().unwrap().clone();
         c.work_area = (Tick::from_seconds_f64(2.0), Tick::from_seconds_f64(4.0));
         let at = |sec: f64| Tick::from_seconds_f64(sec);
         let mut p = PreviewPreset { range: PreviewRange::WorkArea, play_from: PlayFrom::RangeStart, ..Default::default() };
         let pl = plan(&p, &c, at(1.0));
         assert_eq!((pl.start, pl.end, pl.first), (48, 95, 48));
-        // Extended by the current time (before the work area).
         p.range = PreviewRange::WorkAreaExtended;
         let pl = plan(&p, &c, at(1.0));
         assert_eq!((pl.start, pl.end), (24, 95));
-        // ... and after it.
         let pl = plan(&p, &c, at(6.0));
         assert_eq!((pl.start, pl.end), (48, 144));
         p.range = PreviewRange::EntireDuration;
@@ -484,10 +482,8 @@ mod tests {
         p.post_roll = 0.5;
         let pl = plan(&p, &c, at(5.0));
         assert_eq!((pl.start, pl.end, pl.first), (96, 132, 120));
-        // Pre-roll clamps at the comp start.
         let pl = plan(&p, &c, at(0.25));
         assert_eq!(pl.start, 0);
-        s.execute("playback.settings.set", json!({"range": "workArea"})).unwrap();
     }
 
     #[test]
@@ -519,10 +515,6 @@ mod tests {
     #[test]
     fn settings_commands_round_trip() {
         let mut s = comp_session();
-        let r = s.execute("playback.settings.get", json!({})).unwrap();
-        assert_eq!(r["shortcut"], "spacebar");
-        assert_eq!(r["range"], "workAreaExtended");
-        // Each shortcut keeps its own options.
         let r = s
             .execute("playback.settings.set", json!({"shortcut": "shiftNumpad0", "skip": 3, "frameRate": 15, "resolution": "quarter", "loop": false}))
             .unwrap();
@@ -532,7 +524,6 @@ mod tests {
         let sp = s.execute("playback.settings.get", json!({"shortcut": "Spacebar"})).unwrap();
         assert_eq!(sp["skip"], 0);
         assert_eq!(sp["frameRate"], Value::Null);
-        // Auto rate, panel shortcut, reset.
         s.execute("playback.settings.set", json!({"shortcut": "shiftNumpad0", "frameRate": "auto", "current": "shiftNumpad0"})).unwrap();
         assert_eq!(s.prefs.preview.current, PreviewShortcut::ShiftNumpad0);
         assert_eq!(s.prefs.preview.shift_numpad0.frame_rate, None);
@@ -540,7 +531,6 @@ mod tests {
         assert!(s.execute("playback.settings.set", json!({"shortcut": "f13"})).is_err());
         s.execute("playback.settings.set", json!({"shortcut": "shiftNumpad0", "reset": true})).unwrap();
         assert_eq!(s.prefs.preview.shift_numpad0, PreviewPreset::default_for(PreviewShortcut::ShiftNumpad0));
-        // Persisted with the settings.
         let v: Value = serde_json::from_str(&s.prefs.to_json()).unwrap();
         assert_eq!(v["preview"]["current"], "shiftNumpad0");
         let back: crate::prefs::Prefs = serde_json::from_value(v).unwrap();

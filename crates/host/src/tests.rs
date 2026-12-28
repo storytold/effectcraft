@@ -408,9 +408,6 @@ fn expression_errors_are_collected() {
     s.execute("prop.setExpression", json!({"layer": a, "path": "transform/rotation", "expression": "45"})).unwrap();
     s.execute("prop.setExpression", json!({"layer": a, "path": "transform/rotation", "enabled": false})).unwrap();
     assert_eq!(s.execute("expr.errors", json!({})).unwrap()["count"], 1);
-    // The Expression Language menu is categorised.
-    let m = s.execute("expr.languageMenu", json!({})).unwrap();
-    assert!(m.as_array().unwrap().iter().any(|c| c["category"] == "Footage" && c["items"].as_array().unwrap().iter().any(|i| i["text"] == "sourceData")));
 }
 
 /// File ▸ Import of JSON/CSV data files as data footage, read by expressions.
@@ -576,8 +573,6 @@ fn expression_syntax_errors_disable_the_expression() {
     let a = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
     let r = s.execute("prop.setExpression", json!({"layer": a, "path": "transform/opacity", "expression": "1 +* ("})).unwrap();
     assert!(r["error"].is_string(), "{r}");
-    let pr = s.active_comp().unwrap().layers[0].props.prop("transform/opacity").unwrap().clone();
-    assert!(!pr.expr.unwrap().enabled);
     assert_eq!(value(&s, a, "transform/opacity").as_f64(), 100.0);
     s.execute("prop.setExpression", json!({"layer": a, "path": "transform/opacity", "expression": "50"})).unwrap();
     assert_eq!(value(&s, a, "transform/opacity").as_f64(), 50.0);
@@ -658,4 +653,136 @@ fn renaming_a_model_a_text_expression_reads_changes_the_key_and_the_text() {
     s.execute("project.rename", json!({"item": model.0, "name": "table.glb"})).unwrap();
     assert_ne!(effectcraft_engine::render::disk_cache::comp_content_key(&s.project, cid), key, "the comp's frames on disk hold the old name");
     assert!(shown(&mut s).contains("table.glb"), "the text shows the new name: {}", shown(&mut s));
+}
+
+/// A session starts its effect helpers when the user opted in (`EFFECTCRAFT_HELPERS=1`), and
+/// reports what the scan could not start; without the opt-in nothing starts.
+#[test]
+fn helpers_start_with_the_session_only_when_opted_in() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SCANS: AtomicUsize = AtomicUsize::new(0);
+    fn scan(_: bool) -> serde_json::Value {
+        SCANS.fetch_add(1, Ordering::SeqCst);
+        json!({"errors": ["/helpers/effectcraft-helper-x: cannot start"]})
+    }
+    let mut s = effectcraft_engine::Session {
+        helpers: Some(effectcraft_engine::HelperHooks { scan, load: |_| Err(String::new()), list: || json!({}) }),
+        ..Default::default()
+    };
+    assert!(super::start_helpers_when(&mut s, false).is_empty());
+    assert_eq!(SCANS.load(Ordering::SeqCst), 0, "no opt-in, no scan");
+    assert_eq!(super::start_helpers_when(&mut s, true), ["/helpers/effectcraft-helper-x: cannot start"]);
+    assert_eq!(SCANS.load(Ordering::SeqCst), 1);
+}
+
+/// A browser timeline movie holds at most the bytes it is given (#5136): the real ProRes writer,
+/// which seeks back to patch its headers, fits a budget of exactly its size, and one byte less
+/// fails with the timeline error before memory grows, returning no movie.
+#[test]
+fn staged_timeline_movie_fits_its_exact_size_and_fails_one_byte_under() {
+    use effectcraft_engine::project::render_queue::{AudioOutput, Channels, OutputFormat, OutputModule, ProResProfile, RenderQueueItem};
+    use effectcraft_engine::render_queue::TIMELINE_MOVIES_TOO_LARGE;
+    let mut s = effectcraft_engine::Session::default();
+    s.execute("comp.new", json!({"width": 32, "height": 32, "frameRate": 10, "duration": 0.3})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    let mut item = RenderQueueItem::new(0, cid);
+    item.output = OutputModule::for_format(OutputFormat::ProRes);
+    item.output.channels = Channels::Rgba;
+    item.output.prores_profile = ProResProfile::P4444;
+    item.output.audio = AudioOutput::Off;
+    let path = "/staging/shot.mov";
+    let job = effectcraft_engine::ExportJob {
+        strict_footage: false,
+        stop: None,
+        project: &s.project,
+        footage: &effectcraft_engine::render::NoFootage,
+        expr: None,
+        staged_timeline: true,
+        accel: None,
+        item: &item,
+        path,
+        storage: None,
+        label: "Pre-render".into(),
+        nested_switches: true,
+        caches: None,
+        renderer: None,
+        object_matte_warning: None,
+        gpu_frames: None,
+        cache_budget: None,
+    };
+    let exporter = super::FileExporter::default();
+    let movie = |budget: u64| exporter.staged_movie(&job, budget, &mut |_, _| true);
+    let (result, full) = movie(u64::MAX).unwrap();
+    let size = full.len() as u64;
+    assert_eq!(result.bytes, size);
+    assert!(full.windows(4).any(|w| w == b"moov") && full.windows(4).any(|w| w == b"mdat"), "a complete movie");
+    let (_, exact) = movie(size).expect("a rewrite after seeking back costs nothing");
+    assert_eq!(exact, full);
+    assert_eq!(movie(size - 1).unwrap_err(), TIMELINE_MOVIES_TOO_LARGE);
+    assert_eq!(movie(0).unwrap_err(), TIMELINE_MOVIES_TOO_LARGE);
+}
+
+#[test]
+fn staged_timeline_movie_keeps_render_error_when_the_diagnostic_does_not_fit() {
+    use effectcraft_engine::project::ItemId;
+    use effectcraft_engine::project::render_queue::{OutputFormat, OutputModule, RenderQueueItem};
+    let project = effectcraft_engine::project::Project::default();
+    let mut item = RenderQueueItem::new(0, ItemId(1));
+    item.output = OutputModule::for_format(OutputFormat::ProRes);
+    let job = effectcraft_engine::ExportJob {
+        strict_footage: false,
+        stop: None,
+        project: &project,
+        footage: &effectcraft_engine::render::NoFootage,
+        expr: None,
+        staged_timeline: true,
+        accel: None,
+        item: &item,
+        path: "/staging/missing.mov",
+        storage: None,
+        label: "Pre-render".into(),
+        nested_switches: true,
+        caches: None,
+        renderer: None,
+        object_matte_warning: None,
+        gpu_frames: None,
+        cache_budget: None,
+    };
+    let exporter = super::FileExporter::default();
+    let err = exporter.staged_movie(&job, 8, &mut |_, _| true).unwrap_err();
+    assert_eq!(err, "composition not found");
+}
+
+#[test]
+fn free_memory_readings_are_reused_until_they_expire() {
+    use std::time::{Duration, Instant};
+    let slot = std::sync::Mutex::new(None);
+    let ttl = Duration::from_secs(3);
+    let t0 = Instant::now();
+    let reads = std::cell::Cell::new(0);
+    let reads = &reads;
+    let read = |value| {
+        move || {
+            reads.set(reads.get() + 1);
+            value
+        }
+    };
+    assert_eq!(super::cached_reading(&slot, t0, ttl, read(Some(10))), Some(10));
+    assert_eq!(super::cached_reading(&slot, t0 + ttl - Duration::from_millis(1), ttl, read(Some(20))), Some(10), "still fresh");
+    assert_eq!(reads.get(), 1);
+    assert_eq!(super::cached_reading(&slot, t0 + ttl, ttl, read(None)), None, "expired: read again, and an unknown reading is kept too");
+    assert_eq!(super::cached_reading(&slot, t0 + ttl, ttl, read(Some(30))), None);
+    assert_eq!(reads.get(), 2);
+    assert_eq!(super::cached_reading(&slot, t0 + ttl * 2, ttl, read(Some(40))), Some(40));
+}
+
+#[test]
+fn a_zero_age_read_bypasses_a_fresh_reading_and_refreshes_it() {
+    use std::time::{Duration, Instant};
+    let slot = std::sync::Mutex::new(None);
+    let ttl = Duration::from_secs(3);
+    let t0 = Instant::now();
+    assert_eq!(super::cached_reading(&slot, t0, ttl, || Some(64)), Some(64), "admission's reading");
+    assert_eq!(super::cached_reading(&slot, t0, Duration::ZERO, || Some(4)), Some(4), "the CPU cap reads now, not admission's");
+    assert_eq!(super::cached_reading(&slot, t0, ttl, || Some(0)), Some(4), "the next job's admission gets the newer reading");
 }

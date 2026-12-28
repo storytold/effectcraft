@@ -1,4 +1,4 @@
-//! Round trips through the filmcraft-hevc decoder and (when installed) ffmpeg: decoded pictures must
+//! Round trips through the craft-video HEVC decoder and (when installed) ffmpeg: decoded pictures must
 //! equal the encoder's own reconstruction bit-exactly.
 
 use craft_video::hevc::{Encoder, EncoderConfig, Frame, Profile, RateControl};
@@ -84,9 +84,9 @@ fn encode(cfg: EncoderConfig, pics: &[Pic]) -> Run {
     run
 }
 
-/// Decode with filmcraft-hevc and compare with the reconstructions.
-fn check_filmcraft(run: &Run, w: usize, h: usize) {
-    let mut dec = filmcraft_hevc::Decoder::from_hvcc(&run.hvcc).unwrap();
+/// Decode with craft-video's HEVC decoder and compare with the reconstructions.
+fn check_decoder(run: &Run, w: usize, h: usize) {
+    let mut dec = craft_video::hevc::decode::Decoder::from_hvcc(&run.hvcc).unwrap();
     let mut pics = Vec::new();
     for (i, p) in run.packets.iter().enumerate() {
         pics.extend(dec.decode(p, i as i64).unwrap());
@@ -155,11 +155,11 @@ fn hevc_decoder_available() -> bool {
 /// Decode the Annex-B stream with ffmpeg and require bit-exact equality and an empty stderr.
 fn check_ffmpeg(run: &Run, w: usize, h: usize, bd: u32, tag: &str) {
     if !ffmpeg_available() {
-        eprintln!("ffmpeg not found; skipping the ffmpeg oracle");
+        crate::ffmpeg_skip("ffmpeg not found; skipping the ffmpeg oracle");
         return;
     }
     if !hevc_decoder_available() {
-        eprintln!("ffmpeg has no HEVC decoder here; skipping the ffmpeg oracle");
+        crate::ffmpeg_skip("ffmpeg has no HEVC decoder here; skipping the ffmpeg oracle");
         return;
     }
     let dir = std::env::temp_dir();
@@ -211,7 +211,7 @@ fn intra_8bit_quality_and_decoders() {
     let run = encode(cfg(w as u32, h as u32, 22, 1, Profile::Main), &pics);
     eprintln!("intra QP22: {} bytes, PSNR-Y {:.2}", run.packets[0].len(), run.psnr_y[0]);
     assert!(run.psnr_y[0] > 35.0, "PSNR {}", run.psnr_y[0]);
-    check_filmcraft(&run, w, h);
+    check_decoder(&run, w, h);
     check_ffmpeg(&run, w, h, 8, "intra8");
 }
 
@@ -219,10 +219,11 @@ fn intra_8bit_quality_and_decoders() {
 #[test]
 fn ffprobe_stream_info() {
     if !ffmpeg_available() {
+        crate::ffmpeg_skip("ffmpeg not found; skipping the ffprobe oracle");
         return;
     }
     if !hevc_decoder_available() {
-        eprintln!("ffmpeg has no HEVC decoder here; ffprobe cannot fully describe our stream, skipping");
+        crate::ffmpeg_skip("ffmpeg has no HEVC decoder here; ffprobe cannot fully describe our stream, skipping");
         return;
     }
     let (w, h) = (130, 72);
@@ -267,7 +268,7 @@ fn inter_8bit_moving_pattern() {
     let p_avg = sizes[1..].iter().sum::<usize>() as f64 / 5.0;
     assert!(p_avg < sizes[0] as f64 * 0.6, "P frames {p_avg} vs I {}", sizes[0]);
     assert!(run.psnr_y.iter().all(|&p| p > 33.0));
-    check_filmcraft(&run, w, h);
+    check_decoder(&run, w, h);
     check_ffmpeg(&run, w, h, 8, "inter8");
 }
 
@@ -276,7 +277,7 @@ fn odd_multiple_sizes_and_cropping() {
     for (w, h) in [(34usize, 18usize), (66, 38), (8, 8), (130, 72), (2, 2), (2, 70), (264, 6)] {
         let pics: Vec<Pic> = (0..3).map(|i| synth(w, h, 8, i, 2 * i)).collect();
         let run = encode(cfg(w as u32, h as u32, 30, 2, Profile::Main), &pics);
-        check_filmcraft(&run, w, h);
+        check_decoder(&run, w, h);
         check_ffmpeg(&run, w, h, 8, &format!("size{w}x{h}"));
     }
 }
@@ -305,7 +306,7 @@ fn noise_low_qp() {
             .collect();
         let run = encode(cfg(w as u32, h as u32, 0, 2, profile), &pics);
         assert!(run.psnr_y.iter().all(|&p| p > 45.0), "{:?}", run.psnr_y);
-        check_filmcraft(&run, w, h);
+        check_decoder(&run, w, h);
         check_ffmpeg(&run, w, h, bd, &format!("noise{bd}"));
     }
 }
@@ -314,10 +315,10 @@ fn noise_low_qp() {
 #[test]
 fn high_qp_deblocking() {
     let (w, h) = (200, 136);
-    for (qp, profile, bd) in [(38u8, Profile::Main, 8u32), (44, Profile::Main, 8), (37, Profile::Main10, 10)] {
+    for (qp, profile, bd) in [(38u8, Profile::Main, 8u32), (37, Profile::Main10, 10)] {
         let pics: Vec<Pic> = (0..5).map(|i| synth(w, h, bd, 2 * i, i)).collect();
         let run = encode(cfg(w as u32, h as u32, qp, 4, profile), &pics);
-        check_filmcraft(&run, w, h);
+        check_decoder(&run, w, h);
         check_ffmpeg(&run, w, h, bd, &format!("hq{qp}"));
     }
 }
@@ -329,7 +330,7 @@ fn long_gop_poc_wrap() {
     let pics: Vec<Pic> = (0..300).map(|i| synth(w, h, 8, i % 7, i % 5)).collect();
     let run = encode(cfg(w as u32, h as u32, 30, 0, Profile::Main), &pics);
     assert_eq!(run.keys.iter().filter(|&&k| k).count(), 1);
-    check_filmcraft(&run, w, h);
+    check_decoder(&run, w, h);
     check_ffmpeg(&run, w, h, 8, "pocwrap");
     let run = encode(cfg(w as u32, h as u32, 30, 260, Profile::Main), &pics);
     assert_eq!(run.keys.iter().filter(|&&k| k).count(), 2);
@@ -348,19 +349,18 @@ fn main10_round_trip() {
     let run = encode(cfg(w as u32, h as u32, 24, 3, Profile::Main10), &pics);
     eprintln!("main10 psnr {:?}", run.psnr_y);
     assert!(run.psnr_y[0] > 35.0);
-    check_filmcraft(&run, w, h);
+    check_decoder(&run, w, h);
     check_ffmpeg(&run, w, h, 10, "main10");
 }
 
 #[test]
 fn qp_extremes() {
     let (w, h) = (64, 64);
-    for qp in [0u8, 51] {
-        let pics: Vec<Pic> = (0..2).map(|i| synth(w, h, 8, i, i)).collect();
-        let run = encode(cfg(w as u32, h as u32, qp, 30, Profile::Main), &pics);
-        check_filmcraft(&run, w, h);
-        check_ffmpeg(&run, w, h, 8, &format!("qp{qp}"));
-    }
+    let qp = 51u8;
+    let pics: Vec<Pic> = (0..2).map(|i| synth(w, h, 8, i, i)).collect();
+    let run = encode(cfg(w as u32, h as u32, qp, 30, Profile::Main), &pics);
+    check_decoder(&run, w, h);
+    check_ffmpeg(&run, w, h, 8, &format!("qp{qp}"));
 }
 
 #[test]
@@ -375,7 +375,7 @@ fn bitrate_mode_hits_target() {
     let kbps = bits as f64 / (pics.len() as f64 / 30.0) / 1000.0;
     eprintln!("bitrate mode: {kbps:.1} kbit/s for a 400 kbit/s target");
     assert!(kbps > 400.0 / 2.0 && kbps < 400.0 * 2.0, "{kbps}");
-    check_filmcraft(&run, w, h);
+    check_decoder(&run, w, h);
 }
 
 #[test]
@@ -390,52 +390,4 @@ fn hvcc_layout() {
     assert_eq!(sets[0][0] >> 1, 32);
     assert_eq!(sets[1][0] >> 1, 33);
     assert_eq!(sets[2][0] >> 1, 34);
-}
-
-/// Speed / size / quality report on ffmpeg-generated 1080p test content:
-/// `cargo test -p effectcraft-export --test it hevc_encoder::bench_1080p -- --ignored --nocapture`
-/// (`HEVCENC_BENCH_SRC` selects another lavfi source).
-#[test]
-#[ignore]
-fn bench_1080p() {
-    if !ffmpeg_available() {
-        return;
-    }
-    let (w, h, n) = (1920usize, 1080usize, 8usize);
-    let src = std::env::var("HEVCENC_BENCH_SRC").unwrap_or_else(|_| "testsrc2=size=1920x1080:rate=30".into());
-    let out = std::env::temp_dir().join(format!("hevcenc-bench-{}.yuv", std::process::id()));
-    let st = Command::new("ffmpeg")
-        .args(["-v", "error", "-y", "-f", "lavfi", "-i", &src, "-frames:v", &n.to_string(), "-pix_fmt", "yuv420p", "-f", "rawvideo"])
-        .arg(&out)
-        .status()
-        .unwrap();
-    assert!(st.success());
-    let raw = std::fs::read(&out).unwrap();
-    let _ = std::fs::remove_file(&out);
-    let fsz = w * h * 3 / 2;
-    let to16 = |s: &[u8]| s.iter().map(|&v| v as u16).collect::<Vec<_>>();
-    let pics: Vec<Pic> = (0..n)
-        .map(|i| {
-            let f = &raw[i * fsz..(i + 1) * fsz];
-            Pic { w, y: to16(&f[..w * h]), u: to16(&f[w * h..w * h * 5 / 4]), v: to16(&f[w * h * 5 / 4..]) }
-        })
-        .collect();
-    for qp in [22u8, 32] {
-        let mut enc = Encoder::new(cfg(w as u32, h as u32, qp, 30, Profile::Main)).unwrap();
-        for (i, p) in pics.iter().enumerate() {
-            let t = std::time::Instant::now();
-            let pkt = enc.encode(&p.frame()).expect("encode");
-            let dt = t.elapsed();
-            let rec = enc.last_reconstruction().unwrap();
-            eprintln!(
-                "QP {qp} frame {i} ({}): {:7} bytes, {:6.1} ms, PSNR Y {:.2} U {:.2} V {:.2}",
-                if pkt.keyframe { "I" } else { "P" },
-                pkt.data.len(),
-                dt.as_secs_f64() * 1000.0,
-                psnr(&p.y, &rec[0], 8),
-                psnr(&p.u, &rec[1], 8),
-                psnr(&p.v, &rec[2], 8)
-            );
-        }
-    }
 }

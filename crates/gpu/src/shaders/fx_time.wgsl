@@ -9,7 +9,7 @@ fn ftm_inside(p: vec2<i32>) -> bool {
 // util::unpremul: (straight colour, alpha).
 fn ftm_unpremul(p: vec4<f32>) -> vec4<f32> {
     if (p.w > 1e-6) {
-        return vec4<f32>(p.xyz / p.w, p.w);
+        return vec4<f32>(unpremul_rgb(p.xyz, p.w), p.w);
     }
     return vec4<f32>(0.0, 0.0, 0.0, max(p.w, 0.0));
 }

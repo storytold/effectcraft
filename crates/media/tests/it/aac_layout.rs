@@ -1,7 +1,8 @@
 //! Multichannel AAC reaches stereo by where each channel plays, whatever order its channel
-//! configuration decodes in (#1701). Fixtures are tones encoded with craft-audio's AAC encoder (no
-//! ffmpeg needed, so nothing is skipped), with the configuration rewritten where the coded
-//! elements fit another: configurations 11 and 12 code the same elements as the encoder's 7- and
+//! configuration decodes in (#1701). Fixtures are tones encoded with craft-audio's AAC encoder,
+//! plus a checked-in genuine FFmpeg-generated 6.1-channel fixture (no external tool at test time, nothing skipped).
+//! The configuration is rewritten only where the coded elements fit another: configurations 11
+//! and 12 code the same elements as the encoder's 7- and
 //! 8-channel output, and a program config element can name any of them.
 
 use std::f64::consts::PI;
@@ -9,7 +10,7 @@ use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use craft_audio::aac::{AudioSpecificConfig, Encoder, EncoderConfig, ProgramConfig};
+use craft_audio::aac::{AudioSpecificConfig, Encoder, EncoderConfig};
 use effectcraft_media::{MediaPool, probe, probe_bytes};
 use effectcraft_time::Tick;
 
@@ -59,13 +60,6 @@ fn lc(config: u8) -> Option<AudioSpecificConfig> {
     Some(AudioSpecificConfig::lc(3, config))
 }
 
-fn pce(front: Vec<(bool, u8)>, side: Vec<(bool, u8)>, back: Vec<(bool, u8)>, lfe: Vec<u8>, comment: &[u8]) -> Option<AudioSpecificConfig> {
-    let pce = ProgramConfig { object_type: 1, sf_index: 3, front, side, back, lfe, comment: comment.to_vec(), ..Default::default() };
-    let mut asc = AudioSpecificConfig::lc(3, 0);
-    asc.pce = Some(pce);
-    Some(asc)
-}
-
 use Ch::*;
 
 fn cases() -> Vec<Case> {
@@ -74,21 +68,15 @@ fn cases() -> Vec<Case> {
         Case { name: "config4", content: &[C, L, R, Cs], asc: None },
         Case { name: "config5", content: &[C, L, R, Ls, Rs], asc: None },
         Case { name: "config6", content: &[C, L, R, Ls, Rs, Lfe], asc: None },
-        // configuration 7 as ffmpeg writes 7.1: the second and third pairs are surrounds
-        Case { name: "config7", content: &[C, L, R, Ls, Rs, Ls, Rs, Lfe], asc: None },
+        // configuration 7 in the element order the AAC format defines: the second pair is the outside front L R, the third the surrounds
+        Case { name: "config7", content: &[C, L, R, L, R, Ls, Rs, Lfe], asc: None },
         Case { name: "config11", content: &[C, L, R, Ls, Rs, Cs, Lfe], asc: lc(11) },
         Case { name: "config12", content: &[C, L, R, Ls, Rs, Ls, Rs, Lfe], asc: lc(12) },
         // the encoder's own 6.1: a PCE listing the centre first
         Case { name: "pce61-centre-first", content: &[C, L, R, Ls, Rs, Cs, Lfe], asc: None },
-        // ffmpeg's 6.1 PCE: front pair and centre, a side SCE, a back pair and SCE, no LFE
-        // element, its channels in ffmpeg's order L R C LFE Cs Ls Rs. The decoder places the
-        // encoder's SCE 0 in the front SCE, pair 0 front, pair 1 back, SCE 1 in the back SCE (tag
-        // 1) and the LFE in the side SCE left over (tag 5).
-        Case {
-            name: "pce61-ffmpeg",
-            content: &[C, L, R, Cs, Ls, Rs, Lfe],
-            asc: pce(vec![(true, 0), (false, 0)], vec![(false, 5)], vec![(true, 1), (false, 1)], vec![], b"Lavc62.28.102"),
-        },
+        // A genuine FFmpeg-generated 6.1-channel PCE and matching coded elements; rewriting only the ASC of
+        // our encoder's LFE0 stream to claim a side SCE5 would make an invalid access unit.
+        Case { name: "pce61-ffmpeg", content: &[C, L, R, Cs, Ls, Rs, Lfe], asc: None },
     ]
 }
 
@@ -108,6 +96,32 @@ fn encode(content: &[Ch], adts: bool) -> (Vec<u8>, Vec<Vec<u8>>) {
     let mut units = enc.encode(&refs);
     units.extend(enc.flush());
     (enc.audio_specific_config(), units)
+}
+
+/// Preserve the fixture's real element types/tags instead of changing only its ASC.
+/// The envelope and reproducible tone-generation recipe are in `tests/fixtures/README.md`.
+fn encode_case(case: &Case) -> (Vec<u8>, Vec<Vec<u8>>) {
+    if case.name == "pce61-ffmpeg" {
+        let bytes = include_bytes!("../fixtures/pce61-ffmpeg.aac-fixture");
+        assert_eq!(&bytes[..4], b"PCE1");
+        let mut rest = &bytes[4..];
+        let mut record = || {
+            let len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+            let (data, tail) = rest[4..].split_at(len);
+            rest = tail;
+            data.to_vec()
+        };
+        let asc = record();
+        let mut units = Vec::new();
+        // The generated fixture contains 95 access units (including encoder priming).
+        for _ in 0..95 {
+            units.push(record());
+        }
+        assert!(rest.is_empty(), "fixture has no unparsed records");
+        return (asc, units);
+    }
+    let (asc, units) = encode(case.content, false);
+    (case.asc.as_ref().map_or(asc, |a| a.to_bytes().expect("ASC")), units)
 }
 
 fn mp4(asc: Vec<u8>, channels: u32, units: &[Vec<u8>]) -> Vec<u8> {
@@ -211,8 +225,7 @@ fn lfe_is_coded(case: &Case, bytes: Vec<u8>) {
 #[test]
 fn every_aac_layout_mixes_by_speaker_in_mp4() {
     for case in cases() {
-        let (asc, units) = encode(case.content, false);
-        let asc = case.asc.as_ref().map_or(asc, |a| a.to_bytes().expect("ASC"));
+        let (asc, units) = encode_case(&case);
         let bytes = mp4(asc, case.content.len() as u32, &units);
         lfe_is_coded(&case, bytes.clone());
         let p = write(&format!("{}.mp4", case.name), &bytes);
@@ -227,9 +240,8 @@ fn every_aac_layout_mixes_by_speaker_in_mp4() {
 
 #[test]
 fn matroska_aac_layouts_mix_by_speaker() {
-    for case in cases().into_iter().filter(|c| matches!(c.name, "config12" | "pce61-centre-first" | "pce61-ffmpeg")) {
-        let (asc, units) = encode(case.content, false);
-        let asc = case.asc.as_ref().map_or(asc, |a| a.to_bytes().expect("ASC"));
+    for case in cases().into_iter().filter(|c| matches!(c.name, "config7" | "config12" | "pce61-centre-first" | "pce61-ffmpeg")) {
+        let (asc, units) = encode_case(&case);
         let p = write(&format!("{}.mkv", case.name), &mkv(asc, case.content.len() as u32, &units));
         check(case.name, case.content, &mix(&MediaPool::new(), &probe(&p).expect("probe")));
     }
@@ -254,8 +266,7 @@ fn an_empty_audio_track_lends_its_configuration_to_no_other() {
         let case = cases().into_iter().find(|c| c.name == name).expect("case");
         let n = case.content.len() as u32;
         let empty = Some((AudioSpecificConfig::lc(3, empty).to_bytes().expect("ASC"), n));
-        let (asc, units) = encode(case.content, false);
-        let asc = case.asc.as_ref().map_or(asc, |a| a.to_bytes().expect("ASC"));
+        let (asc, units) = encode_case(&case);
         let p = write(&format!("{name}-after-empty.mp4"), &mp4_after(empty.clone(), asc.clone(), n, &units));
         check(&format!("{name} MP4"), case.content, &mix(&MediaPool::new(), &probe(&p).expect("probe")));
         let p = write(&format!("{name}-after-empty.mkv"), &mkv_after(empty, asc, n, &units));
@@ -289,6 +300,109 @@ fn mpeg_aac_mixes_by_the_stream_played() {
         }
         let p = write(&format!("latm-first-{latm_first}.ts"), &ts.out);
         check(label, case.content, &mix(&MediaPool::new(), &probe(&p).expect("probe")));
+
+        let path = format!("/mem/latm-first-{latm_first}.ts");
+        let bytes: Arc<[u8]> = ts.out.into();
+        let pool = MediaPool::new();
+        pool.add_bytes(&path, bytes.clone());
+        let footage = probe_bytes(&path, bytes).expect("probe registered MPEG bytes");
+        check(&format!("{label} in memory"), case.content, &mix(&pool, &footage));
+    }
+}
+
+/// Generate the same LATM tone with an unsupported picture, an additional Opus track,
+/// or a playable H.264 picture. The fallback reader must keep the real streams (#4960).
+#[test]
+fn latm_fallback_keeps_playable_streams_and_warns_only_about_omissions() {
+    use craft_video::h264::{Encoder, EncoderConfig, YuvFrame};
+    use effectcraft_media::{probe_bytes_noting, probe_noting};
+    use effectcraft_project::FootageKind;
+
+    let (_, raw) = encode(&[L, R], false);
+    let mut config = EncoderConfig::new(16, 16, 25, 1);
+    config.intra_only = true;
+    config.threads = 1;
+    let mut encoder = Encoder::new(config).unwrap();
+    let uv = [128; 8 * 8];
+    let mut pictures = Vec::new();
+    for i in 0..50 {
+        let y = [if i % 2 == 0 { 48 } else { 192 }; 16 * 16];
+        pictures.extend(encoder.encode(&YuvFrame { y: &y, u: &uv, v: &uv, y_stride: 16, uv_stride: 8 }, i * 3600).unwrap());
+    }
+    pictures.extend(encoder.flush());
+
+    for (name, h264, opus, bad_latm) in [
+        ("part2-latm.ts", false, false, false),
+        ("both-latm.ts", false, true, false),
+        ("opus-latm.ts", true, true, false),
+        ("h264-latm.ts", true, false, false),
+        ("bad-latm-only.ts", true, false, true),
+        ("bad-latm-first.ts", true, true, true),
+        ("bad-latm-last.ts", true, true, true),
+    ] {
+        let mut ts = Ts::default();
+        let mut streams = vec![(if h264 { 0x1B } else { 0x10 }, 0x101)];
+        if opus {
+            streams.push((0x06, 0x102));
+        }
+        streams.push((0x11, 0x103));
+        if name == "bad-latm-first.ts" {
+            streams.swap(1, 2);
+        }
+        ts.psi(&streams);
+        for (i, unit) in raw.iter().enumerate() {
+            if let Some(frame) = pictures.get(i) {
+                // MPEG-4 Part 2 visual object sequence and picture.
+                let part2 = [0, 0, 1, 0xB0, 1, 0, 0, 1, 0xB6, 0x10, 0x60];
+                let mut picture = pes(frame.pts, if h264 { &frame.data } else { &part2 });
+                picture[3] = 0xE0;
+                ts.pes(0x101, &picture);
+            }
+            if opus {
+                // One 20 ms Opus packet with its transport control header.
+                let mut sound = pes(1800 * i as i64, &[0x7F, 0xE0, 3, 0xF8, 0xFF, 0xFE]);
+                sound[3] = 0xBD;
+                ts.pes(0x102, &sound);
+            }
+            let mut frame = loas(2, unit);
+            if bad_latm {
+                // audioMuxVersion = 1 with audioMuxVersionA = 1 is unsupported.
+                frame[3] |= 0x60;
+            }
+            ts.pes(0x103, &pes(1920 * i as i64, &frame));
+        }
+        let path = write(name, &ts.out);
+        let memory = format!("/mem/{name}");
+        let bytes: Arc<[u8]> = ts.out.into();
+        let pool = MediaPool::new();
+        pool.add_bytes(&memory, bytes.clone());
+        for (footage, warning) in [probe_noting(&path).unwrap(), probe_bytes_noting(&memory, bytes).unwrap()] {
+            assert_eq!(footage.has_audio, !bad_latm, "{name}");
+            assert_eq!(footage.has_video, h264);
+            assert_eq!(footage.kind, if h264 { FootageKind::Video } else { FootageKind::Audio });
+            assert!(footage.duration > Tick::from_seconds_f64(1.5));
+            if !bad_latm {
+                check(name, &[L, R], &mix(&pool, &footage));
+            }
+            if h264 {
+                assert_eq!((footage.width, footage.height), (16, 16));
+                let first = pool.frame_at(&footage, Tick::ZERO).unwrap();
+                let second = pool.frame_at(&footage, Tick::from_units(1, 25)).unwrap();
+                assert!(first.data[0] < second.data[0]);
+            } else {
+                assert!(footage.codec.contains("AAC"));
+            }
+            if h264 && !opus && !bad_latm {
+                assert_eq!(warning, None);
+            } else {
+                let warning = warning.expect("partial import must warn");
+                assert!(warning.contains(name), "{warning}");
+                assert_eq!(warning.contains("MPEG-4 Part 2"), !h264, "{warning}");
+                assert_eq!(warning.contains("Opus"), opus, "{warning}");
+                assert_eq!(warning.contains("AAC"), bad_latm, "{warning}");
+                assert!(!warning.contains("H.264"), "{warning}");
+            }
+        }
     }
 }
 
@@ -396,7 +510,10 @@ impl Ts {
         self.section(0, &[0x00, 0xB0, 13, 0, 1, 0xC1, 0, 0, 0, 1, 0xE1, 0x00]);
         let mut pmt = vec![0x02, 0xB0, 0, 0, 1, 0xC1, 0, 0, 0xE1, 0x01, 0xF0, 0];
         for &(kind, pid) in streams {
-            pmt.extend([kind, 0xE0 | (pid >> 8) as u8, pid as u8, 0xF0, 0]);
+            // Private PES in these fixtures carries stereo Opus (registration and audio descriptors).
+            let descriptors: &[u8] = if kind == 0x06 { b"\x05\x04Opus\x7F\x02\x80\x02" } else { &[] };
+            pmt.extend([kind, 0xE0 | (pid >> 8) as u8, pid as u8, 0xF0, descriptors.len() as u8]);
+            pmt.extend_from_slice(descriptors);
         }
         pmt[2] = (pmt.len() + 1) as u8;
         self.section(0x100, &pmt);

@@ -90,7 +90,7 @@ const JAW: [usize; 2] = [24, 25];
 /// Half-width of the face relative to its half-height.
 const ASPECT: f64 = 0.75;
 
-// ---------------------------------------------------------------- synthetic faces
+// synthetic faces
 
 /// Parameters of a synthetic face (the shape model's training data and the tests' footage).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -282,8 +282,6 @@ pub fn render_synthetic(w: u32, h: u32, p: &FaceParams, background_seed: i64) ->
     img
 }
 
-// ---------------------------------------------------------------- shape model
-
 /// Point distribution model: mean shape and principal modes (face frame).
 pub struct Pdm {
     pub mean: Vec<f64>,
@@ -446,7 +444,7 @@ pub fn fit_shape(detected: &[[f64; 2]; N], w: &[f64; N], init: [f64; 4]) -> ([[f
     (x.map(|q| sim_apply(&t, q)), t)
 }
 
-// ---------------------------------------------------------------- tracking
+// tracking
 
 /// The skin colour model (luma, r and g chromaticity: median and spread).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -1110,8 +1108,6 @@ fn ray_radius(poly: &[[f64; 2]], c: [f64; 2], ang: f64) -> f64 {
     }
     best
 }
-
-// ---------------------------------------------------------------- measurements
 
 /// Face measurements (Extract & Copy Face Measurements): (id, display name).
 pub const MEASUREMENTS: [(&str, &str); 14] = [

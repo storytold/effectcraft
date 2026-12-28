@@ -66,30 +66,3 @@ fn damaged_aepx_is_an_error_not_a_panic() {
     assert!(matches!(analyze(b"<?xml version=\"1.0\"?><Other/>", &none), Err(AepImportError::Container(_))));
     assert!(matches!(analyze(b"<AfterEffectsProject/>", &none), Err(AepImportError::NoProject)));
 }
-
-/// Every pair of the local corpus (not in the repository): `AEP_CORPUS=<folder> cargo test
-/// --release -p effectcraft-aep --test it import::aepx:: -- --ignored --nocapture`.
-#[test]
-#[ignore = "needs the local corpus (AEP_CORPUS)"]
-fn every_corpus_pair_imports_alike() {
-    let Ok(dir) = std::env::var("AEP_CORPUS") else { return };
-    let mut paths: Vec<_> =
-        std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "aepx")).collect();
-    paths.sort();
-    let none = |_: &str| false;
-    let mut same = 0;
-    for x in &paths {
-        let aepx = std::fs::read(x).unwrap();
-        let aep = std::fs::read(x.with_extension("aep")).unwrap();
-        let opts = ImportOptions { allow_losses: true, ..ImportOptions::new(&none) };
-        let (mut pa, mut px) = (Project::default(), Project::default());
-        let ra = import(&mut pa, &aep, &opts).map_err(|e| e.to_string());
-        let rx = import(&mut px, &aepx, &opts).map_err(|e| e.to_string());
-        if ra == rx && pa == px {
-            same += 1;
-        } else {
-            println!("{}: differs", x.display());
-        }
-    }
-    println!("{same} of {} pairs import alike", paths.len());
-}

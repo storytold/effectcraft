@@ -7,7 +7,7 @@ const FXV_PI: f32 = 3.14159265358979;
 
 fn fxv_unpremul(p: vec4<f32>) -> vec4<f32> {
     if (p.w > 1e-6) {
-        return vec4<f32>(p.xyz / p.w, p.w);
+        return vec4<f32>(unpremul_rgb(p.xyz, p.w), p.w);
     }
     return vec4<f32>(0.0, 0.0, 0.0, max(p.w, 0.0));
 }
@@ -161,7 +161,7 @@ fn fxv_dir(kind: u32, fov: f32, x: f32, y: f32, w: f32, h: f32) -> vec4<f32> {
         if (r > 1.0) {
             return none;
         }
-        let th = r * FXV_PI / 2.0;
+        let th = r * radians(clamp(fov, 1.0, 360.0) / 2.0);
         var cu = 0.0;
         var cv = 0.0;
         if (r > 1e-12) {
@@ -233,13 +233,15 @@ fn fxv_proj_sample(kind: u32, fov: f32, d: vec3<f32>) -> vec4<f32> {
         return sample_bilinear_clamped(src, x, y);
     }
     if (kind == 8u) {
-        let th = acos_p(clamp(d.y, -1.0, 1.0));
-        if (th > FXV_PI / 2.0 + 1e-6) {
+        let half = radians(clamp(fov, 1.0, 360.0) / 2.0);
+        // The transverse components retain small angles after d.y rounds to 1.
+        let l = length(d.xz);
+        let th = atan2(l, d.y);
+        if (th > half + 1e-6) {
             return vec4<f32>(0.0);
         }
         let s = min(w, h) / 2.0;
-        let r = th / (FXV_PI / 2.0);
-        let l = sqrt(d.x * d.x + d.z * d.z);
+        let r = th / half;
         var cu = 0.0;
         var cv = 0.0;
         if (l > 1e-12) {
@@ -514,7 +516,8 @@ fn fxv_gen(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (P.u[0].y != 0u) {
                 weight = 1.0 - weight;
             }
-            var res = vec4<f32>(0.0);
+            var res = array<f32, 3>(0.0, 0.0, 0.0);
+            var ra = 0.0;
             for (var c = 0; c < 3; c++) {
                 var s = px;
                 if (al >= 1e-9) {
@@ -525,9 +528,9 @@ fn fxv_gen(@builtin(global_invocation_id) gid: vec3<u32>) {
                     s = fxv_sample_equi(q.x, q.y);
                 }
                 res[c] = s[c];
-                res.w = max(res.w, s.w);
+                ra = max(ra, s.w);
             }
-            o = res;
+            o = vec4<f32>(res[0], res[1], res[2], ra);
         }
         // data: points (direction, colour); u[0].y = count; f[0] = (power, opacity).
         case 1u: {

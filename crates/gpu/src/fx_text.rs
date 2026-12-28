@@ -13,7 +13,7 @@ use crate::effects::GBuf;
 pub(crate) const KERNELS: &[&str] = &["ftx_text"];
 
 /// Effect ids implemented here.
-pub(crate) const IDS: &[&str] = &["ec.text.numbers", "ec.text.timecode"];
+pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::TEXT;
 
 /// Run effect `id` (one of [`IDS`]); `None` = this parameter combination runs on the CPU.
 pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {

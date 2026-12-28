@@ -2,9 +2,10 @@
 //! (`Accelerator::comp_frame_yuv420`): the file is the same as the CPU conversion's, and frames
 //! the accelerator can't take (odd sizes, crop) fall back to the RGBA path.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::support::out_dir;
 use effectcraft_color::Label;
 use effectcraft_export::render_queue::{ColorDepth, OutputFormat, OutputModule, RenderSettings, TimeSpan};
 use effectcraft_export::{Job, export};
@@ -79,13 +80,6 @@ impl Accelerator for Fake {
     fn effects(&self, _chain: &[effectcraft_render::FxStep], _buf: &effectcraft_effects::Buf, _levels: Option<f32>) -> Option<effectcraft_effects::Buf> {
         None
     }
-}
-
-fn out_dir(name: &str) -> PathBuf {
-    let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-out/export").join(name);
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).expect("mkdir");
-    d
 }
 
 fn project() -> (Project, ItemId) {
@@ -209,4 +203,42 @@ fn frames_after_the_accelerator_stops_render_on_the_cpu() {
     assert_eq!(stops.yuv_frames.load(Ordering::SeqCst), 1, "planes only until the stop");
     assert!(stops.most_after_stop.load(Ordering::SeqCst) > 1, "frames after the stop rendered one at a time");
     assert!(a == c);
+}
+
+#[test]
+fn webm_cancellation_discards_one_batch_of_rendered_frames() {
+    use effectcraft_export::ExportError;
+    use effectcraft_export::render_queue::WebmVideoCodec;
+
+    let (mut p, cid) = project();
+    p.comp_mut(cid).unwrap().duration = Tick::from_seconds_f64(4.0);
+    let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+    for codec in [WebmVideoCodec::Vp9, WebmVideoCodec::Av1] {
+        // One GOP longer than the comp: a single stream, which renders one batch ahead.
+        let output = OutputModule { webm_codec: codec, keyframe_interval: 1000, ..OutputModule::for_format(OutputFormat::WebM) };
+        let gpu = std::sync::Mutex::new(Some(effectcraft_render::Backend::Gpu));
+        let accel = Fake::new(false, false, usize::MAX);
+        let job = Job {
+            project: &p,
+            footage: &NoFootage,
+            expr: None,
+            accel: Some(&accel),
+            comp: cid,
+            settings: &settings,
+            output: &output,
+            path: "/out/cancel.webm",
+            sink: Some(&|_, _| panic!("cancelled movie delivered")),
+            options: effectcraft_export::JobOptions { renderer: Some(&gpu), ..Default::default() },
+            nested_switches: true,
+        };
+        let mut done = 0;
+        let result = export(&job, &mut |progress| {
+            done = progress.done;
+            done == 0
+        });
+        assert!(matches!(result, Err(ExportError::Cancelled)));
+        assert!(done > 0);
+        // Only the written batch counts as progress. Its successor has rendered, but no more.
+        assert_eq!(accel.frame_ends.load(Ordering::SeqCst) as u64, 2 * done, "{codec:?}");
+    }
 }

@@ -52,6 +52,14 @@ fn percent(v: f64) -> String {
     if v == 0.0 || (1e-3..1e7).contains(&v.abs()) { format!("{v} %") } else { format!("{v:e} %") }
 }
 
+/// The largest id counter a project may hold ([`Project::next_id`](crate::Project::next_id)):
+/// 2³² below `u64::MAX`, so even after loading a project at the limit there is room for four
+/// billion more ids, far beyond what any edit session allocates. A file whose ids or counter go
+/// past it is refused rather than letting the counter overflow or wrap to ids already in use
+/// (#1251). Every writer of a project file (Save, Collect Files, template export, auto-save)
+/// refuses a counter past it too, so a written file always opens again.
+pub const MAX_NEXT_ID: u64 = u64::MAX - (1 << 32);
+
 /// A width or height from 1 to [`MAX_SIZE`].
 pub fn size(v: u64) -> u32 {
     // In range after the clamp, so the cast can't truncate.
@@ -67,6 +75,12 @@ pub fn size_f64(v: f64) -> u32 {
 /// that isn't a positive number).
 pub fn pixel_aspect(v: f64) -> f64 {
     if v.is_finite() && v > 0.0 { v.clamp(MIN_PIXEL_ASPECT, MAX_PIXEL_ASPECT) } else { 1.0 }
+}
+
+/// Imported decimal rates use thousandths of a frame per second. Keep a positive
+/// rate positive before timebase arithmetic, as the original project reader did.
+pub fn decimal_rate(fps: f64) -> FrameRate {
+    FrameRate::from_f64(if fps > 0.0 { fps.max(MIN_FPS) } else { fps })
 }
 
 /// A frame rate from [`MIN_FPS`] to [`MAX_FPS`]; `fallback` for a zero or negative rate.
@@ -247,6 +261,119 @@ mod tests {
                 "Clip (proxy): native frame rate -24/1 fps → 30/1 fps",
             ]
         );
+    }
+
+    /// A project with one comp holding one solid layer, saved; `edit` changes the layer, and the
+    /// project once it is built (so an edited counter isn't used by the build itself).
+    fn saved(edit: impl Fn(&mut crate::Project, &mut crate::Layer)) -> String {
+        use crate::{LayerSource, Project, build};
+        let mut p = Project::default();
+        let mut comp = Comp::new(64, 48, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let solid =
+            p.add_item("Solid", effectcraft_color::Label::None, None, ItemKind::Solid(Solid { color: [1.0; 3], width: 8, height: 8, pixel_aspect: 1.0 }));
+        let mut layer = build::layer(&mut p, &comp, "Solid", LayerSource::Solid { item: solid }, (8, 8), None);
+        let mut scratch = crate::Project::default();
+        edit(&mut scratch, &mut layer);
+        comp.layers.push(layer);
+        p.add_item("Comp", effectcraft_color::Label::None, None, ItemKind::Comp(comp.into()));
+        let mut spare = layer_stub();
+        edit(&mut p, &mut spare);
+        p.to_json()
+    }
+
+    fn layer_stub() -> crate::Layer {
+        let mut p = crate::Project::default();
+        let comp = Comp::new(8, 8, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        crate::build::layer(&mut p, &comp, "Stub", crate::LayerSource::Null, (8, 8), None)
+    }
+
+    #[test]
+    fn a_file_whose_ids_reach_the_limit_is_refused() {
+        // The counter itself, a layer id and a property uid at the top of the range (#1251): the
+        // next id would overflow, or wrap to ids already in use.
+        let at_max: [Box<dyn Fn(&mut crate::Project, &mut crate::Layer)>; 4] = [
+            Box::new(|p, _| p.next_id = u64::MAX),
+            Box::new(|p, _| p.next_id = MAX_NEXT_ID + 1),
+            Box::new(|_, l| l.id = crate::LayerId(u64::MAX - 1)),
+            Box::new(|_, l| l.props.prop_mut("transform/opacity").unwrap().uid = u64::MAX),
+        ];
+        for (i, edit) in at_max.iter().enumerate() {
+            let text = saved(|p, l| edit(p, l));
+            let e = crate::Project::from_json(&text).expect_err(&format!("case {i} opened"));
+            assert!(e.to_string().contains("ids"), "case {i}: {e}");
+        }
+    }
+
+    #[test]
+    fn an_essential_graphics_control_id_at_the_top_of_the_range_is_refused() {
+        // Controls take their ids from the project counter, so one past the limit counts too.
+        use crate::essential::{EgControl, EgKind, EssentialGraphics};
+        let control = |id| EgControl { id, name: "Note".into(), kind: EgKind::Comment { text: String::new() }, as_type: None };
+        let text = |id| {
+            let mut p = crate::Project::default();
+            let mut comp = Comp::new(64, 48, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+            // A control nested in a group, as well as one at the top.
+            let group = EgControl { id: 1, name: "Group".into(), kind: EgKind::Group { children: vec![control(id)] }, as_type: None };
+            comp.essential = Some(EssentialGraphics { name: String::new(), controls: vec![group] });
+            p.add_item("Comp", effectcraft_color::Label::None, None, ItemKind::Comp(comp.into()));
+            p.to_json()
+        };
+        let e = crate::Project::from_json(&text(u64::MAX)).expect_err("opened");
+        assert!(e.to_string().contains("ids"), "{e}");
+        let e = crate::Project::from_json(&text(MAX_NEXT_ID)).expect_err("opened");
+        assert!(e.to_string().contains("ids"), "{e}");
+        // The last id that leaves the counter at the limit still opens.
+        let p = crate::Project::from_json(&text(MAX_NEXT_ID - 1)).unwrap();
+        assert_eq!(p.next_id, MAX_NEXT_ID);
+    }
+
+    #[test]
+    fn a_project_whose_counter_passed_the_limit_is_not_saved() {
+        // Loaded at the limit, the next new id takes the counter past it: that project must not
+        // be written to a file loading would refuse.
+        let text = saved(|_, l| l.id = crate::LayerId(MAX_NEXT_ID - 1));
+        let mut p = crate::Project::from_json(&text).unwrap();
+        assert_eq!(p.next_id, MAX_NEXT_ID);
+        // Exactly at the limit: saved, and the file opens again.
+        let file = p.to_file_json().unwrap();
+        assert_eq!(crate::Project::from_json(&file).unwrap().next_id, MAX_NEXT_ID);
+        p.alloc();
+        for e in [p.to_file_json().unwrap_err(), p.to_file_json_with_view(&crate::SavedView::default(), true).unwrap_err()] {
+            assert!(e.to_string().contains("can't be saved") && e.to_string().contains("ids"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_transfer_copy_past_the_file_limit_loads_but_a_file_does_not() {
+        // The open project allocated past the limit after it opened: the app's own copy for a
+        // worker still loads (with the same repairs), while a file with that counter is refused.
+        let mut p = crate::Project::from_json(&saved(|_, l| l.id = crate::LayerId(MAX_NEXT_ID - 1))).unwrap();
+        p.alloc();
+        assert!(p.next_id > MAX_NEXT_ID);
+        let text = p.to_json();
+        let back = crate::Project::from_json_transfer(&text).unwrap();
+        assert_eq!(back, p);
+        assert!(crate::Project::from_json(&text).is_err());
+        // Exactly at the limit both load.
+        p.next_id = MAX_NEXT_ID;
+        assert_eq!(crate::Project::from_json_transfer(&p.to_json()).unwrap().next_id, MAX_NEXT_ID);
+        // A bad document is still an error, and a newer schema is still refused.
+        assert!(crate::Project::from_json_transfer("{").is_err());
+        let mut v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        v["schema"] = (crate::SCHEMA_VERSION + 1).into();
+        assert!(crate::Project::from_json_transfer(&v.to_string()).is_err());
+    }
+
+    #[test]
+    fn a_file_just_below_the_limit_opens_and_allocates_fresh_ids() {
+        let text = saved(|_, l| l.id = crate::LayerId(MAX_NEXT_ID - 1));
+        let mut p = crate::Project::from_json(&text).unwrap();
+        assert_eq!(p.next_id, MAX_NEXT_ID);
+        let (a, b) = (p.alloc(), p.alloc());
+        assert_eq!((a, b), (MAX_NEXT_ID, MAX_NEXT_ID + 1), "new ids follow every id in the file");
+        // An ordinary project is untouched.
+        let p = crate::Project::from_json(&saved(|_, _| {})).unwrap();
+        assert!(p.next_id < 100);
     }
 
     #[test]
