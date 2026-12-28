@@ -72,7 +72,7 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let text = String::from_utf8(bytes).map_err(|_| EngineError::Other("not a text project file".into()))?;
     // XML copies (File ▸ Save a Copy As XML…) open like the JSON project.
     let text = if crate::xml_project::is_xml(&text) { crate::xml_project::from_xml(&text).map_err(EngineError::Other)? } else { text };
-    let (mut proj, repaired) =
+    let (mut proj, mut repaired) =
         Project::from_json_repaired(&text).map_err(|e| EngineError::Other(format!("{path} is not a project EffectCraft can open: {e}")))?;
     // Footage saved with a relative path (imported by the CLI or an agent as `clip.mp4`, or
     // written by hand) is found next to the project file, as After Effects looks for footage
@@ -84,7 +84,7 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // and the file they came from, for a Save after a link at `path` was pointed elsewhere
     s.project_document = Some((path.to_string(), document.clone()));
     s.stored_paths.add(&s.project, Some(&document));
-    s.restore_view(&effectcraft_project::saved_view(&text));
+    repaired.extend(s.restore_view(&effectcraft_project::saved_view(&text)));
     s.note_project_path(path);
     // Values past the limits (a corrupt or hostile file) were brought within them (#788).
     if !repaired.is_empty() {

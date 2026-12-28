@@ -214,7 +214,7 @@ See [docs/agents.md](docs/agents.md) and [docs/control-protocol.md](docs/control
 
 Installers for each version are on the [Releases](https://github.com/storytold/effectcraft/releases)
 page: macOS apps for Apple silicon and Intel; Windows MSIs and portable zips for x64, x86 and ARM64; Linux
-AppImage, Flatpak, deb, rpm and tar.gz for x86_64 and aarch64, plus a riscv64 tar.gz; a FreeBSD x86_64 tarball; and the
+AppImage, Flatpak, deb, rpm and tar.gz for x86_64 and aarch64, plus a riscv64 tar.gz; FreeBSD pkg and tar.gz for x86_64 and aarch64; and the
 web build. [Downloads](#downloads) lists every file. The Windows ARM64 build runs natively on
 Windows on ARM, without x64 emulation. CI installs that MSI on Windows 11 ARM64 hardware, checks
 both programs are ARM64 and runs the command-line tool there, but it doesn't open the app's window
@@ -370,9 +370,13 @@ File ▸ Import fallback instead.
 
 ### FreeBSD
 
-| Build | File |
-|---|---|
-| x86_64 | `effectcraft-<ver>-freebsd-x86_64.tar.gz` |
+FreeBSD 15.1 is the supported baseline for the current prebuilt downloads: they are built on
+FreeBSD 15.1 and do not run on FreeBSD 14.x. Later releases are not each tested.
+
+| Format | x86_64 | aarch64 (ARM64) |
+|---|---|---|
+| Package | `effectcraft-<ver>-freebsd-x86_64.pkg` | `effectcraft-<ver>-freebsd-aarch64.pkg` |
+| Tarball | `effectcraft-<ver>-freebsd-x86_64.tar.gz` | `effectcraft-<ver>-freebsd-aarch64.tar.gz` |
 
 ### Web (WebAssembly)
 

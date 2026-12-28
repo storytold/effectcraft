@@ -147,6 +147,121 @@ fn trace_path_adds_a_progress_null() {
     assert!(null.props.prop("transform/position").unwrap().expr.as_ref().unwrap().text.contains("pointOnPath(effect(\"Progress\")(\"Slider\") / 100)"));
 }
 
+/// A shape layer whose path (a triangle) sits in a group inside another group, every part of their
+/// transforms set, so the path is drawn well away from its own coordinates (#5261). Returns the
+/// session, the layer and the path property's path.
+fn grouped_path() -> (Session, u64, String) {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Paths", "width": 200, "height": 120, "frameRate": 10, "duration": 1})).unwrap();
+    let l = s.execute("layer.newShape", json!({"kind": "none", "name": "Shape"})).unwrap()["layer"].as_u64().unwrap();
+    let outer = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "group"})).unwrap();
+    let inner = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "group", "group": outer["uid"]})).unwrap();
+    let item = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "path", "group": inner["uid"]})).unwrap();
+    let path = format!("{}/path", item["path"].as_str().unwrap());
+    let triangle =
+        json!({"vertices": [[0, 0], [30, 0], [30, 20]], "in_tangents": [[0, 0], [0, 0], [0, 0]], "out_tangents": [[0, 0], [0, 0], [0, 0]], "closed": true});
+    s.execute("prop.set", json!({"layer": l, "path": path, "value": triangle})).unwrap();
+    for (group, parts) in [
+        (&outer, vec![("position", json!([10, 20])), ("rotation", json!(-15))]),
+        (
+            &inner,
+            vec![
+                ("anchor", json!([5, 5])),
+                ("position", json!([50, 0])),
+                ("scale", json!([150, 80])),
+                ("rotation", json!(30)),
+                ("skew", json!(10)),
+                ("skewAxis", json!(20)),
+            ],
+        ),
+    ] {
+        for (k, v) in parts {
+            s.execute("prop.set", json!({"layer": l, "path": format!("{}/transform/{k}", group["path"].as_str().unwrap()), "value": v})).unwrap();
+        }
+    }
+    (s, l, path)
+}
+
+/// The vertices of layer `l` where the viewer draws them (comp space).
+fn drawn_vertices(s: &Session, l: u64) -> Vec<[f64; 2]> {
+    let cid = s.active_comp_id().unwrap();
+    let comp = s.project.comp(cid).unwrap();
+    let ctx = effectcraft_render::EvalCtx {
+        project: &s.project,
+        comp_id: cid,
+        comp,
+        time: s.time(),
+        expr: s.expr.as_deref(),
+        footage: Some(s.footage.as_ref()),
+        property_overrides: &[],
+        media_overrides: &[],
+        reads: None,
+    };
+    crate::viewer::layer_vertices(&ctx, comp.layer(effectcraft_project::LayerId(l)).unwrap())
+}
+
+/// Where each null was placed (its stored Position).
+fn placed(s: &Session, nulls: &[u64]) -> Vec<[f64; 2]> {
+    let comp = s.active_comp().unwrap();
+    nulls
+        .iter()
+        .map(|n| {
+            let c = comp.layer(effectcraft_project::LayerId(*n)).unwrap().props.prop("transform/position").unwrap().value.components();
+            [c[0], c[1]]
+        })
+        .collect()
+}
+
+fn ids(v: &serde_json::Value) -> Vec<u64> {
+    v.as_array().unwrap().iter().map(|x| x.as_u64().unwrap()).collect()
+}
+
+fn on(a: &[[f64; 2]], b: &[[f64; 2]]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(p, q)| (p[0] - q[0]).hypot(p[1] - q[1]) < 1e-6)
+}
+
+/// Create Nulls From Paths on a shape path inside transformed groups places each null where the
+/// vertex is drawn, through the groups' transforms, not at the path's own coordinates as for a
+/// mask (#5261). (`crates/host`'s `path_nulls` checks that the rigs' expressions follow the path.)
+#[test]
+fn path_nulls_go_where_a_grouped_shape_path_is_drawn() {
+    for command in ["paths.nullsFollowPoints", "paths.pointsFollowNulls"] {
+        let (mut s, l, path) = grouped_path();
+        let drawn = drawn_vertices(&s, l);
+        assert_eq!(drawn.len(), 3);
+        let nulls = ids(&s.execute(command, json!({"layer": l, "path": path})).unwrap()["nulls"]);
+        assert!(on(&placed(&s, &nulls), &drawn), "{command}: nulls at {:?}, vertices drawn at {drawn:?}", placed(&s, &nulls));
+    }
+    let (mut s, l, path) = grouped_path();
+    let first = drawn_vertices(&s, l)[0];
+    let null = s.execute("paths.tracePath", json!({"layer": l, "path": path})).unwrap()["null"].as_u64().unwrap();
+    assert!(on(&placed(&s, &[null]), &[first]), "trace null at {:?}, path starts at {first:?}", placed(&s, &[null]));
+}
+
+/// A comp named by `comp` is read at its own time, not at the active comp's: a group that is flat
+/// only at the active comp's playhead does not stop the rig of a path in another comp.
+#[test]
+fn path_nulls_read_the_named_comp_at_its_own_time() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Paths", "width": 200, "height": 120, "frameRate": 10, "duration": 1})).unwrap();
+    let l = s.execute("layer.newShape", json!({"kind": "none", "name": "Shape"})).unwrap()["layer"].as_u64().unwrap();
+    let group = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "group"})).unwrap();
+    let item = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "path", "group": group["uid"]})).unwrap();
+    let path = format!("{}/path", item["path"].as_str().unwrap());
+    let triangle =
+        json!({"vertices": [[0, 0], [30, 0], [30, 20]], "in_tangents": [[0, 0], [0, 0], [0, 0]], "out_tangents": [[0, 0], [0, 0], [0, 0]], "closed": true});
+    s.execute("prop.set", json!({"layer": l, "path": path, "value": triangle})).unwrap();
+    let scale = format!("{}/transform/scale", group["path"].as_str().unwrap());
+    s.execute("prop.addKey", json!({"layer": l, "path": scale, "time": 0.0, "value": [150, 80]})).unwrap();
+    s.execute("prop.addKey", json!({"layer": l, "path": scale, "time": 0.5, "value": [0, 80]})).unwrap();
+    // "Paths" stays at 0 s, where its group is not flat; the active comp is at 0.5 s.
+    s.execute("comp.new", json!({"name": "Other", "width": 200, "height": 120, "frameRate": 10, "duration": 1})).unwrap();
+    s.execute("time.set", json!({"time": 0.5})).unwrap();
+    for command in ["paths.pointsFollowNulls", "paths.nullsFollowPoints", "paths.tracePath"] {
+        s.execute(command, json!({"comp": "Paths", "layer": l, "path": path})).unwrap_or_else(|e| panic!("{command}: {e}"));
+    }
+}
+
 #[test]
 fn vr_comp_editor_turns_the_face_cameras_together() {
     let mut s = Session::default();

@@ -260,27 +260,65 @@ pub(super) fn eyedropper_fill(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-/// Eyedropper Fill's sampled colour (straight RGB, alpha) from the layer's pixels (shared with
-/// the GPU compositor, which reads the layer back for it).
+/// Eyedropper Fill's sampled colour (straight RGB, alpha).
 pub fn eyedropper_color(ctx: &EffectCtx, b: &Buf) -> Px {
-    let pr = ctx.params;
-    let (w, h) = (b.img.width as i64, b.img.height as i64);
-    let c = b.to_px(pr.v2("samplePoint"));
-    let r = (pr.f("sampleRadius") * b.scale).max(0.0);
-    let mode = pr.e("averagePixelColors");
-    let (cx, cy) = (c.0.floor() as i64, c.1.floor() as i64);
-    let ri = r.ceil() as i64;
-    let mut acc = [0.0f64; 4];
-    let mut n = 0.0f64;
-    for y in (cy - ri).max(0)..=(cy + ri).min(h - 1) {
-        for x in (cx - ri).max(0)..=(cx + ri).min(w - 1) {
-            if ((x - cx).pow(2) + (y - cy).pow(2)) as f64 > r * r + 0.5 {
-                continue;
-            }
-            let px = b.img.data[(y * w + x) as usize];
-            match mode {
-                0 => {
-                    if px[3] > 1e-4 {
+    EyedropperSample::new(ctx, b).color(&b.img, [0, 0])
+}
+
+/// The centre is floored once in full buffer coordinates, before cropping.
+pub struct EyedropperSample {
+    center: [i64; 2],
+    radius: f64,
+    mode: u32,
+    /// Clipped [x, y, width, height] of the sampling disc.
+    rect: [u32; 4],
+}
+
+impl EyedropperSample {
+    pub fn new(ctx: &EffectCtx, b: &Buf) -> Self {
+        let (x, y) = b.to_px(ctx.params.v2("samplePoint"));
+        let center = [x.floor() as i64, y.floor() as i64];
+        let radius = (ctx.params.f("sampleRadius") * b.scale).max(0.0);
+        let ri = radius.ceil() as i64;
+        let span = |c: i64, len: u32| {
+            let lo = c.saturating_sub(ri).clamp(0, len as i64) as u32;
+            let hi = c.saturating_add(ri).saturating_add(1).clamp(0, len as i64) as u32;
+            (lo, hi - lo)
+        };
+        let (x, w) = span(center[0], b.img.width);
+        let (y, h) = span(center[1], b.img.height);
+        Self { center, radius, mode: ctx.params.e("averagePixelColors"), rect: [x, y, w, h] }
+    }
+
+    pub fn rect(&self) -> [u32; 4] {
+        self.rect
+    }
+
+    /// Sample the full image or a crop starting at the given integer origin.
+    pub fn color(&self, img: &super::Image, origin: [u32; 2]) -> Px {
+        let [x, y, w, h] = self.rect;
+        let [cx, cy] = self.center;
+        let (r, mode) = (self.radius, self.mode);
+        let mut acc = [0.0f64; 4];
+        let mut n = 0.0f64;
+        for row in y..y + h {
+            for col in x..x + w {
+                if (col as f64 - cx as f64).powi(2) + (row as f64 - cy as f64).powi(2) > r * r + 0.5 {
+                    continue;
+                }
+                let px = img.get(col as i64 - origin[0] as i64, row as i64 - origin[1] as i64);
+                match mode {
+                    0 => {
+                        if px[3] > 1e-4 {
+                            let (s, _) = unpremul(px);
+                            for k in 0..3 {
+                                acc[k] += s[k] as f64;
+                            }
+                            acc[3] += 1.0;
+                            n += 1.0;
+                        }
+                    }
+                    1 => {
                         let (s, _) = unpremul(px);
                         for k in 0..3 {
                             acc[k] += s[k] as f64;
@@ -288,41 +326,33 @@ pub fn eyedropper_color(ctx: &EffectCtx, b: &Buf) -> Px {
                         acc[3] += 1.0;
                         n += 1.0;
                     }
-                }
-                1 => {
-                    let (s, _) = unpremul(px);
-                    for k in 0..3 {
-                        acc[k] += s[k] as f64;
+                    2 => {
+                        for k in 0..3 {
+                            acc[k] += px[k] as f64;
+                        }
+                        acc[3] += 1.0;
+                        n += 1.0;
                     }
-                    acc[3] += 1.0;
-                    n += 1.0;
-                }
-                2 => {
-                    for k in 0..3 {
-                        acc[k] += px[k] as f64;
+                    _ => {
+                        for k in 0..4 {
+                            acc[k] += px[k] as f64;
+                        }
+                        n += 1.0;
                     }
-                    acc[3] += 1.0;
-                    n += 1.0;
-                }
-                _ => {
-                    for k in 0..4 {
-                        acc[k] += px[k] as f64;
-                    }
-                    n += 1.0;
                 }
             }
         }
-    }
-    if n > 0.0 {
-        if mode == 3 {
-            let a = (acc[3] / n) as f32;
-            let s = if a > 1e-6 { [(acc[0] / n) as f32 / a, (acc[1] / n) as f32 / a, (acc[2] / n) as f32 / a] } else { [0.0; 3] };
-            [s[0], s[1], s[2], a]
+        if n > 0.0 {
+            if mode == 3 {
+                let a = (acc[3] / n) as f32;
+                let s = if a > 1e-6 { [(acc[0] / n) as f32 / a, (acc[1] / n) as f32 / a, (acc[2] / n) as f32 / a] } else { [0.0; 3] };
+                [s[0], s[1], s[2], a]
+            } else {
+                [(acc[0] / n) as f32, (acc[1] / n) as f32, (acc[2] / n) as f32, 1.0]
+            }
         } else {
-            [(acc[0] / n) as f32, (acc[1] / n) as f32, (acc[2] / n) as f32, 1.0]
+            [0.0, 0.0, 0.0, 0.0]
         }
-    } else {
-        [0.0, 0.0, 0.0, 0.0]
     }
 }
 
