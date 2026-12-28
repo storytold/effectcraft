@@ -922,11 +922,22 @@ const MAX_DISK_SERIES: usize = 8;
 /// The most bytes (16 a pixel) one viewer frame's canvas may take. Exports are not held to it.
 const MAX_PREVIEW_CANVAS_BYTES: u64 = if cfg!(target_arch = "wasm32") { 1 << 30 } else { 8 << 30 };
 
-/// Whether the viewer frame of a `width` x `height` comp at `scale` is past
-/// [`MAX_PREVIEW_CANVAS_BYTES`]. A region of interest renders a part only, and is let through.
-fn preview_canvas_too_large(width: u32, height: u32, scale: f64, roi: bool) -> bool {
-    let (w, h) = effectcraft_engine::render::frame_size(width, height, scale);
-    !roi && u64::from(w) * u64::from(h) * 16 > MAX_PREVIEW_CANVAS_BYTES
+/// Match the CPU compositor's scaled canvas, including the full-frame
+/// fallback for a 3D crop. Test pixels before multiplying by the pixel size.
+fn preview_canvas_too_large(comp: &Comp, scale: f64, roi: Option<[f64; 4]>) -> bool {
+    use effectcraft_engine::render::{frame_size, roi_inside};
+    let exceeds = |w: u32, h: u32| u64::from(w) * u64::from(h) > MAX_PREVIEW_CANVAS_BYTES / 16;
+    if let Some(r) = roi.filter(|r| r[2] > 0.0 && r[3] > 0.0) {
+        let scaled = |side: f64| ((side * scale).round() as u32).max(1);
+        if exceeds(scaled(r[2]), scaled(r[3])) {
+            return true;
+        }
+        if !comp.has_3d() || (!roi_inside(r, comp.width, comp.height) && comp.renderer != effectcraft_engine::project::Renderer::Advanced3D) {
+            return false;
+        }
+    }
+    let (w, h) = frame_size(comp.width, comp.height, scale);
+    exceeds(w, h)
 }
 
 /// Threads per lane (see [`Queue::lanes`]). A frame's passes are memory-bound and stop scaling
@@ -2160,6 +2171,11 @@ impl Frames {
                 }
                 job
             };
+            // Neither the local GPU shortcut nor the remote worker calls render_job.
+            if let Some(image) = job.oversized_preview() {
+                w.finish(&job, image, None, None, web_time::Instant::now());
+                continue;
+            }
             // The GPU compositor here keeps the frame on the GPU, but runs layer effects on the
             // CPU (this thread can't wait for readbacks): frames with effects go to workers
             // that render them on their own GPU. A side pane's frame always goes to the workers:
@@ -2630,19 +2646,8 @@ impl Worker {
     /// Render a frame; `gpu: false` keeps it off the GPU compositor. The source files it reads
     /// are noted in `files` (a GPU attempt that falls back to the CPU notes both renders').
     fn render_job(&self, job: &Job, gpu: bool, files: &ReadLog) -> FrameImage {
-        // A viewer frame is the whole scaled comp at 16 bytes a pixel: a comp the format allows,
-        // shown at Full, would ask for more than the machine can give (the browser: more than
-        // its address space) and end the process instead of showing anything.
-        if let Some(comp) = job.src.project.comp(job.comp)
-            && preview_canvas_too_large(comp.width, comp.height, job.opts.scale, job.opts.roi.is_some())
-        {
-            log::error!(
-                "the preview of {} x {} px at scale {} needs more memory than a preview may take; lower the resolution",
-                comp.width,
-                comp.height,
-                job.opts.scale
-            );
-            return cpu_frame(&effectcraft_engine::render::Image::new(1, 1), &job.src.project, &job.opts);
+        if let Some(image) = job.oversized_preview() {
+            return image;
         }
         let footage = job.footage();
         let mut r = Renderer::new(&job.src.project, &footage, job.opts);
@@ -2772,6 +2777,22 @@ struct Job {
 }
 
 impl Job {
+    /// Publish the same small placeholder on every viewer route. Export
+    /// jobs run outside this queue and retain their existing limits.
+    fn oversized_preview(&self) -> Option<FrameImage> {
+        let comp = self.src.project.comp(self.comp)?;
+        if !preview_canvas_too_large(comp, self.opts.scale, self.opts.roi) {
+            return None;
+        }
+        log::error!(
+            "the preview of {} x {} px at scale {} needs more memory than a preview may take; lower the resolution",
+            comp.width,
+            comp.height,
+            self.opts.scale
+        );
+        Some(cpu_frame(&effectcraft_engine::render::Image::new(1, 1), &self.src.project, &self.opts))
+    }
+
     /// The footage this job's render reads, called off with the job.
     fn footage(&self) -> CancellableFootage<'_> {
         CancellableFootage { inner: self.src.footage.as_ref(), cancel: self.cancel.clone(), pictured: None }
