@@ -151,9 +151,15 @@ fn merge_item(ids: &mut Ids, mode: u32) -> Option<PropGroup> {
 const MAX_CLIP_ELEMENTS: usize = 500_000;
 
 /// What is left of [`MAX_CLIP_ELEMENTS`] for one conversion.
-struct ClipBudget {
+pub(crate) struct ClipBudget {
     left: usize,
     warned: bool,
+}
+
+impl Default for ClipBudget {
+    fn default() -> Self {
+        Self::new(MAX_CLIP_ELEMENTS)
+    }
 }
 
 impl ClipBudget {
@@ -163,15 +169,16 @@ impl ClipBudget {
 
     /// Spend the elements of `clips`; false (once out) when there is not enough left.
     fn take(&mut self, clips: &[BezPath]) -> bool {
+        if self.warned {
+            return false;
+        }
         let need = clips.iter().fold(0usize, |n, c| n.saturating_add(c.elements().len()));
         if need <= self.left {
             self.left -= need;
             return true;
         }
-        if !self.warned {
-            self.warned = true;
-            log::warn!("vector import: clipping paths are too large to copy into every clipped shape; the remaining shapes are not clipped");
-        }
+        self.warned = true;
+        log::warn!("vector import: clipping paths are too large to copy into every clipped shape; the remaining shapes are not clipped");
         false
     }
 }
@@ -212,16 +219,23 @@ fn clipped_items(ids: &mut Ids, s: &effectcraft_svg::Shape, m: Affine, clips: &[
 /// [`shapes_from_vector`]). Images are skipped (Layer ▸ Create makes them footage layers, see
 /// [`split_at_images`]); soft masks are not converted.
 pub fn svg_contents(ids: &mut Ids, doc: &Doc) -> Vec<PropGroup> {
+    svg_contents_with_budget(ids, doc, &mut ClipBudget::default())
+}
+
+fn svg_contents_with_budget(ids: &mut Ids, doc: &Doc, budget: &mut ClipBudget) -> Vec<PropGroup> {
     /// Convert nodes to property groups, applying transform `m` and clip paths.
-    fn walk(ids: &mut Ids, nodes: &[Node], m: Affine, clips: &[BezPath], budget: &mut ClipBudget) -> Vec<PropGroup> {
+    fn walk(ids: &mut Ids, nodes: &[Node], m: Affine, clips: &mut Vec<BezPath>, budget: &mut ClipBudget) -> Vec<PropGroup> {
         let mut out = vec![];
         for n in nodes.iter().rev() {
             match n {
                 Node::Group(g) => {
                     let gm = m * g.transform;
-                    let mut inner_clips = clips.to_vec();
-                    inner_clips.extend(g.clip.iter().map(|(p, _)| gm * p.clone()));
-                    let items = walk(ids, &g.children, gm, &inner_clips, budget);
+                    let depth = clips.len();
+                    if !budget.warned {
+                        clips.extend(g.clip.iter().map(|(p, _)| gm * p.clone()));
+                    }
+                    let items = walk(ids, &g.children, gm, clips, budget);
+                    clips.truncate(depth);
                     if !items.is_empty() {
                         let mut grp = group(ids, &g.name, items, g.opacity);
                         if g.blend != effectcraft_svg::BlendMode::Normal {
@@ -232,7 +246,7 @@ pub fn svg_contents(ids: &mut Ids, doc: &Doc) -> Vec<PropGroup> {
                 }
                 Node::Shape(s) => {
                     let sm = m * s.transform;
-                    let items = if clips.is_empty() { shape_items(ids, s, sm) } else { clipped_items(ids, s, sm, clips, budget) };
+                    let items = if budget.warned || clips.is_empty() { shape_items(ids, s, sm) } else { clipped_items(ids, s, sm, clips, budget) };
                     if !items.is_empty() {
                         out.push(group(ids, &s.name, items, s.opacity));
                     }
@@ -245,7 +259,7 @@ pub fn svg_contents(ids: &mut Ids, doc: &Doc) -> Vec<PropGroup> {
     let root = &doc.root;
     let mut clips = vec![];
     clips.extend(root.clip.iter().map(|(p, _)| root.transform * p.clone()));
-    let items = walk(ids, &root.children, root.transform, &clips, &mut ClipBudget::new(MAX_CLIP_ELEMENTS));
+    let items = walk(ids, &root.children, root.transform, &mut clips, budget);
     if (root.opacity - 1.0).abs() > 1e-9 { vec![group(ids, "svg", items, root.opacity)] } else { items }
 }
 
@@ -576,7 +590,12 @@ pub fn split_at_images(doc: &Doc) -> Vec<Doc> {
     }
     roots
         .into_iter()
-        .map(|root| Doc { width: doc.width, height: doc.height, root: root.unwrap_or_else(|| shell(&doc.root, vec![])), skipped: doc.skipped.clone() })
+        .map(|root| Doc {
+            width: doc.width,
+            height: doc.height,
+            root: root.unwrap_or_else(|| shell(&doc.root, vec![])),
+            skipped: doc.skipped.clone(),
+        })
         .collect()
 }
 
@@ -615,8 +634,13 @@ pub fn image_layer(proj: &mut Project, comp: &Comp, item: ItemId, img: &VectorIm
 /// enclosing the whole document becomes the layer's masks (Add, then Intersect); nested clips
 /// are kept with Merge Paths (see [`svg_contents`]).
 pub fn shapes_from_vector(proj: &mut Project, comp: &Comp, src: &Layer, doc: &Doc) -> Layer {
+    shapes_with_budget(proj, comp, src, doc, &mut ClipBudget::default())
+}
+
+/// Image-separated segments of one conversion share this allowance.
+pub(crate) fn shapes_with_budget(proj: &mut Project, comp: &Comp, src: &Layer, doc: &Doc, budget: &mut ClipBudget) -> Layer {
     let mut l = build::layer(proj, comp, &format!("{} Outlines", src.name), LayerSource::Shape, (0, 0), None);
-    add_doc_shapes(proj, &mut l, doc);
+    add_doc_shapes_with_budget(proj, &mut l, doc, budget);
     copy_transform(proj, src, &mut l);
     like_source(&mut l, src);
     l.name = comp.unique_layer_name(&format!("{} Outlines", src.name));
@@ -642,9 +666,13 @@ pub fn shapes_from_svg(proj: &mut Project, comp: &Comp, doc: &Doc, name: &str) -
 /// The shapes of `doc` into shape layer `l`'s Contents; clips enclosing the whole document
 /// become its masks (Add, then Intersect).
 fn add_doc_shapes(proj: &mut Project, l: &mut Layer, doc: &Doc) {
+    add_doc_shapes_with_budget(proj, l, doc, &mut ClipBudget::default());
+}
+
+fn add_doc_shapes_with_budget(proj: &mut Project, l: &mut Layer, doc: &Doc, budget: &mut ClipBudget) {
     let (clips, doc) = vector_clip_masks(doc);
     let mut ids = Ids(&mut proj.next_id);
-    let items = svg_contents(&mut ids, &doc);
+    let items = svg_contents_with_budget(&mut ids, &doc, budget);
     if let Some(c) = l.props.sub_mut("contents") {
         c.children.extend(items.into_iter().map(Into::into));
     }
@@ -663,7 +691,14 @@ fn add_doc_shapes(proj: &mut Project, l: &mut Layer, doc: &Doc) {
 
 /// Layer ▸ Create ▸ Create Shapes from Text: one group per character with its outline, fill and
 /// stroke (as laid out at the comp time `ctx` was made for).
-pub fn shapes_from_text(proj: &mut Project, comp: &Comp, ctx_project: &Project, cid: ItemId, src: &Layer, time: effectcraft_time::Tick) -> Option<Layer> {
+pub fn shapes_from_text(
+    proj: &mut Project,
+    comp: &Comp,
+    ctx_project: &Project,
+    cid: ItemId,
+    src: &Layer,
+    time: effectcraft_time::Tick,
+) -> Option<Layer> {
     let ctx = effectcraft_render::EvalCtx::new(ctx_project, cid, comp, time);
     let geom = effectcraft_render::text::text_geom(&ctx, src)?;
     let chars: Vec<char> = geom.doc.text.chars().filter(|c| !c.is_whitespace()).collect();
@@ -742,6 +777,11 @@ mod tests {
         assert_eq!(spent, 2, "four elements per copy: two fit in ten");
         assert!(!budget.take(&clips), "and nothing more is copied");
         assert!(budget.warned);
+        assert!(!budget.take(&[]), "a smaller request cannot resume clipping");
+        let mut exact = ClipBudget::new(4);
+        assert!(exact.take(&clips));
+        assert!(!exact.warned);
+        assert!(!exact.take(&clips));
     }
 
     use super::*;
@@ -805,8 +845,14 @@ mod tests {
                 v
             })
             .collect();
-        let want: Vec<Vec<&str>> =
-            vec![vec!["a"], vec!["<g1", "b", "g1>"], vec!["<g1", "c", "<g2", "d", "g2>", "g1>"], vec!["<g1", "<g2", "e", "g2>", "g1>"], vec![], vec!["f"]];
+        let want: Vec<Vec<&str>> = vec![
+            vec!["a"],
+            vec!["<g1", "b", "g1>"],
+            vec!["<g1", "c", "<g2", "d", "g2>", "g1>"],
+            vec!["<g1", "<g2", "e", "g2>", "g1>"],
+            vec![],
+            vec!["f"],
+        ];
         assert_eq!(got, want);
         assert!(segs.iter().all(|d| d.root.name == "root" && d.width == 10.0));
     }
