@@ -1,8 +1,7 @@
 use std::collections::HashMap;
 
 use super::extrude::{BevelStyle, ExtrudeParams, Outline, extrude, group_contours};
-use super::prim::{PrimParams, PrimitiveKind, mesh};
-use super::triangulate::{signed_area, triangulate};
+use super::prim::{ShapeKind, ShapeParams, mesh};
 use super::*;
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -242,7 +241,7 @@ fn channel_interpolation_modes() {
 
 #[test]
 fn skinning_moves_vertices_with_joints() {
-    let mut p = mesh(PrimitiveKind::Plane, &PrimParams { size: [2.0, 2.0, 0.0], ..Default::default() });
+    let mut p = mesh(ShapeKind::Plane, &ShapeParams { size: [2.0, 2.0, 0.0], ..Default::default() }).unwrap();
     p.joints = vec![[0, 0, 0, 0], [1, 0, 0, 0], [1, 0, 0, 0], [0, 0, 0, 0]];
     p.weights = vec![[1.0, 0.0, 0.0, 0.0]; 4];
     let mut m = Model::single(Mesh { name: "s".into(), primitives: vec![p] }, vec![Material::default()]);
@@ -324,49 +323,93 @@ fn assert_normals_outward(p: &Primitive) {
 
 #[test]
 fn primitive_vertex_counts_and_normals() {
-    let pr = PrimParams { segments: 16, rings: 8, ..Default::default() };
+    let pr = ShapeParams { segments: 16, rings: 8, ..Default::default() };
     let cases = [
-        (PrimitiveKind::Cube, 24, 36),
-        (PrimitiveKind::Plane, 4, 6),
-        (PrimitiveKind::Sphere, 17 * 9, 6 * 16 * 7),
-        (PrimitiveKind::Torus, 17 * 9, 6 * 16 * 8),
-        (PrimitiveKind::Cylinder, 2 * 17 + 2 * 18, 6 * 16 + 2 * 3 * 16),
-        (PrimitiveKind::Cone, 2 * 17 + 18, 3 * 16 + 3 * 16),
+        (ShapeKind::Cuboid, 24, 36),
+        (ShapeKind::Plane, 4, 6),
+        (ShapeKind::Sphere, 17 * 9, 6 * 16 * 7),
+        (ShapeKind::Torus, 17 * 9, 6 * 16 * 8),
+        (ShapeKind::Cylinder, 2 * 17 + 2 * 18, 6 * 16 + 2 * 3 * 16),
+        (ShapeKind::Cone, 2 * 17 + 18, 3 * 16 + 3 * 16),
     ];
     for (k, v, i) in cases {
-        let m = mesh(k, &pr);
+        let m = mesh(k, &pr).unwrap();
         assert_eq!((m.positions.len(), m.indices.len()), (v, i), "{k:?}");
         assert_eq!(m.normals.len(), v);
         assert_eq!(m.uvs.len(), v);
         assert_eq!(m.tangents.len(), v);
         assert_normals_outward(&m);
-        if k != PrimitiveKind::Plane {
+        if k != ShapeKind::Plane {
             assert!(volume(&m) > 0.0, "{k:?} winds inward");
             assert_watertight(&m);
         }
     }
     // Volumes approach the analytic ones.
-    let cube = mesh(PrimitiveKind::Cube, &PrimParams { size: [2.0, 3.0, 4.0], ..Default::default() });
+    let cube = mesh(ShapeKind::Cuboid, &ShapeParams { size: [2.0, 3.0, 4.0], ..Default::default() }).unwrap();
     assert!((volume(&cube) - 24.0).abs() < 1e-4);
-    let s = mesh(PrimitiveKind::Sphere, &PrimParams { radius: 1.0, segments: 128, rings: 64, ..Default::default() });
+    let s = mesh(ShapeKind::Sphere, &ShapeParams { radius: 1.0, segments: 128, rings: 64, ..Default::default() }).unwrap();
     assert!((volume(&s) - 4.0 / 3.0 * std::f64::consts::PI).abs() < 0.01);
 }
 
+/// The Geometry Options sliders reach 0 and give a torus a tube wider than its ring; an
+/// expression can also give a negative size or a segment count past the sliders' ends.
 #[test]
-fn triangulation_covers_polygon_with_hole() {
-    let outer = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [5.0, 12.0], [0.0, 10.0]];
-    let hole = vec![[3.0, 3.0], [3.0, 7.0], [7.0, 7.0], [7.0, 3.0]];
-    let pts: Vec<[f64; 2]> = outer.iter().chain(hole.iter()).copied().collect();
-    let tris = triangulate(&outer, std::slice::from_ref(&hole));
-    let area: f64 = tris.iter().map(|t| signed_area(&[pts[t[0]], pts[t[1]], pts[t[2]]]) * 0.5).sum();
-    let expect = signed_area(&outer).abs() * 0.5 - 16.0;
-    assert!((area - expect).abs() < 1e-9, "{area} vs {expect}");
-    assert!(tris.iter().all(|t| signed_area(&[pts[t[0]], pts[t[1]], pts[t[2]]]) >= 0.0));
-    // A concave "C".
-    let c = vec![[0.0, 0.0], [6.0, 0.0], [6.0, 2.0], [2.0, 2.0], [2.0, 4.0], [6.0, 4.0], [6.0, 6.0], [0.0, 6.0]];
-    let tris = triangulate(&c, &[]);
-    let area: f64 = tris.iter().map(|t| signed_area(&[c[t[0]], c[t[1]], c[t[2]]]) * 0.5).sum();
-    assert!((area - 28.0).abs() < 1e-9);
+fn primitives_take_every_size_the_sliders_reach() {
+    let zero = ShapeParams { size: [0.0; 3], radius: 0.0, tube: 0.0, height: 0.0, ..Default::default() };
+    for k in ShapeKind::ALL {
+        let m = mesh(k, &zero).unwrap();
+        assert!(!m.indices.is_empty() && m.tangents.iter().flatten().all(|v| v.is_finite()), "{k:?}");
+        assert!(mesh(k, &ShapeParams { size: [f32::NAN; 3], radius: f32::NAN, ..zero }).is_err(), "{k:?}: not a number");
+    }
+    let wide = mesh(ShapeKind::Torus, &ShapeParams { radius: 50.0, tube: 80.0, ..Default::default() }).unwrap();
+    assert!((wide.bounds().unwrap().1[1] - 80.0).abs() < 1e-3);
+    let size = |s: f32| ShapeParams { size: [s; 3], radius: s, tube: s * 0.5, height: s, ..Default::default() };
+    for k in ShapeKind::ALL {
+        assert_eq!(mesh(k, &size(-20.0)).unwrap(), mesh(k, &size(20.0)).unwrap(), "{k:?}");
+        let counts = |n: usize| mesh(k, &ShapeParams { segments: n, rings: n, ..Default::default() }).unwrap().positions.len();
+        assert_eq!(counts(prim::MAX_SEGMENTS + 1), counts(prim::MAX_SEGMENTS), "{k:?}");
+        assert!(counts(0) > 0, "{k:?}");
+    }
+    let rings = |k, rings| mesh(k, &ShapeParams { rings, ..Default::default() }).unwrap();
+    assert_eq!(rings(ShapeKind::Torus, 2), rings(ShapeKind::Torus, 3), "a tube has at least three sides");
+    assert_eq!(rings(ShapeKind::Sphere, 0), rings(ShapeKind::Sphere, 2));
+    assert_ne!(rings(ShapeKind::Sphere, 2), rings(ShapeKind::Sphere, 3), "a sphere of two rings is built as asked");
+}
+
+/// Bevels wider than a glyph's stem fold the caps over themselves, and contours can cross: such
+/// outlines are drawn, not left out.
+#[test]
+fn outlines_a_bevel_folds_or_that_cross_are_still_extruded() {
+    let stem = Outline { outer: vec![[0.0, 0.0], [2.0, 0.0], [2.0, 40.0], [0.0, 40.0]], holes: vec![] };
+    let crossed = Outline { outer: vec![[0.0, 0.0], [30.0, 20.0], [30.0, 0.0], [0.0, 10.0]], holes: vec![] };
+    for o in [stem, crossed] {
+        for bevel in BevelStyle::ALL {
+            let p = ExtrudeParams { bevel, bevel_depth: 5.0, hole_bevel: 1.0, depth: 20.0 };
+            let m = extrude(std::slice::from_ref(&o), &p, 0).unwrap();
+            assert!(m.positions.iter().any(|q| q[2] == 0.0) && m.positions.iter().any(|q| q[2] == 20.0), "{bevel:?}: both caps");
+        }
+    }
+}
+
+/// Values past the sliders' ends count as the nearest one that can be built.
+#[test]
+fn extrusion_parameters_are_brought_into_range() {
+    let square = Outline { outer: vec![[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]], holes: vec![] };
+    let build = |bevel_depth: f64, hole_bevel: f64, depth: f64| {
+        extrude(std::slice::from_ref(&square), &ExtrudeParams { bevel: BevelStyle::Angular, bevel_depth, hole_bevel, depth }, 0)
+    };
+    // A bevel deeper than half the extrusion is built at half of it.
+    assert_eq!(build(f64::INFINITY, 2.0, 40.0).unwrap(), build(20.0, 1.0, 40.0).unwrap());
+    // A hole takes its share of the whole bevel depth: 32 × 0.125 and 8 × 0.5 are both 4 px.
+    let ring =
+        |bevel_depth, hole_bevel| extrude(&[ring_outline()], &ExtrudeParams { bevel: BevelStyle::Angular, bevel_depth, hole_bevel, depth: 16.0 }, 0).unwrap();
+    assert_eq!(ring(32.0, 0.125), ring(8.0, 0.5));
+    assert_eq!(build(-1.0, -1.0, 40.0).unwrap(), build(0.0, 0.0, 40.0).unwrap());
+    assert_eq!(build(0.0, 0.0, 0.0).unwrap(), build(0.0, 0.0, 1e-3).unwrap());
+    for bad in [build(0.0, 0.0, f64::INFINITY), build(f64::NAN, 0.0, 40.0), build(0.0, f64::NAN, 40.0), build(0.0, 0.0, f64::NAN)] {
+        assert!(bad.is_err());
+    }
+    assert_eq!([0, 1, 2, 3, 4].map(super::extrude::bevel_style)[1..], [BevelStyle::Angular, BevelStyle::Concave, BevelStyle::Convex, BevelStyle::None]);
 }
 
 fn ring_outline() -> Outline {
@@ -381,7 +424,7 @@ fn extrusion_is_watertight_with_outward_normals() {
     for bevel in BevelStyle::ALL {
         for o in [square.clone(), ring_outline()] {
             let p = ExtrudeParams { bevel, bevel_depth: 8.0, hole_bevel: 0.5, depth: 40.0 };
-            let m = extrude(std::slice::from_ref(&o), &p);
+            let m = extrude(std::slice::from_ref(&o), &p, 0).unwrap();
             assert_watertight(&m);
             assert_normals_outward(&m);
             assert!(volume(&m) > 0.0, "{bevel:?}: inward winding");
@@ -390,7 +433,7 @@ fn extrusion_is_watertight_with_outward_normals() {
         }
     }
     // Without a bevel the square block's volume is exact.
-    let m = extrude(&[square], &ExtrudeParams { bevel: BevelStyle::None, bevel_depth: 0.0, hole_bevel: 1.0, depth: 10.0 });
+    let m = extrude(&[square], &ExtrudeParams { bevel: BevelStyle::None, bevel_depth: 0.0, hole_bevel: 1.0, depth: 10.0 }, 0).unwrap();
     assert!((volume(&m) - 100_000.0).abs() < 1e-2);
     // Front cap faces the camera (−z), back cap away.
     assert!(m.normals.iter().any(|n| n[2] < -0.99) && m.normals.iter().any(|n| n[2] > 0.99));
@@ -399,24 +442,24 @@ fn extrusion_is_watertight_with_outward_normals() {
 #[test]
 fn bevels_shrink_the_caps() {
     let square = Outline { outer: vec![[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]], holes: vec![] };
-    let m = extrude(std::slice::from_ref(&square), &ExtrudeParams { bevel: BevelStyle::Angular, bevel_depth: 10.0, hole_bevel: 1.0, depth: 50.0 });
+    let m = extrude(std::slice::from_ref(&square), &ExtrudeParams { bevel: BevelStyle::Angular, bevel_depth: 10.0, hole_bevel: 1.0, depth: 50.0 }, 0).unwrap();
     // Front cap vertices (z = 0) are inset by the bevel.
     let front: Vec<_> = m.positions.iter().filter(|p| p[2] == 0.0).collect();
     assert!(front.iter().all(|p| p[0] >= 9.999 && p[0] <= 90.001));
     // The widest ring (the walls) still reaches the outline.
     assert!(m.positions.iter().any(|p| p[0] == 0.0 && p[2] == 10.0));
     // Convex bevels have more profile steps than angular ones.
-    let c = extrude(std::slice::from_ref(&square), &ExtrudeParams { bevel: BevelStyle::Convex, bevel_depth: 10.0, hole_bevel: 1.0, depth: 50.0 });
+    let c = extrude(std::slice::from_ref(&square), &ExtrudeParams { bevel: BevelStyle::Convex, bevel_depth: 10.0, hole_bevel: 1.0, depth: 50.0 }, 0).unwrap();
     assert!(c.positions.len() > m.positions.len());
 }
 
 #[test]
 fn extrusions_split_into_front_bevel_side_and_back() {
-    use super::extrude::{Surface, extrude_surfaces, extrude_surfaces_stacked};
+    use super::extrude::{OutlineSurface, extrude_surfaces};
     let square = Outline { outer: vec![[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]], holes: vec![] };
     let p = ExtrudeParams { bevel: BevelStyle::Angular, bevel_depth: 10.0, hole_bevel: 1.0, depth: 50.0 };
-    let whole = extrude(std::slice::from_ref(&square), &p);
-    let parts = extrude_surfaces(std::slice::from_ref(&square), &p);
+    let whole = extrude(std::slice::from_ref(&square), &p, 0).unwrap();
+    let parts = extrude_surfaces(std::slice::from_ref(&square), &p, 0).unwrap();
     // The parts hold exactly the triangles of the whole mesh.
     assert_eq!(parts.iter().map(|m| m.triangle_count()).sum::<usize>(), whole.triangle_count());
     let [front, bevel, side, back] = &parts;
@@ -429,13 +472,13 @@ fn extrusions_split_into_front_bevel_side_and_back() {
     // Bevels: slanted between the caps and the walls, front and back.
     assert!(bevel.triangle_count() > 0 && bevel.normals.iter().all(|n| n[2].abs() > 0.1 && n[2].abs() < 0.99));
     assert!(bevel.positions.iter().any(|q| q[2] == 0.0) && bevel.positions.iter().any(|q| q[2] == 50.0));
-    assert_eq!(Surface::ALL.map(Surface::index), [0, 1, 2, 3]);
+    assert_eq!(OutlineSurface::ALL.map(OutlineSurface::index), [0, 1, 2, 3]);
     // Without a bevel there is nothing on the Bevel surface.
-    let flat = extrude_surfaces(std::slice::from_ref(&square), &ExtrudeParams { bevel: BevelStyle::None, ..p });
-    assert_eq!(flat[Surface::Bevel.index()].triangle_count(), 0);
-    assert!(flat[Surface::Side.index()].triangle_count() > 0);
-    // Stacked like `extrude_stacked`.
-    let up = extrude_surfaces_stacked(std::slice::from_ref(&square), &p, 2);
+    let flat = extrude_surfaces(std::slice::from_ref(&square), &ExtrudeParams { bevel: BevelStyle::None, ..p }, 0).unwrap();
+    assert_eq!(flat[OutlineSurface::Bevel.index()].triangle_count(), 0);
+    assert!(flat[OutlineSurface::Side.index()].triangle_count() > 0);
+    // Stacked like `extrude`.
+    let up = extrude_surfaces(std::slice::from_ref(&square), &p, 2).unwrap();
     assert!(up[0].positions.iter().all(|q| (q[2] + 2.0 * super::extrude::STACK_GAP as f32).abs() < 1e-6));
 }
 
@@ -443,9 +486,10 @@ fn extrusions_split_into_front_bevel_side_and_back() {
 fn contours_group_into_outlines_by_nesting() {
     let sq = |x: f64, y: f64, s: f64| vec![[x, y], [x + s, y], [x + s, y + s], [x, y + s]];
     // "O" (outer + hole) next to an island inside another hole.
-    let g = group_contours(vec![sq(0.0, 0.0, 10.0), sq(2.0, 2.0, 6.0), sq(20.0, 0.0, 10.0), sq(22.0, 2.0, 6.0), sq(24.0, 4.0, 2.0)]);
+    let g = group_contours(&[sq(0.0, 0.0, 10.0), sq(2.0, 2.0, 6.0), sq(20.0, 0.0, 10.0), sq(22.0, 2.0, 6.0), sq(24.0, 4.0, 2.0)]).unwrap();
     assert_eq!(g.len(), 3);
     assert_eq!(g.iter().map(|o| o.holes.len()).sum::<usize>(), 2);
+    assert!(group_contours(&[vec![[0.0, 0.0], [f64::NAN, 0.0], [1.0, 1.0]]]).is_err());
 }
 
 #[test]
@@ -453,7 +497,7 @@ fn overlapping_contours_keep_every_container_in_their_depth() {
     let rect = |x0: f64, y0: f64, x1: f64, y1: f64| vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
     // C's first vertex lies inside both A and B, which overlap without nesting: C is two deep,
     // an outer contour, not a hole cut out of B.
-    let g = group_contours(vec![rect(0.0, 0.0, 10.0, 10.0), rect(5.0, -2.0, 13.0, 8.0), rect(9.0, 1.0, 12.0, 2.0)]);
+    let g = group_contours(&[rect(0.0, 0.0, 10.0, 10.0), rect(5.0, -2.0, 13.0, 8.0), rect(9.0, 1.0, 12.0, 2.0)]).unwrap();
     assert_eq!(g.len(), 3);
     assert_eq!(g.iter().map(|o| o.holes.len()).sum::<usize>(), 0);
 }
@@ -463,7 +507,7 @@ fn a_contour_inside_a_hole_takes_the_innermost_outline_not_the_hole() {
     let rect = |x0: f64, y0: f64, x1: f64, y1: f64| vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
     // A and B overlap; C lies in A only (a hole of A); D lies in A, B and C (three deep, a hole).
     // The smallest container of D is the hole C, which has no outline of its own: D goes to B.
-    let g = group_contours(vec![rect(0.0, 0.0, 10.0, 10.0), rect(5.0, -2.0, 13.0, 8.0), rect(1.0, 1.0, 9.0, 9.0), rect(6.0, 2.0, 7.0, 3.0)]);
+    let g = group_contours(&[rect(0.0, 0.0, 10.0, 10.0), rect(5.0, -2.0, 13.0, 8.0), rect(1.0, 1.0, 9.0, 9.0), rect(6.0, 2.0, 7.0, 3.0)]).unwrap();
     assert_eq!(g.len(), 2);
     assert_eq!(g.iter().map(|o| o.holes.len()).collect::<Vec<_>>(), [1, 1], "C is a hole of A, D a hole of B (not dropped)");
 }
@@ -473,14 +517,15 @@ fn a_hole_whose_outline_is_deeper_than_it_is_still_attached() {
     let rect = |x0: f64, y0: f64, x1: f64, y1: f64| vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
     // D is three deep and its innermost outline A four deep: A's slot must exist before D is attached.
     let a = rect(0.0, 0.0, 10.0, 10.0);
-    let g = group_contours(vec![
+    let g = group_contours(&[
         a.clone(),
         rect(-1.0, -1.0, 20.0, 20.0),
         rect(-2.0, -2.0, 25.0, 25.0),
         rect(5.0, 5.0, 6.0, 6.0),
         rect(-100.0, -100.0, 3.0, 3.0),
         rect(-0.5, -1000.0, 0.5, 1000.0),
-    ]);
+    ])
+    .unwrap();
     let o = g.iter().find(|o| o.outer == a).expect("A is an outline");
     assert_eq!(o.holes.len(), 1, "D is a hole of A");
 }
@@ -548,8 +593,8 @@ fn gltf_cameras_and_punctual_lights() {
 fn stacked_extrusions_move_towards_the_camera() {
     let square = Outline { outer: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]], holes: vec![] };
     let p = ExtrudeParams { bevel: BevelStyle::None, bevel_depth: 0.0, hole_bevel: 1.0, depth: 10.0 };
-    let base = extrude(std::slice::from_ref(&square), &p);
-    let up = super::extrude::extrude_stacked(std::slice::from_ref(&square), &p, 3);
+    let base = extrude(std::slice::from_ref(&square), &p, 0).unwrap();
+    let up = extrude(std::slice::from_ref(&square), &p, 3).unwrap();
     assert_eq!(base.indices, up.indices);
     for (a, b) in base.positions.iter().zip(&up.positions) {
         assert!((a[2] - b[2] - 3.0 * super::extrude::STACK_GAP as f32).abs() < 1e-6);
@@ -787,7 +832,7 @@ fn gltf_textures_naming_one_image_share_it() {
 
 #[test]
 fn instances_of_one_skin_share_its_joint_matrices() {
-    let p = mesh(PrimitiveKind::Plane, &PrimParams { size: [2.0, 2.0, 0.0], ..Default::default() });
+    let p = mesh(ShapeKind::Plane, &ShapeParams { size: [2.0, 2.0, 0.0], ..Default::default() }).unwrap();
     let mut m = Model::single(Mesh { name: "s".into(), primitives: vec![p] }, vec![Material::default()]);
     m.nodes[0].skin = Some(0);
     m.nodes.push(Node { mesh: Some(0), skin: Some(0), ..Node::default() });
@@ -803,7 +848,7 @@ fn contour_grouping_is_bounded() {
     let sq = |x: f64, y: f64, s: f64| vec![[x, y], [x + s, y], [x + s, y + s], [x, y + s]];
     let n = extrude::MAX_CONTOURS + 1;
     let cs: Vec<Vec<[f64; 2]>> = (0..n).map(|i| sq(i as f64 * 2.0, 0.0, 1.0)).collect();
-    let g = group_contours(cs);
+    let g = group_contours(&cs).unwrap();
     assert_eq!(g.len(), extrude::MAX_CONTOURS);
     assert!(g.iter().all(|o| o.holes.is_empty()));
 }

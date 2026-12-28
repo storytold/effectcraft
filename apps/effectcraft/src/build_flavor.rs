@@ -21,9 +21,25 @@ pub fn version_line(flavor: BuildFlavor, version: &str) -> String {
     format!("EffectCraft {}", self::version(flavor, version))
 }
 
+/// The line the app's own `--version` and `-V` print: a Nightly build answers with [`version_line`], a stable build
+/// with `effectcraft <package version>`.
+pub fn app_version_line(flavor: BuildFlavor, package: &str, built: &str) -> String {
+    match flavor {
+        BuildFlavor::Stable => format!("effectcraft {package}"),
+        BuildFlavor::NightlyV1 => version_line(flavor, built),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{BuildFlavor, version, version_line};
+    use super::{BuildFlavor, app_version_line, version, version_line};
+
+    #[test]
+    fn the_apps_own_version_flag_names_the_nightly_build() {
+        let nightly = "0.25.1-nightly.20261124.41.1.gabcdef012345";
+        assert_eq!(app_version_line(BuildFlavor::NightlyV1, "0.25.1", nightly), version_line(BuildFlavor::NightlyV1, nightly));
+        assert_eq!(app_version_line(BuildFlavor::Stable, "0.25.1", "0.25.1"), "effectcraft 0.25.1");
+    }
 
     #[test]
     fn nightly_version_line_is_unambiguous() {

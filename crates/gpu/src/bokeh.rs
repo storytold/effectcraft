@@ -43,7 +43,7 @@ pub(crate) fn apply(e: &mut Enc, src: &GpuImage, d: &PlaneDof) -> Option<GpuImag
         }
         levels.push((off, count, norm));
     }
-    let buf = e.try_bytes(bytemuck::cast_slice(&data).to_vec())?;
+    let buf = e.try_data(&data)?;
     let n = d.levels.len() as u32;
     let (lo, hi) = (d.levels[0], d.levels[d.levels.len() - 1]);
     let mut acc = e.image(w, h);
