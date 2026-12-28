@@ -203,6 +203,7 @@ pub struct Action {
     key: Option<WidgetText>,
     small: bool,
     gutter: bool,
+    beside_swatches: bool,
     frame: bool,
     wrap: bool,
 }
@@ -218,6 +219,7 @@ impl Action {
             key: None,
             small: false,
             gutter: false,
+            beside_swatches: false,
             frame: true,
             wrap: false,
         }
@@ -241,6 +243,12 @@ impl Action {
         self.frame = frame;
         self
     }
+    /// A menu-bar row in a menu of swatch rows (`label_color`): its label starts where their swatches start, as both
+    /// followed the egui bar's check column, so it takes no check column of its own.
+    pub fn beside_swatches(mut self) -> Self {
+        self.beside_swatches = true;
+        self
+    }
     pub fn wrap(mut self) -> Self {
         self.wrap = true;
         self
@@ -261,6 +269,28 @@ impl Action {
         self.key = Some(key.into());
         self
     }
+}
+
+/// How far a Craft menu row with one lead slot starts its label in from its rect at the editor's compact density:
+/// the row's `space.pad.regular` (8) and the slot, `size.icon.md` (16) and `space.gap.inline` (4).
+const CRAFT_COLUMN_LABEL_INSET: f32 = 8. + 16. + 4.;
+
+/// How far an egui menu button starts its label in from its rect after the bar's check column: its button padding,
+/// the 14 pt column (`menus::bar::gutter`) and the gap egui leaves between a button's atoms.
+fn gutter_label_inset(ui: &Ui) -> f32 {
+    ui.spacing().button_padding.x + 14. + ui.spacing().icon_spacing
+}
+
+/// The slot of the check column on a menu-bar row that has no check: it draws nothing. It is an icon, not a mark, so
+/// the row stays a plain menu item for assistive clients.
+struct EmptyCheckColumn;
+
+impl craft_ui::contract::MemoProps for EmptyCheckColumn {
+    fn key(&self, _: &mut craft_ui::contract::MemoKey) {}
+}
+
+impl craft_ui::primitives::Glyph for EmptyCheckColumn {
+    fn paint(&self, _: &egui::Painter, _: &craft_ui::style::UiTokens, _: egui::Rect, _: Color32, _: bool) {}
 }
 
 impl Action {
@@ -287,11 +317,19 @@ impl Action {
             });
             row = row.sample(craft_ui::list::ThumbAspect::SQUARE, face).sample_only();
         }
+        // A menu-bar row (`Action::menu`) keeps the check column every bar row has, checked or not, with a command
+        // or a toggle behind it, as the egui bar's 14 pt gutter did (`menus::bar::gutter`): its label lines up with
+        // the bar's submenu rows. A toggle row reserves Craft's mark column either way (`check`); a command row
+        // takes the column's slot with an empty glyph, keeping its menu-item role.
+        let column = self.gutter && self.swatch.is_none() && !self.beside_swatches;
         if let Some(swatch) = self.swatch {
             row = row.size(craft_theme::ControlSize::Sm).icon(swatch);
         }
-        if let Some(selected) = self.selected {
-            row = row.entry_checked(selected);
+        match self.selected {
+            Some(selected) if column => row = row.check(selected),
+            Some(selected) => row = row.entry_checked(selected),
+            None if column => row = row.icon(craft_ui::primitives::IconSpec::glyph(&EmptyCheckColumn)),
+            None => {}
         }
         // EffectCraft manages the focused item of an egui menu (F10, Alt and
         // mnemonics), so activation need not come from a Craft menu level.
@@ -303,7 +341,22 @@ impl Action {
         if let Some(key) = self.key {
             row = row.shortcut(key.text().to_owned());
         }
-        let output = row.show_at(ui, rect);
+        // The column's slot ends where the egui gutter ended: the Craft row starts the difference to the left, into the
+        // menu's margin, so its label starts where the bar's submenu rows start theirs. Its right edge, and with it the
+        // shortcut, stays. Clipped to the allocated row, it senses and paints only there, as the egui row did.
+        let output = if column {
+            let shown = rect.with_min_x(rect.min.x - (CRAFT_COLUMN_LABEL_INSET - gutter_label_inset(ui)));
+            let clip = ui.clip_rect();
+            ui.set_clip_rect(clip.intersect(rect));
+            let output = row.show_at(ui, shown);
+            ui.set_clip_rect(clip);
+            // Registered again at the row's own rect, as the egui row was: egui takes a widget's bounds (its accessible
+            // node, focus scrolling, automation) from the last registration, and the rect shown reaches into the margin.
+            let _ = ui.interact(rect, id, output.response.sense);
+            output
+        } else {
+            row.show_at(ui, rect)
+        };
         let mut response = output.response;
         response.rect = rect;
         // Automation and assistive clients include the bar's check column in the name.
