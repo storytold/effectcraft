@@ -758,3 +758,50 @@ fn a_wrong_expect_is_refused_even_when_there_is_nothing_to_undo_or_redo() {
     let err = s.execute("edit.redo", json!({"expect": now})).unwrap_err();
     assert!(matches!(err, EngineError::Disabled(..)), "{err}");
 }
+
+#[test]
+fn undo_validates_live_and_parked_selections_in_their_own_stacks() {
+    use crate::{CompSelection, KeyRef, VertexRef};
+    use effectcraft_time::Tick;
+
+    let (mut s, _) = crate::tests::timeline::setup();
+    let parked = s.active_comp_id().unwrap();
+    for _ in 0..20 {
+        solid(&mut s, "Source");
+    }
+    let c = Arc::make_mut(&mut s.project).comp_mut(parked).unwrap();
+    let id = c.layers[0].id;
+    c.layers[1].id = id;
+    let group = c.layers[0].transform().unwrap().uid;
+    let opacity = |i: usize| c.layers[i].props.prop("transform/opacity").unwrap().uid;
+    let key = KeyRef { layer: id, prop: opacity(0), time: Tick(42) };
+    let other = opacity(1);
+    s.execute("comp.new", json!({"name": "Active"})).unwrap();
+    solid(&mut s, "Keep");
+    let keep = s.active_comp().unwrap().layers[0].id;
+    solid(&mut s, "Undo");
+    let gone = s.active_comp().unwrap().layers[0].id;
+    let vertex = VertexRef { layer: keep, mask: group, index: 0 };
+    s.state.selected_layers = vec![gone, keep, id];
+    s.state.selected_vertices = vec![vertex, VertexRef { layer: gone, ..vertex }];
+    s.state.comp_selections.insert(
+        parked,
+        CompSelection {
+            layers: vec![id, keep, id],
+            props: vec![(id, group), (id, other)],
+            keys: [key, KeyRef { prop: group, ..key }, KeyRef { prop: other, ..key }].repeat(20),
+            vertices: vec![vertex],
+        },
+    );
+
+    assert!(s.undo());
+    assert_eq!(s.state.selected_layers, [keep]);
+    assert_eq!(s.state.selected_vertices, [vertex]);
+    let sel = &s.state.comp_selections[&parked];
+    assert_eq!(sel.layers, [id, id]);
+    assert_eq!(sel.props, [(id, group)]);
+    assert_eq!(sel.keys, vec![key; 20], "keys need a leaf property but may refer to an absent time");
+    assert!(sel.vertices.is_empty());
+    assert!(s.redo());
+    assert_eq!(s.state.selected_layers, [keep]);
+}

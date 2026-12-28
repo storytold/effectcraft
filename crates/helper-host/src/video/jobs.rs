@@ -313,22 +313,29 @@ fn describe(r: &VideoReply) -> &'static str {
     }
 }
 
-/// Packets are distinct pieces of the region, so together they can't be longer than it: without
-/// this, thousands of references to the same bytes would make the host copy them thousands of times.
+/// Validate the entire batch before copying any bytes out of the exchange file.
 fn place(region: &Region, packets: &[PacketRef]) -> Result<Vec<Packet>, String> {
     let placed: Vec<Packet> = packets
         .iter()
         .enumerate()
         .map(|(i, p)| {
+            if p.len == 0 {
+                return Err(format!("packet {i} is empty"));
+            }
             let inside = p.offset.checked_add(p.len).is_some_and(|end| end <= region.len);
             let at = region.offset.checked_add(p.offset).filter(|_| inside);
             at.map(|offset| Packet { offset, len: p.len, pts: p.pts, dts: p.dts, key: p.key })
                 .ok_or_else(|| format!("packet {i} (offset {}, length {}) is outside its {}-byte region", p.offset, p.len, region.len))
         })
         .collect::<Result<_, _>>()?;
-    let total = placed.iter().try_fold(0u64, |sum, p| sum.checked_add(p.len));
-    if total.is_none_or(|t| t > region.len) {
-        return Err(format!("{} packets add up to more than their {}-byte region", placed.len(), region.len));
+    if packets.len() > 1 {
+        // Offsets need not be in decode order. Sort only the ranges, keeping the reply intact.
+        // The region check above already verified each sum.
+        let mut spans: Vec<_> = packets.iter().map(|p| (p.offset, p.offset + p.len)).collect();
+        spans.sort_unstable();
+        if spans.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+            return Err("packet regions overlap".into());
+        }
     }
     Ok(placed)
 }
@@ -481,6 +488,30 @@ mod tests {
         jobs.start_frame(id).unwrap();
         let fitting = vec![pkt(0, OUT / 2, 0), pkt(OUT / 2, OUT / 2, 1)];
         assert!(matches!(jobs.receive(&packets(id, Some(0), fitting)), Verdict::Packets { .. }));
+    }
+
+    #[test]
+    fn frame_and_flush_packets_must_be_nonempty_and_disjoint_even_when_the_total_fits() {
+        for frame in [Some(0), None] {
+            for invalid in [vec![pkt(0, 0, 0)], vec![pkt(2, 160, 0), pkt(0, 160, 1)], vec![pkt(0, 30, 0), pkt(40, 10, 1), pkt(5, 2, 2)]] {
+                let (mut jobs, id) = ready(1, 0);
+                if frame.is_some() {
+                    jobs.start_frame(id).unwrap();
+                } else {
+                    jobs.start_flush(id, Region { offset: 10 * PICTURE, len: OUT }).unwrap();
+                }
+                assert!(is_break(&jobs.receive(&packets(id, frame, invalid))));
+            }
+        }
+    }
+
+    #[test]
+    fn adjacent_packets_stay_in_reply_order_even_when_stored_backwards() {
+        let (mut jobs, id) = ready(1, 0);
+        jobs.start_frame(id).unwrap();
+        let reply = packets(id, Some(0), vec![pkt(10, 5, 7), pkt(0, 10, 8)]);
+        let Verdict::Packets { packets, .. } = jobs.receive(&reply) else { panic!() };
+        assert_eq!(packets.iter().map(|p| p.pts).collect::<Vec<_>>(), [7, 8]);
     }
 
     #[test]

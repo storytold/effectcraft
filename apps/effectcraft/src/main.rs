@@ -277,7 +277,7 @@ struct Args {
     home: Option<bool>,
 }
 
-/// Parse the arguments after the program name; `Ok(None)` for `--version`. `env_port` is
+/// Parse the arguments after the program name; `Ok(None)` for `--version` and `-V`. `env_port` is
 /// `EFFECTCRAFT_CONTROL_PORT`, used when `--control` isn't given. An unknown option or a bad port
 /// is an error, so it is neither imported as a file nor dropped; after `--` every argument is a file.
 fn parse_args(args: impl IntoIterator<Item = String>, env_port: Result<String, std::env::VarError>) -> Result<Option<Args>, String> {
@@ -295,7 +295,7 @@ fn parse_args(args: impl IntoIterator<Item = String>, env_port: Result<String, s
             "--demo" => out.demo = true,
             "--empty" => out.demo = false,
             "--home" => out.home = Some(true),
-            "--version" => return Ok(None),
+            "--version" | "-V" => return Ok(None),
             _ => match a.strip_prefix("--control=") {
                 Some(v) => out.control_port = Some(control_port("--control", Some(v))?),
                 // macOS LaunchServices may pass a process serial number (`-psn_0_1234`), notably on
@@ -418,7 +418,7 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
     let Args { control_port, files, demo, home } = match parse_args(arguments.iter().map(|a| a.to_string_lossy().into_owned()), env_port) {
         Ok(Some(args)) => args,
         Ok(None) => {
-            println!("effectcraft {}", env!("CARGO_PKG_VERSION"));
+            println!("{}", build_flavor::app_version_line(build_flavor::COMPILED, env!("CARGO_PKG_VERSION"), env!("EFFECTCRAFT_BUILT_VERSION")));
             return Ok(());
         }
         // Before the session log, preferences and the window: nothing has started yet.
@@ -973,11 +973,7 @@ mod tests {
         let root = if cfg!(windows) { r"C:\NightlyData\profiles\effectcraft" } else { "/nightly-data/profiles/effectcraft" };
         assert!(is_nightly_version_query(argv(&["--version"])));
         assert!(is_nightly_version_query(argv(&["-V"])));
-        for form in [
-            &["--launch-profile", "nightly-v1", "--profile-root", root][..],
-            &["--profile-root", root, "--launch-profile", "nightly-v1"][..],
-            &["--launch-profile", "nightly-v1", "--profile-root", root, "--"][..],
-        ] {
+        for form in [&["--launch-profile", "nightly-v1", "--profile-root", root][..], &["--profile-root", root, "--launch-profile", "nightly-v1"][..]] {
             for flag in ["--version", "-V"] {
                 let mut query = argv(form);
                 query.push(flag.into());
@@ -987,11 +983,26 @@ mod tests {
         for query in [
             argv(&["--launch-profile", "nightly-v1", "--profile-root", root]),
             argv(&["--launch-profile", "future-v2", "--profile-root", root, "--version"]),
+            // After the launcher's `--` the arguments are the app's own, and `parse_args` reads them.
+            argv(&["--launch-profile", "nightly-v1", "--profile-root", root, "--", "--version"]),
             argv(&["--demo"]),
             argv(&[]),
         ] {
             assert!(!is_nightly_version_query(query.clone()), "{query:?}");
         }
+    }
+
+    /// Both version flags after the launcher's `--` reach the app's own arguments and print the version.
+    #[test]
+    fn a_version_flag_after_the_launcher_arguments_asks_for_the_version() {
+        let root = if cfg!(windows) { r"C:\NightlyData\profiles\effectcraft" } else { "/nightly-data/profiles/effectcraft" };
+        for flag in ["--version", "-V"] {
+            let argv = ["--launch-profile", "nightly-v1", "--profile-root", root, "--", flag].map(std::ffi::OsString::from);
+            let launch = crate::launch_profile::parse(crate::build_flavor::BuildFlavor::NightlyV1, argv).unwrap();
+            let own = launch.passthrough_args.into_iter().map(|arg| arg.into_string().unwrap());
+            assert_eq!(parse_args(own, Err(VarError::NotPresent)), Ok(None), "{flag}");
+        }
+        assert_eq!(parse(&["--", "-V"]).unwrap().files, ["-V"]);
     }
 
     /// The window's wgpu instance skips indirect-call validation (Intel Metal, #1153).

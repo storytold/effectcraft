@@ -563,6 +563,58 @@ mod tests {
         Host { layer, own: None, other: None }
     }
 
+    #[derive(Default)]
+    struct MatteReads(std::sync::Mutex<Vec<&'static str>>);
+
+    impl EffectHost for MatteReads {
+        fn layer(&self, _: u64, _: bool) -> Option<LayerPixels> {
+            self.0.lock().unwrap().push("mask");
+            host(Image::filled(4, 4, [1.0; 4])).layer(7, false)
+        }
+        fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
+            None
+        }
+        fn layer_masks_at(&self, _: u64, _: f64) -> Option<LayerPixels> {
+            self.0.lock().unwrap().push("source");
+            host(Image::new(2, 2)).layer(7, false)
+        }
+        fn self_at(&self, _: f64, _: usize) -> Option<Buf> {
+            self.0.lock().unwrap().push("own");
+            None
+        }
+    }
+
+    #[test]
+    fn remove_grain_matte_reads_source_before_mask() {
+        let reads = MatteReads::default();
+        let env = EffectEnv { host: Some(&reads), comp_time: 1.0, ..Default::default() };
+        let vals = [("viewingMode", Value::Enum(2)), ("blendWithOriginal/amount", num(50.0)), (MASK_LAYER, Value::Layer(Some(7)))];
+        let matte = run("ec.noise.removegrain", &vals, Image::new(4, 4), 1.0, env);
+        assert_eq!(*reads.0.lock().unwrap(), ["own", "mask"]);
+        assert_eq!(matte.get(1, 1), [0.5, 0.5, 0.5, 1.0]);
+    }
+
+    #[test]
+    fn match_grain_matte_keeps_historical_reads_and_mask() {
+        let reads = MatteReads::default();
+        let env = EffectEnv { host: Some(&reads), comp_time: 1.0, ..Default::default() };
+        let mut vals = vec![
+            ("viewingMode", Value::Enum(3)),
+            ("compensateForExistingNoise", num(50.0)),
+            ("noiseSourceLayerSource", Value::Enum(1)),
+            ("blendWithOriginal/amount", num(50.0)),
+            (MASK_LAYER, Value::Layer(Some(7))),
+            ("application/shadows", num(0.5)),
+        ];
+        let img = Image::new(4, 4);
+        assert_eq!(run("ec.noise.matchgrain", &vals, img.clone(), 1.0, env), img);
+        assert!(reads.0.lock().unwrap().is_empty());
+        vals.push(("noiseSourceLayer", Value::Layer(Some(7))));
+        let matte = run("ec.noise.matchgrain", &vals, img, 1.0, env);
+        assert_eq!(*reads.0.lock().unwrap(), ["source", "own", "mask"]);
+        assert_eq!(matte.get(1, 1), [0.25, 0.25, 0.25, 1.0]);
+    }
+
     #[test]
     fn channel_balance_scales_each_channels_tones() {
         let base = Image::filled(48, 48, [0.4, 0.4, 0.4, 1.0]);

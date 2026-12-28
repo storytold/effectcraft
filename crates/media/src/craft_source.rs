@@ -2134,14 +2134,50 @@ fn cached_picture(decoded: &[CachedFrame], pts: i64, want_draft: bool) -> Option
     decoded.iter().find(|c| c.pts == pts && !c.draft).or_else(|| decoded.iter().find(|c| c.pts == pts && want_draft))
 }
 
+// FrameRequest is shared with other readers. Pass the pool's optional read-ahead budget
+// only to this synchronous call, consuming it before the codec can yield to other work.
+thread_local! {
+    static READ_AHEAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn with_read_ahead<T>(budget: usize, read: impl FnOnce() -> T) -> T {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            READ_AHEAD.set(self.0);
+        }
+    }
+    let _restore = Restore(READ_AHEAD.replace(budget));
+    read()
+}
+
+const WARM_FRAMES: usize = 24;
+
+/// When two positions alternate, keep one short block across a reset. Only exact
+/// hits consult it: these pictures must never satisfy the active decoder's feed
+/// condition or participate in its missing-picture fallback.
+#[derive(Default)]
+struct WarmBlock {
+    previous: Option<(usize, usize)>,
+    frames: Vec<CachedFrame>,
+    bytes: usize,
+}
+
+impl WarmBlock {
+    fn clear(&mut self) {
+        stats::evicted(self.frames.len() as u64);
+        *self = Self::default();
+    }
+}
+
 enum VideoState {
-    Packet(PacketVideoState),
+    Packet(Box<PacketVideoState>),
     RawAvi(RawAvi),
 }
 
 impl VideoState {
     fn packet(decoder: TrackDecoder) -> Mutex<Self> {
-        Mutex::new(Self::Packet(PacketVideoState {
+        Mutex::new(Self::Packet(Box::new(PacketVideoState {
             decoder,
             next_decode_idx: 0,
             gop_start_idx: 0,
@@ -2151,7 +2187,9 @@ impl VideoState {
             failed_pts: None,
             decoded: Vec::new(),
             cached_bytes: 0,
-        }))
+            last_target: None,
+            warm: WarmBlock::default(),
+        })))
     }
 }
 
@@ -2175,6 +2213,9 @@ struct PacketVideoState {
     /// Decoded bytes held in `decoded`, kept beside the vector so the eviction loop updates
     /// the total without re-measuring every cached frame.
     cached_bytes: usize,
+    /// Last successfully decoded full-size target in the active GOP.
+    last_target: Option<usize>,
+    warm: WarmBlock,
 }
 
 /// Run one ProRes packet's bands on the dedicated decode pool when it exists. That pool runs
@@ -2325,6 +2366,94 @@ impl ApvFrameCache {
 }
 
 impl CraftMediaSource {
+    /// Feed the next indexed packet, advancing the cursor only after a successful decode.
+    fn feed_video_packet(&self, state: &mut PacketVideoState, video_idx: usize, target_pts: i64, want_draft: bool) -> Result<()> {
+        let is_isobmff = matches!(&self.file, ContainerFile::Isobmff(_));
+        let idx = state.next_decode_idx;
+        let pts = self.file.sample_pts(video_idx, idx);
+        let pkt = self.file.read_sample(&*self.source, video_idx, idx)?;
+        let started = stats::timer();
+        let frames = decode_track_packet(&mut state.decoder, is_isobmff, &pkt, pts, prores::decode_frame_with).map_err(video_decode_error)?;
+        stats::add_decode_time(started);
+        stats::decoded(1);
+        state.next_decode_idx = idx + 1;
+        push_decoded(state, frames, target_pts, want_draft, self.presentation, &self.file, video_idx)
+    }
+
+    /// Just before a seek back to a recently visited, advancing GOP, decode ahead
+    /// on the outgoing cursor. The next requests there hit this block while the
+    /// other GOP streams normally. On the next switch their roles reverse.
+    fn warm_before_reset(&self, state: &mut PacketVideoState, video_idx: usize, sync: usize, target: usize, budget: usize) {
+        let previous = state.warm.previous;
+        state.warm.clear();
+        let Some(last) = state.last_target.take() else { return };
+        let ContainerFile::Isobmff(file) = &self.file else { return };
+        if budget == 0
+            || state.decoder.codec() != CodecId::H264
+            || state.draft_change.is_some()
+            || state.failed_pts.is_some()
+            || state.gop_start_idx == sync
+            || cancelled()
+        {
+            return;
+        }
+        let track = &file.tracks[video_idx];
+        if track.sync_sample_before(last) != state.gop_start_idx {
+            return;
+        }
+        state.warm.previous = Some((state.gop_start_idx, last));
+        if !previous.is_some_and(|(gop, index)| gop == sync && target > index && target - index <= WARM_FRAMES + MAX_WORKERS) {
+            return;
+        }
+        let Some(frame) = cached_picture(&state.decoded, track.samples[last].pts, false) else { return };
+        // Charge actual plane bytes against the existing per-source limit. Leave
+        // room for the running decoder even when the pool's budget is very large.
+        let limit = (budget / 2).min(MAX_CACHED_BYTES / 4);
+        let fits = limit / frame.frame.byte_size().max(1);
+        // Count from the next packet, since several submitted pictures can still
+        // be in flight. Bound both the index scan and the extra reads.
+        if !(1..=MAX_WORKERS + 1).contains(&state.next_decode_idx.saturating_sub(last)) {
+            return;
+        }
+        // Parallel requests can arrive out of order within a batch.
+        let first = last.saturating_sub(MAX_WORKERS).max(state.gop_start_idx);
+        // The kept window runs from `first` to the last extra packet. Its fed part
+        // already counts against the limit, so only the rest can be read ahead.
+        let count = WARM_FRAMES.min(fits.saturating_sub(state.next_decode_idx.saturating_sub(first)));
+        if count < 2 {
+            return;
+        }
+        let end = state.next_decode_idx.saturating_add(count).min(track.samples.len());
+        let mut through = last;
+        for sample in &track.samples[last + 1..end] {
+            if sample.is_sync || sample.pts <= track.samples[through].pts {
+                break;
+            }
+            through += 1;
+        }
+        if through == last {
+            return;
+        }
+        // Never read into the next GOP. A speculative failure is local to the
+        // cursor about to be reset. A real request will retry through the usual path.
+        let pts = track.samples[through].pts;
+        while state.next_decode_idx <= through {
+            if cancelled() || self.feed_video_packet(state, video_idx, pts, false).is_err() {
+                return;
+            }
+        }
+        let old_len = state.decoded.len();
+        for picture in state.decoded.drain(..).rev() {
+            let bytes = state.warm.bytes.saturating_add(picture.frame.byte_size());
+            if !picture.draft && (track.samples[first].pts..=pts).contains(&picture.pts) && bytes <= limit {
+                state.warm.bytes = bytes;
+                state.warm.frames.push(picture);
+            }
+        }
+        state.cached_bytes = 0;
+        stats::evicted((old_len - state.warm.frames.len()) as u64);
+    }
+
     fn apv_frame(&self, track: &isobmff::Track, video_idx: usize, cache: &ApvFrameCache, time: Tick) -> Result<Arc<VideoFrame>> {
         // The admitted fine timebase uses Film's nearest-unit lookup, not the floor used
         // by other shared routes. Track selection timing is distinct from the frame's pts.
@@ -2366,6 +2495,7 @@ impl MediaSource for CraftMediaSource {
     }
 
     fn video_frame(&self, req: FrameRequest) -> Result<Arc<VideoFrame>> {
+        let budget = READ_AHEAD.take();
         let (Some(video_idx), Some(video_mutex)) = (self.video_track_idx, &self.video) else {
             return Err(MediaError::NoStream("video"));
         };
@@ -2389,7 +2519,21 @@ impl MediaSource for CraftMediaSource {
         // reset and clear their cache for the same full-quality picture.
         let supports_draft = matches!(state.decoder.codec(), CodecId::H264 | CodecId::Hevc | CodecId::Vp9 | CodecId::Av1);
         let want_draft = req.scale < 0.99 && supports_draft;
+        // Release an over-budget warm block even on an active-cache hit, so a
+        // zero-budget request does not retain it until the next miss.
+        if state.warm.bytes > budget / 2 {
+            state.warm.clear();
+        }
         if let Some(hit) = cached_picture(&state.decoded, target_pts, want_draft) {
+            stats::hit();
+            return Ok(hit.frame.clone());
+        }
+        if !want_draft
+            && !state.warm.frames.is_empty()
+            && !cancelled()
+            && let Some(hit) = cached_picture(&state.warm.frames, target_pts, false)
+            && state.warm.previous.is_some_and(|(sync, _)| self.file.sync_sample_before(video_idx, target_idx) == sync)
+        {
             stats::hit();
             return Ok(hit.frame.clone());
         }
@@ -2421,6 +2565,12 @@ impl MediaSource for CraftMediaSource {
             !want_draft && target_idx < state.next_decode_idx && state.draft_change.is_some_and(|(from, draft)| !draft && target_idx < from);
         let failed_at_or_after = state.failed_pts.is_some_and(|failed| target_pts <= failed);
         if failed_at_or_after || mode_changed_in_flight || target_passed || before_gop || jump_ahead {
+            // The decode loop would return this anyway. Leave the active cursor, its cache and
+            // the warm block alone, so a cancelled request does not discard them.
+            if cancelled() {
+                return Err(MediaError::Cancelled);
+            }
+            self.warm_before_reset(state, video_idx, sync_idx, target_idx, budget);
             stats::seek();
             stats::evicted(state.decoded.len() as u64);
             state.decoder.reset().map_err(video_decode_error)?;
@@ -2434,22 +2584,14 @@ impl MediaSource for CraftMediaSource {
             state.failed_pts = None;
         }
 
+        state.last_target = None;
         let sample_count = self.file.sample_count(video_idx);
-        let is_isobmff = matches!(&self.file, ContainerFile::Isobmff(_));
         while !state.decoded.iter().any(|c| c.pts >= target_pts && c.serves(want_draft)) {
             if cancelled() {
                 return Err(MediaError::Cancelled);
             }
             if state.next_decode_idx < sample_count {
-                let idx = state.next_decode_idx;
-                let pts = self.file.sample_pts(video_idx, idx);
-                let pkt = self.file.read_sample(&*self.source, video_idx, idx)?;
-                let started = stats::timer();
-                let frames = decode_track_packet(&mut state.decoder, is_isobmff, &pkt, pts, prores::decode_frame_with).map_err(video_decode_error)?;
-                stats::add_decode_time(started);
-                stats::decoded(1);
-                state.next_decode_idx = idx + 1;
-                push_decoded(state, frames, target_pts, want_draft, self.presentation, &self.file, video_idx)?;
+                self.feed_video_packet(state, video_idx, target_pts, want_draft)?;
             } else if !state.flushed {
                 let started = stats::timer();
                 let frames = state.decoder.flush().map_err(video_decode_error)?;
@@ -2463,6 +2605,7 @@ impl MediaSource for CraftMediaSource {
         }
 
         if let Some(exact) = cached_picture(&state.decoded, target_pts, want_draft) {
+            state.last_target = (budget > 0 && !want_draft).then_some(target_idx);
             return Ok(exact.frame.clone());
         }
         // Fallback: latest decoded frame at or before target_pts, or earliest available.
@@ -2941,6 +3084,12 @@ fn push_decoded(
         }
         state.cached_bytes = state.cached_bytes.saturating_add(frame.byte_size());
         state.decoded.push(CachedFrame { pts, draft: picture_draft, frame });
+    }
+    // Discard speculative pictures before evicting any of the active window.
+    if !state.warm.frames.is_empty()
+        && (state.cached_bytes.saturating_add(state.warm.bytes) > MAX_CACHED_BYTES || state.decoded.len() + state.warm.frames.len() > MAX_CACHED_FRAMES)
+    {
+        state.warm.clear();
     }
     let evicted = trim_decoded(&mut state.decoded, &mut state.cached_bytes, MAX_CACHED_FRAMES, MAX_CACHED_BYTES, target_pts, want_draft);
     stats::evicted(evicted);
@@ -5873,6 +6022,148 @@ mod tests {
             assert_eq!(frame.pts, time, "frame {k}");
         }
         assert_eq!(source.reads[0].load(Ordering::Relaxed), 1, "sequential playback re-read the keyframe");
+    }
+
+    #[test]
+    fn alternating_h264_positions_share_keyframe_reads_without_changing_pixels() {
+        use std::sync::atomic::Ordering;
+
+        let movie = generated_h264_movie(80, 40, 0);
+        let source = Arc::new(CountingKeyReads {
+            bytes: movie.bytes.clone(),
+            reads: movie.keyframes.iter().map(|_| Default::default()).collect(),
+            keyframes: movie.keyframes,
+        });
+        let media = open_isobmff_with_workers("shared.mp4", source.clone(), 1).unwrap().unwrap();
+        let reference = [0, 1].map(|_| open_isobmff_with_workers("single.mp4", Arc::new(movie.bytes.clone()), 1).unwrap().unwrap());
+        for count in &source.reads {
+            count.store(0, Ordering::Relaxed);
+        }
+        // Resume after a gap, including a late request within the warmed range.
+        for k in (0..12).chain([17, 16]).chain(18..36) {
+            for (i, single) in reference.iter().enumerate() {
+                let time = Tick::from_units(k + i as i64 * 40, 25);
+                let read = || with_read_ahead(12 << 20, || media.video_frame(FrameRequest::full(time)));
+                if k == 17 && i == 1 {
+                    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(true));
+                    assert!(matches!(craft_media_source::cancel::with_cancel(&cancel, read), Err(MediaError::Cancelled)));
+                }
+                let frame = read().unwrap();
+                let expected = single.video_frame(FrameRequest::full(time)).unwrap();
+                assert_eq!(frame.pts, time);
+                let (PixelData::Yuv8 { planes, .. }, PixelData::Yuv8 { planes: original, .. }) = (&frame.data, &expected.data) else {
+                    panic!("expected 8-bit planes");
+                };
+                assert!(planes == original, "different pixels at {time:?}");
+            }
+        }
+        for count in &source.reads {
+            assert!(count.load(Ordering::Relaxed) < 16, "returning to the other GOP repeatedly read its keyframe");
+        }
+    }
+
+    /// Alternate A0, B`ahead`, A1 so the second switch warms the outgoing GOP of the second position.
+    fn warmed_alternating_source(
+        workers: usize,
+        ahead: i64,
+        budget: impl FnOnce(usize, usize) -> usize,
+    ) -> (Arc<CountingKeyReads>, Arc<CraftMediaSource>, usize) {
+        let movie = generated_h264_movie(80, 40, 0);
+        let source = Arc::new(CountingKeyReads {
+            bytes: movie.bytes.clone(),
+            reads: movie.keyframes.iter().map(|_| Default::default()).collect(),
+            keyframes: movie.keyframes,
+        });
+        let media = open_isobmff_with_workers("warm.mp4", source.clone(), workers).unwrap().unwrap();
+        let at = |k: i64| Tick::from_units(k, 25);
+        let frame_bytes = with_read_ahead(12 << 20, || media.video_frame(FrameRequest::full(at(0)))).unwrap().byte_size();
+        let (last, next) = {
+            with_read_ahead(12 << 20, || media.video_frame(FrameRequest::full(at(40 + ahead)))).unwrap();
+            let state = media.video.as_ref().unwrap().lock().unwrap();
+            let VideoState::Packet(state) = &*state else { panic!("expected a packet decoder") };
+            (40 + ahead as usize, state.next_decode_idx)
+        };
+        let budget = budget(frame_bytes, next - last.saturating_sub(MAX_WORKERS).max(40));
+        with_read_ahead(budget, || media.video_frame(FrameRequest::full(at(1)))).unwrap();
+        (source, media, last)
+    }
+
+    #[test]
+    fn warm_block_fits_its_byte_limit_around_the_last_target() {
+        // The limit holds the window from the oldest kept picture through three extra packets.
+        let (_source, media, last) = warmed_alternating_source(1, 10, |frame_bytes, fed| 2 * frame_bytes * (fed + 3));
+        let state = media.video.as_ref().unwrap().lock().unwrap();
+        let VideoState::Packet(state) = &*state else { panic!("expected a packet decoder") };
+        let pts = |index: usize| media.file.target_sample(0, Tick::from_units(index as i64, 25)).unwrap().1;
+        assert!(!state.warm.frames.is_empty(), "the switch warmed the outgoing GOP");
+        for index in [last, last + 1] {
+            assert!(state.warm.frames.iter().any(|picture| picture.pts == pts(index)), "picture {index} was dropped from the warm block");
+        }
+    }
+
+    #[test]
+    fn cancelled_request_for_a_warm_picture_keeps_the_cursor_and_the_warm_block() {
+        use std::sync::atomic::Ordering;
+
+        let (source, media, last) = warmed_alternating_source(1, 10, |frame_bytes, _| 2 * frame_bytes * 64);
+        let at = Tick::from_units(last as i64 + 1, 25);
+        let snapshot = || {
+            let state = media.video.as_ref().unwrap().lock().unwrap();
+            let VideoState::Packet(state) = &*state else { panic!("expected a packet decoder") };
+            (state.next_decode_idx, state.gop_start_idx, state.decoded.len(), state.warm.frames.len(), state.warm.previous)
+        };
+        let before = snapshot();
+        assert!(before.3 > 0, "the switch warmed the outgoing GOP");
+        let reads: Vec<usize> = source.reads.iter().map(|count| count.load(Ordering::Relaxed)).collect();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let cancelled = craft_media_source::cancel::with_cancel(&cancel, || with_read_ahead(12 << 20, || media.video_frame(FrameRequest::full(at))));
+        assert!(matches!(cancelled, Err(MediaError::Cancelled)), "{cancelled:?}");
+        assert_eq!(snapshot(), before, "a cancelled request reset the cursor or dropped the warm block");
+        let frame = with_read_ahead(12 << 20, || media.video_frame(FrameRequest::full(at))).unwrap();
+        assert_eq!(frame.pts, at);
+        let after: Vec<usize> = source.reads.iter().map(|count| count.load(Ordering::Relaxed)).collect();
+        assert_eq!(after, reads, "the retry decoded the GOP again instead of using the warm block");
+    }
+
+    #[test]
+    fn h264_read_ahead_respects_pressure_and_isolates_io_errors() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct Fault {
+            bytes: Arc<[u8]>,
+            offset: u64,
+            failures: AtomicUsize,
+            broken: AtomicBool,
+        }
+
+        impl ByteSource for Fault {
+            fn len(&self) -> u64 {
+                self.bytes.len()
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+                if self.offset == offset && self.broken.load(Ordering::Relaxed) {
+                    self.failures.fetch_add(1, Ordering::Relaxed);
+                    return Err(std::io::Error::other("unreadable packet"));
+                }
+                self.bytes.read_at(offset, buf)
+            }
+        }
+
+        let movie = generated_h264_movie(64, 32, 0);
+        let offset = isobmff::open(movie.bytes.as_ref()).unwrap().tracks[0].samples[44].offset;
+        for budget in [1, usize::MAX] {
+            let source = Arc::new(Fault { bytes: movie.bytes.clone(), offset, failures: AtomicUsize::new(0), broken: AtomicBool::new(false) });
+            let media = open_isobmff_with_workers("broken.mp4", source.clone(), 1).unwrap().unwrap();
+            let read = |k| with_read_ahead(budget, || media.video_frame(FrameRequest::full(Tick::from_units(k, 25))));
+            source.broken.store(true, Ordering::Relaxed);
+            for k in [0, 32, 1, 33, 2] {
+                assert_eq!(read(k).unwrap().pts, Tick::from_units(k, 25));
+            }
+            assert_eq!(source.failures.load(Ordering::Relaxed) > 0, budget == usize::MAX);
+            assert!(matches!(read(44), Err(MediaError::Io(_))));
+            source.broken.store(false, Ordering::Relaxed);
+            assert_eq!(read(44).unwrap().pts, Tick::from_units(44, 25));
+        }
     }
 
     #[test]

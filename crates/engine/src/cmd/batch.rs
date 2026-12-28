@@ -216,6 +216,9 @@ fn close_batch(s: &mut Session, snap: &Arc<effectcraft_project::Project>, label:
     if s.history.batch_depth == 0 {
         let levels = s.prefs.general.undo_levels.max(1) as usize;
         s.history.trim(levels, &s.project);
+        // The limit may have dropped states that were the only ones with some comp.
+        let current = s.project.clone();
+        s.state.release_views3d(&s.history, &current);
     }
 }
 

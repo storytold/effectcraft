@@ -190,11 +190,14 @@ mod tests {
         })
     }
 
+    /// Agents whose link has done its file work when `sync` returns.
     fn agents(dir: &std::path::Path, switch: AgentSwitch) -> Agents {
         let mut settings = AgentSettings::default();
         settings.control_port = 0;
-        Agents::new(Some(dir.to_path_buf()), "EffectCraft test".into(), switch, settings, Box::new(|_| Ok(())), Box::new(scope))
-            .with_default_folder(Some(dir.join("Agents")))
+        let mut agents = Agents::new(Some(dir.to_path_buf()), "EffectCraft test".into(), switch, settings, Box::new(|_| Ok(())), Box::new(scope))
+            .with_default_folder(Some(dir.join("Agents")));
+        agents.link = agents.link.map(|link| link.jobs(Arc::new(craft_host::InlineJobs)));
+        agents
     }
 
     #[test]
