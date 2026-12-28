@@ -426,10 +426,10 @@ fn model_options(ctx: &EvalCtx, layer: &Layer, lin: bool) -> (Material, Option<m
     (opts, prim)
 }
 
-fn prim_kind(k: PrimitiveKind) -> model::prim::PrimitiveKind {
-    use model::prim::PrimitiveKind as M;
+fn prim_kind(k: PrimitiveKind) -> model::prim::ShapeKind {
+    use model::prim::ShapeKind as M;
     match k {
-        PrimitiveKind::Cube => M::Cube,
+        PrimitiveKind::Cube => M::Cuboid,
         PrimitiveKind::Sphere => M::Sphere,
         PrimitiveKind::Plane => M::Plane,
         PrimitiveKind::Torus => M::Torus,
@@ -438,19 +438,20 @@ fn prim_kind(k: PrimitiveKind) -> model::prim::PrimitiveKind {
     }
 }
 
-/// The primitive model of a primitive layer at the context time.
-pub fn primitive_model(ctx: &EvalCtx, layer: &Layer, kind: PrimitiveKind, mat: model::Material) -> model::Model {
+/// The primitive model of a primitive layer at the context time; an error for a dimension that is
+/// not a finite number or is out of range.
+pub fn primitive_model(ctx: &EvalCtx, layer: &Layer, kind: PrimitiveKind, mat: model::Material) -> model::Result<model::Model> {
     let g = layer.props.sub("geometryOptions");
     let f = |m: &str, d: f64| g.map_or(d, |g| ctx.f(layer, g, m, d));
-    let pr = model::prim::PrimParams {
+    let pr = model::prim::ShapeParams {
         size: [f("width", 300.0) as f32, f("height", 300.0) as f32, f("depth", 300.0) as f32],
         radius: f("radius", 150.0) as f32,
         tube: f("tubeRadius", 50.0) as f32,
         height: f("height", 300.0) as f32,
-        segments: f("segments", 48.0).round().clamp(3.0, 512.0) as u32,
-        rings: f("rings", 24.0).round().clamp(2.0, 512.0) as u32,
+        segments: f("segments", 48.0).round() as usize,
+        rings: f("rings", 24.0).round() as usize,
     };
-    model::prim::model(prim_kind(kind), &pr, mat)
+    model::prim::model(kind.label(), prim_kind(kind), &pr, mat)
 }
 
 /// Model space → layer space: model units to pixels, Y up → Y down (a 180° turn about X).
@@ -484,7 +485,13 @@ fn model_layer(r: &Renderer, ctx: &EvalCtx, layer: &Layer, b: &mut Builder) {
     let opacity = (ctx.opacity(layer) as f32 * r.opacity_mul()).clamp(0.0, 1.0);
     let geo = layer.props.sub("geometryOptions");
     let (mdl, unit, clip, t): (Arc<model::Model>, f64, Option<usize>, f64) = match &layer.source {
-        LayerSource::Primitive { kind } => (Arc::new(primitive_model(ctx, layer, *kind, prim_mat.unwrap_or_default())), 1.0, None, 0.0),
+        LayerSource::Primitive { kind } => match primitive_model(ctx, layer, *kind, prim_mat.unwrap_or_default()) {
+            Ok(m) => (Arc::new(m), 1.0, None, 0.0),
+            Err(e) => {
+                log::warn!("{}: not drawn: {e}", layer.name);
+                return;
+            }
+        },
         LayerSource::Model { item } => {
             let Some(it) = r.project.item(*item) else { return };
             let ItemKind::Footage(f) = &it.kind else { return };
@@ -580,7 +587,7 @@ pub fn extrusion_params(ctx: &EvalCtx, layer: &Layer) -> Option<model::extrude::
     let g = layer.props.sub("geometryOptions")?;
     let depth = ctx.f(layer, g, "extrusionDepth", 0.0);
     (depth > 0.0).then(|| model::extrude::ExtrudeParams {
-        bevel: model::extrude::BevelStyle::from_index(ctx.e(layer, g, "bevelStyle")),
+        bevel: model::extrude::bevel_style(ctx.e(layer, g, "bevelStyle")),
         bevel_depth: ctx.f(layer, g, "bevelDepth", 2.0).max(0.0),
         hole_bevel: (ctx.f(layer, g, "holeBevelDepth", 100.0) / 100.0).clamp(0.0, 1.0),
         depth,
@@ -589,7 +596,7 @@ pub fn extrusion_params(ctx: &EvalCtx, layer: &Layer) -> Option<model::extrude::
 
 /// Extruded meshes of a text or shape layer: (mesh, straight colour, mesh space → layer
 /// space). Fills and strokes are both extruded (a stroke as the region it covers, bevelled like
-/// the fill), stacked in the layer's paint order (see [`model::extrude::extrude_stacked`]).
+/// the fill), stacked in the layer's paint order (see [`model::extrude::extrude`]).
 /// Text extrudes each character in its own space, so per-character 3D animation (position,
 /// rotation, scale in Z) carries over. A paint whose Front / Bevel / Side / Back are coloured
 /// (shape surface items, text animators) comes as one mesh per surface, in that order.
@@ -633,20 +640,17 @@ pub fn extruded_meshes(ctx: &EvalCtx, layer: &Layer, p: &model::extrude::Extrude
     let mut out = vec![];
     for (paths, color, m, level, surfaces) in groups {
         let cs: Vec<Vec<[f64; 2]>> = paths.iter().flat_map(|bp| contours(bp, 0.25)).collect();
-        let outlines = model::extrude::group_contours(cs);
-        if outlines.is_empty() {
-            continue;
-        }
-        if surfaces.iter().all(Option::is_none) {
-            out.push((model::extrude::extrude_stacked(&outlines, p, level), color, m));
-            continue;
-        }
-        for (mesh, s) in model::extrude::extrude_surfaces_stacked(&outlines, p, level).into_iter().zip(surfaces) {
-            if mesh.indices.is_empty() {
-                continue;
-            }
-            let c = s.map_or(color, |s| [s[0], s[1], s[2], color[3]]);
-            out.push((mesh, c, m));
+        let meshes = model::extrude::group_contours(&cs).and_then(|outlines| {
+            Ok(if surfaces.iter().all(Option::is_none) {
+                vec![(model::extrude::extrude(&outlines, p, level)?, color)]
+            } else {
+                let paint = |s: Option<[f32; 3]>| s.map_or(color, |s| [s[0], s[1], s[2], color[3]]);
+                model::extrude::extrude_surfaces(&outlines, p, level)?.into_iter().zip(surfaces.map(paint)).collect()
+            })
+        });
+        match meshes {
+            Ok(meshes) => out.extend(meshes.into_iter().filter(|(mesh, _)| !mesh.indices.is_empty()).map(|(mesh, c)| (mesh, c, m))),
+            Err(e) => log::warn!("{}: a paint is not extruded: {e}", layer.name),
         }
     }
     out

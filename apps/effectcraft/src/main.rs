@@ -973,11 +973,7 @@ mod tests {
         let root = if cfg!(windows) { r"C:\NightlyData\profiles\effectcraft" } else { "/nightly-data/profiles/effectcraft" };
         assert!(is_nightly_version_query(argv(&["--version"])));
         assert!(is_nightly_version_query(argv(&["-V"])));
-        for form in [
-            &["--launch-profile", "nightly-v1", "--profile-root", root][..],
-            &["--profile-root", root, "--launch-profile", "nightly-v1"][..],
-            &["--launch-profile", "nightly-v1", "--profile-root", root, "--"][..],
-        ] {
+        for form in [&["--launch-profile", "nightly-v1", "--profile-root", root][..], &["--profile-root", root, "--launch-profile", "nightly-v1"][..]] {
             for flag in ["--version", "-V"] {
                 let mut query = argv(form);
                 query.push(flag.into());
@@ -987,6 +983,8 @@ mod tests {
         for query in [
             argv(&["--launch-profile", "nightly-v1", "--profile-root", root]),
             argv(&["--launch-profile", "future-v2", "--profile-root", root, "--version"]),
+            // After `--` every argument is a file.
+            argv(&["--launch-profile", "nightly-v1", "--profile-root", root, "--", "--version"]),
             argv(&["--demo"]),
             argv(&[]),
         ] {

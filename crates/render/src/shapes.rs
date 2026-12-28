@@ -79,7 +79,7 @@ fn push_paint(draws: &mut Vec<Draw>, draw: Draw, above: bool) {
     }
 }
 
-/// Straight RGB colours of an extrusion's surfaces, by [`effectcraft_model::extrude::Surface`]
+/// Straight RGB colours of an extrusion's surfaces, by [`effectcraft_model::extrude::OutlineSurface`]
 /// index (Front, Bevel, Side, Back); `None` keeps the paint's colour.
 pub type SurfaceColors = [Option<[f32; 3]>; 4];
 

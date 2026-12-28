@@ -64,7 +64,7 @@ pub struct CharXf {
     pub axes: [([u8; 4], f64); 4],
     pub n_axes: u8,
     /// Front / Bevel / Side / Back Color of the extruded character (Advanced 3D), by
-    /// `effectcraft_model::extrude::Surface` index, and the selection each was set with.
+    /// `effectcraft_model::extrude::OutlineSurface` index, and the selection each was set with.
     pub surface: [Option<[f32; 4]>; 4],
     pub surface_k: [f32; 4],
 }
@@ -97,7 +97,7 @@ impl CharXf {
 }
 
 /// Animator property match ids of Front / Bevel / Side / Back Color, in
-/// `effectcraft_model::extrude::Surface::ALL` order.
+/// `effectcraft_model::extrude::OutlineSurface::ALL` order.
 pub const SURFACE_ANIM_PROPS: [&str; 4] = ["frontColor", "bevelColor", "sideColor", "backColor"];
 
 /// Animator property match id of a Variable Font Axes property (`axis_wght`).
