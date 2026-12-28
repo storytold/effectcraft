@@ -544,7 +544,7 @@ fn opentype_popup(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui::Id, pos
                     (false, true) => format!("{label}  (synthesized)"),
                     (false, false) => format!("{label}  (not in font)"),
                 };
-                let r = ui.choice(on, egui::RichText::new(text).color(if avail { t.text } else { t.text_faint }));
+                let r = ui.add(crate::controls::Action::choice(on, text).ink(if avail { t.text } else { t.text_faint }));
                 rects.push((format!("character.opentype.{key}"), r.rect, label.to_string()));
                 if r.clicked() {
                     actions.push(json!({key: !on}));
@@ -576,7 +576,7 @@ fn opentype_popup(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui::Id, pos
                     let avail = has(&key);
                     let r = ui.add_sized(
                         vec2(38.0, 20.0),
-                        crate::controls::Action::choice(on, egui::RichText::new(format!("{n}")).color(if avail || on { t.text } else { t.text_faint })),
+                        crate::controls::Action::choice(on, format!("{n}")).ink(if avail || on { t.text } else { t.text_faint }),
                     );
                     rects.push((format!("character.opentype.{key}"), r.rect, format!("Stylistic Set {n}")));
                     if r.clicked() {
@@ -913,7 +913,7 @@ pub(super) fn font_picker(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui:
             was_recent = r.recent;
             let row_width = ui.available_width();
             let label_width = if preview { (row_width - 100.0).max(40.0) } else { row_width };
-            let resp = ui.add_sized([row_width, 24.0], crate::controls::Action::choice(index == selected, ""));
+            let resp = ui.add_sized([row_width, 24.0], crate::controls::Action::choice(index == selected, "").plate());
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), index == selected, &r.display));
             let label_rect = Rect::from_min_size(resp.rect.min + vec2(5.0, 0.0), vec2(label_width - 5.0, resp.rect.height()));
             let name = drawn_font_name(ui.ctx(), r);

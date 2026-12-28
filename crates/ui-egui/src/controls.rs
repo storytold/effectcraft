@@ -205,6 +205,8 @@ pub struct Action {
     gutter: bool,
     frame: bool,
     wrap: bool,
+    plate: bool,
+    ink: Option<Color32>,
 }
 
 impl Action {
@@ -220,6 +222,8 @@ impl Action {
             gutter: false,
             frame: true,
             wrap: false,
+            plate: false,
+            ink: None,
         }
     }
     pub fn choice(selected: bool, label: impl Into<WidgetText>) -> Self {
@@ -239,6 +243,20 @@ impl Action {
     }
     pub fn frame(mut self, frame: bool) -> Self {
         self.frame = frame;
+        self
+    }
+    /// A choice row of a list in a popup (the font menu's fonts) that shows its selection as the plate egui's
+    /// selectable button drew there, not as a menu's check mark: the row's own content is painted over it.
+    pub fn plate(mut self) -> Self {
+        self.plate = true;
+        self
+    }
+    /// A choice whose label has an ink of its own (an OpenType feature the font lacks reads in the faint ink), as
+    /// egui's selectable label kept its RichText's colour in every state. Craft's toggle has no label ink or
+    /// alignment of its own (it centres its label in the state's ink), so the toggle paints no label and keeps the
+    /// activation, focus, toggled state and accessible name; the label is painted in `ink` where egui placed it.
+    pub fn ink(mut self, ink: Color32) -> Self {
+        self.ink = Some(ink);
         self
     }
     pub fn wrap(mut self) -> Self {
@@ -398,10 +416,12 @@ impl Widget for Action {
         }
         let label = self.label.text().to_owned();
         let in_menu = egui::containers::menu::is_in_menu(ui);
-        let menu = self.gutter
-            || self.swatch.is_some()
-            || (!ui.layout().is_horizontal() && (in_menu || (ui.layout().horizontal_justify() && ui.layout().horizontal_align() == egui::Align::LEFT)))
-            || self.key.is_some();
+        // A plate row (`Action::plate`) is a toggle face wherever it is, a menu's popup included.
+        let menu = !(self.plate && self.selected.is_some())
+            && (self.gutter
+                || self.swatch.is_some()
+                || (!ui.layout().is_horizontal() && (in_menu || (ui.layout().horizontal_justify() && ui.layout().horizontal_align() == egui::Align::LEFT)))
+                || self.key.is_some());
         // A small frameless glyph in a row (a reorder arrow, a remove cross, a
         // tree disclosure) takes no more room than its glyph, at the size the
         // row asks for, as egui's frameless button did. Craft's face pads and
@@ -482,7 +502,18 @@ impl Widget for Action {
         if menu {
             self.menu_row(ui, id, rect, &label, text)
         } else if let Some(selected) = self.selected {
-            ToggleButton::new(label.trim().to_owned(), Bind::given(selected)).active_look(ActiveLook::Solid).id(id).show_at(ui, rect).edit.response
+            let toggle = ToggleButton::new(label.trim().to_owned(), Bind::given(selected)).active_look(ActiveLook::Solid).id(id);
+            match self.ink {
+                None => toggle.show_at(ui, rect).edit.response,
+                Some(ink) => {
+                    let response = toggle.painted(String::new()).show_at(ui, rect).edit.response;
+                    if ui.is_rect_visible(rect) {
+                        let at = ui.layout().align_size_within_rect(text.size(), rect.shrink2(pad)).min;
+                        ui.painter().galley_with_override_text_color(at, text, ink);
+                    }
+                    response
+                }
+            }
         } else {
             let mut button = Button::new(label).painted(text.text().trim().to_owned()).tight().id(id);
             if in_menu || !self.frame {
