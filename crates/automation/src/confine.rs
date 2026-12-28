@@ -277,6 +277,15 @@ impl Confinement {
         })
     }
 
+    /// A handle to `root`, one of the roots, if the folder at its path is still the one it granted.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn open_root(&self, root: &Path) -> Option<cap_std::fs::Dir> {
+        let (_, pinned) = self.directories.iter().find(|(r, _)| r == root)?;
+        let current = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority()).ok()?;
+        let now = directory_identity(current.try_clone().ok()?).ok()?;
+        (*pinned == now).then_some(current)
+    }
+
     /// The read roots (resolved); the write roots may be read too.
     pub fn read_roots(&self) -> &[PathBuf] {
         &self.read

@@ -1168,7 +1168,7 @@ fn a_path_through_a_link_that_leads_out_is_refused_at_the_link() {
     let (root, outside) = (std::fs::canonicalize(&root).unwrap(), std::fs::canonicalize(&outside).unwrap());
     std::os::unix::fs::symlink(&outside, root.join("out")).unwrap();
     std::os::unix::fs::symlink("inner", root.join("in")).unwrap();
-    let roots = [root.as_path()];
+    let roots = crate::confine::Confinement::new(std::slice::from_ref(&root), &[]).unwrap();
     assert!(!crate::autosave::resolve_inside(&root.join("out").join("project.ecproj"), &roots).is_some(), "the link leads out");
     assert!(crate::autosave::resolve_inside(&root.join("in").join("project.ecproj"), &roots).is_some(), "the link stays inside");
     assert!(crate::autosave::resolve_inside(&root.join("inner").join("project.ecproj"), &roots).is_some());
@@ -1189,6 +1189,29 @@ fn a_path_through_a_link_that_leads_out_is_refused_at_the_link() {
     std::os::unix::fs::symlink("../root/inner", root.join("round")).unwrap();
     assert!(crate::autosave::resolve_inside(&root.join("round").join("project.ecproj"), &roots).is_some(), "../root/inner is inside");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// CodeRabbit on #5388: what the walk found is used through the folder it was found in. A folder on the way replaced
+/// by a link that leads out after the walk, and before the file is read, can't send the read outside.
+#[cfg(unix)]
+#[test]
+fn a_folder_relinked_outside_between_the_walk_and_the_read_is_not_followed() {
+    let dir = autosave_test_dir("relinked-after-walk");
+    let (root, outside) = (dir.join("root"), dir.join("outside"));
+    for d in [root.join("sub"), outside.clone()] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let (root, outside) = (std::fs::canonicalize(&root).unwrap(), std::fs::canonicalize(&outside).unwrap());
+    std::fs::write(root.join("sub").join("session.json"), "inside").unwrap();
+    std::fs::write(outside.join("session.json"), "outside").unwrap();
+    let roots = crate::confine::Confinement::new(std::slice::from_ref(&root), &[]).unwrap();
+    let reached = crate::autosave::resolve_inside(&root.join("sub").join("session.json"), &roots).unwrap();
+    std::fs::rename(root.join("sub"), root.join("moved")).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("sub")).unwrap();
+    let read = reached.open().map(|f| std::io::read_to_string(f).unwrap());
+    assert!(reached.is_file());
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(read.as_deref(), Some("inside"), "the file found by the walk is read, not the one the link leads to");
 }
 
 #[cfg(unix)]
