@@ -264,6 +264,41 @@ fn layer_style_slider_sets_values_at_the_rows_decimals() {
     assert!(v.fract() == 0.0 && (v - 63.83).abs() < 10.0, "a drag along the track to 0.6383 set {v} (after {seen:?})");
 }
 
+/// The accessible names inside the control `id` registered, of the nodes with `role`.
+fn names_in(h: &Harness<'_, EffectcraftApp>, role: egui::accesskit::Role, id: &str) -> Vec<Option<String>> {
+    let within = rect(h, id).expand(1.0);
+    h.query_all_by_role(role).filter(|n| within.contains(n.rect().center())).map(|n| n.accesskit_node().label()).collect()
+}
+
+/// A slider's value field has its track's name, as egui's Slider labelled its value field by the slider: the Layer
+/// Style Opacity field was "Opacity".
+#[test]
+fn layer_style_slider_value_field_is_named_like_its_track() {
+    use egui::accesskit::Role;
+    let mut h = harness(1400.0);
+    open_drop_shadow(&mut h, 100);
+    let id = "dialog.layerStyle.value.dropShadow/opacity";
+    assert_eq!(names_in(&h, Role::Slider, id), [Some("Opacity".to_owned())], "the Opacity track");
+    assert_eq!(names_in(&h, Role::SpinButton, id), [Some("Opacity".to_owned())], "the Opacity value field");
+}
+
+/// A unit is no name: the VR Comp Editor's Pan field is "Pan", like its track, not "°".
+#[test]
+fn vr_orientation_value_fields_are_named_like_their_tracks() {
+    use egui::accesskit::Role;
+    let mut h = harness(1400.0);
+    h.state_mut().session.execute("comp.vr.createEnvironment", json!({"size": 64})).unwrap();
+    let panel = effectcraft_ui_egui::dock::PanelKind::VrCompEditor;
+    h.state_mut().show_panel(panel);
+    h.state_mut().ui.maximized = Some(panel);
+    h.run_steps(3);
+    for name in ["Pan", "Tilt", "Roll"] {
+        let id = format!("vrEditor.{}", name.to_lowercase());
+        assert_eq!(names_in(&h, Role::Slider, &id), [Some(name.to_owned())], "the {name} track");
+        assert_eq!(names_in(&h, Role::SpinButton, &id), [Some(name.to_owned())], "the {name} value field");
+    }
+}
+
 /// #2057: Gradient Overlay's gradient has an Edit Gradient… button in the Layer Style dialog. It
 /// opens the Gradient Editor on that property, and closing the editor goes back to the dialog.
 #[test]

@@ -47,10 +47,16 @@ pub struct Number<'a, T> {
     places: Option<usize>,
     commit: bool,
     signed: bool,
+    name: &'a str,
 }
 impl<'a, T: Scalar> Number<'a, T> {
     pub fn new(value: &'a mut T) -> Self {
-        Self { value, step: 1., range: None, unit: "", places: None, commit: false, signed: false }
+        Self { value, step: 1., range: None, unit: "", places: None, commit: false, signed: false, name: "" }
+    }
+    /// The field's accessible name. A field without one is named by its unit.
+    pub fn name(mut self, name: &'a str) -> Self {
+        self.name = name;
+        self
     }
     pub fn step(mut self, step: impl Into<f64>) -> Self {
         self.step = step.into();
@@ -86,7 +92,9 @@ impl<'a, T: Scalar> Number<'a, T> {
             .at_least(craft_behavior::decimals_for_step(self.step).min(digits))
             .parse_with(|s| crate::num_math::calc(s, None));
         let codec = if self.signed { codec.at_least(digits).explicit_plus() } else { codec };
-        let mut field = NumberField::new(self.unit.to_owned(), Bind::bound(&mut shown))
+        // NumberField::new takes the accessible name.
+        let name = if self.name.is_empty() { self.unit } else { self.name };
+        let mut field = NumberField::new(name.to_owned(), Bind::bound(&mut shown))
             .codec(codec)
             .sizing(Sizing::Content)
             .fit(NumberFit::Value)
@@ -182,7 +190,8 @@ pub fn slider(ui: &mut egui::Ui, value: &mut f64, range: RangeInclusive<f64>, pl
         } else {
             ui.data_mut(|d| d.remove::<f64>(raw));
         }
-        let mut number = Number::new(value).precision(places).unit(unit);
+        // The value field shares the track's name, as egui's Slider labelled its value field by the slider.
+        let mut number = Number::new(value).precision(places).unit(unit).name(label);
         if bounded {
             number = number.range(range);
         }
