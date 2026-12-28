@@ -127,3 +127,81 @@ fn a_keyboard_extended_range_copies_and_pastes_top_first() {
     s.execute_checked("layer.extendSelectionNext", json!({})).unwrap();
     assert_eq!(selected_names(&s), ["L5", "L6", "L2"]);
 }
+
+/// One frame at the 30 fps the paste-timing comps use, in seconds.
+const FRAME: f64 = 1.0 / 30.0;
+
+/// A 60 s comp with one solid per `(in, out)` span (seconds), all selected and copied; the
+/// copied layers' `(in, out)` in seconds, in copy order.
+fn copy_from_long_comp(spans: &[(f64, f64)]) -> (Session, Vec<(f64, f64)>) {
+    let mut s = Session::default();
+    s.execute_checked("comp.new", json!({"width": 64, "height": 64, "frameRate": 30, "duration": 60})).unwrap();
+    let mut ids = vec![];
+    for (i, (a, b)) in spans.iter().enumerate() {
+        let id = s.execute_checked("layer.newSolid", json!({"name": format!("T{i}"), "color": "#fff"})).unwrap()["layer"].as_u64().unwrap();
+        s.execute_checked("layer.timing", json!({"layers": [id], "in": a, "out": b})).unwrap();
+        ids.push(id);
+    }
+    s.execute_checked("layer.select", json!({"layers": ids})).unwrap();
+    s.execute_checked("edit.copy", json!({})).unwrap();
+    let c = s.active_comp().unwrap();
+    let copied = ids.iter().map(|id| c.layer(effectcraft_project::LayerId(*id)).unwrap()).map(|l| (l.in_point.seconds(), l.out_point.seconds())).collect();
+    (s, copied)
+}
+
+/// Makes a 10 s comp, puts its current time at `at` seconds and pastes; the pasted layers'
+/// `(in, out)` in seconds, in paste order, and the new comp's duration.
+fn paste_into_short_comp(s: &mut Session, at: f64) -> (Vec<(f64, f64)>, f64) {
+    s.execute_checked("comp.new", json!({"width": 64, "height": 64, "frameRate": 30, "duration": 10})).unwrap();
+    s.execute_checked("time.set", json!({"time": at})).unwrap();
+    let pasted = s.execute_checked("edit.paste", json!({})).unwrap();
+    let c = s.active_comp().unwrap();
+    let ids = pasted.as_array().unwrap().iter().map(|v| effectcraft_project::LayerId(v.as_u64().unwrap()));
+    let spans = ids.map(|id| c.layer(id).unwrap()).map(|l| (l.in_point.seconds(), l.out_point.seconds())).collect();
+    (spans, c.duration.seconds())
+}
+
+/// Layers copied from past the end of a shorter comp land at its current time, keeping their
+/// length, so they are visible there (#5813).
+#[test]
+fn layers_pasted_past_a_shorter_comps_end_move_to_the_current_time() {
+    let (mut s, copied) = copy_from_long_comp(&[(30.0, 60.0)]);
+    let (pasted, dur) = paste_into_short_comp(&mut s, 2.0);
+    let (a, b) = pasted[0];
+    assert!((0.0..dur).contains(&a), "pasted in point {a} is outside the {dur} s comp");
+    assert!((a - s.time().seconds()).abs() < FRAME, "pasted in point {a} is not at the current time");
+    assert!(((b - a) - (copied[0].1 - copied[0].0)).abs() < FRAME, "length changed: {copied:?} -> {pasted:?}");
+}
+
+/// Several such layers move together: the earliest lands at the current time, the gaps between
+/// them are kept.
+#[test]
+fn layers_pasted_past_a_shorter_comps_end_keep_their_spacing() {
+    let (mut s, copied) = copy_from_long_comp(&[(30.0, 40.0), (45.0, 55.0)]);
+    let (pasted, _) = paste_into_short_comp(&mut s, 1.0);
+    let first = pasted.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+    assert!((first - s.time().seconds()).abs() < FRAME, "earliest pasted in point {first} is not at the current time");
+    let gap = |v: &[(f64, f64)]| v[1].0 - v[0].0;
+    assert!((gap(&pasted) - gap(&copied)).abs() < FRAME, "spacing changed: {copied:?} -> {pasted:?}");
+}
+
+/// Layers that already overlap the comp keep their times wherever the current time is.
+#[test]
+fn layers_pasted_inside_the_comp_keep_their_times() {
+    let (mut s, copied) = copy_from_long_comp(&[(2.0, 5.0)]);
+    let (pasted, _) = paste_into_short_comp(&mut s, 7.0);
+    assert_eq!(pasted, copied);
+}
+
+/// Undo takes the moved, pasted layers back out of the comp.
+#[test]
+fn undoing_a_moved_paste_removes_the_layers() {
+    let (mut s, _) = copy_from_long_comp(&[(30.0, 60.0)]);
+    s.execute_checked("comp.new", json!({"width": 64, "height": 64, "frameRate": 30, "duration": 10})).unwrap();
+    s.execute_checked("time.set", json!({"time": 2.0})).unwrap();
+    let before = s.active_comp().unwrap().layers.len();
+    s.execute_checked("edit.paste", json!({})).unwrap();
+    assert!(s.active_comp().unwrap().layers.len() > before);
+    s.execute_checked("edit.undo", json!({})).unwrap();
+    assert_eq!(s.active_comp().unwrap().layers.len(), before);
+}
