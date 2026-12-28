@@ -438,7 +438,7 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
             Err(e) => log::warn!("no log file: {e}"),
         }
     }
-    let logs = effectcraft_engine::logging::log_dir(effectcraft_host::config_dir().as_deref());
+    let logs = effectcraft_engine::logging::prepare_log_dir(effectcraft_host::config_dir().as_deref());
     // `--control`: the port first, then the launch's token, kept for its clients until the app
     // ends (#2122). A launch that can't have the port runs without the channel, as before, and
     // leaves the token of the launch that has it alone.
@@ -455,7 +455,9 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
         }
     };
     let token_on_exit = _token_file.as_ref().map(|f| (f.0.clone(), f.1.clone()));
-    match crash_report::start(&run_id, effectcraft_engine::logging::session_file().as_deref(), &logs.join("Crash Reports"), control_port.is_none()) {
+    match logs.and_then(|logs| {
+        crash_report::start(&run_id, effectcraft_engine::logging::session_file().as_deref(), &logs.join("Crash Reports"), control_port.is_none())
+    }) {
         Ok(started) => {
             if let Err(error) = reporter.install(started) {
                 log::warn!("crash reporter could not be retained: {error}");

@@ -40,11 +40,13 @@ pub const DEFAULT_FILTER: &str = "warn,effectcraft=info";
 static ENABLED: AtomicBool = AtomicBool::new(false);
 /// The filter for standard error and the session log: (target prefix or every target, level).
 static FILTER: OnceLock<Vec<(Option<String>, LevelFilter)>> = OnceLock::new();
-static STATE: Mutex<State> = Mutex::new(State { file: None, recent: VecDeque::new() });
+static STATE: Mutex<State> = Mutex::new(State { file: None, private: None, recent: VecDeque::new() });
 static SESSION: Mutex<Sink> = Mutex::new(Sink::new(MAX_FILE_BYTES));
 
 struct State {
     file: Option<PathBuf>,
+    /// The fallback writer keeps the handle opened under the validated root.
+    private: Option<File>,
     recent: VecDeque<String>,
 }
 
@@ -72,11 +74,14 @@ impl log::Log for Logger {
                 st.recent.pop_front();
             }
         }
-        if ENABLED.load(Ordering::Relaxed)
-            && let Some(f) = &st.file
-            && let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(f)
-        {
-            let _ = writeln!(out, "{line}");
+        if ENABLED.load(Ordering::Relaxed) {
+            if let Some(out) = &mut st.private {
+                let _ = writeln!(out, "{line}");
+            } else if let Some(f) = &st.file
+                && let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(f)
+            {
+                let _ = writeln!(out, "{line}");
+            }
         }
     }
     fn flush(&self) {}
@@ -211,6 +216,45 @@ fn fallback_root() -> PathBuf {
     {
         std::env::temp_dir()
     }
+}
+
+/// Prepare the same private root for the crash reporter and Enable Logging.
+/// Settings-folder paths are left to their existing writers.
+pub fn prepare_log_dir(config_dir: Option<&Path>) -> std::io::Result<PathBuf> {
+    #[cfg(unix)]
+    if config_dir.is_none() {
+        return private_log_dir(&fallback_root());
+    }
+    Ok(log_dir(config_dir))
+}
+
+#[cfg(unix)]
+fn private_log_dir(root: &Path) -> std::io::Result<PathBuf> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::MetadataExt;
+    // Work from the resolved temporary directory. Every ancestor must protect
+    // our entry from replacement, just as the sticky bit on /tmp does.
+    let parent = root.parent().ok_or(ErrorKind::InvalidInput)?.canonicalize()?;
+    let uid = rustix::process::geteuid().as_raw();
+    for dir in parent.ancestors() {
+        let meta = std::fs::symlink_metadata(dir)?;
+        if !meta.is_dir() || (meta.uid() != uid && meta.uid() != 0) || (meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0) {
+            return Err(std::io::Error::new(ErrorKind::PermissionDenied, "the temporary directory does not protect this user's log folder"));
+        }
+    }
+    let root = parent.join(root.file_name().ok_or(ErrorKind::InvalidInput)?);
+    private_folder(&root)?;
+    let logs = root.join("Logs");
+    match std::fs::create_dir(&logs) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let meta = std::fs::symlink_metadata(&logs)?;
+    if !meta.is_dir() || meta.uid() != uid {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    Ok(logs)
 }
 
 /// Make `dir`, the fallback folder, if it is not there, and check that it is this user's own and
@@ -351,29 +395,35 @@ impl Sink {
     }
 }
 
-/// Turn file logging on (writing to `file`) or off.
-pub fn set_enabled(on: bool, file: PathBuf) -> std::io::Result<()> {
-    install();
-    if on {
-        if let Some(d) = file.parent() {
-            #[cfg(unix)]
-            if d.starts_with(fallback_root()) {
-                private_folder(&fallback_root())?;
-            }
-            std::fs::create_dir_all(d)?;
-        }
-        let mut options = std::fs::OpenOptions::new();
-        options.create(true).append(true);
+fn open_log(path: &Path, fallback: bool) -> std::io::Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    if fallback {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            // A link planted at the log's name is not followed.
             options.custom_flags(libc::O_NOFOLLOW);
         }
-        let mut f = options.open(&file)?;
+    } else if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    options.open(path)
+}
+
+/// Turn file logging on (writing to `file`) or off.
+pub fn set_enabled(on: bool, file: PathBuf) -> std::io::Result<()> {
+    install();
+    let mut private = None;
+    if on {
+        let fallback = cfg!(unix) && file == log_path(None);
+        let mut f = if fallback { open_log(&prepare_log_dir(None)?.join("EffectCraft Log.txt"), true)? } else { open_log(&file, false)? };
         writeln!(f, "{} INFO  effectcraft: logging enabled ({} {})", timestamp(unix_millis()), std::env::consts::OS, env!("CARGO_PKG_VERSION"))?;
+        if fallback {
+            private = Some(f);
+        }
     }
     if let Ok(mut st) = STATE.lock() {
+        st.private = private;
         st.file = Some(file);
     }
     ENABLED.store(on, Ordering::Relaxed);
@@ -416,6 +466,31 @@ mod tests {
         std::fs::remove_file(&link).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(log_dir(None).starts_with(fallback_root()) && fallback_root() != std::env::temp_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn crash_reports_and_logging_share_a_protected_root() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = temp_dir("parent");
+        std::fs::create_dir(&parent).unwrap();
+        let root = parent.join("user");
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(private_log_dir(&root).is_err());
+        assert!(!root.exists());
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        let logs = private_log_dir(&root).unwrap();
+        std::fs::create_dir_all(logs.join("Crash Reports")).unwrap();
+        assert_eq!(private_log_dir(&root).unwrap(), logs);
+        assert_eq!(std::fs::metadata(&root).unwrap().permissions().mode() & 0o077, 0);
+        let link = logs.join("log");
+        let target = logs.join("target");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(open_log(&link, true).is_err());
+        assert!(!target.exists());
+        writeln!(open_log(&link, false).unwrap(), "settings").unwrap();
+        assert_eq!(read(&target), "settings\n");
+        std::fs::remove_dir_all(parent).unwrap();
     }
 
     #[test]
