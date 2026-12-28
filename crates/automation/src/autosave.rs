@@ -121,48 +121,64 @@ fn unique_folder(base: &Path) -> std::io::Result<PathBuf> {
     Err(std::io::Error::other("cannot reserve a unique MCP auto-save folder"))
 }
 
-/// Whether `path`, written under one of `roots`, stays under them link by link. Each link on the way under a root
-/// is read with `read_link`, which looks at the link alone, and its target must be written under a root as well
-/// before anything past it is looked up, so a link that leads out stops the walk there (CodeRabbit on #5388).
-/// A path that is not absolute, has `..`, or is not written under a root is refused as it is.
+/// Whether `path`, written under one of `roots`, stays under them as the filesystem resolves it. The path is walked a
+/// component at a time, as the system walks it: a link is replaced by its target (an absolute one starts again at
+/// `/`), and `..` goes up from the folder reached so far, not from the text. Nothing outside the roots is looked at:
+/// the walk is refused at the first step that would leave them (CodeRabbit on #5388). A path that is not absolute, has
+/// `..`, or is not written under a root is refused as it is.
 pub(crate) fn stays_inside(path: &Path, roots: &[&Path]) -> bool {
     use std::path::Component;
     let under = |p: &Path| roots.iter().any(|root| p.starts_with(root));
+    // A folder above a root, on the way down to it: roots are resolved already, so it needs no look.
+    let above = |p: &Path| roots.iter().any(|root| root.starts_with(p) && *root != p);
     if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) || !under(path) {
         return false;
     }
-    let normal = |p: &Path| -> Vec<std::ffi::OsString> {
-        let mut parts = Vec::new();
-        for c in p.components() {
-            match c {
-                Component::Normal(n) => parts.push(n.to_os_string()),
-                Component::ParentDir => {
-                    parts.pop();
-                }
-                _ => {}
-            }
-        }
-        parts
+    // The steps still to take, the next one last: a name, or `None` for `..`.
+    let steps = |p: &Path| -> Vec<Option<std::ffi::OsString>> {
+        p.components()
+            .filter_map(|c| match c {
+                Component::Normal(n) => Some(Some(n.to_os_string())),
+                Component::ParentDir => Some(None),
+                _ => None,
+            })
+            .rev()
+            .collect()
     };
-    let mut todo: Vec<std::ffi::OsString> = normal(path).into_iter().rev().collect();
+    let mut todo = steps(path);
     let mut at = PathBuf::from("/");
     let mut links = 0;
-    while let Some(name) = todo.pop() {
-        let next = at.join(&name);
-        if under(&next) && std::fs::symlink_metadata(&next).is_ok_and(|m| m.file_type().is_symlink()) {
-            links += 1;
-            let Ok(target) = std::fs::read_link(&next) else { return false };
-            let target: PathBuf = std::iter::once(std::ffi::OsString::from("/")).chain(normal(&at.join(target))).collect();
-            if links > 40 || !under(&target) {
+    while let Some(step) = todo.pop() {
+        let Some(name) = step else {
+            at.pop();
+            if !under(&at) && !above(&at) {
                 return false;
             }
-            todo.extend(normal(&target).into_iter().rev());
-            at = PathBuf::from("/");
+            continue;
+        };
+        let next = at.join(&name);
+        if above(&next) {
+            at = next;
+            continue;
+        }
+        if !under(&next) {
+            return false;
+        }
+        if std::fs::symlink_metadata(&next).is_ok_and(|m| m.file_type().is_symlink()) {
+            links += 1;
+            let Ok(target) = std::fs::read_link(&next) else { return false };
+            if links > 40 {
+                return false;
+            }
+            if target.is_absolute() {
+                at = PathBuf::from("/");
+            }
+            todo.extend(steps(&target));
             continue;
         }
         at = next;
     }
-    true
+    under(&at)
 }
 
 fn previous_sessions(base: &Path, confinement: Option<&Confinement>) -> Vec<Value> {

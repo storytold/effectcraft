@@ -1135,6 +1135,11 @@ fn a_path_through_a_link_that_leads_out_is_refused_at_the_link() {
     assert!(crate::autosave::stays_inside(&root.join("in").join("project.ecproj"), &roots), "the link stays inside");
     assert!(crate::autosave::stays_inside(&root.join("inner").join("project.ecproj"), &roots));
     assert!(!crate::autosave::stays_inside(&outside.join("project.ecproj"), &roots), "written outside");
+    // `..` in a link's target goes up from where the link before it led, not from the text.
+    std::fs::create_dir_all(outside.join("x")).unwrap();
+    std::os::unix::fs::symlink(outside.join("x"), root.join("a")).unwrap();
+    std::os::unix::fs::symlink("a/../y", root.join("dots")).unwrap();
+    assert!(!crate::autosave::stays_inside(&root.join("dots").join("project.ecproj"), &roots), "a/.. is outside");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
