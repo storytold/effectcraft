@@ -350,6 +350,8 @@ fn fp2_cineon(v: f32) -> f32 {
             return fp2_lin_to_log(fp2_log_to_lin(v, c, r, false), P.f[2], vec2<f32>(0.0, 1.0), false);
         }
     }
+    // FXC wants a return on every path it can see (X3507); the switch above returns in all.
+    return v;
 }
 
 @compute @workgroup_size(16, 16)

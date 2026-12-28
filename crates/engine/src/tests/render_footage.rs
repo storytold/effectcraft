@@ -705,3 +705,136 @@ fn a_cold_audio_read_checks_the_saved_picture_clock_behind_a_proxy() {
     f.s.execute("renderQueue.setOutputModule", json!({"item": queued, "audio":"off"})).unwrap();
     f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap();
 }
+
+#[test]
+fn strict_preflight_keeps_each_job_even_when_picture_sound_and_queue_ids_repeat() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Default)]
+    struct Refusing(AtomicUsize);
+    impl effectcraft_render::FootageSource for Refusing {
+        fn frame(&self, _: ItemId, _: &Footage, _: effectcraft_time::Tick) -> Option<Arc<effectcraft_render::Image>> {
+            None
+        }
+        fn render_problem(&self, _: &Footage, _: RenderRead) -> Option<String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Some("decode refused".into())
+        }
+    }
+    let mut f = Fixture::new("repeat-reads");
+    let pool = Arc::new(Refusing::default());
+    f.s.footage = pool.clone();
+    let clip = f.footage("both.mov");
+    let ItemKind::Footage(source) = &mut Arc::make_mut(&mut f.s.project).item_mut(clip).unwrap().kind else { panic!("expected a footage item") };
+    source.has_audio = true;
+    queue(&mut f, "Both", clip, "both.mp4");
+    let job = f.s.outputs_of(&f.s.project.render_queue[0], None).unwrap();
+    let refused = f.s.unreadable_footage(&[job.clone(), job], &[]);
+    assert_eq!(refused.len(), 2);
+    assert_eq!(refused[0].reason, refused[1].reason);
+    assert_eq!(refused[0].reason.matches("decode refused").count(), 1);
+    assert_eq!(pool.0.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn preflight_checks_actual_segments_and_missing_sources_without_dispatching() {
+    let mut f = Fixture::new("dry-run");
+    let clip = f.footage("missing.mov");
+    queue(&mut f, "Main", clip, "main.mp4");
+    f.s.execute("render.addOutputModule", json!({"format":"png","output":f.text("extra.png")})).unwrap();
+    f.s.prefs.export.segment_sequences = true;
+    f.s.prefs.export.segment_sequence_files = 2;
+    std::fs::remove_file(f.path("missing.mov")).unwrap();
+    let before = f.s.project.render_queue.clone();
+    let strict = f.s.execute("renderQueue.preflight", json!({})).unwrap();
+    assert_eq!(strict["ready"], false);
+    assert!(strict["problems"][0]["status"]["Failed"].as_str().unwrap().contains("missing.mov"));
+    // `null` is unset, as it is for `renderQueue.render` over MCP: the strict check.
+    let unset = f.s.execute("renderQueue.preflight", json!({"allowMissing":null})).unwrap();
+    assert_eq!(unset, strict);
+    let allowed = f.s.execute("renderQueue.preflight", json!({"allowMissing":true})).unwrap();
+    assert_eq!(allowed["ready"], true);
+    let last = allowed["outputs"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["module"], 2);
+    assert_eq!(last["segment"], 3);
+    assert_eq!(last["frames"], 1);
+    assert_eq!(f.s.project.render_queue, before);
+    assert!(!f.path("main.mp4").exists());
+    f.s.execute("render.addOutputModule", json!({"format":"h264","output":f.text("main.mp4")})).unwrap();
+    for cmd in ["renderQueue.preflight", "renderQueue.render"] {
+        assert!(f.s.execute(cmd, json!({"allowMissing":true})).is_err());
+    }
+    assert!(!f.path("main.mp4").exists());
+}
+
+#[test]
+fn preflight_sequence_ranges_match_dispatch_and_every_refusal_is_reported() {
+    let mut f = Fixture::new("planned-ranges");
+    let clip = f.footage("source.mov");
+    queue(&mut f, "Unresolved", clip, "unused.mp4");
+    queue(&mut f, "Sequence", clip, "frames_[####].png");
+    Arc::make_mut(&mut f.s.project).render_queue[0].output.output.clear();
+    f.s.prefs.export.segment_sequences = true;
+    f.s.prefs.export.segment_sequence_files = 2;
+    let plan = f.s.execute("renderQueue.preflight", json!({})).unwrap();
+    assert_eq!(plan["ready"], false);
+    assert_eq!(plan["problems"][0]["status"], "NeedsOutput");
+    let result = f.s.execute("renderQueue.render", json!({"allowMissing":false})).unwrap();
+    assert_eq!(result["items"][0]["status"], plan["problems"][0]["status"]);
+    let outputs = result["items"][1]["last_outputs"].as_array().unwrap();
+    assert!(outputs.len() > 1);
+    assert_eq!(outputs.len(), plan["outputs"].as_array().unwrap().len());
+    for (i, output) in outputs.iter().enumerate() {
+        let planned = &plan["outputs"][i];
+        assert_eq!(planned["firstFrame"], output["first_frame"]);
+        assert_eq!(planned["frames"], output["frames_total"]);
+        assert_eq!(planned["path"], output["path"]);
+        assert_eq!(planned["segment"], output["segment"]);
+        assert_eq!(output["state"], "Done");
+    }
+}
+
+#[test]
+fn preflight_is_not_permission_to_render_after_a_source_disappears() {
+    let mut f = Fixture::new("preflight-recheck");
+    let clip = f.footage("source.mov");
+    queue(&mut f, "Main", clip, "main.mp4");
+    assert!(f.s.execute("renderQueue.preflight", json!({"allowMissing":"false"})).is_err());
+    assert_eq!(f.s.execute("renderQueue.preflight", json!({})).unwrap()["ready"], true);
+    std::fs::remove_file(f.path("source.mov")).unwrap();
+    assert!(f.s.execute("renderQueue.render", json!({"allowMissing":false})).is_err());
+    assert!(failed_reason(&f, 0).contains("source.mov"));
+    assert!(!f.path("main.mp4").exists());
+}
+
+#[test]
+fn preflight_never_plans_a_stale_queue_or_applies_pending_edits() {
+    use crate::render_queue::{ItemUpdate, JobShared, RenderJob, lock};
+
+    let mut f = Fixture::new("preflight-pending");
+    let clip = f.footage("source.mov");
+    queue(&mut f, "Main", clip, "main.mp4");
+    let id = f.s.project.render_queue[0].id;
+    let shared = Arc::new(JobShared::default());
+    lock(&shared.updates).push(ItemUpdate::Finished { id, status: RenderStatus::Done, seconds: 1.0, output: None, timing: None });
+    lock(&shared.state).finished = true;
+    f.s.render_job = Some(RenderJob::detached(shared));
+    assert!(f.s.execute("renderQueue.preflight", json!({})).is_err());
+    assert!(f.s.project.render_queue[0].is_queued());
+    f.s.execute("renderQueue.progress", json!({})).unwrap();
+    assert_eq!(f.s.project.render_queue[0].status, RenderStatus::Done);
+    let plan = f.s.execute("renderQueue.preflight", json!({})).unwrap();
+    assert_eq!(plan["ready"], false);
+    assert_eq!(plan["outputs"], json!([]));
+}
+
+#[test]
+fn a_queue_without_a_runnable_destination_reports_the_actual_problem() {
+    let mut f = Fixture::new("no-output");
+    let clip = f.footage("source.mov");
+    queue(&mut f, "Main", clip, "unused.mp4");
+    Arc::make_mut(&mut f.s.project).render_queue[0].output.output.clear();
+    let plan = f.s.execute("renderQueue.preflight", json!({})).unwrap();
+    let error = f.s.execute("renderQueue.render", json!({})).unwrap_err().to_string();
+    assert!(error.contains(plan["problems"][0]["statusLabel"].as_str().unwrap()), "{error}");
+    assert_eq!(f.s.project.render_queue[0].status, RenderStatus::NeedsOutput);
+}

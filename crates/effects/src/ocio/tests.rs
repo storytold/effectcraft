@@ -353,6 +353,28 @@ impl EffectHost for RefHost {
 }
 
 #[test]
+fn color_stabilizer_curves_keep_first_tie_ignore_near_endpoints_and_extrapolate() {
+    let mut img = Image::new(4, 1);
+    img.data.copy_from_slice(&[[0.75, 0.00005, 0.75, 1.0], [0.25, 0.5, 0.5, 1.0], [0.25, 0.99995, 0.25, 1.0], [-0.5, 1.5, 1.5, 1.0]]);
+    let mut reference = Image::new(3, 1);
+    reference.data.copy_from_slice(&[[0.5, 0.8, 0.875, 1.0], [0.125, 0.25, 0.5, 1.0], [0.75, 0.75, 0.125, 1.0]]);
+    let host = RefHost(reference);
+    let env = EffectEnv { host: Some(&host), ..Default::default() };
+    let vals = [
+        ("stabilize", Value::Enum(2)),
+        ("sampleSize", num(1.0)),
+        ("blackPoint", Value::Vec2([0.0, 0.0])),
+        ("midPoint", Value::Vec2([1.0, 0.0])),
+        ("whitePoint", Value::Vec2([2.0, 0.0])),
+    ];
+    let out = run_fx("ec.color.colorstabilizer", &vals, img.clone(), 0.0, env);
+    assert_eq!(out.img.data[1], [0.125, 0.25, 0.5, 1.0]);
+    assert_eq!(out.img.data[3], [-0.25, 1.75, 1.25, 1.0]);
+    let none = run_fx("ec.color.colorstabilizer", &vals, img.clone(), 0.0, EffectEnv::default());
+    assert_eq!(none.img.data, img.data);
+}
+
+#[test]
 fn color_stabilizer_matches_the_reference_frame() {
     let mk = |k: f32, o: f32| {
         let mut img = Image::new(40, 40);
