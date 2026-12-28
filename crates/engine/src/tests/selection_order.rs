@@ -205,3 +205,36 @@ fn undoing_a_moved_paste_removes_the_layers() {
     s.execute_checked("edit.undo", json!({})).unwrap();
     assert_eq!(s.active_comp().unwrap().layers.len(), before);
 }
+
+/// When one pasted layer overlaps the comp, none move, not even those wholly outside it.
+#[test]
+fn layers_pasted_partly_inside_the_comp_keep_their_times() {
+    let (mut s, copied) = copy_from_long_comp(&[(2.0, 5.0), (30.0, 40.0)]);
+    let (pasted, _) = paste_into_short_comp(&mut s, 7.0);
+    assert_eq!(pasted, copied);
+}
+
+/// Keyframes travel with a moved, pasted layer: each stays as far after the layer's In point.
+#[test]
+fn moved_pasted_layers_keep_their_keyframes_on_the_layer() {
+    let mut s = Session::default();
+    s.execute_checked("comp.new", json!({"width": 64, "height": 64, "frameRate": 30, "duration": 60})).unwrap();
+    let id = s.execute_checked("layer.newSolid", json!({"color": "#fff"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute_checked("layer.timing", json!({"layers": [id], "in": 30.0, "out": 60.0})).unwrap();
+    s.execute_checked("prop.addKey", json!({"layer": id, "path": "transform/rotation", "time": 35.0, "value": 90})).unwrap();
+    let key_after_in = |l: &effectcraft_project::Layer| {
+        let key = l.props.prop("transform/rotation").unwrap().keys[0].time;
+        (l.comp_time(key) - l.in_point).seconds()
+    };
+    let copied = key_after_in(s.active_comp().unwrap().layer(effectcraft_project::LayerId(id)).unwrap());
+    s.execute_checked("keys.select", json!({"keys": []})).unwrap();
+    s.execute_checked("layer.select", json!({"layers": [id]})).unwrap();
+    s.execute_checked("edit.copy", json!({})).unwrap();
+    s.execute_checked("comp.new", json!({"width": 64, "height": 64, "frameRate": 30, "duration": 10})).unwrap();
+    s.execute_checked("time.set", json!({"time": 2.0})).unwrap();
+    let pasted = s.execute_checked("edit.paste", json!({})).unwrap()[0].as_u64().unwrap();
+    let c = s.active_comp().unwrap();
+    let l = c.layer(effectcraft_project::LayerId(pasted)).unwrap();
+    assert!(l.in_point < c.duration, "the pasted layer did not move into the comp");
+    assert!((key_after_in(l) - copied).abs() < FRAME, "keyframe moved on the layer: {copied} s -> {} s after In", key_after_in(l));
+}
