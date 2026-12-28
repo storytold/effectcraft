@@ -47,14 +47,17 @@ fn plugins_load(s: &mut Session, p: &Value) -> Result<Value> {
                 if !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("wasm")) {
                     continue;
                 }
-                let path = path.to_string_lossy().to_string();
+                let Some(path) = path.to_str() else {
+                    errors.push(json!({"path": path.to_string_lossy(), "error": "the file name is not UTF-8"}));
+                    continue;
+                };
                 // The folder was the one named: a link in it may lead anywhere, so it is left
                 // unread (name the file itself with `path` to load it).
-                if e.file_type().is_ok_and(|t| t.is_symlink()) {
+                if !e.file_type().is_ok_and(|t| t.is_file()) {
                     errors.push(json!({"path": path, "error": "a link in the folder is not followed; give its path to load it"}));
                     continue;
                 }
-                v.push(path);
+                v.push(path.to_owned());
             }
             v.sort();
             v

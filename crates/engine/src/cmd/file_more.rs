@@ -431,14 +431,16 @@ fn find_missing(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn collect_files(s: &mut Session, p: &Value) -> Result<Value> {
-    let folder = str_p(p, "folder").ok_or_else(|| bad("file.collectFiles", "missing `folder`"))?.trim_end_matches('/').to_string();
+    let folder = str_p(p, "folder").filter(|s| !s.is_empty()).ok_or_else(|| bad("file.collectFiles", "missing `folder`"))?;
+    let root = std::path::Path::new(folder);
+    let footage = root.join("(Footage)");
     let stem = s
         .path
         .as_deref()
         .and_then(|p| std::path::Path::new(p).file_stem())
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "Untitled Project".into());
-    let out = format!("{folder}/{stem}.ecproj");
+    let out = root.join(format!("{stem}.ecproj")).to_string_lossy().into_owned();
     // Where every copy goes, before anything is made: a copy never lands on a file the project
     // reads (other footage, a proxy, the project file itself), and then nothing is written.
     let protected = s.protected_files();
@@ -467,7 +469,7 @@ fn collect_files(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                 }
             }
-            let dst = format!("{folder}/(Footage)/{name}");
+            let dst = footage.join(&name).to_string_lossy().into_owned();
             // A file that is already where its copy goes stays (it is not copied onto itself).
             if !crate::output_guard::same_file(std::path::Path::new(src), std::path::Path::new(&dst))
                 && let Some(source) = protected.find(std::path::Path::new(&dst))
@@ -483,7 +485,7 @@ fn collect_files(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Collect Files makes its folder (and the footage folder inside it).
     #[cfg(not(target_arch = "wasm32"))]
-    crate::output_guard::make_plain_dirs(std::path::Path::new(&folder), &["(Footage)"])
+    crate::output_guard::make_plain_dirs(root, &["(Footage)"])
         .map_err(|e| EngineError::Other(format!("cannot create {folder}: {e}")))?;
     let mut proj = (*s.project).clone();
     let mut copied = 0;
