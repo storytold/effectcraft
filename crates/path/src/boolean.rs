@@ -172,32 +172,82 @@ impl Tidy {
     }
 }
 
-/// The most segment pairs [`crossings_bounded`] looks at before it calls the input too tangled
-/// (sixty-four million: about a second of scanning, where the sweep would have to
-/// keep a record for every actual crossing of such pairs).
+/// Maximum number of segment pairs whose bounds overlap on both axes.
 const MAX_SEGMENT_PAIRS: usize = 64_000_000;
 
-/// Whether the segments of `paths` overlap each other in few enough places for the sweep:
-/// segments are sorted by their left edge and each is compared with those starting before its
-/// right edge, up to [`MAX_SEGMENT_PAIRS`] comparisons. Thousands of mutually crossing segments
-/// make millions of intersection records, retained all at once, so input that fails this is
-/// refused before the sweep starts.
-fn crossings_bounded<'a>(paths: impl IntoIterator<Item = &'a BezPath>) -> bool {
-    let mut boxes: Vec<kurbo::Rect> = paths.into_iter().flat_map(|p| p.segments().map(|s| s.bounding_box())).collect();
-    boxes.sort_by(|a, b| a.x0.total_cmp(&b.x0));
-    let mut compared = 0usize;
-    for (i, a) in boxes.iter().enumerate() {
-        for b in &boxes[i + 1..] {
-            if b.x0 > a.x1 {
-                break;
+/// Counts of active endpoints at compressed y coordinates, as a Fenwick tree.
+struct Endpoints(Vec<usize>);
+
+impl Endpoints {
+    fn change(&mut self, index: usize, add: bool) {
+        let mut i = index + 1;
+        while let Some(count) = self.0.get_mut(i) {
+            if add {
+                *count += 1;
+            } else {
+                *count -= 1;
             }
-            compared += 1;
-            if compared > MAX_SEGMENT_PAIRS {
+            i += i & i.wrapping_neg();
+        }
+    }
+
+    fn before(&self, mut end: usize) -> usize {
+        let mut count = 0;
+        while end != 0 {
+            count += self.0[end];
+            end &= end - 1;
+        }
+        count
+    }
+}
+
+/// Sweep the x events and count active intervals that start at or below the new
+/// upper bound, excluding those that end strictly below its lower bound. Counting
+/// is logarithmic even for thousands of vertically separated contours.
+fn crossings_bounded<'a>(paths: impl IntoIterator<Item = &'a BezPath>) -> bool {
+    let mut events = Vec::new();
+    let mut ys = Vec::new();
+    for b in paths.into_iter().flat_map(|p| p.segments().map(|s| s.bounding_box())) {
+        if !b.is_finite() || b.x0 > b.x1 || b.y0 > b.y1 {
+            return false;
+        }
+        ys.extend([b.y0, b.y1]);
+        events.push((b.x0, true, b.y0, b.y1));
+        events.push((b.x1, false, b.y0, b.y1));
+    }
+    ys.sort_unstable_by(f64::total_cmp);
+    ys.dedup();
+    // Equal coordinates touch. Start events precede ends, even at signed zero.
+    events.sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal).then_with(|| b.1.cmp(&a.1)));
+    let mut starts = Endpoints(vec![0; ys.len() + 1]);
+    let mut ends = Endpoints(vec![0; ys.len() + 1]);
+    let mut pairs = 0usize;
+    for (_, add, bottom, top) in events {
+        let lo = ys.partition_point(|&y| y < bottom);
+        let hi = ys.partition_point(|&y| y < top);
+        if add {
+            pairs = pairs.saturating_add(starts.before(hi + 1) - ends.before(lo));
+            if pairs > MAX_SEGMENT_PAIRS {
                 return false;
             }
         }
+        starts.change(lo, add);
+        ends.change(hi, add);
     }
     true
+}
+
+#[cfg(test)]
+#[test]
+fn vertically_disjoint_contours_do_not_exhaust_the_crossing_limit() {
+    let paths: Vec<_> = (0..3100)
+        .map(|i| {
+            let y = f64::from(i) * 3.0;
+            kurbo::Rect::new(0.0, y, 10.0, y + 1.0).to_path(0.1)
+        })
+        .collect();
+    assert!(crossings_bounded(&paths));
+    assert!(!crossings_bounded(std::iter::repeat_n(&paths[0], 6000)));
 }
 
 /// An arrangement (planar subdivision) of N filled paths.
