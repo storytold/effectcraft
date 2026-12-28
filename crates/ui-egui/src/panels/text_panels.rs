@@ -575,10 +575,8 @@ fn opentype_popup(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui::Id, pos
                     let key = format!("ss{n:02}");
                     let on = o.stylistic_set(n);
                     let avail = has(&key);
-                    let r = ui.add_sized(
-                        vec2(38.0, 20.0),
-                        crate::controls::Action::choice(on, format!("{n}")).ink(if avail || on { t.text } else { t.text_faint }),
-                    );
+                    let r = ui
+                        .add_sized(vec2(38.0, 20.0), crate::controls::Action::choice(on, format!("{n}")).ink(if avail || on { t.text } else { t.text_faint }));
                     rects.push((format!("character.opentype.{key}"), r.rect, format!("Stylistic Set {n}")));
                     if r.clicked() {
                         actions.push(json!({key: !on}));

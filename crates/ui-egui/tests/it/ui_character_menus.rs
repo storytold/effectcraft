@@ -172,7 +172,15 @@ fn the_font_menu_marks_its_row_with_a_plate_and_nothing_over_the_name() {
     // The row's name, and nothing else, in the name's part of the row (the preview sits at its right end).
     let name = Rect::from_min_max(mine.min, pos2(mine.min.x + 60.0, mine.max.y));
     let painted = texts(&h, name);
-    assert!(painted.iter().all(|(text, _, _)| text == &current || current.starts_with(text.as_str())), "only the name is painted at the row's start: {painted:?}");
-    let marks = h.output().shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Path(_) | egui::Shape::LineSegment { .. }) && name.intersects(s.shape.visual_bounding_rect())).count();
+    assert!(
+        painted.iter().all(|(text, _, _)| text == &current || current.starts_with(text.as_str())),
+        "only the name is painted at the row's start: {painted:?}"
+    );
+    let marks = h
+        .output()
+        .shapes
+        .iter()
+        .filter(|s| matches!(&s.shape, egui::Shape::Path(_) | egui::Shape::LineSegment { .. }) && name.intersects(s.shape.visual_bounding_rect()))
+        .count();
     assert_eq!(marks, 0, "no mark is painted over the {current} name");
 }
