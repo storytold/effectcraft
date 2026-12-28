@@ -125,8 +125,17 @@ fn opentype_rows_the_font_lacks_read_faint_and_line_up() {
         starts.push(*x);
     }
     assert!(faint > 0, "the fixture font lacks some of the features (else this test proves nothing): {feats:?}");
+    // The Figures rows: egui's selectable labels in the text ink, selected or not, in the same column.
+    for key in ["default", "tabularLining", "proportionalOldstyle", "proportionalLining", "tabularOldstyle"] {
+        let row = rect(&h, &format!("character.opentype.figures.{key}"));
+        let painted = texts(&h, row);
+        let [(text, ink, x)] = painted.as_slice() else { panic!("figures {key}: one label painted in its row, got {painted:?}") };
+        assert_eq!(*ink, tokens.text, "figures {key}: \"{text}\" is inked {ink:?} (text {:?})", tokens.text);
+        assert!((x - (row.min.x + pad)).abs() <= 1.0, "figures {key}: \"{text}\" starts at {x}, {pad} in from its row at {}", row.min.x);
+        starts.push(*x);
+    }
     let (low, high) = starts.iter().fold((f32::MAX, f32::MIN), |(l, u), x| (l.min(*x), u.max(*x)));
-    assert!(high - low <= 0.5, "the feature labels start in one column: {starts:?}");
+    assert!(high - low <= 0.5, "the feature and figure labels start in one column: {starts:?}");
     // Stylistic sets: a set the font lacks reads faint unless it is on.
     let mut lacking = 0;
     for n in 1..=20u32 {

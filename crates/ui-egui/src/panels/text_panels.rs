@@ -561,7 +561,8 @@ fn opentype_popup(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui::Id, pos
             ];
             for (key, label, st, fw) in figs {
                 let on = o.figure_style == st && o.figure_width == fw;
-                let r = ui.choice(on, label);
+                // egui's selectable label in the text ink where egui put it, as the feature rows above (`Action::ink`).
+                let r = ui.add(crate::controls::Action::choice(on, label).ink(t.text));
                 rects.push((format!("character.opentype.figures.{key}"), r.rect, label.to_string()));
                 if r.clicked() {
                     actions.push(json!({"figures": key}));
