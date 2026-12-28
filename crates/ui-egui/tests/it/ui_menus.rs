@@ -546,6 +546,67 @@ fn menu_bar_rows_start_their_labels_in_one_column() {
     assert!((plain - swatch).abs() < 1.5, "Edit ▸ Label: Select Label Group starts at {plain}, the swatches at {swatch}");
 }
 
+/// The fills painted behind the band `row` (rects at least half as wide as the row whose centre is in it).
+fn row_fills(h: &Harness<'_, EffectcraftApp>, row: Rect) -> Vec<egui::Color32> {
+    fn walk(shape: &egui::Shape, row: Rect, out: &mut Vec<egui::Color32>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, row, out)),
+            egui::Shape::Rect(r) if r.rect.width() > row.width() / 2.0 && row.contains(r.rect.center()) => out.push(r.fill),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for s in &h.output().shapes {
+        walk(&s.shape, row, &mut out);
+    }
+    out
+}
+
+/// The keyboard's row in a menu-bar menu takes egui's focused fill (`widgets.active`), as the bar's focused egui button
+/// did; a row only the pointer is on takes the hover fill. While the keyboard browses, the pointer moving onto a row
+/// takes the focus there (`menu_keys::Nav::entry`), so that row takes the focused fill and the one it left none; the
+/// next key moves the focus on, and the pointer's row goes back to the hover fill.
+#[test]
+fn the_keyboard_row_of_a_bar_menu_takes_the_focused_fill() {
+    let mut h = harness();
+    let widgets = h.ctx.global_style().visuals.widgets.clone();
+    let (active, hovered) = (widgets.active.bg_fill, widgets.hovered.bg_fill);
+    let view = rect(&h, "menu.View");
+    click_at(&mut h, view.center());
+    move_to(&mut h, pos2(1390.0, 880.0));
+    key(&mut h, Key::ArrowDown);
+    key(&mut h, Key::ArrowDown);
+    assert!(focused(&h).contains("Split with New Locked Viewer"), "Down twice reached the second row: {:?}", focused(&h));
+    let (split, _) = menu_row(&h, "Split with New Locked Viewer");
+    let (first, _) = menu_row(&h, "New Viewer");
+    let fills = row_fills(&h, split);
+    assert!(fills.contains(&active), "the keyboard's row is filled {fills:?}, egui's focused fill is {active:?}");
+    assert!(!fills.contains(&hovered), "and not in the hover fill: {fills:?}");
+    move_to(&mut h, first.center());
+    move_to(&mut h, first.center() + vec2(2.0, 1.0));
+    assert!(focused(&h).contains("New Viewer") && !focused(&h).contains("Split"), "the pointer took the focus: {:?}", focused(&h));
+    assert!(row_fills(&h, first).contains(&active), "the pointer's row took the focused fill: {:?}", row_fills(&h, first));
+    assert!(!row_fills(&h, split).iter().any(|c| [active, hovered].contains(c)), "the row it left has none: {:?}", row_fills(&h, split));
+    key(&mut h, Key::ArrowDown);
+    assert!(focused(&h).contains("Split with New Locked Viewer"), "Down moved the focus on: {:?}", focused(&h));
+    assert!(row_fills(&h, split).contains(&active), "the keyboard's row: {:?}", row_fills(&h, split));
+    let fills = row_fills(&h, first);
+    assert!(fills.contains(&hovered) && !fills.contains(&active), "the pointer's row is back to the hover fill: {fills:?}");
+}
+
+/// A row only the pointer is on, in a menu the keyboard has not browsed, takes the hover fill.
+#[test]
+fn the_pointer_row_of_a_bar_menu_takes_the_hover_fill() {
+    let mut h = harness();
+    let widgets = h.ctx.global_style().visuals.widgets.clone();
+    let view = rect(&h, "menu.View");
+    click_at(&mut h, view.center());
+    let (first, _) = menu_row(&h, "New Viewer");
+    move_to(&mut h, first.center());
+    let fills = row_fills(&h, first);
+    assert!(fills.contains(&widgets.hovered.bg_fill) && !fills.contains(&widgets.active.bg_fill), "the pointer's row: {fills:?}");
+}
+
 pub(crate) fn painted(shape: &egui::Shape, title: &str, target: Rect) -> bool {
     match shape {
         egui::Shape::Vec(shapes) => shapes.iter().any(|s| painted(s, title, target)),

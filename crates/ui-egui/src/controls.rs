@@ -335,7 +335,10 @@ impl Action {
         // mnemonics), so activation need not come from a Craft menu level.
         let focused = ui.memory(|m| m.has_focus(id));
         if ui.is_enabled() && (focused || ui.rect_contains_pointer(rect)) {
-            ui.painter().rect_filled(rect, ui.visuals().widgets.hovered.corner_radius, ui.visuals().widgets.hovered.bg_fill);
+            // The keyboard's row of the menu bar takes egui's focused look (`widgets.active`), as the bar's focused
+            // egui button did (`Widgets::style`); the pointer's row the hover look.
+            let look = if focused && self.gutter { &ui.visuals().widgets.active } else { &ui.visuals().widgets.hovered };
+            ui.painter().rect_filled(rect, look.corner_radius, look.bg_fill);
         }
         let keyed = focused && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
         if let Some(key) = self.key {
