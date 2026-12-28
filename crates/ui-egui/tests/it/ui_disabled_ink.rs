@@ -85,11 +85,13 @@ fn inks(h: &Harness<'_, EffectcraftApp>, text: Option<&str>, within: egui::Rect)
     fn walk(shape: &egui::Shape, text: Option<&str>, within: egui::Rect, out: &mut Vec<egui::Color32>) {
         match shape {
             egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, text, within, out)),
-            egui::Shape::Text(t) if !t.galley.text().trim().is_empty() && text.is_none_or(|x| t.galley.text().trim() == x) => {
-                if within.expand(1.0).contains_rect(t.galley.rect.translate(t.pos.to_vec2())) {
-                    let vertex = t.galley.rows.iter().flat_map(|r| r.row.visuals.mesh.vertices.iter()).map(|v| v.color).next();
-                    out.push(t.override_text_color.or(vertex.filter(|c| *c != egui::Color32::PLACEHOLDER)).unwrap_or(t.fallback_color));
-                }
+            egui::Shape::Text(t)
+                if !t.galley.text().trim().is_empty()
+                    && text.is_none_or(|x| t.galley.text().trim() == x)
+                    && within.expand(1.0).contains_rect(t.galley.rect.translate(t.pos.to_vec2())) =>
+            {
+                let vertex = t.galley.rows.iter().flat_map(|r| r.row.visuals.mesh.vertices.iter()).map(|v| v.color).next();
+                out.push(t.override_text_color.or(vertex.filter(|c| *c != egui::Color32::PLACEHOLDER)).unwrap_or(t.fallback_color));
             }
             _ => {}
         }
@@ -106,10 +108,10 @@ fn fill_under(h: &Harness<'_, EffectcraftApp>, within: egui::Rect) -> egui::Colo
     fn walk(shape: &egui::Shape, within: egui::Rect, out: &mut Option<egui::Color32>) {
         match shape {
             egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, within, out)),
-            egui::Shape::Rect(r) if r.fill.a() > 0 && r.rect.contains(within.center()) && r.rect.height() >= within.height() / 2.0 => {
-                if r.rect.height() <= within.height() * 3.0 {
-                    *out = Some(r.fill);
-                }
+            egui::Shape::Rect(r)
+                if r.fill.a() > 0 && r.rect.contains(within.center()) && (within.height() / 2.0..=within.height() * 3.0).contains(&r.rect.height()) =>
+            {
+                *out = Some(r.fill);
             }
             _ => {}
         }
