@@ -65,6 +65,13 @@ impl EditorUi for Ui {
     }
 
     fn choice(&mut self, selected: bool, text: impl Into<WidgetText>) -> Response {
+        if PickerList::open() {
+            // An entry of a Picker's list, as egui's selectable value in a ComboBox: the current entry on the selection
+            // plate, every label in one column in the text ink (the theme's override_text_color, baked into egui's galley).
+            let ink = self.visuals().override_text_color.unwrap_or_else(|| self.visuals().text_color());
+            let response = self.add(Action::choice(selected, text).plate().ink(ink));
+            return picker_entry_keys(self, response);
+        }
         self.add(Action::choice(selected, text))
     }
 
@@ -577,6 +584,52 @@ fn hold_plate(ui: &Ui, face: egui::layers::ShapeIdx, rect: egui::Rect) {
     });
 }
 
+thread_local! {
+    static PICKER_LISTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The keyboard on a focused entry of a Picker's list, as on egui's selectable values there and on the menu rows the
+/// list had (`Action::menu_row`): the arrows move the focus one entry, Enter and Space pick it. The toggle face takes
+/// neither (batch 45 keyboard probe, nm-logs/b45-keys.log: on the plate face the focus stayed put and Enter did nothing).
+fn picker_entry_keys(ui: &mut Ui, mut response: Response) -> Response {
+    if !ui.memory(|m| m.has_focus(response.id)) {
+        return response;
+    }
+    for (_, event) in craft_ui::runtime::keys::pass_events(ui.ctx()) {
+        if let egui::Event::Key { key, pressed: true, .. } = event {
+            match key {
+                egui::Key::ArrowDown => ui.memory_mut(|m| m.move_focus(egui::FocusDirection::Down)),
+                egui::Key::ArrowUp => ui.memory_mut(|m| m.move_focus(egui::FocusDirection::Up)),
+                _ => {}
+            }
+        }
+    }
+    let keyed = ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
+    if keyed && response.enabled() && !response.clicked() {
+        response.flags.insert(egui::response::Flags::FAKE_PRIMARY_CLICKED);
+    }
+    response
+}
+
+/// While a Picker's list contents run: `EditorUi::choice` rows there take the plate face, not a menu row's check mark.
+struct PickerList;
+
+impl PickerList {
+    fn enter() -> Self {
+        PICKER_LISTS.with(|n| n.set(n.get() + 1));
+        PickerList
+    }
+    fn open() -> bool {
+        PICKER_LISTS.with(|n| n.get() > 0)
+    }
+}
+
+impl Drop for PickerList {
+    fn drop(&mut self) {
+        PICKER_LISTS.with(|n| n.set(n.get().saturating_sub(1)));
+    }
+}
+
 /// Inspector pickers can contain commands, live previews and filter fields as
 /// well as choices. Keep the popup in the same stack as EffectCraft's menus so
 /// that opening one dismisses the other and focus loss closes both.
@@ -641,6 +694,8 @@ impl Picker {
                     .max_height(height)
                     .show(ui, |ui| {
                         ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
+                        // Its choice rows show the current entry on the plate, as egui's ComboBox list did (R44).
+                        let _list = PickerList::enter();
                         contents(ui)
                     })
                     .inner
