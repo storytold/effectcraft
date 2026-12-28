@@ -2574,6 +2574,19 @@ fn contact_sheet_cells_default_to_320_pixels() {
     assert_eq!(frame.dimensions(), (960, 540), "{tool}: a single frame keeps its default");
 }
 
+#[test]
+fn jpeg_xl_path_keeps_the_inline_frame() {
+    let mut s = server();
+    fading_comp(&mut s);
+    let path = std::env::temp_dir().join(format!("effectcraft-mcp-{}.jxl", std::process::id()));
+    let (reply, err) = call(&mut s, "render_frame", json!({"time": 1, "max_side": 16, "path": path, "transparent": true}));
+    assert!(!err, "{reply:?}");
+    let (img, _) = image_reply(&reply);
+    assert_eq!(img.dimensions(), (16, 16));
+    assert!(std::fs::read(&path).unwrap().starts_with(&[0xff, 0x0a]));
+    std::fs::remove_file(path).unwrap();
+}
+
 /// Without `times` the reply is the single frame it always was.
 #[test]
 fn without_times_render_tools_return_a_single_frame() {

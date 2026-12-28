@@ -36,9 +36,17 @@ trips and renders, checked by tests, not against After Effects), **partial** (na
 
 ## Footage: stills
 
+Choose **Composition ▸ Save Frame As ▸ JPEG XL** for a lossless still. The file has the
+same 8-bit RGBA samples as PNG. Both dimensions must be at least two pixels after scaling.
+For immediate `comp.saveFrameAs` saves, `format` (`png` or `jxl`) overrides the extension.
+Otherwise a `.jxl` suffix selects JPEG XL and PNG remains the default. The command keeps
+alpha by default. For `render-frame --out`, use `--transparent` to keep alpha. JPEG XL
+is export only and is unavailable for render queue sequences.
+
 | Format | After Effects | Read | Write | Fidelity / notes |
 |---|---|---|---|---|
-| PNG | R/W | yes | yes (sequence) | good |
+| PNG | R/W | yes | yes (sequence and single frame) | good |
+| JPEG XL `.jxl` | — | no | Save Frame As ▸ JPEG XL | lossless RGBA8, single frames only, minimum 2 × 2 pixels |
 | JPEG | R/W | yes | yes (sequence) | good |
 | TIFF | R/W | yes | yes (sequence) | good |
 | OpenEXR (multi-layer, Cryptomatte) | R/W | yes | yes (scan-line sequence, half or 32-bit float, every compression but HTJ2K) | good; written files carry a `chromaticities` attribute for the output space's primaries and white; single-part files tagged with the ACES primaries (AP0, AP1) import as ACES2065-1 / ACEScg ([footage.md](footage.md#multi-layer-openexr)), multi-part files aren't detected yet; HTJ2K compression fails (#482); a multi-layer frame decodes once for its picture and EXtractoR / Cryptomatte from the first frame on, except Media Replacement items, which are learned at their first frame, and files whose picture the `image` crate still decodes (#474); footage alone keeps only its picture's channels, though a single-part file still decompresses every channel's pixels; decoded channels are held as f32 |

@@ -479,6 +479,9 @@ fn save_dialogs_offer_the_file_extension() {
             "project Untitled Project.ecproj",
         ]
     );
+    asked.borrow_mut().clear();
+    invoke(&mut app, &ctx, "comp.saveFrameAs", json!({"format":"jxl"})).unwrap();
+    assert_eq!(*asked.borrow(), ["file Frame.jxl [jxl]"]);
     // Without the other dialog, the project one names any file.
     app.hooks.pick_save_file = None;
     asked.borrow_mut().clear();

@@ -1771,7 +1771,7 @@ CompItem.prototype.constructor = CompItem;
     var f = __str(file);
     if (!f) throw __err("saveFrameToPng: missing file");
     __file("checkWrite", f);
-    __call("comp.saveFrameAs", { comp: this.__id, path: f, time: __num(time, "time") });
+    __call("comp.saveFrameAs", { comp: this.__id, path: f, format: "png", time: __num(time, "time") });
   };
   P.openInEssentialGraphics = function () { __call("comp.openInEssentialGraphics", { comp: this.__id }); };
   P.exportAsMotionGraphicsTemplate = function (overwrite, path) {

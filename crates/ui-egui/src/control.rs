@@ -898,17 +898,18 @@ fn render_frame(app: &EffectcraftApp, p: &Value) -> Outcome {
     let mut out = json!({"comp": cid.0, "time": t.seconds(), "width": w, "height": h});
     // (the web has no file system: inline unless a path is given)
     let inline = p.get("base64").and_then(Value::as_bool).unwrap_or(cfg!(target_arch = "wasm32") && p.get("path").is_none());
-    // Inline, the PNG is compressed to fit in a reply; written and inline, the file holds the
-    // same compressed bytes the reply carries.
-    let png = match if inline { compressed_png(&rgba, w, h) } else { encode_png(&rgba, w, h) } {
-        Ok(p) => p,
-        Err(e) => return err(e),
-    };
+    // Inline replies always carry PNG, even when the file is JPEG XL.
+    let mut png = None;
     if inline {
-        out["png"] = match inline_base64(&png, FRAME_TOO_LARGE) {
+        let bytes = match compressed_png(&rgba, w, h) {
+            Ok(bytes) => bytes,
+            Err(e) => return err(e),
+        };
+        out["png"] = match inline_base64(&bytes, FRAME_TOO_LARGE) {
             Ok(png) => json!(png),
             Err(e) => return err(e),
         };
+        png = Some(bytes);
     }
     if inline && !p.get("write").and_then(Value::as_bool).unwrap_or(false) {
         return ok(out);
@@ -918,7 +919,20 @@ fn render_frame(app: &EffectcraftApp, p: &Value) -> Outcome {
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| std::env::temp_dir().join(format!("effectcraft-frame-{}.png", std::process::id())).to_string_lossy().to_string());
-    match s.write_output_guarded(&guard, &path, &png) {
+    let bytes = if effectcraft_engine::frame_file::is_jxl(&path) {
+        match effectcraft_engine::frame_file::encode_jxl(w, h, rgba) {
+            Ok(bytes) => bytes,
+            Err(e) => return err(e),
+        }
+    } else if let Some(bytes) = png {
+        bytes
+    } else {
+        match encode_png(&rgba, w, h) {
+            Ok(bytes) => bytes,
+            Err(e) => return err(e),
+        }
+    };
+    match s.write_output_guarded(&guard, &path, &bytes) {
         Ok(()) => {
             out["path"] = json!(path);
             ok(out)
