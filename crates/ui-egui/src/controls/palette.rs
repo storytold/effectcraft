@@ -31,7 +31,7 @@ pub(crate) fn environment(ctx: &egui::Context, t: Tokens) -> RootEnv {
             (C::TextOnSelected, t.text),
             (C::LineFocus, t.focus),
             (C::LineControlEdge, t.field_border),
-            (C::AccentSolid, t.accent),
+            (C::AccentIndicator, t.accent),
             (C::AccentSoft, t.row_selected),
             (C::AccentBorder, t.accent),
             (C::StateSelected, t.row_selected),
@@ -41,8 +41,10 @@ pub(crate) fn environment(ctx: &egui::Context, t: Tokens) -> RootEnv {
         .collect();
         theme
             .shape
-            .get_or_insert(craft_theme::ShapeSeed { radius: None, radius_offset: None, button_radius: None, edge: None, knob: None, wells: None })
-            .button_radius = Some(t.radius_sm);
+            .get_or_insert(craft_theme::ShapeSeed { radius: None, radius_offset: None, edge: None, knob: None, wells: None })
+            .radius
+            .get_or_insert_default()
+            .button = Some(t.radius_sm);
         theme.id = id;
         theme.name = "EffectCraft".into();
         let mode = if t.kind.is_light() { &mut theme.pins.light } else { &mut theme.pins.dark };
