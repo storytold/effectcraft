@@ -705,18 +705,23 @@ pub(super) fn static_content(layer: &Layer) -> bool {
             Node::Group(g) => !g.any_animated(),
             Node::Prop(p) => !p.is_animated() && !p.has_expression(),
         })
-        && !time_dependent(layer, false)
+        && !time_dependent(layer, EffectScope::Footprint)
 }
 
 /// Time-based layer content: does any part of the source/effects read the clock directly
 /// (rather than through property values)?
-/// `effects: false` ignores the effects (a key of the source and masks only).
-fn time_dependent(layer: &Layer, effects: bool) -> bool {
-    if effects
+/// Only the effects in `scope` count: a later effect doesn't change a layer's input.
+fn time_dependent(layer: &Layer, scope: EffectScope) -> bool {
+    let limit = match scope {
+        EffectScope::Footprint => 0,
+        EffectScope::First(n) => n,
+        EffectScope::All => usize::MAX,
+    };
+    if limit > 0
         && layer.switches.effects
         && let Some(fx) = layer.effects()
     {
-        for g in fx.groups() {
+        for g in fx.groups().take(limit) {
             if let effectcraft_project::GroupKind::Effect { effect } = &g.kind
                 && g.enabled
                 && effectcraft_effects::is_time_dependent(effect)
@@ -1104,7 +1109,7 @@ fn key_any(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, fo
     if mask_motion_blur(layer, blur) {
         layer.layer_time(ctx.time).0.hash(&mut h);
     }
-    if time_dependent(layer, effects != EffectScope::Footprint) {
+    if time_dependent(layer, effects) {
         layer.layer_time(ctx.time).0.hash(&mut h);
         // Effects also see the layer's time mapping.
         layer.start_time.0.hash(&mut h);
