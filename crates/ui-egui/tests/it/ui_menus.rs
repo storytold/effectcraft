@@ -470,9 +470,15 @@ fn label_edges(shape: &egui::Shape, text: &str, row: Rect, out: &mut Vec<f32>) {
 /// The open menu's row `text` and where it paints its label: the row is found by its accessible name (the bar's rows
 /// name their check column, and a submenu row its arrow), the label by its text inside the row.
 fn menu_row(h: &Harness<'_, EffectcraftApp>, text: &str) -> (Rect, f32) {
+    menu_row_where(h, text, |_| true)
+}
+
+/// [`menu_row`] among the rows whose bounds `keep` takes: a label other panels show too (Edit ▸ Label's "None", the
+/// timeline's parent pickers) is found in its own menu.
+fn menu_row_where(h: &Harness<'_, EffectcraftApp>, text: &str, keep: impl Fn(Rect) -> bool) -> (Rect, f32) {
     let name = |l: &str| l.replace(['\u{2714}', '\u{23f5}'], "").trim().to_owned();
     let mut found = Vec::new();
-    for node in h.query_all_by(|n| n.label().is_some_and(|l| name(&l) == text)) {
+    for node in h.query_all_by(|n| n.label().is_some_and(|l| name(&l) == text)).filter(|n| keep(n.rect())) {
         let mut edges = Vec::new();
         for s in &h.output().shapes {
             label_edges(&s.shape, text, node.rect(), &mut edges);
@@ -487,8 +493,8 @@ fn label_x(h: &Harness<'_, EffectcraftApp>, text: &str) -> f32 {
     menu_row(h, text).1
 }
 
-/// The left edge of the swatch the open menu paints in its row `text` (a 12 pt square).
-fn swatch_x(h: &Harness<'_, EffectcraftApp>, text: &str) -> f32 {
+/// The left edge of the swatch the open menu paints in its row `row` (a 12 pt square).
+fn swatch_x(h: &Harness<'_, EffectcraftApp>, row: Rect) -> f32 {
     fn squares(shape: &egui::Shape, row: Rect, out: &mut Vec<f32>) {
         match shape {
             egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| squares(s, row, out)),
@@ -498,12 +504,11 @@ fn swatch_x(h: &Harness<'_, EffectcraftApp>, text: &str) -> f32 {
             _ => {}
         }
     }
-    let (row, _) = menu_row(h, text);
     let mut xs = Vec::new();
     for s in &h.output().shapes {
         squares(&s.shape, row, &mut xs);
     }
-    xs.into_iter().reduce(f32::min).unwrap_or_else(|| panic!("no swatch in the {text} row"))
+    xs.into_iter().reduce(f32::min).unwrap_or_else(|| panic!("no swatch in the row {row:?}"))
 }
 
 /// Every row of a menu-bar menu starts its label in the one check column the egui bar gave every row
@@ -538,12 +543,105 @@ fn menu_bar_rows_start_their_labels_in_one_column() {
     assert!((label_x(&h, "Label") - submenu).abs() < 0.5, "Edit's submenu rows share one column");
     let command = label_x(&h, "Keyboard Shortcuts");
     assert!((command - submenu).abs() < 0.5, "Edit: Keyboard Shortcuts starts at {command}, the submenu rows at {submenu}");
-    // Edit ▸ Label: its command row starts its label where the swatch rows start their swatches.
+    // Edit ▸ Label keeps the column too: its command rows start their labels in it, and its swatch rows their swatches,
+    // as the egui rows put the 14 pt column before the swatch's 12 pt atom; a swatch row's label follows that atom
+    // and egui's gap between atoms. The swatch rows had no column (12 pt to the left), and the command rows followed them.
+    let (history, _) = menu_row(&h, "History");
+    let column = submenu - history.min.x;
     let (label, _) = menu_row(&h, "Label");
     move_to(&mut h, label.center());
     h.run_steps(5);
-    let (swatch, plain) = (swatch_x(&h, "Brown"), label_x(&h, "Select Label Group"));
-    assert!((plain - swatch).abs() < 1.5, "Edit ▸ Label: Select Label Group starts at {plain}, the swatches at {swatch}");
+    let (plain_row, plain) = menu_row(&h, "Select Label Group");
+    assert!((plain - plain_row.min.x - column).abs() < 0.5, "Edit ▸ Label: Select Label Group starts {} in, the column {column}", plain - plain_row.min.x);
+    let atom_gap = h.ctx.global_style().spacing.icon_spacing;
+    let (colors, _) = menu_row(&h, "Edit Label Colors...");
+    for row in ["None", "Red", "Brown", "Dark Green"] {
+        // "None" is also the text of the timeline's parent pickers: the row is looked up between this menu's first and
+        // last rows.
+        let (bounds, text) = menu_row_where(&h, row, |r| r.min.y >= plain_row.max.y && r.max.y <= colors.min.y);
+        assert_eq!(bounds.x_range(), plain_row.x_range(), "Edit ▸ Label: {row}'s bounds, the command row's");
+        // The swatch is painted 11 pt wide, centred in the 12 pt atom.
+        let swatch = swatch_x(&h, bounds) - bounds.min.x;
+        assert!((swatch - column).abs() <= 1.0, "Edit ▸ Label: {row}'s swatch starts {swatch} in, the column {column}");
+        let label = text - bounds.min.x;
+        assert!((label - (column + 12.0 + atom_gap)).abs() < 1.0, "Edit ▸ Label: {row}'s label starts {label} in, {} after the column", label - column);
+    }
+}
+
+/// A swatch row of Edit ▸ Label is the menu's row from edge to edge, as the egui row was: a click at its left end, in
+/// the check column before the swatch, labels the layer, and the pointer there gives the row the hover fill.
+#[test]
+fn a_label_swatch_row_runs_from_its_left_edge() {
+    use effectcraft_engine::color::Label;
+    let mut h = harness();
+    let widgets = h.ctx.global_style().visuals.widgets.clone();
+    // A new solid, selected: Edit ▸ Label labels the selected layers.
+    let solid = h.state_mut().session.execute("layer.newSolid", json!({"name": "Plate", "color": "#406080"})).unwrap()["layer"].as_u64().unwrap();
+    h.state_mut().session.execute("layer.select", json!({"layers": [solid]})).unwrap();
+    h.run_steps(2);
+    let label_of = |h: &Harness<'_, EffectcraftApp>| {
+        let comp = h.state().session.active_comp().expect("the demo's comp");
+        comp.layers.iter().find(|l| l.id.0 == solid).expect("the new solid").label
+    };
+    assert_ne!(label_of(&h), Label::Brown, "a new solid starts with another label");
+    let edit = rect(&h, "menu.Edit");
+    click_at(&mut h, edit.center());
+    let (label, _) = menu_row(&h, "Label");
+    move_to(&mut h, label.center());
+    h.run_steps(5);
+    let (brown, _) = menu_row(&h, "Brown");
+    let left = pos2(brown.min.x + 3.0, brown.center().y);
+    // Into the submenu level with the Label row, then down its left edge to Brown.
+    move_to(&mut h, pos2(left.x, label.center().y));
+    for k in 1..=10 {
+        move_to(&mut h, pos2(left.x, label.center().y + (left.y - label.center().y) * k as f32 / 10.0));
+    }
+    let (still, _) = menu_row(&h, "Brown");
+    assert_eq!(still, brown, "the Label submenu stayed open where it was");
+    let fills = row_fills(&h, brown);
+    assert!(fills.contains(&widgets.hovered.bg_fill), "the pointer at the row's left end: {fills:?}");
+    click_at(&mut h, left);
+    assert_eq!(label_of(&h), Label::Brown, "a click at {left:?}, the left end of the row {brown:?}, labelled the layer");
+}
+
+/// The rect egui keeps for the keyboard's swatch row in Edit ▸ Label (what automation's `keyboardFocus` and focus
+/// scrolling read) is the menu's row, not the rect the Craft row is shown at, which starts after the check column.
+#[test]
+fn the_keyboard_row_of_edit_label_is_kept_at_its_row() {
+    let mut h = harness();
+    let edit = rect(&h, "menu.Edit");
+    click_at(&mut h, edit.center());
+    let (label, _) = menu_row(&h, "Label");
+    move_to(&mut h, label.center());
+    h.run_steps(5);
+    let (red, _) = menu_row(&h, "Red");
+    // Into the submenu at Red's right end, then Down until the keyboard is on Red.
+    move_to(&mut h, pos2(red.max.x - 4.0, label.center().y));
+    move_to(&mut h, pos2(red.max.x - 4.0, red.center().y));
+    let mut seen = Vec::new();
+    while focused(&h) != "Red" && seen.len() < 8 {
+        key(&mut h, Key::ArrowDown);
+        seen.push(focused(&h));
+    }
+    assert_eq!(focused(&h), "Red", "Down reached Red: {seen:?}");
+    // The menu's row: where the row paints the keyboard's fill (`Action::menu_row`, the allocated rect).
+    fn fills(shape: &egui::Shape, band: Rect, fill: egui::Color32, out: &mut Vec<Rect>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| fills(s, band, fill, out)),
+            egui::Shape::Rect(r) if r.fill == fill && band.contains(r.rect.center()) => out.push(r.rect),
+            _ => {}
+        }
+    }
+    let mut row = Vec::new();
+    let active = h.ctx.global_style().visuals.widgets.active.bg_fill;
+    for s in &h.output().shapes {
+        fills(&s.shape, red, active, &mut row);
+    }
+    let row = row.first().copied().expect("the keyboard's row is filled");
+    let id = h.ctx.memory(|m| m.focused()).expect("a focused row");
+    let kept = h.ctx.read_response(id).expect("the focused row is registered").rect;
+    assert_eq!(kept.x_range(), row.x_range(), "Edit ▸ Label: the focused Red row is kept at {kept:?}, the menu's row is {row:?}");
+    assert_eq!(red.x_range(), row.x_range(), "Edit ▸ Label: Red's accessible bounds {red:?}, the menu's row {row:?}");
 }
 
 /// The fills painted behind the band `row` (rects at least half as wide as the row whose centre is in it).

@@ -152,8 +152,6 @@ fn menu_nodes(
     nav: &mut crate::menu_keys::Nav,
     depth: usize,
 ) {
-    // Edit ▸ Label: its other rows start their labels where the swatches start.
-    let swatches = nodes.iter().any(|n| matches!(n, MenuNode::Item(e) if e.command == "edit.label"));
     for n in nodes {
         match n {
             MenuNode::Separator => {
@@ -232,7 +230,7 @@ fn menu_nodes(
                 }
             }
             MenuNode::Item(e) => {
-                let r = browse_hover(nav, menu_entry(app, ui, e, swatches));
+                let r = browse_hover(nav, menu_entry(app, ui, e));
                 nav.entry(ui, depth, &r, false);
                 if r.clicked() || browse_pick(nav, ui, &r) {
                     *clicked = Some((e.command.clone(), e.params.clone()));
@@ -285,7 +283,7 @@ pub(crate) fn submenu_at(app: &mut EffectcraftApp, ui: &mut egui::Ui, path: &[&s
 /// The menu bar's entry for `command` in a panel's context menu (see [`submenu_at`]).
 pub(crate) fn entry_for(app: &EffectcraftApp, ui: &mut egui::Ui, command: &str, clicked: &mut Option<(String, Value)>) {
     if let Some((_, e)) = effectcraft_engine::menus::entries().into_iter().find(|(_, e)| e.command == command)
-        && menu_entry(app, ui, e, false).clicked()
+        && menu_entry(app, ui, e).clicked()
     {
         *clicked = Some((e.command.clone(), e.params_or_empty()));
         ui.close();
@@ -324,8 +322,8 @@ fn gutter(checked: bool) -> egui::Atom<'static> {
     (if checked { "✔" } else { "" }).atom_size(egui::vec2(14.0, 14.0))
 }
 
-/// The bar's row for entry `e`; `beside_swatches`: a menu of swatch rows holds it (`Action::beside_swatches`).
-fn menu_entry(app: &EffectcraftApp, ui: &mut egui::Ui, e: &MenuEntry, beside_swatches: bool) -> egui::Response {
+/// The bar's row for entry `e`.
+fn menu_entry(app: &EffectcraftApp, ui: &mut egui::Ui, e: &MenuEntry) -> egui::Response {
     let (label, enabled) = (entry_label(app, e), entry_enabled(app, e));
     // Edit ▸ Label's entries show the label's colour before its name.
     if e.command == "edit.label"
@@ -334,9 +332,6 @@ fn menu_entry(app: &EffectcraftApp, ui: &mut egui::Ui, e: &MenuEntry, beside_swa
         return ui.add_enabled_control(enabled, crate::controls::Action::menu(label, entry_checked(app, e)).label_color(l, &app.tokens));
     }
     let mut b = crate::controls::Action::menu(label, entry_checked(app, e));
-    if beside_swatches {
-        b = b.beside_swatches();
-    }
     let shortcut = entry_shortcut(app, e).or_else(|| {
         // Display the context-sensitive marker key without registering a second native accelerator.
         (e.command == "layer.addMarker").then(|| app.session.shortcuts().shortcut_of("comp.addMarker", &Value::Null).map(str::to_owned)).flatten()

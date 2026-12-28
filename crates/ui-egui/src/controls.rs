@@ -203,7 +203,6 @@ pub struct Action {
     key: Option<WidgetText>,
     small: bool,
     gutter: bool,
-    beside_swatches: bool,
     frame: bool,
     wrap: bool,
 }
@@ -219,7 +218,6 @@ impl Action {
             key: None,
             small: false,
             gutter: false,
-            beside_swatches: false,
             frame: true,
             wrap: false,
         }
@@ -241,12 +239,6 @@ impl Action {
     }
     pub fn frame(mut self, frame: bool) -> Self {
         self.frame = frame;
-        self
-    }
-    /// A menu-bar row in a menu of swatch rows (`label_color`): its label starts where their swatches start, as both
-    /// followed the egui bar's check column, so it takes no check column of its own.
-    pub fn beside_swatches(mut self) -> Self {
-        self.beside_swatches = true;
         self
     }
     pub fn wrap(mut self) -> Self {
@@ -271,9 +263,12 @@ impl Action {
     }
 }
 
+/// How far a Craft menu row starts its lead slot in from its rect: the row's `space.pad.regular`, at every size.
+const CRAFT_ROW_LEAD_INSET: f32 = 8.;
+
 /// How far a Craft menu row with one lead slot starts its label in from its rect at the editor's compact density:
 /// the row's `space.pad.regular` (8) and the slot, `size.icon.md` (16) and `space.gap.inline` (4).
-const CRAFT_COLUMN_LABEL_INSET: f32 = 8. + 16. + 4.;
+const CRAFT_COLUMN_LABEL_INSET: f32 = CRAFT_ROW_LEAD_INSET + 16. + 4.;
 
 /// How far an egui menu button starts its label in from its rect after the bar's check column: its button padding,
 /// the 14 pt column (`menus::bar::gutter`) and the gap egui leaves between a button's atoms.
@@ -321,7 +316,8 @@ impl Action {
         // or a toggle behind it, as the egui bar's 14 pt gutter did (`menus::bar::gutter`): its label lines up with
         // the bar's submenu rows. A toggle row reserves Craft's mark column either way (`check`); a command row
         // takes the column's slot with an empty glyph, keeping its menu-item role.
-        let column = self.gutter && self.swatch.is_none() && !self.beside_swatches;
+        let column = self.gutter && self.swatch.is_none();
+        let swatch_row = self.gutter && self.swatch.is_some();
         if let Some(swatch) = self.swatch {
             row = row.size(craft_theme::ControlSize::Sm).icon(swatch);
         }
@@ -345,16 +341,25 @@ impl Action {
             row = row.shortcut(key.text().to_owned());
         }
         // The column's slot ends where the egui gutter ended: the Craft row starts the difference to the left, into the
-        // menu's margin, so its label starts where the bar's submenu rows start theirs. Its right edge, and with it the
-        // shortcut, stays. Clipped to the allocated row, it senses and paints only there, as the egui row did.
-        let output = if column {
-            let shown = rect.with_min_x(rect.min.x - (CRAFT_COLUMN_LABEL_INSET - gutter_label_inset(ui)));
+        // menu's margin, so its label starts where the bar's submenu rows start theirs. A swatch row (Edit ▸ Label) kept
+        // the gutter before its swatch, as the egui row put the column before the swatch's atom: its swatch slot starts
+        // where the gutter ended, the row the difference to the right. Its right edge, and with it the shortcut, stays.
+        // Clipped to the allocated row, it senses and paints only there, as the egui row did.
+        let shift = if column {
+            Some(gutter_label_inset(ui) - CRAFT_COLUMN_LABEL_INSET)
+        } else if swatch_row {
+            Some(gutter_label_inset(ui) - CRAFT_ROW_LEAD_INSET)
+        } else {
+            None
+        };
+        let output = if let Some(shift) = shift {
+            let shown = rect.with_min_x(rect.min.x + shift);
             let clip = ui.clip_rect();
             ui.set_clip_rect(clip.intersect(rect));
             let output = row.show_at(ui, shown);
             ui.set_clip_rect(clip);
             // Registered again at the row's own rect, as the egui row was: egui takes a widget's bounds (its accessible
-            // node, focus scrolling, automation) from the last registration, and the rect shown reaches into the margin.
+            // node, focus scrolling, automation) from the last registration, and the rect shown is moved off the row.
             let _ = ui.interact(rect, id, output.response.sense);
             output
         } else {
