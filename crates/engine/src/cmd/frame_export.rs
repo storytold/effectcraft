@@ -30,7 +30,9 @@ struct Isolated {
 }
 
 /// `skip_hdr_step`: no HDR step, for a float output (ProEXR; [`RenderOpts::skip_hdr_step`]).
-fn render_with(s: &Session, project: &Project, comp: ItemId, t: Tick, scale: f64, skip_hdr_step: bool) -> Image {
+/// `object_matte_warning`: shared by every render of one export, so a stale Object Matte is
+/// reported once however many layers show it.
+fn render_with(s: &Session, project: &Project, comp: ItemId, t: Tick, scale: f64, skip_hdr_step: bool, object_matte_warning: &std::sync::Once) -> Image {
     let opts = RenderOpts {
         scale,
         backend: Backend::Auto,
@@ -42,6 +44,7 @@ fn render_with(s: &Session, project: &Project, comp: ItemId, t: Tick, scale: f64
     let mut r = Renderer::new(project, s.footage.as_ref(), opts);
     r.expr = s.expr.as_deref();
     r.accel = s.accel.as_deref();
+    r.object_matte_warning = Some(object_matte_warning);
     r.comp_frame(comp, t)
 }
 
@@ -49,7 +52,8 @@ fn render_with(s: &Session, project: &Project, comp: ItemId, t: Tick, scale: f64
 /// [`render_with`].
 fn isolate(s: &Session, cid: ItemId, t: Tick, scale: f64, skip_hdr_step: bool) -> Result<(Image, Vec<Isolated>)> {
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
-    let full = render_with(s, &s.project, cid, t, scale, skip_hdr_step);
+    let object_matte_warning = std::sync::Once::new();
+    let full = render_with(s, &s.project, cid, t, scale, skip_hdr_step, &object_matte_warning);
     let any_solo = comp.layers.iter().any(|l| l.switches.solo && l.has_video());
     let ids: Vec<LayerId> = comp
         .layers
@@ -77,7 +81,7 @@ fn isolate(s: &Session, cid: ItemId, t: Tick, scale: f64, skip_hdr_step: bool) -
             }
         }
         let Some((name, blend, opacity)) = info else { continue };
-        let image = render_with(s, &p, cid, t, scale, skip_hdr_step);
+        let image = render_with(s, &p, cid, t, scale, skip_hdr_step, &object_matte_warning);
         out.push(Isolated { name, blend, opacity, image });
     }
     Ok((full, out))

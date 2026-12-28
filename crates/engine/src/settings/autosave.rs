@@ -134,7 +134,11 @@ pub fn existing(dir: &Path, stem: &str) -> Vec<(u32, PathBuf, std::time::SystemT
 
 /// [`existing`] through `fs`.
 pub fn existing_in(fs: &dyn FileOps, dir: &Path, stem: &str) -> Vec<(u32, PathBuf, std::time::SystemTime)> {
-    let mut v: Vec<_> = fs.list(dir).into_iter().filter_map(|(name, m)| Some((slot_of(stem, &name)?, dir.join(&name), m))).collect();
+    let mut v: Vec<_> = fs
+        .list_matching(dir, &|name| slot_of(stem, name).is_some())
+        .into_iter()
+        .filter_map(|(name, m)| Some((slot_of(stem, &name)?, dir.join(&name), m)))
+        .collect();
     v.sort_by_key(|x| x.0);
     v
 }
