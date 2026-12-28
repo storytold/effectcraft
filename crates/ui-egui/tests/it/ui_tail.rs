@@ -886,6 +886,27 @@ fn timeline_3d_position_with_default_columns_stays_before_the_pick_whip() {
     assert!(values.iter().all(|field| field.max.x <= whip.min.x && field.max.x <= outline.max.x), "{values:?} must lie left of {whip:?}, inside {outline:?}");
 }
 
+/// A 1080p 3D Camera's default Position (`[960.0, 540.0, -2666.7]`) keeps all three fields left
+/// of the pick whip at rest in the default columns instead of jumping into Parent & Link.
+#[test]
+fn timeline_camera_position_with_default_columns_stays_before_the_pick_whip() {
+    let mut h = harness(1400.0);
+    let ctx = h.ctx.clone();
+    h.state_mut().session.execute("comp.new", json!({"name": "HD", "width": 1920, "height": 1080, "duration": 4})).unwrap();
+    let created = h.state_mut().session.execute("layer.newCamera", json!({})).unwrap();
+    let lid = created["layer"].as_u64().unwrap();
+    let position =
+        h.state().session.active_comp().unwrap().layer(effectcraft_engine::project::LayerId(lid)).unwrap().props.prop("transform/position").unwrap().uid;
+    h.state_mut().session.execute("layer.select", json!({"layers": [lid]})).unwrap();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.reveal.position", json!({})).unwrap();
+    h.run_steps(4);
+
+    let whip = rect(&h, &format!("timeline.prop.{position}.propertyPickWhip"));
+    let outline = rect(&h, "timeline.header");
+    let values = [0, 1, 2].map(|dimension| rect(&h, &format!("timeline.prop.{position}.value.{dimension}")));
+    assert!(values.iter().all(|field| field.max.x <= whip.min.x && field.max.x <= outline.max.x), "{values:?} must lie left of {whip:?}, inside {outline:?}");
+}
+
 /// #2747, #3685: with the name column moved last, the Switches column hidden or moved last, the
 /// outline keeps room after it for the property values, which then sit inside the outline instead of
 /// under the time graph, clear of the Parent & Link column's property pick whip.
