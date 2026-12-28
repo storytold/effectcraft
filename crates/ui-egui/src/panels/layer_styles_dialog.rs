@@ -251,7 +251,11 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                                     return;
                                 }
                                 let global = global_light_value(&ectx, &l, p.uid);
-                                let edit = ui.add_enabled_ui(global.is_none(), |ui| {
+                                // Global Light disables only the angles it sets (`GLOBAL_LIGHT_LINKS`, each a number
+                                // field). A number field, a slider and a picker are Craft controls that ink themselves
+                                // disabled, so they take no egui fade on top; a box and a swatch are egui's and keep it.
+                                let craft = !matches!(global.as_ref().unwrap_or(&v), KV::Bool(_) | KV::Color(_));
+                                let body = |ui: &mut egui::Ui| {
                                     let (r, nv) = control(ui, p, global.as_ref().unwrap_or(&v));
                                     let r = r.labelled_by(lbl.id);
                                     if global.is_some() {
@@ -260,7 +264,8 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                                         r.on_disabled_hover_text(why);
                                     }
                                     nv
-                                });
+                                };
+                                let edit = if craft { ui.enabled_ui(global.is_none(), body) } else { ui.add_enabled_ui(global.is_none(), body) };
                                 let path = g.match_path_of(p.uid).unwrap_or_default();
                                 if let Some(nv) = edit.inner {
                                     // Keyed by path, not uid: the group created by the first

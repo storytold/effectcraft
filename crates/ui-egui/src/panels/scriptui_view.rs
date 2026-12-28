@@ -246,9 +246,13 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
         WidgetKind::ListBox => {
             let mut pick: Option<usize> = None;
             ui.painter().rect_filled(rect, 2.0, t.field_bg);
+            // The rows are Craft rows, which ink themselves disabled: they paint at the opacity from outside the
+            // disabled scope. The scroll bar is egui's and keeps egui's fade.
+            let unfaded = ui.opacity();
             ui.add_enabled_ui(w.enabled, |ui| {
                 ui.scope_builder(UiBuilder::new().max_rect(rect.shrink(2.0)), |ui| {
                     egui::ScrollArea::vertical().id_salt(id).max_height(rect.height() - 4.0).show(ui, |ui| {
+                        ui.set_opacity(unfaded);
                         ui.set_width(rect.width() - 8.0);
                         for (i, it) in w.items.iter().enumerate() {
                             if ui.choice(w.selection.contains(&i), it).clicked() {
