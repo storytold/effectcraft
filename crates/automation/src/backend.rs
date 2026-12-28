@@ -165,10 +165,23 @@ impl Backend {
         if let Target::Headless(s) = &mut self.target {
             // Effects read the LUTs and OCIO files their parameters name when they render, not
             // when the command runs: the same roots decide which of them may be opened.
-            let gate = confinement.clone();
-            effectcraft_engine::effects::set_read_gate(Some(std::sync::Arc::new(move |path: &str| gate.check(path, crate::confine::Access::Read).is_ok())));
+            let gate = std::sync::Arc::new(ConfinedServices::new(s.services.clone(), confinement.clone()));
             s.footage = std::sync::Arc::new(ConfinedFootage::new(s.footage.clone(), confinement.clone()));
-            s.services = std::sync::Arc::new(ConfinedServices::new(s.services.clone(), confinement.clone()));
+            s.services = gate.clone();
+            // Use the same pinned directory and regular-file checks as picture recovery.
+            // Never reopen the parameter path after the grant has been checked.
+            effectcraft_engine::effects::set_read_gate(Some(std::sync::Arc::new(move |path: &str| {
+                #[cfg(any(unix, windows))]
+                {
+                    use effectcraft_engine::Services as _;
+                    gate.open_picture_file(path)
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    let _ = path;
+                    Err(std::io::ErrorKind::Unsupported.into())
+                }
+            })));
         }
         self.confinement = Some(confinement);
     }

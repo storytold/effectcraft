@@ -5,7 +5,7 @@
 //! A cached result remembers every file its load read, with the file's size and modification time
 //! (its stamp) taken before reading, including the files a nested cached load read (a config's
 //! `FileTransform` LUTs) and files looked for but missing. Each lookup stamps those files again
-//! (one `metadata` call each) and loads again once one moved, so a file edited, created, deleted or
+//! (through the host gate when confined) and loads again once one moved, so a file edited, created, deleted or
 //! repaired on disk is followed. Inline text reads no file and is its own content. An edit that keeps
 //! both the size and the modification time can't be told apart.
 //!
@@ -209,37 +209,45 @@ impl Drop for Reading {
     }
 }
 
-/// Decides whether the files named by effect parameters (LUTs, OCIO files) may be read.
-type ReadGate = std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>;
+/// A confined host supplies an already-authorized handle. Both the stamp and
+/// contents come from this handle, including for nested OCIO dependencies.
+type ReadGate = std::sync::Arc<dyn Fn(&str) -> std::io::Result<std::fs::File> + Send + Sync>;
 
 static READ_GATE: std::sync::RwLock<Option<ReadGate>> = std::sync::RwLock::new(None);
 
-/// Let only the files `allow` accepts be read for effects (`None`: any file, as by default). A
-/// host that confines file access (the automation roots) sets it: effect files are named by
-/// parameters and by OCIO configs, and read later by the renderer, so a check of the command's
-/// own parameters does not see them. A file refused reads as missing.
-pub fn set_read_gate(allow: Option<ReadGate>) {
-    *READ_GATE.write().unwrap_or_else(PoisonError::into_inner) = allow;
+/// Install a confined opener for effect files, or restore ordinary reads with
+/// `None`. A refusal has the same stamp as a missing file. Check followed files
+/// now so rendered frames based on newly refused dependencies expire too.
+pub fn set_read_gate(open: Option<ReadGate>) {
+    *READ_GATE.write().unwrap_or_else(PoisonError::into_inner) = open;
+    check_lut_files();
 }
 
-fn read_allowed(path: &str) -> bool {
-    READ_GATE.read().unwrap_or_else(PoisonError::into_inner).as_ref().is_none_or(|allow| allow(path))
+fn gate() -> Option<ReadGate> {
+    READ_GATE.read().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
-/// The stamp of the file at `path` now: one `metadata` call.
+fn stamp(md: std::fs::Metadata) -> (u64, Option<SystemTime>) {
+    (md.len(), md.modified().ok())
+}
+
 pub(crate) fn file_stamp(path: &str) -> FileStamp {
-    std::fs::metadata(path).ok().map(|md| (md.len(), md.modified().ok()))
+    match gate() {
+        Some(open) => open(path).and_then(|file| file.metadata()),
+        None => std::fs::metadata(path),
+    }
+    .ok()
+    .map(stamp)
 }
 
-/// Read the text file at `path` for the running load, stamped before reading (a file written
-/// after it was stamped has a newer stamp, and is read again next time).
+/// Read the text file at `path` for the running load, stamped before reading.
 pub(crate) fn read(path: &str) -> std::io::Result<String> {
-    if !read_allowed(path) {
-        note_file(path, None);
-        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "outside the folders this session may read"));
-    }
-    note_file(path, file_stamp(path));
-    std::fs::read_to_string(path)
+    let file = match gate() {
+        Some(open) => open(path),
+        None => std::fs::File::open(path),
+    };
+    note_file(path, file.as_ref().ok().and_then(|f| f.metadata().ok()).map(stamp));
+    std::io::read_to_string(file?)
 }
 
 /// Note that the running load looked for `path` and did not find it: it loads again once the file
@@ -377,7 +385,7 @@ pub fn lut_generation() -> u64 {
     GENERATION.load(Ordering::Acquire)
 }
 
-/// Look at every file read (one `metadata` call each) and forget the results read from the ones
+/// Look at every file read (through the host gate when confined) and forget the results read from the ones
 /// that changed on disk since, so the next load reads them again. Returns [`lut_generation`].
 pub fn check_lut_files() -> u64 {
     let files: Vec<(String, FileStamp)> = followed().files.iter().map(|(p, (s, _))| (p.clone(), *s)).collect();
@@ -429,10 +437,27 @@ mod tests {
         let (open, shut) = (dir.join("open.txt"), dir.join("gated-by-test.txt"));
         std::fs::write(&open, "a").unwrap();
         std::fs::write(&shut, "b").unwrap();
-        set_read_gate(Some(std::sync::Arc::new(|p: &str| !p.contains("gated-by-test"))));
+        let local = Mutex::new(SourceCache::new(4, 1024));
+        let path = shut.to_string_lossy();
+        let load = || (read(&path).ok(), 1);
+        assert_eq!(cached(&local, &path, load).as_deref(), Some("b"));
+        let accepted = open.to_string_lossy();
+        assert_eq!(cached(&local, &accepted, || (read(&accepted).ok(), 1)).as_deref(), Some("a"));
+        set_read_gate(Some(std::sync::Arc::new(|p: &str| {
+            if p.contains("gated-by-test") { Err(std::io::ErrorKind::PermissionDenied.into()) } else { std::fs::File::open(p) }
+        })));
+        let denied = cached(&local, &path, load);
+        let repeated = cached(&local, &path, || (Some("unexpected reload".to_string()), 1));
+        let still_allowed = cached(&local, &accepted, || (None, 1));
+        let refused_stamp = file_stamp(&path);
         let refused = read(&shut.to_string_lossy());
         let allowed = read(&open.to_string_lossy());
         set_read_gate(None);
+        assert_eq!(denied, None);
+        assert_eq!(repeated, None);
+        assert_eq!(still_allowed.as_deref(), Some("a"));
+        assert_eq!(refused_stamp, None);
+        assert_eq!(cached(&local, &path, load).as_deref(), Some("b"));
         assert_eq!(refused.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
         assert_eq!(allowed.unwrap(), "a");
         assert_eq!(read(&shut.to_string_lossy()).unwrap(), "b", "without a gate, any file");
