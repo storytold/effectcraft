@@ -581,23 +581,31 @@ impl Confinement {
         }
         // Without `path` the Media Browser lists the folder it last showed, which the agent did
         // not give.
-        if matches!(id, "mediaBrowser.list" | "mediaBrowser.go") && !given {
+        if matches!(id, "mediaBrowser.list" | "mediaBrowser.go") && params.get("path").and_then(Value::as_str).is_none() {
             return Err(Error::BadArgs(format!("`{id}`: give `path` while file access is confined")));
         }
         // A setting that names a folder or file (Project Templates, the disk cache) is a path the
         // app uses later, relative or not: it must name a place inside the write roots.
         if id == "prefs.set" {
-            let pairs: Vec<(&str, &Value)> = match (params.get("key").and_then(Value::as_str), params.get("value")) {
+            let mut pairs: Vec<(&str, &Value)> = match (params.get("key").and_then(Value::as_str), params.get("value")) {
                 (Some(k), Some(v)) => vec![(k, v)],
                 _ => vec![],
             }
             .into_iter()
             .chain(params.get("values").and_then(Value::as_object).into_iter().flatten().map(|(k, v)| (k.as_str(), v)))
             .collect();
-            for (key, value) in pairs {
+            while let Some((key, value)) = pairs.pop() {
+                if let Some(group) = value.as_object() {
+                    pairs.extend(group.iter().map(|(k, v)| (k.as_str(), v)));
+                    continue;
+                }
                 // The setting's own name (after the last separator) ends in what it holds.
                 let name = key.rsplit(['.', '/']).next().unwrap_or(key).to_ascii_lowercase();
-                if let Some(path) = value.as_str().filter(|p| !p.is_empty() && ["path", "folder", "dir", "directory"].iter().any(|w| name.ends_with(w))) {
+                // motionPath controls the display of keyframes.
+                if name != "motionpath"
+                    && ["path", "folder", "dir", "directory"].iter().any(|w| name.ends_with(w))
+                    && let Some(path) = value.as_str().filter(|p| !p.is_empty())
+                {
                     self.check(path, Access::Write)?;
                 }
             }
@@ -1601,6 +1609,13 @@ mod tests {
         // The Media Browser lists the folder it was shown last unless told one.
         assert!(!ok("mediaBrowser.list", serde_json::json!({})));
         assert!(ok("mediaBrowser.list", serde_json::json!({"path": p(&read, "")})));
+        for id in ["mediaBrowser.list", "mediaBrowser.go"] {
+            assert!(!ok(id, serde_json::json!({"path": []})));
+            assert!(!ok(id, serde_json::json!({"path": [p(&read, "")]})));
+        }
+        assert!(ok("prefs.set", serde_json::json!({"key": "composition.motionPath", "value": "all"})));
+        assert!(ok("prefs.set", serde_json::json!({"values": {"general.pathPointSize": "3"}})));
+        assert!(!ok("prefs.set", serde_json::json!({"values": {"project": {"templatePath": "../x"}}})));
         // Settings that name a folder or file are checked even when relative.
         assert!(!ok("prefs.set", serde_json::json!({"key": "project.templatePath", "value": "../x"})));
         assert!(!ok("prefs.set", serde_json::json!({"values": {"disk.diskCacheFolder": "cache"}})));
