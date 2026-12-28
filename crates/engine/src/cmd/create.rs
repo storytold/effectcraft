@@ -104,8 +104,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
                     l.switches.solo = src.switches.solo;
                     // A 3D Layer Instance effect referencing the 3D layer: the solid shows its
                     // render (the 2D copy).
-                    let fx = effectcraft_effects::find("ec.3d.instance3d")
-                        .ok_or_else(|| bad("layer.create", "the 3D Layer Instance effect is missing"))?;
+                    let fx = effectcraft_effects::find("ec.3d.instance3d").ok_or_else(|| bad("layer.create", "the 3D Layer Instance effect is missing"))?;
                     let mut g = effectcraft_effects::instantiate(fx, &mut Ids(&mut proj.next_id), fx.name, [comp.width as f64, comp.height as f64]);
                     if let Some(pr) = g.get_mut("layer") {
                         pr.value = KV::Layer(Some(lid.0));
@@ -146,8 +145,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
             let bytes = s.services.read_file(&f.path).map_err(|e| EngineError::Other(format!("cannot read {}: {e}", f.path)))?;
-            let doc =
-                crate::vector::footage_doc(f, &bytes).unwrap_or_else(|| Err(format!("{}: not a vector file", f.path))).map_err(EngineError::Other)?;
+            let doc = crate::vector::footage_doc(f, &bytes).unwrap_or_else(|| Err(format!("{}: not a vector file", f.path))).map_err(EngineError::Other)?;
             // A placed page fills the stored footage size (#3099).
             vectors.insert(item, crate::vector::fitted_to_footage(doc, f));
         }

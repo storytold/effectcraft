@@ -590,12 +590,7 @@ pub fn split_at_images(doc: &Doc) -> Vec<Doc> {
     }
     roots
         .into_iter()
-        .map(|root| Doc {
-            width: doc.width,
-            height: doc.height,
-            root: root.unwrap_or_else(|| shell(&doc.root, vec![])),
-            skipped: doc.skipped.clone(),
-        })
+        .map(|root| Doc { width: doc.width, height: doc.height, root: root.unwrap_or_else(|| shell(&doc.root, vec![])), skipped: doc.skipped.clone() })
         .collect()
 }
 
@@ -691,14 +686,7 @@ fn add_doc_shapes_with_budget(proj: &mut Project, l: &mut Layer, doc: &Doc, budg
 
 /// Layer ▸ Create ▸ Create Shapes from Text: one group per character with its outline, fill and
 /// stroke (as laid out at the comp time `ctx` was made for).
-pub fn shapes_from_text(
-    proj: &mut Project,
-    comp: &Comp,
-    ctx_project: &Project,
-    cid: ItemId,
-    src: &Layer,
-    time: effectcraft_time::Tick,
-) -> Option<Layer> {
+pub fn shapes_from_text(proj: &mut Project, comp: &Comp, ctx_project: &Project, cid: ItemId, src: &Layer, time: effectcraft_time::Tick) -> Option<Layer> {
     let ctx = effectcraft_render::EvalCtx::new(ctx_project, cid, comp, time);
     let geom = effectcraft_render::text::text_geom(&ctx, src)?;
     let chars: Vec<char> = geom.doc.text.chars().filter(|c| !c.is_whitespace()).collect();
@@ -845,14 +833,8 @@ mod tests {
                 v
             })
             .collect();
-        let want: Vec<Vec<&str>> = vec![
-            vec!["a"],
-            vec!["<g1", "b", "g1>"],
-            vec!["<g1", "c", "<g2", "d", "g2>", "g1>"],
-            vec!["<g1", "<g2", "e", "g2>", "g1>"],
-            vec![],
-            vec!["f"],
-        ];
+        let want: Vec<Vec<&str>> =
+            vec![vec!["a"], vec!["<g1", "b", "g1>"], vec!["<g1", "c", "<g2", "d", "g2>", "g1>"], vec!["<g1", "<g2", "e", "g2>", "g1>"], vec![], vec!["f"]];
         assert_eq!(got, want);
         assert!(segs.iter().all(|d| d.root.name == "root" && d.width == 10.0));
     }
