@@ -5,6 +5,7 @@
 //! font's name. Measured on the shapes the frame paints (egui_kittest).
 
 use effectcraft_engine::{Session, commands::text_edit::layer_doc, project::LayerId};
+use effectcraft_ui_egui::theme::ThemeKind;
 use effectcraft_ui_egui::{EffectcraftApp, dock::PanelKind};
 use egui::{Event, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
 use egui_kittest::Harness;
@@ -74,6 +75,29 @@ fn fill_under(h: &Harness<'_, EffectcraftApp>, within: Rect) -> Option<egui::Col
                 if r.fill.a() > 0 && r.rect.contains(within.center()) && (within.height() / 2.0..=within.height() * 1.5).contains(&r.rect.height()) =>
             {
                 *out = Some(r.fill);
+            }
+            _ => {}
+        }
+    }
+    let mut out = None;
+    for s in &h.output().shapes {
+        walk(&s.shape, within, &mut out);
+    }
+    out
+}
+
+/// The colour of the last visible edge stroked around the middle of `within` by a rect about as high as it.
+fn edge_under(h: &Harness<'_, EffectcraftApp>, within: Rect) -> Option<egui::Color32> {
+    fn walk(shape: &egui::Shape, within: Rect, out: &mut Option<egui::Color32>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, within, out)),
+            egui::Shape::Rect(r)
+                if r.stroke.width > 0.0
+                    && r.stroke.color.a() > 0
+                    && r.rect.contains(within.center())
+                    && (within.height() / 2.0..=within.height() * 1.5).contains(&r.rect.height()) =>
+            {
+                *out = Some(r.stroke.color);
             }
             _ => {}
         }
@@ -183,4 +207,34 @@ fn the_font_menu_marks_its_row_with_a_plate_and_nothing_over_the_name() {
         .filter(|s| matches!(&s.shape, egui::Shape::Path(_) | egui::Shape::LineSegment { .. }) && name.intersects(s.shape.visual_bounding_rect()))
         .count();
     assert_eq!(marks, 0, "no mark is painted over the {current} name");
+}
+
+/// R46 (batch 46): the current font's row keeps its plate under the pointer and while the pointer is pressed on it, in both
+/// themes, as egui's selectable button kept `selection.bg_fill` there (A). At 63026369 the Craft solid on look took the
+/// accent's hover fill (Light #004885 under the row's dark name, scratch-b46/review/fh-light-A-d5-open-hover-x2.png).
+/// Its edge does not change under the pointer either (R46b, batch 47): A's row paints the same edge at rest and under the
+/// pointer, where the held plate was framed in the hover fill by the on face's outline. While pressed, A's edge does change
+/// (egui's active stroke, white in Dark: nm-logs/b47-fix1b.log), so the row's edge shows the press there.
+#[test]
+fn the_font_menus_current_row_keeps_its_plate_under_the_pointer() {
+    for (kind, name) in [(ThemeKind::Dark, "dark"), (ThemeKind::Light, "light")] {
+        let (mut h, layer) = text_layer();
+        let ctx = h.ctx.clone();
+        h.state_mut().set_theme(&ctx, kind);
+        h.run_steps(3);
+        let at = rect(&h, "character.font").center();
+        click(&mut h, at);
+        let current = layer_doc(&h.state().session, LayerId(layer)).unwrap().font;
+        let mine = rect(&h, &format!("character.font.option.{current}"));
+        let plate = fill_under(&h, mine).unwrap_or_else(|| panic!("{name}: the {current} row is filled"));
+        let edge = edge_under(&h, mine);
+        h.event(Event::PointerMoved(mine.center()));
+        h.run_steps(8);
+        assert_eq!(fill_under(&h, mine), Some(plate), "{name}: the {current} row keeps its plate under the pointer");
+        assert_eq!(edge_under(&h, mine), edge, "{name}: the {current} row keeps its edge under the pointer");
+        h.event(Event::PointerButton { pos: mine.center(), button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.run_steps(4);
+        assert_eq!(fill_under(&h, mine), Some(plate), "{name}: the {current} row keeps its plate while pressed");
+        assert_ne!(edge_under(&h, mine), edge, "{name}: the {current} row shows the press on its edge");
+    }
 }

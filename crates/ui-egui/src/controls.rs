@@ -503,17 +503,21 @@ impl Widget for Action {
             self.menu_row(ui, id, rect, &label, text)
         } else if let Some(selected) = self.selected {
             let toggle = ToggleButton::new(label.trim().to_owned(), Bind::given(selected)).active_look(ActiveLook::Solid).id(id);
-            match self.ink {
+            let face = ui.ctx().graphics_mut(|g| g.entry(ui.layer_id()).next_idx());
+            let response = match self.ink {
                 None => toggle.show_at(ui, rect).edit.response,
-                Some(ink) => {
-                    let response = toggle.painted(String::new()).show_at(ui, rect).edit.response;
-                    if ui.is_rect_visible(rect) {
-                        let at = ui.layout().align_size_within_rect(text.size(), rect.shrink2(pad)).min;
-                        ui.painter().galley_with_override_text_color(at, text, ink);
-                    }
-                    response
-                }
+                Some(_) => toggle.painted(String::new()).show_at(ui, rect).edit.response,
+            };
+            if self.plate && selected && response.enabled() {
+                hold_plate(ui, face, rect);
             }
+            if let Some(ink) = self.ink
+                && ui.is_rect_visible(rect)
+            {
+                let at = ui.layout().align_size_within_rect(text.size(), rect.shrink2(pad)).min;
+                ui.painter().galley_with_override_text_color(at, text, ink);
+            }
+            response
         } else {
             let mut button = Button::new(label).painted(text.text().trim().to_owned()).tight().id(id);
             if in_menu || !self.frame {
@@ -532,6 +536,45 @@ impl Widget for Action {
             response
         }
     }
+}
+
+/// Holds the plate of a plate row that is on (`Action::plate`: a list's current row, such as the font menu's font)
+/// at its resting fill under the pointer and while pressed, as egui's selectable value kept `selection.bg_fill` in
+/// every state (A, upstream 4d57c38aa7). Craft's solid on look takes the accent's hover and pressed fills there, which
+/// darken the plate under the row's own text ink (R46, batch 45: Light #004885, label contrast 1.72 vs A's 4.54), and
+/// `ToggleButton` has no look that keeps its on plate (craft-libs a754ce6). The plate keeps the face's own geometry and
+/// corners: only the fill of the rects the toggle painted over its row (`face` onwards) returns to the resting fill of
+/// the same solid accent look (`StyleCx::variant_look`), so a resting row paints exactly as before. The face's outline
+/// is drawn in the on plate's state fill too (`on_surface`), so it framed the held plate in the hover fill under the
+/// pointer (R46b, batch 46: Light #004885, Dark #0066ba), where egui's row looks as at rest: a stroke in the look's
+/// hover fill returns to the resting fill as well. While pressed the outline keeps the pressed fill, as egui's row
+/// showed its active stroke then, and any other stroke, such as a focus ring, is kept.
+fn hold_plate(ui: &Ui, face: egui::layers::ShapeIdx, rect: egui::Rect) {
+    use craft_theme::variant::Tone;
+    let (rest, hover) = craft_ui::style::StyleCx::with_root(ui.ctx(), |cx| {
+        let fill = cx.with_variant(craft_theme::Variant::look(craft_theme::Emphasis::Solid, Tone::Accent)).variant_look().fill.off;
+        (fill.rest.egui(), fill.hover.egui())
+    });
+    fn hold(shape: &mut egui::Shape, rect: egui::Rect, rest: Color32, hover: Color32) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter_mut().for_each(|s| hold(s, rect, rest, hover)),
+            egui::Shape::Rect(plate) if rect.expand(2.0).contains_rect(plate.rect) && plate.rect.height() * 2.0 >= rect.height() => {
+                if plate.fill.a() > 0 {
+                    plate.fill = rest;
+                }
+                if plate.stroke.color == hover {
+                    plate.stroke.color = rest;
+                }
+            }
+            _ => {}
+        }
+    }
+    ui.ctx().graphics_mut(|g| {
+        let list = g.entry(ui.layer_id());
+        for i in face.0..list.next_idx().0 {
+            list.mutate_shape(egui::layers::ShapeIdx(i), |clipped| hold(&mut clipped.shape, rect, rest, hover));
+        }
+    });
 }
 
 /// Inspector pickers can contain commands, live previews and filter fields as
