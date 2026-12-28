@@ -373,6 +373,8 @@ fn execute_command(app: &mut EffectcraftApp, ctx: &egui::Context, method: &str, 
     let r = if ((method == "engine.execute" || explicit_history) && effectcraft_engine::find_command(id).is_some())
         || (id == "renderQueue.render" && params.get("wait").and_then(Value::as_bool) == Some(true))
     {
+        // A waiting menu invocation bypasses menus::invoke to keep the UI responsive.
+        let params = if method == "ui.menu.invoke" && id == "renderQueue.render" { crate::menus::render_params(params) } else { params };
         execute_engine(app, id, params)
     } else if id == "edit.paste" {
         let clipboard = app.hooks.clipboard_svg.take();

@@ -2,7 +2,7 @@
 //! the native functions, and the request/miss bookkeeping (see [`crate::host`]).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem::ManuallyDrop;
 
 use boa_engine::object::builtins::JsArray;
@@ -68,6 +68,9 @@ struct Runtime {
     scripts: HashMap<String, Result<Script, String>>,
     begin: JsObject,
     finish: JsObject,
+    /// The global names the prelude locks against rebinding (#2133), which an expression may
+    /// still write for itself (#5087): see [`Runtime::script`].
+    locked: HashSet<String>,
 }
 
 /// Per-evaluation inputs for `__begin`.
@@ -305,8 +308,17 @@ impl Runtime {
             global.get(name, ctx).ok().and_then(|v| v.as_object()).ok_or_else(|| "expression prelude: missing function".to_string())
         };
         let begin = func(js_string!("__begin"), &mut ctx)?;
+        // The `__` helpers stay out: rewritten code calls them by name. `undefined`, `NaN` and
+        // `Infinity` are read-only in every JavaScript, so a `var` of one stays a no-op as there.
+        let locked = ctx
+            .eval(Source::from_bytes(
+                "Object.getOwnPropertyNames(globalThis).filter(function (k) { var d = Object.getOwnPropertyDescriptor(globalThis, k); \
+                 return k.slice(0, 2) !== '__' && k !== 'undefined' && k !== 'NaN' && k !== 'Infinity' && 'value' in d && !d.writable; }).join(' ')",
+            ))
+            .map_err(|e| format!("expression prelude: {e}"))?;
+        let locked = locked.as_string().map(|s| s.to_std_string_escaped()).unwrap_or_default().split(' ').filter(|n| !n.is_empty()).map(String::from).collect();
         let finish = func(js_string!("__finish"), &mut ctx)?;
-        Ok(Runtime { ctx, scripts: HashMap::new(), begin, finish })
+        Ok(Runtime { ctx, scripts: HashMap::new(), begin, finish, locked })
     }
 
     fn script(&mut self, text: &str) -> Result<Script, String> {
@@ -321,7 +333,37 @@ impl Runtime {
         // frame: boa leaves the stack of the inner frames behind when an exception leaves the
         // script from a nested call (every host request does), and the thread's runtime would
         // fail every expression with "reached the maximum stack size" after a few hundred.
-        let src = format!("try{{{}\n}}catch(__e){{throw __e}}", crate::rewrite::rewrite(text));
+        //
+        // User code runs at global scope, where `var length = 5` or `length = 5` names the
+        // prelude's `length`, which is locked so that no expression can rebind it for the next
+        // (#2133): the write would be dropped. An expression that may write a locked name runs
+        // inside `with` an object of its own holding those names, made afresh by each run, so its
+        // writes land there (#5087). Each starts as the global's value, as a `var` of an existing
+        // global keeps it, so a name listed but never written reads the same value as without the
+        // object. They cannot be deleted, as a `var` cannot: a `delete` would uncover the locked global.
+        // Known limit: a plain call through a listed name (`f()`, `` f`…` ``) gets the object as
+        // `this`, as under any `with`, where without it the function would get `undefined` (the
+        // global object, in a sloppy-mode function). That holds for a name listed but never
+        // written too. The scan (`written_names`) leaves out what it can tell is never written (a
+        // template's text, a name a destructuring pattern calls or reads a member of), but keeps a
+        // name wherever leaving it out could miss a write, with no scope analysis: a function's
+        // own `var`, a `let` or `const`, the names a destructuring default reads, everything after
+        // a template substitution whose end is not certain (a regex in it, or a `/` after a `)` that
+        // may close a control header, a `}` that may end a block, `++`, `--` or `of`; a division
+        // after a value, `${Math.round(time / 2)}`, is certain). Rewriting the calls to detach the
+        // object (`(0,f)()`) was tried and dropped: it cannot tell them from the calls a `with` of
+        // the user's own supplies a receiver to, and it broke private names (`this.#f()`).
+        // The others run as before: `with` slows every name lookup in its body.
+        let own: HashSet<String> = crate::rewrite::written_names(text).into_iter().filter(|n| self.locked.contains(n)).collect();
+        let code = crate::rewrite::rewrite(text);
+        let src = if own.is_empty() {
+            format!("try{{{code}\n}}catch(__e){{throw __e}}")
+        } else {
+            let mut sorted: Vec<&String> = own.iter().collect();
+            sorted.sort();
+            let props = sorted.iter().map(|n| format!("{n}:{{value:{n},writable:true,enumerable:true}}")).collect::<Vec<_>>().join(",");
+            format!("try{{with(Object.create(null,{{{props}}})){{{code}\n}}}}catch(__e){{throw __e}}")
+        };
         let s = Script::parse(Source::from_bytes(src.as_bytes()), None, &mut self.ctx).map_err(|e| format_error(&e.to_string(), line_count(text)));
         self.scripts.insert(text.to_string(), s.clone());
         s

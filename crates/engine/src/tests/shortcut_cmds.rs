@@ -265,3 +265,34 @@ fn casts_shadows_toggles_on_3d_layers_only() {
     assert_ne!(before["castsShadows"], after["castsShadows"]);
     assert_eq!(s.execute("layer.castsShadows", json!({"value": true})).unwrap()["castsShadows"], json!(true));
 }
+
+#[test]
+fn extending_a_large_selection_keeps_click_order_and_skips_unselectable_layers() {
+    use effectcraft_project::LayerId;
+
+    let (mut s, _) = session([(0., 10.); 3]);
+    for _ in 0..21 {
+        s.execute("layer.newSolid", json!({})).unwrap();
+    }
+    let cid = s.active_comp_id().unwrap();
+    let c = std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap();
+    c.hide_shy = true;
+    c.layers[1].switches.shy = true;
+    c.layers[21].switches.locked = true;
+    c.layers[23].id = c.layers[2].id;
+    let ids: Vec<_> = c.layers.iter().map(|l| l.id).collect();
+    let mut expected = ids[2..=20].to_vec();
+    expected.reverse();
+    expected.insert(1, LayerId(u64::MAX));
+    s.state.selected_layers = expected.clone();
+
+    s.execute("layer.extendSelectionNext", json!({})).unwrap();
+    expected.insert(1, ids[22]);
+    assert_eq!(s.state.selected_layers, expected);
+    s.execute("layer.extendSelectionPrevious", json!({})).unwrap();
+    expected.insert(expected.len() - 1, ids[0]);
+    assert_eq!(s.state.selected_layers, expected);
+    assert!(!s.has_layer_step_target(false, true));
+    s.execute("layer.extendSelectionPrevious", json!({})).unwrap();
+    assert_eq!(s.state.selected_layers, expected);
+}
