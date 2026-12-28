@@ -160,10 +160,14 @@ impl<T: Scalar> egui::Widget for Number<'_, T> {
 /// to the field's `places`, as egui's `Slider::max_decimals` rounded every
 /// value it set: the document gets 50, not 49.538 from where the pointer fell.
 pub fn slider(ui: &mut egui::Ui, value: &mut f64, range: RangeInclusive<f64>, places: usize, unit: &str, label: &str, bounded: bool) -> egui::Response {
-    let mut thumb = value.clamp(*range.start(), *range.end());
     let size = egui::vec2(ui.spacing().slider_width, ui.spacing().interact_size.y);
     ui.horizontal(|ui| {
         let (id, rect) = ui.allocate_space(size);
+        // While a pointer gesture runs, the track keeps the raw value it proposed: a rounded value bound under the
+        // gesture is not its own proposal, and the drag stops after its first move. Only the document is rounded.
+        let raw = id.with("slider-raw");
+        let kept = ui.data(|d| d.get_temp::<f64>(raw)).filter(|r| egui::emath::round_to_decimals(*r, places) == *value);
+        let mut thumb = kept.unwrap_or(*value).clamp(*range.start(), *range.end());
         let mut track = craft_ui::value_drag::Slider::new(Bind::bound(&mut thumb), range.clone())
             .track_press(craft_ui::value_drag::TrackPress::OnPress)
             .label(label.to_owned())
@@ -172,6 +176,11 @@ pub fn slider(ui: &mut egui::Ui, value: &mut f64, range: RangeInclusive<f64>, pl
         if track.events.landed().is_some() {
             track.response.mark_changed();
             *value = egui::emath::round_to_decimals(thumb, places);
+        }
+        if track.response.is_pointer_button_down_on() || track.response.dragged() {
+            ui.data_mut(|d| d.insert_temp(raw, thumb));
+        } else {
+            ui.data_mut(|d| d.remove::<f64>(raw));
         }
         let mut number = Number::new(value).precision(places).unit(unit);
         if bounded {

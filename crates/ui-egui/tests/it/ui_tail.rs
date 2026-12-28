@@ -259,8 +259,9 @@ fn layer_style_slider_sets_values_at_the_rows_decimals() {
         seen.push(v);
     }
     drag(&mut h, pos2(track.min.x + track.width() * 0.2, track.center().y), pos2(track.min.x + track.width() * 0.6383, track.center().y));
+    // The drag follows the pointer to where it ends; rounding only what the document gets must not stop it after its first move.
     let v = style_value(&mut h, lid, "opacity");
-    assert!(v.fract() == 0.0 && v != seen[2], "a drag along the track set {v} (after {seen:?})");
+    assert!(v.fract() == 0.0 && (v - 63.83).abs() < 10.0, "a drag along the track to 0.6383 set {v} (after {seen:?})");
 }
 
 /// #2057: Gradient Overlay's gradient has an Edit Gradient… button in the Layer Style dialog. It
