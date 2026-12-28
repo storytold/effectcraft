@@ -10,6 +10,8 @@
   "localization": [],
   "extensions": [],
   "payloads": [
+    "LICENSE-APACHE",
+    "LICENSE-MIT",
     "NOTICE",
     "effectcraft-cli.exe",
     "effectcraft.exe"

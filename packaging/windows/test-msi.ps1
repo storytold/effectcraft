@@ -47,8 +47,8 @@ function Invoke-Msiexec([string] $What, [string[]] $Arguments) {
   Write-Output "ok $What"
 }
 function Assert-InstalledIn([string] $Dir, [switch] $NoPathValue) {
-  foreach ($exe in 'effectcraft.exe', 'effectcraft-cli.exe') {
-    if (-not (Test-Path -LiteralPath (Join-Path $Dir $exe))) { throw "$exe is not in $Dir" }
+  foreach ($file in 'effectcraft.exe', 'effectcraft-cli.exe', 'NOTICE', 'LICENSE-MIT', 'LICENSE-APACHE') {
+    if (-not (Test-Path -LiteralPath (Join-Path $Dir $file))) { throw "$file is not in $Dir" }
   }
   $key = Get-ItemProperty -LiteralPath $AppPaths
   $want = Join-Path $Dir 'effectcraft.exe'
@@ -92,7 +92,7 @@ New-Item -ItemType Directory -Force -Path $Bin | Out-Null
 # unversioned file on repair unless the repair mode forces it.
 Copy-Item (Join-Path $env:SystemRoot 'System32\cmd.exe') (Join-Path $Bin 'effectcraft.exe')
 [IO.File]::WriteAllText((Join-Path $Bin 'effectcraft-cli.exe'), 'effectcraft-cli stand-in')
-[IO.File]::WriteAllText((Join-Path $Bin 'NOTICE'), 'Test fixture notice')
+foreach ($file in 'NOTICE', 'LICENSE-MIT', 'LICENSE-APACHE') { [IO.File]::WriteAllText((Join-Path $Bin $file), "Test fixture $file") }
 
 # 0.0.1 stands in for releases before this installer change: the same package without the App
 # Paths "Path" value or modern InstallDir/InstallFolder records.
@@ -167,7 +167,9 @@ if ((Get-FileHash -LiteralPath $cli).Hash -ne (Get-FileHash -LiteralPath (Join-P
 Write-Output "ok repair ($mode) restored effectcraft-cli.exe"
 
 Invoke-Msiexec 'uninstall the custom install' @('/x', "`"$($Msi['0.0.3'])`"")
-if (Test-Path -LiteralPath (Join-Path $Custom 'effectcraft.exe')) { throw 'uninstall left effectcraft.exe behind' }
+foreach ($file in 'effectcraft.exe', 'LICENSE-MIT', 'LICENSE-APACHE') {
+  if (Test-Path -LiteralPath (Join-Path $Custom $file)) { throw "uninstall left $file behind" }
+}
 if (Test-Path -LiteralPath $AppPaths) { throw 'uninstall left the App Paths registration behind' }
 Assert-DesktopShortcut $false
 Assert-StartMenuShortcut ''
