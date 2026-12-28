@@ -810,6 +810,32 @@ fn importing_without_a_form_shows_immediate_file_errors() {
     std::fs::remove_dir_all(folder).unwrap();
 }
 
+/// The rig's warning shows wherever the command was picked, not only in its panel (#5261).
+#[test]
+fn points_follow_nulls_shows_its_warning() {
+    let ctx = egui::Context::default();
+    let mut app = EffectcraftApp::new(effectcraft_host::session());
+    let s = &mut app.session;
+    s.execute("comp.new", json!({"name": "Long", "duration": 60, "frameRate": 10})).unwrap();
+    let l = s.execute("layer.newShape", json!({"kind": "none", "name": "Shape"})).unwrap()["layer"].clone();
+    let group = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "group"})).unwrap();
+    let item = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "path", "group": group["uid"]})).unwrap();
+    let path = format!("{}/path", item["path"].as_str().unwrap());
+    let line = json!({"vertices": [[0, 0], [30, 0]], "in_tangents": [[0, 0], [0, 0]], "out_tangents": [[0, 0], [0, 0]], "closed": false});
+    s.execute("prop.set", json!({"layer": l, "path": path, "value": line})).unwrap();
+    let position = format!("{}/transform/position", group["path"].as_str().unwrap());
+    s.execute("prop.setExpression", json!({"layer": l, "path": position, "expression": "[time, 0]"})).unwrap();
+    // From the panel, and as Layer ▸ Create ▸ Null Controllers for Path Points.
+    for (id, params) in [("paths.pointsFollowNulls", json!({})), ("layer.create", json!({"op": "nullsPathPoints"}))] {
+        app.ui.status.clear();
+        let mut params = params;
+        (params["layer"], params["path"]) = (l.clone(), json!(path));
+        invoke(&mut app, &ctx, id, params).unwrap();
+        assert!(app.ui.status.contains("not every frame"), "{id}: {}", app.ui.status);
+        app.session.undo();
+    }
+}
+
 /// Cmd+W with the Render Queue focused closes the queue; the composition next to it stays
 /// open (it used to be closed, and the queue stayed).
 #[test]
@@ -1001,6 +1027,29 @@ fn a_menu_command_that_opens_a_composition_leaves_the_home_screen() {
     app.ui.start_screen = true;
     run_engine(&mut app, &ctx, "layer.newSolid", json!({"color": "#ff0000"})).unwrap();
     assert!(app.ui.start_screen);
+}
+
+#[test]
+fn applying_cursor_preset_again_adds_a_second_animator_pair() {
+    let ctx = egui::Context::default();
+    let mut session = effectcraft_engine::Session::default();
+    session.execute("comp.new", json!({"name": "Expression", "width": 64, "height": 36, "duration": 4})).unwrap();
+    let layer = session.execute("layer.newText", json!({"text": "Score"})).unwrap()["layer"].as_u64().unwrap();
+    session.execute("prop.setExpression", json!({"layer": layer, "path": "text/sourceText", "expression": "value + \"!\""})).unwrap();
+    let mut app = EffectcraftApp::new(session);
+
+    run_engine(&mut app, &ctx, "layer.applyTextPreset", json!({"layer": layer, "preset": "typewriterCursor"})).unwrap();
+    let source = app.session.active_comp().unwrap().layers[0].props.prop("text/sourceText").unwrap();
+    let expression = &source.expr.as_ref().unwrap().text;
+    assert!(expression.contains("eval(\"__add(value,"), "{expression}");
+    assert!(expression.contains("source=76616c7565202b20222122"), "{expression}");
+    assert_eq!(app.session.active_comp().unwrap().layers[0].props.group("text/animators").unwrap().groups().count(), 2);
+
+    app.session.execute("time.set", json!({"time": 1.0})).unwrap();
+    let result = run_engine(&mut app, &ctx, "layer.applyTextPreset", json!({"layer": layer, "preset": "typewriterCursor"})).unwrap();
+    assert_eq!(result["animators"].as_array().unwrap().len(), 2);
+    assert_eq!(app.session.active_comp().unwrap().layers[0].props.group("text/animators").unwrap().groups().count(), 4);
+    assert!(app.error_toasts.is_empty(), "a successful second application is not reported as a conflict");
 }
 
 /// Opening a project leaves the Home screen also when its composition has the id of the one open
@@ -1306,6 +1355,53 @@ fn only_the_import_dialogs_offer_projects() {
         assert_eq!(projects.iter().all(|p| exts.iter().any(|e| e == p)), offered, "{id}: {exts:?}");
         assert!(offered || !projects.iter().any(|p| exts.iter().any(|e| e == p)), "{id} offers no project: {exts:?}");
     }
+}
+
+/// #5198: File ▸ Replace Footage ▸ File… with a numbered still asks whether to bring its image
+/// sequence, starting as the replaced item is (#2073); a file that isn't part of a run doesn't ask.
+#[test]
+fn replace_footage_with_a_numbered_still_asks_about_its_sequence() {
+    use effectcraft_engine::project::{Footage, FootageKind, ItemKind};
+    let dir = tempfile::tempdir().unwrap();
+    for n in ["shot_0001.png", "shot_0002.png", "shot_0003.png", "cover.png"] {
+        std::fs::write(dir.path().join(n), b"").unwrap();
+    }
+    let at = |n: &str| dir.path().join(n).to_string_lossy().to_string();
+    /// Every picked file is a 64×32 still.
+    struct Stills;
+    impl effectcraft_engine::Importer for Stills {
+        fn probe(&self, path: &str) -> Result<Footage, String> {
+            Ok(Footage { path: path.into(), kind: FootageKind::Still, width: 64, height: 32, has_video: true, ..Default::default() })
+        }
+    }
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    app.session.importer = Some(std::sync::Arc::new(Stills));
+    let project = std::sync::Arc::make_mut(&mut app.session.project);
+    let footage = |kind, alphabetical| ItemKind::Footage(Footage { path: "/old/a_0001.png".into(), kind, alphabetical, ..Default::default() });
+    let still = project.add_item("a.png", Default::default(), None, footage(FootageKind::Still, false));
+    let run = project.add_item("a_[0001-0002].png", Default::default(), None, footage(FootageKind::Sequence, true));
+    let replace = |app: &mut EffectcraftApp, path: String| {
+        app.dialog = None;
+        let answer = crate::DialogAnswer { command: "file.replaceFootage".into(), key: "path", params: json!({}), paths: Ok(vec![path]) };
+        super::frontend::dialog_answered(app, answer);
+    };
+    for (item, ticked) in [(still, false), (run, true)] {
+        app.session.state.project_selection = vec![item];
+        replace(&mut app, at("shot_0002.png"));
+        assert_eq!(app.dialog, Some(crate::Dialog::Form), "{item:?}");
+        let form = &app.dialog_state.form;
+        assert_eq!(form.command, "file.replaceFootage");
+        let params = form.params();
+        assert_eq!(params["path"], json!(at("shot_0002.png")));
+        assert_eq!((&params["sequence"], &params["alphabetical"]), (&json!(ticked), &json!(ticked)), "{params}");
+    }
+    // A file with no frame number replaces the still without asking. With Force Alphabetical
+    // Order on (the sequence item), it would bring its whole folder, so the still is selected.
+    app.session.state.project_selection = vec![still];
+    replace(&mut app, at("cover.png"));
+    assert_ne!(app.dialog, Some(crate::Dialog::Form), "a lone still replaces without asking");
+    assert!(app.ui.status.is_empty(), "{}", app.ui.status);
+    assert_eq!(app.session.project.item(still).unwrap().name, "cover.png");
 }
 
 /// Picked After Effects projects that cannot be imported keep their errors next to the other

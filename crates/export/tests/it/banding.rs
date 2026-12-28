@@ -154,3 +154,61 @@ fn the_render_color_depth_reaches_the_render() {
     let (p16, cid16) = ramp_project(BitDepth::Bpc16);
     assert_eq!(export_rows(&p16, cid16, ColorDepth::Bpc8), banded);
 }
+
+#[test]
+fn sixteen_bit_sequences_store_the_ramp_and_coverage_without_an_eight_bit_step() {
+    use image::ColorType;
+    let (mut p, cid) = ramp_project(BitDepth::Bpc8);
+    p.comp_mut(cid).unwrap().layers[0].props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(50.0);
+    let settings = RenderSettings {
+        time_span: TimeSpan::Custom { start: Tick::ZERO, end: Tick::from_seconds_f64(0.04) },
+        color_depth: ColorDepth::Bpc32,
+        ..Default::default()
+    };
+    for format in [OutputFormat::PngSequence, OutputFormat::TiffSequence] {
+        let mut om = OutputModule::for_format(format);
+        om.still_bit_depth = StillBitDepth::Bpc16;
+        for (channels, mode, ty) in [
+            (Channels::Rgb, AlphaMode::Straight, ColorType::Rgb16),
+            (Channels::Rgba, AlphaMode::Straight, ColorType::Rgba16),
+            (Channels::Rgba, AlphaMode::Premultiplied, ColorType::Rgba16),
+            (Channels::Alpha, AlphaMode::Straight, ColorType::L16),
+        ] {
+            om.channels = channels;
+            om.alpha_mode = mode;
+            let file = Arc::new(Mutex::new(Vec::new()));
+            let dst = file.clone();
+            let sink = move |_: &str, bytes: Vec<u8>| *dst.lock().unwrap() = bytes;
+            let path = format!("/ramp_[#####].{}", format.extension());
+            let job = Job {
+                project: &p,
+                footage: &NoFootage,
+                expr: None,
+                accel: None,
+                comp: cid,
+                settings: &settings,
+                output: &om,
+                path: &path,
+                sink: Some(&sink),
+                options: JobOptions::default(),
+                nested_switches: true,
+            };
+            export(&job, &mut |_| true).unwrap();
+            let result = image::load_from_memory(&file.lock().unwrap()).unwrap();
+            assert_eq!(result.color(), ty, "{format:?} {channels:?}");
+            let rgba = result.to_rgba16();
+            let first = rgba.get_pixel(0, 0).0;
+            if channels == Channels::Alpha {
+                assert_eq!(first[0], 32768);
+                continue;
+            }
+            if channels == Channels::Rgba {
+                assert_eq!(first[3], 32768);
+            }
+            let scale = if channels == Channels::Rgba && mode == AlphaMode::Straight { 1.0 } else { 0.5 };
+            assert!((f64::from(first[0]) / 65535.0 - LO * scale).abs() < 0.001);
+            let row: Vec<_> = rgba.rows().next().unwrap().map(|p| p[0]).collect();
+            assert!(row.windows(2).all(|w| w[0] < w[1]), "{format:?} {channels:?} {mode:?}");
+        }
+    }
+}

@@ -127,13 +127,19 @@ Commands (CLI, MCP, control channel):
   Rendering projects) keep one frame per thread in flight, so their memory grows with the core
   count. Set `EFFECTCRAFT_CPU_INFLIGHT` to a whole number of frames (at least 1) to cap the
   frames in flight of every Render Queue render and export, `effectcraft-cli render` included
-  ([#1615](https://github.com/storytold/effectcraft/issues/1615)); previews don't read it. One
-  exception: while a job on GPU Acceleration times both compositors on its first frames, it
+  ([#1615](https://github.com/storytold/effectcraft/issues/1615)); previews don't read it. The
+  CPU cap, set or fitted, also limits how many frames constant-quality exports encode in parallel.
+  One exception: while a job on GPU Acceleration times both compositors on its first frames, it
   renders them under the cap but keeps them all (up to 12) until it has chosen. That timing
   picks the compositor that a job of 12 frames or more renders every frame on (the render log
   names it and why). `EFFECTCRAFT_RQ_RENDERER` set to `gpu` or `cpu` skips it and renders on
   that compositor; `auto` (the default) measures. A queue item's later output modules reuse its
   first one's choice, and Software Rendering projects always render on the CPU.
+  ProRes and uncompressed QuickTime movies also encode up to 4 frames at once (fewer for large
+  frames). Under a cap on CPU frames in flight, set or fitted, they do so only if the cap holds
+  a whole render batch (one frame per thread, at least 2 and at most 16) plus one frame for each
+  encoder; under a smaller cap they encode one frame at a time. Either way the encoding runs
+  beside the next batch's render.
   When a job ends, the log target `effectcraft_export` gets one timing line, and the render log
   gets it as a `Timing:` line when its Log setting writes a log for that outcome (under the
   default Errors Only, failed jobs only; a failed job's line says how long it ran and what ran
@@ -145,8 +151,9 @@ Commands (CLI, MCP, control channel):
 - `threeD.defaultRenderer`: Default 3D Renderer
 - `labels.N.name` / `labels.N.color`: the 16 label names and colours, used by the Label menu,
   the timeline, project panel, render queue and viewer handles
-- `general.switchesAffectNestedComps`: a precomp layer's Quality (Draft / Wireframe) and Motion
-  Blur switches limit the layers of the nested comp (viewer, Render Queue, `render`)
+- `general.switchesAffectNestedComps`: a precomp layer's Quality (Draft / Wireframe) switch limits
+  the layers of the nested comp, and a nested comp follows the Enable Motion Blur switch of the
+  comp it is rendered in instead of its own (viewer, Render Queue, `render`)
 - `general.preserveConstantVertexCount`: adding or deleting mask / shape path vertices at one
   keyframe does the same on every other keyframe (added vertices split the matching segment)
 - `general.syncTimeRelatedItems`: moving the current time moves it in the comps nested in this
@@ -203,7 +210,17 @@ Commands (CLI, MCP, control channel):
 - `export.segmentSequences`, `export.segmentSequenceFiles`: sequences split into numbered
   folders of N files; `export.segmentMovies`, `export.segmentMovieMb`: movies split into
   numbered files of about N MB (cut at the frame count the output's data rate gives)
-- `export.appendBitsToName`: `Comp 1.png` → `Comp 1_16bpc.png`
+- `export.appendBitsToName`: `Comp 1.png` → `Comp 1_8bpc.png`. The suffix follows the output module’s colour
+  depth or, for audio-only files, its sample width. The render depth can differ.
+  `renderQueue.formats` lists `bitDepths` across codecs and `webmBitDepths` for VP9 and AV1. Queue items
+  report `renderBits` and `outputBits`, with a separate `outputBits` for each extra output.
+  The reported `outputPath` and `logPath` include the suffix before any segment numbering.
+  Turning the preference off restores the original name because the saved template stays unchanged.
+  ProRes 422 uses 10-bit colour. The 4444 profiles use 12-bit colour, including when
+  RGB + Alpha selects 4444 automatically. An 8 bpc render still has only 8 bits of source precision.
+  PNG and TIFF default to 8 bits. Set `stillBitDepth` to `16` in `renderQueue.add`,
+  `renderQueue.setOutputModule` or `render.addOutputModule` for 16-bit integer samples.
+  Use a 16 or 32 bpc render to retain fine gradients.
 - `audio.previewSampleRate`: the rate previews are mixed at (and the device is opened at, when
   it supports it)
 - `disk.diskCacheEnabled`, `disk.diskCacheMaxGb`, `disk.diskCacheFolder`: the persistent disk
@@ -269,6 +286,9 @@ Commands (CLI, MCP, control channel):
 - `video.enableOutput`, `video.device`, `video.outputDuringPlayback`, `video.mirrorOnMonitor`,
   `video.disableWhenBackground`: Video Preview, a second window (or full screen on the display
   it is on) showing the composition frame, Mercury Transmit-style
+- `video.windowPosition`: where the Video Preview window last was (`[x, y]`, its outer top-left
+  in points; empty until it is first shown), saved when it moves so it reopens, and goes full
+  screen, on the same monitor
 - `threeD.showReferenceAxes`: world X/Y/Z axes in the viewer corner of comps with 3D layers
 - `threeD.extendedViewer`: 3D layers reaching beyond the comp frame are outlined on the
   pasteboard
@@ -341,6 +361,27 @@ from?, newName?}`, `shortcuts.export {preset?, path?}`, `shortcuts.import {path?
   Untitled projects go to the custom folder, or to `EffectCraft Auto-Save` in the config directory.
 - Every project and auto-save write is atomic: a temporary file is written and flushed, then
   renamed over the target, so a crash mid-write leaves the previous file intact.
+- On Linux and macOS a save keeps the file's mode. When a save replaces an existing file, the
+  temporary file is readable by its owner only until it has that file's mode, so a private project
+  is never written into a more open file; if the file system refuses the mode, the save goes on
+  with the owner-only file. The new file also gets the old file's group when that is allowed; when it
+  isn't, the old group's access bits are not copied, so another group never reads what only the old
+  group could. A new file gets the usual default mode.
+- A project save through a symbolic link replaces the file the link points to, with the temporary
+  file next to that file, and the link stays. A link to a file that doesn't exist is an error, and
+  nothing is written. A chain is followed up to the operating system's own limit (40 links on
+  Linux, 32 on macOS and FreeBSD); a longer chain is an error. Settings, auto-saves and caches
+  don't follow links. File ▸ Save refuses to write, and writes nothing, when the project's path
+  now leads to another file than the one it was opened from or last saved to (a link pointed
+  elsewhere, or put where the file was); File ▸ Save As to that path writes the file it now leads
+  to. A link pointed elsewhere while the project is being written is an error that names the file
+  the project went to, and the project stays unsaved. An export, Save a Copy or Collect Files is refused onto the project's path, the file it
+  leads to, every link on the way, and the file it led to when the project was opened or last
+  saved.
+- A project opened, imported or used as the New Project template through a symbolic link takes its
+  relative footage paths, and looks for footage moved with it, from the folder of the file the link
+  points to, not the link's folder, so a save through the link keeps them pointing at the same
+  files.
 - The desktop app watches the open project file (1 s while the window is in front, 5 s otherwise).
   A save by another process reloads the project into the running session once it has no unsaved
   changes or active render; otherwise the status line asks for File ▸ Revert. Auto-save keeps

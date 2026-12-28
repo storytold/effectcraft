@@ -430,6 +430,27 @@ fn fill_mask_all_masks_feather_and_invert() {
     assert_eq!(plain.get(10, 5), [1.0, 0.0, 0.0, 1.0]);
 }
 
+#[test]
+fn fill_repeated_vertices_match_simple_masks_at_sample_boundaries() {
+    let img = Image::filled(12, 8, [0.1, 0.2, 0.3, 0.5]);
+    for points in [
+        [[-2.0, 0.25], [8.75, 0.25], [8.75, 7.75], [-2.0, 7.75]],
+        [[0.25, 0.25], [9.75, 9.75], [0.25, 9.75], [9.75, 0.25]],
+        [[-f64::MAX, 3.25], [f64::MAX, 5.75], [6.25, 2.75], [6.25, 1.25]],
+    ] {
+        for inverted in [false, true] {
+            let render = |copies| {
+                let points = points.into_iter().flat_map(|p| std::iter::repeat_n(p, copies)).collect();
+                let masks = [crate::MaskShape { name: String::new(), points, closed: true, inverted }];
+                let env = EffectEnv { masks: &masks, ..Default::default() };
+                let vals = [("fillMask", num(1.0)), ("opacity", num(60.0)), ("verticalFeather", num(2.0))];
+                run_fx("ec.generate.fill", &vals, img.clone(), 0.0, env).img
+            };
+            assert_eq!(render(1).data, render(8).data);
+        }
+    }
+}
+
 /// After Effects 2026: Fill (0, 0.5, 1) at Opacity 50 % on an opaque layer (a Gradient Ramp
 /// on a red solid) renders premultiplied (0, 0.251, 0.502) at alpha 0.502 everywhere: the
 /// fill colour at half the layer's alpha, nothing of the ramp left.

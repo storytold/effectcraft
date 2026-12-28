@@ -75,14 +75,22 @@ pub(crate) fn outline_units(face: FaceId, gid: u32) -> Option<Arc<BezPath>> {
 /// The outline of a laid-out glyph in pixels, origin on its baseline (y down), with its
 /// horizontal / vertical scale and faux italic.
 pub fn glyph_outline(g: &Glyph) -> BezPath {
+    glyph_outline_with(g, || glyph_affine(g))
+}
+
+fn glyph_outline_with(g: &Glyph, transform: impl FnOnce() -> Affine) -> BezPath {
     let units = if g.variations == 0 { outline_units(g.face, g.id) } else { variable::outline_units_at(g.face, g.id, &variable::coords(g.variations)) };
     let Some(units) = units else { return BezPath::new() };
-    glyph_affine(g) * (*units).clone()
+    transform() * (*units).clone()
 }
 
 /// Font units → the glyph's outline in pixels (size, horizontal / vertical scale, faux italic).
 pub fn glyph_affine(g: &Glyph) -> Affine {
-    let k = g.size as f64 / fonts::face(g.face).units_per_em() as f64;
+    glyph_affine_with_units(g, fonts::face(g.face).units_per_em())
+}
+
+fn glyph_affine_with_units(g: &Glyph, units: f32) -> Affine {
+    let k = g.size as f64 / units as f64;
     let slant = if g.synth_italic { 0.21 } else { 0.0 };
     let (hs, vs) = (g.h_scale as f64, g.v_scale as f64);
     Affine::new([k * hs, 0.0, slant * k * vs * hs, -k * vs, 0.0, 0.0])
@@ -279,6 +287,7 @@ pub fn layout_doc(doc: &TextDoc) -> TextLayout {
     out.chars_no_space = nospace;
     out.words = words;
     let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut last_units = None;
     for (li, line) in lay.lines.iter().enumerate() {
         let o = to_layer * Point::new(line.x as f64, line.baseline as f64);
         out.line_boxes.push([o.x, o.y, line.width as f64, (line.ascent + line.descent) as f64]);
@@ -296,8 +305,16 @@ pub fn layout_doc(doc: &TextDoc) -> TextLayout {
             let src = text[g.cluster..].chars().next().unwrap_or(' ');
             let st = styles.get(g.run);
             let ch = if st.is_some_and(|s| s.all_caps) { src.to_uppercase().next().unwrap_or(src) } else { src };
-            let mut path = glyph_outline(g);
-            let mut outline_xf = glyph_affine(g);
+            let units = match last_units {
+                Some((face, units)) if face == g.face => units,
+                _ => {
+                    let units = fonts::face(g.face).units_per_em();
+                    last_units = Some((g.face, units));
+                    units
+                }
+            };
+            let mut outline_xf = glyph_affine_with_units(g, units);
+            let mut path = glyph_outline_with(g, || outline_xf);
             let line_end = if g.x < content_end { content_end } else { trailing_space_end };
             let next_x = lay.glyphs.get(gi + 1).filter(|_| line.glyphs.contains(&(gi + 1))).map(|n| n.x).unwrap_or(line_end);
             let advance = (next_x - g.x) as f64;
@@ -545,6 +562,26 @@ pub fn char_glyph_style(s: &CharStyle, ch: char) -> (BezPath, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outline_scale_tracks_face_and_style_changes() {
+        let mut doc = TextDoc::plain("AAAA");
+        doc.apply_style(0..4, |s| s.font = "Inter".into());
+        doc.apply_style(1..3, |s| s.font = "JetBrains Mono".into());
+        doc.apply_style(2..3, |s| {
+            s.size = 71.0;
+            s.faux_italic = true;
+            s.h_scale = 125.0;
+        });
+        let layout = layout_doc(&doc);
+        assert_ne!(layout.glyphs[0].face, layout.glyphs[1].face);
+        for g in &layout.glyphs {
+            let style = &layout.styles[g.run];
+            let scale = g.size / f64::from(fonts::face(g.face).units_per_em());
+            assert_eq!(g.outline_xf.as_coeffs()[0], scale * f64::from((style.h_scale / 100.0) as f32));
+            assert_eq!(g.path, g.outline_xf * (*outline_units(g.face, g.gid).unwrap()).clone());
+        }
+    }
 
     #[test]
     fn a_line_s_trailing_spaces_each_keep_their_width() {

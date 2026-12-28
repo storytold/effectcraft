@@ -198,9 +198,11 @@ impl Backend {
                 c.check_discovered(id, &params, &mut |query, p| self.run(query, p))?;
             }
             for lookup in lookups {
-                let found = match lookup {
+                let found = match &lookup {
                     Lookup::ProjectFile | Lookup::ProjectRead | Lookup::QueueDefault => self.run("project.summary", json!({}))?,
                     Lookup::RenderOutputs => self.run("renderQueue.list", json!({}))?,
+                    // Checked from the template file itself: the app's reply is its own manifest.
+                    Lookup::TemplateMedia(_) => Value::Null,
                 };
                 c.check_lookup(&lookup, &found)?;
             }

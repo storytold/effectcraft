@@ -117,7 +117,7 @@ pub fn schedule_flush() {
         let mut failed: Vec<String> = vec![];
         let mut error = None;
         loop {
-            let pending: Vec<_> = STORE.lock().take_pending().into_iter().filter(|p| !failed.contains(&p.key)).collect();
+            let pending = STORE.lock().take_unfailed(&failed);
             if pending.is_empty() {
                 break;
             }
@@ -257,6 +257,11 @@ pub fn snapshot(s: &Session, now: f64, min_secs: f64) {
         return;
     }
     SNAP.with(|c| c.set((rev, now)));
+    // Opening refuses an id counter past the limit: keep the last restorable snapshot and its
+    // record rather than replace them with one the next visit can't open.
+    if s.project.check_next_id_savable().is_err() {
+        return;
+    }
     let meta = SnapshotMeta { path: s.path.clone(), dirty: s.is_dirty(), state: serde_json::to_value(&s.state).ok(), saved: 0.0 };
     let key = serde_json::to_string(&meta).unwrap_or_default();
     if rev == s.revision && LAST_META.with(|m| *m.borrow() == key) {
@@ -288,7 +293,7 @@ pub fn restore(s: &mut Session) -> bool {
     };
     s.replace_project(p, meta.path.clone());
     if let Some(st) = meta.state.and_then(|v| serde_json::from_value(v).ok()) {
-        s.state = st;
+        s.restore_editor_state(st);
     }
     if meta.dirty {
         // Unsaved changes stay unsaved.

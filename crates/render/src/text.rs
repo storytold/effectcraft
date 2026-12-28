@@ -64,7 +64,7 @@ pub struct CharXf {
     pub axes: [([u8; 4], f64); 4],
     pub n_axes: u8,
     /// Front / Bevel / Side / Back Color of the extruded character (Advanced 3D), by
-    /// `effectcraft_model::extrude::Surface` index, and the selection each was set with.
+    /// `effectcraft_model::extrude::OutlineSurface` index, and the selection each was set with.
     pub surface: [Option<[f32; 4]>; 4],
     pub surface_k: [f32; 4],
 }
@@ -97,7 +97,7 @@ impl CharXf {
 }
 
 /// Animator property match ids of Front / Bevel / Side / Back Color, in
-/// `effectcraft_model::extrude::Surface::ALL` order.
+/// `effectcraft_model::extrude::OutlineSurface::ALL` order.
 pub const SURFACE_ANIM_PROPS: [&str; 4] = ["frontColor", "bevelColor", "sideColor", "backColor"];
 
 /// Animator property match id of a Variable Font Axes property (`axis_wght`).
@@ -547,6 +547,25 @@ pub fn substitute(ch: char, x: &CharXf) -> Option<char> {
         }
     }?;
     (out != ch).then_some(out)
+}
+
+/// Whether measuring this text can be skipped without losing expression
+/// reads or font dependencies. The bundled regular face covers printable
+/// ASCII. Other characters, style runs and substitutions may use fallback.
+pub(crate) fn plain_bundled_text(ctx: &EvalCtx, layer: &Layer) -> bool {
+    use effectcraft_text::fonts;
+    if layer.is_3d() || !ctx.property_overrides.is_empty() || !ctx.media_overrides.is_empty() || crate::cache::has_expression(&layer.props) {
+        return false;
+    }
+    let Some(text) = layer.props.sub("text") else { return false };
+    let Some(source) = text.get("sourceText") else { return false };
+    let Value::Text(doc) = &source.value else { return false };
+    source.keys.is_empty()
+        && text.sub("animators").is_none_or(|a| a.children.is_empty())
+        && doc.runs.is_empty()
+        && doc.font == fonts::DEFAULT_FAMILY
+        && doc.style == "Regular"
+        && doc.text.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
 }
 
 /// The Source Text value at the current time.
@@ -1146,6 +1165,8 @@ fn empty_text_frame(lay: &TextLayout, on_path: Option<&(PathMeasure, bool, bool,
 /// Outlines of all glyphs in layer space with their animation state (for text → shapes, bounds
 /// and hit testing).
 pub fn glyph_paths(ctx: &EvalCtx, layer: &Layer) -> Vec<(BezPath, CharXf)> {
+    #[cfg(test)]
+    tests::GLYPH_PATH_CALLS.set(tests::GLYPH_PATH_CALLS.get() + 1);
     text_geom(ctx, layer).map(|t| t.glyphs.iter().map(|g| (g.path(), g.xf)).collect()).unwrap_or_default()
 }
 
