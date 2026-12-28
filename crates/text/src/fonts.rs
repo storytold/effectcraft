@@ -126,7 +126,10 @@ fn walk(roots: &[PathBuf], out: &mut Vec<PathBuf>) {
                 if depth < 8 {
                     queue.push_back((p, depth + 1));
                 }
-            } else if p.extension().and_then(std::ffi::OsStr::to_str).is_some_and(|x| matches!(x.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc" | "otc"))
+            } else if p
+                .extension()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|x| matches!(x.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc" | "otc"))
             {
                 out.push(p);
             }
@@ -355,19 +358,21 @@ struct Db {
 /// Keep the compiled-in regular face available independently of discovery results.
 fn bundled_default_face() -> Arc<Face> {
     let info =
-        read_faces_bytes(INTER_REGULAR).into_iter().next().map(|n| info_from(n, FaceData::Static(INTER_REGULAR), "bundled")).unwrap_or_else(|| FaceInfo {
-            family: DEFAULT_FAMILY.into(),
-            style: "Regular".into(),
-            weight: 400,
-            italic: false,
-            index: 0,
-            data: FaceData::Static(INTER_REGULAR),
-            origin: "bundled",
-            native_family: None,
-            full_name: "Inter Regular".into(),
-            postscript: Some("Inter-Regular".into()),
-            variable: false,
-            instances: Vec::new(),
+        read_faces_bytes(INTER_REGULAR).into_iter().next().map(|n| info_from(n, FaceData::Static(INTER_REGULAR), "bundled")).unwrap_or_else(|| {
+            FaceInfo {
+                family: DEFAULT_FAMILY.into(),
+                style: "Regular".into(),
+                weight: 400,
+                italic: false,
+                index: 0,
+                data: FaceData::Static(INTER_REGULAR),
+                origin: "bundled",
+                native_family: None,
+                full_name: "Inter Regular".into(),
+                postscript: Some("Inter-Regular".into()),
+                variable: false,
+                instances: Vec::new(),
+            }
         });
     Arc::new(Face { id: 0, info, bytes: OnceLock::new(), file_meta: OnceLock::new(), shaper: OnceLock::new() })
 }
@@ -406,6 +411,9 @@ pub fn add_source(src: &dyn FontSource) -> usize {
             n += 1;
         }
     }
+    // A rescan can replace a file without adding a new family or style.
+    file_ranges().write().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    fallback_cache().write().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
     // A new face can belong to one of a script's usual families.
     family_faces_cache().write().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
     n
@@ -648,7 +656,8 @@ pub fn resolve(family: &str, style: &str) -> Resolved {
         return r;
     }
     // Inter is bundled; face 0 (the first bundled face) is the last resort.
-    let mut r = resolve_in(DEFAULT_FAMILY, style).unwrap_or(Resolved { face: 0, synth_bold: false, synth_italic: false, missing: true, instance: None });
+    let mut r =
+        resolve_in(DEFAULT_FAMILY, style).unwrap_or(Resolved { face: 0, synth_bold: false, synth_italic: false, missing: true, instance: None });
     r.missing = !family.is_empty() && !family.eq_ignore_ascii_case(DEFAULT_FAMILY);
     r
 }
@@ -681,7 +690,8 @@ fn resolve_in(family: &str, style: &str) -> Option<Resolved> {
     if fam.is_empty() {
         return None;
     }
-    let instance_named = |f: &Face, name: &str| f.info.instances.iter().position(|i| i.style.eq_ignore_ascii_case(name)).and_then(|i| u16::try_from(i).ok());
+    let instance_named =
+        |f: &Face, name: &str| f.info.instances.iter().position(|i| i.style.eq_ignore_ascii_case(name)).and_then(|i| u16::try_from(i).ok());
     // A face's own style (a variable face's is its default instance) needs no axis values.
     if let Some(f) = fam.iter().find(|f| f.info.style.eq_ignore_ascii_case(style)) {
         return Some(Resolved { face: f.id, synth_bold: false, synth_italic: false, missing: false, instance: None });
@@ -838,9 +848,19 @@ const SIMPLIFIED_CHINESE_FAMILIES: &[&str] = &[
 /// the glyph forms (`东` against `東`'s neighbours, `直`, `骨`), so one list for both drew a
 /// Traditional interface with Simplified forms - the faces do not differ in *coverage*, which is
 /// what the fallback search checks, so the script has to pick the list.
-const TRADITIONAL_CHINESE_FAMILIES: &[&str] =
-    &["Microsoft JhengHei", "MingLiU", "PingFang TC", "Heiti TC", "Hiragino Sans CNS", "Songti TC", "Noto Sans CJK TC", "Noto Sans TC", "Source Han Sans TC"];
-const KOREAN_FAMILIES: &[&str] = &["Malgun Gothic", "Gulim", "Apple SD Gothic Neo", "Noto Sans CJK KR", "Noto Sans KR", "Source Han Sans KR", "NanumGothic"];
+const TRADITIONAL_CHINESE_FAMILIES: &[&str] = &[
+    "Microsoft JhengHei",
+    "MingLiU",
+    "PingFang TC",
+    "Heiti TC",
+    "Hiragino Sans CNS",
+    "Songti TC",
+    "Noto Sans CJK TC",
+    "Noto Sans TC",
+    "Source Han Sans TC",
+];
+const KOREAN_FAMILIES: &[&str] =
+    &["Malgun Gothic", "Gulim", "Apple SD Gothic Neo", "Noto Sans CJK KR", "Noto Sans KR", "Source Han Sans KR", "NanumGothic"];
 /// The platforms' plain text families for the other scripts the bundled fonts lack, in the same
 /// order (Windows, macOS, then the Linux/Noto names).
 const ARABIC_FAMILIES: &[&str] = &["Segoe UI", "Tahoma", "Geeza Pro", "Noto Sans Arabic", "Noto Naskh Arabic", "DejaVu Sans", "Arial"];
@@ -1000,8 +1020,15 @@ fn file_covers(f: &Face, c: char) -> bool {
         return f.has_char(c);
     }
     let FaceData::File(p) = &f.info.data else { return f.has_char(c) };
-    let key = (std::path::PathBuf::from(p), f.info.index);
-    let known = file_ranges().read().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key).cloned();
+    let stamp = || {
+        let meta = std::fs::metadata(p).ok()?;
+        Some((meta.len(), meta.modified().ok()?))
+    };
+    let key = (std::path::PathBuf::from(p), f.info.index, stamp());
+    let (known, room) = {
+        let cache = file_ranges().read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        (cache.get(&key).cloned(), cache.len() < MAX_COVERAGE_FILES)
+    };
     if let Some(ranges) = &known
         && !ranges_contain(ranges, c)
     {
@@ -1011,7 +1038,7 @@ fn file_covers(f: &Face, c: char) -> bool {
     // that), and once more for a character it maps, to see that the glyph draws.
     let Ok(data) = std::fs::read(p) else { return false };
     let Ok(font) = FontRef::from_index(&data, f.info.index) else { return false };
-    if known.is_none() {
+    if room && known.is_none() && key.2.is_some() && stamp() == key.2 {
         let ranges = Arc::new(cmap_ranges(&font));
         let mut cache = file_ranges().write().unwrap_or_else(std::sync::PoisonError::into_inner);
         if cache.len() < MAX_COVERAGE_FILES {
@@ -1027,7 +1054,8 @@ fn file_covers(f: &Face, c: char) -> bool {
 /// Most files whose character ranges are remembered (an inventory is a few thousand at most).
 const MAX_COVERAGE_FILES: usize = 16_384;
 
-type FileRanges = RwLock<std::collections::HashMap<(std::path::PathBuf, u32), Arc<Vec<(u32, u32)>>>>;
+type CoverageKey = (std::path::PathBuf, u32, Option<(u64, std::time::SystemTime)>);
+type FileRanges = RwLock<std::collections::HashMap<CoverageKey, Arc<Vec<(u32, u32)>>>>;
 
 /// The characters each unloaded font file's cmap maps, as sorted inclusive ranges: the last-resort
 /// search for each new block of characters would otherwise read every installed file again.
@@ -1037,7 +1065,10 @@ fn file_ranges() -> &'static FileRanges {
 }
 
 fn cmap_ranges(font: &FontRef) -> Vec<(u32, u32)> {
-    let mut points: Vec<u32> = font.charmap().mappings().filter(|(_, g)| g.to_u32() != 0).map(|(c, _)| c).collect();
+    let cmap = font.charmap();
+    let mut points: Vec<u32> = cmap.mappings().filter(|(_, g)| g.to_u32() != 0).map(|(c, _)| c).collect();
+    // Symbol fonts can also map the low byte through U+F000..U+F0FF.
+    points.extend((0u8..=255).map(char::from).filter(|&c| cmap.map(c).is_some_and(|g| g.to_u32() != 0)).map(u32::from));
     points.sort_unstable();
     points.dedup();
     let mut out: Vec<(u32, u32)> = Vec::new();
