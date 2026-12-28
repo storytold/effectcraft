@@ -743,7 +743,9 @@ mod tests {
         }
         let held: usize = s.journal.iter().map(|(_, p)| p["large"].as_str().map_or(0, str::len)).sum();
         assert!(held <= super::MAX_JOURNAL_BYTES, "{held} bytes held");
-        assert!(s.journal.len() > 1 && s.journal.last().unwrap().1["name"] == format!("Null {}", made - 1));
+        let kept: Vec<&str> = s.journal.iter().map(|(_, p)| p["name"].as_str().unwrap()).collect();
+        let newest: Vec<String> = (made - kept.len()..made).map(|i| format!("Null {i}")).collect();
+        assert!(kept.len() > 1 && kept == newest, "the newest steps in a row, not {kept:?}");
         let text = super::export(&s, None);
         let exported = text.lines().count() - 1;
         assert!(text.lines().last().unwrap().contains(&format!("Null {}", made - 1)));
