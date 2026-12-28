@@ -61,6 +61,10 @@ fn mask_plane(ctx: &EffectCtx, b: &Buf, idx: &[u32]) -> Option<Plane> {
     if shapes.is_empty() {
         return None;
     }
+    if let [shape] = shapes.as_slice() {
+        // Inner/Outer Key uses the outline regardless of the mask's inversion flag.
+        return Some(crate::util::polygon_plane(b, &shape.points, false));
+    }
     let (w, h) = (b.img.width as usize, b.img.height as usize);
     let mut pl = Plane::new(w, h);
     let inv = 1.0 / b.scale.max(1e-9);
@@ -500,6 +504,14 @@ mod tests {
         let out = run_fx("ec.key.innerouter", &[("foreground", Value::Enum(1))], img.clone(), 0.0, env);
         assert!((out.img.get(10, 10)[3] - 1.0).abs() < 1e-6);
         assert_eq!(out.img.get(1, 1)[3], 0.0);
+        let missing = run_fx("ec.key.innerouter", &[("foreground", Value::Enum(2))], img.clone(), 0.0, env);
+        assert_eq!(missing.img.data, img.data);
+        let inverted = [MaskShape { inverted: true, ..masks[0].clone() }];
+        let env = EffectEnv { masks: &inverted, ..Default::default() };
+        let vals = [("foreground", Value::Enum(1)), ("singleMaskHighlightRadius", num(0.0))];
+        let single = run_fx("ec.key.innerouter", &vals, img.clone(), 0.0, env);
+        assert_eq!(single.img.get(10, 10)[3], 1.0);
+        assert_eq!(single.img.get(1, 1)[3], 0.0);
         // Two masks: unknown band estimated from colour.
         let mut img2 = Image::filled(20, 20, [0.0, 0.0, 1.0, 1.0]);
         for y in 0..20 {

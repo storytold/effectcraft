@@ -103,7 +103,7 @@ mod tests {
 
             let launcher_delimited =
                 parse(BuildFlavor::NightlyV1, args(&["--launch-profile", "nightly-v1", "--profile-root", absolute(), "--", flag])).unwrap();
-            assert!(launcher_delimited.is_version_query(), "launcher -- {flag}");
+            assert!(!launcher_delimited.is_version_query(), "after `--`, {flag} is left to the app's own arguments");
         }
 
         let not_version = parse(BuildFlavor::NightlyV1, args(&["--launch-profile", "nightly-v1", "--profile-root", absolute(), "--help"])).unwrap();

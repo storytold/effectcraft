@@ -89,12 +89,13 @@ fn open_input(bytes: Vec<u8>) -> Result<bool, String> {
             crashed(s.execute("layer.tree", json!({ "comp": comp, "layer": layer, "depth": 3, "time": 1.0 })))?;
         }
     }
-    // The first frame the viewer shows, at thumbnail size.
+    // The first frame the viewer shows, at thumbnail size, through the 3D view it opened with.
     if let Some(id) = s.state.active_comp
         && let Some(c) = s.project.comp(id)
     {
         let scale = (32.0 / f64::from(c.width.max(c.height).max(1))).min(1.0);
-        effectcraft_render::render_frame(&s.project, id, effectcraft_time::Tick::from_seconds_f64(1.0), scale);
+        let opts = effectcraft_render::RenderOpts { scale, view: s.view_camera(id), ..Default::default() };
+        effectcraft_render::Renderer::new(&s.project, &effectcraft_render::NoFootage, opts).comp_frame(id, effectcraft_time::Tick::from_seconds_f64(1.0));
     }
     Ok(true)
 }
@@ -118,10 +119,11 @@ fn run_guarded(bytes: Vec<u8>, deadline: Duration) -> Result<bool, String> {
     rx.recv_timeout(deadline).unwrap_or_else(|_| Err(format!("hang: no result within {deadline:?}")))
 }
 
-/// Small projects covering what a project holds: the empty project, and the demo cut down to
-/// one layer of one comp at a time (shape, text, solid, precomp, camera, light, null, effects,
-/// masks, expressions; other comps keep their first layer), each as JSON and as XML. The whole
-/// demo (700 kB) would make every input slow.
+/// Small projects covering what a project holds: the empty project, the demo cut down to one
+/// layer of one comp at a time (shape, text, solid, precomp, camera, light, null, effects,
+/// masks, expressions; other comps keep their first layer), and a 3D comp saved with four views
+/// and a moved view camera (`views3d`, `viewLayout`), each as JSON and as XML. The whole demo
+/// (700 kB) would make every input slow.
 fn seeds() -> Vec<Vec<u8>> {
     let demo = crate::demo::demo_project();
     let mut projects = vec![effectcraft_project::Project::default()];
@@ -138,9 +140,18 @@ fn seeds() -> Vec<Vec<u8>> {
             projects.push(p);
         }
     }
+    let mut files: Vec<String> = projects.iter().map(|p| p.to_file_json().unwrap()).collect();
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Views", "width": 64, "height": 36, "duration": 1})).unwrap();
+    let solid = s.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layers": [solid], "switch": "threeD", "value": true})).unwrap();
+    s.execute("view.layout", json!({"views": 4})).unwrap();
+    s.execute("view.setPaneView", json!({"pane": 2, "view": "left"})).unwrap();
+    s.execute("view.set3DView", json!({"view": "custom1"})).unwrap();
+    s.execute("camera.orbit", json!({"yaw": 40.0, "pitch": 10.0})).unwrap();
+    files.push(s.project.to_file_json_with_view(&s.saved_view(), false).unwrap());
     let mut out = vec![];
-    for p in projects {
-        let json = p.to_file_json().unwrap();
+    for json in files {
         out.push(crate::xml_project::to_xml(&json).unwrap().into_bytes());
         out.push(json.into_bytes());
     }
