@@ -497,6 +497,7 @@ fn cryptomatte_selects_by_name_and_wildcard() {
     assert_eq!(w.get(2, 5)[3], 1.0);
     assert_eq!(w.get(12, 5)[3], 0.0);
     assert!(wild("*ight", "right") && wild("r*t", "right") && !wild("x*", "right"));
+    assert!(wild("a*b*c", "aXbYc") && !wild("a*b*c", "aXcYb") && wild("*", "") && !wild("ab*ba", "aba"));
     let hex = format!("<{:08x}>", crypto_hash("left"));
     assert_eq!(selection_hashes(&hex, None), vec![crypto_hash("left")]);
 }
@@ -916,4 +917,13 @@ fn declared_aux_needs_render_as_all_channels() {
         assert_eq!(bits(&got), bits(&want), "{id} {vals:?}: {keep:?}");
     }
     assert_eq!(aux_needs("ec.blur.gaussian", &crate::Params::default()), None, "not declared: all");
+}
+
+/// A selection with very many stars must match in linear time, not recurse per star.
+#[test]
+fn cryptomatte_wildcard_with_many_stars_is_fast() {
+    let name = "a".repeat(40000);
+    assert!(wild(&"a*".repeat(30000), &name));
+    assert!(!wild(&format!("{}b", "a*".repeat(30000)), &name));
+    assert!(!wild(&format!("{}b*", "a*".repeat(30)), &"a".repeat(200)));
 }

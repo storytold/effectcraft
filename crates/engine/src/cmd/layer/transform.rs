@@ -1,7 +1,7 @@
 use super::create::{color_p, pixel_aspect_p};
 use super::{
     EngineError, ItemKind, KV, LayerId, LayerSource, PropGroup, Result, Session, Tick, Value, bad, has_layers, json, layer_mut, layer_p, layers_p, limits,
-    str_p, unlocked,
+    str_p, uint_p, unlocked,
 };
 
 /// Move Position and every key, keeping spatial handles relative to their key values.
@@ -185,8 +185,8 @@ pub(super) fn layer_settings(s: &mut Session, p: &Value) -> Result<Value> {
         _ => {}
     }
     let color = color_p(p, "color");
-    let w = p.get("width").and_then(Value::as_u64).map(limits::size);
-    let h = p.get("height").and_then(Value::as_u64).map(limits::size);
+    let w = uint_p(p, "width")?.map(limits::size);
+    let h = uint_p(p, "height")?.map(limits::size);
     let pixel_aspect = pixel_aspect_p(p)?;
     let name = str_p(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
     // An empty name gives a text layer its text's name again, as `layer.rename` does (#3233);

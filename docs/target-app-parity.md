@@ -922,7 +922,9 @@ re-rendered per sub-sample; nested comp markers on the precomp layer bar.
   frame rate and whether it is real time.
 - **Cache Frames When Idle** renders the work area in the background after a second of quiet.
 - **Edit ▸ Purge**: disk and snapshot purges keep the RAM preview; memory purges also drop
-  decoded footage frames.
+  decoded footage frames. All Cache…, All Memory & Disk Cache…, All Disk Cache…, All 3D Cache…
+  and Settings ▸ Disk ▸ Empty Disk Cache ask first and say what goes (#4895), and ask again when
+  another disk cache takes the place of the one described.
 
 Not yet: content-keyed RAM frames (an edit drops every comp's RAM frames; the disk cache keeps
 content keys), audio scrubbing, four snapshot slots.
@@ -937,8 +939,10 @@ on disk is left as it was). Increment and Save and Save a Copy keep an XML proje
 XML; a file that isn't a project says so by name. A corrupt or hostile project opens within the
 limits the commands use (#788): compositions, solids and footage at most 30,000 × 30,000 px (as in
 After Effects), frame rates 0.001–1000 fps, pixel aspect 0.1–10, compositions at least one frame
-long and 2–64 motion-blur samples; `file.open` lists what it corrected (`repaired`) and a toast
-names it.
+long and 2–64 motion-blur samples, and saved 3D view cameras at most 1e10 in any coordinate (the
+distance is cut along the view's direction, so the view does not turn), 1e6 in
+perspective zoom and 3e4 in orthographic scale (one that can't be drawn opens at its default);
+`file.open` lists what it corrected (`repaired`) and a toast names it.
 
 ### Update: M3.13 menu bar
 

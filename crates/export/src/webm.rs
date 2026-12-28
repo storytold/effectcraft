@@ -2,7 +2,7 @@
 //!
 //! The WebM container is written from the Matroska / WebM specifications (IETF RFC 8794 EBML,
 //! the Matroska element registry and the WebM container guidelines): EBML header, Segment
-//! (size patched at the end), Info, Tracks and one Cluster per render batch. Video frames are
+//! (size patched at the end), Info, Tracks and one Cluster per group of frames. Video frames are
 //! SimpleBlocks; with alpha (Channels: RGB + Alpha) each frame is a BlockGroup whose
 //! BlockAdditional (BlockAddID 1) carries a second VP9 frame coding the alpha channel as luma,
 //! with `AlphaMode` 1 on the track, as WebM defines. VP9 comes from `craft_video::vp9` (key
@@ -18,15 +18,12 @@ use std::io::{Seek, SeekFrom, Write};
 use craft_audio::opus::encoder as opus;
 use craft_audio::pcm_export;
 use effectcraft_project::Comp;
-use effectcraft_project::render_queue::{AudioFormat, Channels};
+use effectcraft_project::render_queue::{AudioFormat, Channels, OPUS_RATE};
 use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
-use web_time::Instant;
 
-use crate::encode::{mix, pcm_bytes};
-use crate::pipeline::Stage;
-use crate::{Cx, ExportError, Report, Result, State, batch_size, io, wants_audio};
-
-pub(crate) const OPUS_RATE: u32 = 48_000;
+use crate::encode::{Codes, mix, output_codes, pcm_bytes};
+use crate::pipeline::{Beside, Stage};
+use crate::{Cx, ExportError, Report, Result, State, io, wants_audio};
 
 // Element ids (with their length markers).
 pub(crate) const EBML: u32 = 0x1A45_DFA3;
@@ -70,6 +67,22 @@ pub(crate) fn el_uint(out: &mut Vec<u8>, id: u32, v: u64) {
 
 pub(crate) fn el_float(out: &mut Vec<u8>, id: u32, v: f64) {
     el(out, id, &v.to_be_bytes());
+}
+
+/// Video ▸ `Colour` (RFC 9559): the frames' matrix, range, transfer and primaries as H.273 code
+/// points, with Range 1 (broadcast), the limited range every encoder here writes (#2925). VP9's
+/// own `color_space` only carries the matrix and range, so without this a Rec. 2020, P3, PQ or
+/// HLG render reads as BT.709. Each writer passes its own codes, since the VP9 and AV1 paths
+/// convert to Y'CbCr separately; both convert with BT.709 today, so both say matrix 1. Renders have
+/// no mastering display or content light levels, so there is no `MasteringMetadata`, `MaxCLL` or
+/// `MaxFALL` to write.
+fn colour(video: &mut Vec<u8>, c: Codes) {
+    let mut colour = vec![];
+    el_uint(&mut colour, 0x55B1, c.matrix.into()); // MatrixCoefficients
+    el_uint(&mut colour, 0x55B9, 1); // Range: broadcast
+    el_uint(&mut colour, 0x55BA, c.transfer.into()); // TransferCharacteristics
+    el_uint(&mut colour, 0x55BB, c.primaries.into()); // Primaries
+    el(video, 0x55B0, &colour);
 }
 
 pub(crate) fn el_str(out: &mut Vec<u8>, id: u32, s: &str) {
@@ -149,8 +162,9 @@ pub(crate) fn frame_ms(rate: FrameRate, k: u64) -> i64 {
 }
 
 /// The video TrackEntry body (track 1): codec id, optional CodecPrivate, default duration and
-/// size; `alpha` adds the alpha-mode flags.
-pub(crate) fn video_track(codec: &str, private: Option<&[u8]>, rate: FrameRate, w: u32, h: u32, alpha: bool) -> Vec<u8> {
+/// size; `alpha` adds the alpha-mode flags; `codes` describes the frames as the writer converted
+/// them ([`colour`]).
+pub(crate) fn video_track(codec: &str, private: Option<&[u8]>, rate: FrameRate, w: u32, h: u32, alpha: bool, codes: Codes) -> Vec<u8> {
     let mut v = vec![];
     el_uint(&mut v, 0xD7, 1);
     el_uint(&mut v, 0x73C5, 1);
@@ -170,6 +184,7 @@ pub(crate) fn video_track(codec: &str, private: Option<&[u8]>, rate: FrameRate, 
     if alpha {
         el_uint(&mut video, 0x53C0, 1);
     }
+    colour(&mut video, codes);
     el(&mut v, 0xE0, &video);
     v
 }
@@ -285,13 +300,15 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         height: h,
         quality,
         full_range: false,
-        keyframe_interval: if job.output.keyframe_interval > 0 { job.output.keyframe_interval } else { (fps * 2.0).round().max(1.0) as u32 },
+        keyframe_interval: job.output.keyint(fps),
         target_kbps: job.output.webm_bitrate.then_some(job.output.bitrate_kbps.max(50)),
         frame_rate: fps,
         loop_filter: true,
     };
-    let mut color_enc = craft_video::vp9::Vp9Encoder::new(cfg.clone());
-    let mut alpha_enc = alpha.then(|| craft_video::vp9::Vp9Encoder::new(cfg.clone()));
+    let mut gops = crate::gop::Gops::new(job, cfg.keyframe_interval, w, h, st.total, || {
+        let make = || craft_video::vp9::Vp9Encoder::new(cfg.clone());
+        Ok((make(), alpha.then(make)))
+    })?;
     let with_audio = wants_audio(job);
     let (span_start, span_end) = job.settings.span(comp);
     let mut audio = OpusTrack::new(job, with_audio, span_start)?;
@@ -299,10 +316,13 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     let frame_ms = |k: u64| frame_ms(rate, k);
     let duration_ms = frame_ms(total) as f64;
 
-    let path = job.place(job.path, 1);
+    let path = job.place_stream(w, h, total, rate.as_f64(), with_audio);
     // Each write is timed before its error is passed on: a failed export's line keeps the time.
     let mut file = job.timed(Stage::Write, || job.create(&path))?;
-    let v = video_track("V_VP9", None, rate, w, h, alpha);
+    // craft-video's `vp9::rgba_to_yuv420` converts with BT.709 whatever the output space, and the
+    // bitstream says `CS_BT_709`, so this track says matrix 1 too.
+    let codes = Codes { matrix: 1, ..output_codes(&job.project.settings, job.output.channels) };
+    let v = video_track("V_VP9", None, rate, w, h, alpha, codes);
     let (head, size_pos, seg_start) = webm_head(duration_ms, &v, &audio);
     job.timed(Stage::Write, || file.write_all(&head).map_err(io))?;
     let mut seg_len = head.len() as u64 - seg_start;
@@ -311,47 +331,79 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         audio.until(job, until, finish, |ms, data| frames.push(Frame { ms, track: 2, key: true, prev_ms: None, data, alpha: None }))
     };
 
-    let batch = batch_size();
+    let window = crate::admission::admit(job, comp, st.total);
+    let mut frames = Vec::new();
+    let channels = if alpha { Channels::Rgba } else { colour_channels };
+    let render = |_: u64, img: effectcraft_raster::Image| job.pixels(&img, comp, channels, w, h);
+    let batch_frames = |ks| job.frames(comp, ks, render);
+    // The colour and alpha VP9 streams of frame `k`, side by side.
+    // Under pressure keep VP9 scratch on the calling thread: no colour/alpha join.
+    let limited = window.limited();
+    let encode_frame = |(color_enc, alpha_enc): &mut (craft_video::vp9::Vp9Encoder, Option<craft_video::vp9::Vp9Encoder>), px: &[u8], k: u64| {
+        let mut encode_color = || {
+            let (y, u, vv) = craft_video::vp9::rgba_to_yuv420(px, w, h, false);
+            color_enc.encode_frame(&y, &u, &vv, false)
+        };
+        let mut encode_alpha = || {
+            alpha_enc.as_mut().map(|ea| {
+                let (y, u, vv) = craft_video::vp9::alpha_to_yuv420(px, w, h);
+                ea.encode_frame(&y, &u, &vv, false).data
+            })
+        };
+        let (color, a) = if limited { (encode_color(), encode_alpha()) } else { rayon::join(encode_color, encode_alpha) };
+        Frame { ms: frame_ms(k), track: 1, key: color.key, prev_ms: (k > 0).then(|| frame_ms(k - 1)), data: color.data, alpha: a }
+    };
+    let beside = Beside::shared();
+    // Parallel GOPs render their own frames; a single stream renders one batch ahead.
+    let parallel = gops.parallel();
     let mut i = 0;
+    let mut end = window.movie_end(0, total);
+    let mut pixels = if parallel { Vec::new() } else { batch_frames((i..end).collect()).await };
     while i < total {
-        let end = (i + batch).min(total);
-        // Frames render in parallel; the VP9 streams (inter-coded) encode in order, colour and
-        // alpha side by side.
-        let pixels: Vec<Vec<u8>> =
-            job.frames(comp, (i..end).collect(), |_, img| job.pixels(&img, comp, if alpha { Channels::Rgba } else { colour_channels }, w, h)).await;
-        let mut frames: Vec<Frame> = Vec::with_capacity(pixels.len());
-        let t = Instant::now();
-        for (j, px) in pixels.iter().enumerate() {
-            let (color, a) = rayon::join(
-                || {
-                    let (y, u, vv) = craft_video::vp9::rgba_to_yuv420(px, w, h, false);
-                    color_enc.encode_frame(&y, &u, &vv, false)
+        let next_end = window.movie_end(end, total);
+        let encoded = if parallel {
+            gops.batch(
+                job,
+                comp,
+                i..end,
+                render,
+                |encoders, px, k| {
+                    let frame = encode_frame(encoders, px, k);
+                    let bytes = frame.data.capacity() + frame.alpha.as_ref().map_or(0, Vec::capacity);
+                    Ok((frame, bytes))
                 },
-                || {
-                    alpha_enc.as_mut().map(|ea| {
-                        let (y, u, vv) = craft_video::vp9::alpha_to_yuv420(px, w, h);
-                        ea.encode_frame(&y, &u, &vv, false).data
-                    })
-                },
-            );
-            let k = i + j as u64;
-            frames.push(Frame { ms: frame_ms(k), track: 1, key: color.key, prev_ms: (k > 0).then(|| frame_ms(k - 1)), data: color.data, alpha: a });
+                |n| st.advance(n),
+            )
+            .await?
+        } else {
+            // Keep the inter-frame encoder in order while rendering one batch ahead.
+            let encoders = gops.first();
+            let ready = std::mem::take(&mut pixels);
+            let encode =
+                || job.timed(Stage::Encode, || ready.into_iter().enumerate().map(|(j, px)| encode_frame(encoders, &px, i + j as u64)).collect::<Vec<_>>());
+            let (encoded, next) = job.beside(beside, batch_frames((end..next_end).collect()), encode).await?;
+            pixels = next;
+            encoded
+        };
+        frames.extend(encoded);
+        if window.ends_group(end, total) {
+            let t_end = if end >= total { span_end } else { job.settings.frame_time(comp, end) };
+            job.timed_if(with_audio, Stage::Audio, || audio_until(t_end, &mut frames, end >= total))?;
+            job.timed(Stage::Write, || -> Result<()> {
+                let c = cluster(&mut frames);
+                file.write_all(&c).map_err(io)?;
+                seg_len += c.len() as u64;
+                Ok(())
+            })?;
+            frames.clear();
         }
-        drop(pixels);
-        job.add_time(Stage::Encode, t);
-        let t_end = if end >= total { span_end } else { job.settings.frame_time(comp, end) };
-        job.timed_if(with_audio, Stage::Audio, || audio_until(t_end, &mut frames, end >= total))?;
-        job.timed(Stage::Write, || -> Result<()> {
-            let c = cluster(&mut frames);
-            file.write_all(&c).map_err(io)?;
-            seg_len += c.len() as u64;
-            Ok(())
-        })?;
-        st.advance(end - i)?;
+        if !parallel {
+            st.advance(end - i)?;
+        }
         i = end;
+        end = next_end;
     }
     if total == 0 {
-        let mut frames = vec![];
         job.timed_if(with_audio, Stage::Audio, || audio_until(span_end, &mut frames, true))?;
         if !frames.is_empty() {
             job.timed(Stage::Write, || -> Result<()> {
@@ -421,22 +473,46 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> R
     let (span_start, span_end) = job.settings.span(comp);
     let start = span_start.to_units_floor(sr as i64);
     let end = span_end.to_units_floor(sr as i64);
-    let n = (end - start).max(0) as usize;
-    let mut pcm = Vec::with_capacity(n * (channels * bytes_per_sample) as usize);
+    // Use the full sample count even on a 32-bit browser. Only a single
+    // block needs to fit in usize.
+    let frames = (end - start).max(0) as u64;
+    let header = audio_header(aiff, channels, sr, fmt, frames)?;
+    let data = frames * u64::from(channels * bytes_per_sample);
+    let size = header.len() as u64 + data + data % 2;
+    let streaming = job.sink.is_some() || job.options.strict_footage;
+    // A streamed file is opened before mixing, so like a movie it picks its storage once, at
+    // creation: the quota is not asked again during mixing. Buffering until after mixing would
+    // hold the whole PCM file in memory; only the deferred desktop branch below re-places it.
+    let mut path = if streaming { job.place(job.path, size) } else { String::new() };
+    // Sinks and strict file replacements are private until success. An
+    // ordinary desktop export must not truncate an existing file on cancel.
+    let mut file = if streaming {
+        let file = job.timed(Stage::Write, || job.create(&path))?;
+        file.check_size(size)?;
+        Some(file)
+    } else {
+        None
+    };
+    let mut deferred = Vec::new();
+    let writer: &mut dyn Write = match &mut file {
+        Some(out) => out,
+        None => &mut deferred,
+    };
+    let mut write = |bytes: &[u8]| job.timed(Stage::Write, || writer.write_all(bytes).map_err(io));
+    write(&header)?;
     // Mix in one-second blocks, reporting progress in frames.
-    let block = sr as usize;
-    let mut done = 0usize;
-    let total_frames = st.total.max(1);
+    let mut done = 0u64;
     let mut reported = 0u64;
-    while done < n {
-        let k = block.min(n - done);
+    while done < frames {
+        let k = u64::from(sr).min(frames - done);
         let sample = start + done as i64;
         let t = Tick::from_units(sample, i64::from(sr));
         let t = if t.to_units_floor(i64::from(sr)) < sample { Tick(t.0.saturating_add(1)) } else { t };
-        pcm.extend(job.timed(Stage::Audio, || pcm_bytes(&mix(job, t, k, sr), fmt, aiff)));
+        let pcm = job.timed(Stage::Audio, || pcm_bytes(&mix(job, t, k as usize, sr), fmt, aiff));
+        write(&pcm)?;
         done += k;
-        let now = (done as u64 * total_frames / n.max(1) as u64).min(total_frames);
-        if now > reported && st.total > 0 {
+        let now = (u128::from(done) * u128::from(st.total) / u128::from(frames)) as u64;
+        if now > reported {
             st.advance(now - reported)?;
             reported = now;
         }
@@ -444,20 +520,17 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> R
     if reported < st.total {
         st.advance(st.total - reported)?;
     }
-    let frames = (pcm.len() / usize::from(channels * bytes_per_sample)) as u64;
-    let mut out = audio_header(aiff, channels, sr, fmt, frames)?;
-    // Samples, then the pad byte of an odd-sized SSND or data chunk.
-    out.extend_from_slice(&pcm);
-    if pcm.len() % 2 == 1 {
-        out.push(0);
+    if data % 2 == 1 {
+        write(&[0])?;
     }
-    // Timed before the error is passed on: a failed export's line keeps the time.
-    let (path, bytes) = job.timed(Stage::Write, || -> Result<(String, u64)> {
-        let path = job.place(job.path, out.len() as u64);
-        let mut file = job.create(&path)?;
-        file.write_all(&out).map_err(io)?;
-        let bytes = file.finish()?;
-        Ok((path, bytes))
+    let bytes = job.timed(Stage::Write, || {
+        if let Some(file) = file {
+            file.finish()
+        } else {
+            // Space may have changed during mixing. Check only when ready to write.
+            path = job.place(job.path, size);
+            job.write_frame(&path, &deferred)
+        }
     })?;
     Ok(Report { path, frames: 0, width: 0, height: 0, seconds: 0.0, bytes, audio: true, log: None, overflow: vec![], timing: Default::default() })
 }

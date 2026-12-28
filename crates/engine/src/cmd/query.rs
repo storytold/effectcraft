@@ -3,7 +3,7 @@
 use effectcraft_project::{GroupKind, ItemKind, Layer, Node, PropGroup};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, b_p, comp_id, layer_p, str_p};
+use super::{CommandSpec, b_p, comp_id, layer_p, str_p, uint_fit};
 use crate::{EngineError, Result, Session, query};
 
 fn list(s: &mut Session, p: &Value) -> Result<Value> {
@@ -97,17 +97,43 @@ fn comp_info(s: &mut Session, p: &Value) -> Result<Value> {
     }))
 }
 
-/// The path segment that addresses child `i` of `g` (see `effectcraft_project::parse_path`): the match
-/// id (with `#n` when it is not the first sibling matching it), or `#index` when the match id is not
-/// path-safe (effects and other ids containing `.`).
-fn segment(g: &PropGroup, i: usize) -> String {
-    let c = &g.children[i];
-    let m = c.match_id();
-    if m.is_empty() || m.contains(['/', '.', '#', '@']) || m.parse::<u64>().is_ok() {
-        return format!("#{}", i + 1);
-    }
-    let n = g.children[..i].iter().filter(|x| x.match_id() == m || x.name().eq_ignore_ascii_case(m)).count() + 1;
-    if n == 1 { m.to_string() } else { format!("{m}#{n}") }
+/// Match ids that can be used literally in a path (see `effectcraft_project::parse_path`).
+fn named_segment(m: &str) -> bool {
+    !m.is_empty() && !m.contains(['/', '.', '#', '@']) && m.parse::<u64>().is_err()
+}
+
+/// Number matches in sibling order. Small groups and groups addressed mostly
+/// by position (e.g. effects) rarely scan enough siblings to pay for an index.
+fn segments(g: &PropGroup) -> impl Iterator<Item = String> + '_ {
+    use std::collections::HashMap;
+    let indexed = g.children.len() >= 256 && g.children.iter().filter(|c| named_segment(c.match_id())).nth(127).is_some();
+    let mut names = HashMap::<String, usize>::new();
+    let mut ids = HashMap::<&str, usize>::new();
+    g.children.iter().enumerate().map(move |(i, c)| {
+        let m = c.match_id();
+        let named = named_segment(m);
+        let earlier = if indexed {
+            // A name matches ignoring ASCII case, an id exactly. Count an
+            // overlapping sibling only by name, even if its own path is positional.
+            let count = if named { names.get(&m.to_ascii_lowercase()).copied().unwrap_or_default() + ids.get(m).copied().unwrap_or_default() } else { 0 };
+            *names.entry(c.name().to_ascii_lowercase()).or_default() += 1;
+            if named && !c.name().eq_ignore_ascii_case(m) {
+                *ids.entry(m).or_default() += 1;
+            }
+            count
+        } else if named {
+            g.children[..i].iter().filter(|x| x.match_id() == m || x.name().eq_ignore_ascii_case(m)).count()
+        } else {
+            0
+        };
+        if !named {
+            format!("#{}", i + 1)
+        } else if earlier == 0 {
+            m.to_string()
+        } else {
+            format!("{m}#{}", earlier + 1)
+        }
+    })
 }
 
 fn group_json(g: &PropGroup, path: &str, l: &Layer, t: effectcraft_time::Tick, depth: usize, max_depth: usize) -> Value {
@@ -116,15 +142,14 @@ fn group_json(g: &PropGroup, path: &str, l: &Layer, t: effectcraft_time::Tick, d
     } else {
         g.children
             .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let seg = segment(g, i);
+            .zip(segments(g))
+            .map(|(c, seg)| {
                 let cpath = if path.is_empty() { seg } else { format!("{path}/{seg}") };
                 match c {
                     Node::Prop(p) => {
                         let mut o = json!({"path": cpath, "uid": p.uid, "match": p.match_id, "name": p.name, "type": p.value.kind_name(), "value": p.value_at(l.layer_time(t)).to_json()});
                         if !p.keys.is_empty() {
-                            o["keys"] = json!(
+                            o["keys"] = Value::Array(
                                 p.keys
                                     .iter()
                                     .map(|k| json!({"time": k.time.seconds(), "value": k.value.to_json(), "in": k.in_interp.label(), "out": k.out_interp.label()}))
@@ -144,7 +169,8 @@ fn group_json(g: &PropGroup, path: &str, l: &Layer, t: effectcraft_time::Tick, d
             })
             .collect()
     };
-    let mut o = json!({"path": path, "uid": g.uid, "match": g.match_id, "name": g.name, "enabled": g.enabled, "children": children});
+    let mut o = json!({"path": path, "uid": g.uid, "match": g.match_id, "name": g.name, "enabled": g.enabled});
+    o["children"] = Value::Array(children);
     if depth >= max_depth && !g.children.is_empty() {
         // Not expanded at this `depth`: ask again with a larger one (or for this group's layer).
         o["truncated"] = json!(true);
@@ -166,7 +192,7 @@ fn layer_tree(s: &mut Session, p: &Value) -> Result<Value> {
     let c = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let idx = c.index_of(lid).unwrap_or(0);
     let l = c.layer(lid).ok_or(EngineError::NoComp)?;
-    let depth = p.get("depth").and_then(Value::as_u64).unwrap_or(16) as usize;
+    let depth = uint_fit::<usize>(p, "depth")?.unwrap_or(16);
     let t = p.get("time").and_then(Value::as_f64).map(effectcraft_time::Tick::from_seconds_f64).unwrap_or_else(|| s.time());
     let mut o = layer_json(l, idx);
     o["time"] = json!(t.seconds());
@@ -200,14 +226,15 @@ fn capabilities(s: &mut Session, _: &Value) -> Result<Value> {
         "gpu": s.accel.is_some(),
         "parity": {
             "target": "Adobe After Effects 2026",
-            "summary": PARITY,
+            "summary": format!("{PARITY} ({} registered)", fx.len()),
             "doc": "docs/target-app-parity.md",
         },
     }))
 }
 
 /// The headline of `docs/target-app-parity.md` (kept in sync by hand at each re-measure).
-const PARITY: &str = "≈91% feature breadth and ≈45% ready for real work (estimated parity with After Effects 2026 26.5, stage alpha); all After Effects effects present (307 registered)";
+const PARITY: &str =
+    "≈91% feature breadth and ≈45% ready for real work (estimated parity with After Effects 2026 26.5, stage alpha); all After Effects effects present";
 
 fn state(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(serde_json::to_value(&s.state).unwrap_or_default())
@@ -223,4 +250,34 @@ pub fn specs() -> Vec<CommandSpec> {
         query!("layer.tree", "Layer Property Tree", "{layer?, comp?, depth?, time? (comp s)} → nodes with `path`", layer_tree),
         query!("editor.state", "Editor State", "{}", state),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_tree_paths_resolve_through_aliases_and_positional_siblings() {
+        let mut g = PropGroup::new(1, "root", "Root");
+        let labels = [
+            ("x.y", "NAME"),
+            ("name", "Name"),
+            ("Name", "alias"),
+            ("name", "alias"),
+            ("@id", "name"),
+            ("42", "Alias"),
+            ("alias", "name"),
+            ("É", "é"),
+            ("é", "É"),
+            ("a/b", "NAME"),
+            ("", "name"),
+            ("x#1", "Name"),
+        ];
+        for (i, &(id, name)) in labels.iter().cycle().take(512).enumerate() {
+            g.children.push(PropGroup::new(i as u64 + 2, id, name).into());
+        }
+        for (child, path) in g.children.iter().zip(segments(&g)) {
+            assert_eq!(g.node(&path).unwrap().uid(), child.uid(), "{path}");
+        }
+    }
 }

@@ -45,6 +45,18 @@ impl FileDialog {
 /// #3084); the host catches that and answers with the error instead of taking the app down.
 pub type DialogDone = Box<dyn FnOnce(Result<Vec<String>, String>) + Send>;
 
+/// Artwork and plain text captured by a native clipboard read.
+#[derive(Default)]
+pub struct ClipboardSvgOffer {
+    pub svg: Option<String>,
+    pub text: Option<String>,
+    pub error: Option<String>,
+    pub changed: bool,
+}
+
+/// Starts a native SVG clipboard transfer with the paste event's text or bitmap.
+pub type ClipboardSvgRead = Box<dyn FnMut(Option<String>, Option<std::sync::Arc<egui::ColorImage>>) -> Option<std::sync::mpsc::Receiver<ClipboardSvgOffer>>>;
+
 /// Host hooks provided by the native app (file pickers etc.).
 #[derive(Default)]
 pub struct Hooks {
@@ -65,6 +77,10 @@ pub struct Hooks {
     pub pick_save_file: Option<Box<dyn Fn(&str, &str) -> Option<String>>>,
     /// The system clipboard's text (native menu Edit ▸ Paste into a text field).
     pub clipboard_text: Option<Box<dyn Fn() -> Option<String>>>,
+    /// Starts reading the system clipboard's native SVG flavor.
+    pub clipboard_svg: Option<ClipboardSvgRead>,
+    /// Whether the native clipboard currently advertises SVG artwork.
+    pub clipboard_svg_offered: bool,
     /// Application actions the OS performs (`app.hide`, `app.hideOthers`, `app.showAll` on
     /// macOS). Returns false when the host doesn't handle the id.
     pub app_action: Option<Box<dyn Fn(&str) -> bool>>,
@@ -75,6 +91,10 @@ pub struct Hooks {
     /// a drag over the window (#511), and on Linux a blocking desktop-portal dialog never pumps
     /// events, so the compositor marks the window as not responding (#1275).
     pub file_dialog_async: Option<Box<dyn Fn(FileDialog, DialogDone)>>,
+    /// File ▸ Import ▸ File… and Multiple Files… open EffectCraft's import file browser
+    /// (`panels::import_dialog`) instead of the pickers above, unless Settings ▸ Import ▸ Use
+    /// System File Dialog for Import is on. Set by the desktop app, which browses the local disk.
+    pub import_browser: bool,
     /// Shows a [`FileDialog`] and blocks until it closes: the picked paths (empty: cancelled).
     /// Scripts' file dialogs use it where [`Hooks::file_dialog_async`] isn't set (Windows); without
     /// it they fall back to the pickers above.

@@ -182,14 +182,22 @@ mod tests {
 
     fn scope(_: &AgentFolders) -> Result<AgentScope, String> {
         let gate: effectcraft_engine::CommandGate = Arc::new(|_: &mut effectcraft_engine::Session, _: &str, _: &Value| Ok(()));
-        Ok(AgentScope { gate, check_write: Box::new(|_| Ok(())), folders: json!({}), footage: Arc::new(|f| f) })
+        Ok(AgentScope {
+            gate,
+            check_write: Box::new(|_| Ok(())),
+            folders: json!({}),
+            footage: effectcraft_engine::FootageWrap { source: Arc::new(|f| f), recovery: Arc::new(|s| s) },
+        })
     }
 
+    /// Agents whose link has done its file work when `sync` returns.
     fn agents(dir: &std::path::Path, switch: AgentSwitch) -> Agents {
         let mut settings = AgentSettings::default();
         settings.control_port = 0;
-        Agents::new(Some(dir.to_path_buf()), "EffectCraft test".into(), switch, settings, Box::new(|_| Ok(())), Box::new(scope))
-            .with_default_folder(Some(dir.join("Agents")))
+        let mut agents = Agents::new(Some(dir.to_path_buf()), "EffectCraft test".into(), switch, settings, Box::new(|_| Ok(())), Box::new(scope))
+            .with_default_folder(Some(dir.join("Agents")));
+        agents.link = agents.link.map(|link| link.jobs(Arc::new(craft_host::InlineJobs)));
+        agents
     }
 
     #[test]

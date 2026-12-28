@@ -72,6 +72,14 @@ impl<P: Progress, R, K> Job<P, R, K> {
         Ok(self)
     }
 
+    /// Wait for the worker thread to end, leaving the job in place for [`Job::finish`] or a poll.
+    #[cfg(test)]
+    pub(crate) fn join_worker(&mut self) {
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+
     /// Take the job out of `slot`, wait for its thread, and return it with its final progress.
     pub(crate) fn finish(slot: &mut Option<Self>) -> Option<(Self, P)> {
         let mut job = slot.take()?;

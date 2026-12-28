@@ -8,7 +8,7 @@ use effectcraft_engine::Session;
 use effectcraft_engine::render::three_d::{View3D, Views3D};
 use effectcraft_engine::render::{NoFootage, Renderer};
 use effectcraft_ui_egui::EffectcraftApp;
-use effectcraft_ui_egui::frames::{RemoteDone, RemoteFrame, RemoteFrames, RemoteJob, to_color_image};
+use effectcraft_ui_egui::frames::{RemoteDone, RemoteFrame, RemoteFrames, RemoteJob, RemotePixels, to_color_image};
 use egui::{Event, Modifiers, PointerButton, Pos2};
 use egui_kittest::Harness;
 use serde_json::json;
@@ -70,7 +70,7 @@ impl Held {
     fn finish(job: RemoteJob, done: RemoteDone) {
         let image = Renderer::new(&job.project, &NoFootage, job.opts).comp_frame(job.comp, job.t);
         let rgba = to_color_image(&image).pixels.iter().flat_map(|c| c.to_array()).collect();
-        done(Ok(RemoteFrame { width: image.width, height: image.height, rgba, ms: 1.0 }));
+        done(Ok(RemoteFrame { width: image.width, height: image.height, pixels: RemotePixels::Rgba8(rgba), ms: 1.0 }));
     }
 }
 
@@ -216,7 +216,10 @@ fn the_locked_viewer_never_activates_a_pane() {
 #[test]
 fn the_view_selector_of_a_side_pane_does_not_activate_it() {
     let (mut h, _) = harness(4);
-    let left = View3D::ALL.iter().position(|v| *v == View3D::Left).unwrap();
+    // The list is Active Camera, the comp's camera layers, then the other views: Left's row is
+    // not its position in View3D::ALL once the harness's camera layer is in the list.
+    let rows = effectcraft_engine::render::three_d::view_choices(h.state().session.active_comp().unwrap());
+    let left = rows.iter().position(|c| c.view == View3D::Left).unwrap();
     // Position 0's selector (the selectors number the panes from 1).
     click_id(&mut h, "viewer.view.1.type");
     click_id(&mut h, &format!("viewer.view.1.typeItem.{left}"));

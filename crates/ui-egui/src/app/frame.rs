@@ -33,7 +33,7 @@ impl EffectcraftApp {
             None => false,
         };
         #[cfg(not(target_arch = "wasm32"))]
-        self.drop_revoked_agent_input();
+        self.drop_revoked_agent_input(ctx);
         #[cfg(target_arch = "wasm32")]
         let agents = false;
         let rx = self.control_rx.take();
@@ -116,10 +116,11 @@ impl EffectcraftApp {
                     }
                 }
                 control::Outcome::AfterInput => {
+                    let event_count = self.synthetic.len() - queued;
                     if req.agent.is_some() {
-                        self.agent_waiters.push(reply);
+                        self.agent_waiters.push(InputWaiter { event_count, remaining: self.agent_pending, reply });
                     } else {
-                        self.input_waiters.push(reply);
+                        self.input_waiters.push(InputWaiter { event_count, remaining: self.synthetic.len() - self.agent_pending, reply });
                     }
                     // The reply waits for a real UI pass: a hidden window must run one.
                     self.want_paint = true;
@@ -215,6 +216,7 @@ impl EffectcraftApp {
     /// Apply the engine events drained this tick: open a comp, show a toast, open a URL, run a frontend command,
     /// purge frame caches or copy an image; command and clipboard failures go to `app.ui.status`.
     pub(crate) fn handle_events(&mut self, ctx: &egui::Context) {
+        let mut source_reloaded = false;
         for ev in self.session.drain_events() {
             match ev {
                 effectcraft_engine::Event::OpenComp(c) => {
@@ -239,6 +241,19 @@ impl EffectcraftApp {
                 }
                 effectcraft_engine::Event::PurgeCaches => {
                     self.frames.clear();
+                    // A reload can replace a clip's bytes without changing its metadata (or
+                    // the project), so no project observation would retire its waveform:
+                    // the purge that forgets its decoder retires the request too. The
+                    // epoch/reload counts tell that purge from a generic one (a project
+                    // open, Edit ▸ Purge), whose disk peaks stay usable.
+                    let reloads = self.session.footage_reloads.load(std::sync::atomic::Ordering::Relaxed);
+                    let reloaded = self.session.take_reloaded_paths();
+                    // One reload queues several purges (a reload, then its changed paths):
+                    // the first takes all the paths and classifies the drain, and the rest
+                    // would read as generic purges and drop every clip's request.
+                    if !source_reloaded {
+                        source_reloaded = self.waveforms.invalidate_all(&self.session.project, self.session.script_ui.project_epoch, reloads, &reloaded);
+                    }
                     crate::panels::project::forget_thumbnails(ctx);
                     crate::property_display::forget(ctx);
                     // (frames made after it get keys of their own: see `Self::purge_stamp`)
@@ -262,6 +277,21 @@ impl EffectcraftApp {
         self.close_path(ctx);
     }
 
+    /// Follow a composition tab switch: the new comp's frames come first in the cache, and a
+    /// preview of the old one stops (its plan and range belong to it, #4185).
+    pub(super) fn sync_active_comp(&mut self) {
+        let active = self.session.active_comp_id();
+        if active == self.last_active_comp {
+            return;
+        }
+        if self.playback.playing && self.last_active_comp.is_some() {
+            // Stop with the old comp's id so Move Time To Preview Time updates it, not the new tab.
+            self.stop_comp(self.last_active_comp);
+        }
+        self.last_active_comp = active;
+        self.frames.focus_comp(active);
+    }
+
     /// The app's only non-paint entry: one tick of background work.
     ///
     /// This runs for every eframe logic callback, including the logic-only ticks of a hidden
@@ -271,6 +301,9 @@ impl EffectcraftApp {
     /// `Context::request_discard` replays.
     pub fn tick(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         self.now = self.clock.now();
+        // A hidden waveform row never asks for its summary while its footage is offline.
+        let reloads = self.session.footage_reloads.load(std::sync::atomic::Ordering::Relaxed);
+        self.waveforms.observe(&self.session.project, ctx, self.session.script_ui.project_epoch, reloads);
         // Preview workers share the export's GPU, but are outside its in-flight limit.
         self.frames.suspend_background(self.session.is_rendering());
         // The compositor exists before the first paint and while hidden (device-loss handling
@@ -354,6 +387,12 @@ impl EffectcraftApp {
             return;
         }
         self.handle_events(ctx);
+        // The tick's purges are classified; counters from here (an import later in the
+        // tick or the draw) are the baseline the next purge is judged against.
+        let reloads = self.session.footage_reloads.load(std::sync::atomic::Ordering::Relaxed);
+        self.waveforms.note_purge_baseline(self.session.script_ui.project_epoch, reloads);
+        // Paths an import forgot without purging belong to no later reload.
+        drop(self.session.take_reloaded_paths());
         if self.session.script_ui.render_host.is_some() {
             self.tick_script_render(ctx);
             return;
@@ -380,13 +419,18 @@ impl EffectcraftApp {
         self.tick_workspace_autosave(ctx);
         let now = self.now;
         prefs_live::tick(self, ctx, now);
+        self.sync_active_comp();
         // Playback advances without a paint (its frames and the audio clock are background work).
         // Idle prefetch keeps its old condition: it only runs once a viewer has drawn.
         if (self.playback.playing || self.last_viewer_scale.is_some())
             && let Some(cid) = self.session.active_comp_id()
         {
             let (scale, active) = (self.last_viewer_scale.unwrap_or(1.0), self.input_active);
+            let before = self.session.time();
             self.advance_playback(ctx, scale, now, active, cid);
+            if let Some(pending) = &mut self.pending_svg_paste {
+                pending.advance_preview_time(before, self.session.time());
+            }
         }
         self.drain_control(ctx, now);
         // A clean project may have passed the close guard before a control script created
@@ -532,6 +576,9 @@ impl EffectcraftApp {
             self.draw_geom = Some(DrawGeometry { rect, ppp, epoch: self.geometry_epoch });
             self.ui_pass_seq = self.ui_pass_seq.saturating_add(1);
         }
+        if self.drag_step_pending(&ctx) {
+            return;
+        }
         // A batch is acknowledged once a UI pass applied it, even if layout was later discarded.
         self.mark_synthetic_applied();
         // The agent's input has all been applied: what runs next is the person's again.
@@ -539,22 +586,18 @@ impl EffectcraftApp {
             self.session.command_gate = None;
             self.session.agent_footage = None;
         }
-        if !ctx.will_discard() && self.agent_pending == 0 {
-            for w in self.agent_waiters.drain(..) {
-                let _ = w.send(json!({"ok": true, "result": null}));
+        // A later gesture can still be withdrawn. Acknowledge each request as soon as
+        // its last batch has reached a non-discarded pass, even with more input queued.
+        if !ctx.will_discard() {
+            self.as_person(|app| crate::menus::clipboard::poll(app, &ctx));
+            for waiters in [&mut self.agent_waiters, &mut self.input_waiters] {
+                let completed = waiters.partition_point(|w| w.remaining == 0);
+                for waiter in waiters.drain(..completed) {
+                    let _ = waiter.reply.send(json!({"ok": true, "result": null}));
+                }
             }
-        } else if !self.agent_waiters.is_empty() {
-            self.want_paint = true;
-            ctx.request_repaint();
         }
-        // `AfterInput` replies wait for the final (non-discarded) pass that applied the last
-        // synthetic event: a hidden request is answered only after its forced pass, and a pass
-        // egui throws away cannot produce an early success reply.
-        if !ctx.will_discard() && self.synthetic.is_empty() {
-            for w in self.input_waiters.drain(..) {
-                let _ = w.send(json!({"ok": true, "result": null}));
-            }
-        } else if !self.input_waiters.is_empty() {
+        if !self.agent_waiters.is_empty() || !self.input_waiters.is_empty() {
             self.want_paint = true;
             ctx.request_repaint();
         }
@@ -611,7 +654,7 @@ impl EffectcraftApp {
             ui.disable();
             // A dialog that edits what is behind it live (Preview) leaves the window at full
             // brightness: clicks still don't reach it, but the canvas is not greyed out.
-            if self.dialog == Some(Dialog::GradientEditor) || panels::live_preview::active(self) {
+            if self.dialog == Some(Dialog::GradientEditor) || panels::live_preview::active(self) || panels::forms::previewing(self) {
                 ui.set_opacity(1.0);
             }
         }
@@ -934,6 +977,69 @@ impl EffectcraftApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A composition tab switch hands the frame cache to the new comp: the old comp's queued
+    /// background frames are dropped, and a preview of it stops (#4185).
+    #[test]
+    fn switching_comps_moves_the_frame_cache_and_stops_the_old_preview() {
+        struct Idle;
+        impl crate::frames::RemoteFrames for Idle {
+            fn slots(&self) -> usize {
+                0
+            }
+            fn start(&self, _: crate::frames::RemoteJob, _: crate::frames::RemoteDone) {}
+        }
+        let mut s = effectcraft_engine::Session::default();
+        s.execute("comp.new", json!({"name": "A", "width": 32, "height": 18, "duration": 1})).unwrap();
+        let a = s.active_comp_id().unwrap();
+        s.execute("comp.new", json!({"name": "B", "width": 32, "height": 18, "duration": 1})).unwrap();
+        let b = s.active_comp_id().unwrap();
+        let mut app = EffectcraftApp::new(s);
+        // No renderer: the queued frames stay in the queue (the browser's remote has no slot).
+        app.frames.set_remote(Some(std::sync::Arc::new(Idle)));
+        app.sync_active_comp();
+        assert_eq!(app.last_active_comp, Some(b));
+        let opts = app.frame_opts(b, 1.0);
+        app.frames.request_background(&app.render_source(), app.frame_key(b, 0, 1.0), b, effectcraft_engine::time::Tick::ZERO, opts);
+        assert_eq!(app.frames.inflight_for(b), 1);
+        app.session.open_comp(a);
+        app.sync_active_comp();
+        assert_eq!(app.last_active_comp, Some(a));
+        assert_eq!(app.frames.inflight_for(b), 0, "the inactive comp's queued frames are dropped");
+        // A preview of A stops when the user switches to B, restoring A to its preview origin
+        // when Move Time To Preview Time is off without moving B.
+        let sc = app.session.prefs.preview.current;
+        app.session.prefs.preview.get_mut(sc).move_time_to_preview_time = false;
+        let b_time = app.session.project.comp(b).unwrap().frame_rate.tick_of(5);
+        app.session.set_time_of(b, b_time);
+        app.play(0.0);
+        let a_previewed = app.session.project.comp(a).unwrap().frame_rate.tick_of(6);
+        app.session.set_time_of(a, a_previewed);
+        app.session.open_comp(b);
+        app.sync_active_comp();
+        assert!(!app.playback.playing, "switching comps stops the preview");
+        assert_eq!(app.session.time_of(a), effectcraft_engine::time::Tick::ZERO, "old comp returns to preview origin");
+        assert_eq!(app.session.time_of(b), b_time, "new comp keeps its time");
+    }
+
+    /// A preview started right after a composition switch (a control batch that opens it and
+    /// plays) belongs to the new comp and is not stopped by the next tick (#4185).
+    #[test]
+    fn a_preview_started_after_a_comp_switch_is_not_stopped_by_the_next_tick() {
+        let mut s = effectcraft_engine::Session::default();
+        s.execute("comp.new", json!({"name": "A", "width": 32, "height": 18, "duration": 1})).unwrap();
+        let a = s.active_comp_id().unwrap();
+        s.execute("comp.new", json!({"name": "B", "width": 32, "height": 18, "duration": 1})).unwrap();
+        let b = s.active_comp_id().unwrap();
+        let mut app = EffectcraftApp::new(s);
+        app.sync_active_comp();
+        assert_eq!(app.last_active_comp, Some(b));
+        // One control batch opens A and starts its preview before the next tick.
+        app.session.open_comp(a);
+        app.play(0.0);
+        app.sync_active_comp();
+        assert!(app.playback.playing, "the new comp's preview belongs to it");
+    }
 
     #[test]
     fn dismissing_a_status_acknowledges_its_queued_error_behind_another() {

@@ -22,6 +22,7 @@ const RENDERED: &[u8] = b"RENDERED";
 #[derive(Default)]
 struct Writer {
     jobs: Mutex<Vec<String>>,
+    written: Mutex<Option<std::sync::mpsc::Sender<String>>>,
 }
 
 impl Exporter for Writer {
@@ -49,6 +50,9 @@ impl Exporter for Writer {
             }
             std::fs::write(path, RENDERED).map_err(|e| e.to_string())?;
         }
+        if let Some(tx) = self.written.lock().unwrap().take() {
+            tx.send(job.path.to_owned()).unwrap();
+        }
         Ok(ExportResult { path: paths.first().cloned().unwrap_or_default(), ..Default::default() })
     }
 }
@@ -71,6 +75,13 @@ impl Fixture {
         s.exporter = Some(writer.clone());
         s.execute("file.saveAs", json!({"path": dir.join("Project.ecproj").to_string_lossy()})).unwrap();
         Fixture { s, writer, dir }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn next_written(&self) -> std::sync::mpsc::Receiver<String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        *self.writer.written.lock().unwrap() = Some(tx);
+        rx
     }
 
     pub(crate) fn path(&self, file: &str) -> PathBuf {

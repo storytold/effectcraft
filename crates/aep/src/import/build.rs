@@ -126,7 +126,7 @@ pub(crate) fn run(project: &mut Project, view: &AepProject<'_, '_>, options: &Im
                     continue;
                 };
                 let map = TimeMap { timescale: tb.timescale, frame_duration: tb.frame_duration, rate };
-                let comp = new_comp(&header, comp_view.renderer(), &map, &name, &mut cx.col);
+                let comp = new_comp(&header, duration_scale(&item).unwrap_or(tb.timescale), comp_view.renderer(), &map, &name, &mut cx.col);
                 let id = project.add_item(&name, label, Some(parent), ItemKind::Comp(Arc::new(comp)));
                 cx.created.push(id);
                 cx.col.imported.compositions += 1;
@@ -179,8 +179,17 @@ fn null_only_sources(view: &AepProject<'_, '_>) -> (HashSet<u32>, HashSet<u32>) 
     (only, by_other)
 }
 
-fn new_comp(h: &CompHeader, renderer: Option<AepRenderer>, map: &TimeMap, name: &str, col: &mut Collector) -> Comp {
-    let duration = map.units(i64::from(h.duration_units), map.timescale);
+/// The units per second the composition's duration is counted in: the `u32` at `cdta` byte 48,
+/// the denominator of the duration at byte 44. It is the composition's time scale in every corpus
+/// sample, but not in every file: a composition of an older template keeps 720 / 24 for 30 s
+/// beside a time scale of 23 976 (#4502). `None` when it is absent or zero.
+fn duration_scale(item: &AepItem<'_, '_>) -> Option<u32> {
+    let bytes = item.chunk().child(b"cdta")?.bytes()?.get(48..52)?;
+    Some(u32::from_be_bytes(bytes.try_into().ok()?)).filter(|scale| *scale != 0)
+}
+
+fn new_comp(h: &CompHeader, duration_scale: u32, renderer: Option<AepRenderer>, map: &TimeMap, name: &str, col: &mut Collector) -> Comp {
+    let duration = map.units(i64::from(h.duration_units), duration_scale);
     let mut comp = Comp::new(u32::from(h.width), u32::from(h.height), map.rate, duration);
     let start = map.units(i64::from(h.work_area_start_units), map.timescale);
     let end = h.work_area_end_units.map_or(duration, |e| map.units(i64::from(e), map.timescale));

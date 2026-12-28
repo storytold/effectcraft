@@ -544,10 +544,13 @@ fn toggle_closed_ignores_selections_retained_on_other_layers() {
     let b_path =
         s.execute("shape.newPath", json!({"layer": b_layer, "vertices": [[0, 0], [50, 0], [50, 50]], "closed": true})).unwrap()["path"].as_u64().unwrap();
     s.execute("prop.select", json!({"layer": b_layer, "prop": b_path})).unwrap();
+    let (rows, points) = (s.state.selected_props.clone(), s.state.selected_vertices.clone());
+    assert!(!points.is_empty());
     s.execute("layer.selectNext", json!({})).unwrap();
     assert_eq!(s.state.selected_layers, vec![LayerId(a_layer)]);
-    assert!(s.state.selected_vertices.iter().any(|v| v.layer == LayerId(b_layer)), "navigation retains old vertices");
-    assert!(s.state.selected_props.contains(&(LayerId(b_layer), b_path)));
+    assert!(s.state.selected_props.is_empty() && s.state.selected_vertices.is_empty(), "navigation drops the rows and their points");
+    // A selection left on a deselected layer all the same is ignored.
+    (s.state.selected_props, s.state.selected_vertices) = (rows, points);
     assert_eq!(crate::menus::checked(&s, "path.toggleClosed", &json!({})), Some(true));
     s.execute("path.toggleClosed", json!({})).unwrap();
     assert!(!shape_path(&s, a_layer, a_path).closed);
@@ -559,7 +562,9 @@ fn toggle_closed_ignores_selections_retained_on_other_layers() {
     s.execute("path.toggleClosed", json!({})).unwrap();
     assert!(!shape_path(&s, b_layer, b_path).closed);
     s.execute("edit.undo", json!({})).unwrap();
+    let rows = s.state.selected_props.clone();
     s.execute("layer.selectNext", json!({})).unwrap();
+    s.state.selected_props = rows;
     s.execute("path.toggleClosed", json!({})).unwrap();
     assert!(shape_path(&s, a_layer, a_path).closed, "a property retained on another layer cannot block this layer");
     assert!(shape_path(&s, b_layer, b_path).closed);
@@ -891,6 +896,20 @@ fn vertex_add_delete_convert_on_shape_paths_and_masks_undo() {
     let mp = l.masks().unwrap().find_group(m).unwrap().get("path").unwrap().value.as_path().unwrap().clone();
     assert_eq!(mp.vertices.len(), 4);
     assert_eq!(mp.vertices[3], [50.0, 50.0]);
+}
+
+#[test]
+fn delete_vertices_with_an_explicit_point_needs_no_selection() {
+    let mut s = comp_640x360();
+    let sol = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+    let m =
+        s.execute("mask.new", json!({"layer": sol, "vertices": [[0, 0], [100, 0], [100, 100], [0, 100]], "closed": true})).unwrap()["mask"].as_u64().unwrap();
+    s.execute("mask.selectVertices", json!({"vertices": []})).unwrap();
+    let vertices = |s: &Session| layer(s, sol).masks().unwrap().find_group(m).unwrap().get("path").unwrap().value.as_path().unwrap().vertices.clone();
+    s.execute("mask.deleteVertices", json!({"vertices": [{"layer": sol, "mask": m, "index": 1}]})).unwrap();
+    assert_eq!(vertices(&s).len(), 3);
+    s.execute("mask.moveVertices", json!({"vertices": [{"layer": sol, "mask": m, "index": 0}], "delta": [5, 5]})).unwrap();
+    assert_ne!(vertices(&s)[0], [0.0, 0.0]);
 }
 
 #[test]

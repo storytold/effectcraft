@@ -59,7 +59,7 @@ fn fg2_segs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let rg = fg2_tile(p, P.u[0].z);
     let px = f32(p.x) + 0.5;
     let py = f32(p.y) + 0.5;
-    var o = vec4<f32>(0.0);
+    var o = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
     for (var k = rg.x; k < rg.y; k++) {
         let at = P.u[0].x + u32(data[k]) * stride;
         if (!fg2_in_bounds(p, at, stride)) {
@@ -102,7 +102,7 @@ fn fg2_segs(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
     }
-    textureStore(out, p, o);
+    textureStore(out, p, vec4<f32>(o[0], o[1], o[2], o[3]));
 }
 
 // ---------------------------------------------------------------- convex polygons (generate3::raster_convex)

@@ -725,6 +725,33 @@ fn media_browser_over_a_virtual_tree() {
     assert!(s.execute("mediaBrowser.action", json!({})).is_err());
 }
 
+/// `mediaBrowser.list {collapseSequences}`: a run of numbered stills lists as one entry with its
+/// frame range and gaps, beside the folder's other entries; without it every frame is listed.
+#[test]
+fn media_browser_lists_each_sequence_once_when_collapsed() {
+    let b = Arc::new(VirtualBrowser::default());
+    {
+        let mut t = b.tree.lock().unwrap();
+        for n in [500, 501, 503] {
+            let path = format!("/Renders/seat_{n:04}.exr");
+            t.add_file(&path, &path, 10, Some(n));
+        }
+        t.add_file("/Renders/notes.txt", "/Renders/notes.txt", 1, Some(1));
+        t.add_dir("/Renders/old");
+    }
+    let mut s = Session { browser: Some(b), ..Default::default() };
+    let all = s.execute("mediaBrowser.list", json!({"path": "/Renders"})).unwrap();
+    let collapsed = s.execute("mediaBrowser.list", json!({"path": "/Renders", "collapseSequences": true})).unwrap();
+    let (all, collapsed) = (all["entries"].as_array().unwrap(), collapsed["entries"].as_array().unwrap());
+    assert!(collapsed.len() < all.len(), "{collapsed:?}");
+    let runs: Vec<&Value> = collapsed.iter().filter(|e| e.get("sequence").is_some()).collect();
+    let [run] = runs.as_slice() else { panic!("one sequence entry: {collapsed:?}") };
+    assert!(run["name"].as_str().unwrap().contains("[0500-0503]"), "{run}");
+    assert_eq!(run["sequence"]["files"], json!(3));
+    assert_eq!(run["sequence"]["missingFrames"], json!([[502, 502]]));
+    assert!(collapsed.iter().any(|e| e["name"] == "notes.txt") && collapsed.iter().any(|e| e["isDir"] == true));
+}
+
 /// Footage the source can't decode is reported with its reason by `project.summary` and
 /// `footage.info`, so an agent can tell the user why the picture is black.
 #[test]
