@@ -1214,6 +1214,27 @@ fn a_folder_relinked_outside_between_the_walk_and_the_read_is_not_followed() {
     assert_eq!(read.as_deref(), Some("inside"), "the file found by the walk is read, not the one the link leads to");
 }
 
+/// CodeRabbit on #5388: a granted root moved away and replaced by a link that leads out is not looked up by its path:
+/// walks start from the folder the root granted, held since, and never reach the link's target.
+#[cfg(unix)]
+#[test]
+fn a_root_replaced_by_a_link_that_leads_out_is_not_looked_up() {
+    let dir = autosave_test_dir("root-relinked");
+    let (root, outside) = (dir.join("root"), dir.join("outside"));
+    for d in [root.clone(), outside.clone()] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let (root, outside) = (std::fs::canonicalize(&root).unwrap(), std::fs::canonicalize(&outside).unwrap());
+    std::fs::write(root.join("session.json"), "inside").unwrap();
+    std::fs::write(outside.join("session.json"), "outside").unwrap();
+    let roots = crate::confine::Confinement::new(std::slice::from_ref(&root), &[]).unwrap();
+    std::fs::rename(&root, dir.join("moved")).unwrap();
+    std::os::unix::fs::symlink(&outside, &root).unwrap();
+    let read = crate::autosave::resolve_inside(&root.join("session.json"), &roots).and_then(|r| r.open()).map(|f| std::io::read_to_string(f).unwrap());
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(read.as_deref(), Some("inside"), "the walk starts in the granted folder, not where the link at its path leads");
+}
+
 #[cfg(unix)]
 #[test]
 fn autosave_non_utf8_path_returns_an_error_instead_of_panicking() {

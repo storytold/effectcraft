@@ -77,6 +77,10 @@ pub struct Confinement {
     /// directory handle is held only while opening a candidate.
     #[cfg(any(unix, windows))]
     directories: Arc<Vec<(PathBuf, DirectoryIdentity)>>,
+    /// Each pinned root, held open: walks inside the roots start from these and look nothing up on the way to them.
+    /// Windows doesn't hold them, so that a granted folder can still be moved or deleted while the session runs.
+    #[cfg(unix)]
+    held: Arc<Vec<(PathBuf, cap_std::fs::Dir)>>,
 }
 
 /// Where a link in a listed folder leads ([`Confinement::follow`]).
@@ -252,6 +256,8 @@ impl Confinement {
         }
         let read = read.iter().map(real).collect::<Result<Vec<_>>>()?;
         let write = write.iter().map(real).collect::<Result<Vec<_>>>()?;
+        #[cfg(unix)]
+        let mut held = Vec::new();
         #[cfg(any(unix, windows))]
         let directories = {
             let mut directories = Vec::new();
@@ -261,8 +267,12 @@ impl Confinement {
                 // it), still grants its ordinary reads and writes. Only picture
                 // recovery needs the directory pinned, so it is refused through a grant
                 // whose identity could not be pinned, while everything else works.
-                let pinned = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority()).and_then(directory_identity);
-                if let Ok(identity) = pinned {
+                let Ok(dir) = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority()) else { continue };
+                #[cfg(unix)]
+                if let Ok(copy) = dir.try_clone() {
+                    held.push((root.clone(), copy));
+                }
+                if let Ok(identity) = directory_identity(dir) {
                     directories.push((root.clone(), identity));
                 }
             }
@@ -274,11 +284,19 @@ impl Confinement {
             way,
             #[cfg(any(unix, windows))]
             directories: Arc::new(directories),
+            #[cfg(unix)]
+            held: Arc::new(held),
         })
     }
 
+    /// A handle to `root`, one of the roots: the folder it granted, held since (Unix), so nothing is looked up by path.
+    #[cfg(unix)]
+    pub(crate) fn open_root(&self, root: &Path) -> Option<cap_std::fs::Dir> {
+        self.held.iter().find(|(r, _)| r == root)?.1.try_clone().ok()
+    }
+
     /// A handle to `root`, one of the roots, if the folder at its path is still the one it granted.
-    #[cfg(any(unix, windows))]
+    #[cfg(windows)]
     pub(crate) fn open_root(&self, root: &Path) -> Option<cap_std::fs::Dir> {
         let (_, pinned) = self.directories.iter().find(|(r, _)| r == root)?;
         let current = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority()).ok()?;
