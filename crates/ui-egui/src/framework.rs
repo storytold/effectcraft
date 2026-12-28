@@ -198,6 +198,14 @@ pub(crate) fn take_field_submit(ctx: &egui::Context) -> bool {
     craft_ui::runtime::focus::focused_rec(ctx).is_some() && craft_ui::runtime::keys::take_submit(ctx)
 }
 
+/// Whether this pass's Escape stayed with the focused framework field: a text field takes the Escape that ends its
+/// typing and keeps the one it does not use, so the press never reaches egui's input ([`return_window_keys`] returns
+/// only the Escape no text field holds). An open dialog reads it as its Cancel, as egui's DragValue gave the keyboard
+/// up on Escape and the dialog read the press: one Escape cancels the typing with the dialog.
+pub(crate) fn field_escape(ctx: &egui::Context) -> bool {
+    escape_mods(ctx).is_some() && craft_ui::runtime::focus::focused_rec(ctx).is_some()
+}
+
 /// Takes the window's `intent` when it is there: no later reader sees it.
 fn take_window_intent(ctx: &egui::Context, intent: Intent) -> bool {
     let mut taken = false;

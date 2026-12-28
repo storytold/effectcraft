@@ -349,6 +349,25 @@ fn light_dialog_percent_fields_read_a_typed_unit() {
     }
 }
 
+/// One Escape in a New Light value field cancels the typing with the dialog, as egui's DragValue gave the keyboard up on
+/// Escape and the dialog read the press as its Cancel: no light is made. So does an Escape in the field with nothing typed.
+#[test]
+fn escape_in_a_light_dialog_value_field_cancels_the_dialog() {
+    for typed in [Some("75"), None] {
+        let (mut h, before) = new_light();
+        match typed {
+            Some(typed) => type_into_intensity(&mut h, typed),
+            None => {
+                let at = spin_values(&h)[0].1;
+                click(&mut h, at);
+            }
+        }
+        press_key(&mut h, egui::Key::Escape);
+        assert_eq!(h.state().dialog, None, "one Escape in Intensity ({typed:?} typed) cancelled Light Settings");
+        assert_eq!(h.state().session.active_comp().unwrap().layers.len(), before, "Cancel made no light");
+    }
+}
+
 /// Opens Layer ▸ New ▸ Light in a new window, with the comp's layer count before it.
 fn new_light() -> (Harness<'static, EffectcraftApp>, usize) {
     let mut h = harness(1400.0);
