@@ -983,7 +983,7 @@ mod tests {
         for query in [
             argv(&["--launch-profile", "nightly-v1", "--profile-root", root]),
             argv(&["--launch-profile", "future-v2", "--profile-root", root, "--version"]),
-            // After `--` every argument is a file.
+            // After the launcher's `--` the arguments are the app's own, and `parse_args` reads them.
             argv(&["--launch-profile", "nightly-v1", "--profile-root", root, "--", "--version"]),
             argv(&["--demo"]),
             argv(&[]),

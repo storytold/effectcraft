@@ -370,6 +370,10 @@ fn primitives_take_every_size_the_sliders_reach() {
         assert_eq!(counts(prim::MAX_SEGMENTS + 1), counts(prim::MAX_SEGMENTS), "{k:?}");
         assert!(counts(0) > 0, "{k:?}");
     }
+    let rings = |k, rings| mesh(k, &ShapeParams { rings, ..Default::default() }).unwrap();
+    assert_eq!(rings(ShapeKind::Torus, 2), rings(ShapeKind::Torus, 3), "a tube has at least three sides");
+    assert_eq!(rings(ShapeKind::Sphere, 0), rings(ShapeKind::Sphere, 2));
+    assert_ne!(rings(ShapeKind::Sphere, 2), rings(ShapeKind::Sphere, 3), "a sphere of two rings is built as asked");
 }
 
 /// Bevels wider than a glyph's stem fold the caps over themselves, and contours can cross: such
@@ -402,7 +406,9 @@ fn extrusion_parameters_are_brought_into_range() {
     assert_eq!(ring(32.0, 0.125), ring(8.0, 0.5));
     assert_eq!(build(-1.0, -1.0, 40.0).unwrap(), build(0.0, 0.0, 40.0).unwrap());
     assert_eq!(build(0.0, 0.0, 0.0).unwrap(), build(0.0, 0.0, 1e-3).unwrap());
-    assert!(build(0.0, 0.0, f64::INFINITY).is_err());
+    for bad in [build(0.0, 0.0, f64::INFINITY), build(f64::NAN, 0.0, 40.0), build(0.0, f64::NAN, 40.0), build(0.0, 0.0, f64::NAN)] {
+        assert!(bad.is_err());
+    }
     assert_eq!([0, 1, 2, 3, 4].map(super::extrude::bevel_style)[1..], [BevelStyle::Angular, BevelStyle::Concave, BevelStyle::Convex, BevelStyle::None]);
 }
 

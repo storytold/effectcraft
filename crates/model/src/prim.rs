@@ -5,6 +5,7 @@
 //! on the origin, in pixels, with normals, UVs (0..1 across each face/around each surface) and
 //! tangents.
 
+/// The shapes [`mesh`] builds and their sizes; [`mesh`] says which values it takes.
 pub use craft_mesh_ops::primitives::{ShapeKind, ShapeParams};
 use craft_mesh_ops::primitives::{ShapeOptions, try_shape_with};
 

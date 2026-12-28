@@ -7,6 +7,8 @@
 //! at z = depth. Glyph and stroke outlines can cross, touch or fold under a wide bevel, so the
 //! best-effort builders are used: they draw such outlines too.
 
+/// The outlines and settings [`extrude`] and [`extrude_surfaces`] take, the surfaces they name and
+/// the distance between two stacked paints.
 pub use craft_mesh_ops::outline::{BevelStyle, ExtrudeParams, Outline, OutlineSurface, STACK_GAP};
 use craft_mesh_ops::outline::{OutlineMesh, extrude_best_effort, extrude_surfaces_best_effort, group_contours_best_effort};
 /// Most contours grouped into outlines; the smallest are dropped.
@@ -39,7 +41,8 @@ pub fn group_contours(contours: &[Vec<[f64; 2]>]) -> Result<Vec<Outline>> {
 /// coplanar front caps never fight in the depth buffer and the stacking order of the 2D layer is
 /// kept.
 ///
-/// Errors: a non-finite outline or parameter, and a mesh past `craft-mesh-ops`' size limits.
+/// Errors: a non-finite outline, a parameter that is not a number, an infinite depth, and a mesh
+/// past `craft-mesh-ops`' size limits. Any other parameter counts as the nearest one in range.
 pub fn extrude(outlines: &[Outline], p: &ExtrudeParams, level: usize) -> Result<Primitive> {
     extrude_best_effort(outlines, &in_range(p), level).map(primitive).map_err(|e| perr(format!("extrusion: {e}")))
 }
@@ -53,9 +56,10 @@ pub fn extrude_surfaces(outlines: &[Outline], p: &ExtrudeParams, level: usize) -
 
 /// `p` with its depth, bevel and hole bevel brought into the ranges `craft-mesh-ops` accepts. The
 /// builder limits each contour's bevel to half the extrusion, a hole's after its share is taken.
+/// An infinite bevel is therefore built at that limit.
 fn in_range(p: &ExtrudeParams) -> ExtrudeParams {
-    let bevel_depth = p.bevel_depth.max(0.0).min(f64::MAX);
-    ExtrudeParams { bevel: p.bevel, bevel_depth, hole_bevel: p.hole_bevel.clamp(0.0, 1.0), depth: p.depth.max(1e-3) }
+    let bevel_depth = p.bevel_depth.clamp(0.0, f64::MAX);
+    ExtrudeParams { bevel: p.bevel, bevel_depth, hole_bevel: p.hole_bevel.clamp(0.0, 1.0), depth: p.depth.clamp(1e-3, f64::INFINITY) }
 }
 
 fn primitive(m: OutlineMesh) -> Primitive {
