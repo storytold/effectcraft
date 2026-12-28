@@ -48,10 +48,11 @@ pub struct Number<'a, T> {
     commit: bool,
     signed: bool,
     name: &'a str,
+    spaced: bool,
 }
 impl<'a, T: Scalar> Number<'a, T> {
     pub fn new(value: &'a mut T) -> Self {
-        Self { value, step: 1., range: None, unit: "", places: None, commit: false, signed: false, name: "" }
+        Self { value, step: 1., range: None, unit: "", places: None, commit: false, signed: false, name: "", spaced: false }
     }
     /// The field's accessible name. A field without one is named by its unit.
     pub fn name(mut self, name: &'a str) -> Self {
@@ -66,8 +67,11 @@ impl<'a, T: Scalar> Number<'a, T> {
         self.range = Some(bounds.start().number()..=bounds.end().number());
         self
     }
+    /// A suffix that starts with a space keeps it before a lone sign, as egui's `DragValue::suffix` wrote it:
+    /// `" %"` reads "100 %", where `"%"` reads "100%". A worded unit (`" px"`) stands after its space either way.
     pub fn unit(mut self, suffix: &'a str) -> Self {
         self.unit = suffix.trim();
+        self.spaced = suffix.starts_with(char::is_whitespace);
         self
     }
     pub fn precision(mut self, places: usize) -> Self {
@@ -110,14 +114,29 @@ impl<'a, T: Scalar> Number<'a, T> {
         if !self.unit.is_empty() {
             field = field.unit(self.unit.to_owned());
         }
+        // A spaced sign is measured and shown under `SignSpacing::Spaced`, in a child `Ui` that `ui`'s layout does
+        // not place (`new_child`): the field keeps the cell an egui Grid gives it, where a scope in the cell would
+        // centre it in the rest of the grid's height.
+        let mut spaced = self.spaced.then(|| ui.new_child(egui::UiBuilder::new().max_rect(ui.available_rect_before_wrap())));
+        let signs = |o: &mut craft_ui::runtime::env::Overrides| {
+            o.values.set(craft_ui::runtime::env::SignSpacing::Spaced);
+        };
         // Keep a usable scrub target even for one digit. Reserve the same
         // rectangle in the layout pass so adjacent labels stay in place.
-        let size = field.measure_in(ui, craft_behavior::Proposal::Ideal).max(ui.spacing().interact_size);
+        let measured = match spaced.as_mut() {
+            Some(child) => craft_ui::runtime::env::with_env(child, signs, |ui| field.measure_in(ui, craft_behavior::Proposal::Ideal)),
+            None => field.measure_in(ui, craft_behavior::Proposal::Ideal),
+        };
+        let size = measured.max(ui.spacing().interact_size);
         if craft_ui::runtime::measure::active(ui.ctx()) || !ui.is_visible() {
             return (ui.allocate_response(size, egui::Sense::hover()), false, false);
         }
         let (id, rect) = ui.allocate_space(size);
-        let edit = field.id(id).show_at(ui, rect).edit;
+        let field = field.id(id);
+        let edit = match spaced.as_mut() {
+            Some(child) => craft_ui::runtime::env::with_env(child, signs, |ui| field.show_at(ui, rect)).edit,
+            None => field.show_at(ui, rect).edit,
+        };
         if initial && super::first_pass(ui, id) {
             use craft_ui::runtime::focus;
             focus::request(ui.ctx(), focus::FocusTarget::Id(id));

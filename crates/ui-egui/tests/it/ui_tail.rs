@@ -299,6 +299,45 @@ fn vr_orientation_value_fields_are_named_like_their_tracks() {
     }
 }
 
+/// The value texts of New Light's value fields (SpinButtons), top to bottom, with their centres: those between its Light
+/// Type picker and its buttons, not the viewer's Adjust Exposure field the modal dialog covers.
+fn spin_values(h: &Harness<'_, EffectcraftApp>) -> Vec<(String, Pos2)> {
+    let (kind, ok) = (rect(h, "dialog.light.type"), rect(h, "dialog.light.ok"));
+    let within = Rect::from_min_max(pos2(kind.min.x - 4.0, kind.max.y), pos2(ok.max.x, ok.min.y));
+    let mut v: Vec<(String, Pos2)> = h
+        .query_all_by_role(egui::accesskit::Role::SpinButton)
+        .filter(|n| within.contains(n.rect().center()) && !n.accesskit_node().label().is_some_and(|l| l.starts_with("Adjust Exposure")))
+        .map(|n| (n.accesskit_node().value().unwrap_or_default(), n.rect().center()))
+        .collect();
+    v.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
+    v
+}
+
+/// New Light's percent fields keep the space their suffix has before the sign, as egui's DragValue wrote `" %"`:
+/// "100 %", while the degree field (suffix `"°"`) stays against its number ("90°"). A typed value, with or without
+/// the space, reads back the same way. Typing selects the run first (Ctrl+A), as ui_new_primitive's `type_into` does.
+#[test]
+fn light_dialog_percent_fields_keep_the_space_before_the_sign() {
+    let mut h = harness(1400.0);
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "layer.newLight", json!({})).unwrap();
+    h.run_steps(5);
+    let texts = |h: &Harness<'_, EffectcraftApp>| spin_values(h).into_iter().map(|(t, _)| t).collect::<Vec<_>>();
+    assert_eq!(texts(&h), ["100 %", "90°", "50 %", "100 %", "0 px"], "Intensity, Cone Angle, Cone Feather, Shadow Darkness, Shadow Diffusion");
+    for (typed, read) in [("75", "75 %"), ("60 %", "60 %"), ("40%", "40 %")] {
+        let at = spin_values(&h)[0].1;
+        click(&mut h, at);
+        for pressed in [true, false] {
+            h.input_mut().events.push(Event::Key { key: egui::Key::A, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::COMMAND });
+        }
+        h.step();
+        h.input_mut().events.push(Event::Text(typed.into()));
+        h.step();
+        press_key(&mut h, egui::Key::Enter);
+        assert_eq!(spin_values(&h)[0].0, read, "Intensity after typing {typed:?} and Enter");
+    }
+}
+
 /// #2057: Gradient Overlay's gradient has an Edit Gradient… button in the Layer Style dialog. It
 /// opens the Gradient Editor on that property, and closing the editor goes back to the dialog.
 #[test]
