@@ -437,6 +437,32 @@ impl Confinement {
         Ok(())
     }
 
+    fn check_pref_paths(&self, params: &Value) -> Result<()> {
+        let mut pairs: Vec<(&str, &Value)> = match (params.get("key").and_then(Value::as_str), params.get("value")) {
+            (Some(k), Some(v)) => vec![(k, v)],
+            _ => vec![],
+        }
+        .into_iter()
+        .chain(params.get("values").and_then(Value::as_object).into_iter().flatten().map(|(k, v)| (k.as_str(), v)))
+        .collect();
+        while let Some((key, value)) = pairs.pop() {
+            if let Some(group) = value.as_object() {
+                pairs.extend(group.iter().map(|(k, v)| (k.as_str(), v)));
+                continue;
+            }
+            // The setting's own name (after the last separator) ends in what it holds.
+            let name = key.rsplit(['.', '/']).next().unwrap_or(key).to_ascii_lowercase();
+            // motionPath controls the display of keyframes.
+            if name != "motionpath"
+                && ["path", "folder", "dir", "directory"].iter().any(|w| name.ends_with(w))
+                && let Some(path) = value.as_str().filter(|p| !p.is_empty())
+            {
+                self.check(path, Access::Write)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Check engine command `id` with `params` before it runs. Returns what must still be looked
     /// up and passed to [`Confinement::check_lookup`] for commands that write implicitly.
     pub fn check_command(&self, id: &str, params: &Value) -> Result<Vec<Lookup>> {
@@ -587,28 +613,7 @@ impl Confinement {
         // A setting that names a folder or file (Project Templates, the disk cache) is a path the
         // app uses later, relative or not: it must name a place inside the write roots.
         if id == "prefs.set" {
-            let mut pairs: Vec<(&str, &Value)> = match (params.get("key").and_then(Value::as_str), params.get("value")) {
-                (Some(k), Some(v)) => vec![(k, v)],
-                _ => vec![],
-            }
-            .into_iter()
-            .chain(params.get("values").and_then(Value::as_object).into_iter().flatten().map(|(k, v)| (k.as_str(), v)))
-            .collect();
-            while let Some((key, value)) = pairs.pop() {
-                if let Some(group) = value.as_object() {
-                    pairs.extend(group.iter().map(|(k, v)| (k.as_str(), v)));
-                    continue;
-                }
-                // The setting's own name (after the last separator) ends in what it holds.
-                let name = key.rsplit(['.', '/']).next().unwrap_or(key).to_ascii_lowercase();
-                // motionPath controls the display of keyframes.
-                if name != "motionpath"
-                    && ["path", "folder", "dir", "directory"].iter().any(|w| name.ends_with(w))
-                    && let Some(path) = value.as_str().filter(|p| !p.is_empty())
-                {
-                    self.check(path, Access::Write)?;
-                }
-            }
+            self.check_pref_paths(params)?;
         }
         // An entry of a recent list by index is a path the agent didn't give.
         if (id == "file.importRecent" && !gave_a_file) || (matches!(id, "file.openRecent" | "anim.applyRecentPreset") && !given) {
