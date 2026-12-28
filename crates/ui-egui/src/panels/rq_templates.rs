@@ -125,7 +125,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 actions.push(("renderQueue.saveTemplate", json!({"kind": kind, "name": n, "from": st.selected})));
                 st.selected = n;
             }
-            let r = ui.add_enabled(!builtin, crate::controls::Action::new(tr("Delete")));
+            let r = ui.add_enabled_control(!builtin, crate::controls::Action::new(tr("Delete")));
             app.auto.add("templates.delete", r.rect, "Delete");
             if r.clicked() {
                 actions.push(("renderQueue.deleteTemplate", json!({"kind": kind, "name": st.selected})));
@@ -145,7 +145,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             app.auto.add("templates.newName", r.rect, &st.new_name);
             let item = queue.last().map(|i| i.id);
             let ok = item.is_some() && !st.new_name.trim().is_empty();
-            let r = ui.add_enabled(ok, crate::controls::Action::new(tr_args("Save from #{}", &[&(queue.len().max(1))])));
+            let r = ui.add_enabled_control(ok, crate::controls::Action::new(tr_args("Save from #{}", &[&(queue.len().max(1))])));
             app.auto.add("templates.saveFromItem", r.rect, "Save from item");
             if r.clicked()
                 && let Some(id) = item

@@ -239,7 +239,7 @@ pub fn choose_name(
     let mut save = already_open && submitted;
     let mut cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        let b = ui.add_enabled(ok, crate::controls::Action::new(egui::RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent));
+        let b = ui.add_enabled_control(ok, crate::controls::Action::new(egui::RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent));
         auto.add("dialog.comp.presetNameSave", b.rect, "OK");
         save |= b.clicked();
         let c = ui.action(tr("Cancel"));

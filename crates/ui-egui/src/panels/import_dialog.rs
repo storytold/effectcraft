@@ -304,7 +304,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                     }
                     let can_import = !d.selected.is_empty() || !d.file_name.trim().is_empty();
                     let label = egui::RichText::new(tr("Import")).color(egui::Color32::WHITE);
-                    let import = ui.add_enabled(can_import, crate::controls::Action::new(label).fill(t.accent));
+                    let import = ui.add_enabled_control(can_import, crate::controls::Action::new(label).fill(t.accent));
                     regs.push(("importDialog.import".into(), import.rect, "Import".into()));
                     if import.clicked() {
                         acts.push(Act::Import);
@@ -335,13 +335,13 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 };
                 let name = if ext.is_empty() { tr("Sequence").to_string() } else { format!("{ext} {}", tr("Sequence")) };
                 let mut sequence = can_sequence && d.sequence();
-                let seq = ui.add_enabled(can_sequence, crate::widgets::DragCheckbox::new(&mut sequence, name.as_str()));
+                let seq = ui.add_enabled_control(can_sequence, crate::widgets::DragCheckbox::new(&mut sequence, name.as_str()));
                 regs.push(("importDialog.sequence".into(), seq.rect, name.clone()));
                 if seq.changed() {
                     d.user_sequence = Some(sequence);
                 }
                 let as_sequence = can_sequence && sequence;
-                let alpha = ui.add_enabled(as_sequence, crate::widgets::DragCheckbox::new(&mut d.alphabetical, tr("Force alphabetical order")));
+                let alpha = ui.add_enabled_control(as_sequence, crate::widgets::DragCheckbox::new(&mut d.alphabetical, tr("Force alphabetical order")));
                 regs.push(("importDialog.alphabetical".into(), alpha.rect, "Force alphabetical order".into()));
                 ui.add_space(12.0);
                 let label = ui.caption(tr("Frame rate (fps)"));
@@ -365,7 +365,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         body.vertical(|ui| {
             // The folder row: up, the path, Collapse Sequences.
             ui.horizontal(|ui| {
-                let up = ui.add_enabled(b.parent(&d.folder).is_some(), crate::controls::Action::new(tr("↑ Up")));
+                let up = ui.add_enabled_control(b.parent(&d.folder).is_some(), crate::controls::Action::new(tr("↑ Up")));
                 regs.push(("importDialog.up".into(), up.rect, "Up".into()));
                 if up.clicked() {
                     acts.push(Act::Up);

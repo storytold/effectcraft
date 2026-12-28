@@ -472,7 +472,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 }
             }
             let can_delete = app.dialog_state.gradient.len(track) > 1;
-            let r = ui.add_enabled(can_delete, crate::controls::Action::new(tr("Delete")));
+            let r = ui.add_enabled_control(can_delete, crate::controls::Action::new(tr("Delete")));
             app.auto.add("dialog.gradient.delete", r.rect, "Delete");
             if r.clicked() {
                 app.dialog_state.gradient.remove(track, id);

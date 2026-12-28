@@ -165,7 +165,7 @@ pub fn dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         ui.add_space(8.0);
         let r = crate::widgets::labelled_checkbox(ui, &mut d.cue, tr("Cue Point"));
         app.auto.add("dialog.marker.cue", r.rect, "Cue Point");
-        ui.add_enabled_ui(d.cue, |ui| {
+        ui.enabled_ui(d.cue, |ui| {
             ui.horizontal(|ui| {
                 RadioGroup::new(tr("Cue Point"), Bind::bound(&mut d.cue_navigation)).show(ui, |ui, _| {
                     ui.horizontal(|ui| {

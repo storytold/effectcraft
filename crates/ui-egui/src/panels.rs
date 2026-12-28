@@ -425,7 +425,7 @@ pub(crate) fn panel_menu_area(app: &mut EffectcraftApp, ui: &mut egui::Ui) {
                             ("safeMargins", "view.safeMargins", "Title/Action Safe", false),
                         ] {
                             let enabled = !registered || app.session.is_enabled(command);
-                            let response = ui.add_enabled(enabled, crate::controls::Action::new(crate::i18n::context_item(command, &params, label)));
+                            let response = ui.add_enabled_control(enabled, crate::controls::Action::new(crate::i18n::context_item(command, &params, label)));
                             app.auto.add(&format!("{scope}.{key}"), response.rect, label);
                             if response.clicked() {
                                 picked = Some((command.to_owned(), params.clone()));

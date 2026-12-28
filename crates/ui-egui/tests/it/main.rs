@@ -33,6 +33,7 @@ mod ui_crypto_pick;
 mod ui_crypto_pick_undo;
 mod ui_crypto_select;
 mod ui_dialog_preview;
+mod ui_disabled_ink;
 mod ui_display_webgl;
 mod ui_dolby_vision;
 mod ui_drag_drop;

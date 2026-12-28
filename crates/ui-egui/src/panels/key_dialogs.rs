@@ -138,7 +138,7 @@ struct DragSpec<'a> {
 }
 
 fn drag(ui: &mut egui::Ui, app: &mut EffectcraftApp, id: &str, v: &mut f64, spec: DragSpec, enabled: bool) {
-    let r = ui.add_enabled(enabled, crate::controls::Number::new(v).step(spec.speed).range(spec.range).precision(2).unit(spec.suffix));
+    let r = ui.add_enabled_control(enabled, crate::controls::Number::new(v).step(spec.speed).range(spec.range).precision(2).unit(spec.suffix));
     app.auto.add(id, r.rect, id);
 }
 
@@ -201,7 +201,7 @@ pub fn velocity(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
 }
 
 fn combo(ui: &mut egui::Ui, app: &mut EffectcraftApp, id: &str, sel: &mut usize, opts: &[&str], enabled: bool) {
-    ui.add_enabled_ui(enabled, |ui| {
+    ui.enabled_ui(enabled, |ui| {
         // The options are the English source strings; the automation id and label stay English.
         let r = crate::controls::Picker::new(id).width(200.0).selected_text(tr(opts[*sel])).show_ui(ui, |ui| {
             for (i, o) in opts.iter().enumerate() {

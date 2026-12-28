@@ -171,14 +171,14 @@ fn body(app: &mut EffectcraftApp, ui: &mut egui::Ui, time: Tick) -> (Actions, Ac
         let footage_layer = app.session.active_comp().and_then(|c| {
             app.session.state.selected_layers.iter().filter_map(|l| c.layer(*l)).find(|l| matches!(l.source, LayerSource::Footage { .. })).map(|l| l.id.0)
         });
-        let r = ui.add_enabled(footage_layer.is_some(), crate::controls::Action::new(tr("Media Replacement")));
+        let r = ui.add_enabled_control(footage_layer.is_some(), crate::controls::Action::new(tr("Media Replacement")));
         app.auto.add("essential.addMedia", r.rect, "Add Media Replacement");
         if r.clicked()
             && let Some(l) = footage_layer
         {
             actions.push(("essential.addMedia".into(), json!({"layer": l})));
         }
-        let r = ui.add_enabled(!eg.controls.is_empty(), crate::controls::Action::new(tr("Export Template…")));
+        let r = ui.add_enabled_control(!eg.controls.is_empty(), crate::controls::Action::new(tr("Export Template…")));
         app.auto.add("essential.export", r.rect, "Export Template");
         if r.clicked() {
             invoke.push(("essential.exportTemplate".into(), json!({"comp": cid.0})));
@@ -198,7 +198,7 @@ fn controls(app: &mut EffectcraftApp, ui: &mut egui::Ui, cid: ItemId, list: &[Eg
         let row = ui.horizontal(|ui| {
             // Reorder / remove.
             for (label, auto, enabled, to) in [("▲", "up", i > 0, i.saturating_sub(1)), ("▼", "down", i + 1 < n, i + 1)] {
-                let r = ui.add_enabled(enabled, crate::controls::Action::new(RichText::new(label).size(9.0)).small().frame(false));
+                let r = ui.add_enabled_control(enabled, crate::controls::Action::new(RichText::new(label).size(9.0)).small().frame(false));
                 app.auto.add(&format!("essential.control.{}.{auto}", c.id), r.rect, label);
                 if r.clicked() {
                     actions.push(("essential.move".into(), json!({"comp": cid.0, "control": c.id, "group": group, "index": to})));
@@ -290,7 +290,7 @@ fn link_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, cid: ItemId, c: &EgCon
             actions.push(("essential.addMirror".into(), json!({"comp": cid.0, "control": c.id, "group": group})));
             ui.close();
         }
-        if ui.add_enabled(has_sel, crate::controls::Action::new(tr("Link Selected Property"))).clicked() {
+        if ui.add_enabled_control(has_sel, crate::controls::Action::new(tr("Link Selected Property"))).clicked() {
             actions.push(("essential.linkProperty".into(), json!({"comp": cid.0, "control": c.id})));
             ui.close();
         }
@@ -577,12 +577,12 @@ fn instance(app: &mut EffectcraftApp, ui: &mut egui::Ui, actions: &mut Actions, 
     }
     ui.horizontal(|ui| {
         let any = !over.is_empty();
-        let r = ui.add_enabled(any, crate::controls::Action::new(tr("Push All to Comp")));
+        let r = ui.add_enabled_control(any, crate::controls::Action::new(tr("Push All to Comp")));
         app.auto.add("essential.instance.pushAll", r.rect, "Push Override Values to Source");
         if r.clicked() {
             actions.push(("essential.pushToComp".into(), json!({"layer": layer.id.0})));
         }
-        let r = ui.add_enabled(any, crate::controls::Action::new(tr("Revert All")));
+        let r = ui.add_enabled_control(any, crate::controls::Action::new(tr("Revert All")));
         app.auto.add("essential.instance.revertAll", r.rect, "Revert All");
         if r.clicked() {
             actions.push(("essential.revert".into(), json!({"layer": layer.id.0})));

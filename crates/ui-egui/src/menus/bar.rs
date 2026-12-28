@@ -166,7 +166,7 @@ fn menu_nodes(
                 if nodes.is_empty()
                     && let Some(e) = empty
                 {
-                    ui.add_enabled(false, crate::controls::Action::menu(e, None));
+                    ui.add_enabled_control(false, crate::controls::Action::menu(e, None));
                 }
                 for (i, n) in nodes.iter().enumerate() {
                     // A folder of scripts or panels: a submenu.
@@ -186,7 +186,7 @@ fn menu_nodes(
                     if let Some(s) = entry_shortcut(app, e) {
                         b = b.shortcut_text(shortcut_text(&s));
                     }
-                    let r = ui.add_enabled(entry_enabled(app, e), b);
+                    let r = ui.add_enabled_control(entry_enabled(app, e), b);
                     let r = match &tip {
                         Some(t) => r.on_hover_text(t),
                         None => r,
@@ -328,7 +328,7 @@ fn menu_entry(app: &EffectcraftApp, ui: &mut egui::Ui, e: &MenuEntry) -> egui::R
     if e.command == "edit.label"
         && let Some(l) = e.params.get("label").and_then(Value::as_str).and_then(effectcraft_engine::color::Label::from_name)
     {
-        return ui.add_enabled(enabled, crate::controls::Action::menu(label, entry_checked(app, e)).label_color(l, &app.tokens));
+        return ui.add_enabled_control(enabled, crate::controls::Action::menu(label, entry_checked(app, e)).label_color(l, &app.tokens));
     }
     let mut b = crate::controls::Action::menu(label, entry_checked(app, e));
     let shortcut = entry_shortcut(app, e).or_else(|| {
@@ -338,5 +338,5 @@ fn menu_entry(app: &EffectcraftApp, ui: &mut egui::Ui, e: &MenuEntry) -> egui::R
     if let Some(s) = shortcut {
         b = b.shortcut_text(shortcut_text(&s));
     }
-    ui.add_enabled(enabled, b)
+    ui.add_enabled_control(enabled, b)
 }

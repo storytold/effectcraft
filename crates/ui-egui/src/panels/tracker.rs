@@ -529,7 +529,7 @@ pub fn options_dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens)
         ui.horizontal(|ui| {
             let r = crate::widgets::labelled_checkbox(ui, &mut d.blur_on, crate::i18n::tr("Blur"));
             app.auto.add("dialog.trackOptions.blurOn", r.rect, "Blur");
-            let r = ui.add_enabled(d.blur_on, crate::controls::Number::new(&mut d.opts.blur).step(0.1).range(0.5..=50.0).unit(" pixels"));
+            let r = ui.add_enabled_control(d.blur_on, crate::controls::Number::new(&mut d.opts.blur).step(0.1).range(0.5..=50.0).unit(" pixels"));
             app.auto.add("dialog.trackOptions.blur", r.rect, "Blur pixels");
             let r = crate::widgets::labelled_checkbox(ui, &mut d.opts.enhance, crate::i18n::tr("Enhance"));
             app.auto.add("dialog.trackOptions.enhance", r.rect, "Enhance");

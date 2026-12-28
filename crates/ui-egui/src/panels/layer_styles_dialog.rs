@@ -241,7 +241,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                                     // The Gradient Editor, over this dialog (a style the dialog
                                     // only shows has no property to edit yet).
                                     let path = g.match_path_of(p.uid).unwrap_or_default();
-                                    let r = ui.add_enabled(missing.is_none(), crate::controls::Action::new(tr("Edit Gradient…")));
+                                    let r = ui.add_enabled_control(missing.is_none(), crate::controls::Action::new(tr("Edit Gradient…")));
                                     if r.clicked() {
                                         actions.push(("prop.editGradient".into(), json!({"layer": lid, "prop": p.uid})));
                                         app.dialog_state.layer_style.gradient_open = true;

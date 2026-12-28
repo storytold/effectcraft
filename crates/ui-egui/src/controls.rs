@@ -35,6 +35,20 @@ pub trait EditorUi {
     fn choose<V: PartialEq>(&mut self, current: &mut V, value: V, text: impl Into<WidgetText>) -> Response;
     fn check(&mut self, on: &mut bool, text: impl Into<WidgetText>) -> Response;
     fn rule(&mut self) -> Response;
+    /// egui's `add_enabled_ui` for a section whose controls are all Craft components. A Craft component in a disabled
+    /// `Ui` already inks itself in its disabled colours, so egui's disabled fade would dim it a second time (craft-ui
+    /// disables its own parts the same way). egui-painted content keeps `add_enabled_ui`, which it needs for its fade.
+    fn enabled_ui<R>(&mut self, enabled: bool, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R>;
+    /// egui's `add_enabled` for one Craft component, without egui's second fade (see [`EditorUi::enabled_ui`]).
+    fn add_enabled_control(&mut self, enabled: bool, control: impl Widget) -> Response;
+}
+
+/// Disables `ui` without fading what is painted in it. The opacity stays as it was; nested egui fades still apply.
+fn disable_unfaded(ui: &mut Ui) {
+    let alpha = ui.visuals().disabled_alpha;
+    ui.visuals_mut().disabled_alpha = 1.0;
+    ui.disable();
+    ui.visuals_mut().disabled_alpha = alpha;
 }
 
 impl EditorUi for Ui {
@@ -104,6 +118,28 @@ impl EditorUi for Ui {
         let (divider, size) = if horizontal { (Divider::vertical(), egui::vec2(6., room.y)) } else { (Divider::horizontal(), egui::vec2(room.x, 6.)) };
         let (id, rect) = self.allocate_space(size);
         divider.id(id).show_at(self, rect)
+    }
+
+    fn enabled_ui<R>(&mut self, enabled: bool, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+        // The same scope as `add_enabled_ui`, so the layout and the ids inside are unchanged.
+        self.scope(|ui| {
+            if !enabled {
+                disable_unfaded(ui);
+            }
+            add(ui)
+        })
+    }
+
+    fn add_enabled_control(&mut self, enabled: bool, control: impl Widget) -> Response {
+        if enabled || !self.is_enabled() {
+            return self.add(control);
+        }
+        // `add_enabled` restores the `Ui` afterwards; it fades by the visuals' disabled alpha, here none.
+        let alpha = self.visuals().disabled_alpha;
+        self.visuals_mut().disabled_alpha = 1.0;
+        let response = self.add_enabled(false, control);
+        self.visuals_mut().disabled_alpha = alpha;
+        response
     }
 }
 

@@ -161,7 +161,7 @@ pub fn coach(app: &mut EffectcraftApp, ctx: &egui::Context) {
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        let back = ui.add_enabled(i > 0, crate::controls::Action::new(tr("Back")));
+                        let back = ui.add_enabled_control(i > 0, crate::controls::Action::new(tr("Back")));
                         app.auto.add("learn.back", back.rect, "Back");
                         if back.clicked() {
                             action = Some("back");

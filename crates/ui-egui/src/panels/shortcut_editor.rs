@@ -291,19 +291,19 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                     st.rename = None;
                 }
             } else {
-                let b = ui.add_enabled(custom, crate::controls::Action::new(tr("Rename")));
+                let b = ui.add_enabled_control(custom, crate::controls::Action::new(tr("Rename")));
                 app.auto.add("shortcuts.rename", b.rect, "Rename");
                 if b.clicked() {
                     st.rename = Some(active.clone());
                 }
             }
             // A deleted preset can't be brought back: Delete asks first (the prompt below).
-            let b = ui.add_enabled(custom, crate::controls::Action::new(tr("Delete")));
+            let b = ui.add_enabled_control(custom, crate::controls::Action::new(tr("Delete")));
             app.auto.add("shortcuts.delete", b.rect, "Delete");
             if b.clicked() {
                 st.confirm_delete = Some(active.clone());
             }
-            let b = ui.add_enabled(custom, crate::controls::Action::new(tr("Reset Preset")));
+            let b = ui.add_enabled_control(custom, crate::controls::Action::new(tr("Reset Preset")));
             app.auto.add("shortcuts.resetPreset", b.rect, "Reset Preset");
             if b.clicked() {
                 run.push(("shortcuts.reset".into(), json!({})));
@@ -549,7 +549,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                         st.recording = false;
                     }
                     let norm = normalize(&st.pending);
-                    let b2 = ui.add_enabled(norm.is_some(), crate::controls::Action::new(tr("Assign")));
+                    let b2 = ui.add_enabled_control(norm.is_some(), crate::controls::Action::new(tr("Assign")));
                     app.auto.add("shortcuts.assign", b2.rect, "Assign");
                     if b2.clicked()
                         && let Some(k) = norm
@@ -573,7 +573,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                     }
                 }
                 ui.add_space(6.0);
-                let r = ui.add_enabled(keys != b.defaults, crate::controls::Action::new(tr("Reset to Default")));
+                let r = ui.add_enabled_control(keys != b.defaults, crate::controls::Action::new(tr("Reset to Default")));
                 app.auto.add("shortcuts.resetCommand", r.rect, "Reset to Default");
                 if r.clicked() {
                     run.push(("shortcuts.reset".into(), json!({"command": b.command, "params": b.params})));

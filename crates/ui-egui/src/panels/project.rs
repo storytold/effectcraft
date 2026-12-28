@@ -894,7 +894,7 @@ fn item_menu(
     if let Some(shortcut) = app.session.shortcuts().shortcut_of("edit.duplicate", &serde_json::Value::Null) {
         duplicate = duplicate.shortcut_text(crate::menus::shortcut_text(shortcut));
     }
-    let response = ui.add_enabled(can_duplicate, duplicate);
+    let response = ui.add_enabled_control(can_duplicate, duplicate);
     app.auto.add("project.context.duplicate", response.rect, "Duplicate");
     if response.clicked() {
         actions.push(("project.duplicate".into(), json!({"items": duplicate_items})));
@@ -906,7 +906,7 @@ fn item_menu(
     }
     // A composition cannot contain itself, so its own row offers nothing to add to (#2589).
     if !it.is_folder() {
-        let add = ui.add_enabled(app.session.state.active_comp != Some(id), crate::controls::Action::new(crate::i18n::tr("Add to Composition")));
+        let add = ui.add_enabled_control(app.session.state.active_comp != Some(id), crate::controls::Action::new(crate::i18n::tr("Add to Composition")));
         app.auto.add("project.context.addToComposition", add.rect, "Add to Composition");
         if add.clicked() {
             actions.push(("layer.addItem".into(), json!({"item": id.0})));

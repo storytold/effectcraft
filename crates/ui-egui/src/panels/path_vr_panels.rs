@@ -48,7 +48,7 @@ pub fn create_nulls(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> 
         ("paths.nullsFollowPoints", "Nulls Follow Points", "A null on each vertex that follows the (animated) path"),
         ("paths.tracePath", "Trace Path", "A null moving along the path, driven by its Progress slider"),
     ] {
-        let r = ui.add_enabled(ready, crate::controls::Action::new(label).min_size(egui::vec2(170.0, 24.0))).on_hover_text(tip);
+        let r = ui.add_enabled_control(ready, crate::controls::Action::new(label).min_size(egui::vec2(170.0, 24.0))).on_hover_text(tip);
         let auto = format!("createNulls.{}", id.trim_start_matches("paths."));
         app.auto.add(&auto, r.rect, label);
         if r.clicked() {

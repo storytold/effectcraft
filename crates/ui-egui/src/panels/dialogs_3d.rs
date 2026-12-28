@@ -237,7 +237,7 @@ pub fn camera(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             ui.end_row();
             ui.caption(tr("Focus Distance"));
             ui.horizontal(|ui| {
-                ui.add_enabled(!d.lock_to_zoom, crate::controls::Number::new(&mut d.focus).range(0.0..=100000.0).unit(" px"));
+                ui.add_enabled_control(!d.lock_to_zoom, crate::controls::Number::new(&mut d.focus).range(0.0..=100000.0).unit(" px"));
                 crate::widgets::labelled_checkbox(ui, &mut d.lock_to_zoom, tr("Lock to Zoom"));
             });
             ui.end_row();
@@ -361,10 +361,10 @@ pub fn light(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 app.auto.add_response("dialog.light.casts", &cb, "Casts Shadows");
                 ui.end_row();
                 ui.caption(tr("Shadow Darkness"));
-                ui.add_enabled(d.casts_shadows, crate::controls::Number::new(&mut d.shadow_darkness).range(0.0..=100.0).unit(" %"));
+                ui.add_enabled_control(d.casts_shadows, crate::controls::Number::new(&mut d.shadow_darkness).range(0.0..=100.0).unit(" %"));
                 ui.end_row();
                 ui.caption(tr("Shadow Diffusion"));
-                ui.add_enabled(d.casts_shadows, crate::controls::Number::new(&mut d.shadow_diffusion).range(0.0..=1000.0).unit(" px"));
+                ui.add_enabled_control(d.casts_shadows, crate::controls::Number::new(&mut d.shadow_diffusion).range(0.0..=1000.0).unit(" px"));
                 ui.end_row();
             }
         });

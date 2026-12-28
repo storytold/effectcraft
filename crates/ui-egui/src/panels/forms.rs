@@ -1080,7 +1080,7 @@ fn string_list(
                 let row = i + 1;
                 crate::a11y::name(&edit, &tr_args("Item {}", &[&row]));
                 let mut button = |action: &str, symbol: &str, label: &str, enabled: bool| {
-                    let b = ui.add_enabled(enabled, crate::controls::Action::new(symbol)).on_hover_text(tr(label));
+                    let b = ui.add_enabled_control(enabled, crate::controls::Action::new(symbol)).on_hover_text(tr(label));
                     // The glyph stays first (WCAG 2.5.3); the row says which item the action is for.
                     crate::a11y::button(&b, &tr_args("{} {}, item {}", &[&symbol, &tr(label), &row]), enabled);
                     regs.push((format!("{prefix}.{action}.{i}"), b.rect, label.into()));
@@ -1266,7 +1266,7 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             });
         ui.add_space(14.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let b = ui.add_enabled(valid, crate::controls::Action::new(egui::RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent));
+            let b = ui.add_enabled_control(valid, crate::controls::Action::new(egui::RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent));
             regs.push(("form.ok".into(), b.rect, "OK".into()));
             if b.clicked() {
                 ok = true;

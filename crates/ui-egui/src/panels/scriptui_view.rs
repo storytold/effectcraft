@@ -137,7 +137,7 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
             draw_children(app, ui, origin, win, w, acts);
         }
         WidgetKind::Button | WidgetKind::IconButton => {
-            let r = ui.add_enabled_ui(w.enabled, |ui| ui.put(rect, crate::controls::Action::new(&w.text))).inner;
+            let r = ui.enabled_ui(w.enabled, |ui| ui.put(rect, crate::controls::Action::new(&w.text))).inner;
             if let Some(img) = &w.image {
                 paint_image(ui, rect.shrink(3.0), img, &*services);
             }
@@ -153,7 +153,7 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
             // The text being typed lives here until the field loses focus (then onChange).
             let mut buf: String = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_else(|| w.text.clone());
             let edit = ui
-                .add_enabled_ui(w.enabled, |ui| {
+                .enabled_ui(w.enabled, |ui| {
                     let field = crate::controls::Input::new(&mut buf).read_only(w.read_only);
                     let field = if w.multiline { field.multiline(2) } else { field };
                     field.at(ui, id, rect, false)
@@ -180,7 +180,7 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
         }
         WidgetKind::Checkbox => {
             let mut v = w.checked;
-            let r = ui.add_enabled_ui(w.enabled, |ui| ui.put(snug(rect, &w.text), crate::widgets::DragCheckbox::new(&mut v, &w.text))).inner;
+            let r = ui.enabled_ui(w.enabled, |ui| ui.put(snug(rect, &w.text), crate::widgets::DragCheckbox::new(&mut v, &w.text))).inner;
             if tip(r).clicked() {
                 acts.push(Act::Click(win, w.id));
             }
@@ -224,7 +224,7 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
         WidgetKind::DropDownList => {
             let cur = w.selection.first().and_then(|i| w.items.get(*i)).cloned().unwrap_or_default();
             let mut pick: Option<usize> = None;
-            ui.add_enabled_ui(w.enabled, |ui| {
+            ui.enabled_ui(w.enabled, |ui| {
                 ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
                     crate::controls::Picker::new(id).selected_text(cur).width(rect.width() - 8.0).show_ui(ui, |ui| {
                         for (i, it) in w.items.iter().enumerate() {
