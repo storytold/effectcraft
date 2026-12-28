@@ -470,6 +470,24 @@ pub fn fill_uses_masks(ctx: &EffectCtx) -> bool {
 pub(crate) fn polys_coverage(w: usize, h: usize, polys: &[(Vec<[f64; 2]>, bool)]) -> crate::util::Plane {
     use rayon::prelude::*;
     let mut out = crate::util::Plane::new(w, h);
+    // Keep the early-out union for multiple masks and avoid sorting for simple shapes.
+    if let [(points, inverted)] = polys
+        && points.len() >= 16
+    {
+        out.data.par_chunks_mut(w.max(1)).enumerate().for_each_init(Vec::new, |crossings, (y, row)| {
+            for sy in [0.25, 0.75] {
+                let mut inside = crate::util::poly_scanline(points, y as f64 + sy, crossings);
+                for (x, v) in row.iter_mut().enumerate() {
+                    for sx in [0.25, 0.75] {
+                        if inside(x as f64 + sx) != *inverted {
+                            *v += 0.25;
+                        }
+                    }
+                }
+            }
+        });
+        return out;
+    }
     out.data.par_chunks_mut(w.max(1)).enumerate().for_each(|(y, row)| {
         for (x, v) in row.iter_mut().enumerate() {
             let mut hit = 0.0;

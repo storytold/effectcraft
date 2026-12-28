@@ -211,3 +211,14 @@ fn paint_beads_new_controls_render_on_the_cpu() {
         assert!(!gpu_runs(&vals), "{vals:?} stays on the CPU");
     }
 }
+
+#[test]
+fn eyedropper_reads_only_the_clipped_sample() {
+    for (mode, point, radius) in [(0, pt(34.25, 19.75), 0.0), (1, pt(-1.2, 21.5), 4.25), (2, pt(68.5, 43.75), 7.0), (3, pt(30.0, 23.5), 3.5)] {
+        let vals = [("samplePoint", point), ("sampleRadius", n(radius)), ("averagePixelColors", e(mode))];
+        let Some((extra, full)) = super::effect_readback_bytes("ec.generate.eyedropperfill", &vals) else { return };
+        assert!(extra > 0 && extra < full);
+    }
+    let Some((extra, _)) = super::effect_readback_bytes("ec.generate.eyedropperfill", &[("samplePoint", pt(-30.0, 8.0))]) else { return };
+    assert_eq!(extra, 0);
+}

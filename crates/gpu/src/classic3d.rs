@@ -5,6 +5,7 @@
 //! and blending of `render::three_d::compose` in one kernel.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use effectcraft_geom::Mat4;
 use effectcraft_project::LightKind;
@@ -123,6 +124,30 @@ const PLANE_BYTES: usize = 12 * 16;
 const GEO_BYTES: usize = 10 * 16;
 const LIGHT_BYTES: usize = 6 * 16;
 
+/// One-based shader indices (zero means no matte) and the distinct masks in
+/// binding order. Validate before uploading planes or copying any mask pixels.
+fn matte_layout<'a>(planes: impl Iterator<Item = Option<&'a Arc<Vec<f32>>>>, pixels: usize, limit: u64) -> Option<(Vec<u32>, Vec<&'a [f32]>)> {
+    let mut indices = Vec::with_capacity(planes.size_hint().0);
+    let mut masks = Vec::new();
+    let mut seen = HashMap::new();
+    for matte in planes {
+        let Some(m) = matte else {
+            indices.push(0);
+            continue;
+        };
+        if m.len() != pixels {
+            return None;
+        }
+        let index = *seen.entry(Arc::as_ptr(m)).or_insert_with(|| {
+            masks.push(m.as_slice());
+            masks.len()
+        });
+        indices.push(u32::try_from(index).ok()?);
+    }
+    let bytes = masks.len().checked_mul(pixels)?.checked_mul(size_of::<f32>())?;
+    (bytes as u64 <= limit).then_some((indices, masks))
+}
+
 /// Composite a prepared Classic 3D run over `canvas`. `None` when it cannot run here (the
 /// caller draws it on the CPU).
 pub(crate) fn draw_run(e: &mut Enc, run: &Run3d, canvas: &GpuImage) -> Option<GpuImage> {
@@ -140,6 +165,10 @@ pub(crate) fn draw_run(e: &mut Enc, run: &Run3d, canvas: &GpuImage) -> Option<Gp
     {
         return None;
     }
+    let pixels = (w as usize).checked_mul(h as usize)?;
+    let limits = e.g.device.limits();
+    let (matte_indices, masks) =
+        matte_layout(run.planes.iter().map(|p| p.matte.as_ref()), pixels, limits.max_storage_buffer_binding_size.min(limits.max_buffer_size))?;
     // Plane textures: the layer uploads (cached per buffer), with bokeh depth of field blurred
     // here when the plane has it.
     let mut texs: Vec<(GpuImage, [f64; 2])> = Vec::with_capacity(run.planes.len());
@@ -162,27 +191,14 @@ pub(crate) fn draw_run(e: &mut Enc, run: &Run3d, canvas: &GpuImage) -> Option<Gp
     for ((t, _), &(x, y)) in texs.iter().zip(&pos) {
         e.copy_into(t, &atlas, x, y);
     }
-    // Track mattes (shared by the planes of one layer).
-    let mut mattes: Vec<f32> = vec![];
-    let mut matte_ix: HashMap<usize, u32> = HashMap::new();
-    let n_px = w as usize * h as usize;
+    let mut mattes = Vec::with_capacity(masks.len() * pixels);
+    for mask in masks {
+        mattes.extend_from_slice(mask);
+    }
     let mut planes = Words::default();
     let mut geos = Words::default();
     let mut n_geos = 0u32;
-    for ((p, (t, off)), &(ax, ay)) in run.planes.iter().zip(&texs).zip(&pos) {
-        let matte = match &p.matte {
-            Some(m) if m.len() == n_px => {
-                let key = std::sync::Arc::as_ptr(m) as usize;
-                let next = matte_ix.len() as u32 + 1;
-                let ix = *matte_ix.entry(key).or_insert(next);
-                if ix == next {
-                    mattes.extend_from_slice(m);
-                }
-                ix
-            }
-            Some(_) => return None,
-            None => 0,
-        };
+    for (((p, (t, off)), &(ax, ay)), matte) in run.planes.iter().zip(&texs).zip(&pos).zip(matte_indices) {
         planes.f([ax as f32, ay as f32, t.width as f32, t.height as f32]);
         planes.d([off[0], off[1], p.buf.scale, if p.bicubic { 1.0 } else { 0.0 }]);
         planes.d(p.bbox.map(|v| v as f64));
@@ -198,9 +214,6 @@ pub(crate) fn draw_run(e: &mut Enc, run: &Run3d, canvas: &GpuImage) -> Option<Gp
             write_geo(&mut geos, g);
         }
         n_geos += p.geos.len() as u32;
-    }
-    if (mattes.len() * 4) as u64 > e.g.device.limits().max_storage_buffer_binding_size {
-        return None;
     }
     let mut lights = Words::default();
     for l in &run.lights {
@@ -232,6 +245,21 @@ pub(crate) fn draw_run(e: &mut Enc, run: &Run3d, canvas: &GpuImage) -> Option<Gp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matte_budget_counts_shared_masks_once_and_distinct_equal_masks_twice() {
+        let a = Arc::new(vec![0.5; 8]);
+        let shared = a.clone();
+        let distinct = Arc::new((*a).clone());
+        let planes = [Some(&a), None, Some(&distinct), Some(&shared)];
+        let cap = (2 * size_of_val(a.as_slice())) as u64;
+        let (indices, masks) = matte_layout(planes.into_iter(), a.len(), cap).unwrap();
+        assert_eq!(indices, [1, 0, 2, 1]);
+        assert!(std::ptr::eq(masks[0], a.as_slice()));
+        assert!(std::ptr::eq(masks[1], distinct.as_slice()));
+        assert!(matte_layout(planes.into_iter(), a.len(), cap - 1).is_none());
+        assert!(matte_layout(planes.into_iter(), a.len() + 1, cap).is_none());
+    }
 
     #[test]
     fn shelf_packing_fits_and_does_not_overlap() {

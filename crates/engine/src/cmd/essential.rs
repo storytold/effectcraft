@@ -896,7 +896,7 @@ fn export_template(s: &mut Session, p: &Value) -> Result<Value> {
     {
         entries.push(("poster.png".into(), png));
     }
-    entries.insert(0, ("project.ecproj".into(), sub.to_json().into_bytes()));
+    entries.insert(0, ("project.ecproj".into(), sub.to_json_compact().into_bytes()));
     entries.insert(0, ("manifest.json".into(), serde_json::to_vec_pretty(&manifest).unwrap_or_default()));
     let bytes = effectcraft_lottie::zip::store(&entries);
     s.write_output(&path, &bytes)?;
@@ -907,21 +907,27 @@ fn export_template(s: &mut Session, p: &Value) -> Result<Value> {
 /// Read a template's manifest and project (with media paths still archive-relative).
 pub fn read_template(bytes: &[u8]) -> std::result::Result<(Value, Project, Vec<(String, Vec<u8>)>), String> {
     let entries = effectcraft_lottie::zip::read_stored(bytes);
-    let get = |n: &str| entries.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone());
+    let (manifest, project) = parse_template(&entries)?;
+    Ok((manifest, project, entries))
+}
+
+/// Validate entries already extracted while looking for a thumbnail.
+pub(crate) fn parse_template(entries: &[(String, Vec<u8>)]) -> std::result::Result<(Value, Project), String> {
+    let get = |n: &str| entries.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_slice());
     let manifest: Value =
-        serde_json::from_slice(&get("manifest.json").ok_or("not an EffectCraft template (no manifest.json)")?).map_err(|e| format!("manifest.json: {e}"))?;
+        serde_json::from_slice(get("manifest.json").ok_or("not an EffectCraft template (no manifest.json)")?).map_err(|e| format!("manifest.json: {e}"))?;
     if manifest.get("format").and_then(Value::as_str) != Some(TEMPLATE_FORMAT) {
         return Err("not an EffectCraft template".into());
     }
     if manifest.get("version").and_then(Value::as_u64).unwrap_or(0) > TEMPLATE_VERSION as u64 {
         return Err("the template was made by a newer EffectCraft".into());
     }
-    let text = String::from_utf8(get("project.ecproj").ok_or("template has no project.ecproj")?).map_err(|e| e.to_string())?;
-    let mut project = Project::from_json(&text).map_err(|e| e.to_string())?;
+    let text = std::str::from_utf8(get("project.ecproj").ok_or("template has no project.ecproj")?).map_err(|e| e.to_string())?;
+    let mut project = Project::from_json(text).map_err(|e| e.to_string())?;
     // (channel selection can't be animated, as in After Effects: a template made before that
     // keeps its first value; read for listings and thumbnails too, so not said each time)
     let _static_channels = crate::upgrade_effects(&mut project);
-    Ok((manifest, project, entries))
+    Ok((manifest, project))
 }
 
 /// Where a template's media goes: `<dir>/<stem> Media`, next to the template file.

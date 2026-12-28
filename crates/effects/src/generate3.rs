@@ -28,7 +28,7 @@ mod registry;
 #[cfg(test)]
 pub(crate) use audio::fft;
 pub use audio::{MarksPlan, marks_plan};
-pub use fill::{eyedropper_color, paint_bucket_region};
+pub use fill::{EyedropperSample, eyedropper_color, paint_bucket_region};
 #[cfg(test)]
 use paths::contours;
 pub use paths::{Coverage, PaintPlan, paint_plan, plan_reads_pixels, scribble_style};

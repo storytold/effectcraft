@@ -41,10 +41,13 @@ pub(crate) fn invert(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
 /// on the CPU; the luminance bases are blurred and the image adjusted on the GPU.
 fn shadow_highlight(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
-    let src = e.download(&b.img)?;
-    let (s_amt, h_amt) = effectcraft_effects::shadow_highlight_amounts(ctx, &src);
     let (bc, wc) = (pr.f("moreOptions/blackClip").clamp(0.0, 49.0) / 100.0, pr.f("moreOptions/whiteClip").clamp(0.0, 49.0) / 100.0);
-    let clip0 = (bc > 0.0 || wc > 0.0).then(|| effectcraft_effects::luma_clip_points(&src, bc, wc));
+    let clip = bc > 0.0 || wc > 0.0;
+    let ((s_amt, h_amt), clip0) = if clip || pr.b("autoAmounts") {
+        effectcraft_effects::shadow_highlight_analysis(ctx, &e.download(&b.img)?, bc, wc)
+    } else {
+        (effectcraft_effects::manual_shadow_highlight_amounts(ctx), None)
+    };
     let s_r = pr.f("moreOptions/shadowRadius").max(0.0) * b.scale / 2.0;
     let h_r = pr.f("moreOptions/highlightRadius").max(0.0) * b.scale / 2.0;
     let (w, h) = (b.img.width, b.img.height);
@@ -375,15 +378,13 @@ fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
             p.f[4] = [f("darks") / 100.0, f("brights") / 100.0, 0.0, 0.0];
         }
         "ec.color.autolevels" | "ec.color.autocontrast" | "ec.color.autocolor" | "ec.color.equalize" => {
-            // The histograms are measured on the CPU.
-            let img = e.download(&b.img)?;
             if id == "ec.color.equalize" {
                 let amt = (pr.f("amount") / 100.0).clamp(0.0, 1.0) as f32;
                 if amt <= 0.0 {
                     return Some(b);
                 }
                 let style = pr.e("style");
-                let tables = effectcraft_effects::equalize_tables(&img, style);
+                let tables = effectcraft_effects::equalize_tables(&e.download(&b.img)?, style);
                 p.u[0] = [17, style, tables.first().map_or(0, |t| t.len()) as u32, 0];
                 p.f[0][0] = amt;
                 data = Some(tables.concat());
@@ -393,7 +394,7 @@ fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
                     "ec.color.autocontrast" => 1,
                     _ => 2,
                 };
-                let (ranges, gam) = effectcraft_effects::auto_correct_settings(ctx, &img, kind);
+                let (ranges, gam) = effectcraft_effects::auto_correct_settings(ctx, &e.download(&b.img)?, kind);
                 p.u[0][0] = 16;
                 p.f[0] = [ranges[0].0, ranges[1].0, ranges[2].0, 0.0];
                 p.f[1] = [ranges[0].1, ranges[1].1, ranges[2].1, 0.0];
