@@ -487,12 +487,12 @@ fn collect_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Ve
                 let base_slots = used_slots(&base_live, &base_draws);
                 // Copies share a budget with what is under them (a Repeater above another
                 // repeats all its copies): as many as fit are made, and the rest are left out.
-                let fit = repeater_copies(base_slots.len().max(base_draws.len()));
+                let per = base_slots.len().saturating_add(base_draws.len());
+                let fit = repeater_copies(per);
                 if copies > fit as f64 {
-                    log::warn!("shape repeater: {copies} copies of {} paths are too many; {fit} are made", base_slots.len().max(base_draws.len()));
+                    log::warn!("shape repeater: {copies} copies of {per} paths and draws are too many; {fit} are made");
                 }
-                let copies = copies.min(fit as f64);
-                let n = copies.ceil() as usize;
+                let n = (copies.ceil() as usize).min(fit);
                 // Each copy gets its own transformed slots, so operators below the repeater act on
                 // the repeated geometry (copy order: original first).
                 let mut copy_maps: Vec<std::collections::HashMap<usize, usize>> = Vec::with_capacity(n);
@@ -526,7 +526,7 @@ fn collect_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Ve
                     // 2026, case 709: 3 copies, End Opacity 40 give 100 %, 80 %, 60 %).
                     let t = if copies > 0.0 { (i as f64 / copies) as f32 } else { 0.0 };
                     let opk = so + (eo - so) * t;
-                    let partial = if i + 1 == n && copies.fract() > 0.0 { copies.fract() as f32 } else { 1.0 };
+                    let partial = if i + 1 == copies.ceil() as usize && copies.fract() > 0.0 { copies.fract() as f32 } else { 1.0 };
                     for d in &base_draws {
                         let mut d = d.clone();
                         d.slots = d.slots.iter().map(|s| copy_maps[i][s]).collect();
@@ -851,10 +851,9 @@ pub fn stroke_region(paths: &[BezPath], style: &StrokeStyle) -> Option<BezPath> 
 /// Most path copies and draws one Repeater makes (what is under it counts for each copy).
 const MAX_REPEATED: usize = 1 << 21;
 
-/// How many copies of `per` paths or draws a Repeater may make: the budget over `per`, and at
-/// least one.
+/// Number of complete copies of the combined path and draw slots that fit.
 fn repeater_copies(per: usize) -> usize {
-    (MAX_REPEATED / per.max(1)).max(1)
+    MAX_REPEATED / per.max(1)
 }
 
 /// The same painted source bounds used by `render_in`, including stroke/AA padding,
