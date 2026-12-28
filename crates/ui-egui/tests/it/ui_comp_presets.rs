@@ -362,3 +362,37 @@ fn effect_number_scrubs_both_axes_in_one_undo_step() {
         assert_eq!(h.state().session.active_comp().unwrap().width, before);
     }
 }
+
+/// A tap of Escape: the press in one pass and the release in the next, as a keyboard sends them.
+fn tap_escape(h: &mut Harness<'_, EffectcraftApp>) {
+    h.input_mut().events.push(Event::Key { key: Key::Escape, physical_key: Some(Key::Escape), pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    h.run_steps(1);
+    h.input_mut().events.push(Event::Key { key: Key::Escape, physical_key: Some(Key::Escape), pressed: false, repeat: false, modifiers: Modifiers::NONE });
+    h.run_steps(3);
+}
+
+/// Menus opened from the menu bar and closed with Escape leave nothing that keeps the next Escape: one tap still
+/// cancels Composition Settings, with the keyboard in its name field, and changes nothing.
+#[test]
+fn escape_cancels_composition_settings_after_menus_closed_with_escape() {
+    let mut h = harness();
+    for _ in 0..3 {
+        let file = center(&h, "menu.File");
+        h.input_mut().events.push(Event::PointerMoved(file));
+        h.run_steps(1);
+        h.input_mut().events.push(Event::PointerButton { pos: file, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+        h.input_mut().events.push(Event::PointerButton { pos: file, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.run_steps(3);
+        assert!(egui::Popup::is_any_open(&h.ctx), "a click on File opens its menu");
+        tap_escape(&mut h);
+        assert!(!egui::Popup::is_any_open(&h.ctx), "Escape closes the File menu");
+    }
+    open_settings(&mut h);
+    assert!(h.state().auto.find("dialog.comp.name").is_some());
+    tap_escape(&mut h);
+    assert_eq!(h.state().dialog, None, "one Escape cancels Composition Settings");
+    assert!(h.state().auto.elements.iter().all(|e| !e.id.starts_with("dialog.")), "nothing of the dialog is left");
+    let comp = h.state().session.active_comp().expect("the comp");
+    assert_eq!((comp.width, comp.height), (2560, 1440), "Cancel changes nothing");
+}
