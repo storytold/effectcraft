@@ -41,6 +41,9 @@ pub(crate) fn environment(ctx: &egui::Context, t: Tokens) -> RootEnv {
             // not Craft's faded accent behind the normal ink.
             (C::StateTextSelection, t.accent),
             (C::StateTextSelectionInk, egui::Color32::WHITE),
+            // A disabled control's fill as egui showed it: the inactive widget fill (`field_bg`, theme.rs) at the
+            // disabled alpha (0.5) over the window fill (`panel_bg`), not the suite theme's grey panel.
+            (C::StateDisabledFill, t.field_bg.lerp_to_gamma(t.panel_bg, 0.5)),
         ]
         .into_iter()
         .map(|(key, color)| (key, Rgba(color.to_srgba_unmultiplied())))

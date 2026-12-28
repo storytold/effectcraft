@@ -1,7 +1,8 @@
 //! A disabled Craft control is dimmed once, as egui dimmed the upstream widgets: the Composition Marker dialog's Cue
 //! Point section, disabled while Cue Point is off, keeps at least egui's disabled share (`disabled_alpha`, 0.5) of the
 //! ink the enabled "Cue Point" label has over the same panel, in Dark and in Light (egui_kittest, a real render).
-//! Before, egui's fade dimmed the Craft disabled ink a second time, to a quarter. `DISABLED_INK_SNAPSHOT=/abs/dir`
+//! Before, egui's fade dimmed the Craft disabled ink a second time, to a quarter. The disabled field is filled as egui
+//! faded its inactive fill (half the field colour over the window). `DISABLED_INK_SNAPSHOT=/abs/dir`
 //! also saves the rendered window for each theme.
 
 use effectcraft_engine::Session;
@@ -66,5 +67,13 @@ fn the_disabled_cue_point_section_is_dimmed_once() {
         let radio = ink(navigation[0] + 20.0, navigation[1] + 3.0, navigation[0] + navigation[2], navigation[1] + navigation[3] - 3.0);
         let share = (radio - panel).abs() / full;
         assert!(share >= 0.45, "{name}: the disabled Navigation label keeps egui's disabled share of the label ink: {share:.2} ({radio} on {panel})");
+        // The empty disabled Name field is filled as egui faded its inactive fill: half the field colour over the window.
+        let tokens = h.state().tokens;
+        let want = tokens.field_bg.lerp_to_gamma(tokens.panel_bg, 0.5);
+        let got = image.get_pixel(((field[0] + field[2] / 2.0) * scale) as u32, ((field[1] + field[3] / 2.0) * scale) as u32).0;
+        assert!(
+            got[..3].iter().zip(want.to_array()).all(|(a, b)| a.abs_diff(b) <= 3),
+            "{name}: the disabled Name field is filled {got:?}, egui's faded field fill is {want:?}"
+        );
     }
 }
