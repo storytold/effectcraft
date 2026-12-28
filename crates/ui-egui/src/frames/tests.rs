@@ -4858,3 +4858,20 @@ fn a_late_older_angle_never_replaces_a_newer_one() {
         assert_eq!(stand_in(&f), None);
     }
 }
+
+/// A slow render of an orbit lands hundreds of angles later: it still stands in while it is in
+/// flight, and only angles that nothing renders any more are forgotten.
+#[test]
+fn an_angle_still_rendering_stands_in_however_many_were_asked_since() {
+    let f = Frames::default();
+    let angle = |v: u64| FrameKey { view: v, ..key(1, 9, 0) };
+    f.viewer_asks(7, angle(1));
+    f.inflight.lock().unwrap().insert(angle(1));
+    for v in 2..=600 {
+        f.viewer_asks(7, angle(v));
+    }
+    insert(&f, angle(2));
+    assert!(f.viewer_stand_in().is_none(), "an angle that nothing renders is not kept for ever");
+    insert(&f, angle(1));
+    assert_eq!(f.viewer_stand_in().map(|frame| frame.key.view), Some(1));
+}

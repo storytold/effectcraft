@@ -318,15 +318,15 @@ impl DiskSince {
 struct Navigation {
     /// What all of them share besides the angle.
     series: u64,
-    /// The frames asked for that have not landed, the newest last (at most [`MAX_ASKS`]).
+    /// The frames asked for that have not landed, the newest last (see [`MAX_ASKS`]).
     asked: Vec<FrameKey>,
     /// The newest of them by request that has landed. It holds its image itself: the cache may
     /// drop the frame before the next pass draws it.
     landed: Option<ViewerFrame>,
 }
 
-/// How many asked frames can still stand in when they land: a render slower than the passes of a
-/// drag lands many asks later.
+/// How many asked frames are remembered before those no longer in flight are forgotten. One still
+/// rendering stays however many were asked since: it can still stand in when it lands.
 const MAX_ASKS: usize = 256;
 
 struct Cache {
@@ -1877,6 +1877,8 @@ impl Frames {
     /// the scale and the other render options. A new `series` forgets everything asked for before,
     /// so no other view's or time's frame stands in.
     pub(crate) fn viewer_asks(&self, series: u64, key: FrameKey) {
+        // Copied before the cache is locked, so that the two locks are never held together.
+        let inflight = self.inflight.lock().map(|s| s.clone()).unwrap_or_default();
         let Ok(mut c) = self.cache.lock() else { return };
         if !c.navigation.as_ref().is_some_and(|n| n.series == series) {
             c.navigation = Some(Navigation { series, asked: Vec::new(), landed: None });
@@ -1885,7 +1887,7 @@ impl Frames {
         n.asked.retain(|k| *k != key);
         n.asked.push(key);
         if n.asked.len() > MAX_ASKS {
-            n.asked.remove(0);
+            n.asked.retain(|k| *k == key || inflight.contains(k));
         }
     }
 
