@@ -681,8 +681,11 @@ pub(crate) fn ui_command_key(ctx: &egui::Context, key: egui::Key) -> bool {
     ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, key))
 }
 
+/// The Enter that presses a dialog's default button: a plain Enter while no widget holds the keyboard, or the Enter a
+/// focused Craft number field committed its typed value with and left to the dialog ([`crate::framework::take_field_submit`]),
+/// as egui's DragValue gave the keyboard up on Enter, so that the same press reached OK.
 pub(crate) fn ui_enter(ctx: &egui::Context) -> bool {
-    !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Enter))
+    (!ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Enter))) || crate::framework::take_field_submit(ctx)
 }
 
 /// Solid Settings: a new solid (Layer ▸ New ▸ Solid…) or the layer's solid (Layer Settings).

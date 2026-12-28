@@ -189,6 +189,15 @@ pub(crate) fn return_window_keys(ctx: &egui::Context) {
     }
 }
 
+/// Takes the Enter the focused framework field left untaken for the default action of the scope around it. A Craft
+/// number field (`NumberEnter::DefaultAction`) commits its typed value on Enter and leaves the `Submit` to its dialog.
+/// EffectCraft's dialogs are egui modals that read their default action from egui ([`crate::panels::dialogs::ui_enter`]),
+/// and no framework scope around them takes it, so the dialog takes it here. Only a framework stop's: the window's own
+/// Enter stays in egui's input ([`return_window_keys`]), and a foreign egui widget with the keyboard keeps its Enter.
+pub(crate) fn take_field_submit(ctx: &egui::Context) -> bool {
+    craft_ui::runtime::focus::focused_rec(ctx).is_some() && craft_ui::runtime::keys::take_submit(ctx)
+}
+
 /// Takes the window's `intent` when it is there: no later reader sees it.
 fn take_window_intent(ctx: &egui::Context, intent: Intent) -> bool {
     let mut taken = false;

@@ -314,28 +314,61 @@ fn spin_values(h: &Harness<'_, EffectcraftApp>) -> Vec<(String, Pos2)> {
 }
 
 /// New Light's percent fields keep the space their suffix has before the sign, as egui's DragValue wrote `" %"`:
-/// "100 %", while the degree field (suffix `"°"`) stays against its number ("90°"). A typed value, with or without
-/// the space, reads back the same way. Typing selects the run first (Ctrl+A), as ui_new_primitive's `type_into` does.
+/// "100 %", while the degree field (suffix `"°"`) stays against its number ("90°"). A typed number reads back the
+/// same way once Tab commits it. Enter commits the typed value and accepts the dialog, as egui's DragValue gave the
+/// keyboard up on Enter so that the same press reached OK: the new light has the typed intensity. Typing selects the
+/// run first (Ctrl+A), as ui_new_primitive's `type_into` does.
 #[test]
 fn light_dialog_percent_fields_keep_the_space_before_the_sign() {
+    let (mut h, _) = new_light();
+    let texts = spin_values(&h).into_iter().map(|(t, _)| t).collect::<Vec<_>>();
+    assert_eq!(texts, ["100 %", "90°", "50 %", "100 %", "0 px"], "Intensity, Cone Angle, Cone Feather, Shadow Darkness, Shadow Diffusion");
+    type_into_intensity(&mut h, "75");
+    press_key(&mut h, egui::Key::Tab);
+    assert_eq!(spin_values(&h)[0].0, "75 %", "Intensity after typing 75 and Tab");
+    let (mut h, before) = new_light();
+    type_into_intensity(&mut h, "25");
+    press_key(&mut h, egui::Key::Enter);
+    assert_eq!(h.state().dialog, None, "Enter in Intensity accepted Light Settings");
+    let layers = &h.state().session.active_comp().unwrap().layers;
+    assert_eq!(layers.len(), before + 1, "OK made the light");
+    let light = layers.iter().find(|l| l.props.prop("lightOptions/intensity").is_some()).expect("the new light").id.0;
+    let value = h.state_mut().session.execute("prop.get", json!({"layer": light, "path": "lightOptions/intensity"})).unwrap()["value"].clone();
+    assert_eq!(value.as_f64(), Some(25.0), "the light has the intensity typed before Enter: {value}");
+}
+
+/// A percent typed with its unit, with or without the space, reads back with the space ("60 %"). This is the port's own:
+/// Craft's NumberField reads a typed unit, where egui's DragValue refused "60 %" and kept the value it had.
+#[test]
+fn light_dialog_percent_fields_read_a_typed_unit() {
+    for (typed, read) in [("60 %", "60 %"), ("40%", "40 %")] {
+        let (mut h, _) = new_light();
+        type_into_intensity(&mut h, typed);
+        press_key(&mut h, egui::Key::Tab);
+        assert_eq!(spin_values(&h)[0].0, read, "Intensity after typing {typed:?} and Tab");
+    }
+}
+
+/// Opens Layer ▸ New ▸ Light in a new window, with the comp's layer count before it.
+fn new_light() -> (Harness<'static, EffectcraftApp>, usize) {
     let mut h = harness(1400.0);
     let ctx = h.ctx.clone();
+    let before = h.state().session.active_comp().unwrap().layers.len();
     effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "layer.newLight", json!({})).unwrap();
     h.run_steps(5);
-    let texts = |h: &Harness<'_, EffectcraftApp>| spin_values(h).into_iter().map(|(t, _)| t).collect::<Vec<_>>();
-    assert_eq!(texts(&h), ["100 %", "90°", "50 %", "100 %", "0 px"], "Intensity, Cone Angle, Cone Feather, Shadow Darkness, Shadow Diffusion");
-    for (typed, read) in [("75", "75 %"), ("60 %", "60 %"), ("40%", "40 %")] {
-        let at = spin_values(&h)[0].1;
-        click(&mut h, at);
-        for pressed in [true, false] {
-            h.input_mut().events.push(Event::Key { key: egui::Key::A, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::COMMAND });
-        }
-        h.step();
-        h.input_mut().events.push(Event::Text(typed.into()));
-        h.step();
-        press_key(&mut h, egui::Key::Enter);
-        assert_eq!(spin_values(&h)[0].0, read, "Intensity after typing {typed:?} and Enter");
+    (h, before)
+}
+
+/// Clicks New Light's Intensity field, selects its text and types `typed`, without committing it.
+fn type_into_intensity(h: &mut Harness<'_, EffectcraftApp>, typed: &str) {
+    let at = spin_values(h)[0].1;
+    click(h, at);
+    for pressed in [true, false] {
+        h.input_mut().events.push(Event::Key { key: egui::Key::A, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::COMMAND });
     }
+    h.step();
+    h.input_mut().events.push(Event::Text(typed.into()));
+    h.step();
 }
 
 /// #2057: Gradient Overlay's gradient has an Edit Gradient… button in the Layer Style dialog. It
