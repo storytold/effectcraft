@@ -131,7 +131,7 @@ fn bridge(pts: &[P], ring: &mut Vec<usize>, h: &[usize]) {
 }
 
 /// Ring vertices looked at (an ear's test against each other vertex, a vertex passed over) before
-/// ear clipping stops looking for true ears and clips the rest the way it does degenerate input.
+/// switching to a linked contour with a separate, bounded set of ear checks.
 /// A contour of a few thousand points, however crooked, is far inside it; a contour of a million
 /// points would otherwise take hours.
 const EAR_WORK: usize = 400_000_000;
@@ -148,7 +148,14 @@ fn ear_clip_within(pts: &[P], mut ring: Vec<usize>, budget: usize) -> Vec<[usize
     while ring.len() > 3 {
         let n = ring.len();
         work = work.saturating_add(1);
-        if guard > 2 * n || work > budget {
+        if work > budget {
+            if !finish_ears(pts, &ring, &mut tris) {
+                // An incomplete or unverified cap would leave invalid geometry.
+                return Vec::new();
+            }
+            return tris;
+        }
+        if guard > 2 * n {
             // No ear found (degenerate/self-intersecting input): clip anyway to finish.
             let (a, b, c) = (ring[(i + n - 1) % n], ring[i % n], ring[(i + 1) % n]);
             tris.push([a, b, c]);
@@ -199,6 +206,72 @@ fn ear_clip_within(pts: &[P], mut ring: Vec<usize>, budget: usize) -> Vec<[usize
     tris
 }
 
+/// A convex ear can only be blocked by a reflex or collinear vertex of a simple
+/// polygon. Track just those vertices, updating the two neighbours of each cut.
+/// Linked indices avoid moving the rest of the ring for every removed vertex.
+fn finish_ears(pts: &[P], ring: &[usize], tris: &mut Vec<[usize; 3]>) -> bool {
+    let n = ring.len();
+    let mut prev: Vec<_> = (0..n).map(|i| (i + n - 1) % n).collect();
+    let mut next: Vec<_> = (0..n).map(|i| (i + 1) % n).collect();
+    let point = |i: usize| pts[ring[i]];
+    let mut blockers = std::collections::BTreeSet::new();
+    for i in 0..n {
+        if cross(point(prev[i]), point(i), point(next[i])) <= 0.0 {
+            blockers.insert(i);
+        }
+    }
+    let (mut left, mut remaining, mut skipped, mut i) = (EAR_WORK, n, 0, 0usize);
+    while remaining > 3 {
+        if left == 0 || skipped >= remaining {
+            return false;
+        }
+        left -= 1;
+        let (a, b, c) = (prev[i], i, next[i]);
+        let (pa, pb, pc) = (point(a), point(b), point(c));
+        let turn = cross(pa, pb, pc);
+        let mut ear = turn > 0.0;
+        if ear {
+            for &v in &blockers {
+                if left == 0 {
+                    return false;
+                }
+                left -= 1;
+                let q = point(v);
+                if q != pa && q != pb && q != pc && in_triangle(q, pa, pb, pc) {
+                    ear = false;
+                    break;
+                }
+            }
+        } else if turn == 0.0 {
+            ear = (pa[0] - pb[0]) * (pc[0] - pb[0]) + (pa[1] - pb[1]) * (pc[1] - pb[1]) <= 0.0;
+        }
+        if !ear {
+            skipped += 1;
+            i = c;
+            continue;
+        }
+        tris.push([ring[a], ring[b], ring[c]]);
+        next[a] = c;
+        prev[c] = a;
+        blockers.remove(&b);
+        for j in [a, c] {
+            if cross(point(prev[j]), point(j), point(next[j])) <= 0.0 {
+                blockers.insert(j);
+            } else {
+                blockers.remove(&j);
+            }
+        }
+        remaining -= 1;
+        skipped = 0;
+        i = a;
+    }
+    if cross(point(prev[i]), point(i), point(next[i])) < 0.0 {
+        return false;
+    }
+    tris.push([ring[prev[i]], ring[i], ring[next[i]]]);
+    true
+}
+
 #[cfg(test)]
 mod budget_tests {
     use super::*;
@@ -216,6 +289,26 @@ mod budget_tests {
         c
     }
 
+    fn check_coverage(pts: &[P], triangles: &[[usize; 3]]) {
+        assert_eq!(triangles.len(), pts.len() - 2);
+        let mut area = 0.0;
+        for &[a, b, c] in triangles {
+            let turn = cross(pts[a], pts[b], pts[c]);
+            assert!(turn >= 0.0, "reversed triangle at {b}");
+            area += turn;
+        }
+        let expected = signed_area(pts);
+        assert!((area - expected).abs() <= 1e-9 * expected);
+    }
+
+    #[test]
+    fn spent_budget_keeps_the_concave_corner_outside_the_cap() {
+        let pts = [[0., 0.], [4., 0.], [4., 2.], [2., 2.], [2., 4.], [0., 4.]];
+        let tris = ear_clip_within(&pts, (0..pts.len()).collect(), 0);
+        check_coverage(&pts, &tris);
+        assert!(!tris.iter().any(|&[a, b, c]| in_triangle([3., 3.], pts[a], pts[b], pts[c])));
+    }
+
     /// Past its work budget ear clipping still finishes with a triangle per ring vertex less two,
     /// and within it nothing changes.
     #[test]
@@ -225,7 +318,7 @@ mod budget_tests {
         let full = ear_clip_within(&pts, ring.clone(), usize::MAX);
         let capped = ear_clip_within(&pts, ring.clone(), 1_000);
         assert_eq!(full.len(), pts.len() - 2);
-        assert_eq!(capped.len(), pts.len() - 2);
+        check_coverage(&pts, &capped);
         assert_eq!(ear_clip(&pts, ring), full, "the budget is far above this contour");
     }
 }
