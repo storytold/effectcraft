@@ -656,6 +656,26 @@ fn motion_blur_accumulates_like_the_cpu() {
     }
 }
 
+#[test]
+fn motion_blur_in_a_smaller_target_keeps_full_frame_sampling_coordinates() {
+    use effectcraft_geom::{Mat3, vec2};
+    let Some(g) = gpu() else { return };
+    let src = g.ctx.upload_image(&pattern(7, 97, 61)).unwrap();
+    let matrices = [0.21, 0.36, 0.39].map(|s| Mat3::translate(vec2(71.3, 38.7)) * Mat3::rotate_deg(13.0) * Mat3::scale(vec2(s, s)));
+    let draw = |w, h, origin| {
+        let mut e = crate::context::Enc::new(&g.ctx);
+        let acc = e.zeros(w, h);
+        let out = crate::ops::accumulate_warps(&mut e, acc, &src, &matrices, effectcraft_raster::Sampling::Bilinear, origin);
+        e.download(&out).unwrap()
+    };
+    let whole = draw(160, 100, [0, 0]);
+    let part = draw(64, 64, [57, 25]);
+    assert!(part.data.iter().any(|p| p[3] > 0.0));
+    for (i, px) in whole.data.iter().enumerate() {
+        assert_eq!(px.map(f32::to_bits), part.get(i as i64 % 160 - 57, i as i64 / 160 - 25).map(f32::to_bits));
+    }
+}
+
 /// The sub-samples are summed in an image of the area they cover: here beyond two edges of the comp.
 #[test]
 fn motion_blur_at_the_edge_of_the_comp_matches_the_cpu() {
@@ -939,6 +959,15 @@ pub(crate) struct DirectRender {
 
 pub(crate) fn effect_direct(id: &str, vals: &[(&str, Value)], adjustment: bool) -> Vec<Image> {
     effect_direct_on(id, vals, adjustment, |w, h| pattern(7, w, h))
+}
+
+/// Check CPU parity at both scales and separate intermediate readbacks from the final images.
+fn effect_readback_bytes(id: &str, vals: &[(&str, Value)]) -> Option<(u64, u64)> {
+    let g = gpu()?;
+    let before = g.ctx.transfer_stats().readback_bytes;
+    let frames = effect_direct(id, vals, false);
+    let output = frames.iter().map(|img| std::mem::size_of_val(img.data.as_slice()) as u64).sum::<u64>();
+    Some((g.ctx.transfer_stats().readback_bytes - before - output, output))
 }
 
 pub(crate) fn direct_renders(id: &str, vals: &[(&str, Value)], adjustment: bool) -> Vec<DirectRender> {

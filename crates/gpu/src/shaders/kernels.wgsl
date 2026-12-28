@@ -11,7 +11,7 @@ fn out_dims() -> vec2<i32> {
 
 // Warp `src` by the inverse matrix (output pixel → source pixel) and blend over `aux`
 // (raster::composite_warp / accumulate_warp).
-// u[0] = (mode, sampling, seed, flags: 1 accumulate, 2 clear outside bounds)
+// u[0] = (mode, sampling, seed, flags: 1 accumulate, 2 clear outside bounds), u[1].xy = destination origin
 // f[0..3] = inverse rows; f[3] = (opacity, weight, levels, 1/levels); f[4] = bounds (x0, y0, x1, y1)
 @compute @workgroup_size(16, 16)
 fn warp_blend(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -27,8 +27,8 @@ fn warp_blend(@builtin(global_invocation_id) gid: vec3<u32>) {
     let flags = P.u[0].w;
     let b = P.f[4];
     var d = textureLoad(aux, vec2<i32>(x, y), 0);
-    let fx = f32(x) + 0.5;
-    let fy = f32(y) + 0.5;
+    let fx = f32(gid.x + P.u[1].x) + 0.5;
+    let fy = f32(gid.y + P.u[1].y) + 0.5;
     if (fx < b.x || fy < b.y || fx > b.z || fy > b.w) {
         if ((flags & 2u) != 0u) {
             d = vec4<f32>(0.0);
@@ -761,7 +761,7 @@ fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
                     px = vec4<f32>(max((c + br - 0.5) * k + 0.5, vec3<f32>(0.0)) * a, a);
                 } else if (P.u[0].y == 2u) {
                     // Brightness & Contrast tone curves (effects crate bc_modern, AE-fitted #681).
-                    var o = c;
+                    var o = array<f32, 3>(c.x, c.y, c.z);
                     // Negative settings invert the positive curves (reciprocal exponents).
                     var g = max(1.0 + 0.53 * abs(ct), 0.05);
                     if (ct < 0.0) {
@@ -787,7 +787,7 @@ fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
                             o[i] = v;
                         }
                     }
-                    px = vec4<f32>(o * a, a);
+                    px = vec4<f32>(vec3<f32>(o[0], o[1], o[2]) * a, a);
                 }
             }
         }
@@ -838,20 +838,20 @@ fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let g = P.f[0].z;
                 let ob = P.f[0].w;
                 let ow = P.f[1].x;
-                var o = vec3<f32>(0.0);
+                var o = array<f32, 3>(0.0, 0.0, 0.0);
                 for (var i = 0; i < 3; i++) {
                     // Levels saturates its own infinite inputs after clipping and gamma (as in
                     // fx_tone's Levels), so pass an infinity through rather than unpremul_rgb's F32_MAX.
                     let v = select(c[i], px[i], levels_is_inf(px[i]));
                     o[i] = levels_level(v, ib, iw, g, ob, ow, P.u[0].y != 0u, P.u[0].z != 0u);
                 }
-                px = vec4<f32>(o * a, a);
+                px = vec4<f32>(vec3<f32>(o[0], o[1], o[2]) * a, a);
             }
         }
         case 5u: {
             if (a > 0.0) {
                 let c = straight(px);
-                var o = vec3<f32>(0.0);
+                var o = array<f32, 3>(0.0, 0.0, 0.0);
                 for (var i = 0; i < 3; i++) {
                     // Per-channel gain, offset, gamma; negative values are mirrored. The
                     // linear-light conversion is a pure 2.2 power: effects::EXPOSURE_LINEAR_GAMMA
@@ -865,7 +865,7 @@ fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
                         o[i] = sign(x) * powz(powz(abs(x), 1.0 / P.f[2][i]), 1.0 / 2.2);
                     }
                 }
-                px = vec4<f32>(o * a, a);
+                px = vec4<f32>(vec3<f32>(o[0], o[1], o[2]) * a, a);
             }
         }
         case 6u: {
@@ -917,12 +917,12 @@ fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
                     c = unpremul_rgb(px.xyz, a);
                     aa = a;
                 }
-                var o = vec3<f32>(0.0);
+                var o = array<f32, 3>(0.0, 0.0, 0.0);
                 for (var i = 0; i < 3; i++) {
                     o[i] = curve_eval(P.f[0][i + 1], curve_eval(P.f[0].x, c[i]));
                 }
                 let na = clamp(curve_eval(P.f[1].x, aa), 0.0, 1.0);
-                px = vec4<f32>(o * na, na);
+                px = vec4<f32>(vec3<f32>(o[0], o[1], o[2]) * na, na);
             }
         }
         case 9u: {

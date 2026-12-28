@@ -444,11 +444,32 @@ fn limit(st: &mut State) -> u64 {
 #[must_use]
 fn evict_to(st: &mut State, max: u64, skip: &HashSet<PathBuf>) -> Vec<Evicted> {
     let mut gone = vec![];
-    while st.bytes > max {
-        let Some(oldest) = st.copies.iter().filter(|(p, _)| !skip.contains(*p)).min_by_key(|(_, c)| c.last_use).map(|(p, _)| p.clone()) else { break };
+    // Usually a single copy needs room. Avoid sorting the cache for one or two victims.
+    while st.bytes > max && gone.len() < 2 {
+        let Some(oldest) = st.copies.iter().filter(|(p, _)| !skip.contains(*p)).min_by_key(|(_, c)| c.last_use).map(|(p, _)| p.clone()) else { return gone };
         if let Some(c) = st.copies.remove(&oldest) {
             st.bytes = st.bytes.saturating_sub(c.len);
             gone.push((oldest, c));
+        }
+    }
+    if st.bytes > max {
+        // Stable sort keeps the same first-in-iteration tie break as repeated min_by_key.
+        let mut eligible: Vec<_> = st.copies.iter().filter(|(p, _)| !skip.contains(*p)).collect();
+        eligible.sort_by_key(|(_, c)| c.last_use);
+        let mut victims = Vec::new();
+        let mut remaining = st.bytes;
+        for (path, copy) in eligible {
+            if remaining <= max {
+                break;
+            }
+            remaining = remaining.saturating_sub(copy.len);
+            victims.push(path.clone());
+        }
+        for path in victims {
+            if let Some(c) = st.copies.remove(&path) {
+                st.bytes = st.bytes.saturating_sub(c.len);
+                gone.push((path, c));
+            }
         }
     }
     gone
@@ -914,6 +935,55 @@ mod tests {
         let tmp = std::fs::read_dir(&local).map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".part")).count()).unwrap_or(0);
         assert_eq!(tmp, 0);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bulk_eviction_keeps_ties_in_scan_order_and_skips_stuck_files() {
+        let mut st = State::default();
+        for i in 0..100 {
+            let len = i % 5;
+            let source = FileStamp::Native { len, modified: None };
+            let path = PathBuf::from(format!("frame{i}"));
+            st.copies.insert(path.clone(), Copy { local: path, len, source, last_use: i % 7 });
+            st.bytes += len;
+        }
+        let skip = HashSet::from([PathBuf::from("frame7")]);
+        let mut expected = vec![];
+        for age in 0..6 {
+            expected.extend(st.copies.iter().filter(|(p, c)| c.last_use == age && !skip.contains(*p)).map(|(p, _)| p.clone()));
+        }
+        // Stop at the first point where the target is met, even if more zero-byte copies follow.
+        while expected.last().is_some_and(|p| st.copies[p].len == 0) {
+            expected.pop();
+        }
+        let target = st.bytes - expected.iter().map(|p| st.copies[p].len).sum::<u64>();
+        let gone = evict_to(&mut st, target, &skip);
+        assert_eq!(gone.into_iter().map(|(p, _)| p).collect::<Vec<_>>(), expected);
+        assert_eq!(st.bytes, target);
+        drop(evict_to(&mut st, 0, &skip));
+        assert_eq!(st.copies.keys().cloned().collect::<HashSet<_>>(), skip);
+        assert_eq!(st.bytes, st.copies.values().map(|c| c.len).sum::<u64>());
+        assert!(evict_to(&mut st, 0, &skip).is_empty());
+    }
+
+    #[test]
+    fn failed_bulk_deletions_from_an_old_epoch_do_not_repopulate_the_cache() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let _hooks = HookGuard;
+        let folder = tempfile::tempdir().unwrap();
+        let mut st = State::default();
+        for i in 0..5 {
+            let local = folder.path().join(format!("copy{i}"));
+            FAIL_REMOVE.lock().unwrap().push(local.clone());
+            st.copies.insert(local.clone(), Copy { local, len: 1, source: FileStamp::Missing, last_use: i });
+            st.bytes += 1;
+        }
+        let gone = evict_to(&mut st, 0, &HashSet::new());
+        let old_epoch = lock().epoch.wrapping_sub(1);
+        let failed = delete_evicted(gone, old_epoch);
+        assert!(!failed.is_empty());
+        let current = lock();
+        assert!(failed.iter().all(|path| !current.copies.contains_key(path)));
     }
 
     /// #3301 review: an old copy whose file can't be deleted (open elsewhere, read-only) is still

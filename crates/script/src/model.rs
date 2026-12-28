@@ -38,6 +38,17 @@ fn layer_of<'a>(s: &'a Session, a: &J) -> Result<(ItemId, &'a Comp, &'a Layer), 
 pub fn query(s: &mut Session, kind: &str, a: &J) -> R {
     match kind {
         "project" => Ok(project(s)),
+        "items" => {
+            let items = &s.project.items;
+            let id = collection_index(a, items.len()).and_then(|i| items.keys().nth(i)).map(|id| id.0);
+            Ok(json!({"count": items.len(), "id": id}))
+        }
+        "layers" => {
+            let id = ItemId(u(a, "id").ok_or("missing id")?);
+            let c = s.project.comp(id).ok_or("the item no longer exists (it was deleted)")?;
+            let id = collection_index(a, c.layers.len()).map(|i| c.layers[i].id.0);
+            Ok(json!({"count": c.layers.len(), "id": id}))
+        }
         "item" => item(s, a),
         "layer" => layer(s, a),
         "node" => node(s, a),
@@ -64,6 +75,11 @@ pub fn query(s: &mut Session, kind: &str, a: &J) -> R {
         )),
         _ => Err(format!("unknown query `{kind}`")),
     }
+}
+
+// Script collections are one-based. A missing index asks only for the count.
+fn collection_index(a: &J, len: usize) -> Option<usize> {
+    usize::try_from(u(a, "index")?).ok()?.checked_sub(1).filter(|&i| i < len)
 }
 
 fn project(s: &Session) -> J {
@@ -569,11 +585,19 @@ fn interp(i: Interp) -> &'static str {
 }
 
 fn keys(s: &Session, a: &J) -> R {
-    let (cid, c, l) = layer_of(s, a)?;
+    let (_, c, l) = layer_of(s, a)?;
     let uid = u(a, "uid").ok_or("missing uid")?;
     let p = l.props.find(uid).ok_or("the property no longer exists (it was deleted)")?;
+    let field = a.get("field").and_then(J::as_str);
+    match field {
+        Some("count") => return Ok(json!(p.keys.len())),
+        Some("times") => return Ok(J::Array(p.keys.iter().map(|k| json!(key_comp_time(l, k.time).seconds())).collect())),
+        _ => {}
+    }
     let sel: Vec<Tick> = s.state.selected_keys.iter().filter(|k| k.layer == l.id && k.prop == uid).map(|k| k.time).collect();
-    let _ = cid;
+    if field == Some("selected") {
+        return Ok(J::Array(p.keys.iter().enumerate().filter(|(_, k)| sel.contains(&k.time)).map(|(i, _)| json!(i + 1)).collect()));
+    }
     let dims = if p.spatial { 1 } else { p.value.dims().max(1) };
     // Each side's ease as it plays (After Effects reports linear and auto-Bezier sides this way
     // too), else as stored; influence is stored as a fraction, scripts see percent.

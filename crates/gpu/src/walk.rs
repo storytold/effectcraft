@@ -738,12 +738,8 @@ fn place_src(
     let side = |part: u32, whole: u32| part.next_multiple_of(64).min(whole);
     let (w, h) = (side(at.x1 - at.x0, target.width), side(at.y1 - at.y0, target.height));
     let origin = effectcraft_geom::vec2(f64::from(at.x0), f64::from(at.y0));
-    let mut acc = e.zeros(w, h);
-    let k = 1.0 / pl.matrices.len() as f32;
-    for m in &pl.matrices {
-        let m = effectcraft_geom::Mat3::translate(-origin) * *m;
-        acc = ops::warp(e, &acc, &src, &m, ops::WarpOptions { sampling: pl.sampling, mode: BlendMode::Normal, opacity: 1.0, seed: 0 }, Some(k));
-    }
+    let acc = e.zeros(w, h);
+    let acc = ops::accumulate_warps(e, acc, &src, &pl.matrices, pl.sampling, [at.x0, at.y0]);
     let opts = ops::WarpOptions { sampling: effectcraft_raster::Sampling::Nearest, mode, opacity, seed: pl.seed };
     Some(ops::warp_q(e, target, &acc, &effectcraft_geom::Mat3::translate(origin), opts, None, levels))
 }
