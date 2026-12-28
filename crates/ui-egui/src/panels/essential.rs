@@ -324,6 +324,7 @@ fn name_label(app: &mut EffectcraftApp, ui: &mut egui::Ui, cid: ItemId, c: &EgCo
         None => {
             let label = ui.add(crate::controls::Caption::new(text).truncate());
             let r = ui.interact(label.rect, label.id.with("rename"), egui::Sense::click());
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &c.name));
             app.auto.add(&format!("essential.control.{}.name", c.id), r.rect, &c.name);
             if r.double_clicked() {
                 ui.ctx().data_mut(|d| d.insert_temp(edit_id, c.name.clone()));

@@ -401,6 +401,27 @@ impl Pick {
 const SQUARE: f32 = 200.0;
 const SLIDER_W: f32 = 16.0;
 
+fn channel_clicked(ui: &Ui, radio: &egui::Response) -> bool {
+    // Standalone colour wells also run without the window's
+    // command dispatcher. In that host the group has no activation queue.
+    // egui clears press_origin on release. Remember where the primary
+    // press landed, including when both events arrive in one frame.
+    let key = radio.id.with("channel_press");
+    let (press, released, click) = ui.input(|i| {
+        let press = i.raw.events.iter().rev().find_map(|event| match event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some(*pos),
+            _ => None,
+        });
+        (press, i.pointer.primary_released(), i.pointer.primary_clicked())
+    });
+    if let Some(pos) = press {
+        let inside = radio.enabled() && radio.interact_rect.contains(pos);
+        ui.data_mut(|d| d.insert_temp(key, inside));
+    }
+    let started_here = released && ui.data_mut(|d| d.remove_temp::<bool>(key)).unwrap_or(false);
+    radio.clicked() || (click && started_here && radio.enabled() && ui.rect_contains_pointer(radio.interact_rect))
+}
+
 /// The colour picker popup's contents: saturation/value square, channel slider, number fields for
 /// H/S/B and R/G/B, a hex field and an original-colour swatch, plus OK and Cancel. `*c` is updated
 /// as the UI changes and `original` is what Cancel (or the swatch) restores. The chosen channel
@@ -459,9 +480,7 @@ fn color_picker(ui: &mut Ui, id: egui::Id, c: &mut [f32; 3], original: [f32; 3])
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
                         let radio = crate::controls::radio(ui, Radio::new(ch).label(format!("{name}:")).size(craft_theme::ControlSize::Sm));
-                        // Standalone colour wells also run without the window's
-                        // command dispatcher. In that host the group has no activation queue.
-                        if radio.clicked() || (radio.enabled() && ui.rect_contains_pointer(radio.interact_rect) && ui.input(|i| i.pointer.primary_clicked())) {
+                        if channel_clicked(ui, &radio) {
                             clicked = Some(ch);
                         }
                         // Line the fields up whatever each label's width.
@@ -698,6 +717,34 @@ pub fn hsv_to_rgb([h, s, v]: [f32; 3]) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_channel_click_must_start_and_end_on_the_same_radio() {
+        let ctx = egui::Context::default();
+        let button = |x, pressed| egui::Event::PointerButton {
+            button: egui::PointerButton::Primary,
+            pos: egui::pos2(x, 25.),
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let frame = |events| {
+            let mut clicked = false;
+            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                let rect = Rect::from_min_max(egui::pos2(20., 20.), egui::pos2(60., 40.));
+                // Hover sense leaves activation entirely to the standalone fallback.
+                let radio = ui.interact(rect, ui.make_persistent_id("channel"), egui::Sense::hover());
+                clicked |= channel_clicked(ui, &radio);
+            });
+            output.textures_delta.clear();
+            clicked
+        };
+        frame(vec![]);
+        for (start, end, expected) in [(19., 21., false), (21., 21., true), (21., 19., false)] {
+            assert!(!frame(vec![button(start, true)]));
+            assert_eq!(frame(vec![button(end, false)]), expected);
+            assert_eq!(frame(vec![button(start, true), button(end, false)]), expected);
+        }
+    }
 
     fn sampling_viewer() -> egui_kittest::Harness<'static, crate::EffectcraftApp> {
         let mut session = effectcraft_engine::Session::default();

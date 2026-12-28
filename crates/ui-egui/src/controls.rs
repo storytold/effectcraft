@@ -228,7 +228,7 @@ impl Action {
 }
 
 impl Action {
-    fn menu_row(self, ui: &mut Ui, id: egui::Id, rect: egui::Rect, label: &str) -> Response {
+    fn menu_row(self, ui: &mut Ui, id: egui::Id, rect: egui::Rect, label: &str, text: std::sync::Arc<egui::Galley>) -> Response {
         if ui.memory(|m| m.has_focus(id)) && self.selected.is_some() && !self.gutter {
             for (_, event) in craft_ui::runtime::keys::pass_events(ui.ctx()) {
                 if let egui::Event::Key { key, pressed: true, .. } = event {
@@ -241,6 +241,16 @@ impl Action {
             }
         }
         let mut row = MenuItem::new(craft_keymap::mnemonic::literal(label)).id(id).no_icon(!self.gutter && self.swatch.is_none());
+        if self.wrap && text.rows.len() > 1 {
+            // Keep the menu's name, checked state and keyboard handling. Its
+            // default painter elides, so draw the same rows we reserved.
+            let ink = ui.visuals().text_color();
+            let face = craft_ui::primitives::FacePaint::new(id.value(), move |cx, area| {
+                let start = egui::pos2(area.left(), rect.center().y - text.size().y * 0.5);
+                cx.painter.with_clip_rect(rect).galley(start, text.clone(), ink);
+            });
+            row = row.sample(craft_ui::list::ThumbAspect::SQUARE, face).sample_only();
+        }
         if let Some(swatch) = self.swatch {
             row = row.size(craft_theme::ControlSize::Sm).icon(swatch);
         }
@@ -338,7 +348,7 @@ impl Widget for Action {
         }
         let (id, rect) = ui.allocate_space(size.max(self.minimum));
         if menu {
-            self.menu_row(ui, id, rect, &label)
+            self.menu_row(ui, id, rect, &label, text)
         } else if let Some(selected) = self.selected {
             ToggleButton::new(label.trim().to_owned(), Bind::given(selected)).active_look(ActiveLook::Solid).id(id).show_at(ui, rect).edit.response
         } else {
