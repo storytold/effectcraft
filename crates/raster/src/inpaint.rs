@@ -1080,7 +1080,6 @@ struct TraceContext<'a> {
     ref_images: &'a [Option<Image>],
     w: usize,
     h: usize,
-    max: usize,
 }
 
 /// The most frames one trace follows a point from its own frame. Every hole pixel starts a
@@ -1103,7 +1102,7 @@ fn trace(context: &TraceContext<'_>, start: TraceStart) -> Option<([f32; 4], usi
     let (w, h) = (context.w as f64, context.h as f64);
     let (mut px, mut py) = (start.x, start.y);
     let mut k = start.frame as i64;
-    for d in 1..=context.max {
+    for d in 1..=MAX_TRACE_FRAMES {
         let v = if start.step > 0 {
             if k as usize + 1 >= n {
                 return None;
@@ -1402,6 +1401,7 @@ pub fn fill_sequence_with(
             is_ref[k] = true;
         }
     }
+    let reference_ids: Vec<_> = (0..n).filter(|&i| is_ref[i]).collect();
     let prop_dir = input.frames.scratch_dir();
     let error_cell = input.frames.error_cell();
     // 1. Flows between membrane-filled neighbours, completed inside the holes. The
@@ -1421,8 +1421,7 @@ pub fn fill_sequence_with(
         }
     };
     let known = |k: usize, x: i64, y: i64| !holes[k].get(y as usize * w + x as usize);
-    let trace_context =
-        TraceContext { fwd: &fwd, bwd: &bwd, known: &known, frames: &input.frames, ref_images: &ref_images, w, h, max: n.min(MAX_TRACE_FRAMES) };
+    let trace_context = TraceContext { fwd: &fwd, bwd: &bwd, known: &known, frames: &input.frames, ref_images: &ref_images, w, h };
     let ring_r = 2usize;
     let propagated_left: Vec<HoleMask> = (0..n)
         .into_par_iter()
@@ -1476,6 +1475,20 @@ pub fn fill_sequence_with(
                         }
                     }
                 }
+            }
+            // No spatial synthesis can start without at least one known pixel.
+            // For a fully masked frame, seed from the nearest complete reference
+            // without extending the per-pixel flow search.
+            if left.iter().all(|&missing| missing) {
+                let at = reference_ids.partition_point(|&i| i < t);
+                let previous = at.checked_sub(1).and_then(|i| reference_ids.get(i));
+                let nearest = previous.into_iter().chain(reference_ids.get(at)).min_by_key(|&&i| i.abs_diff(t));
+                let Some(reference) = nearest.and_then(|&i| ref_images[i].as_ref()) else {
+                    store.record_error(format!("frame {t} is fully masked and has no reference for synthesis"));
+                    return HoleMask::default();
+                };
+                img.clone_from(reference);
+                left.fill(false);
             }
             if let Err(e) = store.put(t, img) {
                 store.record_error(e);
@@ -1630,9 +1643,23 @@ mod tests {
             false
         };
         let refs: Vec<Option<Image>> = vec![None; n];
-        let cx = TraceContext { fwd: &flows, bwd: &flows, known: &known, frames: &frames, ref_images: &refs, w: 4, h: 4, max: MAX_TRACE_FRAMES };
+        let cx = TraceContext { fwd: &flows, bwd: &flows, known: &known, frames: &frames, ref_images: &refs, w: 4, h: 4 };
         assert!(trace(&cx, TraceStart { frame: 0, x: 2.0, y: 2.0, step: 1 }).is_none());
-        assert!(asked.load(Ordering::Relaxed) <= MAX_TRACE_FRAMES * 4, "four support pixels per frame, at most the limit's worth of frames");
+        assert_eq!(asked.load(Ordering::Relaxed), MAX_TRACE_FRAMES, "the first support pixel is unknown in every frame");
+    }
+
+    #[test]
+    fn a_fully_masked_frame_can_use_a_distant_reference() {
+        let n = MAX_TRACE_FRAMES + 2;
+        let mut reference = Image::new(4, 4);
+        reference.data.fill([0.5, 0.25, 0.0, 1.0]);
+        let input = FillInput {
+            frames: Frames::Memory(vec![Image::new(4, 4); n]),
+            holes: vec![HoleMask::from_vec(&[true; 16]); n],
+            references: vec![(n - 1, reference.clone())],
+        };
+        let out = fill_sequence(&input, &FillOpts::default(), &mut |_, _| true).expect("reference");
+        assert_eq!(out[0].data, reference.data);
     }
 
     /// A textured background (periodic stripes + blocky noise), shifted by `dx`.
