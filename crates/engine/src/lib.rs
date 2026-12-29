@@ -250,10 +250,11 @@ pub struct Session {
     /// `effect.helpers.list`, `effect.helpers.scan`, `effect.helpers.load`.
     pub helpers: Option<HelperHooks>,
     /// How many plug-in effects were registered when the open project's plug-in instances were
-    /// last brought up to date (see [`Session::upgrade_new_plugin_effects`]). `usize::MAX` marks
-    /// the instances stale (after Undo, Redo, a history jump or a rolled-back batch), so the next
-    /// command upgrades them again.
+    /// last brought up to date (see [`Session::upgrade_new_plugin_effects`]).
     pub plugins_seen: usize,
+    /// The plug-in instances may be out of date although no plug-in is new (after Undo, Redo, a
+    /// history jump or a rolled-back batch), so the next command upgrades them again.
+    pub plugins_stale: bool,
     /// Renders a module without registering it (`library.preview`; set with `plugin_loader`).
     pub plugin_previewer: Option<PluginPreviewer>,
     /// Where effect plug-ins live (hosts set it; else `Plug-ins` next to the settings): the
@@ -516,6 +517,7 @@ impl Default for Session {
             plugin_loader: None,
             helpers: None,
             plugins_seen: 0,
+            plugins_stale: false,
             plugin_previewer: None,
             plugins_dir: None,
             library: Default::default(),

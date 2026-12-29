@@ -983,6 +983,14 @@ fn effect_prefix_preserves_debug_key_material() {
     }
 }
 
+/// The plug-in effect `g` is an instance of, with the version that is installed (`None` without
+/// it, when the effect leaves the picture as it is); `None` for a built-in effect. It changes the
+/// pixels without an edit, so it belongs in the keys of everything the effect draws into.
+pub(crate) fn plugin_version(g: &PropGroup) -> Option<(&str, Option<String>)> {
+    let effectcraft_project::GroupKind::Effect { effect } = &g.kind else { return None };
+    (!effect.starts_with("ec.")).then(|| (effect.as_str(), effectcraft_effects::plugin::plugin(effect).map(|p| p.manifest().version.clone())))
+}
+
 /// `blur`: the layer is motion blurred in this render (`Renderer::mb_on`). `effects`: how far
 /// the effect stack reaches into the key (see [`EffectScope`]).
 fn key_any(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, footage: bool, effects: EffectScope) -> Option<u64> {
