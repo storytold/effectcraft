@@ -396,7 +396,9 @@ impl Confinement {
         let p = Path::new(path);
         // Before the absolute-path rule: `\\server` alone is no absolute path to `std`, yet Windows reads it as a computer.
         let roots: Vec<&Path> = self.roots(access).map(PathBuf::as_path).collect();
-        if let Some(why) = refused_prefix(p, &roots) {
+        let configured: Vec<&Path> = self.configured_roots(access).map(PathBuf::as_path).collect();
+        let scope = LinkScope { roots: &roots, configured: &configured, way: &self.way };
+        if let Some(why) = refused_prefix_in_scope(p, &scope) {
             return Err(denied(why));
         }
         // Win32 trims a trailing period or space from a name where it looks one up, but not always from a name in the middle: refused as given.
@@ -410,13 +412,11 @@ impl Confinement {
             return Err(denied("`..` is not allowed"));
         }
         let real = if follow_last {
-            let configured: Vec<&Path> = self.configured_roots(access).map(PathBuf::as_path).collect();
-            resolve(p, &LinkScope { roots: &roots, configured: &configured, way: &self.way }).map_err(denied)?
+            resolve(p, &scope).map_err(denied)?
         } else {
             let name = p.file_name().ok_or_else(|| denied("it can't be resolved"))?;
             let parent = p.parent().ok_or_else(|| denied("it can't be resolved"))?;
-            let configured: Vec<&Path> = self.configured_roots(access).map(PathBuf::as_path).collect();
-            resolve(parent, &LinkScope { roots: &roots, configured: &configured, way: &self.way }).map_err(denied)?.join(name)
+            resolve(parent, &scope).map_err(denied)?.join(name)
         };
         if self.roots(access).any(|r| real.starts_with(r)) { Ok(real) } else { Err(denied("it is outside the automation roots")) }
     }
@@ -1186,7 +1186,7 @@ fn turns_on_sequence_reload(params: &Value) -> bool {
 fn without_dot_dot(path: &str, scope: &LinkScope<'_>) -> String {
     let p = Path::new(path);
     if p.components().any(|c| matches!(c, Component::ParentDir))
-        && refused_prefix(p, scope.roots).is_none()
+        && refused_prefix_in_scope(p, scope).is_none()
         && let (Some(folder), Some(name)) = (p.parent().and_then(|parent| resolve(parent, scope).ok()), p.file_name())
     {
         return folder.join(name).to_string_lossy().into_owned();
@@ -1209,13 +1209,25 @@ impl Services for Listing<'_> {
     fn write_file(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
         Err(std::io::ErrorKind::Unsupported.into())
     }
+    /// Reports whether `path` is a directory only after refusing disallowed Windows prefixes and links.
+    fn is_dir(&self, path: &str) -> bool {
+        let roots: Vec<&Path> = self.confinement.roots(Access::Read).map(PathBuf::as_path).collect();
+        let configured: Vec<&Path> = self.confinement.configured_roots(Access::Read).map(PathBuf::as_path).collect();
+        let scope = LinkScope { roots: &roots, configured: &configured, way: &self.confinement.way };
+        let p = Path::new(path);
+        if refused_prefix_in_scope(p, &scope).is_some() || (cfg!(windows) && link_leads_to_refused_prefix(p, &scope).is_some()) {
+            return false;
+        }
+        p.is_dir()
+    }
     /// Lists `dir` without following links outside the roots, refusing disallowed Windows prefixes before opening it.
     fn list_dir(&self, dir: &str) -> Vec<String> {
         let roots: Vec<&Path> = self.confinement.roots(Access::Read).map(PathBuf::as_path).collect();
         let configured: Vec<&Path> = self.confinement.configured_roots(Access::Read).map(PathBuf::as_path).collect();
         let scope = LinkScope { roots: &roots, configured: &configured, way: &self.confinement.way };
         let dir_path = Path::new(dir);
-        if let Some(why) = refused_prefix(dir_path, &roots).or_else(|| cfg!(windows).then(|| link_leads_to_refused_prefix(dir_path, &scope)).flatten()) {
+        if let Some(why) = refused_prefix_in_scope(dir_path, &scope).or_else(|| cfg!(windows).then(|| link_leads_to_refused_prefix(dir_path, &scope)).flatten())
+        {
             let _ = self.unread.set(format!("cannot read the folder `{dir}`: {why}"));
             return vec![];
         }
@@ -1481,9 +1493,20 @@ impl OffDisk {
 
 /// Why `path` must not be looked up: it starts with a Windows network, device or non-disk
 /// verbatim prefix and none of `roots` stands on that same server and share or verbatim prefix. A local path gives `None`.
+#[cfg(test)]
 fn refused_prefix(path: &Path, roots: &[&Path]) -> Option<&'static str> {
     let prefix = OffDisk::of(path)?;
     if roots.iter().filter_map(|root| OffDisk::of(root)).any(|root| root.same_as(&prefix)) { None } else { Some(prefix.refusal()) }
+}
+
+/// Like [`refused_prefix`], checking both canonical and configured roots in `scope`.
+fn refused_prefix_in_scope(path: &Path, scope: &LinkScope<'_>) -> Option<&'static str> {
+    let prefix = OffDisk::of(path)?;
+    if scope.roots.iter().chain(scope.configured.iter()).filter_map(|root| OffDisk::of(root)).any(|root| root.same_as(&prefix)) {
+        None
+    } else {
+        Some(prefix.refusal())
+    }
 }
 
 /// How many links in a row [`link_leads_to_refused_prefix`] follows before it gives up and refuses.
@@ -1520,7 +1543,7 @@ fn follow_links(path: &Path, scope: &LinkScope<'_>, judged: &mut std::collection
         return Some("too many links");
     }
     // The whole path decides about its prefix: a shorter ancestor can be the bare prefix (`\\?\unc\`), which names no share.
-    if let Some(why) = refused_prefix(path, scope.roots) {
+    if let Some(why) = refused_prefix_in_scope(path, scope) {
         return Some(why);
     }
     for prefix in link_walk_ancestors(path) {
@@ -1529,8 +1552,14 @@ fn follow_links(path: &Path, scope: &LinkScope<'_>, judged: &mut std::collection
         }
         let meta = match std::fs::symlink_metadata(prefix) {
             Ok(meta) => meta,
-            // Nothing is there, so no link is below it.
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => return None,
+            // Nothing is there, so no link is below it; Windows still folds `..` by name.
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+                let by_name = lexical(path);
+                if by_name.as_os_str() == path.as_os_str() {
+                    return None;
+                }
+                return follow_links(&by_name, scope, judged, hops_left);
+            }
             // Anything else (no permission to look): a link below it can't be seen, so don't go on.
             Err(_) => return Some("a folder that can't be looked at"),
         };
@@ -1552,7 +1581,7 @@ fn follow_links(path: &Path, scope: &LinkScope<'_>, judged: &mut std::collection
             return Some("a link to a name Windows trims");
         }
         // Judged as written: joined onto the link's folder, a bare `\\server` would keep that folder's drive.
-        if let Some(why) = refused_prefix(&target, scope.roots) {
+        if let Some(why) = refused_prefix_in_scope(&target, scope) {
             return Some(why);
         }
         let joined = match prefix.parent() {
@@ -1563,7 +1592,7 @@ fn follow_links(path: &Path, scope: &LinkScope<'_>, judged: &mut std::collection
             Ok(rest) if !rest.as_os_str().is_empty() => join_as_written(&joined, rest),
             _ => joined,
         };
-        if let Some(why) = refused_prefix(&next, scope.roots) {
+        if let Some(why) = refused_prefix_in_scope(&next, scope) {
             return Some(why);
         }
         // Windows takes the `..` of a relative target by name, so `missing\..\remote` is `remote`
@@ -2107,8 +2136,69 @@ mod tests {
             let _ = std::fs::remove_dir_all(base);
             return;
         }
+        assert_eq!(std::fs::read_link(&link).unwrap(), Path::new(r"C:remote"));
         let e = c.check(&link.to_string_lossy(), Access::Read).unwrap_err().to_string();
         assert!(e.contains("drive-relative"), "{e}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A configured UNC root spelling is accepted by prefix checks even when its canonical target is on another share.
+    #[cfg(windows)]
+    #[test]
+    fn configured_unc_root_spelling_is_accepted_by_prefix_check() {
+        let canonical = [Path::new(r"\\serverB\shareB\work")];
+        let configured = [Path::new(r"\\serverA\shareA\alias")];
+        let scope = LinkScope { roots: &canonical, configured: &configured, way: &[] };
+        assert_eq!(refused_prefix_in_scope(Path::new(r"\\serverA\shareA\alias\clip.aep"), &scope), None);
+        assert_eq!(refused_prefix_in_scope(Path::new(r"\\serverB\shareB\work\clip.aep"), &scope), None);
+        assert!(refused_prefix_in_scope(Path::new(r"\\serverC\shareC\x.aep"), &scope).is_some());
+        assert!(refused_prefix_in_scope(Path::new(r"\\serverA\other\x.aep"), &scope).is_some());
+    }
+
+    /// `Listing::is_dir` refuses a link to a UNC share before probing it while still allowing local folders inside read roots.
+    #[cfg(windows)]
+    #[test]
+    fn listing_is_dir_refuses_unc_link_and_allows_local_folder() {
+        let base = std::env::temp_dir().join(format!("ec-listing-is-dir-{}", std::process::id()));
+        let local = base.join("local");
+        std::fs::create_dir_all(&local).unwrap();
+        let clip = local.join("clip.txt");
+        std::fs::write(&clip, b"ok").unwrap();
+        let link = base.join("remote");
+        if std::os::windows::fs::symlink_dir(r"\\203.0.113.5\share", &link).is_err() {
+            no_link_fixture("symbolic links can't be made here");
+            let _ = std::fs::remove_dir_all(base);
+            return;
+        }
+        let c = Confinement::new(std::slice::from_ref(&base), &[]).unwrap();
+        let listing = Listing { confinement: &c, outward: std::sync::Mutex::default(), unread: std::sync::OnceLock::new() };
+        assert!(!listing.is_dir(&link.to_string_lossy()));
+        assert!(listing.is_dir(&local.to_string_lossy()));
+        let listed = listing.list_dir(&local.to_string_lossy());
+        assert!(listed.iter().any(|entry| entry.ends_with("clip.txt")), "{listed:?}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A missing ancestor followed by `..` still judges the folded spelling so a link to a UNC share is refused before lookup.
+    #[cfg(windows)]
+    #[test]
+    fn folded_spelling_is_judged_when_an_ancestor_is_missing() {
+        let base = std::env::temp_dir().join(format!("ec-folded-missing-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let link = base.join("remote");
+        if std::os::windows::fs::symlink_dir(r"\\203.0.113.5\share", &link).is_err() {
+            no_link_fixture("symbolic links can't be made here");
+            let _ = std::fs::remove_dir_all(base);
+            return;
+        }
+        let canonical = base.canonicalize().unwrap();
+        let roots = [canonical.as_path()];
+        let configured = [base.as_path()];
+        let way = [base.clone(), canonical.clone()];
+        let scope = LinkScope { roots: &roots, configured: &configured, way: &way };
+        let path = base.join("missing").join("..").join("remote").join("x.aep");
+        let why = link_leads_to_refused_prefix(&path, &scope).unwrap();
+        assert!(why.contains("UNC"), "{why}");
         let _ = std::fs::remove_dir_all(base);
     }
 
