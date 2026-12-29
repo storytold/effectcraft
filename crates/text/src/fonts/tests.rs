@@ -656,3 +656,62 @@ fn a_font_file_replaced_at_the_same_path_is_read_again() {
     assert_eq!(new_meta.len(), 11);
     assert_eq!(old.as_slice(), b"old");
 }
+
+#[test]
+fn cmap_ranges_are_merged_runs_with_exact_ends() {
+    assert!(!ranges_contain(&[], 'a'));
+    let runs = [(0x41, 0x5A), (0x61, 0x61)];
+    for (c, want) in [('@', false), ('A', true), ('Z', true), ('[', false), ('`', false), ('a', true), ('b', false)] {
+        assert_eq!(ranges_contain(&runs, c), want, "{c}");
+    }
+    let font = FontRef::from_index(INTER_REGULAR, 0).unwrap();
+    let mapped = |c: u32| char::from_u32(c).is_some_and(|c| font.charmap().map(c).is_some_and(|g| g.to_u32() != 0));
+    let ranges = cmap_ranges(&font);
+    assert!(!ranges.is_empty());
+    // Sorted and disjoint, with adjacent runs merged into one.
+    assert!(ranges.iter().all(|r| r.0 <= r.1) && ranges.windows(2).all(|w| w[0].1 + 1 < w[1].0));
+    for &(first, last) in &ranges {
+        assert!(mapped(first) && mapped(last), "{first:X}..={last:X}");
+        assert!(!first.checked_sub(1).is_some_and(mapped) && !mapped(last + 1), "{first:X}..={last:X}");
+    }
+}
+
+/// The last-resort search remembers what an unloaded file maps, answers a later miss from that
+/// memory, and reads a file replaced at the same path again. In a child process: other tests'
+/// font scans empty the process-global memory.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn an_unloaded_font_file_is_remembered_until_it_changes() {
+    const CHILD: &str = "EFFECTCRAFT_TEST_ISOLATED_COVERAGE";
+    if std::env::var_os(CHILD).is_none() {
+        run_in_child(CHILD, "fonts::tests::an_unloaded_font_file_is_remembered_until_it_changes");
+        return;
+    }
+    let scratch = Scratch::new("font-coverage");
+    let p = scratch.0.join("a.ttf");
+    std::fs::write(&p, INTER_REGULAR).unwrap();
+    let names = read_faces_bytes(INTER_REGULAR).into_iter().next().unwrap();
+    let f = Face {
+        id: 0,
+        info: info_from(names, FaceData::File(p.clone()), "system"),
+        bytes: OnceLock::new(),
+        file_meta: OnceLock::new(),
+        shaper: OnceLock::new(),
+    };
+    assert!(file_covers(&f, 'A'));
+    assert!(!file_covers(&f, '页'));
+    let font = FontRef::from_index(INTER_REGULAR, 0).unwrap();
+    let remembered: Vec<_> = file_ranges().read().unwrap().values().cloned().collect();
+    assert_eq!(remembered, [Arc::new(cmap_ranges(&font))]);
+    // With nothing remembered as mapped, even a character the file covers is a miss: the answer
+    // comes from memory, not from the file.
+    for ranges in file_ranges().write().unwrap().values_mut() {
+        *ranges = Arc::new(Vec::new());
+    }
+    assert!(!file_covers(&f, 'A'));
+    // Another file at the same path (another size) is read afresh.
+    assert_ne!(NOTO_SERIF_REGULAR.len(), INTER_REGULAR.len());
+    std::fs::write(&p, NOTO_SERIF_REGULAR).unwrap();
+    assert!(file_covers(&f, 'A'));
+    assert_eq!(file_ranges().read().unwrap().len(), 2);
+}
