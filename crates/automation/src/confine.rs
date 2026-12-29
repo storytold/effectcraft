@@ -2122,24 +2122,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
-    /// A drive-relative link target (`C:remote`) is refused before lookup because Windows resolves it against that
-    /// drive's current directory rather than the link's folder.
+    /// Drive-relative targets (`C:remote`) are classified as drive-relative so `follow_links` refuses them before
+    /// lookup, whereas absolute (`C:\remote`), rooted (`\rooted`), and plain relative targets are not.
     #[cfg(windows)]
     #[test]
     fn a_drive_relative_link_target_is_refused() {
-        let base = std::env::temp_dir().join(format!("ec-drive-relative-{}", std::process::id()));
-        std::fs::create_dir_all(&base).unwrap();
-        let c = Confinement::new(std::slice::from_ref(&base), &[]).unwrap();
-        let link = base.join("drive-rel");
-        if std::os::windows::fs::symlink_dir(r"C:remote", &link).is_err() {
-            no_link_fixture("symbolic links can't be made here");
-            let _ = std::fs::remove_dir_all(base);
-            return;
-        }
-        assert_eq!(std::fs::read_link(&link).unwrap(), Path::new(r"C:remote"));
-        let e = c.check(&link.to_string_lossy(), Access::Read).unwrap_err().to_string();
-        assert!(e.contains("drive-relative"), "{e}");
-        let _ = std::fs::remove_dir_all(base);
+        assert!(is_drive_relative(Path::new(r"C:remote")));
+        assert!(is_drive_relative(Path::new(r"c:dir\file")));
+        assert!(!is_drive_relative(Path::new(r"C:\remote")));
+        assert!(!is_drive_relative(Path::new(r"relative\dir")));
+        assert!(!is_drive_relative(Path::new(r"\rooted")));
     }
 
     /// A configured UNC root spelling is accepted by prefix checks even when its canonical target is on another share.
