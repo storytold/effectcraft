@@ -94,7 +94,7 @@ fn hdr_compression(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---- Cineon (Kodak printing-density log encoding: 0.002 density per code value, negative gamma 0.6) ----
+// Cineon (Kodak printing-density log encoding: 0.002 density per code value, negative gamma 0.6)
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Cineon {
@@ -204,7 +204,7 @@ fn cineon(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---- Colour LUTs (.cube) ----
+// Colour LUTs (.cube)
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Lut {
@@ -216,8 +216,16 @@ pub struct Lut {
     pub dmax: [f32; 3],
 }
 
+// Cube LUT Specification 1.0 §§6–7 permits at most 65,536 1D rows and a 256³
+// lattice. Allow their sum for combined shaper + 3D files, regardless of header order.
+const MAX_CUBE_ROWS: usize = 65_536 + 256 * 256 * 256;
+
 /// Parse `.cube` text (TITLE, LUT_1D_SIZE, LUT_3D_SIZE, DOMAIN_MIN/MAX, data red-fastest).
 pub fn parse_cube(text: &str) -> Option<Lut> {
+    parse_cube_limited(text, MAX_CUBE_ROWS)
+}
+
+fn parse_cube_limited(text: &str, max_rows: usize) -> Option<Lut> {
     let mut lut = Lut { n1: 0, d1: vec![], n3: 0, d3: vec![], dmin: [0.0; 3], dmax: [1.0; 3] };
     let mut rows: Vec<[f32; 3]> = Vec::new();
     let three = |it: &mut std::str::SplitWhitespace| -> Option<[f32; 3]> {
@@ -259,16 +267,27 @@ pub fn parse_cube(text: &str) -> Option<Lut> {
                 lut.dmax = [hi; 3];
             }
             k if k.starts_with(|c: char| c.is_ascii_alphabetic()) => continue,
-            _ => rows.push(three(&mut it)?),
+            _ => {
+                if rows.len() == max_rows {
+                    return None;
+                }
+                let row = three(&mut it)?;
+                // Make buffer growth fallible before push can allocate.
+                rows.try_reserve(1).ok()?;
+                rows.push(row);
+            }
         }
+    }
+    if lut.n3 > 256 {
+        return None;
     }
     let need1 = lut.n1;
     let need3 = lut.n3 * lut.n3 * lut.n3;
-    if (lut.n1 == 0 && lut.n3 == 0) || lut.n1 == 1 || lut.n3 == 1 || rows.len() != need1 + need3 || lut.n3 > 256 {
+    if (lut.n1 == 0 && lut.n3 == 0) || lut.n1 == 1 || lut.n3 == 1 || Some(rows.len()) != need1.checked_add(need3) {
         return None;
     }
-    lut.d1 = rows[..need1].to_vec();
-    lut.d3 = rows[need1..].to_vec();
+    lut.d1 = rows.get(..need1)?.to_vec();
+    lut.d3 = rows.get(need1..)?.to_vec();
     Some(lut)
 }
 
@@ -391,7 +410,7 @@ pub fn lut_params(effect: &str) -> &'static [&'static str] {
     match effect {
         "ec.utility.applylut" => &["lut"],
         "ec.color.lumetri" => &["basicCorrection/inputLutFile", "creative/lookFile"],
-        "ec.color.ociofile" => &["file"],
+        "ec.color.ociofile" | "ec.color.ociocdl" => &["file"],
         "ec.color.ociocolorspace" | "ec.color.ociodisplay" => &["configFile"],
         _ => &[],
     }
@@ -571,6 +590,10 @@ mod tests {
     fn bad_cube_is_passthrough() {
         assert!(parse_cube("LUT_3D_SIZE 2\n0 0 0\n1 1 1\n").is_none());
         assert!(parse_cube("LUT_3D_SIZE 2\n0 0 zz\n").is_none());
+        // A hostile size must be rejected, not overflow `n3^3` or `n1 + n3^3`.
+        assert!(parse_cube("LUT_3D_SIZE 4294967296\n0 0 0\n").is_none());
+        assert!(parse_cube(&format!("LUT_3D_SIZE {}\n0 0 0\n", usize::MAX)).is_none());
+        assert!(parse_cube(&format!("LUT_1D_SIZE {}\nLUT_3D_SIZE 2\n{}", usize::MAX, "0 0 0\n".repeat(7))).is_none());
         let img = test_img();
         let out = run("ec.utility.applylut", &[("lut", Value::Str("LUT_3D_SIZE 3\n0 0 0\n".into()))], img.clone());
         assert_eq!(out.img, img);
@@ -595,6 +618,7 @@ mod tests {
     /// #3493: a LUT file was read once per process; an edited or newly created file never loaded.
     #[test]
     fn a_lut_file_is_read_again_once_it_changes() {
+        let _serial = file_cache::serial_lut_test();
         const BLACK: &str = "LUT_1D_SIZE 2\n0 0 0\n0 0 0\n";
         const WHITE: &str = "LUT_1D_SIZE 2\n1 1 1\n1 1 1\n";
         let dir = std::env::temp_dir().join(format!("ec-fx-3493-{}", std::process::id()));
@@ -632,6 +656,7 @@ mod tests {
     /// frames made before it apart moves.
     #[test]
     fn check_lut_files_forgets_a_changed_file() {
+        let _serial = file_cache::serial_lut_test();
         let dir = std::env::temp_dir().join(format!("ec-fx-3493-check-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -651,6 +676,7 @@ mod tests {
     /// The cache keeps at most [`MAX_CACHED_LUTS`] LUTs, the least recently used going first.
     #[test]
     fn the_lut_cache_is_bounded() {
+        let _serial = file_cache::serial_lut_test();
         // (text no other test loads: a load elsewhere would make it recently used)
         let oldest = format!("TITLE \"bounded first\"\n{}", identity_cube(2));
         let first = load_lut(&oldest).unwrap();
@@ -669,6 +695,7 @@ mod tests {
     /// changes, though no render loads it again first.
     #[test]
     fn a_file_whose_lut_left_the_cache_is_still_followed() {
+        let _serial = file_cache::serial_lut_test();
         let dir = std::env::temp_dir().join(format!("ec-fx-3493-evicted-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -684,6 +711,27 @@ mod tests {
         crate::check_lut_files();
         assert_eq!(file_cache::followed_stamp(&src), Some(file_cache::file_stamp(&src)), "the change was noticed");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cube_accepts_maximum_1d_shaper_with_3d_table() {
+        let text = format!("LUT_1D_SIZE 65536\nLUT_3D_SIZE 2\n{}", "0 0 0\n".repeat(65_536 + 8));
+        let lut = parse_cube(&text).unwrap();
+        assert_eq!(lut.d1.len(), 65_536);
+        assert_eq!(lut.d3.len(), 8);
+        // Keep the parser's existing tolerance for headers following data.
+        let text = format!("{}LUT_1D_SIZE 2\nLUT_3D_SIZE 2\n", "0 0 0\n".repeat(10));
+        let lut = parse_cube(&text).unwrap();
+        assert_eq!(lut.d1, vec![[0.0; 3]; 2]);
+        assert_eq!(lut.d3, vec![[0.0; 3]; 8]);
+    }
+
+    #[test]
+    fn cube_row_collection_is_bounded() {
+        let text = "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n";
+        let lut = parse_cube_limited(text, 2).unwrap();
+        assert_eq!(lut.d1, vec![[0.0; 3], [1.0; 3]]);
+        assert!(parse_cube_limited("LUT_1D_SIZE 3\n0 0 0\n0.5 0.5 0.5\n1 1 1\n", 2).is_none());
     }
 
     #[test]

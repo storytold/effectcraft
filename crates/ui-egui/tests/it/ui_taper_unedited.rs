@@ -44,7 +44,8 @@ fn tab_out_of_an_untouched_negative_taper_length_keeps_the_keys() {
         app.ui.timeline.open_layers.insert(layer);
         app.ui.timeline.layer_reveal.insert(layer, vec!["props".into()]);
         app.ui.timeline.reveal_props.insert(uid);
-        let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_eframe(|_| app);
+        let mut h =
+            Harness::builder().with_size(vec2(1600.0, 1000.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| app);
         h.run_steps(4);
         let before = keys(&h, layer, uid);
         let e = h.state().auto.find(&format!("timeline.prop.{uid}.value")).expect("the Taper End Length value is on the timeline");

@@ -36,7 +36,7 @@ use effectcraft_project::{GroupKind, Layer, LayerId, Node, ParamUi, PropGroup, P
 
 use crate::export::fx_defs::{FX_DEFS, FxDef, PDef};
 use crate::export::keys::{fill_key_list, replace_cdat, spatial_record, timed_keys};
-use crate::export::plan::{CompPlan, EaseSlot, KeyPlan, LIMIT};
+use crate::export::plan::{CompPlan, EaseSlot, KeyPlan, sane};
 use crate::export::report::{Collector, LossCategory};
 use crate::export::synth::{NO_NAME, is_tdmn, tdmn, tdmn_name, tdsn, utf8_in};
 use crate::export::tree::{R, child_data, child_mut, data_mut, kids_mut, list_mut, put, put_f64, put_u8, put_u32, tpl};
@@ -142,11 +142,6 @@ pub(crate) enum LayerPick {
     Layer(LayerId),
 }
 
-fn sane(v: f64) -> Option<f64> {
-    (v.is_finite() && v.abs() <= LIMIT).then_some(v)
-}
-
-// ---------------------------------------------------------------------------------------------
 // The parameter definitions of the prototypes (read once from the embedded effect template).
 
 /// One parameter definition of a prototype instance (`pard`, `pdnm`).
@@ -233,7 +228,6 @@ fn defs() -> &'static HashMap<String, HashMap<u16, ParDef>> {
     DEFS.get_or_init(|| FX_DEFS.iter().map(|fx| (fx.match_name.to_string(), ParDef::of_effect(fx))).collect())
 }
 
-// ---------------------------------------------------------------------------------------------
 // Planning.
 
 /// The stored components of an EffectCraft value, `None` when it does not fit.
@@ -347,7 +341,10 @@ pub(crate) fn plan_effects(layer: &Layer, size: (u32, u32), cp: &CompPlan, comp_
         let mut layers = Vec::new();
         for pm in spec.params {
             let Some(prop) = g.prop(pm.target) else { continue };
-            let Ok(index) = u16::try_from(pm.index) else { continue };
+            let Ok(index) = u16::try_from(pm.index) else {
+                col.lose(LossCategory::Effects, format!("{here}: parameter '{}' has an index beyond the format's range", prop.name));
+                continue;
+            };
             if let Conv::LayerRef { own } = pm.conv {
                 if let Some(pick) = plan_layer_param(layer, g, pm.target, own, prop, &here, col) {
                     layers.push((index, pick));
@@ -422,7 +419,9 @@ fn plan_layer_param(layer: &Layer, g: &PropGroup, target: &str, own: bool, prop:
 fn plan_extra(spec: &EffectMap, g: &PropGroup, pdefs: &HashMap<u16, ParDef>, here: &str, col: &mut Collector) -> Option<(u16, Vec<u8>)> {
     let ids: &[&str] = match spec.extra {
         // (the Cryptomatte plug-in's settings are its own binary layout: not written, reported below)
-        Extra::None | Extra::Curves | Extra::MeshWarp | Extra::Lumetri | Extra::Cryptomatte | Extra::Extractor | Extra::Identifier => return None,
+        Extra::None | Extra::Curves | Extra::MeshWarp | Extra::Lumetri | Extra::Cryptomatte | Extra::Extractor | Extra::Identifier | Extra::ColorLut => {
+            return None;
+        }
         Extra::HueSaturation => &HUE_SATURATION_MASTER,
         Extra::Levels => &LEVELS_RGB,
     };
@@ -625,9 +624,9 @@ fn report_unmapped(g: &PropGroup, (effect, spec): (&str, &EffectMap), size: (f64
     // effect was added at is not known here.
     let (fresh, other) = (fresh([size.0, size.1], &mut next), fresh([size.0 * 2.0 + 7.0, size.1 * 3.0 + 5.0], &mut next));
     let extra: &[&str] = match spec.extra {
-        // Lumetri Color, EXtractoR and IDentifier have no prototype to write from, so they never
-        // get this far (they are reported).
-        Extra::None | Extra::Lumetri | Extra::Cryptomatte | Extra::Extractor | Extra::Identifier => &[],
+        // Lumetri Color, Apply Color LUT, EXtractoR and IDentifier have no prototype to write from,
+        // so they never get this far (they are reported).
+        Extra::None | Extra::Lumetri | Extra::Cryptomatte | Extra::Extractor | Extra::Identifier | Extra::ColorLut => &[],
         Extra::HueSaturation => &HUE_SATURATION_MASTER,
         Extra::Levels => &LEVELS_RGB,
         Extra::Curves => &["channel", "rgb", "red", "green", "blue", "alpha"],
@@ -821,7 +820,6 @@ fn plan_keys(pin: ParamIn<'_>, cp: &CompPlan, what: &str, col: &mut Collector) -
     out
 }
 
-// ---------------------------------------------------------------------------------------------
 // Emit.
 
 /// The effect prototypes, built in code ([`FxProtos::build`]).

@@ -52,6 +52,23 @@ fn eval_file_evaluates_relative_to_the_calling_script() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A script with a folder of its own still finds a relative file in the saved project's folder
+/// when its own folder has none; when both have it, the script's folder wins.
+#[test]
+fn eval_file_falls_back_to_the_projects_folder() {
+    let dir = tmp("fallback");
+    write(&dir.join("project/lib.jsx"), "'project'");
+    write(&dir.join("scripts/main.jsx"), "$.evalFile('lib.jsx')");
+    let mut s = session();
+    s.path = Some(dir.join("project/p.ecp").to_string_lossy().to_string());
+    let o = run_file(&mut s, &dir.join("scripts/main.jsx"));
+    assert_eq!(o.result, json!("project"), "{:?}", o.error);
+    write(&dir.join("scripts/lib.jsx"), "'script'");
+    let o = run_file(&mut s, &dir.join("scripts/main.jsx"));
+    assert_eq!(o.result, json!("script"), "{:?}", o.error);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn eval_file_is_bounded_and_gated() {
     let dir = tmp("hostile");

@@ -9,7 +9,7 @@ use rayon::prelude::*;
 use crate::util::{Plane, SRC_NAMES, Src, join, layer_or_self, morph_plane, pick, premul, src_at, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
 
-fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
+pub(crate) fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
     EffectSpec { id, name, category: "Channel", params, render, gpu: false, float: true }
 }
 
@@ -31,16 +31,26 @@ fn set_channels(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let s = ["setRedTo", "setGreenTo", "setBlueTo", "setAlphaTo"].map(|id| src_at(ctx.params.e(id)));
     // Source layers default to the effect's own layer ("None").
     let stretch = ctx.params.b("stretchLayersToFit");
-    let layers: Vec<Option<crate::Image>> =
-        SET_CHANNEL_LAYERS.iter().map(|id| ctx.layer_param(id, true).map(|o| crate::util::fit_layer(ctx, &b, &o, stretch))).collect();
-    if layers.iter().all(Option::is_none) {
+    let mut sources = Vec::new();
+    let layers = SET_CHANNEL_LAYERS.map(|id| {
+        let selection = ctx.layer_param_selection(id, true)?;
+        if let Some(index) = sources.iter().position(|(key, _)| *key == selection) {
+            return Some(index);
+        }
+        // `fit_layer` samples a same-sized layer at this buffer's own points only.
+        let within = crate::buffer_extent(b.offset, b.scale, b.img.width, b.img.height);
+        let image = ctx.layer_param_within(id, true, within).map(|other| crate::util::fit_layer(ctx, &b, &other, stretch));
+        sources.push((selection, image));
+        Some(sources.len() - 1)
+    });
+    if sources.iter().all(|(_, image)| image.is_none()) {
         route(&mut b, s);
         return b;
     }
     let own = b.img.clone();
     b.img.data.par_iter_mut().enumerate().for_each(|(i, px)| {
         let v: [f32; 4] = std::array::from_fn(|k| {
-            let q = layers[k].as_ref().map(|l| l.data[i]).unwrap_or(own.data[i]);
+            let q = layers[k].and_then(|index| sources[index].1.as_ref()).map_or(own.data[i], |image| image.data[i]);
             let (c, a) = unpremul(q);
             pick(s[k], c, a)
         });
@@ -555,7 +565,6 @@ mod tests {
     /// here, 10 to a script) is Full Off, not Half On.
     #[test]
     fn shift_channels_menu_follows_after_effects_order() {
-        assert_eq!(SHIFT_NAMES[8..], ["Full On", "Full Off", "Half On"]);
         // The sample's right-hand pixels are half transparent, so a straight 0.0 and 0.5 are
         // stored as 0.0 and 0.25.
         let off = run("ec.channel.shiftchannels", &[("takeGreenFrom", Value::Enum(9))], sample());

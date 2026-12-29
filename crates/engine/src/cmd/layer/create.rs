@@ -1,6 +1,6 @@
 use super::{
     EngineError, Ids, ItemId, ItemKind, Justify, KV, Label, Layer, LayerId, LayerSource, Project, Result, Session, Solid, TextDoc, Tick, Value, b_p, bad,
-    build, comp_id, f_p, json, limits, str_p,
+    build, comp_id, f_p, item_p, json, limits, str_p, uint_p, whole_u64,
 };
 
 pub(crate) fn color_p(p: &Value, k: &str) -> Option<[f32; 3]> {
@@ -57,9 +57,10 @@ pub(crate) fn insert_layer(proj: &mut Project, st: &mut crate::EditorState, cid:
 pub(crate) fn index_p(p: &Value, cmd: &str) -> Result<Option<usize>> {
     match p.get("index") {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => {
-            v.as_u64().filter(|i| *i >= 1).map(|i| Some(usize::try_from(i - 1).unwrap_or(usize::MAX))).ok_or_else(|| bad(cmd, "index: 1-based stack position"))
-        }
+        Some(v) => whole_u64(v)
+            .filter(|i| *i >= 1)
+            .map(|i| Some(usize::try_from(i - 1).unwrap_or(usize::MAX)))
+            .ok_or_else(|| bad(cmd, format!("index: 1-based stack position{}", crate::cmd::inexact_decimal_hint(v, false)))),
     }
 }
 
@@ -117,8 +118,8 @@ fn new_solid_like(s: &mut Session, p: &Value, adjustment: bool) -> Result<Value>
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
     let color = color_p(p, "color").unwrap_or(if adjustment { [1.0, 1.0, 1.0] } else { [0.85, 0.2, 0.2] });
     // 1 to 30,000 px a side (#788): the layer is sized from the same numbers as its solid.
-    let w = p.get("width").and_then(Value::as_u64).map(limits::size).unwrap_or(comp.width);
-    let h = p.get("height").and_then(Value::as_u64).map(limits::size).unwrap_or(comp.height);
+    let w = uint_p(p, "width")?.map(limits::size).unwrap_or(comp.width);
+    let h = uint_p(p, "height")?.map(limits::size).unwrap_or(comp.height);
     let pixel_aspect = pixel_aspect_p(p)?.unwrap_or(comp.pixel_aspect);
     let default_name = if adjustment { "Adjustment Layer 1".to_string() } else { "Solid 1".to_string() };
     let name = str_p(p, "name").map(str::to_string).unwrap_or(default_name);
@@ -154,7 +155,7 @@ pub(super) fn new_adjustment(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Parameters of `layer.setText` / `layer.newText` that aren't text attributes.
-const NOT_ATTRS: &[&str] = &["layer", "layers", "comp", "merge", "text", "range", "position", "edit"];
+const NOT_ATTRS: &[&str] = &["layer", "layers", "selected", "comp", "merge", "text", "range", "position", "edit"];
 
 /// Apply `layer.setText` keys to `d`: `text` replaces characters `r` (or everything), then each
 /// character / paragraph / document attribute applies to `r` (or everything).
@@ -181,7 +182,7 @@ pub(super) fn apply_text_params(cmd: &str, p: &Value, d: &mut TextDoc, r: Option
     Ok(())
 }
 
-pub(super) fn text_range_p(p: &Value) -> Option<std::ops::Range<usize>> {
+pub(crate) fn text_range_p(p: &Value) -> Option<std::ops::Range<usize>> {
     let a = p.get("range")?.as_array()?;
     let g = |i: usize| a.get(i).and_then(Value::as_u64).map(|x| x as usize);
     let (x, y) = (g(0)?, g(1).or(g(0))?);
@@ -347,11 +348,7 @@ fn set_anchor(l: &mut Layer, pos: Option<[f64; 2]>) {
 
 pub(super) fn add_item(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
-    let item = match p.get("item") {
-        Some(Value::Number(n)) => ItemId(n.as_u64().unwrap_or(0)),
-        Some(Value::String(name)) => s.project.find_by_name(name).map(|i| i.id).ok_or_else(|| bad("layer.addItem", format!("no item `{name}`")))?,
-        _ => *s.state.project_selection.first().ok_or_else(|| bad("layer.addItem", "missing `item`"))?,
-    };
+    let item = item_p(s, p, "item")?.or_else(|| s.state.project_selection.first().copied()).ok_or_else(|| bad("layer.addItem", "missing `item`"))?;
     if s.project.comp_contains(item, cid) {
         return Err(bad("layer.addItem", "a composition can't contain itself"));
     }
@@ -418,5 +415,10 @@ pub(super) fn add_item(s: &mut Session, p: &Value) -> Result<Value> {
         set_anchor(&mut l, anchor);
         insert_layer_at(proj, st, cid, l, index)
     })?;
-    Ok(json!({"layer": id.0}))
+    // A precomp of a template (Essential Properties) is an instance: answer its identity.
+    let mut out = json!({"layer": id.0});
+    if let Some(n) = s.project.instance_ids.get(cid, id) {
+        out["instance"] = json!(n);
+    }
+    Ok(out)
 }

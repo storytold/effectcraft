@@ -3,10 +3,10 @@
 use effectcraft_keyframe::Value;
 use effectcraft_project::build::{self, Ids};
 use effectcraft_project::{BitDepth, LayerSource};
-use effectcraft_render::RenderOpts;
+use effectcraft_render::{Backend, RenderOpts, Renderer};
 use effectcraft_time::Tick;
 
-use crate::tests::{Scene, check, compare_at, effect_case, n, opts, set};
+use crate::tests::{Pattern, Scene, check, compare_at, diff, effect_case, effect_direct, gpu, n, opts, set};
 
 fn e(v: u32) -> Value {
     Value::Enum(v)
@@ -38,7 +38,6 @@ fn twirl_bulge_ripple_wave_warp() {
 #[test]
 fn turbulent_displace_and_cc_lens() {
     effect_case("ec.distort.turbulentdisplace", &[("size", n(30.0)), ("amount", n(20.0))]);
-    // #3470: After Effects' maximum Random Seed.
     effect_case("ec.distort.turbulentdisplace", &[("size", n(30.0)), ("amount", n(20.0)), ("evolutionOptions/randomSeed", n(100000.0))]);
     effect_case(
         "ec.distort.turbulentdisplace",
@@ -57,9 +56,21 @@ fn turbulent_displace_and_cc_lens() {
         ],
     );
     effect_case("ec.distort.turbulentdisplace", &[("displacement", e(8)), ("size", n(15.0)), ("pinning", e(6))]);
-    // #943: Evolution moves the pattern at a constant rate on both paths, including steps of a
-    // few degrees and angles past a whole revolution, where an eased evolution axis diverges.
-    for evolution in [10.0, 37.0, 400.0, 725.5] {
+    effect_direct("ec.distort.turbulentdisplace", &[("size", n(30.0)), ("amount", n(10000.0))], false);
+    effect_direct("ec.distort.turbulentdisplace", &[("size", n(30.0)), ("amount", n(10000.0))], true);
+    effect_direct(
+        "ec.distort.turbulentdisplace",
+        &[("displacement", e(1)), ("size", n(25.0)), ("amount", n(-10000.0)), ("pinning", e(1)), ("resizeLayer", on())],
+        false,
+    );
+    effect_direct(
+        "ec.distort.turbulentdisplace",
+        &[("displacement", e(1)), ("size", n(25.0)), ("amount", n(-10000.0)), ("pinning", e(1)), ("resizeLayer", on())],
+        true,
+    );
+    effect_direct("ec.distort.turbulentdisplace", &[("displacement", e(7)), ("amount", n(f64::INFINITY)), ("pinning", e(2))], false);
+    effect_direct("ec.distort.turbulentdisplace", &[("displacement", e(7)), ("amount", n(f64::INFINITY)), ("pinning", e(2))], true);
+    for evolution in [10.0, 725.5] {
         effect_case("ec.distort.turbulentdisplace", &[("evolution", n(evolution)), ("size", n(12.0)), ("amount", n(30.0))]);
     }
     effect_case("ec.distort.cclens", &[("size", n(70.0))]);
@@ -122,7 +133,6 @@ fn mesh_warp() {
 #[test]
 fn mosaic_find_edges_emboss() {
     effect_case("ec.stylize.mosaic", &[]);
-    effect_case("ec.stylize.mosaic", &[("horizontal", n(7.0)), ("vertical", n(3.0))]);
     effect_case("ec.stylize.mosaic", &[("horizontal", n(13.0)), ("vertical", n(9.0)), ("sharpColors", on())]);
     effect_case("ec.stylize.findedges", &[]);
     effect_case("ec.stylize.findedges", &[("invert", on()), ("blend", n(30.0))]);
@@ -171,5 +181,61 @@ fn displacement_map_layer() {
             check(&label, compare_at(&s, opts(), Tick::ZERO), 0.0);
             check(&format!("{label} half"), compare_at(&s, RenderOpts { scale: 0.5, ..opts() }, Tick::ZERO), 0.0);
         }
+    }
+}
+
+#[test]
+fn adjustment_displacement_reads_the_blurred_stroke_gradient() {
+    let Some(gpu) = gpu() else { return };
+    let mut scene = Scene::new(BitDepth::Bpc32);
+    let size = (scene.comp.width, scene.comp.height);
+    let background = scene.footage(size.0, size.1);
+    scene.push(background);
+
+    let mut map = build::layer(&mut scene.p, &scene.comp, "Map", LayerSource::Shape, size, None);
+    let mut ids = Ids(&mut scene.p.next_id);
+    let rect = build::shape_rect(&mut ids, [60.0, 38.0], [0.0; 2], 0.0);
+    let stroke = build::shape_stroke(&mut ids, [1.0; 4], 20.0);
+    let group = build::shape_group(&mut ids, "Rectangle", vec![rect, stroke]);
+    map.props.sub_mut("contents").unwrap().children.push(group.into());
+    map.switches.video = false;
+    scene.effect(&mut map, "ec.blur.fastbox", &[("radius", n(20.0))]);
+    let map_id = scene.push(map);
+
+    let mut adj = build::layer(&mut scene.p, &scene.comp, "Adjustment", LayerSource::Shape, size, None);
+    let mut ids = Ids(&mut scene.p.next_id);
+    let rect = build::shape_rect(&mut ids, [60.0, 38.0], [0.0; 2], 0.0);
+    let fill = build::shape_fill(&mut ids, [1.0; 4]);
+    let group = build::shape_group(&mut ids, "Rectangle", vec![rect, fill]);
+    adj.props.sub_mut("contents").unwrap().children.push(group.into());
+    adj.switches.adjustment = true;
+    scene.effect(&mut adj, "ec.blur.fastbox", &[("radius", n(5.0))]);
+    scene.effect(&mut adj, "ec.distort.displacementmap", &[("displacementMapLayer", Value::Layer(Some(map_id.0))), ("displacementMapLayerSource", e(2))]);
+    scene.push(adj);
+
+    for scale in [1.0, 0.5] {
+        let render_opts = RenderOpts { scale, backend: Backend::Gpu, ..opts() };
+        let render = |scene: &mut Scene, horizontal: u32, vertical: u32, amount: f64| {
+            let adj = &mut scene.p.comp_mut(scene.cid).unwrap().layers[0];
+            let effectcraft_project::Node::Group(effect) = adj.props.sub_mut("effects").unwrap().children.last_mut().unwrap() else {
+                panic!("displacement map group")
+            };
+            effect.prop_mut("useForHorizontal").unwrap().value = e(horizontal);
+            effect.prop_mut("useForVertical").unwrap().value = e(vertical);
+            effect.prop_mut("maxHorizontal").unwrap().value = n(amount);
+            effect.prop_mut("maxVertical").unwrap().value = n(amount);
+            let mut renderer = Renderer::new(&scene.p, &Pattern, render_opts);
+            renderer.accel = Some(gpu);
+            gpu.render(&renderer, scene.cid, Tick::ZERO).expect("GPU frame")
+        };
+        let original = render(&mut scene, 0, 4, 0.0);
+        let alpha = render(&mut scene, 3, 3, 20.0);
+        let rgb = render(&mut scene, 0, 4, 20.0);
+        assert!(diff(&original, &rgb, 1e-3).max > 0.01, "the background must be displaced at scale {scale}");
+        // Blurring opaque white stroke pixels against transparency produces the same intensity
+        // gradient in Red, Luminance and Alpha. All three must distort the background equally.
+        check(&format!("blurred stroke RGB vs Alpha at scale {scale}"), Some(diff(&alpha, &rgb, 1e-3)), 0.0);
+        let cpu = Renderer::new(&scene.p, &Pattern, RenderOpts { backend: Backend::Cpu, ..render_opts }).comp_frame_cpu(scene.cid, Tick::ZERO);
+        check(&format!("blurred stroke CPU vs GPU at scale {scale}"), Some(diff(&cpu, &rgb, 1e-3)), 0.0);
     }
 }

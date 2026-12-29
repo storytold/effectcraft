@@ -225,6 +225,10 @@ impl PluginHost for Callbacks<'_, '_> {
             _ => None,
         }
     }
+    fn param_key_times(&self, id: &str) -> Vec<f64> {
+        self.req.key_times.get(id).cloned().unwrap_or_default()
+    }
+
     fn frame_rate(&self) -> f64 {
         self.req.frame_rate
     }

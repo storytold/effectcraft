@@ -13,16 +13,53 @@ pub(super) fn glue_gun(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let strength = (pr.f("strength") / 100.0) as f32;
     let glue_only = pr.e("style") == 1;
     let src = b.img.clone();
-    let light = [refl.cos() * 0.6, -refl.sin() * 0.6, 0.53];
     let beads = (density.round() as usize).clamp(1, 32);
     let seed = ctx.seed;
+    // Wobble: every bead drifts on its own small ellipse (Width x Height, in pixels), turning
+    // Speed times a second.
+    let (ww, wh) = (pr.f("wobbleWidth") * b.scale, pr.f("wobbleHeight") * b.scale);
+    let wobble_phase = ctx.time * pr.f("wobbleSpeed") * 2.0 * PI;
     let centers: Vec<([f64; 2], f64)> = (0..beads)
         .map(|i| {
             let a = hash1(i as u32, 1, seed) as f64 * 2.0 * PI;
             let d = if i == 0 { 0.0 } else { hash1(i as u32, 2, seed) as f64 * rad * 0.35 };
-            ([q.0 + a.cos() * d, q.1 + a.sin() * d], rad * (0.75 + 0.25 * hash1(i as u32, 3, seed) as f64))
+            let ph = wobble_phase + hash1(i as u32, 4, seed) as f64 * 2.0 * PI;
+            ([q.0 + a.cos() * d + ph.sin() * ww, q.1 + a.sin() * d + ph.cos() * wh], rad * (0.75 + 0.25 * hash1(i as u32, 3, seed) as f64))
         })
         .collect();
+    // Lighting. The effect light is a distant one at the Reflection angle turned by Light
+    // Direction (or a point light at Light Position); AE Lights use the comp's first light.
+    // Light Height is a share of the layer's larger side (not the buffer's, which earlier
+    // effects may have padded).
+    let span = (ctx.layer_size[0].max(ctx.layer_size[1]) * b.scale).max(1.0);
+    let mut inten = (pr.f("light/lightIntensity") / 100.0) as f32;
+    let mut lcol = pr.color("light/lightColor");
+    let mut point = pr.e("light/lightType") == 1;
+    let mut lpos = b.to_px(pr.v2("light/lightPosition"));
+    let mut lz = pr.f("light/lightHeight") / 100.0 * span;
+    let dir = refl + pr.f("light/lightDirection").to_radians();
+    let mut distant = {
+        let v = [dir.cos() * 0.6, -dir.sin() * 0.6, pr.f("light/lightHeight") / 100.0];
+        let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1.0);
+        [v[0] / n, v[1] / n, v[2] / n]
+    };
+    match crate::util::light_source(ctx, &b, "light/using") {
+        crate::util::LightSource::Effect => {}
+        crate::util::LightSource::Comp(Some(l)) => {
+            inten = 1.0;
+            lcol = [l.color[0], l.color[1], l.color[2], 1.0];
+            point = l.point;
+            lpos = l.pos;
+            lz = l.height_px;
+            distant = l.to_light;
+        }
+        crate::util::LightSource::Comp(None) => inten = 0.0,
+    }
+    let ambient = (pr.f("shading/ambient") / 100.0) as f32;
+    let diffuse = (pr.f("shading/diffuse") / 100.0) as f32;
+    let specular = (pr.f("shading/specular") / 100.0) as f32;
+    let shininess = (1.0 / pr.f("shading/roughness").clamp(0.001, 1.0)).min(500.0);
+    let metal = (pr.f("shading/metal") / 100.0).clamp(0.0, 1.0) as f32;
     b.img.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
             let (fx, fy) = (x as f64 + 0.5, y as f64 + 0.5);
@@ -45,14 +82,24 @@ pub(super) fn glue_gun(ctx: &EffectCtx, mut b: Buf) -> Buf {
                 continue;
             }
             let nrm = [best.1[0], best.1[1], best.0];
+            let light = if point {
+                let v = [lpos.0 - fx, lpos.1 - fy, lz];
+                let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-9);
+                [v[0] / n, v[1] / n, v[2] / n]
+            } else {
+                distant
+            };
             let ndl = (nrm[0] * light[0] + nrm[1] * light[1] + nrm[2] * light[2]).max(0.0);
-            let spec = ndl.powi(24) as f32;
+            let spec = ndl.powf(shininess) as f32 * specular * inten;
             // Refraction: look through the bead.
             let s = src.sample_bilinear_clamped(fx - nrm[0] * best.2 * 0.5 * strength as f64, fy - nrm[1] * best.2 * 0.5 * strength as f64);
             let edge = smoothstep(0.0, 0.15, best.0 as f32);
-            let shade = 0.65 + 0.35 * ndl as f32;
-            let g = [s[0] * shade + spec, s[1] * shade + spec, s[2] * shade + spec, s[3].max(0.6)];
-            let gp = [g[0].min(g[3] + spec), g[1].min(g[3] + spec), g[2].min(g[3] + spec), g[3].min(1.0)];
+            let (sc, _) = unpremul(s);
+            let lit = |i: usize| ambient + diffuse * ndl as f32 * inten * lcol[i];
+            // Metal tints the highlight with the bead's colour instead of the light's.
+            let hl = |i: usize| spec * lcol[i] * (1.0 + metal * (sc[i] - 1.0));
+            let g = [s[0] * lit(0) + hl(0), s[1] * lit(1) + hl(1), s[2] * lit(2) + hl(2), s[3].max(0.6)];
+            let gp = [g[0].min(g[3] + hl(0)), g[1].min(g[3] + hl(1)), g[2].min(g[3] + hl(2)), g[3].min(1.0)];
             let base = if glue_only { [0.0; 4] } else { *px };
             *px = crate::util::lerp4(base, gp, edge * strength.clamp(0.0, 1.0).max(0.3));
             px[3] = px[3].clamp(0.0, 1.0);
@@ -60,8 +107,6 @@ pub(super) fn glue_gun(ctx: &EffectCtx, mut b: Buf) -> Buf {
     });
     b
 }
-
-// ---------------------------------------------------------------- Paint Bucket
 
 /// Paint Bucket's filled region (1 inside) on `b`: the flood fill from the Fill Point over the
 /// layer's pixels (shared with the GPU compositor, which reads the layer back for it).
@@ -117,6 +162,10 @@ pub fn paint_bucket_region(ctx: &EffectCtx, b: &Buf) -> Plane {
                 }
             }
         }
+    }
+    // Invert Fill paints everything except the flooded region.
+    if pr.b("invertFill") {
+        region.data.iter_mut().for_each(|v| *v = 1.0 - *v);
     }
     region
 }
@@ -198,8 +247,6 @@ pub(super) fn paint_bucket(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Eyedropper Fill
-
 pub(super) fn eyedropper_fill(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let pr = ctx.params;
     let fill = eyedropper_color(ctx, &b);
@@ -213,27 +260,65 @@ pub(super) fn eyedropper_fill(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-/// Eyedropper Fill's sampled colour (straight RGB, alpha) from the layer's pixels (shared with
-/// the GPU compositor, which reads the layer back for it).
+/// Eyedropper Fill's sampled colour (straight RGB, alpha).
 pub fn eyedropper_color(ctx: &EffectCtx, b: &Buf) -> Px {
-    let pr = ctx.params;
-    let (w, h) = (b.img.width as i64, b.img.height as i64);
-    let c = b.to_px(pr.v2("samplePoint"));
-    let r = (pr.f("sampleRadius") * b.scale).max(0.0);
-    let mode = pr.e("averagePixelColors");
-    let (cx, cy) = (c.0.floor() as i64, c.1.floor() as i64);
-    let ri = r.ceil() as i64;
-    let mut acc = [0.0f64; 4];
-    let mut n = 0.0f64;
-    for y in (cy - ri).max(0)..=(cy + ri).min(h - 1) {
-        for x in (cx - ri).max(0)..=(cx + ri).min(w - 1) {
-            if ((x - cx).pow(2) + (y - cy).pow(2)) as f64 > r * r + 0.5 {
-                continue;
-            }
-            let px = b.img.data[(y * w + x) as usize];
-            match mode {
-                0 => {
-                    if px[3] > 1e-4 {
+    EyedropperSample::new(ctx, b).color(&b.img, [0, 0])
+}
+
+/// The centre is floored once in full buffer coordinates, before cropping.
+pub struct EyedropperSample {
+    center: [i64; 2],
+    radius: f64,
+    mode: u32,
+    /// Clipped [x, y, width, height] of the sampling disc.
+    rect: [u32; 4],
+}
+
+impl EyedropperSample {
+    pub fn new(ctx: &EffectCtx, b: &Buf) -> Self {
+        let (x, y) = b.to_px(ctx.params.v2("samplePoint"));
+        let center = [x.floor() as i64, y.floor() as i64];
+        let radius = (ctx.params.f("sampleRadius") * b.scale).max(0.0);
+        let ri = radius.ceil() as i64;
+        let span = |c: i64, len: u32| {
+            let lo = c.saturating_sub(ri).clamp(0, len as i64) as u32;
+            let hi = c.saturating_add(ri).saturating_add(1).clamp(0, len as i64) as u32;
+            (lo, hi - lo)
+        };
+        let (x, w) = span(center[0], b.img.width);
+        let (y, h) = span(center[1], b.img.height);
+        Self { center, radius, mode: ctx.params.e("averagePixelColors"), rect: [x, y, w, h] }
+    }
+
+    pub fn rect(&self) -> [u32; 4] {
+        self.rect
+    }
+
+    /// Sample the full image or a crop starting at the given integer origin.
+    pub fn color(&self, img: &super::Image, origin: [u32; 2]) -> Px {
+        let [x, y, w, h] = self.rect;
+        let [cx, cy] = self.center;
+        let (r, mode) = (self.radius, self.mode);
+        let mut acc = [0.0f64; 4];
+        let mut n = 0.0f64;
+        for row in y..y + h {
+            for col in x..x + w {
+                if (col as f64 - cx as f64).powi(2) + (row as f64 - cy as f64).powi(2) > r * r + 0.5 {
+                    continue;
+                }
+                let px = img.get(col as i64 - origin[0] as i64, row as i64 - origin[1] as i64);
+                match mode {
+                    0 => {
+                        if px[3] > 1e-4 {
+                            let (s, _) = unpremul(px);
+                            for k in 0..3 {
+                                acc[k] += s[k] as f64;
+                            }
+                            acc[3] += 1.0;
+                            n += 1.0;
+                        }
+                    }
+                    1 => {
                         let (s, _) = unpremul(px);
                         for k in 0..3 {
                             acc[k] += s[k] as f64;
@@ -241,45 +326,37 @@ pub fn eyedropper_color(ctx: &EffectCtx, b: &Buf) -> Px {
                         acc[3] += 1.0;
                         n += 1.0;
                     }
-                }
-                1 => {
-                    let (s, _) = unpremul(px);
-                    for k in 0..3 {
-                        acc[k] += s[k] as f64;
+                    2 => {
+                        for k in 0..3 {
+                            acc[k] += px[k] as f64;
+                        }
+                        acc[3] += 1.0;
+                        n += 1.0;
                     }
-                    acc[3] += 1.0;
-                    n += 1.0;
-                }
-                2 => {
-                    for k in 0..3 {
-                        acc[k] += px[k] as f64;
+                    _ => {
+                        for k in 0..4 {
+                            acc[k] += px[k] as f64;
+                        }
+                        n += 1.0;
                     }
-                    acc[3] += 1.0;
-                    n += 1.0;
-                }
-                _ => {
-                    for k in 0..4 {
-                        acc[k] += px[k] as f64;
-                    }
-                    n += 1.0;
                 }
             }
         }
-    }
-    if n > 0.0 {
-        if mode == 3 {
-            let a = (acc[3] / n) as f32;
-            let s = if a > 1e-6 { [(acc[0] / n) as f32 / a, (acc[1] / n) as f32 / a, (acc[2] / n) as f32 / a] } else { [0.0; 3] };
-            [s[0], s[1], s[2], a]
+        if n > 0.0 {
+            if mode == 3 {
+                let a = (acc[3] / n) as f32;
+                let s = if a > 1e-6 { [(acc[0] / n) as f32 / a, (acc[1] / n) as f32 / a, (acc[2] / n) as f32 / a] } else { [0.0; 3] };
+                [s[0], s[1], s[2], a]
+            } else {
+                [(acc[0] / n) as f32, (acc[1] / n) as f32, (acc[2] / n) as f32, 1.0]
+            }
         } else {
-            [(acc[0] / n) as f32, (acc[1] / n) as f32, (acc[2] / n) as f32, 1.0]
+            [0.0, 0.0, 0.0, 0.0]
         }
-    } else {
-        [0.0, 0.0, 0.0, 0.0]
     }
 }
 
-// ---------------------------------------------------------------- CC Threads
+// CC Threads
 
 pub(super) fn threads(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let pr = ctx.params;

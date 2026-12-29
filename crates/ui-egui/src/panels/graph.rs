@@ -13,7 +13,7 @@ use effectcraft_engine::time::Tick;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde_json::json;
 
-use super::timeline::TMap;
+use super::timeline::{KeySelection, TMap};
 use crate::theme::{Tokens, contrast_ratio};
 use crate::{EffectcraftApp, widgets};
 
@@ -208,9 +208,103 @@ fn speed_at(pr: &Property, spatial: bool, d: usize, lt: Tick) -> f64 {
     }
 }
 
+/// How far either side of the key after a Hold key the step is sampled (seconds; far below a
+/// pixel, far above the tick a stretched layer's time conversion can be off by).
+const HOLD_EDGE: f64 = 1e-6;
+
+/// How many key samples one grid step of [`sample_times`] keeps as they are (a key and both
+/// sides of a Hold step fit); past that only its earliest and latest are kept.
+const BUCKET_KEEP: usize = 4;
+
+/// The key samples falling in one grid step of [`sample_times`].
+#[derive(Clone)]
+struct Bucket {
+    few: Vec<f64>,
+    first: f64,
+    last: f64,
+    /// More than [`BUCKET_KEEP`] samples fell here.
+    full: bool,
+}
+
+impl Default for Bucket {
+    fn default() -> Self {
+        Bucket { few: Vec::new(), first: f64::INFINITY, last: f64::NEG_INFINITY, full: false }
+    }
+}
+
+impl Bucket {
+    fn add(&mut self, t: f64) {
+        self.first = self.first.min(t);
+        self.last = self.last.max(t);
+        if self.full {
+            return;
+        }
+        if self.few.len() < BUCKET_KEEP {
+            self.few.push(t);
+        } else {
+            self.full = true;
+            self.few = Vec::new();
+        }
+    }
+}
+
+/// The comp times (seconds) a curve is sampled at between `t0` and `t1`: `n` evenly spaced
+/// times, plus every key time `keys` puts inside the span, and around the key after a key that
+/// holds (its out side is Hold) the instants just before and after it. `keys` are the active
+/// keys in key order, as (comp seconds, holds); on a reversed layer their comp times descend.
+/// Without the key times the polyline only passes near the keys: keys closer together than a
+/// sample step (a one-frame jump zoomed out) got cut across, missing their squares, and a Hold
+/// step was drawn as a slope across one step instead of a vertical edge (#2720). With no keys
+/// this is the plain even grid. Keys denser than the grid (baked keys zoomed out) add nothing
+/// visible and would multiply the evaluations: in a grid step with more than [`BUCKET_KEEP`]
+/// key samples only the earliest and latest are kept, so a curve has at most `5 * n` samples
+/// and sparse keys elsewhere in view keep every sample.
+fn sample_times(t0: f64, t1: f64, n: usize, keys: &[(f64, bool)]) -> Vec<f64> {
+    let n = n.max(2);
+    let mut ts: Vec<f64> = (0..n).map(|i| t0 + (t1 - t0) * i as f64 / (n - 1) as f64).collect();
+    let (lo, hi) = (t0.min(t1), t0.max(t1));
+    let inside = |t: f64| t > lo && t < hi;
+    // One bucket per grid step.
+    let steps = n - 1;
+    let mut buckets = vec![Bucket::default(); steps];
+    let mut add = |t: f64| {
+        if !inside(t) {
+            return;
+        }
+        let b = (((t - lo) / (hi - lo) * steps as f64) as usize).min(steps - 1);
+        if let Some(bucket) = buckets.get_mut(b) {
+            bucket.add(t);
+        }
+    };
+    for (i, &(kt, holds)) in keys.iter().enumerate() {
+        add(kt);
+        if holds && let Some(&(next, _)) = keys.get(i + 1) {
+            add(next - HOLD_EDGE);
+            add(next + HOLD_EDGE);
+        }
+    }
+    for b in &buckets {
+        if b.full {
+            ts.extend([b.first, b.last]);
+        } else {
+            ts.extend_from_slice(&b.few);
+        }
+    }
+    ts.retain(|t| t.is_finite());
+    ts.sort_by(f64::total_cmp);
+    ts.dedup();
+    ts
+}
+
+enum CurveUse {
+    Interactive,
+    Reference,
+}
+
 /// Build the curves for the visible time span.
-fn curves<'a>(app: &EffectcraftApp, comp: &'a Comp, ectx: &EvalCtx, tm: TMap, plot: Rect, speed: bool, pal: &GraphPalette) -> Vec<Curve<'a>> {
-    let sel = &app.session.state.selected_keys;
+fn curves<'a>(app: &EffectcraftApp, view: GraphView<'a>, plot: Rect, speed: bool, usage: CurveUse, pal: &GraphPalette) -> Vec<Curve<'a>> {
+    let GraphView { comp, ectx, tm } = view;
+    let sel = KeySelection::new(&app.session.state.selected_keys);
     let n = ((plot.width() / 2.0) as usize).max(2);
     let mut out = vec![];
     for (pi, (lid, uid)) in shown_props(app, comp).into_iter().enumerate() {
@@ -218,32 +312,44 @@ fn curves<'a>(app: &EffectcraftApp, comp: &'a Comp, ectx: &EvalCtx, tm: TMap, pl
         let Some(pr) = l.props.find(uid) else { continue };
         let spatial = pr.spatial && matches!(pr.value, Value::Vec2(_) | Value::Vec3(_));
         let dims = if speed && spatial { 1 } else { shown_dims(l, pr) };
+        // The active keys (muted ones are skipped by evaluation) in comp seconds, and whether each
+        // holds its value up to the next one.
+        let active: Vec<(f64, bool)> = pr.keys.iter().filter(|k| !k.muted).map(|k| (l.comp_time(k.time).seconds(), k.out_interp == Interp::Hold)).collect();
+        let times = sample_times(tm.t(plot.min.x), tm.t(plot.max.x), n, &active);
+        // Reference graphs scale and draw only the sampled polylines.
+        let keyframes = match usage {
+            CurveUse::Interactive => pr.keys.as_slice(),
+            CurveUse::Reference => &[],
+        };
         for d in 0..dims {
             let color = if dims > 1 { pal.dims[d % pal.dims.len()] } else { pal.props[pi % pal.props.len()] };
-            let mut pts = Vec::with_capacity(n);
-            for i in 0..n {
-                let x = plot.min.x + plot.width() * i as f32 / (n - 1) as f32;
-                let ct = tm.t(x);
+            let mut pts = Vec::with_capacity(times.len());
+            for &ct in &times {
                 let tt = Tick::from_seconds_f64(ct);
                 let v = if speed { speed_at(pr, spatial, d, l.layer_time(tt)) } else { ectx.at(tt).value(l, pr).components().get(d).copied().unwrap_or(0.0) };
                 pts.push((ct, v));
             }
             let mut keys = vec![];
-            for (i, k) in pr.keys.iter().enumerate() {
+            for (i, k) in keyframes.iter().enumerate() {
                 let ks = sel.contains(&KeyRef { layer: lid, prop: uid, time: k.time });
                 let kt = l.comp_time(k.time).seconds();
                 let ed = if spatial { 0 } else { d };
                 let mut handles = vec![];
                 let mut side_speeds = vec![];
                 for out_side in [false, true] {
+                    // Speed keys average both sides. Value keys only need easing for visible
+                    // handles, and a linear spatial side would measure the whole path segment.
+                    let interp = if out_side { k.out_interp } else { k.in_interp };
+                    if !speed && (spatial || !ks || k.muted || interp != Interp::Bezier) {
+                        continue;
+                    }
                     let Some(e) = side_ease(&pr.keys, i, ed, pr.spatial, out_side) else { continue };
                     let j = if out_side { i + 1 } else { i - 1 };
                     let dur = (pr.keys[j].time.seconds() - k.time.seconds()).abs();
                     side_speeds.push(e.speed.abs());
                     let dt = e.influence * dur * if out_side { 1.0 } else { -1.0 };
-                    let (hv, show) = if speed { (e.speed.abs(), true) } else { (k.value.components().get(d).copied().unwrap_or(0.0) + e.speed * dt, !spatial) };
-                    let bezier = if out_side { k.out_interp == Interp::Bezier } else { k.in_interp == Interp::Bezier };
-                    if ks && !k.muted && show && (bezier || speed) {
+                    if ks && !k.muted {
+                        let hv = if speed { e.speed.abs() } else { k.value.components().get(d).copied().unwrap_or(0.0) + e.speed * dt };
                         handles.push(Handle { out: out_side, t: kt + dt, v: hv, speed: e.speed, dur });
                     }
                 }
@@ -382,8 +488,8 @@ pub(crate) struct GraphView<'a> {
 
 /// Show Reference Graph: the other graph type, faint, scaled to the plot.
 fn reference_graph(app: &EffectcraftApp, view: GraphView, plot: Rect, speed: bool, pc: &egui::Painter, pal: &GraphPalette) {
-    let GraphView { comp, ectx, tm } = view;
-    let other = curves(app, comp, ectx, tm, plot, !speed, pal);
+    let tm = view.tm;
+    let other = curves(app, view, plot, !speed, CurveUse::Reference, pal);
     let (mut rlo, mut rhi) = (f64::INFINITY, f64::NEG_INFINITY);
     for c in &other {
         for (_, v) in &c.pts {
@@ -427,8 +533,15 @@ fn auto_range(cs: &[Curve], speed: bool) -> (f64, f64) {
     if speed {
         lo = lo.min(0.0);
     }
-    if (hi - lo).abs() < 1e-9 {
-        hi = lo + 1.0;
+    // A flat curve (all points equal, or a single point) still needs a drawable span, so it gets a
+    // full unit, or the precision floor when that is wider. Every other curve keeps its own span
+    // and gets only the precision floor: at very large values the span must stay wider than one
+    // f64 step, or the grid step and `hi - lo` lose all precision and the value grid stops
+    // advancing. The result always satisfies `valid_range`'s lower bound.
+    let floor = range_floor(lo, hi);
+    let min_span = if (hi - lo).abs() < 1e-9 { 1.0_f64.max(floor) } else { floor };
+    if (hi - lo).abs() < min_span {
+        hi = lo + min_span;
     }
     let pad = (hi - lo) * 0.08;
     (lo - pad, hi + pad)
@@ -457,16 +570,91 @@ fn box_select(ui: &egui::Ui, pc: &egui::Painter, bg: &egui::Response, key_screen
     }
 }
 
-/// Wheel over the graph with Ctrl zooms the value axis `(lo, hi)` (turns auto-zoom off).
-fn wheel_zoom(app: &mut EffectcraftApp, ui: &egui::Ui, plot: Rect, (lo, hi): (f64, f64)) {
-    if ui.rect_contains_pointer(plot) {
-        let (dy, zoom) = ui.input(|i| (i.smooth_scroll_delta.y, i.modifiers.ctrl || i.modifiers.command));
-        if zoom && dy.abs() > 0.0 {
-            let k = (-dy as f64 / 200.0).exp();
-            let mid = (lo + hi) / 2.0;
+/// The Graph Editor footer's button-bar height.
+pub(crate) const FOOTER_H: f32 = 28.0;
+
+/// The plot rectangle inside the Graph Editor's `area` (the right side of the Timeline). The
+/// Timeline uses the same rectangle to route wheel and hand gestures to the value axis.
+pub(crate) fn plot_rect(area: Rect) -> Rect {
+    Rect::from_min_max(area.min + vec2(0.0, 6.0), pos2(area.max.x, area.max.y - FOOTER_H))
+}
+
+/// A backstop for the value grid: if a bad span ever reaches the drawing code, it can draw at
+/// most this many lines instead of looping forever.
+const MAX_GRID_LINES: usize = 512;
+
+/// The narrowest drawable span for a range whose endpoints are near `lo` and `hi`:
+/// `max(1e-6, |v| * 1e-9)`. It follows f64's precision at the value, so repeated zooming at large
+/// values cannot make `hi - lo` smaller than one representable step (which used to stall the
+/// value grid).
+fn range_floor(lo: f64, hi: f64) -> f64 {
+    1e-6_f64.max(lo.abs().max(hi.abs()) * 1e-9)
+}
+
+/// The widest span a wheel or pinch zoom can zoom out to.
+const MAX_NAV_SPAN: f64 = 1e12;
+
+/// A value range the graph can draw: finite endpoints, `hi > lo` and a span of at least
+/// [`range_floor`]. There is no upper bound here: a curve that is itself wider than
+/// [`MAX_NAV_SPAN`] is still drawn whole by Auto-zoom.
+pub(crate) fn valid_range(lo: f64, hi: f64) -> Option<(f64, f64)> {
+    let span = hi - lo;
+    (lo.is_finite() && hi.is_finite() && span.is_finite() && span >= range_floor(lo, hi)).then_some((lo, hi))
+}
+
+/// The range `from` panned by `dv` along the value axis, if it is still drawable. A pan keeps the
+/// span, so [`MAX_NAV_SPAN`] (a zoom-out limit) is not checked: rounding can make the moved span one
+/// f64 step wider than it was, which must not stop the pan.
+pub(crate) fn pan_range((lo, hi): (f64, f64), dv: f64) -> Option<(f64, f64)> {
+    valid_range(lo + dv, hi + dv)
+}
+
+/// A range a zoom may move to from `from`: drawable, and no wider than [`MAX_NAV_SPAN`] unless it
+/// is no wider than the range it starts from (a zoom in on a curve that Auto-zoom framed wider than
+/// the cap).
+pub(crate) fn nav_range(from: (f64, f64), lo: f64, hi: f64) -> Option<(f64, f64)> {
+    valid_range(lo, hi).filter(|(l, h)| h - l <= MAX_NAV_SPAN.max(from.1 - from.0))
+}
+
+/// Wheel or pinch over the graph: Ctrl/Cmd+wheel (or a trackpad pinch) zooms the value axis
+/// around the pointer; a plain wheel pans it. Both turn Auto-zoom off. This is where egui's
+/// `zoom_delta()` is consumed for the value axis: egui turns Ctrl/Cmd+wheel into a zoom factor,
+/// not into `smooth_scroll_delta`, so the Timeline must not also zoom time for the same gesture.
+pub(crate) fn wheel_nav(app: &mut EffectcraftApp, ui: &egui::Ui, plot: Rect) {
+    let (scroll, zoom) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
+    let (lo, hi) = app.ui.timeline.graph_range.unwrap_or((0.0, 100.0));
+    let span = (hi - lo).max(1e-9);
+    if (zoom - 1.0).abs() > 1e-4 {
+        let y = ui.input(|i| i.pointer.hover_pos()).map_or(plot.center().y, |p| p.y);
+        let v = lo + (plot.max.y - y) as f64 / plot.height().max(1.0) as f64 * span;
+        let z = zoom.max(1e-4) as f64;
+        if let Some(range) = nav_range((lo, hi), v - (v - lo) / z, v + (hi - v) / z) {
             app.ui.timeline.graph_auto_zoom = false;
-            app.ui.timeline.graph_range = Some((mid - (mid - lo) * k, mid + (hi - mid) * k));
+            app.ui.timeline.graph_range = Some(range);
         }
+    } else if scroll.y.abs() > 0.0 {
+        let dv = scroll.y as f64 / plot.height().max(1.0) as f64 * span;
+        if let Some(range) = pan_range((lo, hi), dv) {
+            app.ui.timeline.graph_auto_zoom = false;
+            app.ui.timeline.graph_range = Some(range);
+        }
+    }
+}
+
+/// Draw the value grid lines and their labels, bounded even if a bad range reaches here.
+fn value_grid(pc: &egui::Painter, plot: Rect, (lo, hi): (f64, f64), pal: &GraphPalette) {
+    let span = hi - lo;
+    let ymap = |v: f64| plot.max.y - ((v - lo) / span) as f32 * plot.height();
+    let step = nice_step(span / 6.0);
+    let mut gv = (lo / step).ceil() * step;
+    for _ in 0..MAX_GRID_LINES {
+        if !gv.is_finite() || gv > hi {
+            break;
+        }
+        let y = ymap(gv);
+        pc.line_segment([pos2(plot.min.x, y), pos2(plot.max.x, y)], Stroke::new(1.0, pal.grid));
+        pc.text(pos2(plot.min.x + 4.0, y - 1.0), Align2::LEFT_BOTTOM, fmt(gv, step), Tokens::ui(10.0), pal.label);
+        gv += step;
     }
 }
 
@@ -487,19 +675,20 @@ fn fit_on_open(app: &mut EffectcraftApp, ctx: &egui::Context, cs: &[Curve], tm: 
 
 /// Draw the Graph Editor into `area` (the right side of the Timeline) and queue edits.
 pub(crate) fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, view: GraphView, area: Rect, actions: &mut Actions) {
-    let GraphView { comp, ectx, tm } = view;
+    let GraphView { comp, tm, .. } = view;
     let t = app.tokens;
     let pal = GraphPalette::new(&t);
     let ctx = ui.ctx().clone();
-    let footer_h = 28.0;
-    let plot = Rect::from_min_max(area.min + vec2(0.0, 6.0), pos2(area.max.x, area.max.y - footer_h));
-    let bar = Rect::from_min_max(pos2(area.min.x, area.max.y - footer_h), area.max);
-    // Background first so keys and handles (added later) sit on top for hit-testing.
-    let bg = ui.interact(plot, egui::Id::unique("graph-bg"), Sense::click_and_drag());
+    let plot = plot_rect(area);
+    let bar = Rect::from_min_max(pos2(area.min.x, area.max.y - FOOTER_H), area.max);
+    // Background first so keys and handles (added later) sit on top for hit-testing. While the
+    // Spacebar hand is held the Timeline owns the drag, so the background does not start a box.
+    let bg_sense = if super::space_hand(&ctx) { Sense::hover() } else { Sense::click_and_drag() };
+    let bg = ui.interact(plot, egui::Id::unique("graph-bg"), bg_sense);
     p.rect_filled(area, 0.0, pal.bg);
     app.auto.add("timeline.graph", plot, &app.ui.timeline.graph_mode.clone());
     let speed = speed_graph(app, comp);
-    let cs = curves(app, comp, ectx, tm, plot, speed, &pal);
+    let cs = curves(app, view, plot, speed, CurveUse::Interactive, &pal);
     fit_on_open(app, &ctx, &cs, tm, plot, speed);
 
     // Vertical range: auto-zoom to the curves + handles, or the stored manual range.
@@ -508,22 +697,23 @@ pub(crate) fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painte
     let drag_id = egui::Id::unique("graph-dragging");
     let dragging = ctx.data(|d| d.get_temp::<bool>(drag_id)).unwrap_or(false) && ctx.input(|i| i.pointer.any_down());
     let (lo, hi) = if app.ui.timeline.graph_auto_zoom && !dragging { auto } else { app.ui.timeline.graph_range.unwrap_or(auto) };
-    if app.ui.timeline.graph_auto_zoom && !dragging {
+    // A stored range can come from a project/UI state or the control channel; never draw a
+    // non-finite or collapsed span, even if Auto-zoom is off.
+    let (lo, hi) = valid_range(lo, hi).unwrap_or_else(|| valid_range(auto.0, auto.1).unwrap_or((0.0, 1.0)));
+    // The stored range is what wheel and hand navigation start from, so it must always be the
+    // range drawn: refresh it while Auto-zoom follows the curves, and whenever it is missing or
+    // was rejected above.
+    let stored_ok = app.ui.timeline.graph_range.is_some_and(|(l, h)| valid_range(l, h).is_some());
+    if (app.ui.timeline.graph_auto_zoom && !dragging) || !stored_ok {
         app.ui.timeline.graph_range = Some((lo, hi));
     }
-    let ymap = |v: f64| plot.max.y - ((v - lo) / (hi - lo)) as f32 * plot.height();
-    let vmap = |y: f32| lo + (plot.max.y - y) as f64 / plot.height() as f64 * (hi - lo);
+    let span = hi - lo;
+    let ymap = |v: f64| plot.max.y - ((v - lo) / span) as f32 * plot.height();
+    let vmap = |y: f32| lo + (plot.max.y - y) as f64 / plot.height() as f64 * span;
 
     // Grid + value labels.
     let pc = p.with_clip_rect(plot);
-    let step = nice_step((hi - lo) / 6.0);
-    let mut gv = (lo / step).ceil() * step;
-    while gv <= hi {
-        let y = ymap(gv);
-        pc.line_segment([pos2(plot.min.x, y), pos2(plot.max.x, y)], Stroke::new(1.0, pal.grid));
-        pc.text(pos2(plot.min.x + 4.0, y - 1.0), Align2::LEFT_BOTTOM, fmt(gv, step), Tokens::ui(10.0), pal.label);
-        gv += step;
-    }
+    value_grid(&pc, plot, (lo, hi), &pal);
     if cs.is_empty() {
         p.text(
             plot.center(),
@@ -609,9 +799,9 @@ pub(crate) fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painte
                     let dt = if time_ok { tm.t(pt.x) - tm.t(press.x) } else { 0.0 };
                     let dv = if value_ok { vmap(pt.y) - vmap(press.y) } else { 0.0 };
                     let merge = format!("ghandle-{uid}-{}", k.idx);
-                    for g in &grabs {
-                        actions.push(("keys.setEase".into(), g.ease(g.end.0 + dt, g.end.1 + dv, speed, &merge)));
-                    }
+                    let mut params = json!({"merge": merge});
+                    params["updates"] = grabs.iter().map(|g| g.ease(g.end.0 + dt, g.end.1 + dv, speed)).collect();
+                    actions.push(("keys.setEase".into(), params));
                 }
                 if hresp.drag_stopped() {
                     ctx.data_mut(|dd| {
@@ -683,7 +873,10 @@ pub(crate) fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painte
     super::graph_tools::transform_box(app, ui, &pc, &sel_keys, tm, &ymap, &vmap, speed, true, &pal, actions);
 
     box_select(ui, &pc, &bg, &key_screens, t.accent, actions);
-    wheel_zoom(app, ui, plot, (lo, hi));
+    // Wheel/pinch is routed by timeline.rs::wheel_zoom_scroll -> graph::wheel_nav, which is the
+    // only consumer of `zoom_delta()` for the value axis. Main's old `wheel_zoom` read
+    // `smooth_scroll_delta.y` while Ctrl/Cmd was held, but egui moves that gesture into
+    // `zoom_factor_delta` and leaves `smooth_scroll_delta` at zero, so it could never fire.
     if button_bar(app, ui, p, comp, ButtonBar::new(&ctx, bar, pal), speed, actions) {
         fit_selection(app, &cs, tm, plot, speed);
     }
@@ -878,7 +1071,8 @@ fn fit_selection(app: &mut EffectcraftApp, cs: &[Curve], tm: TMap, plot: Rect, s
         let fit = super::timeline::fit_pps(plot.width(), &comp);
         super::timeline::set_zoom(&mut app.ui.timeline, &comp, pps, fit, (t0 - span * 0.1).max(0.0), 0.0);
     }
-    let pad = ((v1 - v0) * 0.15).max(1.0);
+    // At least the precision floor, so the stored range stays drawable at large values.
+    let pad = ((v1 - v0) * 0.15).max(1.0).max(range_floor(v0, v1));
     app.ui.timeline.graph_auto_zoom = false;
     app.ui.timeline.graph_range = Some((v0 - pad, v1 + pad));
     let _ = tm;
@@ -938,7 +1132,7 @@ struct HandleGrab {
 
 impl HandleGrab {
     /// `keys.setEase` putting the handle's end at (`t` comp seconds, `v` in the graph).
-    fn ease(&self, t: f64, v: f64, speed: bool, merge: &str) -> serde_json::Value {
+    fn ease(&self, t: f64, v: f64, speed: bool) -> serde_json::Value {
         let dir = if self.out { 1.0 } else { -1.0 };
         let dt = ((t - self.key.0) * dir).max(self.dur * 0.001);
         let influence = (dt / self.dur.max(1e-9) * 100.0).clamp(0.1, 100.0);
@@ -949,8 +1143,7 @@ impl HandleGrab {
             (v - self.key.1) / dt * dir
         };
         let side = if self.out { "out" } else { "in" };
-        let mut params =
-            json!({"layer": self.layer.0, "prop": self.prop, "time": self.time.seconds(), "side": side, "speed": sp, "influence": influence, "merge": merge});
+        let mut params = json!({"layer": self.layer.0, "prop": self.prop, "time": self.time.seconds(), "side": side, "speed": sp, "influence": influence});
         if let Some(d) = self.dim {
             params["dim"] = json!(d);
         }
@@ -1044,13 +1237,163 @@ mod theme_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::shift_axes;
+    use super::{HOLD_EDGE, sample_times};
+    use effectcraft_engine::keyframe::{Keyframe, Value, evaluate};
+    use effectcraft_engine::time::Tick;
 
     #[test]
-    fn shift_locks_drag_to_dominant_axis() {
-        assert_eq!(shift_axes(false, 10.0, 3.0), (true, true));
-        assert_eq!(shift_axes(true, 10.0, -3.0), (true, false));
-        assert_eq!(shift_axes(true, 2.0, -9.0), (false, true));
-        assert_eq!(shift_axes(true, 5.0, 5.0), (true, false));
+    fn interactive_handles_and_reference_polylines() {
+        use super::*;
+        use effectcraft_engine::project::{ItemId, LayerSource, build};
+        use effectcraft_engine::time::FrameRate;
+
+        let mut app = EffectcraftApp::new(Default::default());
+        let mut comp = Comp::new(64, 64, FrameRate::FPS_30, Tick::from_seconds_f64(4.0));
+        let mut layer = build::layer(&mut Default::default(), &comp, "Layer", LayerSource::Null, (64, 64), None);
+        layer.stretch = -100.0;
+        layer.start_time = comp.duration;
+        let lid = layer.id;
+        let tr = layer.transform_mut().unwrap();
+        app.session.state.selected_props.push((lid, tr.get("scale").unwrap().uid));
+        for name in ["position", "opacity"] {
+            let prop = tr.get_mut(name).unwrap();
+            for i in 0..4 {
+                let time = Tick::from_seconds_f64(i as f64);
+                let value = if name == "position" { Value::Vec3([i as f64, 0.0, 0.0]) } else { Value::Scalar(i as f64) };
+                let mut k = Keyframe::new(time, value);
+                k.out_interp = if name == "opacity" && i == 0 { Interp::Hold } else { Interp::Bezier };
+                k.muted = i == 2;
+                if i != 0 {
+                    app.session.state.selected_keys.push(KeyRef { layer: lid, prop: prop.uid, time });
+                }
+                prop.keys.push(k);
+            }
+        }
+        comp.layers.push(layer);
+        app.ui.timeline.graph_show_selected = true;
+        let ctx = EvalCtx::new(&app.session.project, ItemId(1), &comp, Tick::ZERO);
+        let plot = Rect::from_min_size(Pos2::ZERO, vec2(100.0, 100.0));
+        let tm = TMap { x0: 0.0, start: 0.0, pps: 25.0 };
+        let pal = GraphPalette::new(&app.tokens);
+        let view = GraphView { comp: &comp, ectx: &ctx, tm };
+        let values = curves(&app, view, plot, false, CurveUse::Interactive, &pal);
+        let mut handles = vec![];
+        for c in &values {
+            for k in &c.keys {
+                handles.extend(k.handles.iter().map(|h| (c.editable, k.time, h.out)));
+            }
+        }
+        assert_eq!(handles, [(true, Tick::from_seconds_f64(1.0), true)]);
+        let speeds = curves(&app, view, plot, true, CurveUse::Interactive, &pal);
+        assert!(speeds.iter().any(|c| !c.editable && c.keys[1].handles.len() == 2));
+
+        for (speed, full) in [(false, values), (true, speeds)] {
+            let reference = curves(&app, view, plot, speed, CurveUse::Reference, &pal);
+            assert_eq!(reference.len(), full.len());
+            for (r, c) in reference.iter().zip(full) {
+                assert!(r.keys.is_empty());
+                assert_eq!(r.color, c.color);
+                assert_eq!(r.pts, c.pts);
+            }
+        }
+    }
+
+    /// The value-graph polyline of `keys` (layer time = comp time) sampled at `times`.
+    fn polyline(keys: &[Keyframe], times: &[f64]) -> Vec<(f64, f64)> {
+        times
+            .iter()
+            .map(|&t| {
+                let v = evaluate(keys, Tick::from_seconds_f64(t), false).map(|v| v.components().first().copied().unwrap_or(f64::NAN)).unwrap_or(f64::NAN);
+                (t, v)
+            })
+            .collect()
+    }
+
+    fn active(keys: &[Keyframe]) -> Vec<(f64, bool)> {
+        keys.iter().map(|k| (k.time.seconds(), k.out_interp == effectcraft_engine::keyframe::Interp::Hold)).collect()
+    }
+
+    /// #2720: a step one frame wide, zoomed out so it is narrower than a sample step. The curve
+    /// has to pass through every key square: the old even grid (`sample_times` with no keys)
+    /// never sampled 0.2 s or 0.2 s + 1 frame and drew a slope from 0 to 1 across the step.
+    #[test]
+    fn value_graph_passes_through_keys_narrower_than_a_sample_step() {
+        let keys = [
+            Keyframe::new(Tick::from_seconds_f64(0.0), Value::Scalar(0.0)),
+            Keyframe::new(Tick::from_seconds_f64(0.2), Value::Scalar(0.0)),
+            Keyframe::new(Tick::from_seconds_f64(0.2 + 1.0 / 30.0), Value::Scalar(1.0)),
+            Keyframe::new(Tick::from_seconds_f64(0.9), Value::Scalar(1.0)),
+        ];
+        let times = sample_times(0.0, 1.0, 4, &active(&keys));
+        let pts = polyline(&keys, &times);
+        for k in &keys {
+            let (t, v) = (k.time.seconds(), k.value.components()[0]);
+            assert!(pts.iter().any(|p| p.0 == t && (p.1 - v).abs() < 1e-12), "no curve point on the key at {t} s ({v}): {pts:?}");
+        }
+        // The spans between equal keys are flat: no sample between 0 and 0.2 s leaves 0, none
+        // between 0.2 s + 1 frame and 0.9 s leaves 1.
+        for &(t, v) in &pts {
+            if t <= 0.2 {
+                assert!(v.abs() < 1e-12, "{t} s: {v}");
+            } else if (0.2 + 1.0 / 30.0..=0.9).contains(&t) {
+                assert!((v - 1.0).abs() < 1e-12, "{t} s: {v}");
+            }
+        }
+        // Times are sorted and unique, the even grid is still there.
+        assert!(times.windows(2).all(|w| w[0] < w[1]), "{times:?}");
+        assert!([0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0].iter().all(|g| times.iter().any(|t| (t - g).abs() < 1e-12)), "{times:?}");
+    }
+
+    /// #2720: a Hold key draws a vertical step at the next key, not a slope across a sample step.
+    #[test]
+    fn hold_step_is_vertical() {
+        let keys = [Keyframe::new(Tick::from_seconds_f64(0.1), Value::Scalar(0.0)).hold(), Keyframe::new(Tick::from_seconds_f64(0.5), Value::Scalar(1.0))];
+        let pts = polyline(&keys, &sample_times(0.0, 1.0, 4, &active(&keys)));
+        let at = pts.iter().position(|p| p.0 == 0.5).unwrap_or_else(|| panic!("no sample on the key at 0.5 s: {pts:?}"));
+        let before = pts[at - 1];
+        assert!((0.5 - before.0 - HOLD_EDGE).abs() < 1e-12 && before.1.abs() < 1e-12, "the held value ends right before the next key: {pts:?}");
+        assert!((pts[at].1 - 1.0).abs() < 1e-12, "{pts:?}");
+    }
+
+    #[test]
+    fn sample_times_keep_keys_inside_the_span_only() {
+        let times = sample_times(1.0, 2.0, 3, &[(0.5, true), (1.25, false), (2.5, false)]);
+        // 0.5 s and 2.5 s are off screen; the hold from 0.5 s ends at 1.25 s, inside it.
+        assert_eq!(times, vec![1.0, 1.25 - HOLD_EDGE, 1.25, 1.25 + HOLD_EDGE, 1.5, 2.0]);
+        // Degenerate input never panics: an empty span is one point, a NaN span has no points.
+        assert_eq!(sample_times(0.0, 0.0, 0, &[]), vec![0.0]);
+        assert!(sample_times(f64::NAN, 1.0, 4, &[(0.5, true)]).iter().all(|t| t.is_finite()));
+    }
+
+    /// A reversed layer: its keys run backwards in comp time, and both sides of each step after
+    /// a Hold key are still sampled.
+    #[test]
+    fn sample_times_cover_hold_steps_on_a_reversed_layer() {
+        let times = sample_times(1.0, 2.0, 10, &[(1.8, true), (1.4, true), (1.1, false)]);
+        for t in [1.8, 1.4 - HOLD_EDGE, 1.4, 1.4 + HOLD_EDGE, 1.1 - HOLD_EDGE, 1.1, 1.1 + HOLD_EDGE] {
+            assert!(times.contains(&t), "{t} missing: {times:?}");
+        }
+        assert!(times.windows(2).all(|w| w[0] < w[1]), "{times:?}");
+    }
+
+    /// Dense keys zoomed out (100 000 in one second, half of them Hold) don't multiply the samples.
+    #[test]
+    fn sample_times_stay_bounded_with_dense_keys() {
+        let keys: Vec<(f64, bool)> = (0..100_000).map(|i| (i as f64 / 100_000.0, i % 2 == 0)).collect();
+        let times = sample_times(0.0, 1.0, 100, &keys);
+        assert!(times.len() <= 300, "{} samples", times.len());
+    }
+
+    /// A dense cluster of keys only thins its own grid steps: a Hold step elsewhere in view keeps
+    /// its key and both sides of the step.
+    #[test]
+    fn sample_times_keep_sparse_keys_beside_a_dense_cluster() {
+        let mut keys: Vec<(f64, bool)> = (0..100_000).map(|i| (0.1 * i as f64 / 100_000.0, i % 2 == 0)).collect();
+        keys.extend([(0.5, true), (0.8, false)]);
+        let times = sample_times(0.0, 1.0, 100, &keys);
+        assert!(times.len() <= 500, "{} samples", times.len());
+        for t in [0.5, 0.8 - HOLD_EDGE, 0.8, 0.8 + HOLD_EDGE] {
+            assert!(times.contains(&t), "{t} missing");
+        }
     }
 }

@@ -7,6 +7,8 @@ use std::collections::HashMap;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Obj {
     Null,
+    /// A child list lost to parser recovery, distinct from an explicit PDF null.
+    OmittedKids,
     Bool(bool),
     Num(f64),
     Name(String),
@@ -78,6 +80,28 @@ impl<'a> Lexer<'a> {
                 }
             } else {
                 break;
+            }
+        }
+    }
+
+    /// Did this dictionary contain a top-level compound value under `key`?
+    /// Recovery can omit such an entry. Skip nested values and strings whole,
+    /// without allocating or descending recursively into the omitted value.
+    pub(super) fn has_compound_entry(data: &'a [u8], key: &[u8]) -> bool {
+        let Some(body) = data.strip_prefix(b"<<") else { return false };
+        let mut lexer = Self::new(body, 0);
+        loop {
+            lexer.skip_ws();
+            match body.get(lexer.pos) {
+                None | Some(b'>') => return false,
+                Some(b'/') => {
+                    lexer.pos += 1;
+                    if name_bytes(lexer.word()).eq(key.iter().copied()) && lexer.at_compound() {
+                        return true;
+                    }
+                }
+                Some(_) if lexer.at_compound() => lexer.skip_compound(),
+                Some(_) => lexer.skip_scalar(),
             }
         }
     }
@@ -351,7 +375,7 @@ impl<'a> Lexer<'a> {
     }
 }
 
-fn hexv(c: u8) -> u8 {
+pub(crate) fn hexv(c: u8) -> u8 {
     match c {
         b'0'..=b'9' => c - b'0',
         b'a'..=b'f' => c - b'a' + 10,
@@ -391,7 +415,7 @@ pub fn parse_num(w: &[u8]) -> Option<f64> {
     s.parse::<f64>().ok().or_else(|| s.trim_start_matches(['+', '-']).parse::<f64>().ok().map(|v| if s.starts_with('-') { -v } else { v }))
 }
 
-// ------------------------------------------------------------------ filters
+// filters
 
 /// The most bytes one stream filter may decode to. Deflate expands up to about 1000:1, so
 /// unbounded, a few MB of PDF ask for gigabytes and a failed allocation aborts the process. The
@@ -514,12 +538,6 @@ fn ascii_hex(data: &[u8], max: usize) -> Option<Vec<u8>> {
         out.push(h << 4);
     }
     Some(out)
-}
-
-pub fn ascii85(data: &[u8]) -> Vec<u8> {
-    // The PostScript reader uses this unbounded entry point. No Vec can hold more
-    // than usize::MAX bytes, so its output cannot exceed this bound.
-    ascii85_within(data, usize::MAX).unwrap_or_default()
 }
 
 fn ascii85_within(data: &[u8], max: usize) -> Option<Vec<u8>> {
@@ -659,6 +677,9 @@ fn predict(data: &[u8], p: &Dict, max: usize) -> Option<Vec<u8>> {
     }
     let g = |k: &str, d: f64| p.get(k).and_then(Obj::num).unwrap_or(d) as usize;
     let pred = g("Predictor", 1.0);
+    if pred == 2 {
+        return Some(tiff_undo(data, g("Colors", 1.0), g("BitsPerComponent", 8.0), g("Columns", 1.0)));
+    }
     if pred < 10 {
         return Some(data.to_vec());
     }
@@ -708,7 +729,43 @@ fn predict(data: &[u8], p: &Dict, max: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
-// ------------------------------------------------------------------ the file
+/// TIFF predictor 2 (ISO 32000-1 §7.4.4.4): each sample adds the one a pixel to its left in the
+/// same row, modulo 2^`bpc`. Sub-byte samples are packed high bits first and each row starts on a
+/// byte boundary; depths other than 1, 2, 4, 8 and 16 bits pass through.
+fn tiff_undo(data: &[u8], colors: usize, bpc: usize, columns: usize) -> Vec<u8> {
+    let Some(row) = columns.checked_mul(colors).and_then(|n| n.checked_mul(bpc)).and_then(|n| n.checked_add(7)).map(|n| n / 8).filter(|&n| n > 0) else {
+        return vec![];
+    };
+    let mut out = data.to_vec();
+    let step = colors * bpc / 8;
+    for r in out.chunks_mut(row) {
+        match bpc {
+            8 => {
+                for i in step..r.len() {
+                    r[i] = r[i].wrapping_add(r[i - step]);
+                }
+            }
+            16 => {
+                for i in (step..r.len().saturating_sub(1)).step_by(2) {
+                    let v = u16::from_be_bytes([r[i], r[i + 1]]).wrapping_add(u16::from_be_bytes([r[i - step], r[i - step + 1]]));
+                    r[i..i + 2].copy_from_slice(&v.to_be_bytes());
+                }
+            }
+            1 | 2 | 4 => {
+                let mask = (1u8 << bpc) - 1;
+                // (byte, shift) of sample `s`; the padding bits after the last sample stay as they are.
+                let at = |s: usize| (s * bpc / 8, 8 - bpc - s * bpc % 8);
+                for s in colors..(r.len() * 8 / bpc).min(columns * colors) {
+                    let ((lb, ls), (cb, cs)) = (at(s - colors), at(s));
+                    let v = (r[cb] >> cs).wrapping_add(r[lb] >> ls) & mask;
+                    r[cb] = (r[cb] & !(mask << cs)) | (v << cs);
+                }
+            }
+            _ => break,
+        }
+    }
+    out
+}
 
 /// Every indirect object of a PDF file, plus the trailer dictionaries found.
 pub struct File {
@@ -738,7 +795,7 @@ impl File {
     }
 
     pub fn get<'a>(&'a self, d: &'a Dict, key: &str) -> Option<&'a Obj> {
-        d.get(key).map(|o| self.resolve(o)).filter(|o| !matches!(o, Obj::Null))
+        d.get(key).map(|o| self.resolve(o)).filter(|o| !matches!(o, Obj::Null | Obj::OmittedKids))
     }
 
     pub fn get_dict<'a>(&'a self, d: &'a Dict, key: &str) -> Option<&'a Dict> {

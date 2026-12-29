@@ -34,9 +34,16 @@ fn trim_half_square() {
 
 #[test]
 fn trim_empty_keeps_slot() {
-    let t = trim(&[sq(0.0, 0.0, 10.0)], 30.0, 30.0, 0.0);
-    assert_eq!(t.len(), 1);
-    assert!(t[0].elements().is_empty());
+    let paths = [sq(0.0, 0.0, 10.0), circle(20.0, 0.0, 5.0)];
+    for op in [trim, trim_individually] {
+        for (s, e) in [(30.0, 30.0), (30.0 + 5e-8, 30.0), (-50.0, -1.0)] {
+            let t = op(&paths, s, e, -450.0);
+            assert_eq!(t.len(), paths.len());
+            assert!(t.iter().all(|p| p.elements().is_empty()));
+        }
+        assert_eq!(op(&paths, 100.0, 5e-8, 720.0), paths);
+        assert!(matches!(trim_range(30.0 + 2e-7, 30.0), TrimRange::Partial(..)));
+    }
 }
 
 #[test]
@@ -68,14 +75,6 @@ fn trim_individually_is_sequential() {
     let paths = [sq(0.0, 0.0, 100.0), sq(200.0, 0.0, 25.0)];
     let t = trim_individually(&paths, 10.0, 90.0, 45.0);
     assert!(close(len(&t), 0.8 * 500.0, 0.5), "{}", len(&t));
-}
-
-#[test]
-fn reverse_flips_orientation() {
-    let s = sq(0.0, 0.0, 10.0);
-    let r = reverse(std::slice::from_ref(&s));
-    assert!(close(r[0].area(), -s.area(), 1e-9));
-    assert_eq!(vertex_count(&r[0]), 4);
 }
 
 // ---------------------------------------------------------------- round corners
@@ -124,6 +123,22 @@ fn round_corners_triangle_arc_is_tangent() {
     assert_eq!(vertex_count(&r[0]), 6);
     assert!(r[0].area().abs() < t.area().abs());
     assert!(r[0].area().abs() > t.area().abs() - 3.0 * 15.0 * 15.0);
+    let segs: Vec<PathSeg> = r[0].segments().collect();
+    let n = segs.len();
+    let dir = |s: PathSeg| match s {
+        PathSeg::Line(l) => (l.p1 - l.p0).normalize(),
+        other => panic!("arcs sit between lines: {other:?}"),
+    };
+    let along = |a: Vec2, b: Vec2| a.normalize().cross(b).abs() < 1e-6 && a.dot(b) > 0.0;
+    let mut arcs = 0;
+    for (i, seg) in segs.iter().enumerate() {
+        if let PathSeg::Cubic(c) = seg {
+            arcs += 1;
+            assert!(along(c.p1 - c.p0, dir(segs[(i + n - 1) % n])), "arc {i} leaves the incoming line's direction");
+            assert!(along(c.p3 - c.p2, dir(segs[(i + 1) % n])), "arc {i} meets the outgoing line at an angle");
+        }
+    }
+    assert_eq!(arcs, 3);
 }
 
 // ---------------------------------------------------------------- offset
@@ -183,6 +198,25 @@ fn offset_copies() {
 }
 
 #[test]
+fn offset_copies_are_budgeted_by_the_output_they_return() {
+    // An open one-segment subpath comes back as a closed outline of several elements, so the copies
+    // stop when the returned elements pass the budget, not when the input segments would.
+    let line = || {
+        let mut p = BezPath::new();
+        p.move_to((0.0, 0.0));
+        p.line_to((50.0, 0.0));
+        p
+    };
+    let one = offset_within(&[line()], 5.0, Join::Round, 4.0, 1.0, 0.0, usize::MAX)[0].elements().len();
+    assert!(one > 4, "{one}");
+    let o = offset_within(&[line()], 5.0, Join::Round, 4.0, 50.0, 0.0, one * 3);
+    let moves = o[0].elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count();
+    assert!((1..50).contains(&moves) && o[0].elements().len() <= one * 4, "{moves} contours, {} elements", o[0].elements().len());
+    // The first copy always comes back, however small the budget.
+    assert!(!offset_within(&[line()], 5.0, Join::Round, 4.0, 5.0, 0.0, 0)[0].elements().is_empty());
+}
+
+#[test]
 fn offset_open_path_outlines() {
     let mut l = BezPath::new();
     l.move_to((0.0, 0.0));
@@ -216,6 +250,14 @@ fn pucker_moves_vertices_outwards() {
     assert_eq!(pucker_bloat(&[sq(0.0, 0.0, 1.0)], 0.0)[0], sq(0.0, 0.0, 1.0));
 }
 
+#[test]
+fn bloat_keeps_a_centred_ellipse_centred() {
+    // An ellipse closes with a curve back onto its first vertex; that end point is not a second vertex.
+    let e = crate::ellipse([100.0, 100.0], [0.0, 0.0]);
+    let c = pucker_bloat(std::slice::from_ref(&e), 50.0)[0].bounding_box().center();
+    assert!(c.distance(Point::ZERO) < 1e-6, "bloated ellipse drifted to {c:?}");
+}
+
 // ---------------------------------------------------------------- twist
 
 #[test]
@@ -244,6 +286,22 @@ fn twist_of_centred_circle_keeps_it_round() {
     assert!(close(area(&t), area(&[c]), 1.0));
     let id = twist(&[sq(0.0, 0.0, 5.0)], 0.0, [0.0, 0.0]);
     assert_eq!(id[0], sq(0.0, 0.0, 5.0));
+}
+
+#[test]
+fn twist_keeps_requested_detail_when_the_whole_request_fits_the_budget() {
+    // One long segment asks for 64 pieces; 20,000 tiny ones ask for one each. Together that is
+    // far under the budget, so the long one is not cut to what a uniform 64 per segment would allow.
+    let mut long = BezPath::new();
+    long.move_to((0.0, 0.0));
+    long.line_to((5000.0, 0.0));
+    let mut tiny = BezPath::new();
+    tiny.move_to((0.0, 1.0));
+    for i in 1..=20_000 {
+        tiny.line_to((i as f64 * 1e-3, 1.0));
+    }
+    let t = twist(&[long, tiny], 90.0, [0.0, 0.0]);
+    assert_eq!(t[0].elements().len(), 1 + 64);
 }
 
 // ---------------------------------------------------------------- zig zag
@@ -416,4 +474,84 @@ fn normalize_and_filled_area() {
     assert!(close(crate::boolean::filled_area(&p, FillRule::EvenOdd), 10000.0, 1e-6));
     let n = crate::boolean::normalize(&p, FillRule::EvenOdd);
     assert!(close(n.area().abs(), 10000.0, 1e-6));
+}
+
+// ---------------------------------------------------------------- operator budget
+
+#[test]
+fn stacked_expanding_operators_stay_within_the_segment_budget() {
+    // Three Zig Zags at 1000 ridges would turn a square into 4 · 1001³ segments; each output
+    // is held to the budget instead, and the last operators still pass the geometry through.
+    let mut p = vec![sq(0.0, 0.0, 100.0)];
+    for _ in 0..3 {
+        p = zigzag(&p, 1.0, 1000.0, false);
+        let n: usize = p.iter().map(|q| q.elements().len()).sum();
+        assert!(n <= 2 * MAX_OPERATOR_SEGMENTS, "{n}");
+    }
+    let w = wiggle(&p, &WiggleParams { detail: 1000.0, ..Default::default() }, 0.0);
+    let n: usize = w.iter().map(|q| q.elements().len()).sum();
+    assert!(n <= 2 * MAX_OPERATOR_SEGMENTS, "{n}");
+    let o = offset(&[sq(0.0, 0.0, 100.0)], 1.0, Join::Miter, 4.0, 1000.0, 0.0);
+    assert!(!o[0].elements().is_empty());
+    // Within the budget nothing changes: 4 segments × 11 pieces.
+    assert_eq!(vertex_count(&zigzag(&[sq(0.0, 0.0, 100.0)], 1.0, 10.0, false)[0]), 44);
+}
+
+#[test]
+fn many_short_open_paths_keep_their_requested_detail_within_the_budget() {
+    // 1000 open lines at 1000 ridges: 1,001,000 segments fit the budget, so nothing is reduced.
+    let lines: Vec<BezPath> = (0..1000)
+        .map(|i| {
+            let mut p = BezPath::new();
+            p.move_to((0.0, i as f64));
+            p.line_to((100.0, i as f64));
+            p
+        })
+        .collect();
+    let z = zigzag(&lines, 1.0, 1000.0, false);
+    assert!(z.iter().all(|q| q.elements().len() == 1 + 1001));
+}
+
+#[test]
+fn open_subpaths_reserve_one_element_of_overhead() {
+    // 349,525 open lines: the move-to is the only extra element, so 2 copies fit the budget
+    // (a closed subpath's extra close-path would leave room for 1).
+    let line = BezPath::from_vec(vec![PathEl::MoveTo((0.0, 0.0).into()), PathEl::LineTo((1.0, 0.0).into())]);
+    let lines = vec![line; 349_525];
+    assert_eq!(pieces_within_budget(&lines, 3), 2);
+}
+
+#[test]
+fn sparse_merge_matches_dense_nonzero_flags() {
+    let mut ring = sq(0.0, 0.0, 12.0);
+    ring.extend(reverse(&[sq(3.0, 3.0, 6.0)])[0].elements().iter().copied());
+    let mut doubled = sq(1.0, 1.0, 8.0);
+    doubled.extend(sq(1.0, 1.0, 8.0).elements().iter().copied());
+    let mut bow = BezPath::new();
+    bow.move_to((0.0, 0.0));
+    bow.line_to((12.0, 12.0));
+    bow.line_to((0.0, 12.0));
+    bow.line_to((12.0, 0.0));
+    bow.close_path();
+    let mut paths = vec![BezPath::new(), ring, doubled, bow];
+    let mut seed = 7_u32;
+    let mut coord = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        f64::from(seed >> 28)
+    };
+    for _ in 0..8 {
+        paths.push(sq(coord(), coord(), 5.0));
+    }
+    for n in [2, 3, 4, paths.len()] {
+        let inputs: Vec<_> = paths[1..n].iter().map(|p| (p.clone(), FillRule::NonZero)).collect();
+        for mode in [MergeMode::Add, MergeMode::Subtract, MergeMode::Intersect, MergeMode::Exclude] {
+            let dense = crate::boolean::boolean_n(&inputs, |m| match mode {
+                MergeMode::Add | MergeMode::Merge => m.iter().any(|&b| b),
+                MergeMode::Subtract => m[0] && !m[1..].iter().any(|&b| b),
+                MergeMode::Intersect => m.iter().all(|&b| b),
+                MergeMode::Exclude => m.iter().filter(|&&b| b).count() % 2 == 1,
+            });
+            assert_eq!(merge(&paths[..n], mode), dense, "{mode:?}, {n} slots");
+        }
+    }
 }

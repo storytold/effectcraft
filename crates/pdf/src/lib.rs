@@ -18,7 +18,6 @@ mod font;
 mod image;
 mod object;
 mod page;
-mod ps;
 mod read;
 mod shading;
 mod type1;
@@ -130,9 +129,10 @@ pub fn parse_page_framed(bytes: &[u8], index: usize, framing: Framing) -> Result
     }
 }
 
-/// Number of pages (1 for EPS).
+/// Number of selectable pages (1 for EPS). A damaged or excessive tree returns only
+/// the prefix with known page numbers. Selecting beyond it reports [`Error::Read`] with the unverified page number.
 pub fn page_count(bytes: &[u8]) -> usize {
-    let pdf_pages = |bytes: &[u8]| object::File::parse(bytes).map(|file| page::pages(&file).len()).unwrap_or(0);
+    let pdf_pages = |bytes: &[u8]| object::File::parse(bytes).map(|file| page::page_tree(&file).pages.len()).unwrap_or(0);
     match sniff(bytes) {
         Some(Format::Pdf) => pdf_pages(bytes),
         Some(Format::Eps) => 1,
@@ -145,7 +145,14 @@ pub fn page_count(bytes: &[u8]) -> usize {
 /// Create PDF-Compatible File. The preview is not read, so a damaged preview does not stop the
 /// import.
 fn carried_pdf(bytes: &[u8]) -> Result<Vec<u8>, Error> {
-    let pdf = craft_doc::rendition(bytes, craft_doc::RenditionKind::Pdf, &carried_limits())
+    // craft-doc can extract a preview from a newer envelope. Import still
+    // requires a supported document version, including for page counts.
+    let limits = carried_limits();
+    let info = craft_doc::info(bytes, &limits).map_err(|e| Error::Read(format!("VectorCraft document: {e}")))?;
+    if !info.supported {
+        return Err(Error::Read(format!("VectorCraft document version {} is newer than this reader supports", info.version)));
+    }
+    let pdf = craft_doc::rendition(bytes, craft_doc::RenditionKind::Pdf, &limits)
         .map_err(|e| Error::Read(format!("VectorCraft document: {e}")))?
         .ok_or(Error::NoCarriedPdf)?;
     if sniff(&pdf.bytes) != Some(Format::Pdf) {
@@ -203,7 +210,10 @@ fn finish(nodes: Vec<Node>, flags: Vec<bool>, skipped: Vec<String>, width: f64, 
 /// Page `index` of a PDF framed as `framing` says, as a document in points (y down).
 fn parse_pdf(bytes: &[u8], index: usize, framing: Framing) -> Result<Doc, Error> {
     let file = object::File::parse(bytes)?;
-    let pages = page::pages(&file);
+    let page::PageTree { pages, truncated } = page::page_tree(&file);
+    if truncated && index >= pages.len() {
+        return Err(Error::Read(format!("cannot verify page {} because the PDF page tree is incomplete", index.saturating_add(1))));
+    }
     if pages.is_empty() {
         return Err(Error::NoPages);
     }
@@ -224,18 +234,66 @@ fn parse_pdf(bytes: &[u8], index: usize, framing: Framing) -> Result<Doc, Error>
     let content = page::page_content(&file, pg);
     let mut it = page::Interp::new(&file, pg.bbox);
     it.b.skipped.extend(file.repairs.iter().cloned());
+    if truncated {
+        it.b.skip("PDF page tree truncated (damaged branch or traversal limit)");
+    }
     it.run(&content, &pg.resources, Affine::IDENTITY, 0);
     let (nodes, flags, skipped) = it.b.finish();
     Ok(finish(nodes, flags, skipped, dw.max(1.0), dh.max(1.0), to_doc))
 }
 
+fn eps_fallback_font(name: &[u8]) -> Option<&'static [u8]> {
+    use effectcraft_text::fonts::{INTER_BOLD, INTER_ITALIC, INTER_REGULAR, INTER_SEMIBOLD, JETBRAINS_MONO_REGULAR, NOTO_SERIF_REGULAR};
+    let name = String::from_utf8_lossy(name).to_ascii_lowercase();
+    Some(if name.contains("courier") || name.contains("mono") || name.contains("consol") {
+        JETBRAINS_MONO_REGULAR
+    } else if name.contains("times")
+        || name.contains("serif") && !name.contains("sans")
+        || name.contains("georgia")
+        || name.contains("garamond")
+        || name.contains("minion")
+        || name.contains("roman")
+    {
+        NOTO_SERIF_REGULAR
+    } else if name.contains("semibold") || name.contains("demi") {
+        INTER_SEMIBOLD
+    } else if name.contains("bold") || name.contains("black") || name.contains("heavy") {
+        INTER_BOLD
+    } else if name.contains("italic") || name.contains("oblique") {
+        INTER_ITALIC
+    } else {
+        INTER_REGULAR
+    })
+}
+
 fn parse_eps(bytes: &[u8]) -> Result<Doc, Error> {
-    let (ps, bb) = ps::eps_parts(bytes).ok_or(Error::NoBoundingBox)?;
-    let mut it = ps::Interp::new(bb);
-    it.run(ps);
-    let (nodes, flags, skipped) = it.b.finish();
-    let to_doc = Affine::new([1.0, 0.0, 0.0, -1.0, -bb[0], bb[3]]);
-    Ok(finish(nodes, flags, skipped, (bb[2] - bb[0]).max(1.0), (bb[3] - bb[1]).max(1.0), to_doc))
+    let steps = (bytes.len() as u64).saturating_mul(4).clamp(8_000_000, 256_000_000);
+    let limits = craft_ps::read::Limits {
+        steps,
+        stack_overflow_noop: true,
+        skip_images: false,
+        keep_unpainted: true,
+        zero_division_zero: true,
+        fallback_font: Some(eps_fallback_font),
+        ..Default::default()
+    };
+    let converted = craft_ps::read::eps_to_pdf(bytes, limits).map_err(|message| match message.as_str() {
+        "not PostScript" | "the EPS has no bounding box" => Error::NoBoundingBox,
+        _ => Error::Read(message),
+    })?;
+    let mut doc = parse_pdf(&converted.pdf, 0, Framing::Placed)?;
+    for skipped in &mut doc.skipped {
+        if skipped == "content (path limit)" {
+            *skipped = "PostScript (path limit)".to_string();
+        }
+    }
+    doc.skipped.extend(converted.warnings.into_iter().map(|warning| match warning.as_str() {
+        "the program runs too long" | "out of memory" => "PostScript (operation limit)".to_string(),
+        "executable name resolution limit" => "PostScript (recursion limit)".to_string(),
+        "content (path limit)" => "PostScript (path limit)".to_string(),
+        _ => warning,
+    }));
+    Ok(doc)
 }
 
 /// The document's layer names (the root's children), bottom first.

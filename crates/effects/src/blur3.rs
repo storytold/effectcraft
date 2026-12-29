@@ -15,14 +15,11 @@ use effectcraft_project::ParamUi;
 use effectcraft_raster::{Image, Px};
 use rayon::prelude::*;
 
+use crate::blur2::spec;
 use crate::util::Plane;
 use crate::{Buf, EffectCtx, EffectSpec, num, p, popup, slider};
 
-fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
-    EffectSpec { id, name, category: "Blur & Sharpen", params, render, gpu: false, float: true }
-}
-
-// ---------------------------------------------------------------- Variable Radial Blur
+// Variable Radial Blur
 
 pub const RADIAL_TYPES: [&str; 5] = ["Straight Zoom", "Fading Zoom", "Centered", "Rotate", "Rotate Fading"];
 
@@ -87,7 +84,7 @@ fn cc_radial_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Camera-Shake Deblur
+// Camera-Shake Deblur
 
 /// Mean squared luma gradient over a rectangle (sharpness).
 fn sharpness(l: &Plane, x0: usize, y0: usize, x1: usize, y1: usize) -> f64 {

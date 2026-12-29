@@ -24,7 +24,7 @@ use effectcraft_project::styles::{self as st, STYLE_BLEND_MODES};
 use effectcraft_project::{Comp, Layer, PropGroup, Property};
 
 use crate::export::keys::{fill_key_list, replace_cdat, timed_keys};
-use crate::export::plan::{CompPlan, EaseSlot, KeyPlan};
+use crate::export::plan::{CompPlan, EaseSlot, KeyPlan, sane};
 use crate::export::report::{Collector, LossCategory};
 use crate::export::synth::{GROUP_END, is_tdmn};
 use crate::export::tree::{R, child_data, kids_mut, put_f64, put_u8, put_u32, tpl};
@@ -55,10 +55,6 @@ pub(crate) struct StylesPlan {
     pub global: Vec<Record>,
     /// Advanced Blending records.
     pub adv: Vec<Record>,
-}
-
-fn sane(v: f64) -> Option<f64> {
-    (v.is_finite() && v.abs() <= crate::export::plan::LIMIT).then_some(v)
 }
 
 /// An EffectCraft value in the file's units.
@@ -258,7 +254,6 @@ pub(crate) fn plan_styles(layer: &Layer, comp: &Comp, cp: &CompPlan, what: &str,
     Some(plan)
 }
 
-// ---------------------------------------------------------------------------------------------
 // Emit.
 
 /// The style record prototypes, built in code: full match name -> (`tdmn`, `tdbs`), and
