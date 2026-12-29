@@ -343,6 +343,7 @@ impl Action {
         // takes the column's slot with an empty glyph, keeping its menu-item role.
         let column = self.gutter && self.swatch.is_none();
         let swatch_row = self.gutter && self.swatch.is_some();
+        let command_row = !self.gutter && self.swatch.is_none() && self.selected.is_none() && egui::containers::menu::is_in_menu(ui);
         if let Some(swatch) = self.swatch {
             row = row.size(craft_theme::ControlSize::Sm).icon(swatch);
         }
@@ -371,16 +372,20 @@ impl Action {
         // menu's margin, so its label starts where the bar's submenu rows start theirs. A swatch row (Edit ▸ Label) kept
         // the gutter before its swatch, as the egui row put the column before the swatch's atom: its swatch slot starts
         // where the gutter ended, the row the difference to the right. Its right edge, and with it the shortcut, stays.
+        // A command row of any other egui menu (a context menu's Copy or Rename) is as wide as egui's button was, which
+        // padded its label by the menu's button padding (2 pt, `menu_style`) where a Craft row pads by its lead inset: the
+        // row reaches the difference past both ends, so its label starts and its shortcut ends where egui's did.
         // Clipped to the allocated row, it senses and paints only there, as the egui row did.
-        let shift = if column {
-            Some(gutter_label_inset(ui) - CRAFT_COLUMN_LABEL_INSET)
+        let shown = if column {
+            Some(rect.with_min_x(rect.min.x + gutter_label_inset(ui) - CRAFT_COLUMN_LABEL_INSET))
         } else if swatch_row {
-            Some(gutter_label_inset(ui) - CRAFT_ROW_LEAD_INSET)
+            Some(rect.with_min_x(rect.min.x + gutter_label_inset(ui) - CRAFT_ROW_LEAD_INSET))
+        } else if command_row {
+            Some(rect.expand2(egui::vec2(CRAFT_ROW_LEAD_INSET - ui.spacing().button_padding.x, 0.)))
         } else {
             None
         };
-        let output = if let Some(shift) = shift {
-            let shown = rect.with_min_x(rect.min.x + shift);
+        let output = if let Some(shown) = shown {
             let clip = ui.clip_rect();
             ui.set_clip_rect(clip.intersect(rect));
             let output = row.show_at(ui, shown);
@@ -473,7 +478,10 @@ impl Widget for Action {
                 + 2. * ui.spacing().item_spacing.x;
         }
         if menu {
-            if !self.gutter {
+            // A command row of an egui menu is as wide as egui's button was: its Craft row reaches past the rect instead
+            // (`menu_row`). A row with a mark or a swatch keeps the room for Craft's lead column.
+            let command_row = in_menu && self.swatch.is_none() && self.selected.is_none();
+            if !self.gutter && !command_row {
                 size.x += if in_menu { 2. * ui.spacing().item_spacing.x } else { 0. };
             }
             if !in_menu || ui.wrap_mode() != TextWrapMode::Extend {

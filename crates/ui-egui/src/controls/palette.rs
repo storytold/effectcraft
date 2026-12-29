@@ -33,6 +33,10 @@ pub(crate) fn environment(ctx: &egui::Context, t: Tokens) -> RootEnv {
             (C::TextOnSelected, t.text),
             (C::LineFocus, t.focus),
             (C::LineControlEdge, t.field_border),
+            // A menu's, a dialog's and a panel's surface and edge as egui's windows and menus showed them (theme.rs
+            // `apply_visuals`: window_fill = panel_bg, window_stroke = field_border), not the suite theme's greys.
+            (C::SurfacePanel, t.panel_bg),
+            (C::LineBorder, t.field_border),
             (C::AccentIndicator, t.accent),
             (C::AccentSoft, t.row_selected),
             (C::AccentBorder, t.accent),
