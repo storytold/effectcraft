@@ -551,6 +551,7 @@ pub struct EffectcraftApp {
     /// The framework dialogs (the update dialogs), run once per pass after EffectCraft's own UI.
     pub framework_dialogs: craft_ui::dialog::DialogHost,
     /// Who EffectCraft is to the framework's dialogs.
+    pub(crate) dock_theme: Option<std::sync::Arc<craft_theme::ThemeDef>>,
     pub(crate) framework_host: std::sync::Arc<craft_host::Host>,
     /// Audio panel VU meters.
     pub meter: audio::Meter,

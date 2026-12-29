@@ -18,6 +18,9 @@ pub enum ThemeKind {
     #[default]
     Dark,
     Darker,
+    StudioDark,
+    StudioLight,
+    Classic,
     Light,
 }
 
@@ -26,6 +29,9 @@ impl ThemeKind {
         match s.to_ascii_lowercase().as_str() {
             "dark" | "default" => Some(ThemeKind::Dark),
             "darker" | "darkest" => Some(ThemeKind::Darker),
+            "studiodark" => Some(Self::StudioDark),
+            "studiolight" => Some(Self::StudioLight),
+            "classic" => Some(Self::Classic),
             "light" => Some(ThemeKind::Light),
             _ => None,
         }
@@ -36,12 +42,15 @@ impl ThemeKind {
         match self {
             ThemeKind::Dark => "dark",
             ThemeKind::Darker => "darker",
+            Self::StudioDark => "studioDark",
+            Self::StudioLight => "studioLight",
+            Self::Classic => "classic",
             ThemeKind::Light => "light",
         }
     }
 
     pub fn is_light(self) -> bool {
-        self == ThemeKind::Light
+        matches!(self, Self::Light | Self::StudioLight | Self::Classic)
     }
 }
 
@@ -195,6 +204,102 @@ impl Tokens {
         };
         match kind {
             ThemeKind::Dark => dark,
+            ThemeKind::StudioDark => Tokens {
+                app_bg: Color32::from_rgb(14, 16, 24),
+                header_bg: Color32::from_rgb(21, 24, 34),
+                panel_bg: Color32::from_rgb(29, 32, 44),
+                field_bg: Color32::from_rgb(18, 21, 31),
+                field_border: Color32::from_rgb(64, 70, 91),
+                separator: Color32::from_rgb(48, 54, 73),
+                hover: Color32::from_rgb(49, 55, 75),
+                pressed: Color32::from_rgb(65, 72, 98),
+                text: Color32::from_rgb(228, 232, 245),
+                text_dim: Color32::from_rgb(170, 179, 204),
+                text_faint: Color32::from_rgb(146, 157, 188),
+                icon: Color32::from_rgb(195, 204, 226),
+                accent: Color32::from_rgb(112, 90, 214),
+                accent_hover: Color32::from_rgb(132, 108, 236),
+                focus: Color32::from_rgb(157, 143, 255),
+                hot_text: Color32::from_rgb(181, 167, 255),
+                timecode: Color32::from_rgb(181, 167, 255),
+                row: Color32::from_rgb(29, 32, 44),
+                row_alt: Color32::from_rgb(32, 36, 49),
+                row_selected: Color32::from_rgb(65, 56, 97),
+                tl_bg: Color32::from_rgb(22, 25, 36),
+                tl_ruler_bg: Color32::from_rgb(29, 32, 44),
+                pasteboard: Color32::from_rgb(14, 16, 24),
+                fx_header: Color32::from_rgb(38, 43, 59),
+                fx_header_active: Color32::from_rgb(65, 56, 97),
+                radius: 12.0,
+                radius_sm: 7.0,
+                ..dark
+            },
+            ThemeKind::StudioLight => Tokens {
+                kind,
+                app_bg: Color32::from_rgb(226, 230, 242),
+                header_bg: Color32::from_rgb(238, 241, 249),
+                panel_bg: Color32::from_rgb(248, 250, 255),
+                field_bg: Color32::from_rgb(235, 239, 249),
+                field_border: Color32::from_rgb(175, 184, 208),
+                separator: Color32::from_rgb(208, 215, 233),
+                hover: Color32::from_rgb(224, 227, 245),
+                pressed: Color32::from_rgb(204, 207, 233),
+                accent: Color32::from_rgb(91, 68, 183),
+                accent_hover: Color32::from_rgb(111, 87, 203),
+                focus: Color32::from_rgb(91, 68, 183),
+                hot_text: Color32::from_rgb(78, 53, 164),
+                timecode: Color32::from_rgb(78, 53, 164),
+                row: Color32::from_rgb(248, 250, 255),
+                row_alt: Color32::from_rgb(237, 241, 251),
+                row_selected: Color32::from_rgb(216, 207, 246),
+                tl_bg: Color32::from_rgb(230, 235, 247),
+                tl_ruler_bg: Color32::from_rgb(238, 241, 249),
+                pasteboard: Color32::from_rgb(208, 215, 231),
+                fx_header: Color32::from_rgb(228, 233, 247),
+                fx_header_active: Color32::from_rgb(216, 207, 246),
+                radius: 12.0,
+                radius_sm: 7.0,
+                ..Tokens::for_kind(ThemeKind::Light)
+            },
+            ThemeKind::Classic => Tokens {
+                kind,
+                // Neutral legacy-editor chrome: restrained relief and blue editing accents.
+                app_bg: Color32::from_gray(143),
+                header_bg: Color32::from_gray(185),
+                panel_bg: Color32::from_gray(176),
+                field_bg: Color32::from_gray(200),
+                field_border: Color32::from_gray(112),
+                separator: Color32::from_gray(140),
+                hover: Color32::from_gray(193),
+                pressed: Color32::from_gray(156),
+                text: Color32::from_gray(35),
+                text_dim: Color32::from_gray(60),
+                text_faint: Color32::from_gray(76),
+                tab_text: Color32::from_gray(62),
+                tab_text_active: Color32::from_gray(25),
+                icon: Color32::from_gray(60),
+                icon_active: Color32::from_gray(25),
+                accent: Color32::from_rgb(32, 101, 137),
+                accent_hover: Color32::from_rgb(24, 116, 158),
+                focus: Color32::from_rgb(31, 115, 155),
+                hot_text: Color32::from_rgb(12, 83, 122),
+                timecode: Color32::from_rgb(12, 83, 122),
+                row: Color32::from_gray(176),
+                row_alt: Color32::from_gray(168),
+                row_selected: Color32::from_gray(194),
+                tl_bg: Color32::from_gray(164),
+                tl_ruler_bg: Color32::from_gray(176),
+                tl_ruler_text: Color32::from_gray(64),
+                tl_ruler_tick: Color32::from_gray(96),
+                pasteboard: Color32::from_gray(144),
+                fx_header: Color32::from_gray(172),
+                fx_header_active: Color32::from_gray(188),
+                keyframe: Color32::from_gray(72),
+                keyframe_selected: Color32::from_rgb(24, 102, 148),
+                radius: 0.0,
+                radius_sm: 0.0,
+                ..Tokens::for_kind(ThemeKind::Light)
+            },
             ThemeKind::Darker => Tokens {
                 app_bg: Color32::from_rgb(0x08, 0x08, 0x08),
                 header_bg: Color32::from_rgb(0x16, 0x16, 0x16),
@@ -955,5 +1060,15 @@ mod tests {
         }
         // Leave the operating system's locale behind for whatever runs next.
         install_script_fallbacks(&mut fonts, "system");
+    }
+}
+
+#[test]
+fn appearance_presets_round_trip_preference_ids() {
+    for (id, light) in [("studioDark", false), ("studioLight", true), ("classic", true)] {
+        let kind = ThemeKind::from_name(id).unwrap();
+        assert_eq!(kind.name(), id);
+        assert_eq!(kind.is_light(), light);
+        assert_eq!(Tokens::for_kind(kind).kind, kind);
     }
 }

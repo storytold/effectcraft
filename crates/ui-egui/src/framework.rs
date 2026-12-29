@@ -86,6 +86,32 @@ fn command_overrides() -> Arc<Overrides> {
         .clone()
 }
 
+/// Plain dock tabs use Background for the strip and Panel for the active tab.
+/// Derive both after brightness adjustment. Keep the Arc stable between settings changes.
+pub(crate) fn dock_theme(t: &crate::theme::Tokens) -> Option<Arc<craft_theme::ThemeDef>> {
+    use craft_theme::{ColorToken, Rgba, ThemeId};
+    let mut def = craft_theme::builtins().iter().find(|d| d.id.as_str() == craft_theme::SUITE_DEFAULT)?.clone();
+    def.id = ThemeId::slug("EffectCraft dock")?;
+    let pins = if t.kind.is_light() { &mut def.pins.light } else { &mut def.pins.dark };
+    for (token, color) in [(ColorToken::SurfaceBackground, t.header_bg), (ColorToken::SurfacePanel, t.panel_bg)] {
+        pins.refs.remove(&token);
+        pins.colors.insert(token, Rgba(color.to_srgba_unmultiplied()));
+    }
+    Some(Arc::new(def))
+}
+
+#[test]
+fn dock_uses_the_selected_palette() {
+    use crate::theme::{ThemeKind, Tokens};
+    for kind in [ThemeKind::Dark, ThemeKind::Darker, ThemeKind::Light] {
+        let t = Tokens::for_kind(kind);
+        let def = dock_theme(&t).unwrap();
+        let pins = if kind.is_light() { &def.pins.light } else { &def.pins.dark };
+        assert_eq!(pins.get(craft_theme::ColorToken::SurfaceBackground), Some(craft_theme::Rgba(t.header_bg.to_srgba_unmultiplied())));
+        assert_eq!(pins.get(craft_theme::ColorToken::SurfacePanel), Some(craft_theme::Rgba(t.panel_bg.to_srgba_unmultiplied())));
+    }
+}
+
 impl EffectcraftApp {
     /// The framework's part of `App::raw_input_hook`, once per frame before the first pass: takes what the runtime
     /// gathered since the last frame and gives the coming passes the root values (theme mode and interface scale).
@@ -103,7 +129,10 @@ impl EffectcraftApp {
         self.forwarded.clips.extend(clipboard_events(&output));
         let mode = if self.tokens.kind.is_light() { craft_theme::Mode::Light } else { craft_theme::Mode::Dark };
         let scale = self.session.prefs.appearance.ui_scale as f32 / 100.0;
-        let root = RootEnv::new().mode(mode).scale(Scale::new(scale));
+        let mut root = RootEnv::new().mode(mode).scale(Scale::new(scale));
+        if let Some(def) = &self.dock_theme {
+            root.set_library_theme(Arc::clone(def));
+        }
         let app_modal = self.floats_blocked(ctx).then_some(ViewportId::ROOT);
         FrameInput::new(root).commands(CommandInput::new().overrides(command_overrides())).host(Arc::clone(&self.framework_host)).app_modal(app_modal)
     }

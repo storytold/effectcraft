@@ -13,6 +13,7 @@ impl EffectcraftApp {
         let p = &self.session.prefs;
         self.ui.theme = theme::ThemeKind::from_name(p.appearance.resolved_theme(system)).unwrap_or_default();
         self.tokens = Tokens::from_prefs(p, self.ui.theme);
+        self.dock_theme = crate::framework::dock_theme(&self.tokens);
         theme::apply_visuals(ctx, &self.tokens);
         ctx.set_theme(theme::theme_preference(&p.appearance.appearance_mode, self.ui.theme.is_light()));
         let tips = p.general.show_tool_tips;
