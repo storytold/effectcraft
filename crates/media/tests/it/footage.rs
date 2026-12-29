@@ -226,9 +226,19 @@ fn reference_frame(src: &Path, n: usize) -> Image {
 
 /// [`reference_frame`] of a movie whose Y'CbCr is in `matrix` (`bt601` for Motion JPEG).
 fn reference_frame_in(src: &Path, n: usize, matrix: &str) -> Image {
+    reference_frame_with_siting(src, n, matrix, false)
+}
+
+fn reference_frame_with_siting(src: &Path, n: usize, matrix: &str, centred_422: bool) -> Image {
+    // convert.rs interpolates half-width chroma at the centre of each pair. FFmpeg 9
+    // can take left siting from an MPEG-2 stream instead. 128 is half a luma sample
+    // in swscale's 1/256 units. Keep differently sampled references out of this cache.
+    let (siting, key) = if centred_422 { (":in_h_chr_pos=128", "centred422_") } else { ("", "") };
     let stem = src.file_stem().expect("stem").to_string_lossy().to_string();
-    let name = format!("ref_{stem}_{n}.png");
-    let vf = format!("select='eq(n\\,{n})',scale=in_color_matrix={matrix}:in_range=auto:out_range=pc:flags=bilinear+accurate_rnd+full_chroma_int,format=rgba");
+    let name = format!("ref_{key}{stem}_{n}.png");
+    let vf = format!(
+        "select='eq(n\\,{n})',scale=in_color_matrix={matrix}:in_range=auto:out_range=pc{siting}:flags=bilinear+accurate_rnd+full_chroma_int,format=rgba"
+    );
     let p = ffmpeg_fixture(&name, &["-i", src.to_str().expect("utf8"), "-vf", &vf, "-fps_mode", "passthrough", "-frames:v", "1"]).expect("ffmpeg");
     load_png(&p)
 }
@@ -1176,7 +1186,7 @@ fn mxf_mpeg2_with_pcm_audio() {
     // sequential, a backwards seek, a jump into a GOP (B-frames reordered), the last frame
     for n in [0usize, 1, 2, 3, 30, 7, 49] {
         let img = pool.frame_at(&f, t_of(f.frame_rate, n as i64)).expect("frame");
-        let db = psnr(&img, &reference_frame(&p, n));
+        let db = psnr(&img, &reference_frame_with_siting(&p, n, "bt709", true));
         eprintln!("mxf mpeg-2 frame {n}: {db:.2} dB");
         assert!(db > 35.0, "frame {n}: {db:.2} dB");
     }
