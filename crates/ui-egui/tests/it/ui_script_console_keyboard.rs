@@ -1,4 +1,4 @@
-//! Script Console accessible names and keyboard operation (docs/gaps.md gap 25): the input, the
+//! Script Console accessible names and keyboard operation (docs/gaps.md gap 24): the input, the
 //! output (a log), Run and Clear are named and reachable with Tab, Tab leaves the input instead of
 //! typing a tab character, and Enter / Space work the buttons.
 

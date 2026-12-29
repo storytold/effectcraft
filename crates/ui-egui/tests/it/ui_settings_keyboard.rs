@@ -1,4 +1,4 @@
-//! Settings keyboard operation and accessible names (docs/gaps.md gap 25): the page list is one
+//! Settings keyboard operation and accessible names (docs/gaps.md gap 24): the page list is one
 //! Tab stop worked with the arrow keys, Home and End; every control on a page has the name its
 //! label shows, with its value; Escape still cancels.
 

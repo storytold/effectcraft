@@ -1,4 +1,4 @@
-//! Accessibility audit (docs/gaps.md gap 25): renders panels headless and walks the AccessKit
+//! Accessibility audit (docs/gaps.md gap 24): renders panels headless and walks the AccessKit
 //! tree of the frame. Every interactive node (button, check box, text input, combo box, slider,
 //! spin button, tree or list item, tab, link, ...) must have a non-empty name, a role that says
 //! what it is, and the state that role needs (checked, selected, a value).

@@ -1,4 +1,4 @@
-//! Effects & Presets keyboard operation and accessible names (docs/gaps.md gap 25): the list is one
+//! Effects & Presets keyboard operation and accessible names (docs/gaps.md gap 24): the list is one
 //! Tab stop; the arrow keys, Home / End, Right / Left, Enter and Space work it; the focus follows
 //! the cursor; rows are tree items with a name, a selected state, a depth and (folders) an open
 //! state; the favourite star is a named button.
