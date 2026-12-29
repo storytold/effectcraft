@@ -761,8 +761,38 @@ pub(super) fn toggle_closed(app: &mut EffectcraftApp, g: &PropGroup, open: bool,
     }
 }
 
+/// Group in first-seen order, even for parameters appended in a later plug-in release.
+/// Lexicographic index paths collect siblings without reordering the properties themselves.
+fn section_order<'a>(paths: impl Iterator<Item = &'a str>) -> Vec<usize> {
+    let mut first = std::collections::HashMap::new();
+    let mut rows = Vec::new();
+    for (index, path) in paths.enumerate() {
+        let mut key = Vec::new();
+        if path.len() <= 512 {
+            for label in path.split('/').map(str::trim).filter(|s| !s.is_empty()).take(8) {
+                let parent = key.last().copied();
+                key.push(*first.entry((parent, key.len(), label)).or_insert(index));
+            }
+        }
+        key.push(index);
+        rows.push((key, index));
+    }
+    rows.sort_unstable();
+    rows.into_iter().map(|(_, i)| i).collect()
+}
+
+#[test]
+fn plugin_sections_collect_appended_parameters() {
+    let paths = ["", "Style/Tint", "Quality", "Style", "Style/Tint", "Style/Gamma", "Quality"];
+    assert_eq!(section_order(paths.into_iter()), [0, 1, 4, 3, 5, 2, 6]);
+    let mut sections = Sections::default();
+    assert_eq!(sections.enter("Style/Tint", |_, name| name != "Tint"), None);
+    assert_eq!(sections.enter("Style/Gamma", |_, _| true), Some(2));
+    assert_eq!(sections.enter("Style", |_, _| true), Some(1));
+}
+
 /// Presentation only. Keep parameter IDs, expression paths, render slots and saved projects flat.
-/// A repeated path after unrelated parameters starts a new run, preserving manifest order.
+/// Traverse the display order, retaining expansion state for shared ancestors.
 #[derive(Default)]
 struct Sections<'a> {
     open: Vec<(&'a str, bool)>,
@@ -777,7 +807,7 @@ impl<'a> Sections<'a> {
                     self.open.truncate(len);
                     self.open.push((label, header(len, label)));
                 }
-                if self.open.last().is_some_and(|(_, visible)| !visible) {
+                if self.open.get(len).is_some_and(|(_, visible)| !visible) {
                     self.open.truncate(len + 1);
                     return None;
                 }
@@ -835,8 +865,15 @@ pub(super) fn group_rows(
             .map(|param| (param.id.as_str(), param.group.as_str()))
             .collect::<std::collections::HashMap<_, _>>()
     });
+    let order = groups.as_ref().filter(|map| !map.is_empty()).map(|map| {
+        section_order(g.children.iter().map(|node| match node {
+            Node::Prop(pr) => map.get(pr.match_id.as_str()).copied().unwrap_or_default(),
+            Node::Group(_) => "",
+        }))
+    });
     let mut sections = Sections::default();
-    for c in &g.children {
+    for i in 0..g.children.len() {
+        let c = &g.children[order.as_ref().map_or(i, |o| o[i])];
         let r = Rect::from_min_size(pos2(rect.min.x, *y), vec2(rect.width(), ROW));
         match c {
             Node::Prop(pr) => {
@@ -851,7 +888,9 @@ pub(super) fn group_rows(
                     *y += ROW;
                     if row.intersects(rect) {
                         let tw = Rect::from_center_size(pos2(row.min.x + PARAM_NAME_X - 12.0 + TREE_INDENT * level as f32, row.center().y), vec2(12.0, 12.0));
-                        if widgets::twirl(ui, tw, open, id, &t).clicked() {
+                        let disclosure = widgets::twirl(ui, tw, open, id, &t);
+                        crate::a11y::disclosure(&disclosure, label, open);
+                        if disclosure.clicked() {
                             open = !open;
                             ui.data_mut(|d| d.insert_temp(id, open));
                         }
