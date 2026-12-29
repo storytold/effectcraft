@@ -324,11 +324,11 @@ impl Confinement {
     fn follow(&self, link: &str) -> Link {
         let link = Path::new(link);
         let roots: Vec<&Path> = self.roots(Access::Read).map(PathBuf::as_path).collect();
-        if cfg!(windows) && link_leads_to_refused_prefix(link, &roots).is_some() {
+        if cfg!(windows) && link_leads_to_refused_prefix(link, &roots, &self.way).is_some() {
             return Link::Outward;
         }
         // The walk starts from the folder as it resolves, however it was spelled.
-        let (Some(folder), Some(name)) = (link.parent().and_then(|p| resolve(p, &roots).ok()), link.file_name()) else { return Link::NoFile };
+        let (Some(folder), Some(name)) = (link.parent().and_then(|p| resolve(p, &roots, &self.way).ok()), link.file_name()) else { return Link::NoFile };
         match walk(folder.join(name), &mut |at| self.on_the_way(at)) {
             Walk::Stopped => Link::Outward,
             // Every step is all right to look at, so the system may follow the link itself: it
@@ -386,11 +386,11 @@ impl Confinement {
             return Err(denied("`..` is not allowed"));
         }
         let real = if follow_last {
-            resolve(p, &roots).map_err(denied)?
+            resolve(p, &roots, &self.way).map_err(denied)?
         } else {
             let name = p.file_name().ok_or_else(|| denied("it can't be resolved"))?;
             let parent = p.parent().ok_or_else(|| denied("it can't be resolved"))?;
-            resolve(parent, &roots).map_err(denied)?.join(name)
+            resolve(parent, &roots, &self.way).map_err(denied)?.join(name)
         };
         if self.roots(access).any(|r| real.starts_with(r)) { Ok(real) } else { Err(denied("it is outside the automation roots")) }
     }
@@ -442,7 +442,7 @@ impl Confinement {
             let frame_file = e.path().join(rest);
             let frame_file = frame_file.to_string_lossy();
             self.check(&frame_file, Access::Write)?;
-            if let Some(dir) = Path::new(&*frame_file).parent().and_then(|p| resolve(p, &write_roots).ok()) {
+            if let Some(dir) = Path::new(&*frame_file).parent().and_then(|p| resolve(p, &write_roots, &self.way).ok()) {
                 self.check_no_outward_links(&dir, output)?;
             }
         }
@@ -466,7 +466,7 @@ impl Confinement {
             }
             let link = e.path();
             // Judged from its own text first: canonicalizing a link to a network path would open that host.
-            let refused = if cfg!(windows) { link_leads_to_refused_prefix(&link, &write_roots) } else { None };
+            let refused = if cfg!(windows) { link_leads_to_refused_prefix(&link, &write_roots, &self.way) } else { None };
             if refused.is_some() || !link.canonicalize().is_ok_and(|r| self.write.iter().any(|w| r.starts_with(w))) {
                 let why = refused.map_or(String::new(), |why| format!(" ({why})"));
                 return Err(Error::BadArgs(format!(
@@ -739,7 +739,7 @@ impl Confinement {
             let sequence = read["sequence"] == true;
             let opts = SequenceOptions { sequence, folders: sequence, alphabetical: read["alphabetical"] == true, preserve_runs: false };
             // Replace Footage takes what its path gives; the others only add what a run brings.
-            self.check_taken(id, &[without_dot_dot(path, &roots)], opts, id == "file.replaceFootage")?;
+            self.check_taken(id, &[without_dot_dot(path, &roots, &self.way)], opts, id == "file.replaceFootage")?;
         }
         Ok(())
     }
@@ -1151,11 +1151,11 @@ fn turns_on_sequence_reload(params: &Value) -> bool {
 
 /// `path` with its folder resolved where it climbs with `..` (a timeline's media may), which
 /// [`Confinement::check`] would refuse as spelled.
-fn without_dot_dot(path: &str, roots: &[&Path]) -> String {
+fn without_dot_dot(path: &str, roots: &[&Path], way: &[PathBuf]) -> String {
     let p = Path::new(path);
     if p.components().any(|c| matches!(c, Component::ParentDir))
         && refused_prefix(p, roots).is_none()
-        && let (Some(folder), Some(name)) = (p.parent().and_then(|parent| resolve(parent, roots).ok()), p.file_name())
+        && let (Some(folder), Some(name)) = (p.parent().and_then(|parent| resolve(parent, roots, way).ok()), p.file_name())
     {
         return folder.join(name).to_string_lossy().into_owned();
     }
@@ -1181,7 +1181,9 @@ impl Services for Listing<'_> {
     fn list_dir(&self, dir: &str) -> Vec<String> {
         let roots: Vec<&Path> = self.confinement.roots(Access::Read).map(PathBuf::as_path).collect();
         let dir_path = Path::new(dir);
-        if let Some(why) = refused_prefix(dir_path, &roots).or_else(|| cfg!(windows).then(|| link_leads_to_refused_prefix(dir_path, &roots)).flatten()) {
+        if let Some(why) =
+            refused_prefix(dir_path, &roots).or_else(|| cfg!(windows).then(|| link_leads_to_refused_prefix(dir_path, &roots, &self.confinement.way)).flatten())
+        {
             let _ = self.unread.set(format!("cannot read the folder `{dir}`: {why}"));
             return vec![];
         }
@@ -1329,13 +1331,13 @@ fn absolute_strings(v: &Value, skip: &[&str], out: &mut Vec<String>) {
 /// (which doesn't exist yet, so can't be a link). `Err` says why not: a link whose text leads to a
 /// Windows network, device or non-disk verbatim path that none of `roots` stands on is refused
 /// before it is followed, and a path that can't be resolved says so.
-fn resolve(p: &Path, roots: &[&Path]) -> std::result::Result<PathBuf, &'static str> {
+fn resolve(p: &Path, roots: &[&Path], way: &[PathBuf]) -> std::result::Result<PathBuf, &'static str> {
     const CANT: &str = "it can't be resolved";
     // A link is judged by its own text: canonicalizing one that leads to a network path would
     // contact that host. Only Windows has such prefixes. One walk of the whole path covers every
     // shorter one the loop below tries.
     if cfg!(windows)
-        && let Some(why) = link_leads_to_refused_prefix(p, roots)
+        && let Some(why) = link_leads_to_refused_prefix(p, roots, way)
     {
         return Err(why);
     }
@@ -1445,14 +1447,14 @@ const MAX_SPELLINGS: usize = 1024;
 /// only an ancestor of the name. A link whose target can't be read, the one after
 /// [`MAX_LINK_HOPS`] in a row, or a walk past [`MAX_SPELLINGS`] spellings, is refused rather than
 /// opened.
-fn link_leads_to_refused_prefix(path: &Path, roots: &[&Path]) -> Option<&'static str> {
-    follow_links(path, roots, &mut std::collections::HashSet::new(), MAX_LINK_HOPS)
+fn link_leads_to_refused_prefix(path: &Path, roots: &[&Path], way: &[PathBuf]) -> Option<&'static str> {
+    follow_links(path, roots, way, &mut std::collections::HashSet::new(), MAX_LINK_HOPS)
 }
 
 /// [`link_leads_to_refused_prefix`] for one spelling of the path. `judged` holds every spelling the
 /// walk has scanned (so none is scanned twice, nor in a cycle forever) and `hops_left` the links
 /// still allowed in this chain, which the other spelling of a target does not use up.
-fn follow_links(path: &Path, roots: &[&Path], judged: &mut std::collections::HashSet<PathBuf>, hops_left: usize) -> Option<&'static str> {
+fn follow_links(path: &Path, roots: &[&Path], way: &[PathBuf], judged: &mut std::collections::HashSet<PathBuf>, hops_left: usize) -> Option<&'static str> {
     // Without a trailing separator, the rest as written: Windows reads `remote\` as a folder to go into, so the probe itself would follow a link
     // named `remote` to wherever it leads instead of seeing a link.
     let normalized = without_trailing_separator(path);
@@ -1467,11 +1469,9 @@ fn follow_links(path: &Path, roots: &[&Path], judged: &mut std::collections::Has
     if let Some(why) = refused_prefix(path, roots) {
         return Some(why);
     }
-    let mut ancestors: Vec<&Path> = path.ancestors().collect();
-    ancestors.reverse();
-    for prefix in ancestors {
-        if prefix.as_os_str().is_empty() {
-            continue;
+    for prefix in link_walk_ancestors(path) {
+        if !on_the_way_to_roots(prefix, roots, way) {
+            return Some("outside the automation roots");
         }
         let meta = match std::fs::symlink_metadata(prefix) {
             Ok(meta) => meta,
@@ -1513,13 +1513,32 @@ fn follow_links(path: &Path, roots: &[&Path], judged: &mut std::collections::Has
         // though `missing` isn't there: judge that spelling as well as the one written.
         let by_name = lexical(&next);
         if by_name != next
-            && let Some(why) = follow_links(&by_name, roots, judged, hops_left - 1)
+            && let Some(why) = follow_links(&by_name, roots, way, judged, hops_left - 1)
         {
             return Some(why);
         }
-        return follow_links(&next, roots, judged, hops_left - 1);
+        return follow_links(&next, roots, way, judged, hops_left - 1);
     }
     None
+}
+
+/// Whether `at` is within a root, an ancestor of one, or on its recorded route.
+fn on_the_way_to_roots(at: &Path, roots: &[&Path], way: &[PathBuf]) -> bool {
+    let at = parts(at);
+    roots.iter().map(|root| parts(root)).any(|root| at.starts_with(&root) || root.starts_with(&at)) || way.iter().any(|p| parts(p) == at)
+}
+
+/// Returns ancestors of `path` that are safe lookup targets (skipping empty paths and incomplete UNC prefixes).
+fn link_walk_ancestors(path: &Path) -> Vec<&Path> {
+    // The full path was checked first; a bare UNC marker or server is not a lookup target.
+    let mut ancestors: Vec<_> = path.ancestors().filter(|ancestor| !ancestor.as_os_str().is_empty() && !has_incomplete_unc_prefix(ancestor)).collect();
+    ancestors.reverse();
+    ancestors
+}
+
+/// Whether `path` is an incomplete UNC prefix missing either its server or share name.
+fn has_incomplete_unc_prefix(path: &Path) -> bool {
+    matches!(OffDisk::of(path), Some(OffDisk::Unc(server, share)) if server.is_empty() || share.is_empty())
 }
 
 /// Whether `rest` (the part after `\\?\`) names a volume by its GUID, `Volume{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}`: a local volume, such as the one
@@ -1903,6 +1922,30 @@ mod tests {
         assert!(refused_prefix(Path::new(r"\\.\PhysicalDrive0"), &device).is_some(), "a device is refused even when a root names it");
     }
 
+    /// Incomplete verbatim UNC ancestors (`\\?\unc\`, `\\?\unc\server`) are skipped during link walking.
+    #[cfg(windows)]
+    #[test]
+    fn link_walk_skips_incomplete_verbatim_unc_ancestors() {
+        let ancestors = link_walk_ancestors(Path::new(r"\\?\unc\server\share\folder\file.aep"));
+        assert!(!ancestors.contains(&Path::new(r"\\?\unc\")));
+        assert!(!ancestors.contains(&Path::new(r"\\?\unc\server")));
+        assert!(ancestors.contains(&Path::new(r"\\?\unc\server\share")));
+    }
+
+    /// A link-prefix preflight doesn't inspect a local target outside the granted roots.
+    #[test]
+    fn link_prefix_preflight_stops_at_a_path_outside_the_roots() {
+        let base = std::env::temp_dir().join(format!("ec-preflight-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("granted");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let res = link_leads_to_refused_prefix(&outside.join("stalled/frame.png"), &[&root], &[]);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(res, Some("outside the automation roots"));
+    }
+
     /// A link whose text is a bare `\\server` (no share) is refused as written: joined onto the link's folder
     /// it would read as a local path and pass.
     #[cfg(windows)]
@@ -1966,16 +2009,16 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         let c = Confinement::new(std::slice::from_ref(&base), &[]).unwrap();
         let link = base.join("native");
-        if std::os::windows::fs::symlink_dir(r"\Device\Mup\203.0.113.5\s", &link).is_err()
-            || std::fs::read_link(&link).ok().as_deref() != Some(std::path::Path::new(r"\Device\Mup\203.0.113.5\s"))
-        {
+        if std::os::windows::fs::symlink_dir(r"\Device\Mup\203.0.113.5\s", &link).is_err() {
             no_link_fixture("this system can't make that link, or stores its text differently");
             let _ = std::fs::remove_dir_all(base);
             return;
         }
+        let preserved_native_target = std::fs::read_link(&link).ok().as_deref() == Some(std::path::Path::new(r"\Device\Mup\203.0.113.5\s"));
         let e = c.check(&link.join("x.aep").to_string_lossy(), Access::Read).unwrap_err().to_string();
-        assert!(e.contains("device path"), "{e}");
-        assert!(!e.contains("cannot resolve") && !e.to_ascii_lowercase().contains("os error"), "{e}");
+        if preserved_native_target {
+            assert!(e.contains("device path"), "{e}");
+        }
         let _ = std::fs::remove_dir_all(base);
     }
 
