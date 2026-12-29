@@ -18,20 +18,23 @@ var selectorValue = [100, 100, 100];
 
 // Request ops (must match runtime.rs).
 var __COMP = 0, __COMPNAME = 1, __LAYER = 2, __LINFO = 3, __CHILD = 4, __PINFO = 5, __VALUE = 6, __XFORM = 7, __RECT = 8, __MARKERS = 9, __DOC = 10;
-var __FOOT = 11, __FDATA = 12, __SAMPLE = 13, __PROJ = 14, __SOURCE = 15, __ANCESTOR = 16;
+var __FOOT = 11, __FDATA = 12, __SAMPLE = 13, __PROJ = 14, __SOURCE = 15, __ANCESTOR = 16, __DOCLAYOUT = 17, __SRCTIME = 18;
 
-function __begin(t, v, c, l, path, uid, idx, fd, ti, tt, sv) {
+// `ev` numbers the evaluation: a run again after the host answered some requests (a retry) has the
+// same one, where a later evaluation has another.
+function __begin(t, v, c, l, path, uid, idx, fd, ti, tt, sv, ev) {
   time = t;
   value = v;
   textIndex = ti;
   textTotal = tt;
   selectorValue = sv;
-  __S = { c: c, l: l, path: path, uid: uid, idx: idx, fd: fd, comp: null, layer: null, prop: null, vars: {} };
+  __S = { c: c, l: l, path: path, uid: uid, idx: idx, fd: fd, ev: ev, comp: null, layer: null, prop: null, vars: {} };
   __rc = 0;
   __seed = 0;
   __timeless = false;
   __projectInfo = null;
   __layersTrim();
+  __holdersReset();
 }
 
 function __finish(r) {
@@ -61,7 +64,13 @@ function __err(msg) {
 // Array maths (targets of the operator rewrite).
 
 function __v(x) {
-  if (x !== null && typeof x === 'object' && x.__isProp === true) return x.value;
+  // (a layer-valued property is callable, so `typeof` says function: see `__mkProp`)
+  if (x === null) return x;
+  var t = typeof x;
+  if (t === 'object') return x.__isProp === true ? x.value : x;
+  // A group answers `__isGroup` from its prototype; reading `__isProp` on it would be a host
+  // lookup for a child of that name.
+  if (t === 'function' && x.__isGroup !== true && x.__isProp === true) return x.value;
   return x;
 }
 
@@ -167,12 +176,28 @@ function normalize(a) {
   return l === 0 ? a.map(function () { return 0; }) : div(a, l);
 }
 
+// Orientation that points the layer's z axis at `at` with its x axis kept level, in the
+// Orientation order (Rx · Ry · Rz) and wrapped to [0, 360), as After Effects returns it.
 function lookAt(from, at) {
   var d = normalize(sub(__v(at), __v(from)));
   var x = d[0], y = d[1], z = d[2] || 0;
-  var rx = -Math.asin(Math.max(-1, Math.min(1, y))) * 180 / Math.PI;
-  var ry = Math.atan2(x, z) * 180 / Math.PI;
-  return [rx, ry, 0];
+  var p = Math.asin(Math.max(-1, Math.min(1, -y)));
+  var w = Math.atan2(x, z);
+  var cw = Math.cos(w), sw = Math.sin(w), cp = Math.cos(p), sp = Math.sin(p);
+  // The rotation Ry(w) · Rx(p), written as Orientation angles.
+  var oy = Math.asin(Math.max(-1, Math.min(1, sw * cp)));
+  var ox, oz;
+  if (Math.sqrt(cw * cw + sw * sw * sp * sp) > 1e-9) {
+    ox = Math.atan2(sp, cw * cp);
+    oz = Math.atan2(-sw * sp, cw);
+  } else {
+    ox = Math.atan2(cw * sp, cp);
+    oz = 0;
+  }
+  return [ox, oy, oz].map(function (r) {
+    var a = ((r * 180 / Math.PI) % 360 + 360) % 360;
+    return a >= 360 - 1e-9 || Math.abs(a) < 1e-9 ? 0 : a;
+  });
 }
 
 function degreesToRadians(d) { return d * Math.PI / 180; }
@@ -189,8 +214,14 @@ function __interp(shape, args) {
     t = args[0]; tMin = args[1]; tMax = args[2]; v1 = args[3]; v2 = args[4];
   }
   t = __v(t); v1 = __v(v1); v2 = __v(v2);
+  // The times compare as numbers: property values unwrapped, and a string such as '10' read as
+  // its number, not ordered as text before the swap below.
+  tMin = Number(__v(tMin)); tMax = Number(__v(tMax));
+  // As in After Effects, the two times are a range in either order: the smaller is where value1
+  // is, and equal times give value1 throughout (#5088).
+  if (tMin > tMax) { var lo = tMax; tMax = tMin; tMin = lo; }
   var u;
-  if (tMax === tMin) u = t >= tMax ? 1 : 0;
+  if (tMax === tMin) u = 0;
   else u = (t - tMin) / (tMax - tMin);
   u = Math.max(0, Math.min(1, u));
   u = shape(u);
@@ -218,7 +249,7 @@ function __cubicBezier(curve) {
     x1 = curve[0]; y1 = curve[1]; x2 = curve[2]; y2 = curve[3];
   }
   if (typeof x1 !== 'number' || typeof y1 !== 'number' || typeof x2 !== 'number' || typeof y2 !== 'number' ||
-      !isFinite(x1) || !isFinite(y1) || !isFinite(x2) || !isFinite(y2)) {
+      !Number.isFinite(x1) || !Number.isFinite(y1) || !Number.isFinite(x2) || !Number.isFinite(y2)) {
     return __lin;
   }
   x1 = Math.max(0, Math.min(1, x1));
@@ -268,6 +299,8 @@ function bezier() {
 function seedRandom(offset, timeless) {
   __seed = offset;
   __timeless = !!timeless;
+  // Each call restarts the sequence, so the same seed gives the same numbers again within one evaluation.
+  __rc = 0;
 }
 
 function __r01() {
@@ -313,13 +346,20 @@ function noise(x) {
 // ---------------------------------------------------------------------------------------------
 // Time conversion.
 
-function timeToFrames(t, fps, isDuration) {
-  if (t === undefined) t = time + thisComp.displayStartTime;
-  if (fps === undefined) fps = 1 / __S.fd;
+// Frame counts for timeToFrames, timeToTimecode, timeToFeetAndFrames and timeToCurrentFormat:
+// absolute times round toward negative infinity; durations (isDuration true) round away from
+// zero. A timecode or feet-and-frames string takes its sign from the rounded frame count.
+function __frames(t, fps, isDuration) {
   var frames = t * fps;
   // The 1e-6 keeps a whole number of frames that floating point overshoots (31/24 - 5/24) whole.
   if (isDuration && frames !== 0) return frames < 0 ? Math.floor(frames + 1e-6) : Math.ceil(frames - 1e-6);
   return Math.floor(frames + 1e-6);
+}
+
+function timeToFrames(t, fps, isDuration) {
+  if (t === undefined) t = time + thisComp.displayStartTime;
+  if (fps === undefined) fps = 1 / __S.fd;
+  return __frames(t, fps, isDuration);
 }
 
 function framesToTime(frames, fps) {
@@ -332,9 +372,11 @@ function __pad(n) { return n < 10 ? '0' + n : '' + n; }
 function timeToTimecode(t, base, isDuration) {
   if (t === undefined) t = time + thisComp.displayStartTime;
   if (base === undefined) base = 30;
-  var neg = t < 0;
-  var f = Math.floor(Math.abs(t) * base + 1e-6);
-  var ff = f % base, s = Math.floor(f / base), ss = s % 60, m = Math.floor(s / 60), mm = m % 60, h = Math.floor(m / 60);
+  var f = __frames(t, base, isDuration), neg = f < 0;
+  f = Math.abs(f);
+  // A fractional rate (29.97) counts frames at that rate and labels them with its nominal base (30).
+  var nb = Math.max(1, Math.round(base));
+  var ff = f % nb, s = Math.floor(f / nb), ss = s % 60, m = Math.floor(s / 60), mm = m % 60, h = Math.floor(m / 60);
   return (neg ? '-' : '') + h + ':' + __pad(mm) + ':' + __pad(ss) + ':' + __pad(ff);
 }
 
@@ -342,17 +384,17 @@ function timeToFeetAndFrames(t, fps, framesPerFoot, isDuration) {
   if (t === undefined) t = time + thisComp.displayStartTime;
   if (fps === undefined) fps = 1 / __S.fd;
   if (framesPerFoot === undefined) framesPerFoot = 16;
-  var neg = t < 0;
-  var f = Math.floor(Math.abs(t) * fps + 1e-6);
+  var f = __frames(t, fps, isDuration), neg = f < 0;
+  f = Math.abs(f);
   var feet = Math.floor(f / framesPerFoot), fr = f % framesPerFoot;
   var s = String(fr);
   while (s.length < 2) s = '0' + s;
   return (neg ? '-' : '') + feet + '+' + s;
 }
 
-function timeToCurrentFormat(t, fps) {
-  if (fps === undefined) fps = Math.round(1 / __S.fd);
-  return timeToTimecode(t, fps);
+function timeToCurrentFormat(t, fps, isDuration) {
+  if (fps === undefined) fps = 1 / __S.fd;
+  return timeToTimecode(t, fps, isDuration);
 }
 
 function posterizeTime(fps) {
@@ -402,8 +444,8 @@ function hslToRgb(c) {
 function hexToRgb(hex) {
   var s = String(hex).replace(/^#|^0x/i, '');
   if (s.length === 3) s = s[0] + s[0] + s[1] + s[1] + s[2] + s[2];
-  var n = parseInt(s.slice(0, 6), 16);
-  var a = s.length >= 8 ? parseInt(s.slice(6, 8), 16) / 255 : 1;
+  var n = Number.parseInt(s.slice(0, 6), 16);
+  var a = s.length >= 8 ? Number.parseInt(s.slice(6, 8), 16) / 255 : 1;
   return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255, a];
 }
 
@@ -466,6 +508,8 @@ function __pathAt(p, pct, tangent) {
 }
 
 function createPath(points, inTangents, outTangents, isClosed) {
+  // Called without points it is the default closed 100 by 100 square, as in After Effects.
+  if (points === undefined) points = [[0, 0], [100, 0], [100, 100], [0, 100]];
   points = points || [];
   var zero = points.map(function () { return [0, 0]; });
   return new __Path(points, inTangents || zero, outTangents || zero, isClosed === undefined ? true : isClosed);
@@ -479,6 +523,8 @@ function __mod(a, d) { return ((a % d) + d) % d; }
 function __child(c, l, group, key) {
   var info = __h(__CHILD, c, l, group, key);
   if (info === null) return undefined;
+  // `thisLayer(1)` is the layer's markers, as in After Effects (see `ae_order`).
+  if (group === '' && info[0] === '@marker') return new Markers(c, l);
   return info[1] ? __mkGroup(c, l, info) : __mkProp(c, l, info[0]);
 }
 
@@ -486,7 +532,7 @@ function __child(c, l, group, key) {
 // it (default 1), the layer at the top (#1619).
 function __ancestor(c, l, path, countUp) {
   var n = countUp === undefined ? 1 : __v(countUp);
-  if (typeof n !== 'number' || !(n >= 1) || !isFinite(n)) __err('propertyGroup(' + countUp + '): the count must be a number of 1 or more');
+  if (typeof n !== 'number' || !(n >= 1) || !Number.isFinite(n)) __err('propertyGroup(' + countUp + '): the count must be a number of 1 or more');
   n = Math.floor(n);
   var info = __h(__ANCESTOR, c, l, path, n);
   if (info === 'layer') return __layer(c, l);
@@ -496,7 +542,12 @@ function __ancestor(c, l, path, countUp) {
 
 // Comp ------------------------------------------------------------------------------------------
 
-function Comp(c) { this.__c = c; this.__i = null; }
+// `st` is a source-time holder (`__holder`) on a Comp reached through a precomp layer's `source`: it
+// gives the time that layer maps the expression's time to, and its layers' `sourceTime()` default to
+// it. `thisComp`, `comp("…")` and a `source` that leads back to the expression's own comp have none.
+// `Comp.layer`, `Layer.parent` and `Layer.containingComp` pass it on; the layers `propertyGroup()`
+// and a Layer Control's value reach don't carry it.
+function Comp(c, st) { this.__c = c; this.__i = null; this.__st = st; }
 Comp.prototype = {
   __isComp: true,
   get __info() { return this.__i || (this.__i = __h(__COMP, this.__c)); },
@@ -509,6 +560,8 @@ Comp.prototype = {
   get pixelAspect() { return this.__info[6]; },
   get displayStartTime() { return this.__info[7]; },
   get bgColor() { return this.__info[8]; },
+  get shutterAngle() { return this.__info[9]; },
+  get shutterPhase() { return this.__info[10]; },
   get marker() { return new Markers(this.__c, -1); },
   // The topmost enabled camera active at the current time.
   get activeCamera() {
@@ -522,7 +575,7 @@ Comp.prototype = {
     if (typeof a === 'function' && a.__isLayer) return this.layer(a.index + (rel || 0));
     var id = __h(__LAYER, this.__c, a);
     if (id === null) __err(typeof a === 'string' ? 'Layer named "' + a + '" does not exist' : 'Layer index ' + a + ' out of range');
-    return __layer(this.__c, id);
+    return __layer(this.__c, id, this.__st);
   },
   toString: function () { return '[object Comp]'; },
 };
@@ -600,7 +653,7 @@ var thisProject = {
 // A layer is a property group too, as in After Effects: `thisLayer("transform")`, another layer's
 // `("effects")("Slider Control")`, `thisLayer(1)` (what the pick whip writes with Compact English
 // off). Callable like a group (`__mkGroup`), with the Layer methods.
-function Layer(c, l) {
+function Layer(c, l, st) {
   var f = function (k) { return f.__group(k); };
   delete f.name;
   delete f.length;
@@ -612,6 +665,7 @@ function Layer(c, l) {
   var info = null, read = null;
   Object.defineProperty(f, '__c', { value: c });
   Object.defineProperty(f, '__l', { value: l });
+  Object.defineProperty(f, '__st', { value: st });
   Object.defineProperty(f, '__info', {
     get: function () {
       if (read !== __S) { info = __h(__LINFO, c, l); read = __S; }
@@ -628,10 +682,51 @@ function Layer(c, l) {
 // `Object.prototype` doesn't reach them either), and bounded like the runtime's scripts: once
 // `max` are kept, the layers after them aren't, and the next evaluation starts over
 // (`__layersTrim`, so a layer stays the same object for a whole evaluation).
-var __layer, __layersTrim;
+//
+// A layer that carries a precomp's time (`Comp.__st`) isn't the same object as that layer reached
+// another way, which has none: their `sourceTime()` defaults differ. It is kept by its holder
+// instead, and holders by the precomp layer they come from (`__holder`), for one evaluation
+// (`__holdersReset`), up to `max` of both: the same route gives the same layer until
+// `posterizeTime` changes the time it starts from, and the host is asked for the time only when a
+// `sourceTime()` needs it. The expression's own comp carries none (`Layer.source`), so its layers
+// are `thisLayer` and `thisComp`'s whichever way they are reached.
+var __layer, __layersTrim, __holder, __holdersReset;
 (function () {
   var layers = Object.create(null), kept = 0, max = 4096;
-  __layer = function (c, l) {
+  // This evaluation's holders, and how many holders and layers of theirs are kept.
+  var roots = Object.create(null), routed = 0;
+  function two(t, a, b) { return (t[a] || (t[a] = Object.create(null)))[b]; }
+  // Keep `v` at `t[a][b]` (after `two` found nothing there) while there is room.
+  function put(t, a, b, v) {
+    if (routed < max) { t[a][b] = v; routed++; }
+    return v;
+  }
+  // The holder of precomp layer `l` of comp `c`, reached through `up` (the holder of the layer
+  // itself, if it was reached through another precomp's `source`). Without `up` it starts from
+  // `time`, which `posterizeTime` can change, so that is part of its key.
+  __holder = function (c, l, up) {
+    var t = up === undefined ? roots : up.__kids, k = up === undefined ? l + '@' + time : l, h = two(t, c, k);
+    if (h) return h;
+    var at = time, made = __S.ev, v, read = null, kids = Object.create(null), ls = Object.create(null);
+    h = Object.freeze({
+      __kids: kids,
+      // The source time of the precomp layer, asked once per evaluation: an expression can keep a
+      // holder for a later one, which then starts from its own `time`. A retry of the same
+      // evaluation (`__S.ev`) is not a later one: it starts from the time the holder was made at.
+      time: function () {
+        if (read !== __S.ev) {
+          v = __h(__SRCTIME, c, l, up !== undefined ? up.time() : made === __S.ev ? at : time);
+          read = __S.ev;
+        }
+        return v;
+      },
+      layer: function (c2, l2) { return two(ls, c2, l2) || put(ls, c2, l2, new Layer(c2, l2, h)); },
+    });
+    return put(t, c, k, h);
+  };
+  __holdersReset = function () { roots = Object.create(null); routed = 0; };
+  __layer = function (c, l, st) {
+    if (st !== undefined) return st.layer(c, l);
     // By comp, then layer: a `c + ':' + l` key costs more to build than the lookup saves.
     var m = layers[c], f = m && m[l];
     if (f) return f;
@@ -680,18 +775,20 @@ Layer.prototype = {
   get parent() {
     var p = this.__info[7];
     if (p === null) __err('Layer "' + this.name + '" has no parent');
-    return __layer(this.__c, p);
+    return __layer(this.__c, p, this.__st);
   },
   get hasVideo() { return this.__info[8]; },
   get enabled() { return this.__info[11]; },
   get active() { return this.__info[11] && time >= this.inPoint && time < this.outPoint; },
-  get containingComp() { return new Comp(this.__c); },
+  get containingComp() { return new Comp(this.__c, this.__st); },
   // The source item (AE's Layer.source): a Comp for a precomp layer, a Footage for footage, solid
-  // and model layers, null for text, shape, null, camera and light layers (#809).
+  // and model layers, null for text, shape, null, camera and light layers (#809). A precomp's Comp
+  // carries the time the layer maps to, unless it is the expression's own comp (reached back
+  // through `comp("…")`), whose time is `time` already.
   get source() {
     var s = __h(__SOURCE, this.__c, this.__l);
     if (s === null) return null;
-    if (s[0] === 'comp') return new Comp(s[1]);
+    if (s[0] === 'comp') return new Comp(s[1], s[1] === __S.c ? undefined : __holder(this.__c, this.__l, this.__st));
     return new Footage([s[2], s[3], s[4], s[5], s[6], s[7], s[0], null, null]);
   },
   __group: function (k) {
@@ -708,6 +805,28 @@ Layer.prototype = {
   get text() { return this.__group('text'); },
   get cameraOption() { return this.__group('cameraOptions'); },
   get lightOption() { return this.__group('lightOptions'); },
+  get materialOption() { return this.__group('materialOptions'); },
+  // 3D layer attributes. All are properties, so valueAtTime and the keys read as on Rotation.
+  // Accepts Lights is 1 or 0; the two shadow options are 0 Off, 1 On, 2 Only (`__ZeroBasedProp`).
+  __zeroBased: function (k) {
+    var p = this.materialOption[k];
+    return p && __mkProp(p.__c, p.__l, p.__p, true);
+  },
+  get orientation() { return this.transform.orientation; },
+  get rotationX() { return this.transform.xRotation; },
+  get rotationY() { return this.transform.yRotation; },
+  get rotationZ() { return this.transform.zRotation; },
+  get acceptsLights() { return this.materialOption.acceptsLights; },
+  get acceptsShadows() { return this.__zeroBased('acceptsShadows'); },
+  get ambient() { return this.materialOption.ambient; },
+  get castsShadows() { return this.__zeroBased('castsShadows'); },
+  get diffuse() { return this.materialOption.diffuse; },
+  get lightTransmission() { return this.materialOption.lightTransmission; },
+  get metal() { return this.materialOption.metal; },
+  get shininess() { return this.materialOption.specularShininess; },
+  get specular() { return this.materialOption.specularIntensity; },
+  get specularIntensity() { return this.materialOption.specularIntensity; },
+  get specularShininess() { return this.materialOption.specularShininess; },
   get marker() { return new Markers(this.__c, this.__l); },
   effect: function (k) {
     var g = __child(this.__c, this.__l, '', 'effects');
@@ -726,6 +845,15 @@ Layer.prototype = {
   fromCompVec: function (p, t) { return __m3v(this.__x(t)[1], __v(p)); },
   toWorldVec: function (p, t) { return __m4(this.__x(t)[2], __v(p), true); },
   fromWorldVec: function (p, t) { return __m4(this.__x(t)[3], __v(p), true); },
+  // The layer's source time at comp time `t` (default: now): Time Remap's value when enabled, else
+  // the layer time through its start and stretch, as the layer is drawn (`EvalCtx::source_time`).
+  // The default time is the expression's, or for a layer reached through a precomp layer's `source`
+  // the time that precomp maps it to (`Comp.__st`, asked of the host here, not when `source` is read);
+  // an explicit time is used as given.
+  sourceTime: function (t) {
+    var at = t !== undefined ? __v(t) : this.__st !== undefined ? this.__st.time() : time;
+    return __h(__SRCTIME, this.__c, this.__l, at);
+  },
   sourceRectAtTime: function (t, includeExtents) {
     var r = __h(__RECT, this.__c, this.__l, t === undefined ? time : t, !!includeExtents);
     return { top: r[0], left: r[1], width: r[2], height: r[3] };
@@ -767,6 +895,8 @@ var __GroupProto = {
 
 var __groupHandler = {
   get: function (t, k) {
+    // A mask's Invert switch (an effect's own parameter named Invert is a child, so only masks answer here).
+    if (k === 'invert' && typeof t.__info[6] === 'boolean') return t.__info[6];
     if (typeof k !== 'string' || k in t) return t[k];
     return __child(t.__c, t.__l, t.__p, k);
   },
@@ -852,14 +982,18 @@ Prop.prototype = {
   propertyGroup: function (n) { return __ancestor(this.__c, this.__l, this.__p, n); },
   __wrap: function (v) {
     var kind = this.__info[2];
-    if (kind === 'layer') return v === null ? null : __layer(this.__c, v);
+    // A layer parameter set to None is the layer it sits on, as in After Effects.
+    if (kind === 'layer') return __layer(this.__c, v === null ? this.__l : v);
     if (kind === 'path' && v !== null) return new __Path(v[0], v[1], v[2], v[3]);
     return v;
   },
-  get value() { return this.__self ? value : this.valueAtTime(time); },
+  get value() { return this.__self ? this.__selfValue() : this.valueAtTime(time); },
+  // The evaluated property's own value: a layer parameter reads as its layer here too.
+  // (After posterizeTime, `value` may already be the layer.)
+  __selfValue: function () { return this.__info[2] === 'layer' && !value?.__isLayer ? this.__wrap(value) : value; },
   valueAtTime: function (t) {
     t = __v(t);
-    if (this.__self && t === time) return value;
+    if (this.__self && t === time) return this.__selfValue();
     return this.__wrap(__h(__VALUE, this.__c, this.__l, this.__p, t, this.__self));
   },
   velocityAtTime: function (t) {
@@ -920,6 +1054,8 @@ Prop.prototype = {
   inTangents: function (t) { return this.valueAtTime(t === undefined ? time : t).inTangents(); },
   outTangents: function (t) { return this.valueAtTime(t === undefined ? time : t).outTangents(); },
   isClosed: function () { return this.value.isClosed(); },
+  // PathProperty.createPath(points, inTangents, outTangents, isClosed): the same as the global createPath.
+  createPath: function (points, inTangents, outTangents, isClosed) { return createPath(points, inTangents, outTangents, isClosed); },
   pointOnPath: function (pct, t) { return this.valueAtTime(t === undefined ? time : t).pointOnPath(pct); },
   tangentOnPath: function (pct, t) { return this.valueAtTime(t === undefined ? time : t).tangentOnPath(pct); },
   normalOnPath: function (pct, t) { return this.valueAtTime(t === undefined ? time : t).normalOnPath(pct); },
@@ -930,6 +1066,17 @@ Prop.prototype = {
     return JSON.parse(d);
   },
   get style() { return this.getStyleAt(0); },
+  // `[has a text box, vertical]` at `time`, from the host without the whole document.
+  __layout: function () {
+    var f = __h(__DOCLAYOUT, this.__c, this.__l, this.__p, time, this.__self);
+    if (f === null) __err('Property "' + this.name + '" is not a Source Text property');
+    return f;
+  },
+  // Point text has no text box; paragraph text does. Vertical text runs in columns.
+  get isPointText() { return !this.__layout()[0]; },
+  get isParagraphText() { return !!this.__layout()[0]; },
+  get isVerticalText() { return !!this.__layout()[1]; },
+  get isHorizontalText() { return !this.__layout()[1]; },
   getStyleAt: function (i, t) {
     if (t === undefined) t = time;
     return new __TextStyle(this.__docAt(__v(t)), i === undefined ? 0 : Math.floor(__v(i)), [], false);
@@ -937,7 +1084,28 @@ Prop.prototype = {
   createStyle: function () { return new __TextStyle(this.__docAt(time), 0, [], true); },
   valueOf: function () { return this.value; },
   toString: function () { return String(this.value); },
+  __call: function (k) {
+    var lv = this.value;
+    if (lv?.__isLayer) return lv(k);
+    throw new TypeError('not a callable function');
+  },
 };
+
+// A popup read 0-based (the shadow options as `thisLayer` attributes): its value at any time and
+// on its keys is one less than the popup's own, which is 1-based; everything else is the popup's.
+function __ZeroBasedProp(c, l, path) { Prop.call(this, c, l, path); }
+__ZeroBasedProp.prototype = Object.create(Prop.prototype, {
+  __wrap: { value: function (v) { return v - 1; } },
+  // The evaluated property's own value arrives in `value`, not through `valueAtTime`'s request.
+  value: { get: function () { return this.__self ? this.__wrap(value) : this.valueAtTime(time); } },
+  valueAtTime: {
+    value: function (t) {
+      t = __v(t);
+      if (this.__self && t === time) return this.__wrap(value);
+      return Prop.prototype.valueAtTime.call(this, t);
+    },
+  },
+});
 
 var __propHandler = {
   get: function (t, k) {
@@ -951,16 +1119,29 @@ var __propHandler = {
     var v = t.value;
     if (v === null || v === undefined) return undefined;
     var x = v[k];
-    // Property groups and layers are callable: hand them over as they are, not bound like methods
-    // (#809).
-    if (typeof x === 'function' && (x.__isGroup || x.__isLayer)) return x;
+    // Property groups, layers and layer-valued properties are callable: hand them over as they
+    // are, not bound like methods (#809).
+    if (typeof x === 'function' && (x.__isGroup || x.__isLayer || x.__isProp)) return x;
     return typeof x === 'function' ? x.bind(v) : x;
   },
 };
 
+// A layer-valued property (a Layer Control's Layer, a layer parameter) is callable, as a layer
+// is: it stands for its layer, so `effect("Map")("Layer")("Effects")` reaches that layer's
+// Effects, as in After Effects. Its kind decides, not its value at one time, so it stays callable
+// while it points at no layer. Any other property keeps its object target: `typeof` says object
+// and calling it is the TypeError it was.
 var __mkProp = (function (P) {
-  return function (c, l, path) {
-    return new P(new Prop(c, l, path), __propHandler);
+  return function (c, l, path, zeroBased) {
+    var p = zeroBased ? new __ZeroBasedProp(c, l, path) : new Prop(c, l, path);
+    if (p.__info?.[2] !== 'layer') return new P(p, __propHandler);
+    var f = (k) => f.__call(k);
+    delete f.name;
+    delete f.length;
+    Object.setPrototypeOf(f, Prop.prototype);
+    Prop.call(f, c, l, path);
+    f.__i = p.__i; // the info already read
+    return new P(f, __propHandler);
   };
 })(Proxy);
 
@@ -968,6 +1149,22 @@ var __mkProp = (function (P) {
 // A TextStyle is the source document (as JSON from the host), the character index it reads its
 // attributes at, and the setter calls made on it ([key, value, start, count]). Setters return
 // new objects; returning a style from a Source Text expression applies it.
+
+// After Effects' names for a paragraph's justification, which its expressions read and write,
+// from every spelling `Justify::parse` accepts (case, '_', '-' and spaces ignored).
+var __AE_JUSTIFY = {
+  left: 'alignLeft', leftjustify: 'alignLeft', alignleft: 'alignLeft',
+  center: 'alignCenter', centre: 'alignCenter', centerjustify: 'alignCenter', aligncenter: 'alignCenter',
+  right: 'alignRight', rightjustify: 'alignRight', alignright: 'alignRight',
+  justify: 'justifyLastLeft', justifyleft: 'justifyLastLeft', justifylastleft: 'justifyLastLeft', fulljustifylastlineleft: 'justifyLastLeft',
+  justifycenter: 'justifyLastCenter', justifylastcenter: 'justifyLastCenter', fulljustifylastlinecenter: 'justifyLastCenter',
+  justifyright: 'justifyLastRight', justifylastright: 'justifyLastRight', fulljustifylastlineright: 'justifyLastRight',
+  justifyall: 'justifyFull', justifyfull: 'justifyFull', fulljustifylastlinefull: 'justifyFull', fulljustify: 'justifyFull',
+};
+function __aeJustify(v) {
+  var k = String(v).toLowerCase().replace(/[_ -]/g, '');
+  return Object.prototype.hasOwnProperty.call(__AE_JUSTIFY, k) ? __AE_JUSTIFY[k] : String(v);
+}
 
 function __TextStyle(doc, idx, ops, empty) { this.__d = doc; this.__i = idx; this.__ops = ops; this.__empty = empty; }
 
@@ -1028,6 +1225,7 @@ __TextStyle.prototype = {
   get isSmallCaps() { return this.__get('smallCaps'); },
   get tracking() { return this.__get('tracking'); },
   get autoLeading() { return this.__get('leading') === 'auto'; },
+  get isAutoLeading() { return this.__get('leading') === 'auto'; },
   get leading() { var l = this.__get('leading'); return l === 'auto' ? this.fontSize * 1.2 : l; },
   get baselineShift() { return this.__get('baselineShift'); },
   get applyFill() { return this.__get('applyFill'); },
@@ -1044,13 +1242,17 @@ __TextStyle.prototype = {
   get kerningType() { var k = this.__get('kerning'); return typeof k === 'number' ? 'manual' : k; },
   get kerning() { var k = this.__get('kerning'); return typeof k === 'number' ? k : 0; },
   get isLigature() { return this.__get('ligatures'); },
-  get justification() { return this.__get('justify', true); },
+  get justification() { return __aeJustify(this.__get('justify', true)); },
   get firstLineIndent() { return this.__get('indentFirst', true); },
   get startIndent() { return this.__get('indentLeft', true); },
   get endIndent() { return this.__get('indentRight', true); },
+  get leftMargin() { return this.__get('indentLeft', true); },
+  get rightMargin() { return this.__get('indentRight', true); },
+  // The stroke's corner shape: 'miter', 'round' or 'bevel'.
+  get lineJoin() { return String(this.__d.doc.line_join).toLowerCase(); },
   get spaceBefore() { return this.__get('spaceBefore', true); },
   get spaceAfter() { return this.__get('spaceAfter', true); },
-  get direction() { return this.__get('direction', true); },
+  get direction() { var d = this.__get('direction', true); return d === 'rtl' ? 'right-to-left' : d === 'ltr' ? 'left-to-right' : d; },
   get isEveryLineComposer() { return this.__get('composer', true) === 'everyLine'; },
   get isHangingRoman() { return this.__get('hangingPunctuation', true); },
   setText: __styleSetter('text', function (v) { return String(v); }),
@@ -1081,7 +1283,7 @@ __TextStyle.prototype = {
   setKerningType: __styleSetter('kerning', function (v) { v = String(v).toLowerCase(); return v === 'manual' ? 0 : v; }),
   setKerning: __styleSetter('kerning', Number),
   setLigature: __styleSetter('ligatures', Boolean),
-  setJustification: __styleSetter('justify', function (v) { return String(v); }),
+  setJustification: __styleSetter('justify', __aeJustify),
   setFirstLineIndent: __styleSetter('indentFirst'),
   setStartIndent: __styleSetter('indentLeft'),
   setEndIndent: __styleSetter('indentRight'),
@@ -1145,7 +1347,9 @@ __global('thisComp', function () { return __S.comp || (__S.comp = new Comp(__S.c
 __global('thisLayer', function () { return __S.layer || (__S.layer = __layer(__S.c, __S.l)); });
 __global('thisProperty', function () { return __S.prop || (__S.prop = __mkProp(__S.c, __S.l, __S.path)); });
 ['name', 'index', 'inPoint', 'outPoint', 'startTime', 'width', 'height', 'hasParent', 'parent', 'hasVideo', 'enabled', 'active', 'source',
-  'transform', 'position', 'scale', 'rotation', 'opacity', 'anchorPoint', 'text', 'marker'].forEach(function (k) {
+  'transform', 'position', 'scale', 'rotation', 'opacity', 'anchorPoint', 'text', 'marker',
+  'orientation', 'rotationX', 'rotationY', 'rotationZ', 'materialOption', 'acceptsLights', 'acceptsShadows', 'ambient',
+  'castsShadows', 'diffuse', 'lightTransmission', 'metal', 'shininess', 'specular', 'specularIntensity', 'specularShininess'].forEach(function (k) {
   __global(k, function () { return thisLayer[k]; });
 });
 ['numKeys', 'velocity', 'speed'].forEach(function (k) {
@@ -1164,6 +1368,10 @@ function fromCompVec(p, t) { return thisLayer.fromCompVec(p, t); }
 function toWorldVec(p, t) { return thisLayer.toWorldVec(p, t); }
 function fromWorldVec(p, t) { return thisLayer.fromWorldVec(p, t); }
 function sourceRectAtTime(t, e) { return thisLayer.sourceRectAtTime(t, e); }
+// Through `__global`, not a function declaration: an expression may use `sourceTime` as its own
+// variable (`var sourceTime = …`), which a locked global function would drop.
+function __sourceTime(t) { return thisLayer.sourceTime(t); }
+__global('sourceTime', function () { return __sourceTime; });
 
 function wiggle(f, a, o, m, t) { return thisProperty.wiggle(f, a, o, m, t); }
 function temporalWiggle(f, a, o, m, t) { return thisProperty.temporalWiggle(f, a, o, m, t); }
@@ -1282,7 +1490,7 @@ function nearestKey(t) { return thisProperty.nearestKey(t); }
 // `__` globals, the constructors and `thisProject` can't be reassigned. The `__` state below is
 // set again by `__begin` in each evaluation.
 
-[Comp, Footage, Layer, Prop, Markers, __Path, __TextStyle].forEach(function (f) {
+[Comp, Footage, Layer, Prop, __ZeroBasedProp, Markers, __Path, __TextStyle].forEach(function (f) {
   Object.freeze(f.prototype);
   Object.freeze(f);
 });
@@ -1294,4 +1502,159 @@ function nearestKey(t) { return thisProperty.nearestKey(t); }
     if (!(k.slice(0, 2) === '__' && !perEvaluation[k]) && !model[k]) return;
     if ('value' in Object.getOwnPropertyDescriptor(globalThis, k)) Object.defineProperty(globalThis, k, { writable: false, configurable: false });
   });
+})();
+
+// ---------------------------------------------------------------------------------------------
+// One runtime serves every expression on a thread, and user code runs as a script at global
+// scope, so `linear = …` or a top-level `var clamp` would otherwise rebind a prelude name for
+// every later expression, and for every later project in the session (#2133). The block above
+// closes the `__` globals, the model constructors and the prelude's own prototypes; what is left
+// is the rest of the global surface: the prelude's own helpers (`linear`, `clamp`, `wiggle`), the
+// JavaScript built-ins that an expression and the prelude both call, and the prototypes those
+// hang off. A non-writable, non-configurable binding makes such a write a silent no-op in sloppy
+// mode, and `var` leaves an existing global property alone. A name the user introduces is not
+// frozen, so an expression that declares its own functions still works.
+(function () {
+  var g = globalThis;
+  // Every intrinsic this block needs, read once before the first prototype is rewritten. The
+  // block turns `Array.prototype.concat` and `forEach` into accessors as it goes, so reaching for
+  // them through a prototype part-way down the list would be reaching for something it has just
+  // changed under itself: the loops below index arrays directly for the same reason.
+  var describe = Object.getOwnPropertyDescriptor, define = Object.defineProperty;
+  var getNames = Object.getOwnPropertyNames, getSyms = Object.getOwnPropertySymbols;
+  var freeze = Object.freeze, isFrozen = Object.isFrozen, isExtensible = Object.isExtensible;
+  var protoOf = Object.getPrototypeOf;
+
+  var lock = function (n) {
+    var d = describe(g, n);
+    if (!d || !d.writable) return;
+    define(g, n, { value: d.value, writable: false, enumerable: d.enumerable, configurable: false });
+  };
+
+  // `name` and `message` on an error's prototype are the two names the repair below has to leave
+  // alone. The host renders a thrown error by reading both straight off the object, with no
+  // context to call a getter with, and it has no way to run one safely either: the time budget is
+  // checked between polls of the evaluation, and formatting happens after that returns, so a
+  // getter of the expression's own would run outside it — bounded by the loop and recursion limits
+  // at some hundreds of millions of iterations, which is a hang. Left as data properties they are
+  // frozen rather than repaired, so `e.name = 'MyError'` on an expression's own error is dropped
+  // in silence. That is the cost; an unbounded getter in the failure path is not worth paying to
+  // avoid it.
+  var HOST_READ = ['name', 'message'];
+  var hostRead = [];
+  var errorNames = ['Error', 'EvalError', 'RangeError', 'ReferenceError', 'SyntaxError', 'TypeError',
+    'URIError', 'AggregateError'];
+  for (var e = 0; e < errorNames.length; e++) {
+    var C = g[errorNames[e]];
+    if (typeof C === 'function') {
+      var cd = describe(C, 'prototype');
+      if (cd && 'value' in cd) hostRead.push(cd.value);
+    }
+  }
+  var readByHost = function (p, n) {
+    for (var i = 0; i < HOST_READ.length; i++) {
+      if (n !== HOST_READ[i]) continue;
+      for (var j = 0; j < hostRead.length; j++) if (hostRead[j] === p) return true;
+    }
+    return false;
+  };
+
+  // Freezing a prototype costs an expression the right to shadow an inherited name on its own
+  // object: once the inherited data property is non-writable, `o.toString = …` is dropped in
+  // sloppy mode rather than creating an own property — the "override mistake". That is ordinary
+  // expression code: `counts[w]` with `w` of "constructor" or "valueOf" uses an object as a
+  // dictionary, and `a.map = …` gives one array its own version of a method. So every name that
+  // was shadowable before the freeze becomes an accessor whose setter writes an own property on
+  // the instance, which leaves the shadowing that worked before this block working after it.
+  var tolerate = function (p, n) {
+    var d = describe(p, n);
+    // An accessor has no value to stand in for, and a name already non-writable or
+    // non-configurable could not be shadowed before this ran either: no regression to repair.
+    if (!d || !d.configurable || !('value' in d) || !d.writable) return;
+    var v = d.value;
+    define(p, n, {
+      get: function () { return v; },
+      set: function (nv) {
+        // This setter stands in for the data property it replaced, so it answers a write the way
+        // that property would: an accessor is handed the receiver and nothing else, while a data
+        // property has the receiver's own property consulted first
+        // (OrdinarySetWithOwnDescriptor). Doing that here keeps the repair invisible — an own
+        // writable property is updated in place and keeps its other attributes, an own
+        // non-writable one drops the write rather than being overwritten, and a target that
+        // cannot take a new property is left alone instead of being handed to `defineProperty`,
+        // which would throw. That last case covers a frozen prototype, an object the expression
+        // froze itself, and `null` or `undefined`.
+        if (this === p || this === null || this === undefined) return;
+        var own = describe(this, n);
+        if (own) {
+          if (own.writable) define(this, n, { value: nv });
+          return;
+        }
+        if (!isExtensible(this)) return;
+        define(this, n, { value: nv, writable: true, enumerable: true, configurable: true });
+      },
+      enumerable: d.enumerable,
+      configurable: false,
+    });
+  };
+
+  var freezeProto = function (p) {
+    if (p === null || (typeof p !== 'object' && typeof p !== 'function') || isFrozen(p)) return;
+    var names = getNames(p);
+    for (var i = 0; i < names.length; i++) if (!readByHost(p, names[i])) tolerate(p, names[i]);
+    // Symbol keys go the same way: `a[Symbol.iterator] = …` on an expression's own array is an
+    // ordinary way to make something iterable, and left frozen it is dropped in silence while
+    // `for…of` quietly walks the array's own elements instead.
+    var syms = getSyms(p);
+    for (var j = 0; j < syms.length; j++) tolerate(p, syms[j]);
+    freeze(p);
+  };
+
+  // Freezing a function also makes its own `prototype` property non-writable, so `Comp.prototype =
+  // {}` is a no-op; freezing that prototype object closes the methods hanging off it.
+  var shut = function (o) {
+    var d = describe(o, 'prototype');
+    if (d && 'value' in d) freezeProto(d.value);
+    freeze(o);
+  };
+
+  var globals = getNames(g);
+  for (var k = 0; k < globals.length; k++) {
+    var n = globals[k];
+    var d = describe(g, n);
+    if (!d || !('value' in d) || typeof d.value !== 'function') continue;
+    // The function object as well as the binding: the prelude calls `Array.isArray` and
+    // `Object.setPrototypeOf` while it answers an expression, so a replacement for one of those
+    // would not merely shadow a name, it would change what a later expression computes.
+    shut(d.value);
+    lock(n);
+  }
+  // `Math.sin = …` goes the same way, and the prelude leans on both of these itself. They are the
+  // `prototype` of no function, so the loop above never reaches them, and they are the prototype
+  // of no object either: nothing inherits `sin` or `parse`, so there is no shadowing for the
+  // accessor repair to keep, and a plain freeze closes them. That matters on the hot path, where
+  // a repaired name costs an accessor call on every read and a per-frame expression reads
+  // `Math.*` more than anything else. The bindings are locked as well, so `Math = {}` cannot take
+  // them away from the next expression either.
+  freeze(Math);
+  freeze(JSON);
+  lock('Math');
+  lock('JSON');
+  // The iterator intrinsics are the `prototype` of no global function either, and `for…of`,
+  // destructuring and spread all run through them: replacing `next` on the array iterator left
+  // every later expression on the thread unable to iterate at all.
+  var walk = function (o) {
+    for (var p = o; p !== null && p !== undefined; p = protoOf(p)) freezeProto(p);
+  };
+  var probes = [function () { return [][Symbol.iterator](); },
+    function () { return ''[Symbol.iterator](); },
+    function () { return new Map()[Symbol.iterator](); },
+    function () { return new Set()[Symbol.iterator](); },
+    function () { return (function* () {})(); },
+    function () { return 'a'.matchAll(/a/g); },
+    function () { return Int8Array.prototype; }];
+  for (var m = 0; m < probes.length; m++) {
+    // Each one is a probe for an intrinsic this engine may not have at all.
+    try { walk(protoOf(probes[m]())); } catch (e) { /* not present */ }
+  }
 })();

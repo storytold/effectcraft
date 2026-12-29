@@ -1,0 +1,54 @@
+name: Cache prune
+
+# Deletes main's Actions cache entries that a newer entry of the same job replaced (craft-common-actions
+# actions/cache-prune), after every workflow on main that saves a large Rust cache. Without it the
+# replaced entries (gate after a lockfile change, an old AEP corpus) keep the repository over its 10 GB
+# budget, and GitHub evicts the least recently used entry a run still needs: the macOS gate's, which
+# CI (macOS) then rebuilds from scratch. The FreeBSD, Windows ARM64 package and nightly-test entries
+# are not kept at all: drop-caches.yml deletes them in their own runs.
+on:
+  workflow_run:
+    workflows: [CI, CI (macOS), Windows ARM64, Nightly tests]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cache-prune
+  cancel-in-progress: false
+
+jobs:
+  cache-prune:
+    name: cache prune
+    # A fork's pull request from a branch named main also matches `branches`: only this repository's own
+    # main-line runs prune.
+    if: >-
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      (github.event.workflow_run.event == 'push' ||
+       github.event.workflow_run.event == 'schedule' ||
+       github.event.workflow_run.event == 'workflow_dispatch')
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          # Allows only api.github.com:443, for prune.py's cache list and delete calls (no step uses github.com),
+          # and the Ubuntu runner image's own traffic (*.amazontrust.com:80, esm.ubuntu.com:443, motd.ubuntu.com:443).
+          egress-policy: block
+          allowed-endpoints: >
+            *.amazontrust.com:80
+            esm.ubuntu.com:443
+            motd.ubuntu.com:443
+            api.github.com:443
+      # A failed pass warns; the next run's prune deletes what it missed.
+      - name: Prune replaced cache entries
+        uses: storytold/craft-common-actions/actions/cache-prune@main
+        continue-on-error: true
+        with:
+          # The gate's corpus cache (ci.yml cache-key), keyed on corpus.lock's hash.
+          content-keys: gate-caller-aep-corpus

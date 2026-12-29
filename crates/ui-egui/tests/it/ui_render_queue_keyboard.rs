@@ -4,11 +4,13 @@
 //! drop-downs have names and states; a drop-down opens from the keyboard and closes with the focus
 //! back on it; the Templates dialog is named.
 
+use crate::support::click;
+use crate::support::key;
 use effectcraft_engine::Session;
 use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::dock::PanelKind;
 use egui::accesskit::Role;
-use egui::{Event, Key, Modifiers, Pos2, pos2};
+use egui::{Key, Modifiers};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
@@ -19,34 +21,13 @@ fn harness() -> Harness<'static, EffectcraftApp> {
         let comp = s.execute("comp.new", json!({"name": name, "width": 320, "height": 180, "duration": 4})).unwrap()["comp"].as_u64().unwrap();
         s.execute("renderQueue.add", json!({"comp": comp})).unwrap();
     }
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.state_mut().show_panel(PanelKind::RenderQueue);
     h.run_steps(4);
     h
-}
-
-fn key(h: &mut Harness<'_, EffectcraftApp>, key: Key, modifiers: Modifiers) {
-    for pressed in [true, false] {
-        h.input_mut().events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
-        h.step();
-    }
-    h.run_steps(3);
-}
-
-fn center(h: &Harness<'_, EffectcraftApp>, id: &str) -> Pos2 {
-    let e = h.state().auto.find(id).unwrap_or_else(|| panic!("no {id}")).clone();
-    pos2(e.rect[0] + e.rect[2] / 2.0, e.rect[1] + e.rect[3] / 2.0)
-}
-
-fn click(h: &mut Harness<'_, EffectcraftApp>, id: &str) {
-    let p = center(h, id);
-    h.input_mut().events.push(Event::PointerMoved(p));
-    h.step();
-    for pressed in [true, false] {
-        h.input_mut().events.push(Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
-        h.step();
-    }
-    h.run_steps(3);
 }
 
 fn focused(h: &Harness<'_, EffectcraftApp>) -> Option<(Role, String)> {
@@ -204,11 +185,13 @@ fn a_pick_with_the_mouse_leaves_no_keyboard_focus() {
     click(&mut h, "renderQueue.item.1.twirl");
     click(&mut h, "renderQueue.item.1.renderSettings");
     assert!(h.ctx.memory(|m| m.focused()).is_none(), "opening a drop-down with the mouse takes no keyboard focus");
-    let template = h.state().session.project.render_templates.render_settings_list()[0].name.clone();
+    let current = h.state().session.project.render_queue[0].settings.name.clone();
+    let template =
+        h.state().session.project.render_templates.render_settings_list().into_iter().map(|t| t.name).find(|n| *n != current).expect("a second template");
     h.get_by_label_contains(&template).click();
     h.run_steps(4);
     assert!(h.ctx.memory(|m| m.focused()).is_none(), "choosing an entry with the mouse leaves no keyboard focus");
-    // The Effects & Presets options menu the same.
+    assert_eq!(h.state().session.project.render_queue[0].settings.name, template, "the pick applied the template");
 }
 
 /// Enter after a click in the panel belongs to the panel (it opens or applies the row), not to

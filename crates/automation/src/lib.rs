@@ -6,7 +6,9 @@
 //!   hand-rolled on `serde_json`; no async runtime, starts instantly.
 //! * [`Backend`]: where tools run. **Headless** owns an in-process [`Session`] (no window);
 //!   **bridge** forwards to a running desktop app over its JSON-lines control channel
-//!   (`effectcraft --control 9877`, `docs/control-protocol.md`), adding screenshots and UI input.
+//!   (`effectcraft --control 9877`, `docs/control-protocol.md`), adding screenshots and UI input;
+//!   **live** ([`agents`]) looks up the open window before every call, through the ArtCraft
+//!   Launcher's switch, and runs headless without one.
 //! * [`tools`]: the tool catalogue (names, descriptions, JSON schemas) and their implementations,
 //!   shared by the MCP server and `effectcraft-cli`'s one-shot subcommands.
 //!
@@ -15,17 +17,21 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub mod agents;
 mod autosave;
 pub mod backend;
 pub mod base64;
 pub mod bridge;
 pub mod confine;
+pub mod control_token;
 mod long_job;
 pub mod server;
+pub mod sheet;
 pub mod tools;
 
+pub use autosave::base_folder as autosave_folder;
 pub use backend::{Backend, Frame};
-pub use bridge::BridgeClient;
+pub use bridge::{BridgeClient, SignIn};
 pub use effectcraft_engine::Session;
 pub use server::McpServer;
 
@@ -53,12 +59,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub fn encode_png(w: u32, h: u32, rgba: Vec<u8>, max_side: u32) -> Result<Vec<u8>> {
     use image::ImageEncoder;
     use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-    let mut img = image::RgbaImage::from_raw(w, h, rgba).ok_or_else(|| Error::Other("bad image buffer".into()))?;
-    if max_side > 0 && w.max(h) > max_side {
-        let s = max_side as f64 / w.max(h) as f64;
-        let (nw, nh) = (((w as f64 * s).round() as u32).max(1), ((h as f64 * s).round() as u32).max(1));
-        img = image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle);
-    }
+    let img = fit(image::RgbaImage::from_raw(w, h, rgba).ok_or_else(|| Error::Other("bad image buffer".into()))?, max_side);
     let (w, h) = img.dimensions();
     let mut out = Vec::new();
     let enc = PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Adaptive);
@@ -71,6 +72,17 @@ pub fn encode_png(w: u32, h: u32, rgba: Vec<u8>, max_side: u32) -> Result<Vec<u8
     };
     r.map_err(|e| Error::Other(format!("png: {e}")))?;
     Ok(out)
+}
+
+/// `img` downscaled so the longest side is at most `max_side` (0 = keep).
+pub(crate) fn fit(img: image::RgbaImage, max_side: u32) -> image::RgbaImage {
+    let (w, h) = img.dimensions();
+    if max_side == 0 || w.max(h) <= max_side {
+        return img;
+    }
+    let s = max_side as f64 / w.max(h) as f64;
+    let (nw, nh) = (((w as f64 * s).round() as u32).max(1), ((h as f64 * s).round() as u32).max(1));
+    image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle)
 }
 
 /// Decode any PNG and re-encode it compressed and capped to `max_side`. Returns (png, w, h).
@@ -91,5 +103,7 @@ pub fn png_size(png: &[u8]) -> Option<(u32, u32)> {
     Some((be(16), be(20)))
 }
 
+#[cfg(test)]
+mod agents_tests;
 #[cfg(test)]
 mod tests;

@@ -52,9 +52,15 @@ fn export_and_import_lottie_commands() {
 }
 
 #[test]
-fn lottie_menu_entries_exist() {
-    let entries = crate::menus::entries();
-    let find = |cmd: &str| entries.iter().find(|(_, e)| e.command == cmd).map(|(p, e)| (p.join(" > "), e.label.clone()));
-    assert_eq!(find("file.exportLottie"), Some(("File > Export".into(), "Lottie JSON...".into())));
-    assert_eq!(find("file.importLottie"), Some(("File > Import".into(), "Lottie...".into())));
+fn migration_tiny_lottie_rate_keeps_comp_and_layer_finite() {
+    let mut s = Session::default();
+    let path = tmp("tiny-rate.json");
+    let doc = json!({"v":"5.7.4","w":64,"h":64,"fr":0.0001,"ip":0,"op":1,
+        "layers":[{"ty":1,"ind":1,"sw":64,"sh":64,"sc":"#ffffff","ip":0,"op":1,"ks":{}}]});
+    std::fs::write(&path, doc.to_string()).unwrap();
+    s.execute_checked("file.importLottie", json!({"path":path})).unwrap();
+    let c = s.active_comp().unwrap();
+    assert_eq!(c.frame_rate, effectcraft_time::FrameRate::new(1, 1000));
+    assert_eq!(c.duration, effectcraft_time::Tick::from_seconds_f64(1000.0));
+    assert_eq!(c.layers[0].out_point, c.duration);
 }

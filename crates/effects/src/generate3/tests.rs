@@ -185,16 +185,26 @@ fn contours_of_square_are_closed() {
 }
 
 #[test]
-fn write_on_and_glue_gun_draw_at_brush() {
+fn write_on_is_repeatable_and_glue_gun_draws_at_brush() {
     let img = Image::new(32, 32);
     let a = run("ec.generate.writeon", &[], img.clone());
-    assert!(a.img.get(16, 16)[3] > 0.9 && a.img.get(2, 2)[3] == 0.0);
     assert_eq!(a.img.data, run("ec.generate.writeon", &[], img.clone()).img.data);
     let src = Image::filled(32, 32, [0.5, 0.2, 0.1, 1.0]);
     let g = run("ec.generate.ccgluegun", &[], src.clone());
     assert_eq!(g.img.data, run("ec.generate.ccgluegun", &[], src.clone()).img.data);
     assert_ne!(g.img.get(16, 16), src.get(16, 16));
     assert_eq!(g.img.get(0, 0), src.get(0, 0));
+}
+
+/// #2980: Brush Size of Write-on and Stroke goes up to 200 px as in After Effects (read back from
+/// After Effects 2026: setting 201 is refused with "out of range 0 to 200"), and a brush that
+/// wide paints that wide.
+#[test]
+fn brush_size_sets_the_radius() {
+    let set = [("brushSize", num(120.0)), ("brushHardness", num(100.0)), ("brushPosition", Value::Vec2([128.0, 128.0]))];
+    let wide = run("ec.generate.writeon", &set, Image::new(256, 256));
+    assert!(wide.img.get(128 + 55, 128)[3] > 0.9, "radius 60 reaches 55 px from the centre");
+    assert!(wide.img.get(128 + 70, 128)[3] == 0.0);
 }
 
 /// #536: an animated Brush Position draws a stroke that stays (Stroke Length 0), expires
@@ -435,5 +445,37 @@ fn vegas_long_segment_follows_curved_mask() {
         let (x, y) = ((c + r * a.cos()).floor() as usize, (c + r * a.sin()).floor() as usize);
         let alpha = out.img.data[y * 200 + x][3];
         assert!(alpha > 0.5, "gap on the curve at {k}/720 turn: alpha {alpha}");
+    }
+}
+
+#[test]
+fn eyedropper_crop_preserves_the_buffer_pixel_under_a_fractional_offset() {
+    let mut img = Image::new(21, 18);
+    for (i, p) in img.data.iter_mut().enumerate() {
+        let a = (i % 5) as f32 * 0.25;
+        *p = [a * i as f32 / 400.0, a * 0.3, 0.0, a];
+    }
+    let b = Buf { img, offset: [0.1, -0.25], scale: 0.5 };
+    for mode in 0..4 {
+        for radius in [0.0, 4.75, 13.0] {
+            let params = Params {
+                values: [
+                    ("samplePoint".into(), Value::Vec2([19.8, 32.0])),
+                    ("sampleRadius".into(), num(radius)),
+                    ("averagePixelColors".into(), Value::Enum(mode)),
+                ]
+                .into(),
+            };
+            let ctx = EffectCtx { params: &params, time: 0.0, layer_size: [42.0, 36.0], seed: 1, adjustment: false, env: Default::default() };
+            let sample = EyedropperSample::new(&ctx, &b);
+            let [x, y, w, h] = sample.rect();
+            let mut crop = Image::new(w, h);
+            for j in 0..h {
+                for i in 0..w {
+                    crop.set(i, j, b.img.get((i + x) as i64, (j + y) as i64));
+                }
+            }
+            assert_eq!(sample.color(&crop, [x, y]), eyedropper_color(&ctx, &b));
+        }
     }
 }

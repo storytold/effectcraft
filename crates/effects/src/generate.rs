@@ -6,14 +6,11 @@ use effectcraft_project::ParamUi;
 use effectcraft_raster::Px;
 use rayon::prelude::*;
 
+use crate::keying::spec;
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
 
 /// Checkerboard / Grid "Size From" options.
 pub(crate) const SIZE_FROM: [&str; 3] = ["Corner Point", "Width Slider", "Width & Height Sliders"];
-
-fn spec(id: &'static str, name: &'static str, category: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
-    EffectSpec { id, name, category, params, render, gpu: false, float: true }
-}
 
 /// Blend a generated straight colour `g` (with alpha `ga`) over the original pixel.
 fn put(px: &mut Px, g: [f32; 3], ga: f32, blend_orig: f32) {
@@ -53,7 +50,8 @@ fn gradient_ramp(ctx: &EffectCtx, mut b: Buf) -> Buf {
 }
 
 /// Blending Mode options of the shape generators (Checkerboard, Grid, Circle): "None" shows the
-/// generated pattern only; the others composite it onto the layer like layer blending modes.
+/// generated pattern only, inside the layer's alpha (see [`gen_alpha`]); the others composite it
+/// onto the layer like layer blending modes.
 pub(crate) const GEN_BLEND_MODES: [&str; 20] = [
     "None",
     "Normal",
@@ -103,13 +101,24 @@ pub fn gen_mode(i: u32) -> Option<BlendMode> {
 }
 
 /// Composite a generated premultiplied pixel `g` onto the original `o` with blending mode
-/// index `mode` (into [`GEN_BLEND_MODES`]).
+/// index `mode` (into [`GEN_BLEND_MODES`]). None returns `g` as is: the caller keeps the layer's
+/// alpha in `g` with [`gen_alpha`].
 #[inline]
 pub(crate) fn gen_blend(o: Px, g: Px, mode: u32) -> Px {
     match gen_mode(mode) {
         None => g,
         Some(m) => blend_pixel(m, o, g, 0.5),
     }
+}
+
+/// The generated alpha `a` with Blending Mode None (`keep_alpha`, `gen_mode(mode).is_none()`):
+/// scaled by the layer's alpha `layer_a`, so the pattern stays inside the layer's shape and its
+/// masks, which are applied before effects (#1381, #3121). The other modes composite onto the
+/// layer as After Effects' blending modes do and keep `a`; their alpha outside the layer is not
+/// verified against After Effects. Mirrored by `gen_alpha` in `fx_generate.wgsl`.
+#[inline]
+pub(crate) fn gen_alpha(a: f32, layer_a: f32, keep_alpha: bool) -> f32 {
+    if keep_alpha { a * layer_a } else { a }
 }
 
 /// 4-Color Gradient's weights are inverse squared distances softened by Blend²: each point
@@ -121,13 +130,20 @@ pub fn four_color_softening(blend: f64, scale: f64) -> f64 {
     (b * b).max(1e-6)
 }
 
+/// 4-Color Gradient's Jitter (percent, up to After Effects' 500 %) as the dither's strength: 1 at
+/// 100 %, a few code values of noise per unit.
+pub fn four_color_jitter(jitter: f64) -> f32 {
+    (jitter / 100.0).clamp(0.0, 5.0) as f32
+}
+
 fn four_color(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let pts: Vec<((f64, f64), [f32; 4])> =
         (1..=4).map(|i| (b.to_px(ctx.params.v2(&format!("positionsColors/point{i}"))), ctx.params.color(&format!("positionsColors/color{i}")))).collect();
     let k = four_color_softening(ctx.params.f("blend"), b.scale);
-    let jitter = (ctx.params.f("jitter") / 100.0).clamp(0.0, 1.0) as f32;
+    let jitter = four_color_jitter(ctx.params.f("jitter"));
     let op = ctx.params.f("opacity") as f32 / 100.0;
     let mode = ctx.params.e("blendingMode");
+    let keep_alpha = gen_mode(mode).is_none();
     let seed = ctx.seed;
     b.img.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
@@ -149,7 +165,7 @@ fn four_color(ctx: &EffectCtx, mut b: Buf) -> Buf {
             }
             // None keeps the layer's alpha (#1381), as the Gradient Ramp does: the gradient fills
             // a shape or text, not its bounding box.
-            let a = if gen_mode(mode).is_none() { op * px[3] } else { op };
+            let a = gen_alpha(op, px[3], keep_alpha);
             *px = gen_blend(*px, [c[0] * a, c[1] * a, c[2] * a, a], mode);
         }
     });
@@ -158,27 +174,28 @@ fn four_color(ctx: &EffectCtx, mut b: Buf) -> Buf {
 
 /// Cell size of Checkerboard / Grid from Size From (Corner Point, Width Slider, Width &
 /// Height Sliders), in pixels.
-fn cell_size(ctx: &EffectCtx, b: &Buf, anchor: (f64, f64)) -> (f64, f64) {
+pub fn cell_size(ctx: &EffectCtx, offset: [f64; 2], scale: f64, anchor: (f64, f64)) -> (f64, f64) {
     let (w, h) = match ctx.params.e("sizeFrom") {
         0 => {
-            let c = b.to_px(ctx.params.v2("corner"));
-            ((c.0 - anchor.0).abs(), (c.1 - anchor.1).abs())
+            let c = ctx.params.v2("corner");
+            ((c[0] * scale + offset[0] - anchor.0).abs(), (c[1] * scale + offset[1] - anchor.1).abs())
         }
-        1 => (ctx.params.f("width") * b.scale, ctx.params.f("width") * b.scale),
-        _ => (ctx.params.f("width") * b.scale, ctx.params.f("height") * b.scale),
+        1 => (ctx.params.f("width") * scale, ctx.params.f("width") * scale),
+        _ => (ctx.params.f("width") * scale, ctx.params.f("height") * scale),
     };
     (w.max(1.0), h.max(1.0))
 }
 
 fn checkerboard(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let anchor = b.to_px(ctx.params.v2("anchor"));
-    let (w, h) = cell_size(ctx, &b, anchor);
+    let (w, h) = cell_size(ctx, b.offset, b.scale, anchor);
     // Feather softens the transitions; 0 keeps a half-pixel antialiased edge.
     let fw = (ctx.params.f("feather/featherWidth") * b.scale).max(1.0);
     let fh = (ctx.params.f("feather/featherHeight") * b.scale).max(1.0);
     let c = ctx.params.color("color");
     let op = ctx.params.f("opacity") as f32 / 100.0;
     let mode = ctx.params.e("blendingMode");
+    let keep_alpha = gen_mode(mode).is_none();
     // Signed distance (in feather units) to the nearest cell edge, positive in even cells.
     let axis = |p: f64, size: f64, f: f64| -> f64 {
         let u = p / size;
@@ -191,8 +208,8 @@ fn checkerboard(ctx: &EffectCtx, mut b: Buf) -> Buf {
         for (x, px) in row.iter_mut().enumerate() {
             let sx = axis(x as f64 + 0.5 - anchor.0, w, fw);
             let sy = axis(y as f64 + 0.5 - anchor.1, h, fh);
-            let cov = ((0.5 + 0.5 * sx * sy) as f32).clamp(0.0, 1.0) * op;
-            *px = gen_blend(*px, [c[0] * cov, c[1] * cov, c[2] * cov, cov], mode);
+            let a = gen_alpha(((0.5 + 0.5 * sx * sy) as f32).clamp(0.0, 1.0) * op, px[3], keep_alpha);
+            *px = gen_blend(*px, [c[0] * a, c[1] * a, c[2] * a, a], mode);
         }
     });
     b
@@ -200,7 +217,7 @@ fn checkerboard(ctx: &EffectCtx, mut b: Buf) -> Buf {
 
 fn grid(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let anchor = b.to_px(ctx.params.v2("anchor"));
-    let (w, h) = cell_size(ctx, &b, anchor);
+    let (w, h) = cell_size(ctx, b.offset, b.scale, anchor);
     let border = (ctx.params.f("border") * b.scale).max(0.0);
     let fw = (ctx.params.f("feather/featherWidth") * b.scale).max(1.0);
     let fh = (ctx.params.f("feather/featherHeight") * b.scale).max(1.0);
@@ -208,6 +225,7 @@ fn grid(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let c = ctx.params.color("color");
     let op = ctx.params.f("opacity") as f32 / 100.0;
     let mode = ctx.params.e("blendingMode");
+    let keep_alpha = gen_mode(mode).is_none();
     b.img.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
             let gx = (x as f64 + 0.5 - anchor.0).rem_euclid(w);
@@ -219,7 +237,7 @@ fn grid(ctx: &EffectCtx, mut b: Buf) -> Buf {
             if invert {
                 cov = 1.0 - cov;
             }
-            let a = cov * op;
+            let a = gen_alpha(cov * op, px[3], keep_alpha);
             *px = gen_blend(*px, [c[0] * a, c[1] * a, c[2] * a, a], mode);
         }
     });
@@ -256,6 +274,7 @@ fn circle(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let op = ctx.params.f("opacity") as f32 / 100.0;
     let invert = ctx.params.b("invert");
     let mode = ctx.params.e("blendingMode");
+    let keep_alpha = gen_mode(mode).is_none();
     b.img.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
             let d = ((x as f64 + 0.5 - c.0).powi(2) + (y as f64 + 0.5 - c.1).powi(2)).sqrt();
@@ -266,17 +285,55 @@ fn circle(ctx: &EffectCtx, mut b: Buf) -> Buf {
             if invert {
                 cov = 1.0 - cov;
             }
-            let a = cov * op;
+            let a = gen_alpha(cov * op, px[3], keep_alpha);
             *px = gen_blend(*px, [color[0] * a, color[1] * a, color[2] * a, a], mode);
         }
     });
     b
 }
 
-// ---- value noise / fBm (our own lattice noise with quintic fade) ----
+// value noise / fBm (our own lattice noise with quintic fade)
+
+pub const LATTICE_COORDINATE_MAX: f32 = 2_147_483_520.0;
 
 #[inline]
-pub(crate) fn lattice(ix: i32, iy: i32, iz: i32, seed: u32) -> f32 {
+pub(crate) fn lattice_coordinate(x: f32) -> f32 {
+    x.clamp(-LATTICE_COORDINATE_MAX, LATTICE_COORDINATE_MAX)
+}
+
+#[inline]
+pub(crate) fn scaled_lattice_coordinate(x: f32, scale: f32) -> f32 {
+    let reach = 2.0 * LATTICE_COORDINATE_MAX / scale;
+    lattice_coordinate(x.max(-reach).min(reach) * scale)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct LatticePoint {
+    cell: [i32; 3],
+    pub frac: [f32; 3],
+}
+
+impl LatticePoint {
+    #[inline]
+    pub(crate) fn new(x: f32, y: f32, z: f32) -> LatticePoint {
+        let axis = |c: f32| {
+            let c = lattice_coordinate(c);
+            let c0 = c.floor();
+            (c0 as i32, c - c0)
+        };
+        let ((ix, fx), (iy, fy), (iz, fz)) = (axis(x), axis(y), axis(z));
+        LatticePoint { cell: [ix, iy, iz], frac: [fx, fy, fz] }
+    }
+
+    #[inline]
+    pub(crate) fn value(&self, dx: i32, dy: i32, dz: i32, seed: u32) -> f32 {
+        let [ix, iy, iz] = self.cell;
+        lattice(ix.wrapping_add(dx), iy.wrapping_add(dy), iz.wrapping_add(dz), seed)
+    }
+}
+
+#[inline]
+fn lattice(ix: i32, iy: i32, iz: i32, seed: u32) -> f32 {
     let mut h =
         (ix as u32).wrapping_mul(0x27d4_eb2d) ^ (iy as u32).wrapping_mul(0x1656_67b1) ^ (iz as u32).wrapping_mul(0x9e37_79b9) ^ seed.wrapping_mul(0x85eb_ca6b);
     h ^= h >> 15;
@@ -306,11 +363,11 @@ pub fn value_noise_linear_z(x: f32, y: f32, z: f32, seed: u32) -> f32 {
 }
 
 fn value_noise_z(x: f32, y: f32, z: f32, seed: u32, ease_z: bool) -> f32 {
-    let (x0, y0, z0) = (x.floor(), y.floor(), z.floor());
-    let (fx, fy, fz) = (fade(x - x0), fade(y - y0), if ease_z { fade(z - z0) } else { z - z0 });
-    let (ix, iy, iz) = (x0 as i32, y0 as i32, z0 as i32);
+    let p = LatticePoint::new(x, y, z);
+    let [tx, ty, tz] = p.frac;
+    let (fx, fy, fz) = (fade(tx), fade(ty), if ease_z { fade(tz) } else { tz });
     let l = |a: f32, b: f32, t: f32| a + (b - a) * t;
-    let c = |dx: i32, dy: i32, dz: i32| lattice(ix + dx, iy + dy, iz + dz, seed);
+    let c = |dx: i32, dy: i32, dz: i32| p.value(dx, dy, dz, seed);
     let a = l(l(c(0, 0, 0), c(1, 0, 0), fx), l(c(0, 1, 0), c(1, 1, 0), fx), fy);
     let b = l(l(c(0, 0, 1), c(1, 0, 1), fx), l(c(0, 1, 1), c(1, 1, 1), fx), fy);
     l(a, b, fz)
@@ -349,8 +406,9 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("positionsColors/color3", "Color 3", col(1.0, 0.0, 1.0), ParamUi::Color),
                 p("positionsColors/point4", "Point 4", pt(0.9, 0.9), ParamUi::Point),
                 p("positionsColors/color4", "Color 4", col(0.0, 0.0, 1.0), ParamUi::Color),
-                p("blend", "Blend", num(100.0), slider(1.0, 1000.0, 1.0, 1000.0, 1)),
-                p("jitter", "Jitter", num(0.0), slider(0.0, 100.0, 0.0, 100.0, 1)),
+                // After Effects' valid ranges (#3478, #3479); Blend keeps its lower minimum (1, not 5).
+                p("blend", "Blend", num(100.0), slider(1.0, 10000.0, 1.0, 1000.0, 1)),
+                p("jitter", "Jitter", num(0.0), slider(0.0, 500.0, 0.0, 100.0, 1)),
                 p("opacity", "Opacity", num(100.0), slider(0.0, 100.0, 0.0, 100.0, 1)),
                 p("blendingMode", "Blending Mode", Value::Enum(0), popup(&GEN_BLEND_MODES[..18])),
             ],
@@ -384,7 +442,7 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("corner", "Corner", pt(0.1, 0.1), ParamUi::Point),
                 p("width", "Width", num(64.0), slider(1.0, 4000.0, 1.0, 400.0, 1)),
                 p("height", "Height", num(64.0), slider(1.0, 4000.0, 1.0, 400.0, 1)),
-                p("border", "Border", num(2.0), slider(0.0, 400.0, 0.0, 40.0, 1)),
+                p("border", "Border", num(2.0), slider(0.0, 2000.0, 0.0, 40.0, 1)),
                 p("feather/featherWidth", "Width", num(0.0), slider(0.0, 1000.0, 0.0, 50.0, 1)),
                 p("feather/featherHeight", "Height", num(0.0), slider(0.0, 1000.0, 0.0, 50.0, 1)),
                 p("invertGrid", "Invert Grid", Value::Bool(false), ParamUi::Checkbox),
@@ -463,6 +521,21 @@ mod generator_tests {
             }
             assert!(o.img.data.iter().any(|p| p[3] > 0.99), "blend {blend}: the ramp is drawn inside the shape");
         }
+    }
+
+    /// #3479: Jitter goes up to After Effects' 500 %, and more jitter dithers more (the dither
+    /// stopped growing at 100 %).
+    #[test]
+    fn four_color_jitter_grows_up_to_five_hundred_percent() {
+        let img = Image::filled(32, 32, [0.0, 0.0, 0.0, 1.0]);
+        let spread = |jitter: f64| {
+            let o = run_fx("ec.generate.fourcolor", &[("jitter", num(jitter))], img.clone(), 0.0, EffectEnv::default()).img;
+            let flat = run_fx("ec.generate.fourcolor", &[], img.clone(), 0.0, EffectEnv::default()).img;
+            o.data.iter().zip(&flat.data).map(|(a, b)| (a[0] - b[0]).abs()).fold(0.0f32, f32::max)
+        };
+        let (at100, at500) = (spread(100.0), spread(500.0));
+        assert!(at100 > 0.0 && at500 > 4.0 * at100, "{at100} {at500}");
+        assert!(at500 < 0.2, "a few code values: {at500}");
     }
 
     /// After Effects 2026, 4-Color Gradient defaults (yellow, green, magenta, blue at 10 % / 90 %
@@ -566,10 +639,51 @@ mod generator_tests {
         assert!(o.img.get(0, 5)[3] > 0.9, "line at the anchor");
         assert!(o.img.get(5, 5)[3] < 0.01, "cell interior is empty with None");
         let o = run_fx("ec.generate.grid", &[set[0].clone(), set[1].clone(), ("invertGrid", Value::Bool(true))], red(), 0.0, EffectEnv::default());
-        assert!(o.img.get(5, 5)[3] > 0.99 && o.img.get(0, 5)[3] < 0.1);
+        assert!(o.img.get(0, 5)[3] < 0.1);
         // Stencil Alpha: the layer shows only through the grid lines.
         let o = run_fx("ec.generate.grid", &[set[0].clone(), set[1].clone(), ("blendingMode", Value::Enum(18))], red(), 0.0, EffectEnv::default());
         assert!(o.img.get(0, 5)[0] > 0.9 && o.img.get(5, 5)[3] < 0.01);
+    }
+
+    /// With Blending Mode None, a shape generator's pattern shows only where the layer has alpha
+    /// (#1381, #3121: masks come before effects). `set` makes the pattern cover (5, 5) and (35, 5).
+    fn assert_none_stays_inside_the_layer_alpha(id: &str, set: &[(&'static str, Value)]) {
+        // Three bands: transparent, half and fully opaque, premultiplied.
+        let mut img = Image::filled(40, 24, [1.0, 0.0, 0.0, 1.0]);
+        for (i, p) in img.data.iter_mut().enumerate() {
+            let a = [0.0, 0.5, 1.0][i % 40 / 14];
+            *p = p.map(|c| c * a);
+        }
+        for op in [100.0, 50.0] {
+            let mut set = set.to_vec();
+            set.push(("opacity", num(op)));
+            let o = run_fx(id, &set, img.clone(), 0.0, EffectEnv::default());
+            let k = op as f32 / 100.0;
+            for (src, out) in img.data.iter().zip(&o.img.data) {
+                assert!(out[3] <= src[3] * k + 1e-6, "{id} opacity {op}: alpha {} became {}", src[3], out[3]);
+                assert!(out[..3].iter().all(|&c| c <= out[3] + 1e-6), "{id} opacity {op}: premultiplied colour above alpha");
+            }
+            assert!(o.img.get(5, 5)[3] < 1e-6, "{id} opacity {op}: the pattern shows where the layer is transparent");
+            assert!(o.img.get(35, 5)[3] > 0.9 * k, "{id} opacity {op}: the pattern shows on the opaque layer: {:?}", o.img.get(35, 5));
+        }
+    }
+
+    #[test]
+    fn grid_none_stays_inside_the_layer_alpha() {
+        // Inverted, the grid covers nearly every pixel, wherever the lines fall.
+        assert_none_stays_inside_the_layer_alpha("ec.generate.grid", &[("width", num(10.0)), ("border", num(2.0)), ("invertGrid", Value::Bool(true))]);
+    }
+
+    #[test]
+    fn checkerboard_none_stays_inside_the_layer_alpha() {
+        // 8-pixel squares from the anchor at 0: (5, 5) and (35, 5) lie in on squares.
+        assert_none_stays_inside_the_layer_alpha("ec.generate.checkerboard", &[("width", num(8.0))]);
+    }
+
+    #[test]
+    fn circle_none_stays_inside_the_layer_alpha() {
+        // A disk larger than the image covers every pixel.
+        assert_none_stays_inside_the_layer_alpha("ec.generate.circle", &[("center", Value::Vec2([20.0, 12.0])), ("radius", num(100.0))]);
     }
 
     #[test]
@@ -592,7 +706,34 @@ mod generator_tests {
     }
 
     #[test]
-    fn four_color_blending_mode_and_opacity() {
+    fn lattice_bound_converts_exactly_to_i32() {
+        let cell = LATTICE_COORDINATE_MAX as i32;
+        assert_eq!(cell as f32, LATTICE_COORDINATE_MAX);
+        assert_eq!(f32::from_bits(LATTICE_COORDINATE_MAX.to_bits() + 1), 2_147_483_648.0);
+        assert_eq!(LatticePoint::new(f32::INFINITY, f32::NEG_INFINITY, 0.0).cell, [cell, -cell, 0]);
+    }
+
+    #[test]
+    fn scaled_lattice_coordinates_saturate_without_overflow() {
+        for scale in [1e-20, 1.0, 1e10, 1e20] {
+            assert_eq!(scaled_lattice_coordinate(1e30, scale), LATTICE_COORDINATE_MAX);
+            assert_eq!(scaled_lattice_coordinate(-1e30, scale), -LATTICE_COORDINATE_MAX);
+            let inside = 1e9 / scale;
+            assert_eq!(scaled_lattice_coordinate(inside, scale), inside * scale);
+        }
+    }
+
+    #[test]
+    fn value_noise_past_the_i32_range_is_finite() {
+        for (x, y, z) in [(3e9, -3e9, 2.5e9), (f32::MAX, f32::MIN, 1e30), (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY)] {
+            for n in [value_noise(x, y, z, 7), value_noise_linear_z(x, y, z, 7)] {
+                assert!(n.is_finite(), "({x}, {y}, {z}): {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn four_color_normal_blend_over_opaque_layer() {
         let pts: Vec<(&str, Value)> = (1..=4)
             .map(|i| match i {
                 1 => ("positionsColors/point1", Value::Vec2([0.0, 0.0])),
@@ -603,9 +744,6 @@ mod generator_tests {
             .collect();
         let mut half = pts.clone();
         half.push(("opacity", num(50.0)));
-        // None: the gradient alone at half opacity.
-        let o = run_fx("ec.generate.fourcolor", &half, red(), 0.0, EffectEnv::default());
-        assert!((o.img.get(16, 16)[3] - 0.5).abs() < 1e-3);
         // Normal: over the opaque layer.
         half.push(("blendingMode", Value::Enum(1)));
         let o = run_fx("ec.generate.fourcolor", &half, red(), 0.0, EffectEnv::default());

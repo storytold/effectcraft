@@ -20,6 +20,8 @@ use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
 
 mod common;
 mod engine;
+mod light;
+mod look;
 mod particle_fx;
 mod registry;
 mod sprites;
@@ -28,10 +30,10 @@ mod weather;
 pub(crate) use common::{h, hs, pct, pt, spec};
 pub use engine::particle_state;
 #[cfg(test)]
-use engine::{MERCURY, PS2, PW_EFFECT_CAMERA, Stepped, rate_history, sim_key, simulate_rates};
+use engine::{MERCURY, PS2, PW, PW_EFFECT_CAMERA, Stepped, rate_history, sim_key, simulate_rates};
 #[cfg(test)]
 pub(crate) use engine::{PState, PW_ANIMS, Phys, simulate};
-pub(crate) use engine::{SPS, steps_at};
+pub(crate) use engine::{ProducerPath, SPS, steps_at};
 pub(crate) use particle_fx::particle_world_textured;
 pub use particle_fx::{Blob, mercury_blobs};
 #[cfg(test)]
@@ -43,3 +45,5 @@ pub use weather::{Bubble, bubble_list, bubble_sample_bounds, drizzle_drops};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_props;

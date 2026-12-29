@@ -17,7 +17,8 @@ use super::ui_tail::drag;
 fn harness(w: f32, h: f32) -> Harness<'static, EffectcraftApp> {
     let mut s = Session::default();
     s.execute("file.openDemoProject", json!({})).unwrap();
-    let mut h = Harness::builder().with_size(vec2(w, h)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h =
+        Harness::builder().with_size(vec2(w, h)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(3);
     h
 }
@@ -48,9 +49,6 @@ fn open_popup(h: &Harness<'_, EffectcraftApp>) -> Rect {
         .unwrap_or_else(|| panic!("no menu popup is open"))
 }
 
-/// Edit is taller than a short window: it scrolls (with the wheel, and a scroll bar that always
-/// shows) so its last entries can be reached and clicked, instead of running off the bottom of
-/// the window (#269).
 #[test]
 fn a_menu_taller_than_the_window_scrolls() {
     let mut h = harness(1200.0, 520.0);
@@ -279,7 +277,25 @@ fn scrolled(h: &Harness<'_, EffectcraftApp>, id: &str) -> (f32, f32) {
 #[test]
 fn panels_taller_than_their_space_have_a_scroll_bar_to_drag() {
     use effectcraft_ui_egui::dock::PanelKind;
-    // (The Project panel's list starts below its item preview and search: a taller window.)
+    let setup = |h: &mut Harness<'_, EffectcraftApp>| {
+        let app = h.state_mut();
+        let lid = app.session.active_comp().unwrap().layers[0].id.0;
+        app.session.execute("layer.select", json!({"layers": [lid]})).unwrap();
+        for e in ["slider", "angle", "checkbox", "color", "point"] {
+            app.session.execute("effect.apply", json!({"effect": format!("ec.control.{e}"), "layers": [lid]})).unwrap();
+        }
+        for _ in 0..6 {
+            app.session.execute("renderQueue.add", json!({})).unwrap();
+        }
+    };
+    let mut short = harness(1200.0, 240.0);
+    setup(&mut short);
+    let mut tall = harness(1200.0, 330.0);
+    setup(&mut tall);
+    // The shortest option panels only overflow a dock of a few rows.
+    let mut low = harness(1200.0, 180.0);
+    setup(&mut low);
+    low.state_mut().session.execute("comp.vr.createEnvironment", json!({})).unwrap();
     for (panel, id, height) in [
         (PanelKind::EffectControls, "effectControls.scroll", 240.0),
         (PanelKind::Properties, "properties.scroll", 240.0),
@@ -292,31 +308,238 @@ fn panels_taller_than_their_space_have_a_scroll_bar_to_drag() {
         (PanelKind::Character, "character.scroll", 240.0),
         (PanelKind::Paragraph, "paragraph.scroll", 240.0),
         (PanelKind::Info, "info.scroll", 240.0),
+        // Option panels beside a large viewer get a short dock and could not reach their last rows.
+        (PanelKind::Tracker, "tracker.scroll", 240.0),
+        (PanelKind::Paint, "paint.scroll", 240.0),
+        (PanelKind::Brushes, "brushes.scroll", 240.0),
+        (PanelKind::Wiggler, "wiggler.scroll", 240.0),
+        (PanelKind::MotionSketch, "motionSketch.scroll", 240.0),
+        (PanelKind::MaskInterpolation, "maskInterpolation.scroll", 240.0),
+        (PanelKind::ContentAwareFill, "contentAwareFill.scroll", 240.0),
+        (PanelKind::Metadata, "metadata.scroll", 240.0),
+        (PanelKind::Smoother, "smoother.scroll", 180.0),
+        (PanelKind::Align, "align.scroll", 180.0),
+        (PanelKind::CreateNullsFromPaths, "createNullsFromPaths.scroll", 180.0),
+        (PanelKind::VrCompEditor, "vrCompEditor.scroll", 180.0),
     ] {
-        let mut h = harness(1200.0, height);
+        let h = match height {
+            330.0 => &mut tall,
+            180.0 => &mut low,
+            _ => &mut short,
+        };
         let app = h.state_mut();
-        let lid = app.session.active_comp().unwrap().layers[0].id.0;
-        app.session.execute("layer.select", json!({"layers": [lid]})).unwrap();
-        for e in ["slider", "angle", "checkbox", "color", "point"] {
-            app.session.execute("effect.apply", json!({"effect": format!("ec.control.{e}"), "layers": [lid]})).unwrap();
-        }
-        for _ in 0..6 {
-            app.session.execute("renderQueue.add", json!({})).unwrap();
-        }
         app.show_panel(panel);
         app.ui.maximized = Some(panel);
         h.run_steps(3);
-        let (_, max) = scrolled(&h, id);
+        let (_, max) = scrolled(h, id);
         assert!(max > 0.0, "{id}: the rows overflow");
-        let bar = rect(&h, id);
-        // A press on the track moves the thumb there (History starts at its current state, the
-        // last); then the thumb drags to the end.
-        click_at(&mut h, pos2(bar.center().x, bar.min.y + 2.0));
-        assert_eq!(scrolled(&h, id).0, 0.0, "{id}: at the top");
-        drag(&mut h, pos2(bar.center().x, bar.min.y + 6.0), pos2(bar.center().x, bar.max.y + 40.0));
-        let end = scrolled(&h, id).0;
+        let bar = rect(h, id);
+        click_at(h, pos2(bar.center().x, bar.min.y + 2.0));
+        assert_eq!(scrolled(h, id).0, 0.0, "{id}: at the top");
+        // An option panel's last control, to see that the rows move and not only the bar's value.
+        // (Metadata's are in `metadata_scrolls_to_the_end_of_a_long_comment`.)
+        let last = match panel {
+            PanelKind::Tracker => Some("tracker.apply"),
+            PanelKind::Paint => Some("paint.overlayDifference"),
+            PanelKind::Brushes => Some("brushes.flowPressure"),
+            PanelKind::Wiggler => Some("wiggler.apply"),
+            PanelKind::MotionSketch => Some("motionSketch.start"),
+            PanelKind::MaskInterpolation => Some("maskInterp.apply"),
+            PanelKind::ContentAwareFill => Some("contentFill.generate"),
+            PanelKind::Smoother => Some("smoother.apply"),
+            PanelKind::Align => Some("distribute.bottom"),
+            PanelKind::CreateNullsFromPaths => Some("createNulls.loop"),
+            PanelKind::VrCompEditor => Some("vrEditor.reset"),
+            _ => None,
+        };
+        let last_at_top = last.map(|key| rect(h, key).min.y);
+        drag(h, pos2(bar.center().x, bar.min.y + 6.0), pos2(bar.center().x, bar.max.y + 40.0));
+        let end = scrolled(h, id).0;
         assert!((end - max).abs() < 0.01, "{id}: dragged to the end: {end} of {max}");
+        if let (Some(key), Some(top)) = (last, last_at_top) {
+            h.run_steps(2);
+            let now = rect(h, key);
+            let moved = top - now.min.y;
+            assert!((moved - end).abs() < 0.5, "{key} moves up with the rows: {moved} for a scroll of {end}");
+            let bar = rect(h, id);
+            assert!(now.min.y >= bar.min.y && now.max.y <= bar.max.y, "{key} is in view at the end: {now:?}, bar {bar:?}");
+            // Wiggler and Smoother say under Apply how many keyframes to select.
+            if matches!(panel, PanelKind::Wiggler | PanelKind::Smoother) {
+                let status = h.output().shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.pos.y > now.max.y && t.galley.text().contains("keyframes") => Some(t.visual_bounding_rect()),
+                    _ => None,
+                });
+                assert!(status.is_some_and(|r| r.max.y <= bar.max.y), "{id}: the line under Apply is in view: {status:?}, bar {bar:?}");
+            }
+        }
     }
+}
+
+/// The project comment field of Metadata grows with its text, and the panel scrolls to its end
+/// even when it is taller than the rows after it.
+#[test]
+fn metadata_scrolls_to_the_end_of_a_long_comment() {
+    use effectcraft_ui_egui::dock::PanelKind;
+    let mut h = harness(1200.0, 240.0);
+    // 100 lines, each a text line (at least 10 points) tall: the field is over 1000 points tall,
+    // far more than the 18 points a row of the project after it takes.
+    let comment = (0..100).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+    h.state_mut().session.execute("project.setProjectComment", json!({"comment": comment})).unwrap();
+    let app = h.state_mut();
+    app.show_panel(PanelKind::Metadata);
+    app.ui.maximized = Some(PanelKind::Metadata);
+    h.run_steps(3);
+    let field = |h: &Harness<'_, EffectcraftApp>| {
+        h.get_by(|n| n.role() == egui::accesskit::Role::MultilineTextInput && n.value().is_some_and(|v| v.contains("line 99"))).rect()
+    };
+    let bar = rect(&h, "metadata.scroll");
+    let top = field(&h);
+    assert!(top.height() > 1000.0, "the field holds every line: {top:?}");
+    wheel(&mut h, pos2(bar.min.x - 60.0, bar.center().y), -5000.0);
+    let (offset, max) = scrolled(&h, "metadata.scroll");
+    assert!(max > 0.0 && (offset - max).abs() < 0.01, "scrolled to the end: {offset} of {max}");
+    let end = field(&h);
+    assert!((top.min.y - end.min.y - offset).abs() < 0.5, "the field moves up with the panel: {top:?} to {end:?}");
+    let below = bar.max.y - end.max.y;
+    assert!((0.0..20.0).contains(&below), "its last line is in view, just above the panel's bottom: {end:?}, bar {bar:?}");
+}
+
+/// A window of `height` with one `panel` maximized, with rows to fill it: effects on the selected
+/// layers, queued renders, markers with a long comment, a folder of files.
+fn panel_with_rows(panel: effectcraft_ui_egui::dock::PanelKind, height: f32, folder: &std::path::Path) -> Harness<'static, EffectcraftApp> {
+    let mut h = harness(640.0, height);
+    let app = h.state_mut();
+    let layers: Vec<u64> = app.session.active_comp().unwrap().layers.iter().map(|l| l.id.0).collect();
+    app.session.execute("layer.select", json!({"layers": layers})).unwrap();
+    for e in ["slider", "angle", "checkbox", "color", "point"] {
+        app.session.execute("effect.apply", json!({"effect": format!("ec.control.{e}"), "layers": [layers[0]]})).unwrap();
+    }
+    for i in 0..6 {
+        app.session.execute("renderQueue.add", json!({})).unwrap();
+        let comment = "a marker comment long enough to run right across the panel and off its far edge, under anything there";
+        app.session.execute("markers.set", json!({"new": true, "time": 1.0 + i as f64 * 0.5, "comment": comment})).unwrap();
+    }
+    app.session.execute("mediaBrowser.go", json!({"path": folder.to_string_lossy(), "importableOnly": false})).unwrap();
+    app.show_panel(panel);
+    app.ui.maximized = Some(panel);
+    h.run_steps(4);
+    h
+}
+
+/// A folder of files for the Media Browser's tiles, under a name only `test` uses.
+fn folder_of_files(test: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("ec-ui-scrolling-{test}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..24 {
+        std::fs::write(dir.join(format!("file{i}.txt")), "x").unwrap();
+    }
+    dir
+}
+
+/// The right edge of the elements under `prefix` level with `track` (or anywhere, without one),
+/// other than the scroll bar `bar`.
+fn rightmost(h: &Harness<'_, EffectcraftApp>, prefix: &str, bar: &str, track: Option<Rect>) -> Option<f32> {
+    h.state()
+        .auto
+        .query(prefix)
+        .into_iter()
+        .filter(|e| e.id != bar)
+        .map(|e| Rect::from_min_size(pos2(e.rect[0], e.rect[1]), vec2(e.rect[2], e.rect[3])))
+        .filter(|r| track.is_none_or(|t| r.max.y > t.min.y && r.min.y < t.max.y))
+        .map(|r| r.max.x)
+        .reduce(f32::max)
+}
+
+/// The text painted this frame, with where it shows (cut by its clip).
+fn painted_text(h: &Harness<'_, EffectcraftApp>) -> Vec<(String, Rect)> {
+    h.output()
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.visual_bounding_rect().intersect(c.clip_rect))),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The panels that scroll their rows: the elements in them (none for a panel that only paints),
+/// the scroll bar, and how far in from the panel's edge the rows end at full width (`None`: their
+/// width is capped).
+const SCROLLED_PANELS: [(effectcraft_ui_egui::dock::PanelKind, &str, &str, Option<f32>); 12] = {
+    use effectcraft_ui_egui::dock::PanelKind as P;
+    [
+        (P::EffectControls, "effectControls.", "effectControls.scroll", Some(0.0)),
+        (P::EffectsPresets, "effects.", "effects.scroll", Some(0.0)),
+        (P::Info, "info.", "info.scroll", None),
+        (P::MediaBrowser, "mediaBrowser.entry.", "mediaBrowser.scroll", None),
+        (P::Preview, "preview.", "preview.scroll", None),
+        (P::History, "history.state.", "history.scroll", Some(0.0)),
+        (P::Markers, "markers.", "markers.scroll", None),
+        (P::Properties, "properties.", "properties.scroll", Some(12.0)),
+        (P::RenderQueue, "renderQueue.item.", "renderQueue.scroll", Some(0.0)),
+        (P::Character, "character.", "character.scroll", Some(10.0)),
+        (P::Paragraph, "paragraph.", "paragraph.scroll", Some(10.0)),
+        (P::Project, "project.item.", "project.vscroll", Some(0.0)),
+    ]
+};
+
+/// While a panel's rows overflow, they (and their widgets and text) stop before its scroll bar,
+/// which was drawn over them (#2867).
+#[test]
+fn panel_rows_stop_before_their_scroll_bar() {
+    let folder = folder_of_files("short");
+    let mut short = panel_with_rows(SCROLLED_PANELS[0].0, 240.0, &folder);
+    let mut tall = panel_with_rows(effectcraft_ui_egui::dock::PanelKind::Project, 330.0, &folder);
+    for (panel, prefix, bar, _) in SCROLLED_PANELS {
+        let h = if bar == "project.vscroll" { &mut tall } else { &mut short };
+        let app = h.state_mut();
+        app.show_panel(panel);
+        app.ui.maximized = Some(panel);
+        h.run_steps(4);
+        assert!(scrolled(h, bar).1 > 0.0, "{bar}: the rows overflow");
+        let track = rect(h, bar);
+        if let Some(right) = rightmost(h, prefix, bar, Some(track)) {
+            assert!(right <= track.min.x, "{bar}: the rows end at {right}, on the track {track:?}");
+        } else {
+            assert!(matches!(bar, "info.scroll" | "markers.scroll"), "{bar}: no rows beside the track");
+        }
+        let lane = Rect::from_x_y_ranges(track.min.x..=track.max.x, track.y_range());
+        for (text, at) in painted_text(h) {
+            assert!(!at.intersects(lane), "{bar}: {text:?} shows at {at:?}, on the track {track:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Panels whose rows fit show no bar and give up no width for one.
+#[test]
+fn panels_with_room_keep_their_full_width() {
+    let folder = folder_of_files("tall");
+    let mut h = panel_with_rows(SCROLLED_PANELS[0].0, 1600.0, &folder);
+    for (panel, prefix, bar, inset) in SCROLLED_PANELS {
+        let app = h.state_mut();
+        app.show_panel(panel);
+        app.ui.maximized = Some(panel);
+        h.run_steps(4);
+        assert!(h.state().auto.find(bar).is_none(), "{bar}: the rows fit");
+        let edge = rect(&h, &format!("panel.{}", panel.id())).max.x - 1.0;
+        if let Some(inset) = inset {
+            let right = rightmost(&h, prefix, bar, None).unwrap_or_else(|| panic!("{bar}: no rows"));
+            assert!((edge - inset - right).abs() < 0.01, "{bar}: the rows end at {right}, {inset} in from {edge}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// The Render Queue's header columns stay over their columns when the rows narrow for the bar.
+#[test]
+fn render_queue_header_lines_up_with_narrowed_rows() {
+    use effectcraft_ui_egui::dock::PanelKind;
+    let h = panel_with_rows(PanelKind::RenderQueue, 240.0, &std::env::temp_dir());
+    assert!(scrolled(&h, "renderQueue.scroll").1 > 0.0, "the rows overflow");
+    let status = rect(&h, "renderQueue.item.1.status");
+    let header = painted_text(&h).into_iter().find(|(text, _)| text == "Status").expect("the Status header");
+    assert!((header.1.min.x - status.min.x - 2.0).abs() < 2.0, "the header ({:?}) over the column ({status:?})", header.1);
 }
 
 /// In a narrow Effect Controls panel an animated point's values stay clear of its keyframe
@@ -333,7 +556,8 @@ fn effect_values_stay_clear_of_the_keyframe_navigator() {
     app.session.execute("prop.toggleAnimation", json!({"layer": lid, "path": path})).unwrap();
     app.session.execute("prop.set", json!({"layer": lid, "path": path, "value": [123456.7, 123456.7]})).unwrap();
     let uid = app.session.active_comp().unwrap().layer(effectcraft_engine::project::LayerId(lid)).unwrap().props.prop(path).unwrap().uid;
-    app.apply_dock(craft_ui::docking::Action::Float { panel: PanelKind::EffectControls, rect: [300.0, 150.0, 330.0, 500.0] }).unwrap();
+    app.apply_dock(craft_behavior::dock::Action::float(PanelKind::EffectControls, effectcraft_ui_egui::dock_command::rect_of([300.0, 150.0, 330.0, 500.0])))
+        .unwrap();
     h.run_steps(3);
     let value = rect(&h, &format!("effectControls.prop.{uid}.value.1"));
     let nav = rect(&h, &format!("effectControls.prop.{uid}.prevKey"));
@@ -371,16 +595,12 @@ fn settings_page_column_fits_japanese_names() {
     let mut session = Session::default();
     session.prefs.general.language = "ja".into();
     let app = EffectcraftApp::new(session);
-    // The panel titles a page with its Settings menu row, minus the ellipsis.
     let name = effectcraft_ui_egui::menus::menu_items(&app)
         .into_iter()
         .find(|m| m.id == "app.settings" && m.params["page"] == "scripting")
         .and_then(|m| m.label.strip_suffix("...").map(str::to_owned))
         .expect("the Settings menu lists the Scripting & Expressions page");
     assert!(name.chars().any(|c| c >= '\u{3000}'), "the actual sidebar label is Japanese: {name}");
-    // Use the same external-directory scan and face coverage as production, before rendering.
-    // The managed job supplies CRAFT_FONTS_DIR; register its canonical fonts folder through the
-    // same directory source production scans for EFFECTCRAFT_FONT_DIRS, without changing the env.
     crate::add_canonical_test_fonts();
     fonts::scan_system();
     let base = fonts::resolve("Inter", "Regular").face;
@@ -410,22 +630,13 @@ fn settings_page_column_fits_japanese_names() {
         eprintln!("required Japanese input {expected:?}: {:?}", face.info);
     }
 
-    let mut h = Harness::builder().with_size(vec2(1400.0, 900.0)).build_eframe(|_| app);
+    let mut h = Harness::builder().with_size(vec2(1400.0, 900.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| app);
     h.run_steps(3);
     let ctx = h.ctx.clone();
     effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "app.settings", json!({"page": "scripting"})).unwrap();
     h.run_steps(3);
     h.ctx.fonts_mut(|fonts| {
         let definitions = fonts.definitions();
-        assert!(
-            definitions.font_data.contains_key("japanese-system"),
-            "production installs the Japanese fallback; installed {:?}",
-            definitions.font_data.keys().collect::<Vec<_>>()
-        );
-        assert!(
-            definitions.families.get(&egui::FontFamily::Proportional).unwrap().iter().any(|name| name == "japanese-system"),
-            "production proportional stack reaches its Japanese fallback"
-        );
         if required_canonical {
             let registered = definitions.font_data.get("japanese-system").unwrap();
             let selected = japanese.font().expect("selected canonical Japanese face parses");

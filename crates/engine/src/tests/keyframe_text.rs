@@ -480,3 +480,71 @@ fn camera_light_and_material_options_are_written_as_after_effects_does() {
         assert!(text.contains(block), "{block}in\n{text}");
     }
 }
+
+/// The unit column of `name`'s block in copied keyframe text.
+fn unit_of<'a>(text: &'a str, name: &str) -> &'a str {
+    let mut lines = text.lines().skip_while(|l| !l.contains(&format!("\t{name} #")));
+    lines.next().unwrap_or_else(|| panic!("no {name} in\n{text}"));
+    lines.next().and_then(|l| l.strip_prefix("\tFrame\t")).and_then(|l| l.strip_suffix('\t')).unwrap_or_else(|| panic!("{name} in\n{text}"))
+}
+
+/// Widening a 0..100 slider to After Effects' range (#3479, #3483, #3484) keeps the unit the
+/// keyframe text writes for it.
+#[test]
+fn widened_effect_ranges_keep_their_keyframe_text_units() {
+    let (mut s, l) = session();
+    s.execute("effect.apply", json!({"layer": l.0, "effect": "ec.generate.fourcolor"})).unwrap();
+    let text = copy_props(&mut s, l, &["effects/#1/blend", "effects/#1/jitter"]);
+    assert_eq!(unit_of(&text, "Blend"), "percent");
+    assert_eq!(unit_of(&text, "Jitter"), "percent");
+    for fx in ["ec.noise.noisehls", "ec.noise.noisehlsauto"] {
+        let (mut s, l) = session();
+        s.execute("effect.apply", json!({"layer": l.0, "effect": fx})).unwrap();
+        let text = copy_props(&mut s, l, &["effects/#1/hue", "effects/#1/lightness", "effects/#1/saturation", "effects/#1/grainSize"]);
+        for (name, unit) in [("Hue", "percent"), ("Lightness", "percent"), ("Saturation", "percent"), ("Grain Size", "")] {
+            assert_eq!(unit_of(&text, name), unit, "{fx} {name}");
+        }
+    }
+}
+
+#[test]
+fn paste_before_existing_keys_preserves_metadata_and_converted_selection_order() {
+    use effectcraft_keyframe::{Keyframe, Value};
+
+    let (mut s, layer) = session();
+    let path = "transform/opacity";
+    let prop = uid(&s, layer, path);
+    let original = Keyframe::new(frame(&s, 50), Value::Scalar(75.));
+    let keys: Vec<_> = (0..32)
+        .map(|i| {
+            let mut k = Keyframe::new(Tick(i), Value::Scalar(i as f64)).eased();
+            k.in_ease[0].speed = 2.;
+            k.label = 3;
+            k
+        })
+        .collect();
+    s.state.key_clipboard = vec![crate::KeyClip { layer, path: path.into(), keys: keys.clone(), mirrored: true }];
+    // At 200% distinct clipboard ticks collide. At -100% insertion order reverses.
+    for stretch in [100., 200., -100.] {
+        edit_layer(&mut s, layer, |l| {
+            l.stretch = stretch;
+            let pr = l.props.find_mut(prop).unwrap();
+            pr.keys = vec![original.clone()];
+            pr.hold_only = true;
+        });
+        let l = s.active_comp().unwrap().layer(layer).unwrap();
+        let mut expected = std::collections::BTreeMap::from([(original.time, original.clone())]);
+        let mut selection = Vec::new();
+        for mut k in keys.clone() {
+            k.time = l.layer_time(k.time);
+            k.in_ease[0].speed *= -1.;
+            selection.push(KeyRef { layer, prop, time: k.time });
+            expected.insert(k.time, k.hold());
+        }
+        s.execute("keys.paste", json!({"layer": layer.0, "path": path, "time": 0.})).unwrap();
+        assert_eq!(s.state.selected_keys, selection);
+        assert_eq!(s.active_comp().unwrap().layer(layer).unwrap().props.find(prop).unwrap().keys, expected.into_values().collect::<Vec<_>>());
+        assert!(s.undo());
+        assert_eq!(s.active_comp().unwrap().layer(layer).unwrap().props.find(prop).unwrap().keys, std::slice::from_ref(&original));
+    }
+}
