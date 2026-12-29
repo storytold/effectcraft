@@ -2,7 +2,7 @@
 
 use effectcraft_color::Label;
 use effectcraft_keyframe::Value as KV;
-use effectcraft_project::{Comp, Expression, ItemId, ItemKind, Layer, LayerId, LayerSource, TrackMatte, Uid};
+use effectcraft_project::{Comp, Expression, ItemId, ItemKind, Layer, LayerId, LayerSource, Node, PropGroup, TrackMatte, Uid};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
@@ -292,6 +292,13 @@ fn loose_vertices_selected(s: &Session) -> bool {
     })
 }
 
+fn references_removed(group: &PropGroup, dead: &impl Fn(&KV) -> bool) -> bool {
+    group.children.iter().any(|node| match node {
+        Node::Group(g) => references_removed(g, dead),
+        Node::Prop(p) => dead(&p.value) || p.keys.iter().any(|k| dead(&k.value)),
+    })
+}
+
 /// Compute compensation while all parents still exist. Apply before cloning any split tails.
 fn prepare_removal<'a>(s: &Session, cid: ItemId, comp: &Comp, ids: &'a [LayerId]) -> impl FnOnce(&mut Comp) + use<'a> {
     let orphans: Vec<LayerId> = comp.layers.iter().filter(|l| !ids.contains(&l.id) && l.parent.is_some_and(|p| ids.contains(&p))).map(|l| l.id).collect();
@@ -301,7 +308,11 @@ fn prepare_removal<'a>(s: &Session, cid: ItemId, comp: &Comp, ids: &'a [LayerId]
             return;
         }
         comp.layers.retain(|l| !ids.contains(&l.id));
-        for l in &mut comp.layers {
+        // Check references before mutable access so undo still shares unaffected layers.
+        let dead = |v: &KV| matches!(v, KV::Layer(Some(id)) if ids.contains(&LayerId(*id)));
+        for l in comp.layers.iter_mut_where(|l| {
+            l.parent.is_some_and(|p| ids.contains(&p)) || l.track_matte.is_some_and(|m| ids.contains(&m.layer)) || references_removed(&l.props, &dead)
+        }) {
             if l.parent.is_some_and(|p| ids.contains(&p)) {
                 l.parent = None;
                 if let Some(f) = fixes.iter().find(|f| f.layer == l.id) {
@@ -316,7 +327,6 @@ fn prepare_removal<'a>(s: &Session, cid: ItemId, comp: &Comp, ids: &'a [LayerId]
             // dead id renders as nothing while the UI shows "None", which means "fall back to the
             // comp's Environment Layer" (#2153). Keys carry the same value kind as the property.
             l.props.walk_mut(&mut |p| {
-                let dead = |v: &KV| matches!(v, KV::Layer(Some(id)) if ids.contains(&LayerId(*id)));
                 if dead(&p.value) {
                     p.value = KV::Layer(None);
                 }
@@ -715,16 +725,24 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let cid = super::comp_id(s, p)?;
     let clip = s.state.clipboard.clone();
+    let now = s.time_of(cid);
     let new = s.edit("Paste", None, |proj, st| {
         let mut next = proj.next_id;
         let comp = proj.comp_mut(cid).ok_or(crate::EngineError::NoComp)?;
         // Above the topmost selected layer (the top of the stack without one), in copy order, as
         // After Effects pastes: with layer 2 selected, three pasted layers become 2, 3 and 4.
         let at = comp.layers.iter().position(|l| st.selected_layers.contains(&l.id)).unwrap_or(0);
+        // #5813: layers that would all lie outside this comp move together, the earliest In point
+        // to its current time.
+        let outside = clip.iter().all(|l| l.in_point >= comp.duration || l.out_point <= Tick::ZERO);
+        let d = clip.iter().map(|l| l.in_point).min().filter(|_| outside).map_or(Tick::ZERO, |first| now - first);
         let mut created = vec![];
         let mut map = vec![];
         for (k, mut l) in clip.into_iter().enumerate() {
             let original = l.id;
+            l.start_time += d;
+            l.in_point += d;
+            l.out_point += d;
             reid(&mut l, &mut next);
             l.name = comp.unique_layer_name(&l.name);
             created.push(l.id);

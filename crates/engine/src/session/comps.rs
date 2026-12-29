@@ -1,3 +1,7 @@
+use std::collections::HashMap;
+
+use effectcraft_project::{Layer, LayerSource};
+
 use super::{Comp, CompSelection, Event, ItemId, LayerId, Result, Session, Tick, Value, commands};
 
 /// `t` as a current time of `comp`: a frame within its duration, up to its last
@@ -8,6 +12,34 @@ fn comp_frame_at(comp: &Comp, t: Tick) -> Tick {
 
 fn mask_exists(project: &crate::Project, comp: ItemId, layer: LayerId, mask: crate::Uid) -> bool {
     project.comp(comp).and_then(|c| c.layer(layer)).and_then(|l| l.masks()).is_some_and(|m| m.groups().any(|g| g.uid == mask))
+}
+
+// Keep project and layer order so the first instance of a nested comp supplies its timing.
+fn parent_layers(project: &crate::Project) -> HashMap<ItemId, Vec<(ItemId, &Layer)>> {
+    let mut parents = HashMap::<_, Vec<_>>::new();
+    for (&id, c) in project.comps() {
+        for layer in &c.layers {
+            if let LayerSource::Comp { item } = layer.source {
+                parents.entry(item).or_default().push((id, layer));
+            }
+        }
+    }
+    parents
+}
+
+fn retain_selection(
+    c: &Comp,
+    layers: &mut Vec<LayerId>,
+    props: &mut Vec<(LayerId, crate::Uid)>,
+    keys: &mut Vec<crate::KeyRef>,
+    vertices: &mut Vec<crate::VertexRef>,
+) {
+    let position = crate::doc_state::layer_positions(c, layers.len() + props.len() + keys.len() + vertices.len());
+    let layer = |id| position(id).map(|i| &c.layers[i]);
+    layers.retain(|id| position(*id).is_some());
+    props.retain(|(id, uid)| layer(*id).is_some_and(|l| l.props.find(*uid).is_some() || l.props.find_group(*uid).is_some()));
+    keys.retain(|k| layer(k.layer).is_some_and(|l| l.props.find(k.prop).is_some()));
+    vertices.retain(|v| position(v.layer).is_some());
 }
 
 impl Session {
@@ -87,11 +119,7 @@ impl Session {
         self.state.open_comps.retain(|c| p.comp(*c).is_some());
         self.state.comp_selections.retain(|cid, sel| {
             let Some(c) = p.comp(*cid) else { return false };
-            let ids: Vec<LayerId> = c.layers.iter().map(|l| l.id).collect();
-            sel.layers.retain(|l| ids.contains(l));
-            sel.props.retain(|(lid, uid)| c.layer(*lid).is_some_and(|l| l.props.find(*uid).is_some() || l.props.find_group(*uid).is_some()));
-            sel.keys.retain(|k| c.layer(k.layer).is_some_and(|l| l.props.find(k.prop).is_some()));
-            sel.vertices.retain(|v| ids.contains(&v.layer));
+            retain_selection(c, &mut sel.layers, &mut sel.props, &mut sel.keys, &mut sel.vertices);
             !sel.is_empty()
         });
         if self.state.active_comp.is_some_and(|c| p.comp(c).is_none()) {
@@ -104,11 +132,8 @@ impl Session {
             }
         }
         if let Some(c) = self.state.active_comp.and_then(|cid| p.comp(cid)) {
-            let ids: Vec<LayerId> = c.layers.iter().map(|l| l.id).collect();
-            self.state.selected_layers.retain(|l| ids.contains(l));
-            self.state.selected_props.retain(|(lid, uid)| c.layer(*lid).is_some_and(|l| l.props.find(*uid).is_some() || l.props.find_group(*uid).is_some()));
-            self.state.selected_keys.retain(|k| c.layer(k.layer).is_some_and(|l| l.props.find(k.prop).is_some()));
-            self.state.selected_vertices.retain(|v| ids.contains(&v.layer));
+            let st = &mut self.state;
+            retain_selection(c, &mut st.selected_layers, &mut st.selected_props, &mut st.selected_keys, &mut st.selected_vertices);
         }
         if let Some((l, t)) = self.state.current_track
             && self.active_comp().and_then(|c| c.layer(l)).and_then(|l| l.tracker(t)).is_none()
@@ -196,6 +221,7 @@ impl Session {
         let mut seen = std::collections::BTreeSet::from([comp]);
         let mut todo = vec![(comp, t)];
         let mut found = vec![];
+        let mut parents = None;
         while let Some((cid, ct)) = todo.pop() {
             if cid != comp {
                 found.push((cid, ct));
@@ -203,19 +229,27 @@ impl Session {
             let Some(c) = self.project.comp(cid) else { continue };
             // Down: the comps this one nests.
             for l in &c.layers {
-                if let effectcraft_project::LayerSource::Comp { item } = &l.source
+                if let LayerSource::Comp { item } = &l.source
                     && seen.insert(*item)
                 {
                     todo.push((*item, l.layer_time(ct)));
                 }
             }
-            // Up: the comps nesting this one.
-            for iid in self.project.items.keys() {
-                if let Some(pc) = self.project.comp(*iid)
-                    && let Some(l) = pc.layers.iter().find(|l| matches!(&l.source, effectcraft_project::LayerSource::Comp { item } if *item == cid))
-                    && seen.insert(*iid)
-                {
-                    todo.push((*iid, l.comp_time(ct)));
+            // Up: scan directly for the starting comp and in tiny projects. Only build
+            // the reverse index if we reach another comp in a larger project.
+            if cid == comp || self.project.items.len() <= 8 {
+                for (&id, pc) in self.project.comps() {
+                    if let Some(l) = pc.layers.iter().find(|l| matches!(l.source, LayerSource::Comp { item } if item == cid))
+                        && seen.insert(id)
+                    {
+                        todo.push((id, l.comp_time(ct)));
+                    }
+                }
+            } else if let Some(up) = parents.get_or_insert_with(|| parent_layers(&self.project)).get(&cid) {
+                for &(id, l) in up {
+                    if seen.insert(id) {
+                        todo.push((id, l.comp_time(ct)));
+                    }
                 }
             }
         }

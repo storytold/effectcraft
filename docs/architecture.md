@@ -28,7 +28,7 @@ cpal or muda. Everything in L0 to L4, the egui UI and the web app also build for
 | L2 | `effects` | The effect registry (306 effects) and their CPU implementations |
 | L2 | `svg` | SVG import (W3C SVG 1.1/2 static subset: shapes, paths, transforms, `use`, CSS, gradients) and rasterisation at any scale |
 | L2 | `pdf` | PDF, PDF-compatible Illustrator (`.ai`) and EPS (PostScript subset) vector footage into the `svg` render tree: paths, fills, strokes, shadings, tiling patterns, clipping, text (embedded TrueType / CFF / Type 1 / Type 3 fonts; the bundled `text` fonts for the standard 14), images, blend modes, soft masks, optional-content layers |
-| L2 | `model` | 3D models for Advanced 3D: glTF 2.0 (`.gltf`/`.glb`) and OBJ/MTL import (meshes, PBR metallic-roughness materials and textures, node hierarchy, skins, animations), parametric primitives, extruded/bevelled outline meshes and polygon triangulation |
+| L2 | `model` | 3D models for Advanced 3D: glTF 2.0 (`.gltf`/`.glb`) and OBJ/MTL import (meshes, PBR metallic-roughness materials and textures, node hierarchy, skins, animations), parametric primitives and extruded/bevelled outline meshes (craft-libs' `craft-mesh-ops`) |
 | L2 | `track` | Motion tracking: feature/search region point tracking (pyramid normalized cross-correlation, Lucas–Kanade sub-pixel refinement), confidence, homography/affine/similarity solves |
 | L3 | `render` | Evaluation and compositing: sources, masks, effects, transforms, 3D, motion blur, mattes, blending, layer cache, audio mixdown |
 | L3 | `media` | Footage decoding (FilmCraft's pure-Rust codecs), image sequences, Photoshop and SVG stills, frame cache |
@@ -185,7 +185,8 @@ active camera, with lights, shadows and depth of field (Classic 3D), or rasteris
 the Advanced 3D renderer (below).
 
 **Advanced 3D** (Composition Settings ▸ 3D Renderer ▸ Advanced 3D, `comp.renderer`;
-`crates/render/src/three_d/adv`, `crates/model`). A run of 3D layers becomes one scene of
+`crates/render/src/three_d/adv`, `crates/model`, which builds primitives and extrusions with
+craft-libs' `craft-mesh-ops`). A run of 3D layers becomes one scene of
 world-space triangles: 3D model layers (glTF 2.0 / OBJ footage, mapped from +Y-up model units
 into the layer by Geometry Options ▸ Model Scale; skins and animation clips played along layer
 time), primitive layers (Layer ▸ New ▸ Cube/Sphere/Plane/Torus/Cone/Cylinder, parametric in

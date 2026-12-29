@@ -172,6 +172,17 @@ impl ReadFiles {
         if let Some(g) = other.since {
             self.note_since(g);
         }
+        // Both lists are already sorted, unique and bounded. Repeated buffers often
+        // have exactly the same dependencies, but their provenance above can differ.
+        if other.len() >= 16 {
+            if self.is_empty() {
+                self.files.extend_from_slice(&other.files);
+                return;
+            }
+            if self.files == other.files {
+                return;
+            }
+        }
         for f in &other.files {
             self.add(f.clone());
         }
@@ -400,6 +411,36 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(FileStamp::native(&dir.to_string_lossy()), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repeated_dependencies_still_merge_read_provenance_and_detect_conflicts() {
+        let mut files: ReadFiles = (0..MAX_READ_FILES).map(|i| ReadFile::new(format!("/{i:06}"), FileStamp::Virtual)).collect();
+        let log = ReadLog::starting_at(5);
+        log.note_all(&files);
+        assert_eq!(log.files(), files);
+
+        let mut changed = files.clone();
+        changed.files.last_mut().unwrap().stamp = FileStamp::Missing;
+        let mut conflict = log.files();
+        conflict.extend(&changed);
+        assert!(!conflict.is_complete());
+        assert_eq!(conflict.files(), files.files());
+
+        files.note_since(3);
+        files.mark_partial();
+        files.mark_unkeyed();
+        files.object_matte_mismatch = true;
+        log.note_all(&files);
+        let all = log.into_files();
+        assert_eq!(all.since(), Some(3));
+        assert!(all.is_partial() && !all.is_complete() && all.is_unkeyed() && all.object_matte_mismatch());
+
+        let mut capped = ReadFiles::default();
+        capped.add(file("/extra", 1));
+        capped.extend(&files);
+        assert_eq!(capped.len(), MAX_READ_FILES);
+        assert!(capped.get("/extra").is_some());
     }
 
     #[test]

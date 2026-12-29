@@ -79,7 +79,7 @@ fn push_paint(draws: &mut Vec<Draw>, draw: Draw, above: bool) {
     }
 }
 
-/// Straight RGB colours of an extrusion's surfaces, by [`effectcraft_model::extrude::Surface`]
+/// Straight RGB colours of an extrusion's surfaces, by [`effectcraft_model::extrude::OutlineSurface`]
 /// index (Front, Bevel, Side, Back); `None` keeps the paint's colour.
 pub type SurfaceColors = [Option<[f32; 3]>; 4];
 
@@ -382,6 +382,16 @@ fn collect_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Ve
             }
             "trim" => {
                 let (s, e, o) = (ctx.f(layer, g, "start", 0.0), ctx.f(layer, g, "end", 100.0), ctx.f(layer, g, "offset", 0.0));
+                match ops::trim_range(s, e) {
+                    ops::TrimRange::Full => continue,
+                    ops::TrimRange::Empty => {
+                        for &i in &live {
+                            arena[i] = BezPath::new();
+                        }
+                        continue;
+                    }
+                    ops::TrimRange::Partial(..) => {}
+                }
                 // Trim Multiple Shapes: 0 = Simultaneously (each path by the same fractions),
                 // 1 = Individually (one after another, as one continuous length).
                 if ctx.e(layer, g, "mode") == 1 {

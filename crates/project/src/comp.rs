@@ -279,6 +279,15 @@ impl Comp {
         self.layers.iter().find(|l| l.id == id)
     }
 
+    /// First position of each id, matching `layer` even if a malformed stack repeats an id.
+    pub(crate) fn layer_indices(&self) -> std::collections::HashMap<LayerId, usize> {
+        let mut indices = std::collections::HashMap::with_capacity(self.layers.len());
+        for (i, l) in self.layers.iter().enumerate() {
+            indices.entry(l.id).or_insert(i);
+        }
+        indices
+    }
+
     pub fn layer_mut(&mut self, id: LayerId) -> Option<&mut Layer> {
         self.layers.find_mut(|l| l.id == id)
     }
@@ -461,8 +470,11 @@ impl Comp {
         if !self.same_settings(o, false) || self.any_solo() != o.any_solo() {
             return None;
         }
-        let common = |a: &Comp, b: &Comp| a.layers.iter().map(|l| l.id).filter(|id| b.layer(*id).is_some()).collect::<Vec<_>>();
-        if common(self, o) != common(o, self) {
+        let new = self.layer_indices();
+        let old = o.layer_indices();
+        let new_common = self.layers.iter().map(|l| l.id).filter(|id| old.contains_key(id));
+        let old_common = o.layers.iter().map(|l| l.id).filter(|id| new.contains_key(id));
+        if new_common.ne(old_common) {
             return None;
         }
         // Changed, added or removed layers (each from both sides: its old and its new span), and
@@ -472,8 +484,10 @@ impl Comp {
         let mut respanned = Vec::new();
         let mut keyed = Vec::new();
         let mut cuts = Vec::new();
-        for (l, other) in self.layers.iter().map(|l| (l, o.layer(l.id))).chain(o.layers.iter().map(|l| (l, self.layer(l.id)))) {
-            if other.is_some_and(|b| l.same_pixels_with(b, with_markers, heard(l.id))) {
+        let from_new = self.layers.iter().map(|l| (l, old.get(&l.id).and_then(|&i| o.layers.get(i))));
+        let from_old = o.layers.iter().map(|l| (l, new.get(&l.id).and_then(|&i| self.layers.get(i))));
+        for (l, other) in from_new.chain(from_old) {
+            if other.is_some_and(|b| std::ptr::eq(l, b) || l.same_pixels_with(b, with_markers, heard(l.id))) {
                 continue;
             }
             if l.environment || l.environment_background {
