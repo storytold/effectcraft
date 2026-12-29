@@ -590,7 +590,9 @@ thread_local! {
 
 /// The keyboard on a focused entry of a Picker's list, as on egui's selectable values there and on the menu rows the
 /// list had (`Action::menu_row`): the arrows move the focus one entry, Enter and Space pick it. The toggle face takes
-/// neither (batch 45 keyboard probe, nm-logs/b45-keys.log: on the plate face the focus stayed put and Enter did nothing).
+/// Space itself (Craft activates a focused toggle on a plain Space press, once, in the pass the key goes down, as egui
+/// did), but neither the arrows nor Enter (batch 45 keyboard probe, nm-logs/b45-keys.log: on the plate face the focus
+/// stayed put and Enter did nothing), so this adds those two.
 fn picker_entry_keys(ui: &mut Ui, mut response: Response) -> Response {
     if !ui.memory(|m| m.has_focus(response.id)) {
         return response;
@@ -604,7 +606,7 @@ fn picker_entry_keys(ui: &mut Ui, mut response: Response) -> Response {
             }
         }
     }
-    let keyed = ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
+    let keyed = ui.input(|i| i.key_pressed(egui::Key::Enter));
     if keyed && response.enabled() && !response.clicked() {
         response.flags.insert(egui::response::Flags::FAKE_PRIMARY_CLICKED);
     }
