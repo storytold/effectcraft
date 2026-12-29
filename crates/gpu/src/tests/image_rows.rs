@@ -7,7 +7,7 @@ use effectcraft_project::{BitDepth, Layer, LayerSource, Quality};
 use effectcraft_time::Tick;
 
 use crate::Gpu;
-use crate::tests::{Scene, check, compare_on, gpu, n, opts, set};
+use crate::tests::{Scene, WARNINGS, check, compare_on, gpu, n, opts, set};
 
 /// A device that binds at most `bytes` as a storage buffer.
 fn gpu_binding(bytes: u64) -> Option<Gpu> {
@@ -90,5 +90,37 @@ fn a_layer_whose_kernels_need_a_larger_buffer_is_drawn_by_the_cpu() {
         s.push(l);
         check(name, Some(compare_on(&g, &s, opts(), Tick::ZERO)), 0.0);
         assert!(g.context().check_health().is_ok(), "{name}: {:?}", g.context().check_health());
+    }
+}
+
+/// Such a layer makes a render slow. The log says why, once and not for every frame.
+#[test]
+fn the_log_says_once_that_the_cpu_draws_such_layers() {
+    let adjustment = |s: &mut Scene| {
+        let mut l = s.solid([1.0; 3], 97, 61);
+        l.switches.adjustment = true;
+        l
+    };
+    let advanced_3d = |s: &mut Scene| {
+        s.p.comp_mut(s.cid).unwrap().renderer = effectcraft_project::Renderer::Advanced3D;
+        let mut l = s.footage(60, 40);
+        l.switches.three_d = true;
+        l
+    };
+    let layers: [(&str, &dyn Fn(&mut Scene) -> Layer); 2] = [("adjustment layer", &adjustment), ("Advanced 3D layer", &advanced_3d)];
+    for (name, layer) in layers {
+        let Some(g) = gpu_binding(4096) else { return };
+        if name == "Advanced 3D layer" && !g.context().adv3d_raster {
+            continue; // (the CPU draws Advanced 3D whatever its size)
+        }
+        let mut s = Scene::new(BitDepth::Bpc32);
+        let l = layer(&mut s);
+        s.push(l);
+        WARNINGS.lock().unwrap().clear();
+        for _ in 0..2 {
+            check(name, Some(compare_on(&g, &s, opts(), Tick::ZERO)), 0.0);
+        }
+        let said = WARNINGS.lock().unwrap().clone();
+        assert_eq!(said.len(), 1, "{name}: {said:?}");
     }
 }

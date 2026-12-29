@@ -333,7 +333,12 @@ fn raster_into(e: &mut Enc, s: &Scene) -> Option<(wgpu::Texture, wgpu::Texture)>
     for (out, count) in checked_counts.iter_mut().zip(counts) {
         *out = u64::try_from(count).ok()?;
     }
-    let expected_sizes = packed_bytes(checked_counts, limits.max_uniform_buffer_binding_size, limits.max_storage_buffer_binding_size, limits.max_buffer_size)?;
+    let (storage_limit, buffer_limit) = (limits.max_storage_buffer_binding_size, limits.max_buffer_size);
+    let Some(expected_sizes) = packed_bytes(checked_counts, limits.max_uniform_buffer_binding_size, storage_limit, buffer_limit) else {
+        let needed = packed_bytes(checked_counts, u64::MAX, u64::MAX, u64::MAX)?.into_iter().max()?;
+        g.warn_too_large(needed, storage_limit.min(buffer_limit));
+        return None;
+    };
     let bufs = pack(s);
     if bufs.iter().zip(expected_sizes).any(|(bytes, expected)| bytes.len() as u64 != expected) {
         return None;

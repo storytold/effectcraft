@@ -795,6 +795,7 @@ pub struct GpuContext {
     upload_staging: crate::upload::Staging,
     upload_budget: std::sync::atomic::AtomicUsize,
     upload_full_warned: std::sync::atomic::AtomicBool,
+    too_large_warned: std::sync::atomic::AtomicBool,
     pool: Arc<Mutex<Pool>>,
     /// CPU ↔ GPU traffic (diagnostics: `bench --gpu`).
     pub(crate) transfers: Transfers,
@@ -1141,6 +1142,7 @@ impl GpuContext {
             upload_staging: Default::default(),
             upload_budget: std::sync::atomic::AtomicUsize::new(memcap.upload_budget()),
             upload_full_warned: Default::default(),
+            too_large_warned: Default::default(),
             pool,
             staging: Default::default(),
             transfers: Default::default(),
@@ -1696,6 +1698,7 @@ impl GpuContext {
             upload_staging: Default::default(),
             upload_budget: std::sync::atomic::AtomicUsize::new(self.upload_budget()),
             upload_full_warned: Default::default(),
+            too_large_warned: Default::default(),
             pool: self.pool.clone(),
             staging: Default::default(),
             transfers: Default::default(),
@@ -1738,7 +1741,25 @@ impl GpuContext {
     /// ends GPU rendering for the session (#5375).
     fn binds(&self, size: u64) -> bool {
         let limits = self.device.limits();
-        size <= limits.max_storage_buffer_binding_size.min(limits.max_buffer_size)
+        let limit = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
+        if size > limit {
+            self.warn_too_large(size, limit);
+        }
+        size <= limit
+    }
+
+    /// Say why a render is slow: the CPU draws layers that need a storage buffer of `size` bytes when the
+    /// device can bind `limit`. Once per device, not for every frame.
+    pub(crate) fn warn_too_large(&self, size: u64, limit: u64) {
+        if !self.too_large_warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            log::warn!(
+                target: "effectcraft_gpu",
+                "gpu {}: layers that need a buffer over this device's limit of {} MiB render on the CPU ({} MiB here)",
+                self.name,
+                limit >> 20,
+                size.div_ceil(1 << 20)
+            );
+        }
     }
 
     /// The bytes of a row, and of all rows, that [`Enc::image_rows`] makes of a `w` × `h` image. `None` when

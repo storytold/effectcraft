@@ -256,6 +256,9 @@ pub(crate) fn hold_gpu_lock() {
     });
 }
 
+/// The warnings this crate logged ([`gpu`] installs the logger). A test that reads them holds [`hold_gpu_lock`].
+pub(crate) static WARNINGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 /// The shared test device (the calling test holds [`hold_gpu_lock`]).
 pub(crate) fn gpu() -> Option<&'static Gpu> {
     static G: OnceLock<Result<Gpu, String>> = OnceLock::new();
@@ -272,6 +275,7 @@ pub(crate) fn gpu() -> Option<&'static Gpu> {
             fn log(&self, record: &log::Record<'_>) {
                 if self.enabled(record.metadata()) {
                     eprintln!("{} {}: {}", record.level(), record.target(), record.args());
+                    WARNINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(record.args().to_string());
                 }
             }
 
