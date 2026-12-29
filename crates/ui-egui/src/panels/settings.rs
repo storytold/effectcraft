@@ -486,7 +486,7 @@ fn theme_card(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, fam: Them
             ui.horizontal(|ui| {
                 ui.label(RichText::new(title).font(Tokens::semibold(12.5)).color(t.text));
                 if active {
-                    ui.label(RichText::new(tr("Active")).color(t.accent).small());
+                    ui.label(RichText::new(tr("Active")).color(t.field_accent_text()).small());
                 }
             });
             ui.add_space(4.0);
