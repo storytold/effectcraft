@@ -889,11 +889,11 @@ pub(super) fn group_rows(
                     if row.intersects(rect) {
                         let tw = Rect::from_center_size(pos2(row.min.x + PARAM_NAME_X - 12.0 + TREE_INDENT * level as f32, row.center().y), vec2(12.0, 12.0));
                         let disclosure = widgets::twirl(ui, tw, open, id, &t);
-                        crate::a11y::disclosure(&disclosure, label, open);
                         if disclosure.clicked() {
                             open = !open;
                             ui.data_mut(|d| d.insert_temp(id, open));
                         }
+                        crate::a11y::disclosure(&disclosure, label, open);
                         p.text(pos2(tw.max.x + 6.0, row.center().y), Align2::LEFT_CENTER, label, Tokens::ui(12.0), t.text);
                         app.auto.add(&format!("effectControls.section.{}.{}.twirl", pr.uid, level), tw, label);
                     }
