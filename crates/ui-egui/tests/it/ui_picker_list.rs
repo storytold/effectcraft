@@ -280,3 +280,41 @@ fn a_picker_lists_current_entry_keeps_its_fill_under_the_pointer() {
         assert_ne!(edge_under(&h, spot), edge, "{name}: the current entry shows the press on its edge");
     }
 }
+
+/// v8 (batch 51 draft, batch 52 gate): Space on a focused entry picks it as Enter does and leaves the list open (A: the probe's "space"
+/// step, nm-logs/b51-picker-probe.log, entries 5, shown Point, focus on Point); the first Escape then closes only the list and keeps the
+/// pick, the second closes the dialog (A: "escape-after" and "esc-focused" escape-1/2).
+#[test]
+fn a_picker_lists_space_picks_and_escape_closes_the_list_before_the_dialog() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Picker", "width": 640, "height": 360, "duration": 4})).unwrap();
+    let mut h = Harness::builder()
+        .with_size(vec2(1440.0, 900.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
+    h.run_steps(3);
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "layer.newLight", json!({})).unwrap();
+    h.run_steps(5);
+    let combo = rect(&h, "dialog.light.type");
+    click(&mut h, combo.center());
+    h.run_steps(2);
+    h.get_by_label("Parallel").focus();
+    h.run_steps(3);
+    for _ in 0..2 {
+        crate::support::key(&mut h, Key::ArrowDown, Modifiers::NONE);
+    }
+    assert_eq!(focused(&h).as_deref(), Some("Point"));
+    crate::support::key(&mut h, Key::Space, Modifiers::NONE);
+    let shown: Vec<String> = texts(&h, rect(&h, "dialog.light.type")).into_iter().map(|(t, _)| t).collect();
+    assert_eq!(shown, ["Point"], "Space picked the focused entry");
+    assert!(h.state().auto.find("dialog.light.typeItem.2").is_some(), "the list stays open after Space, as egui's ComboBox list did");
+    assert_eq!(focused(&h).as_deref(), Some("Point"), "the focus stays on the picked entry");
+    crate::support::key(&mut h, Key::Escape, Modifiers::NONE);
+    assert!(h.state().auto.find("dialog.light.typeItem.2").is_none(), "the first Escape closes the list");
+    assert!(h.state().dialog.is_some(), "the first Escape leaves the dialog open");
+    let shown: Vec<String> = texts(&h, rect(&h, "dialog.light.type")).into_iter().map(|(t, _)| t).collect();
+    assert_eq!(shown, ["Point"], "closing the list keeps the pick");
+    crate::support::key(&mut h, Key::Escape, Modifiers::NONE);
+    assert!(h.state().dialog.is_none(), "the second Escape closes the dialog");
+}
