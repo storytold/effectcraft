@@ -2810,6 +2810,34 @@ fn pan_behind_snaps_the_anchor_point() {
     assert!((a[0] - 260.0).abs() < 0.01 && (a[1] - 120.0).abs() < 0.01, "{a:?}");
 }
 
+/// #5828: the selected layer's drawn anchor remains draggable outside its box, even over another layer.
+#[test]
+fn pan_behind_drags_the_visible_anchor_outside_the_layer() {
+    let mut h = harness();
+    let comp = h.state().session.active_comp().unwrap();
+    let box_id = comp.layers[0].id;
+    let plate_id = comp.layers[1].id;
+    let s = &mut h.state_mut().session;
+    s.execute("prop.set", json!({"layer": box_id.0, "path": "transform/anchor", "value": [160, 40, 0]})).unwrap();
+    s.execute("prop.set", json!({"layer": box_id.0, "path": "transform/position", "value": [240, 150, 0]})).unwrap();
+    s.execute("layer.select", json!({"layers": [box_id.0]})).unwrap();
+    s.execute("view.snapping", json!({"value": false})).unwrap();
+    h.state_mut().ui.tool = Tool::PanBehind;
+    h.run_steps(2);
+    let from = rect(&h, &format!("viewer.anchor.{}", box_id.0)).center();
+    let corner = format!("viewer.handle.{}.1", box_id.0);
+    let before_corner = rect(&h, &corner).center();
+    assert!(from.x > before_corner.x, "the crosshair is outside the box");
+    let plate_before = position_and_anchor(&h, plate_id);
+    let to = screen(&h, [270.0, 165.0]);
+    hold_drag(&mut h, from, to, Default::default());
+    let (p, a) = position_and_anchor(&h, box_id);
+    assert!((p[0] - 270.0).abs() < 0.01 && (p[1] - 165.0).abs() < 0.01, "{p:?}");
+    assert!((a[0] - 190.0).abs() < 0.01 && (a[1] - 55.0).abs() < 0.01, "{a:?}");
+    assert_eq!(position_and_anchor(&h, plate_id), plate_before, "the underlying layer is unchanged");
+    assert!(rect(&h, &corner).center().distance(before_corner) < 0.5, "the box stays put");
+}
+
 /// #3229: Pan Behind Shift-dragging the anchor point along x past another layer's corner a few
 /// pixels off the axis lines it up with the corner's x and keeps it on the axis (it used to jump
 /// onto the corner).

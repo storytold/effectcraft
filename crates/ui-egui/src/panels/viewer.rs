@@ -223,6 +223,7 @@ struct Vw<'a> {
     comp: &'a Comp,
     gesture: Option<Gesture>,
     handle_hits: Vec<(LayerId, usize, Pos2, egui::CursorIcon)>,
+    anchor_hits: Vec<(LayerId, Pos2)>,
     axis_hits: Vec<(LayerId, [Pos2; 2], [f64; 3], [f64; 3])>,
     light_handles: Vec<tools::LightHandle>,
     vertex_hits: Vec<VertexHit>,
@@ -286,6 +287,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         comp: &comp,
         gesture: None,
         handle_hits: vec![],
+        anchor_hits: vec![],
         axis_hits: vec![],
         light_handles: vec![],
         vertex_hits: vec![],
@@ -782,6 +784,7 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
                 painter.line_segment([s - vec2(9.0, 0.0), s + vec2(9.0, 0.0)], Stroke::new(1.0, Color32::WHITE));
                 painter.line_segment([s - vec2(0.0, 9.0), s + vec2(0.0, 9.0)], Stroke::new(1.0, Color32::WHITE));
                 app.auto.add(&format!("viewer.anchor.{}", l.id.0), Rect::from_center_size(s, vec2(12.0, 12.0)), "anchor point");
+                v.anchor_hits.extend((!l.switches.locked).then_some((l.id, s)));
                 // 3D axis gizmo (the side panes of a view layout draw the same arrows).
                 if l.is_3d() {
                     for g in axis_arrows(ectx, l, a, &map) {
@@ -1632,24 +1635,29 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                 let last_angle = (seed[1] - pivot[1]).atan2(seed[0] - pivot[0]).to_degrees();
                 Gesture::Rotate { layer: l, pivot, sign, last_angle, turned: 0.0, start_rot: rot, others }
             }),
-            Tool::PanBehind => pick(app, ectx, cpt, false).and_then(|l| {
-                let layer = comp.layer(l)?;
-                let tr = layer.transform()?;
-                let (l2c, _) = l2c(ectx, layer);
-                let l2p = ectx.local_matrix(layer);
-                let l2p = Mat3([[l2p.0[0][0], l2p.0[0][1], 0.0], [l2p.0[1][0], l2p.0[1][1], 0.0], [0.0, 0.0, 1.0]]);
-                Some(Gesture::Anchor {
-                    layer: l,
-                    start_anchor: ectx.v3(layer, tr, "anchor", [0.0; 3]),
-                    start_pos: ectx.v3(layer, tr, "position", [0.0; 3]),
-                    // From where the button went down (the drag starts a few points later).
-                    start: map.to_comp(press),
-                    inv: l2c.inverse().unwrap_or(Mat3::IDENTITY),
-                    l2p,
-                    own: effectcraft_engine::viewer::layer_targets(ectx, layer, false, app.session.state.snap_features),
-                    anchor_only: mods.alt,
+            Tool::PanBehind => {
+                // The visible crosshair can lie outside its layer (or over another layer).
+                // Grab it at the press, before the ordinary layer hit test.
+                let anchor = v.anchor_hits.iter().rev().find(|(_, s)| s.distance(press) <= 9.0).map(|(id, _)| *id);
+                anchor.or_else(|| pick(app, ectx, cpt, false)).and_then(|l| {
+                    let layer = comp.layer(l)?;
+                    let tr = layer.transform()?;
+                    let (l2c, _) = l2c(ectx, layer);
+                    let l2p = ectx.local_matrix(layer);
+                    let l2p = Mat3([[l2p.0[0][0], l2p.0[0][1], 0.0], [l2p.0[1][0], l2p.0[1][1], 0.0], [0.0, 0.0, 1.0]]);
+                    Some(Gesture::Anchor {
+                        layer: l,
+                        start_anchor: ectx.v3(layer, tr, "anchor", [0.0; 3]),
+                        start_pos: ectx.v3(layer, tr, "position", [0.0; 3]),
+                        // From where the button went down (the drag starts a few points later).
+                        start: map.to_comp(press),
+                        inv: l2c.inverse().unwrap_or(Mat3::IDENTITY),
+                        l2p,
+                        own: effectcraft_engine::viewer::layer_targets(ectx, layer, false, app.session.state.snap_features),
+                        anchor_only: mods.alt,
+                    })
                 })
-            }),
+            }
             // From where the button went down: by the time the pointer has moved far enough to
             // count as a drag it has already left the press point, and the shape is drawn there.
             t if t.is_shape() => Some(Gesture::Create { tool: t, start: map.to_comp(press) }),
