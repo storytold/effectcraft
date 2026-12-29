@@ -1544,6 +1544,9 @@ fn follow_links(path: &Path, scope: &LinkScope<'_>, judged: &mut std::collection
         if cfg!(windows) && is_native_name(&target) {
             return Some("device paths are refused");
         }
+        if cfg!(windows) && is_drive_relative(&target) {
+            return Some("drive-relative link targets are refused");
+        }
         // Win32 lookups trim a trailing period or space, the kernel follows a link target as written: the two could name different things.
         if cfg!(windows) && has_trimmed_name(&target) {
             return Some("a link to a name Windows trims");
@@ -1566,7 +1569,7 @@ fn follow_links(path: &Path, scope: &LinkScope<'_>, judged: &mut std::collection
         // Windows takes the `..` of a relative target by name, so `missing\..\remote` is `remote`
         // though `missing` isn't there: judge that spelling as well as the one written.
         let by_name = lexical(&next);
-        if by_name != next
+        if by_name.as_os_str() != next.as_os_str()
             && let Some(why) = follow_links(&by_name, scope, judged, hops_left - 1)
         {
             return Some(why);
@@ -1613,6 +1616,12 @@ fn is_volume_name(rest: &OsStr) -> bool {
 /// namespace or on the link's drive, and may follow it to wherever it names. Joined onto the link's folder it would look local.
 fn is_native_name(path: &Path) -> bool {
     matches!(path.as_os_str().as_encoded_bytes(), [b'\\', rest @ ..] if rest.first() != Some(&b'\\'))
+}
+
+/// Whether `path` has a Windows drive prefix without a root (such as `C:remote`), which Windows resolves against that
+/// drive's current directory rather than the link's folder.
+fn is_drive_relative(path: &Path) -> bool {
+    matches!(path.components().next(), Some(Component::Prefix(_))) && !path.is_absolute()
 }
 
 /// `base` and `rest` as one path, each as it was written: `Path::join` onto a verbatim path (`\\?\C:\work`) drops a `..` of `rest`
@@ -2081,6 +2090,25 @@ mod tests {
         let e = c.check(&link.join("x.aep").to_string_lossy(), Access::Read).unwrap_err().to_string();
         assert!(e.contains("UNC"), "{e}");
         assert!(!e.contains("cannot resolve") && !e.to_ascii_lowercase().contains("os error"), "{e}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A drive-relative link target (`C:remote`) is refused before lookup because Windows resolves it against that
+    /// drive's current directory rather than the link's folder.
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_relative_link_target_is_refused() {
+        let base = std::env::temp_dir().join(format!("ec-drive-relative-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let c = Confinement::new(std::slice::from_ref(&base), &[]).unwrap();
+        let link = base.join("drive-rel");
+        if std::os::windows::fs::symlink_dir(r"C:remote", &link).is_err() {
+            no_link_fixture("symbolic links can't be made here");
+            let _ = std::fs::remove_dir_all(base);
+            return;
+        }
+        let e = c.check(&link.to_string_lossy(), Access::Read).unwrap_err().to_string();
+        assert!(e.contains("drive-relative"), "{e}");
         let _ = std::fs::remove_dir_all(base);
     }
 
