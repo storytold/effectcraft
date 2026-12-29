@@ -163,29 +163,75 @@ impl Image {
     }
     /// Catmull-Rom bicubic sample; transparent outside.
     pub fn sample_bicubic(&self, x: f64, y: f64) -> Px {
-        let fx = x - 0.5;
-        let fy = y - 0.5;
-        let x0 = fx.floor();
-        let y0 = fy.floor();
-        let tx = fx - x0;
-        let ty = fy - y0;
-        let w = |t: f64| -> [f32; 4] {
-            let t2 = t * t;
-            let t3 = t2 * t;
-            [(-0.5 * t3 + t2 - 0.5 * t) as f32, (1.5 * t3 - 2.5 * t2 + 1.0) as f32, (-1.5 * t3 + 2.0 * t2 + 0.5 * t) as f32, (0.5 * t3 - 0.5 * t2) as f32]
-        };
-        let wx = w(tx);
-        let wy = w(ty);
+        self.bicubic_checked(Self::cubic_taps(x), Self::cubic_taps(y))
+    }
+
+    /// First source pixel and four Catmull-Rom weights for one axis.
+    fn cubic_taps(center: f64) -> (i64, [f32; 4]) {
+        let f = center - 0.5;
+        let base = f.floor();
+        let t = f - base;
+        let t2 = t * t;
+        let t3 = t2 * t;
+        let weights =
+            [(-0.5 * t3 + t2 - 0.5 * t) as f32, (1.5 * t3 - 2.5 * t2 + 1.0) as f32, (-1.5 * t3 + 2.0 * t2 + 0.5 * t) as f32, (0.5 * t3 - 0.5 * t2) as f32];
+        (base as i64 - 1, weights)
+    }
+
+    fn bicubic_checked(&self, (x, wx): (i64, [f32; 4]), (y, wy): (i64, [f32; 4])) -> Px {
         let mut o = [0.0f32; 4];
         for j in 0..4 {
             for i in 0..4 {
-                let p = self.get(x0 as i64 - 1 + i as i64, y0 as i64 - 1 + j as i64);
+                let p = self.get(x + i as i64, y + j as i64);
                 let k = wx[i] * wy[j];
                 for c in 0..4 {
                     o[c] += p[c] * k;
                 }
             }
         }
+        Self::normalize_bicubic(o)
+    }
+
+    /// Bicubic resize with sample centres clamped to the image and transparent
+    /// exterior taps. The caller handles any prefilter needed for large reductions.
+    pub fn resize_bicubic(&self, w: u32, h: u32) -> Image {
+        let mut out = Image::new(w, h);
+        if self.is_empty() || out.is_empty() {
+            return out;
+        }
+        let axis = |src: u32, dst: u32| {
+            let scale = src as f64 / dst as f64;
+            (0..dst).map(move |i| Self::cubic_taps(((i as f64 + 0.5) * scale).clamp(0.5, src as f64 - 0.5)))
+        };
+        let columns: Vec<_> = axis(self.width, w).collect();
+        for ((y, wy), line) in axis(self.height, h).zip(out.data.chunks_exact_mut(w as usize)) {
+            for (&(x, wx), pixel) in columns.iter().zip(line) {
+                let mut p = if x >= 0 && x + 4 <= self.width as i64 && y >= 0 && y + 4 <= self.height as i64 {
+                    // Read contiguous rows but keep the scalar sampler's tap order.
+                    // A separable pass would round the intermediate sums differently.
+                    let mut o = [0.0; 4];
+                    for (j, weight) in wy.iter().enumerate() {
+                        let start = (y as usize + j) * self.width as usize + x as usize;
+                        let row = &self.data[start..start + 4];
+                        for i in 0..4 {
+                            let k = wx[i] * weight;
+                            for c in 0..4 {
+                                o[c] += row[i][c] * k;
+                            }
+                        }
+                    }
+                    Self::normalize_bicubic(o)
+                } else {
+                    self.bicubic_checked((x, wx), (y, wy))
+                };
+                p[3] = p[3].min(1.0);
+                *pixel = p;
+            }
+        }
+        out
+    }
+
+    fn normalize_bicubic(mut o: Px) -> Px {
         // Ringing can push coverage above 1 at a hard edge (body and ring shares resampled
         // apart would then cover more than the pixel). Scale the whole pixel back to full
         // coverage, keeping its straight colour (which may legitimately exceed alpha in HDR);
@@ -285,6 +331,23 @@ impl Image {
             }
             o[3] = (a * 255.0 + 0.5) as u8;
         })
+    }
+    /// Dimensions and straight-alpha bytes sampled from the origin at an integer stride
+    /// chosen to fit the longer side within `max_px` (at least one).
+    pub fn thumbnail_rgba8(&self, max_px: u32) -> ([u32; 2], Vec<u8>) {
+        let step = (self.width.max(self.height) as f32 / max_px.max(1) as f32).ceil().max(1.0) as u32;
+        if step == 1 {
+            return ([self.width, self.height], self.to_rgba8());
+        }
+        // Gather first so only the retained pixels need unpremultiplication and rounding.
+        let (w, h) = (self.width.div_ceil(step), self.height.div_ceil(step));
+        let mut thumb = Image::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                thumb.set(x, y, self.data[self.idx(x * step, y * step)]);
+            }
+        }
+        ([w, h], thumb.to_rgba8())
     }
     /// [`Image::to_rgba8`] with the colour dithered ([`dither_u8`]); alpha is rounded.
     pub fn to_rgba8_dithered(&self) -> Vec<u8> {
@@ -438,6 +501,24 @@ impl Mask {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thumbnail_matches_sampling_straight_alpha_bytes() {
+        let mut img = Image::new(5, 7);
+        for (i, p) in img.data.iter_mut().enumerate() {
+            *p = [i as f32 / 80.0, 0.25, 1.5, 0.5];
+        }
+        img.set(0, 0, [1.0, 0.0, 0.0, 0.0]);
+        img.set(4, 6, [0.75, -0.5, 2.0, 1.5]);
+        let full = img.to_rgba8();
+        let (size, bytes) = img.thumbnail_rgba8(4);
+        assert_eq!(size, [3, 4]);
+        let expected: Vec<_> =
+            full.as_chunks::<{ 5 * 4 }>().0.iter().step_by(2).flat_map(|row| row.as_chunks::<4>().0.iter().step_by(2).flatten().copied()).collect();
+        assert_eq!(bytes, expected);
+        assert_eq!(img.thumbnail_rgba8(7), ([5, 7], full));
+        assert_eq!(img.thumbnail_rgba8(0), ([1, 1], bytes[..4].to_vec()));
+    }
 
     /// Pixels kept as `quantize_px_u8` bytes expand to the 8 bpc pixel `quantize_px` writes, bit
     /// for bit: every level, exact halves, out-of-range, negative, NaN and premultiplied colour

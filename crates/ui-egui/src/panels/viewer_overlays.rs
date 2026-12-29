@@ -393,6 +393,15 @@ fn separated_key_times(x: &Property, y: &Property) -> Vec<Tick> {
     times
 }
 
+/// Check ordering once per axis so malformed, unsorted keys still select the same dots.
+fn axis_keys(axis: &Property) -> impl Fn(Tick) -> (u64, bool) {
+    let sorted = axis.keys.is_sorted_by_key(|k| k.time);
+    move |t| {
+        let has = if sorted { effectcraft_engine::keyframe::key_at(&axis.keys, t).is_some() } else { axis.keys.iter().any(|k| k.time == t) };
+        (axis.uid, has)
+    }
+}
+
 /// Separated X and Y Position at layer time `t` (z 0: motion paths are for 2D layers).
 fn separated_value(x: &Property, y: &Property, t: Tick) -> [f64; 3] {
     [x.value_at(t).as_f64(), y.value_at(t).as_f64(), 0.0]
@@ -518,6 +527,7 @@ pub(crate) fn motion_path(
         painter.circle_filled(*q, 1.2, faint);
     }
     let sel = &app.session.state.selected_keys;
+    let axis_lookup = sep.map(|(x, y)| [x, y].map(axis_keys));
     for (i, kt) in key_times.iter().enumerate() {
         if *kt < lt0 || *kt > lt1 {
             continue;
@@ -527,7 +537,7 @@ pub(crate) fn motion_path(
         let v = key.map_or_else(|| value_at(*kt), |k| k.value.as_vec3());
         let p2c = key_parents.get(i - first).copied().unwrap_or(p2c);
         let s = to_screen(p2c.apply(gv2(v[0], v[1])));
-        let axes = sep.map(|(x, y)| [x, y].map(|a| (a.uid, a.keys.iter().any(|k| k.time == *kt))));
+        let axes = axis_lookup.as_ref().map(|[x, y]| [x(*kt), y(*kt)]);
         let hit = KeyHit { layer: l.id, prop, time: *kt, pos: s, tangent: None, value: v, p2c, axes };
         let selected = hit.key_refs().iter().any(|k| sel.contains(k));
         // A muted position key is off the motion path: no tangents, and a dimmed point.
@@ -1106,6 +1116,9 @@ mod tests {
         let x = scalar_prop(1, &[(0, 10.0), (100, 30.0)]);
         let y = scalar_prop(2, &[(0, 0.0), (50, 20.0), (100, 0.0)]);
         assert_eq!(separated_key_times(&x, &y), vec![Tick(0), Tick(50), Tick(100)]);
+        let unordered = scalar_prop(3, &[(100, 0.0), (0, 0.0), (0, 1.0)]);
+        assert_eq!(axis_keys(&unordered)(Tick(100)), (3, true));
+        assert_eq!(axis_keys(&scalar_prop(4, &[]))(Tick(0)), (4, false));
         let mid = separated_value(&x, &y, Tick(50));
         assert!((mid[0] - 20.0).abs() < 1e-9 && (mid[1] - 20.0).abs() < 1e-9 && mid[2] == 0.0, "{mid:?}");
         assert_eq!(separated_value(&x, &y, Tick(100)), [30.0, 0.0, 0.0]);
@@ -1114,6 +1127,10 @@ mod tests {
     /// #2242: a separated dot selects the X and Y keys at its time, not the nearest X key.
     #[test]
     fn separated_key_dot_refers_to_its_axis_keys() {
+        let mut x = scalar_prop(1, &[(0, 1.0), (100, 2.0)]);
+        x.keys[1].muted = true;
+        let y = scalar_prop(2, &[(50, 3.0), (100, 4.0)]);
+        let [has_x, has_y] = [&x, &y].map(axis_keys);
         let mut h = KeyHit {
             layer: LayerId(7),
             prop: 1,
@@ -1122,9 +1139,11 @@ mod tests {
             tangent: None,
             value: [0.0; 3],
             p2c: Mat3::IDENTITY,
-            axes: Some([(1, false), (2, true)]),
+            axes: Some([has_x(Tick(50)), has_y(Tick(50))]),
         };
         assert_eq!(h.key_refs(), vec![KeyRef { layer: LayerId(7), prop: 2, time: Tick(50) }]);
+        let axes = separated_key_times(&x, &y).into_iter().map(|t| [has_x(t), has_y(t)]).collect::<Vec<_>>();
+        assert_eq!(axes, [[(1, true), (2, false)], [(1, false), (2, true)], [(1, true), (2, true)]]);
         h.axes = None;
         assert_eq!(h.key_refs(), vec![KeyRef { layer: LayerId(7), prop: 1, time: Tick(50) }]);
     }

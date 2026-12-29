@@ -4,7 +4,7 @@
 //! (`effectcraft_render::audio::footage_peaks`, [`BINS_PER_SEC`] bins per second) on a
 //! background thread; the timeline draws from that summary at any zoom.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
@@ -102,10 +102,14 @@ fn mark_missing(map: &mut HashMap<ItemId, Entry>, offline: &mut HashMap<ItemId, 
 /// replaces its queued check instead of piling up behind it, so the checker only ever
 /// inspects the latest version each request read.
 fn queue_checks(pending: &mut Vec<(ItemId, String, media_cache::Source)>, candidates: Vec<(ItemId, String, media_cache::Source)>) {
-    for candidate in candidates {
-        pending.retain(|(id, ..)| *id != candidate.0);
-        pending.push(candidate);
+    // Candidates come from the waveform map, so each item occurs once per batch.
+    if pending.is_empty() {
+        *pending = candidates;
+        return;
     }
+    let incoming: HashSet<_> = candidates.iter().map(|(id, ..)| *id).collect();
+    pending.retain(|(id, ..)| !incoming.contains(id));
+    pending.extend(candidates);
 }
 
 /// Retire the requests whose source version changed. Only the request that read the old
@@ -1251,6 +1255,7 @@ mod tests {
         let mut pending = Vec::new();
         queue_checks(&mut pending, vec![(a, path.clone(), read), (b, path.clone(), read)]);
         queue_checks(&mut pending, vec![(a, path.clone(), newer)]);
+        assert_eq!(pending[0], (b, path.clone(), read), "the unrelated check should stay ahead of the replacement");
         assert_eq!(pending.len(), 2, "a second check for one item piled up");
         assert_eq!(pending.iter().find(|(id, ..)| *id == a).map(|(_, _, s)| *s), Some(newer), "the stale check was kept over the newer one");
 

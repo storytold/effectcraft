@@ -10,9 +10,10 @@
 //! - [`stl`]: STL meshes (binary and ASCII, with the binary per-facet and part colours).
 //! - [`fbx`]: FBX 6.x and 7.x scenes, binary and ASCII: meshes, the Model hierarchy, Lambert/Phong
 //!   materials and their textures.
-//! - [`prim`]: parametric primitives (cube, sphere, plane, torus, cone, cylinder).
-//! - [`extrude`]: extruded, bevelled meshes from 2D outlines (text and shape layers), with
-//!   [`triangulate`] for the caps.
+//! - [`prim`]: parametric primitives (cube, sphere, plane, torus, cone, cylinder), built with
+//!   `craft-mesh-ops`.
+//! - [`extrude`]: extruded, bevelled meshes from 2D outlines (text and shape layers), built with
+//!   `craft-mesh-ops`.
 //!
 //! Models are in their own units with +Y up (glTF's convention); the renderer maps them into
 //! After Effects' Y-down pixel space.
@@ -26,7 +27,6 @@ pub mod obj;
 pub mod prim;
 mod scene;
 pub mod stl;
-pub mod triangulate;
 
 use std::sync::Arc;
 

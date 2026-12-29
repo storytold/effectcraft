@@ -59,10 +59,10 @@ fn state() -> std::sync::MutexGuard<'static, State> {
 pub struct WebBrowser;
 
 /// The stored files as a tree under `/Browser Storage` (rebuilt per listing: storage changes).
-fn storage_tree() -> VirtualTree {
+fn storage_tree(path: &str) -> VirtualTree {
     let mut t = VirtualTree::default();
     t.add_dir(STORAGE);
-    for (path, size, modified, persisted) in crate::files::STORE.files() {
+    for (path, size, modified, persisted) in crate::files::STORE.browser_files(path) {
         if !persisted || path.starts_with(FOLDERS) {
             continue;
         }
@@ -151,7 +151,7 @@ impl Browser for WebBrowser {
     fn list(&self, dir: &str, importable_only: bool) -> Result<Vec<Entry>, String> {
         let dir = if dir.len() > 1 { dir.trim_end_matches('/') } else { dir };
         if dir == STORAGE || dir.starts_with(&format!("{STORAGE}/")) {
-            return storage_tree().list(dir, importable_only);
+            return storage_tree(&dir[STORAGE.len()..]).list(dir, importable_only);
         }
         if dir == "/" {
             let mut t = VirtualTree::default();

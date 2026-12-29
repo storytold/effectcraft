@@ -447,3 +447,35 @@ fn vegas_long_segment_follows_curved_mask() {
         assert!(alpha > 0.5, "gap on the curve at {k}/720 turn: alpha {alpha}");
     }
 }
+
+#[test]
+fn eyedropper_crop_preserves_the_buffer_pixel_under_a_fractional_offset() {
+    let mut img = Image::new(21, 18);
+    for (i, p) in img.data.iter_mut().enumerate() {
+        let a = (i % 5) as f32 * 0.25;
+        *p = [a * i as f32 / 400.0, a * 0.3, 0.0, a];
+    }
+    let b = Buf { img, offset: [0.1, -0.25], scale: 0.5 };
+    for mode in 0..4 {
+        for radius in [0.0, 4.75, 13.0] {
+            let params = Params {
+                values: [
+                    ("samplePoint".into(), Value::Vec2([19.8, 32.0])),
+                    ("sampleRadius".into(), num(radius)),
+                    ("averagePixelColors".into(), Value::Enum(mode)),
+                ]
+                .into(),
+            };
+            let ctx = EffectCtx { params: &params, time: 0.0, layer_size: [42.0, 36.0], seed: 1, adjustment: false, env: Default::default() };
+            let sample = EyedropperSample::new(&ctx, &b);
+            let [x, y, w, h] = sample.rect();
+            let mut crop = Image::new(w, h);
+            for j in 0..h {
+                for i in 0..w {
+                    crop.set(i, j, b.img.get((i + x) as i64, (j + y) as i64));
+                }
+            }
+            assert_eq!(sample.color(&crop, [x, y]), eyedropper_color(&ctx, &b));
+        }
+    }
+}

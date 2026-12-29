@@ -35,6 +35,8 @@ jobs:
       dev-debug: "0"
       # Its own dependency-cache entry, so this smaller build never replaces the gate's.
       cache-name: nightly-ffmpeg
+      # Block Harden-Runner egress to the shared list (craft-common-actions#611)
+      egress-policy: block
 
   windows:
     if: github.event_name != 'schedule' || github.repository == 'storytold/effectcraft'
