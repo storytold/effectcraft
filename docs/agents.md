@@ -886,9 +886,9 @@ in the Plug-in Library: [publishing-plugins.md](publishing-plugins.md).
   `layer.setTrackMatte {layers, matte, kind}`, where `kind: "preserve"` keeps each layer's
   own matte mode.
 * A property's menu (right-click its name; entries `timeline.prop.<uid>.menu.<entry>`): Reset
-  (`prop.reset`: no expression, and the property's default value, an effect parameter's or a
-  Transform property's; an animated property keeps its keyframes and gets the default as a
-  keyframe at the current time), Edit Value… (`prop.set {layer, prop}` without `value`
+  (`prop.reset`: the property's default value, an effect parameter's or a Transform
+  property's; an animated property keeps its keyframes and gets the default as a keyframe at
+  the current time, and an expression stays), Edit Value… (`prop.set {layer, prop}` without `value`
   opens the value dialog), Separate Dimensions (Position: `prop.separateDimensions {layer,
   value}`), Add / Remove Expression (`prop.setExpression {layer, prop}`) and Add Property to
   Essential Graphics (`essential.addProperty`).

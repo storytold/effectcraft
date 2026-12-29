@@ -1310,12 +1310,14 @@ fn pick_whip_by_index_selects_effect_properties_by_their_index() {
 }
 
 /// #407: Reset without a value gives a property its own default (a Transform property's, an
-/// effect parameter's) besides removing its keyframes and expression.
+/// effect parameter's).
 #[test]
 fn reset_gives_a_property_its_default() {
     let (mut s, l) = setup();
     s.execute("effect.apply", json!({"layer": l, "effect": "Gaussian Blur"})).unwrap();
     let blur = prop(&s, l, "effects/#1/blurriness").value;
+    s.execute("effect.apply", json!({"layer": l, "effect": "Camera Lens Blur"})).unwrap();
+    let iris = prop(&s, l, "effects/#2/irisProperties/irisRotation").value;
     let set = [
         ("transform/anchor", json!([10, 20, 0])),
         ("transform/position", json!([10, 20, 0])),
@@ -1323,12 +1325,13 @@ fn reset_gives_a_property_its_default() {
         ("transform/rotation", json!(30)),
         ("transform/opacity", json!(40)),
         ("effects/#1/blurriness", json!(25)),
+        // (A parameter in a twirl-down group.)
+        ("effects/#2/irisProperties/irisRotation", json!(33)),
     ];
     for (path, v) in &set {
         s.execute("prop.set", json!({"layer": l, "path": path, "value": v})).unwrap();
     }
     animate(&mut s, l, "transform/rotation", &[(0.0, json!(10)), (1.0, json!(20))]);
-    s.execute("prop.setExpression", json!({"layer": l, "path": "transform/opacity", "expression": "50"})).unwrap();
     for (path, _) in &set {
         s.execute("prop.reset", json!({"layer": l, "path": path})).unwrap();
     }
@@ -1337,10 +1340,44 @@ fn reset_gives_a_property_its_default() {
     assert_eq!(v(&s, "transform/position"), KV::Vec3([200.0, 150.0, 0.0]), "the comp's centre");
     assert_eq!(v(&s, "transform/scale"), KV::Vec3([100.0; 3]));
     assert_eq!(v(&s, "transform/opacity"), KV::Scalar(100.0));
-    assert!(prop(&s, l, "transform/opacity").expr.is_none());
     assert_eq!(v(&s, "effects/#1/blurriness"), blur);
+    assert_eq!(v(&s, "effects/#2/irisProperties/irisRotation"), iris);
     s.execute("prop.reset", json!({"layer": l, "path": "transform/opacity", "default": 30})).unwrap();
     assert_eq!(v(&s, "transform/opacity"), KV::Scalar(30.0));
+}
+
+/// #5835: Reset gives the value under an expression its default and keeps the expression, on or
+/// off, on a static and an animated property; one undo brings the old value back.
+#[test]
+fn reset_keeps_the_expression() {
+    for (animated, enabled) in [(false, true), (false, false), (true, true)] {
+        let (mut s, l) = setup();
+        let path = "transform/position";
+        if animated {
+            animate(&mut s, l, path, &[(0.0, json!([10, 20, 0])), (2.0, json!([30, 40, 0]))]);
+        } else {
+            s.execute("prop.set", json!({"layer": l, "path": path, "value": [10, 20, 0]})).unwrap();
+        }
+        s.execute("prop.setExpression", json!({"layer": l, "path": path, "expression": "wiggle(5, 50)"})).unwrap();
+        s.execute("prop.setExpression", json!({"layer": l, "path": path, "enabled": enabled})).unwrap();
+        let before = prop(&s, l, path);
+        s.execute("prop.reset", json!({"layer": l, "path": path})).unwrap();
+        let after = prop(&s, l, path);
+        let now = effectcraft_time::Tick(0);
+        assert_eq!(after.value_at(now), KV::Vec3([200.0, 150.0, 0.0]), "the comp's centre, animated: {animated}");
+        assert_eq!(after.expr, before.expr, "animated: {animated}, enabled: {enabled}");
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(prop(&s, l, path).value_at(now), before.value_at(now), "one undo step");
+    }
+
+    // A property whose default isn't known says so, and keeps both.
+    let (mut s, l) = setup();
+    s.execute("mask.new", json!({"layer": l, "vertices": [[0, 0], [50, 0], [50, 40]]})).unwrap();
+    let path = "masks/#1/opacity";
+    s.execute("prop.setExpression", json!({"layer": l, "path": path, "expression": "40"})).unwrap();
+    let before = prop(&s, l, path);
+    assert!(s.execute("prop.reset", json!({"layer": l, "path": path})).is_err());
+    assert_eq!(prop(&s, l, path), before);
 }
 
 /// #1078: resetting an animated property keeps its keyframes and keys the default at the

@@ -923,13 +923,14 @@ fn default_value(s: &Session, cid: ItemId, lid: LayerId, uid: Uid) -> Option<eff
     let pr = layer.props.find(uid)?;
     let effect = layer.props.node_chain(uid)?.into_iter().find_map(|n| match n {
         effectcraft_project::Node::Group(g) => match &g.kind {
-            GroupKind::Effect { effect } => Some(effect.clone()),
+            GroupKind::Effect { effect } => Some((g, effect.clone())),
             _ => None,
         },
         _ => None,
     });
-    if let Some(effect) = effect {
-        let ps = effectcraft_effects::find(&effect)?.params.iter().find(|ps| ps.id == pr.match_id)?;
+    if let Some((group, effect)) = effect {
+        // (`group/param` ids live in twirl-down groups.)
+        let ps = effectcraft_effects::find(&effect)?.params.iter().find(|ps| group.prop(ps.id).is_some_and(|q| q.uid == uid))?;
         return Some(effectcraft_effects::default_value(ps, effectcraft_render::effect_bounds(&s.project, comp, layer).0));
     }
     if matches!(layer.source, effectcraft_project::LayerSource::Camera | effectcraft_project::LayerSource::Light { .. })
@@ -946,12 +947,11 @@ fn reset(s: &mut Session, p: &Value) -> Result<Value> {
     let def = p.get("default").cloned();
     let own = default_value(s, cid, lid, uid);
     with_prop(s, "Reset Property", None, cid, lid, uid, |pr, t| {
-        pr.expr = None;
-        // An animated property keeps its keyframes and gets the default as a key at the
-        // current time, as in After Effects (#1078).
-        if let Some(d) = def.as_ref().and_then(|d| pr.value.coerce_json(d)).or(own) {
-            pr.set_value_at(t, d);
-        }
+        // The expression stays (#5835). An animated property keeps its keyframes and gets the
+        // default as a key at the current time, as in After Effects (#1078).
+        let d = def.as_ref().and_then(|d| pr.value.coerce_json(d)).or(own);
+        let d = d.ok_or_else(|| bad("prop.reset", format!("`{}` has no default value to go back to", pr.name)))?;
+        pr.set_value_at(t, d);
         Ok(Value::Null)
     })
 }
@@ -1842,7 +1842,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reset Property",
             [],
             None,
-            "{layer?, path|prop, default?} → removes the expression; the value becomes `default`, else the property's own (an effect parameter's, a Transform property's), as a keyframe at the current time when the property is animated",
+            "{layer?, path|prop, default?} → the value becomes `default`, else the property's own (an effect parameter's, a Transform property's), as a keyframe at the current time when the property is animated; its expression stays, and a property without a default is refused",
             has_layers,
             reset
         ),
