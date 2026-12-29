@@ -36,6 +36,36 @@ struct Inst {
     render: Renderer,
 }
 
+impl Inst {
+    /// Check the entire guest allocation before touching it. End the borrow before calling
+    /// the guest, which can grow memory and relocate the backing store.
+    fn input(&mut self, base: usize, total: usize, params: &[f64]) -> Result<&mut [u8], String> {
+        let bytes = self
+            .memory
+            .data_mut(&mut self.store)
+            .get_mut(base..)
+            .and_then(|b| b.get_mut(..total))
+            .ok_or_else(|| "ec_alloc returned a buffer out of bounds".to_string())?;
+        let (slots, frames) = bytes.split_at_mut(std::mem::size_of_val(params));
+        for (slot, value) in slots.as_chunks_mut::<8>().0.iter_mut().zip(params) {
+            slot.copy_from_slice(&value.to_le_bytes());
+        }
+        Ok(frames)
+    }
+
+    /// Only publish successful renders. Read the new memory view, including after memory.grow.
+    fn output(&self, offset: usize, pixels: &mut [[f32; 4]]) -> Result<(), String> {
+        let bytes = self
+            .memory
+            .data(&self.store)
+            .get(offset..)
+            .and_then(|b| b.get(..std::mem::size_of_val(pixels)))
+            .ok_or_else(|| "ec_render output out of bounds".to_string())?;
+        read_pixels(bytes, pixels);
+        Ok(())
+    }
+}
+
 /// An instance whose ABI version (and so its render export) is not selected yet.
 struct Pending {
     store: Store<StoreLimits>,
@@ -163,21 +193,16 @@ impl WasmPlugin {
     /// ABI 1: parameters, then the pixels; `ec_render`.
     fn render_v1(&self, frame: &mut PluginFrame, params: &PluginParams, time: f64) -> Result<(), String> {
         let n = frame.pixels.len();
-        let params_bytes = params.flat.len() * 8;
-        let total = params_bytes + n * 16;
+        let params_bytes = std::mem::size_of_val(params.flat);
+        let frame_bytes = std::mem::size_of_val(frame.pixels);
+        let total = params_bytes.saturating_add(frame_bytes);
         if total > i32::MAX as usize {
             return Err("frame too large for a 32-bit plug-in".into());
         }
         let mut inst = self.take()?;
         inst.store.set_fuel(FUEL_BASE + FUEL_PER_PIXEL * n as u64).map_err(err)?;
         let base = inst.alloc.call(&mut inst.store, total as i32).map_err(err)? as u32 as usize;
-        // Parameters, then pixels (little-endian, as WebAssembly memory is).
-        let mut buf: Vec<u8> = Vec::with_capacity(total);
-        for v in params.flat {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        push_pixels(&mut buf, frame.pixels);
-        inst.memory.write(&mut inst.store, base, &buf).map_err(|e| format!("ec_alloc returned a buffer out of bounds: {e}"))?;
+        write_pixels(inst.input(base, total, params.flat)?, frame.pixels);
         let px_ptr = (base + params_bytes) as i32;
         let r = match &inst.render {
             Renderer::V1(f) => f
@@ -186,11 +211,7 @@ impl WasmPlugin {
             Renderer::V2(_) => return Err("the module implements WebAssembly ABI 1 but exports ec_render2".into()),
         };
         let r = match r {
-            Ok(0) => {
-                inst.memory.read(&inst.store, base + params_bytes, &mut buf[params_bytes..]).map_err(err)?;
-                read_pixels(&buf[params_bytes..], frame.pixels);
-                Ok(())
-            }
+            Ok(0) => inst.output(base + params_bytes, frame.pixels),
             Ok(code) => Err(format!("ec_render returned error {code}")),
             Err(e) => Err(e),
         };
@@ -212,9 +233,9 @@ impl WasmPlugin {
         next: Option<(f64, &PluginImage)>,
     ) -> Result<(), String> {
         let n = frame.pixels.len();
-        let params_bytes = params.flat.len() * 8;
-        let frame_bytes = n * 16;
-        let total = params_bytes + frame_bytes * 3;
+        let params_bytes = std::mem::size_of_val(params.flat);
+        let frame_bytes = std::mem::size_of_val(frame.pixels);
+        let total = params_bytes.saturating_add(frame_bytes.saturating_mul(3));
         if total > i32::MAX as usize {
             return Err("frame too large for a 32-bit plug-in".into());
         }
@@ -225,14 +246,11 @@ impl WasmPlugin {
         let mut inst = self.take()?;
         inst.store.set_fuel(FUEL_BASE + FUEL_PER_PIXEL * (n as u64 * 3)).map_err(err)?;
         let base = inst.alloc.call(&mut inst.store, total as i32).map_err(err)? as u32 as usize;
-        let mut buf: Vec<u8> = Vec::with_capacity(total);
-        for v in params.flat {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        push_pixels(&mut buf, frame.pixels);
-        push_neighbour(&mut buf, prev, frame_bytes);
-        push_neighbour(&mut buf, next, frame_bytes);
-        inst.memory.write(&mut inst.store, base, &buf).map_err(|e| format!("ec_alloc returned a buffer out of bounds: {e}"))?;
+        let (current, neighbours) = inst.input(base, total, params.flat)?.split_at_mut(frame_bytes);
+        let (before, after) = neighbours.split_at_mut(frame_bytes);
+        write_pixels(current, frame.pixels);
+        write_neighbour(before, prev);
+        write_neighbour(after, next);
         let px_ptr = (base + params_bytes) as i32;
         let prev_ptr = (base + params_bytes + frame_bytes) as i32;
         let next_ptr = (base + params_bytes + frame_bytes * 2) as i32;
@@ -262,12 +280,7 @@ impl WasmPlugin {
             Renderer::V1(_) => return Err("the module implements WebAssembly ABI 2 but exports ec_render".into()),
         };
         let r = match r {
-            Ok(0) => {
-                let mut out = vec![0u8; frame_bytes];
-                inst.memory.read(&inst.store, base + params_bytes, &mut out).map_err(err)?;
-                read_pixels(&out, frame.pixels);
-                Ok(())
-            }
+            Ok(0) => inst.output(base + params_bytes, frame.pixels),
             Ok(code) => Err(format!("ec_render2 returned error {code}")),
             Err(e) => Err(e),
         };
@@ -278,20 +291,17 @@ impl WasmPlugin {
     }
 }
 
-/// Append pixels to the little-endian buffer the module reads.
-fn push_pixels(buf: &mut Vec<u8>, px: &[[f32; 4]]) {
-    for p in px {
-        for c in p {
-            buf.extend_from_slice(&c.to_le_bytes());
-        }
+/// Write directly into the guest's (possibly unaligned) little-endian frame.
+fn write_pixels(dst: &mut [u8], pixels: &[[f32; 4]]) {
+    for (bytes, value) in dst.as_chunks_mut::<4>().0.iter_mut().zip(pixels.as_flattened()) {
+        bytes.copy_from_slice(&value.to_le_bytes());
     }
 }
 
-/// The neighbour's pixels, or `frame_bytes` zeroed bytes when there is no frame.
-fn push_neighbour(buf: &mut Vec<u8>, neighbour: Option<&(f64, Vec<[f32; 4]>)>, frame_bytes: usize) {
+fn write_neighbour(dst: &mut [u8], neighbour: Option<&(f64, Vec<[f32; 4]>)>) {
     match neighbour {
-        Some((_, px)) => push_pixels(buf, px),
-        None => buf.resize(buf.len() + frame_bytes, 0),
+        Some((_, px)) => write_pixels(dst, px),
+        None => dst.fill(0),
     }
 }
 
