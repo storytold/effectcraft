@@ -361,7 +361,9 @@ impl Action {
             let look = if focused && self.gutter { &ui.visuals().widgets.active } else { &ui.visuals().widgets.hovered };
             ui.painter().rect_filled(rect, look.corner_radius, look.bg_fill);
         }
-        let keyed = focused && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
+        // Enter and Space on the focused row need no arm here: egui makes either key a primary click of the focused widget that
+        // senses clicks (`Context::create_widget`, Space through `InteractOptions::activate_on_space`, on by default), so the
+        // row runs once, in the pass the key goes down, as the original's egui rows did.
         if let Some(key) = self.key {
             row = row.shortcut(key.text().to_owned());
         }
@@ -408,7 +410,7 @@ impl Action {
                 node.set_toggled(checked.into());
             });
         }
-        if (keyed || output.ran || ui.ctx().read_response(response.id).is_some_and(|r| r.clicked())) && response.enabled() && !response.clicked() {
+        if (output.ran || ui.ctx().read_response(response.id).is_some_and(|r| r.clicked())) && response.enabled() && !response.clicked() {
             response.flags.insert(egui::response::Flags::FAKE_PRIMARY_CLICKED);
         }
         response

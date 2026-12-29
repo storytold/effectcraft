@@ -72,6 +72,7 @@ mod ui_marker_cursor;
 mod ui_marker_names;
 mod ui_media_browser_cache;
 mod ui_media_browser_copy_path;
+mod ui_menu_row_keys;
 mod ui_menus;
 mod ui_mini_flowchart;
 mod ui_multiview;
