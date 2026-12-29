@@ -703,6 +703,16 @@ impl Picker {
             .map(|outer| outer.inner);
         if inner.is_some() {
             ui.ctx().accesskit_node_builder(list, |node| node.set_role(egui::accesskit::Role::ListBox));
+            // ArrowDown on the picker moves the focus into its open list, to the entry below it, as egui's arrow focus did from
+            // the ComboBox's button (A, R52a): the keyboard can open the list and then walk it. The Craft focus service drops
+            // egui's arrow direction while a framework control holds the focus (craft-libs a754ce6 `runtime::focus::begin`),
+            // so the picker asks for the move itself, as its entries do (`picker_entry_keys`).
+            let down = craft_ui::runtime::keys::pass_events(ui.ctx())
+                .iter()
+                .any(|(_, event)| matches!(event, egui::Event::Key { key: egui::Key::ArrowDown, pressed: true, .. }));
+            if down && ui.memory(|m| m.has_focus(response.id)) {
+                ui.memory_mut(|m| m.move_focus(egui::FocusDirection::Down));
+            }
         }
         ui.ctx().accesskit_node_builder(id, |node| {
             node.set_role(egui::accesskit::Role::ComboBox);

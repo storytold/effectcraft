@@ -318,3 +318,46 @@ fn a_picker_lists_space_picks_and_escape_closes_the_list_before_the_dialog() {
     crate::support::key(&mut h, Key::Escape, Modifiers::NONE);
     assert!(h.state().dialog.is_none(), "the second Escape closes the dialog");
 }
+
+fn focused_role(h: &Harness<'_, EffectcraftApp>) -> Option<egui::accesskit::Role> {
+    h.root().children_recursive().find(|n| n.is_focused()).map(|n| n.accesskit_node().role())
+}
+
+/// v9 (batch 52, R52a): the keyboard opens the list from the picker and walks it, as on A (nm-logs/b51-picker-probe2.log, table
+/// scratch-b51/picker-probe2-table.txt: on A the first ArrowDown moves the focus from the picker to the first entry, Parallel; on b97fd074
+/// it stayed on the picker). Tab reaches the picker, found by its role (A's ComboBox node has no name); Space opens the list and keeps the
+/// focus on the picker; ArrowDown moves it into the list and on one entry per arrow (as T4); Enter picks the focused entry.
+#[test]
+fn a_picker_opened_from_the_keyboard_takes_the_arrows_into_its_list() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Picker", "width": 640, "height": 360, "duration": 4})).unwrap();
+    let mut h = Harness::builder()
+        .with_size(vec2(1440.0, 900.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
+    h.run_steps(3);
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "layer.newLight", json!({})).unwrap();
+    h.run_steps(5);
+    for _ in 0..8 {
+        if focused_role(&h) == Some(egui::accesskit::Role::ComboBox) {
+            break;
+        }
+        crate::support::key(&mut h, Key::Tab, Modifiers::NONE);
+    }
+    assert_eq!(focused_role(&h), Some(egui::accesskit::Role::ComboBox), "Tab reaches the Light Type picker");
+    assert!(h.state().auto.find("dialog.light.typeItem.0").is_none(), "the list starts closed");
+    crate::support::key(&mut h, Key::Space, Modifiers::NONE);
+    assert!(h.state().auto.find("dialog.light.typeItem.0").is_some(), "Space opens the list");
+    assert_eq!(focused_role(&h), Some(egui::accesskit::Role::ComboBox), "the focus stays on the picker as the list opens");
+    crate::support::key(&mut h, Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(focused(&h).as_deref(), Some("Parallel"), "ArrowDown moves the focus from the picker to the list's first entry");
+    for want in ["Spot", "Point"] {
+        crate::support::key(&mut h, Key::ArrowDown, Modifiers::NONE);
+        assert_eq!(focused(&h).as_deref(), Some(want), "ArrowDown moves the focus one entry");
+    }
+    crate::support::key(&mut h, Key::Enter, Modifiers::NONE);
+    let shown: Vec<String> = texts(&h, rect(&h, "dialog.light.type")).into_iter().map(|(t, _)| t).collect();
+    assert_eq!(shown, ["Point"], "Enter picks the entry the arrows reached");
+    assert!(h.state().dialog.is_some(), "picking an entry leaves the dialog open");
+}
