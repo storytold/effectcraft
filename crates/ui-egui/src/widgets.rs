@@ -2,7 +2,9 @@
 
 use egui::{Align2, Color32, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
-use effectcraft_project::ParamUi;
+use effectcraft_keyframe::Value;
+use effectcraft_project::{Layer, ParamUi, Property};
+use effectcraft_time::Tick;
 
 use crate::automation::Registry;
 use crate::icons::{self, Icon};
@@ -61,6 +63,40 @@ pub struct HotSpec<'a> {
     pub suffix: &'a str,
 }
 
+/// The number a hot-text field shows and the one its edits start from. They differ while an
+/// expression drives the property: `prop.set` writes the value under the expression.
+#[derive(Clone, Copy)]
+pub struct HotValue {
+    pub shown: f64,
+    pub edited: f64,
+}
+
+impl From<f64> for HotValue {
+    fn from(v: f64) -> Self {
+        Self { shown: v, edited: v }
+    }
+}
+
+/// The value edits of `prop` start from: the one under its expression at comp time `time`, or
+/// the value `shown` when no expression drives it. It has as many components as `shown`.
+pub fn value_under_expression(layer: &Layer, prop: &Property, time: Tick, shown: &Value) -> Value {
+    let time = layer.layer_time(time);
+    let under = separated_position(layer, prop, time).or_else(|| prop.has_expression().then(|| prop.value_at(time)));
+    under.filter(|v| v.components().len() == shown.components().len()).unwrap_or_else(|| shown.clone())
+}
+
+/// Position's value when Separate Dimensions keeps it in X / Y / Z Position.
+fn separated_position(layer: &Layer, prop: &Property, time: Tick) -> Option<Value> {
+    let tr = layer.transform().filter(|tr| tr.get("position").is_some_and(|p| p.uid == prop.uid))?;
+    let axis = |id| Some(tr.get(id)?.value_at(time).as_f64());
+    Some(Value::Vec3([axis("positionX")?, axis("positionY")?, axis("positionZ")?]))
+}
+
+/// Whether hot number `id` is dragged or typed into: it shows the value it edits then.
+pub(crate) fn hot_number_edited(ui: &Ui, id: egui::Id) -> bool {
+    ui.ctx().is_being_dragged(id) || ui.data(|d| d.get_temp::<String>(id.with("editing"))).is_some()
+}
+
 const HOT_NUMBER_PAD: f32 = 4.0;
 const HOT_EDITOR_X_INSET: f32 = 2.0;
 const HOT_EDITOR_MIN_W: f32 = 54.0;
@@ -99,7 +135,7 @@ fn hot_number_text(ui: &Ui, value: f64, decimals: usize, suffix: &str, color: Co
 /// while typing commits and types in the panel's next / previous one, as in After Effects.
 /// Typed text may be arithmetic, `960/2` or `*2` for twice the value ([`crate::num_math`]).
 /// Returns (response, Some(new value) when changed, drag finished).
-pub fn hot_number_at(ui: &mut Ui, rect_min: egui::Pos2, id: egui::Id, value: f64, spec: &HotSpec, t: &Tokens) -> (Rect, Option<f64>, bool) {
+pub fn hot_number_at(ui: &mut Ui, rect_min: egui::Pos2, id: egui::Id, value: impl Into<HotValue>, spec: &HotSpec, t: &Tokens) -> (Rect, Option<f64>, bool) {
     let (rect, out, done, _) = hot_number_step_at(ui, rect_min, id, value, spec, t);
     (rect, out, done)
 }
@@ -127,17 +163,20 @@ pub fn hot_number_step_at(
     ui: &mut Ui,
     rect_min: egui::Pos2,
     id: egui::Id,
-    value: f64,
+    value: impl Into<HotValue>,
     spec: &HotSpec,
     t: &Tokens,
 ) -> (Rect, Option<f64>, bool, Option<crate::num_math::Step>) {
     let HotSpec { speed, range, decimals, suffix } = *spec;
+    let HotValue { shown, edited: value } = value.into();
     let editing_id = id.with("editing");
     let mut editing: Option<String> = ui.data(|d| d.get_temp(editing_id));
+    let opened = || format!("{value:.decimals$}");
     if ui.is_enabled() && tab_stop(ui, id) && editing.is_none() {
-        editing = Some(format!("{value:.decimals$}"));
+        editing = Some(opened());
     }
-    let galley = hot_number_text(ui, value, decimals, suffix, t.hot_text);
+    let shown = if ui.ctx().is_being_dragged(id) { value } else { shown };
+    let galley = hot_number_text(ui, shown, decimals, suffix, t.hot_text);
     let rect = Rect::from_min_size(rect_min, galley.size() + vec2(HOT_NUMBER_PAD, HOT_NUMBER_PAD));
     if let Some(mut buf) = editing {
         let er = Rect::from_min_size(rect_min - vec2(HOT_EDITOR_X_INSET, 1.0), vec2((galley.size().x + HOT_EDITOR_EXTRA_W).max(HOT_EDITOR_MIN_W), 18.0));
@@ -157,7 +196,7 @@ pub fn hot_number_step_at(
         let (mut out, mut step) = (None, None);
         if r.lost_focus() || tab.is_some() {
             // Typed arithmetic reads too (`960/2`), a leading `*`, `/` or `+` applied to the value
-            // shown (#3195).
+            // the field opened with (#3195).
             if !follows_other_value(ui)
                 && !ui.input(|i| i.key_pressed(egui::Key::Escape))
                 && let Some(typed) = crate::num_math::read(buf.trim().trim_end_matches(suffix), true)
@@ -213,7 +252,7 @@ pub fn hot_number_step_at(
         }
     }
     if resp.clicked() {
-        ui.data_mut(|d| d.insert_temp(editing_id, format!("{value:.decimals$}")));
+        ui.data_mut(|d| d.insert_temp(editing_id, opened()));
     }
     (rect, out, resp.drag_stopped(), None)
 }
@@ -253,8 +292,17 @@ pub fn slider_scrub_speed(ui: &ParamUi) -> f64 {
 /// `1 / speed` pixels however slowly the pointer moves (the fractions add up between frames),
 /// and a typed value is rounded (`5/2` is 3). Returns (rect, Some(new value) when changed, drag
 /// finished).
-pub fn hot_int_at(ui: &mut Ui, rect_min: egui::Pos2, id: egui::Id, value: i64, speed: f64, suffix: &str, t: &Tokens) -> (Rect, Option<i64>, bool) {
-    let (rect, nv, done) = hot_number_at(ui, rect_min, id, value as f64, &HotSpec { speed, range: (-1e6, 1e6), decimals: 0, suffix }, t);
+pub fn hot_int_at(
+    ui: &mut Ui,
+    rect_min: egui::Pos2,
+    id: egui::Id,
+    (shown, value): (i64, i64),
+    speed: f64,
+    suffix: &str,
+    t: &Tokens,
+) -> (Rect, Option<i64>, bool) {
+    let number = HotValue { shown: shown as f64, edited: value as f64 };
+    let (rect, nv, done) = hot_number_at(ui, rect_min, id, number, &HotSpec { speed, range: (-1e6, 1e6), decimals: 0, suffix }, t);
     let acc_id = id.with("acc");
     if let Some(n) = nv
         && !ui.ctx().is_being_dragged(id)

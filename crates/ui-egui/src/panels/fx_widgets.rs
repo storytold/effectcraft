@@ -10,7 +10,7 @@ use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 
 use crate::num_math::Step;
 use crate::theme::Tokens;
-use crate::widgets;
+use crate::widgets::{self, HotValue};
 
 // Angles
 
@@ -55,7 +55,7 @@ fn degrees_edit(v: f64, shown: f64, new: f64, dragging: bool) -> f64 {
 /// An angle value, `0x+45.0°`, at `at` (top left): the revolutions and the degrees
 /// are hot numbers of their own (drag to scrub, click to type) and changing one keeps the other.
 /// Returns the revolutions' rect, the degrees' rect and the new angle when either changed.
-pub fn angle_field(ui: &mut egui::Ui, at: Pos2, id: egui::Id, v: f64, decimals: usize, t: &Tokens) -> (Rect, Rect, Option<f64>) {
+pub fn angle_field(ui: &mut egui::Ui, at: Pos2, id: egui::Id, v: impl Into<HotValue>, decimals: usize, t: &Tokens) -> (Rect, Rect, Option<f64>) {
     let (rr, dr, out, _) = angle_field_step(ui, at, id, v, decimals, t);
     (rr, dr, out)
 }
@@ -63,13 +63,31 @@ pub fn angle_field(ui: &mut egui::Ui, at: Pos2, id: egui::Id, v: f64, decimals: 
 /// [`angle_field`], also returning a typed `+n` into the degrees (#3195): other selected layers
 /// can turn their own angle by it. A typed step applies to the signed remainder, so `+10` on
 /// `0x-30°` is `0x-20°`.
-pub fn angle_field_step(ui: &mut egui::Ui, at: Pos2, id: egui::Id, v: f64, decimals: usize, t: &Tokens) -> (Rect, Rect, Option<f64>, Option<Step>) {
+pub fn angle_field_step(
+    ui: &mut egui::Ui,
+    at: Pos2,
+    id: egui::Id,
+    v: impl Into<HotValue>,
+    decimals: usize,
+    t: &Tokens,
+) -> (Rect, Rect, Option<f64>, Option<Step>) {
+    let HotValue { shown, edited: v } = v.into();
     let (rev, deg) = split_angle(v);
-    let (rr, new_rev, _) = widgets::hot_int_at(ui, at, id.with("rev"), rev, 0.1, "x", t);
+    // Editing one part shows both parts of the angle edited, so they belong together.
+    let edited = widgets::hot_number_edited(ui, id) || widgets::hot_number_edited(ui, id.with("rev"));
+    let (shown_rev, shown_deg) = if edited { (rev, deg) } else { split_angle(shown) };
+    let (rr, new_rev, _) = widgets::hot_int_at(ui, at, id.with("rev"), (shown_rev, rev), 0.1, "x", t);
     // A negative remainder's minus sign is part of the degrees' text, so typing replaces it (#3367).
-    let sign = ui.painter().text(pos2(rr.max.x - 2.0, rr.center().y), Align2::LEFT_CENTER, if deg < 0.0 { "" } else { "+" }, Tokens::ui(12.0), t.hot_text);
-    let (dr, new_deg, _, step) =
-        widgets::hot_number_step_at(ui, pos2(sign.max.x - 2.0, at.y), id, deg, &widgets::HotSpec { speed: 0.5, range: (-1e9, 1e9), decimals, suffix: "°" }, t);
+    let sign =
+        ui.painter().text(pos2(rr.max.x - 2.0, rr.center().y), Align2::LEFT_CENTER, if shown_deg < 0.0 { "" } else { "+" }, Tokens::ui(12.0), t.hot_text);
+    let (dr, new_deg, _, step) = widgets::hot_number_step_at(
+        ui,
+        pos2(sign.max.x - 2.0, at.y),
+        id,
+        HotValue { shown: shown_deg, edited: deg },
+        &widgets::HotSpec { speed: 0.5, range: (-1e9, 1e9), decimals, suffix: "°" },
+        t,
+    );
     let dragging = new_deg.is_some() && ui.ctx().is_being_dragged(id);
     let out = match (new_rev, new_deg, step) {
         (Some(r), _, _) => Some(r as f64 * 360.0 + deg),
@@ -100,14 +118,15 @@ pub fn wrap_delta(a: f64, b: f64) -> f64 {
 
 /// The AE angle dial: a circle with a needle; dragging turns it (accumulating revolutions),
 /// Shift snaps to 45°. Returns the new angle while dragging.
-pub fn angle_dial(ui: &mut egui::Ui, rect: Rect, value: f64, id: egui::Id, t: &Tokens) -> (egui::Response, Option<f64>) {
+pub fn angle_dial(ui: &mut egui::Ui, rect: Rect, value: impl Into<HotValue>, id: egui::Id, t: &Tokens) -> (egui::Response, Option<f64>) {
+    let HotValue { shown, edited: value } = value.into();
     let resp = ui.interact(rect, id, Sense::click_and_drag());
     let p = ui.painter();
     let c = rect.center();
     let r = rect.width().min(rect.height()) / 2.0 - 1.0;
     p.circle_filled(c, r, t.field_bg);
     p.circle_stroke(c, r, Stroke::new(1.0, if resp.hovered() || resp.dragged() { t.text } else { t.field_border }));
-    let a = (value as f32).to_radians();
+    let a = (shown as f32).to_radians();
     let tip = c + vec2(a.sin(), -a.cos()) * (r - 2.0);
     p.line_segment([c, tip], Stroke::new(1.5, t.accent));
     p.circle_filled(c, 2.0, t.text_dim);

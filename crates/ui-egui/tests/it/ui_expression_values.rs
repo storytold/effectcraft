@@ -11,9 +11,11 @@ use effectcraft_engine::project::{LayerId, PropGroup};
 use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::dock::PanelKind;
 use effectcraft_ui_egui::theme::ThemeKind;
+use egui::accesskit::Role;
 use egui::epaint::Shape;
-use egui::{Color32, Event, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
+use egui::{Color32, Event, Key, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
 use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
 use serde_json::json;
 
 const TIMELINE: &str = "timeline.prop";
@@ -48,7 +50,10 @@ struct Ids {
 }
 
 fn setup() -> (Harness<'static, EffectcraftApp>, Ids) {
-    let mut s = Session::default();
+    setup_in(Session::default())
+}
+
+fn setup_in(mut s: Session) -> (Harness<'static, EffectcraftApp>, Ids) {
     s.execute("comp.new", json!({"name": "E", "width": 320, "height": 180, "duration": 4})).unwrap();
     let l = s.execute("layer.newSolid", json!({"color": "#406080"})).unwrap()["layer"].as_u64().unwrap();
     let fx = s.execute("effect.apply", json!({"layers": [l], "effect": "Transform"})).unwrap()["effects"][0].as_u64().unwrap();
@@ -292,5 +297,160 @@ fn separated_position_colours_each_dimension_on_its_own() {
         let t = h.state().tokens;
         assert_all(&h, &[x], t.expr_text, &format!("{theme:?} X Position (expression)"));
         assert_all(&h, &[y], t.hot_text, &format!("{theme:?} Y Position (none)"));
+    }
+}
+
+/// The numbers `prop.set` writes for `c`: the ones under its expression.
+fn stored(h: &Harness<'_, EffectcraftApp>, ids: &Ids, c: Checked) -> Vec<f64> {
+    h.state().session.active_comp().unwrap().layer(LayerId(ids.layer)).unwrap().props.find(c.uid).unwrap().value.components()
+}
+
+/// Press on `at`, move by `dx` in steps, release.
+fn drag_by(h: &mut Harness<'_, EffectcraftApp>, at: Pos2, dx: f32) {
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    for event in [Event::PointerMoved(at), button(at, true)] {
+        h.input_mut().events.push(event);
+        h.step();
+    }
+    for k in 1..=4 {
+        h.input_mut().events.push(Event::PointerMoved(at + vec2(dx * k as f32 / 4.0, 0.0)));
+        h.step();
+    }
+    h.input_mut().events.push(button(at + vec2(dx, 0.0), false));
+    h.run_steps(3);
+}
+
+/// Press on `at` and release in the next step: a longer press isn't a click.
+fn click(h: &mut Harness<'_, EffectcraftApp>, at: Pos2) {
+    for event in [Event::PointerMoved(at)].into_iter().chain([true, false].map(|pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    })) {
+        h.input_mut().events.push(event);
+        h.step();
+    }
+    h.run_steps(3);
+}
+
+fn press(h: &mut Harness<'_, EffectcraftApp>, key: Key) {
+    h.input_mut().events.push(Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    h.run_steps(3);
+}
+
+/// #5834: an edit starts from the value under the expression, in every panel. Opening a field and
+/// leaving it changes nothing, a typed or scrubbed number changes only its own component, and a
+/// scrub back brings the old value back.
+#[test]
+fn editing_an_expression_driven_value_edits_the_value_under_the_expression() {
+    // The host session has the expression runtime.
+    let (mut h, ids) = setup_in(effectcraft_host::session());
+    for c in ids.driven {
+        let (value, expression) = match c.kind {
+            Kind::Vector => (json!([100, 50, 0]), "value.length > 2 ? value + [7, 9, 0] : value + [7, 9]"),
+            Kind::Angle => (json!(30), "value + 400"),
+            Kind::Scalar => (json!(40), "value + 20"),
+        };
+        h.state_mut().session.execute("prop.set", json!({"layer": ids.layer, "prop": c.uid, "value": value})).unwrap();
+        set_expression(&mut h, &ids, c.uid, &json!({"expression": expression}));
+    }
+    h.run_steps(3);
+    for c in ids.driven {
+        for panel in c.panels {
+            let what = format!("{:?} in {panel}", c.kind);
+            let field = format!("{panel}.{}.value{}", c.uid, if c.kind == Kind::Vector { ".0" } else { "" });
+            let before = stored(&h, &ids, c);
+            // (The degrees end where the value does; Effect Controls' area holds the revolutions too.)
+            let at = |h: &Harness<'_, EffectcraftApp>| rect_of(h, &field).right_center() - vec2(8.0, 0.0);
+
+            let field_at = at(&h);
+            click(&mut h, field_at);
+            assert!(h.ctx.egui_wants_keyboard_input(), "{what}: the field is open");
+            press(&mut h, Key::Enter);
+            assert_eq!(stored(&h, &ids, c), before, "{what}: opened and left");
+
+            let from = at(&h);
+            drag_by(&mut h, from, 20.0);
+            let scrubbed = stored(&h, &ids, c);
+            assert!(scrubbed[0] > before[0] && scrubbed[0] < before[0] + 21.0, "{what}: scrubbed right: {before:?} -> {scrubbed:?}");
+            assert_eq!(scrubbed[1..], before[1..], "{what}: the scrub changed one component");
+            let from = at(&h);
+            drag_by(&mut h, from, -20.0);
+            assert!((stored(&h, &ids, c)[0] - before[0]).abs() < 1e-6, "{what}: scrubbed back: {before:?} -> {:?}", stored(&h, &ids, c));
+
+            let field_at = at(&h);
+            click(&mut h, field_at);
+            assert!(h.ctx.egui_wants_keyboard_input(), "{what}: the field is open");
+            h.input_mut().events.push(Event::Text("+5".into()));
+            h.step();
+            press(&mut h, Key::Enter);
+            let typed = stored(&h, &ids, c);
+            assert!((typed[0] - before[0] - 5.0).abs() < 1e-6, "{what}: typed +5: {before:?} -> {typed:?}");
+            assert_eq!(typed[1..], before[1..], "{what}: the typed step changed one component");
+        }
+    }
+}
+
+/// #5834: Properties shows separated Position in one row. An edit there starts from the values
+/// under the expressions of X / Y / Z Position, and an expression left on Position has no say.
+#[test]
+fn editing_separated_position_in_properties_keeps_the_other_axes() {
+    let (mut h, ids) = setup_in(effectcraft_host::session());
+    let layer = ids.layer;
+    let run = |h: &mut Harness<'_, EffectcraftApp>, id: &str, params: serde_json::Value| {
+        h.state_mut().session.execute(id, params).unwrap();
+    };
+    let path = |name: &str| format!("transform/{name}");
+    run(&mut h, "prop.set", json!({"layer": layer, "path": path("position"), "value": [100, 50, 0]}));
+    run(&mut h, "prop.setExpression", json!({"layer": layer, "path": path("position"), "expression": "value + [1, 1, 0]"}));
+    run(&mut h, "prop.separateDimensions", json!({"layer": layer, "value": true}));
+    run(&mut h, "prop.set", json!({"layer": layer, "path": path("positionX"), "value": 70}));
+    run(&mut h, "prop.setExpression", json!({"layer": layer, "path": path("positionX"), "expression": "value + 30"}));
+    h.run_steps(3);
+    let axis = |h: &Harness<'_, EffectcraftApp>, name: &str| {
+        let comp = h.state().session.active_comp().unwrap();
+        comp.layer(LayerId(layer)).unwrap().transform().unwrap().get(name).unwrap().value.as_f64()
+    };
+    let position = h.state().session.active_comp().unwrap().layer(LayerId(layer)).unwrap().transform().unwrap().get("position").unwrap().uid;
+    let y = axis(&h, "positionY");
+    let at = rect_of(&h, &format!("{PROPERTIES}.{position}.value.1")).center();
+    drag_by(&mut h, at, 20.0);
+    assert!(axis(&h, "positionY") > y, "Y was scrubbed");
+    assert_eq!(axis(&h, "positionX"), 70.0, "X keeps the value under its expression");
+}
+
+/// #5834: a colour picker opens on the colour under the expression, and a checkbox switches the
+/// value under it.
+#[test]
+fn colours_and_checkboxes_edit_the_value_under_the_expression() {
+    let (mut h, ids) = setup_in(effectcraft_host::session());
+    let layer = ids.layer;
+    h.state_mut().session.execute("effect.removeAll", json!({"layers": [layer]})).unwrap();
+    let fill = h.state_mut().session.execute("effect.apply", json!({"layers": [layer], "effect": "Fill"})).unwrap()["effects"][0].as_u64().unwrap();
+    let effect = |h: &Harness<'_, EffectcraftApp>, name: &str| {
+        let comp = h.state().session.active_comp().unwrap();
+        comp.layer(LayerId(layer)).unwrap().props.find_group(fill).unwrap().get(name).unwrap().clone()
+    };
+    let (color, invert) = (effect(&h, "color"), effect(&h, "invert"));
+    let effects = h.state().session.active_comp().unwrap().layer(LayerId(layer)).unwrap().effects().unwrap().uid;
+    h.state_mut().ui.timeline.open_groups.extend([effects, fill]);
+    let set = json!({"layer": layer, "prop": color.uid, "value": [0.2, 0.4, 0.6, 1.0]});
+    h.state_mut().session.execute("prop.set", set).unwrap();
+    set_expression(&mut h, &ids, color.uid, &json!({"expression": "[1, 0, 0, 1]"}));
+    set_expression(&mut h, &ids, invert.uid, &json!({"expression": "1"}));
+    h.run_steps(3);
+    for panel in ["effectControls.prop", "timeline.prop"] {
+        h.state_mut().session.execute("prop.set", json!({"layer": layer, "prop": invert.uid, "value": false})).unwrap();
+        h.run_steps(2);
+        let at = rect_of(&h, &format!("{panel}.{}.value", invert.uid)).center();
+        click(&mut h, at);
+        assert!(effect(&h, "invert").value.as_bool(), "{panel}: the checkbox switches the value under the expression on");
+
+        let at = rect_of(&h, &format!("{panel}.{}.value", color.uid)).center();
+        click(&mut h, at);
+        let hex = h.get_by_role_and_label(Role::TextInput, "#").value();
+        assert_eq!(hex.map(|v| v.to_lowercase()).as_deref(), Some("336699"), "{panel}: the picker opens on the colour under the expression");
+        press(&mut h, Key::Escape);
     }
 }

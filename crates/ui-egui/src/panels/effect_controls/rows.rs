@@ -80,6 +80,8 @@ struct PropCx<'a> {
     r: Rect,
     vx: f32,
     cy: f32,
+    /// The composition time of the value shown.
+    time: effectcraft_engine::time::Tick,
     swr: Rect,
     t: Tokens,
     uid: u64,
@@ -93,6 +95,11 @@ impl PropCx<'_> {
         let comp = app.session.active_comp()?;
         let ctx = EvalCtx { expr: app.session.expr.as_deref(), ..EvalCtx::new(&app.session.project, cid, comp, app.session.time()) };
         Some(ctx.value(self.layer, self.prop))
+    }
+
+    /// The value the edits start from, where the row shows `value`.
+    fn edited(&self, value: &Value) -> Value {
+        widgets::value_under_expression(self.layer, self.prop, self.time, value)
     }
 
     /// The tokens of the value fields: red while an expression drives the parameter (#1306).
@@ -236,7 +243,7 @@ fn prop_row(
     app.auto.add(&format!("effectControls.prop.{uid}.name"), name_clip, &prop.name);
     // With several layers selected the edit applies to the same effect property of each (#491).
     let scrub = ui.ctx().dragged_id().is_some() && ui.input(|i| i.pointer.is_decidedly_dragging());
-    let cx = PropCx { p, layer, group, prop, r, vx, cy, swr, t, uid, scrub };
+    let cx = PropCx { p, layer, group, prop, r, vx, cy, time: ectx.time, swr, t, uid, scrub };
     match &value {
         Value::Scalar(_) if matches!(prop.ui, ParamUi::Mask) => value_mask(app, ui, &cx, &value, actions),
         Value::Scalar(_) if matches!(prop.ui, ParamUi::Angle) => value_angle(app, ui, &cx, &value, actions),
@@ -291,7 +298,8 @@ fn value_angle(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: 
         return;
     };
     let PropCx { uid, cy, vx, prop, .. } = *cx;
-    let (rr, dr, nv, step) = fw::angle_field_step(ui, pos2(vx, cy - 9.0), egui::Id::unique(("ec-v", uid)), *v, 1, &cx.value_tokens());
+    let number = widgets::HotValue { shown: *v, edited: cx.edited(value).as_f64() };
+    let (rr, dr, nv, step) = fw::angle_field_step(ui, pos2(vx, cy - 9.0), egui::Id::unique(("ec-v", uid)), number, 1, &cx.value_tokens());
     app.auto.add(&format!("effectControls.prop.{uid}.value"), rr.union(dr), &fw::format_angle(*v, 1));
     app.auto.add(&format!("effectControls.prop.{uid}.revolutions"), rr, &prop.name);
     if let Some(nv) = nv {
@@ -320,7 +328,7 @@ fn value_scalar(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value:
         ui,
         pos2(vx, cy - 9.0),
         egui::Id::unique(("ec-v", uid)),
-        *v,
+        widgets::HotValue { shown: *v, edited: cx.edited(value).as_f64() },
         &widgets::HotSpec { speed, range: (min, max), decimals: dec.max(if dec == 0 { 0 } else { 1 }), suffix },
         &cx.value_tokens(),
     );
@@ -341,6 +349,7 @@ fn value_vector(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value:
     let mut dims = vec![];
     let PropCx { t, uid, cy, vx, layer, prop, .. } = *cx;
     let c = value.components();
+    let under = cx.edited(value).components();
     let n = shown_dims(layer, prop, value);
     let vt = cx.value_tokens();
     let mut x = vx;
@@ -361,14 +370,14 @@ fn value_vector(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value:
             ui,
             pos2(x, cy - 9.0),
             egui::Id::unique(("ec-v", uid, d)),
-            c[d],
+            widgets::HotValue { shown: c[d], edited: under[d] },
             &widgets::HotSpec { speed: 1.0, range: (-1e9, 1e9), decimals: 1, suffix: "" },
             &vt,
         );
         app.auto.add(&format!("effectControls.prop.{uid}.value.{d}"), vr, &prop.name);
         dims.push(vr);
         if let Some(nv) = nv {
-            let mut nc = c.clone();
+            let mut nc = under.clone();
             nc[d] = nv;
             cx.set(actions, json!(nc));
             // Typed into this component only: other selected layers keep the rest of
@@ -405,10 +414,8 @@ fn value_color(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: 
     app.auto.add(&format!("effectControls.prop.{uid}.eyedropper"), er, &prop.name);
     // The picker can extend outside the panel, so its edits must not start from a held readout.
     let live = widgets::popup_is_open(ui, pop).then(|| cx.live_value(app)).flatten();
-    let color = match live {
-        Some(Value::Color(color)) => color,
-        _ => *c,
-    };
+    let edited = widgets::value_under_expression(layer, prop, app.session.time(), live.as_ref().unwrap_or(value));
+    let Value::Color(color) = edited else { return };
     let mut rgb = [color[0] as f32, color[1] as f32, color[2] as f32];
     if crate::widgets::color_popup(ui, pop, sr.left_bottom(), &mut rgb) {
         cx.set(actions, json!([rgb[0], rgb[1], rgb[2], 1.0]));
@@ -425,7 +432,7 @@ fn value_toggle(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value:
     let resp = widgets::checkbox_labelled(ui, cr, label, *b, &t, egui::Id::unique(("ec-b", uid)));
     widgets::checkbox_semantics(&resp, &prop.name, *b != resp.changed());
     if resp.changed() {
-        cx.set_step(actions, json!(!b));
+        cx.set_step(actions, json!(cx.edited(value) != Value::Bool(true)));
     }
     app.auto.add(&format!("effectControls.prop.{uid}.value"), cr, &prop.name);
 }
@@ -696,12 +703,14 @@ fn slider_row(
 #[allow(clippy::too_many_arguments)]
 fn dial_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, layer: &Layer, prop: &Property, ectx: &EvalCtx, r: Rect, x0: f32, actions: &mut Actions) {
     let t = app.tokens;
-    let Value::Scalar(v) = ectx.value(layer, prop) else { return };
+    let value = ectx.value(layer, prop);
+    let Value::Scalar(shown) = value else { return };
+    let edited = widgets::value_under_expression(layer, prop, ectx.time, &value).as_f64();
     let uid = prop.uid;
     let d = (r.height() - 12.0).min(52.0);
     let dr = Rect::from_min_size(pos2(r.min.x + x0 + 40.0, r.min.y + 6.0), vec2(d, d));
     let id = egui::Id::unique(("ec-dial", uid));
-    let (resp, nv) = fw::angle_dial(ui, dr, v, id, &t);
+    let (resp, nv) = fw::angle_dial(ui, dr, widgets::HotValue { shown, edited }, id, &t);
     app.auto.add(&format!("effectControls.prop.{uid}.dial"), dr, &prop.name);
     if let Some(nv) = nv {
         let key = gesture_key(ui, id, resp.drag_started() || resp.clicked());

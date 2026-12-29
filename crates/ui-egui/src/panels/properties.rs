@@ -292,13 +292,16 @@ fn transform_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
         ))
     };
     let value = ectx.value(layer, pr);
+    let under = widgets::value_under_expression(layer, pr, ectx.time, &value);
     let is_scale = pr.name == "Scale";
     let pct = is_scale || pr.name == "Opacity";
     let suffix = if pct { "%" } else { "" };
     match &value {
         Value::Scalar(v) if pr.name == "Rotation" || pr.name.ends_with(" Rotation") => {
-            let (_, deg) = super::fx_widgets::split_angle(*v);
-            let (rr, dr, nv, step) = super::fx_widgets::angle_field_step(ui, pos2(vx, cy - 9.0), egui::Id::unique(("props-v", uid)), *v, decimals(deg), &vt);
+            let number = widgets::HotValue { shown: *v, edited: under.as_f64() };
+            let places = [number.shown, number.edited].map(|a| decimals(super::fx_widgets::split_angle(a).1));
+            let (rr, dr, nv, step) =
+                super::fx_widgets::angle_field_step(ui, pos2(vx, cy - 9.0), egui::Id::unique(("props-v", uid)), number, places[0].max(places[1]), &vt);
             app.auto.add(&format!("{base}.value"), dr, &pr.name);
             app.auto.add(&format!("{base}.revolutions"), rr, &pr.name);
             if let Some(nv) = nv {
@@ -312,8 +315,8 @@ fn transform_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
                 ui,
                 pos2(vx, cy - 9.0),
                 egui::Id::unique(("props-v", uid)),
-                *v,
-                &widgets::HotSpec { speed: 0.5, range, decimals: decimals(*v), suffix },
+                widgets::HotValue { shown: *v, edited: under.as_f64() },
+                &widgets::HotSpec { speed: 0.5, range, decimals: decimals(*v).max(decimals(under.as_f64())), suffix },
                 &vt,
             );
             app.auto.add(&format!("{base}.value"), vr, &pr.name);
@@ -323,7 +326,7 @@ fn transform_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
             }
         }
         Value::Vec2(_) | Value::Vec3(_) => {
-            let c = value.components();
+            let (c, under) = (value.components(), under.components());
             let n = if pr.shown_dims > 0 && !(layer.is_3d() && c.len() == 3) { pr.shown_dims as usize } else { c.len() };
             let mut x = vx;
             // Scale: the chain link (Constrain Proportions, on by default), sharing the
@@ -345,17 +348,17 @@ fn transform_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
                     ui,
                     pos2(x, cy - 9.0),
                     egui::Id::unique(("props-v", uid, d)),
-                    c[d],
-                    &widgets::HotSpec { speed: 1.0, range: (-1e9, 1e9), decimals: decimals(c[d]), suffix },
+                    widgets::HotValue { shown: c[d], edited: under[d] },
+                    &widgets::HotSpec { speed: 1.0, range: (-1e9, 1e9), decimals: decimals(c[d]).max(decimals(under[d])), suffix },
                     &vt,
                 );
                 app.auto.add(&format!("{base}.value.{d}"), vr, &pr.name);
                 if let Some(nv) = nv {
-                    let mut nc = c.clone();
+                    let mut nc = under.clone();
                     // Alt edits one value of a linked pair, as in the Timeline.
                     let shown = if linked && !ui.input(|i| i.modifiers.alt && !widgets::proportional_scrub(i.modifiers)) { n.min(c.len()) } else { 1 };
                     let from = if shown == 1 { d } else { 0 };
-                    for (e, v) in widgets::constrained(c.get(from..from + shown).unwrap_or_default(), d - from, nv).into_iter().enumerate() {
+                    for (e, v) in widgets::constrained(under.get(from..from + shown).unwrap_or_default(), d - from, nv).into_iter().enumerate() {
                         if let Some(slot) = nc.get_mut(from + e) {
                             *slot = v;
                         }

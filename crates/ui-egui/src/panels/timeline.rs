@@ -7216,6 +7216,11 @@ impl<'a> ValueEdit<'a> {
         Self { p, layer, prop, at, uid, merge: format!("scrub-{uid}"), scrub, proportional, expression: prop.has_expression(), time }
     }
 
+    /// The value the edits start from, where the row shows `value`.
+    fn edited(&self, value: &Value) -> Value {
+        widgets::value_under_expression(self.layer, self.prop, self.time, value)
+    }
+
     /// Queues the `prop.set` of one edit; consecutive edits of the property (a scrub) are one undo step.
     fn set(&self, actions: &mut Vec<(String, serde_json::Value)>, v: serde_json::Value) {
         self.push(actions, v, Some(&self.merge));
@@ -7326,7 +7331,8 @@ fn value_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>,
 
 /// A number: scrubbable hot text, or the angle field.
 fn scalar_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>, actions: &mut Vec<(String, serde_json::Value)>, value: &Value) {
-    let Value::Scalar(v) = value else { return };
+    let Value::Scalar(shown) = *value else { return };
+    let number = widgets::HotValue { shown, edited: ve.edited(value).as_f64() };
     let (layer, prop, at, uid) = (ve.layer, ve.prop, ve.at, ve.uid);
     let (x, y) = (at.x, at.y - 9.0);
     // The values themselves: red while an expression drives the property (#1306).
@@ -7337,7 +7343,7 @@ fn scalar_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>
         _ => (-1e9, 1e9, 1, 1.0),
     };
     if matches!(prop.ui, ParamUi::Angle) {
-        let (rr, dr, nv, step) = super::fx_widgets::angle_field_step(ui, pos2(x, y), value_id(uid, 0), *v, 1, &vt);
+        let (rr, dr, nv, step) = super::fx_widgets::angle_field_step(ui, pos2(x, y), value_id(uid, 0), number, 1, &vt);
         app.auto.add(&format!("timeline.prop.{uid}.value"), dr, &prop.name);
         app.auto.add(&format!("timeline.prop.{uid}.revolutions"), rr, &prop.name);
         if let Some(nv) = nv {
@@ -7350,7 +7356,7 @@ fn scalar_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>
             ui,
             pos2(x, y),
             value_id(uid, 0),
-            *v,
+            number,
             &widgets::HotSpec { speed, range: (min, max), decimals: dec.max(1), suffix },
             &vt,
         );
@@ -7370,6 +7376,7 @@ fn vector_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>
     let (mut x, y) = (at.x, at.y - 9.0);
     let mut dims = vec![];
     let c = value.components();
+    let under = ve.edited(value).components();
     let n = shown_vector_dims(layer, prop, c.len());
     let pct = matches!(prop.ui, ParamUi::Percent);
     let (linkable, feather, levels, size) = vector_link(layer, prop);
@@ -7392,43 +7399,21 @@ fn vector_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>
             ui,
             pos2(x, y),
             value_id(uid, d),
-            c[d],
+            widgets::HotValue { shown: c[d], edited: under[d] },
             &widgets::HotSpec { speed: if pct { 0.5 } else { 1.0 }, range, decimals: 1, suffix },
             &vt,
         );
         app.auto.add(&format!("timeline.prop.{uid}.value.{d}"), r, &prop.name);
         dims.push(r);
         if let Some(nv) = nv {
-            let mut nc = c.clone();
+            let mut nc = under.clone();
             // Alt edits one value of a linked pair (Ctrl+Alt is a proportional scrub).
             let shown = if linked && !ui.input(|i| i.modifiers.alt && !widgets::proportional_scrub(i.modifiers)) { n.min(c.len()) } else { 1 };
             let from = if shown == 1 { d } else { 0 };
             let link = if levels { widgets::shifted } else { widgets::constrained };
-            for (e, v) in link(c.get(from..from + shown).unwrap_or_default(), d - from, nv).into_iter().enumerate() {
+            for (e, v) in link(under.get(from..from + shown).unwrap_or_default(), d - from, nv).into_iter().enumerate() {
                 if let Some(slot) = nc.get_mut(from + e) {
                     *slot = v;
-                }
-            }
-            // The fields show the value after an expression, but `prop.set` writes the keyframed value
-            // under it. Linked or not, each Audio Levels channel is that value moved by the change the
-            // edit makes to what is shown, except a typed one, which is set as typed, and its linked
-            // partner, which follows by the typed channel's change to the keyframed value (as on the
-            // other selected layers).
-            if levels {
-                let raw = prop.value_at(layer.layer_time(ve.time)).components();
-                if raw.len() == nc.len() {
-                    let typed = !ve.scrub;
-                    nc = (0..nc.len())
-                        .map(|e| {
-                            if typed && e == d {
-                                nv
-                            } else if typed && shown > 1 {
-                                raw[e] + (nv - raw[d])
-                            } else {
-                                raw[e] + (nc[e] - c[e])
-                            }
-                        })
-                        .collect();
                 }
             }
             ve.set(actions, json!(nc));
@@ -7479,7 +7464,8 @@ fn color_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>,
         super::effect_controls::toggle_pick(app, "color", layer, prop);
     }
     app.auto.add(&format!("timeline.prop.{uid}.eyedropper"), er, &prop.name);
-    let mut rgb = [c[0] as f32, c[1] as f32, c[2] as f32];
+    let Value::Color(edited) = ve.edited(value) else { return };
+    let mut rgb = [edited[0] as f32, edited[1] as f32, edited[2] as f32];
     if crate::widgets::color_popup(ui, pop, r.left_bottom(), &mut rgb) {
         ve.set(actions, json!([rgb[0], rgb[1], rgb[2], 1.0]));
     }
@@ -7493,7 +7479,7 @@ fn bool_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>, 
     let x = at.x;
     let r = Rect::from_min_size(pos2(x, at.y - 8.0), vec2(16.0, 16.0));
     if widgets::checkbox(ui, r, *b, &t, egui::Id::unique(("cb", uid))).changed() {
-        ve.set_step(actions, json!(!b));
+        ve.set_step(actions, json!(ve.edited(value) != Value::Bool(true)));
     }
     app.auto.add(&format!("timeline.prop.{uid}.value"), r, &prop.name);
 }
