@@ -64,6 +64,7 @@ fn directory_identity(dir: cap_std::fs::Dir) -> std::io::Result<DirectoryIdentit
     effectcraft_engine::windows_file_id(&file)
 }
 
+/// Error returned when a bridged command could read footage outside the client's automation roots.
 fn needs_headless(id: &str) -> Error {
     Error::BadArgs(format!(
         "`{id}` can make the window read footage outside this client's automation roots. Start a separate session with --headless and omit --bridge. Grant only folders allowed by both the client and desktop agent settings. Headless does not inherit desktop restrictions."
@@ -1577,7 +1578,9 @@ fn follow_links(path: &Path, scope: &LinkScope<'_>, judged: &mut std::collection
 
 /// Whether `at` is within a canonical or configured root, an ancestor of one, or on a recorded route.
 fn on_the_way_to_roots(at: &Path, scope: &LinkScope<'_>) -> bool {
-    let at = parts(at);
+    // Fold `..` by name: callers walk root-to-leaf and follow any earlier symlink first, so preceding parts are real folders.
+    let folded = if at.components().any(|c| matches!(c, Component::ParentDir)) { lexical(at) } else { at.to_path_buf() };
+    let at = parts(&folded);
     scope.roots.iter().chain(scope.configured).map(|root| parts(root)).any(|root| at.starts_with(&root) || root.starts_with(&at))
         || scope.way.iter().any(|p| parts(p).starts_with(&at))
 }
@@ -2046,6 +2049,19 @@ mod tests {
         let scope = LinkScope { roots: &roots, configured: &roots, way: &[] };
         assert!(on_the_way_to_roots(Path::new(r"\\?\unc\server\share"), &scope));
         assert!(on_the_way_to_roots(lower_verbatim, &scope));
+    }
+
+    /// A configured alias root whose relative symlink target contains `..` stays usable during as-written walking.
+    #[cfg(windows)]
+    #[test]
+    fn configured_root_with_parent_dir_link_target_stays_on_route() {
+        let canonical = [Path::new(r"C:\base\real")];
+        let configured = [Path::new(r"C:\base\links\alias")];
+        let way = [PathBuf::from(r"C:\base\links\alias"), PathBuf::from(r"C:\base\real")];
+        let scope = LinkScope { roots: &canonical, configured: &configured, way: &way };
+        assert!(on_the_way_to_roots(Path::new(r"C:\base\links\.."), &scope));
+        assert!(on_the_way_to_roots(Path::new(r"C:\base\links\..\real\clip.aep"), &scope));
+        assert!(!on_the_way_to_roots(Path::new(r"C:\base\links\..\other\clip.aep"), &scope));
     }
 
     /// A link whose text is a bare `\\server` (no share) is refused as written: joined onto the link's folder
