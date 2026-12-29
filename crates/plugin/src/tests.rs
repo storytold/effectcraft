@@ -484,3 +484,19 @@ fn abi_v2_without_a_host_gets_zeroed_neighbours() {
     assert!(!effectcraft_effects::is_time_dependent("org.test.neighbours.v1"));
     assert!(gain.id.starts_with("org.test."));
 }
+
+#[test]
+fn preview_exit_is_scoped_and_does_not_change_a_later_render() {
+    use effectcraft_effects::plugin::{preview_exit, with_preview_exit};
+    use std::sync::{Arc, atomic::AtomicBool};
+    let spec = load_wasm(gain_module("org.test.exit", "").as_bytes(), "exit.wat").unwrap();
+    let expected = render(spec, 0.5, false).get(0, 0);
+    let closing = Arc::new(AtomicBool::new(true));
+    with_preview_exit(&closing, || {
+        assert_eq!(render(spec, 0.5, false).get(0, 0), [0.8, 0.6, 0.2, 1.0]);
+        with_preview_exit(&Arc::default(), || assert_eq!(render(spec, 0.5, false).get(0, 0), expected));
+        assert!(Arc::ptr_eq(&preview_exit().unwrap(), &closing));
+    });
+    assert!(preview_exit().is_none());
+    assert_eq!(render(spec, 0.5, false).get(0, 0), expected);
+}
