@@ -311,7 +311,7 @@ fn correction(sc: &Scenario, f: usize, pred: &[u8]) -> Vec<Stroke> {
             sy += (i / sc.w.max(1)) as f64 + 0.5;
             n += 1.0;
         }
-        (n > 0.0).then(|| [sx / n, sy / n])
+        (n > 0.0).then_some([sx / n, sy / n])
     };
     let mut out = vec![];
     if let Some(c) = centre(&|i| truth.get(i).is_some_and(|v| *v != 0)) {

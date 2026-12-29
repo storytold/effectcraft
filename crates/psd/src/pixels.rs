@@ -271,6 +271,27 @@ impl Psd {
         Ok(Pixels { width: w as u32, height: h as u32, data })
     }
 
+    /// Dimensions returned by [`Self::layer_pixels`] without decoding the channel data.
+    pub fn layer_size(&self, index: usize, canvas: bool) -> Option<(u32, u32)> {
+        let (_, out) = self.layer_rects(self.layers.get(index)?, canvas);
+        Some((out.width(), out.height()))
+    }
+
+    fn layer_rects(&self, l: &Layer, canvas: bool) -> (Rect, Rect) {
+        let doc = Rect { top: 0, left: 0, bottom: self.height as i32, right: self.width as i32 };
+        // Fill layers often have no pixel data: they cover the canvas (or the mask).
+        let fill_rect =
+            if l.fill.is_some() && !l.has_pixels() { l.mask.filter(|m| !m.rect.is_empty() && m.default_color == 0).map_or(doc, |m| m.rect) } else { l.rect };
+        let out_rect = if canvas {
+            doc
+        } else if fill_rect.is_empty() {
+            Rect { top: 0, left: 0, bottom: 1, right: 1 }
+        } else {
+            fill_rect
+        };
+        (fill_rect, out_rect)
+    }
+
     /// One layer's pixels with its layer mask (and vector-less fill colour) applied to alpha.
     /// `canvas`: document-sized with the layer in place; otherwise the layer's own bounds.
     pub fn layer_pixels(&self, index: usize, canvas: bool) -> Result<Pixels> {
@@ -283,17 +304,7 @@ impl Psd {
     pub(crate) fn layer_pixels_with_budget(&self, index: usize, canvas: bool, limit: u64) -> Result<Pixels> {
         let mut budget = Budget::new(limit);
         let l = self.layers.get(index).ok_or_else(|| Error::Invalid(format!("no layer {index}")))?;
-        let doc = Rect { top: 0, left: 0, bottom: self.height as i32, right: self.width as i32 };
-        // Fill layers often have no pixel data: they cover the canvas (or the mask).
-        let fill_rect =
-            if l.fill.is_some() && !l.has_pixels() { l.mask.filter(|m| !m.rect.is_empty() && m.default_color == 0).map_or(doc, |m| m.rect) } else { l.rect };
-        let out_rect = if canvas {
-            doc
-        } else if fill_rect.is_empty() {
-            Rect { top: 0, left: 0, bottom: 1, right: 1 }
-        } else {
-            fill_rect
-        };
+        let (fill_rect, out_rect) = self.layer_rects(l, canvas);
         let (ow, oh) = (out_rect.width() as usize, out_rect.height() as usize);
         let n = decode_pixels(ow, oh)?;
         let src = fill_rect;

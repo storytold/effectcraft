@@ -516,7 +516,8 @@ fn fxv_gen(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (P.u[0].y != 0u) {
                 weight = 1.0 - weight;
             }
-            var res = vec4<f32>(0.0);
+            var res = array<f32, 3>(0.0, 0.0, 0.0);
+            var ra = 0.0;
             for (var c = 0; c < 3; c++) {
                 var s = px;
                 if (al >= 1e-9) {
@@ -527,9 +528,9 @@ fn fxv_gen(@builtin(global_invocation_id) gid: vec3<u32>) {
                     s = fxv_sample_equi(q.x, q.y);
                 }
                 res[c] = s[c];
-                res.w = max(res.w, s.w);
+                ra = max(ra, s.w);
             }
-            o = res;
+            o = vec4<f32>(res[0], res[1], res[2], ra);
         }
         // data: points (direction, colour); u[0].y = count; f[0] = (power, opacity).
         case 1u: {

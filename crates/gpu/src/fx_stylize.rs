@@ -405,7 +405,10 @@ fn liquify(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     if mesh.nx < 2 || mesh.ny < 2 {
         return None;
     }
+    // The shader indexes the mesh at (layer point − f[0].yz) / cell, so fold the mesh origin
+    // (node (0, 0)'s layer point) into the offset.
     let off = ctx.params.v2("distortionMeshOffset");
+    let off = [off[0] + mesh.origin[0], off[1] + mesh.origin[1]];
     let data: Vec<f32> = mesh.d.iter().flat_map(|d| [d[0] as f32, d[1] as f32]).collect();
     let buf = e.data(&data);
     let (scale, o) = (b.scale, b.offset);
@@ -658,6 +661,8 @@ fn repetile(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     if w < 1.0 || h < 1.0 {
         return Some(b);
     }
+    // The same growth cut as the CPU effect, so both render one size.
+    let [l, r, u, d] = effectcraft_effects::repetile_growth(w, h, s, [l, r, u, d]);
     let (nw, nh) = ((w + l + r).round().max(1.0) as u32, (h + u + d).round().max(1.0) as u32);
     if !e.g.fits(nw, nh) {
         return None;

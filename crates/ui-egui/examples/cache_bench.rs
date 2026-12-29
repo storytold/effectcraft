@@ -1,3 +1,5 @@
+//! Use --dir PATH for portable media and disk caches, --direct-gpu with --play and --gpu
+//! to test native 8-bit textures, or --cpu-preview "Performance first" to select a CPU policy.
 //! Background caching benchmark: how fast the RAM preview fills a comp, and where the time goes.
 //!
 //! `cargo run --release -p effectcraft-ui-egui --example cache_bench -- [options]`
@@ -74,18 +76,17 @@ fn clips(dir: &std::path::Path) -> Vec<String> {
 }
 
 fn main() {
-    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/cache-bench");
+    let dir =
+        arg("--dir").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/cache-bench"));
     let mut s = effectcraft_host::session();
     let pool = Arc::new(effectcraft_media::MediaPool::new());
     s.footage = pool.clone();
+    // Never clear an existing directory under a user-supplied media location.
+    let disk_guard;
     if std::env::args().any(|a| a == "--disk") {
-        let disk = dir.join("disk");
-        if let Err(e) = std::fs::remove_dir_all(&disk)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            eprintln!("can't clear the disk cache at {}: {e}", disk.display());
-            std::process::exit(2);
-        }
+        std::fs::create_dir_all(&dir).expect("benchmark directory");
+        disk_guard = tempfile::tempdir_in(&dir).expect("private disk cache");
+        let disk = disk_guard.path();
         s.prefs.disk.disk_cache_enabled = true;
         s.prefs.disk.disk_cache_folder = disk.to_string_lossy().to_string();
         s.configure_disk_cache();
@@ -239,6 +240,11 @@ fn play(session: effectcraft_engine::Session, cid: ItemId, secs: f64, gpu: bool)
         let _ = app.session.execute("comp.open", json!({"comp": cid.0}));
         app.ui.viewer.zoom = Some(1.0);
         app.ui.cache_when_idle = false;
+        app.ui.viewer.direct_gpu = std::env::args().any(|a| a == "--direct-gpu");
+        if let Some(name) = arg("--cpu-preview") {
+            app.ui.viewer.cpu_preview =
+                craft_preview_policy::Mode::ALL.into_iter().find(|m| m.label().eq_ignore_ascii_case(&name)).expect("unknown CPU preview mode");
+        }
         if let (Some(n), Some(c)) = (arg("--res").and_then(|v| v.parse().ok()), Arc::make_mut(&mut app.session.project).comp_mut(cid)) {
             c.resolution = effectcraft_engine::project::Resolution::from_factor(n);
         }
@@ -248,6 +254,19 @@ fn play(session: effectcraft_engine::Session, cid: ItemId, secs: f64, gpu: bool)
     while Instant::now() < ready {
         h.step();
         std::thread::sleep(Duration::from_millis(10));
+    }
+    if gpu {
+        // Cold pipeline builds can outlast the entire measurement. Never
+        // report CPU fallback throughput under a GPU label.
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while h.state().gpu_adapter().is_none() && Instant::now() < deadline {
+            h.step();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if h.state().gpu_adapter().is_none() {
+            eprintln!("GPU unavailable: {:?}", h.state().session.accel_note);
+            std::process::exit(2);
+        }
     }
     h.state().frames.clear();
     let (reply, _r) = std::sync::mpsc::channel();
@@ -285,6 +304,8 @@ fn play(session: effectcraft_engine::Session, cid: ItemId, secs: f64, gpu: bool)
         std::thread::sleep(Duration::from_millis(2));
     }
     let app = h.state();
+    let inspection = effectcraft_ui_egui::control::inspect(app, &h.ctx);
+    println!("gpuPreview        {}", inspection["gpuPreview"]);
     let played = started.map_or(0.0, |t| t.elapsed().as_secs_f64());
     let shown = shown_at.len();
     let frame = fr.map_or(0, |fr| fr.frame_at(app.session.time()));

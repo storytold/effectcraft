@@ -15,6 +15,8 @@ effectcraft-geom = { workspace = true }
 effectcraft-color = { workspace = true }
 effectcraft-keyframe = { workspace = true }
 craft-ecproj-format = { workspace = true }
+# The Dolby Vision configuration footage records (`craft_media::dolby_vision`), saved with serde.
+craft-media = { workspace = true, features = ["serde"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

@@ -1,5 +1,6 @@
 //! Mask motion blur follows the renderer's motion blur gate: the render options (Render
-//! Settings ▸ Motion Blur, previews), the comp's switch and the precomp layers above.
+//! Settings ▸ Motion Blur, previews) and the comp's switch in effect (for a nested comp, the
+//! containing comp's when switches affect nested comps).
 
 use effectcraft_color::Label;
 use effectcraft_keyframe::{Keyframe, ShapePath, Value};
@@ -76,14 +77,33 @@ fn mask_motion_blur_follows_the_render_and_the_comp() {
     assert!(alpha_at_25(&p, cid, true) < 0.01, "the comp's switch off");
 }
 
+/// Nested in a comp with motion blur on, a comp whose own switch is off blurs its masks when
+/// switches affect nested comps (the containing comp's switch decides), and not otherwise.
+#[test]
+fn nested_mask_motion_blur_follows_the_containing_comps_switch() {
+    let (mut p, inner) = project(false);
+    let mut outer = Comp::new(100, 100, FrameRate::FPS_30, Tick::from_seconds_f64(1.0));
+    outer.enable_motion_blur = true;
+    let pre = build::layer(&mut p, &outer, "Inner", LayerSource::Comp { item: inner }, (100, 100), None);
+    outer.layers.push(pre);
+    let oid = p.add_item("Outer", Label::Sandstone, None, ItemKind::Comp(outer.into()));
+    let half = Tick::from_seconds_f64(0.5 / 30.0);
+    let alpha = |nested_switches: bool| {
+        Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, nested_switches, ..Default::default() }).comp_frame(oid, half).get(25, 50)[3]
+    };
+    let a = alpha(true);
+    assert!(a > 0.05 && a < 0.95, "blurred: {a}");
+    assert!(alpha(false) < 0.01, "the nested comp's own switch");
+}
+
 /// Whether mask motion blur may run at all (the render options, Switches Affect Nested Comps with
-/// a precomp layer's switch off) is part of the layer cache key, also for a layer whose own
+/// the containing comp's switch off) is part of the layer cache key, also for a layer whose own
 /// switch is off: a buffer made with the gate open must not serve a render with it closed.
 #[test]
 fn the_mask_motion_blur_gate_keys_the_layer_cache() {
     let (mut p, inner) = project(true);
     let mut outer = Comp::new(100, 100, FrameRate::FPS_30, Tick::from_seconds_f64(1.0));
-    outer.enable_motion_blur = true;
+    outer.enable_motion_blur = false;
     let mut pre = build::layer(&mut p, &outer, "Inner", LayerSource::Comp { item: inner }, (100, 100), None);
     pre.switches.motion_blur = false;
     outer.layers.push(pre);
@@ -97,7 +117,7 @@ fn the_mask_motion_blur_gate_keys_the_layer_cache() {
     };
     let on = RenderOpts { motion_blur: true, nested_switches: true, ..Default::default() };
     let off = RenderOpts { nested_switches: false, ..on };
-    assert!(render(oid, on, false) != render(oid, off, false), "the precomp layer's switch closes the gate");
+    assert!(render(oid, on, false) != render(oid, off, false), "the containing comp's switch closes the gate");
     assert!(render(oid, off, true) == render(oid, off, false));
     assert!(render(oid, on, true) == render(oid, on, false), "not the buffer blurred with the gate open");
     let still = RenderOpts { motion_blur: false, ..on };

@@ -108,7 +108,7 @@ fn import_aep_creates_the_project_items_and_is_undoable() {
 #[test]
 fn losses_are_refused_unless_allowed() {
     let mut s = Session::default();
-    let path = fixture!("077-fx-dropdown-default.aep");
+    let path = fixture!("712-fx-eleven-effects-defaults-on-M.aep");
     let err = s.execute_checked("file.importAep", json!({"path": path})).unwrap_err().to_string();
     assert!(err.contains("effects: 1") && err.contains("allowLosses"), "{err}");
     assert!(s.project.items.is_empty());

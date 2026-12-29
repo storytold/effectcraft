@@ -282,3 +282,42 @@ fn lens_distortion_is_recovered_in_the_bundle_adjustment() {
     let proj = lens.project(k, sp.pos, false).expect("in front");
     assert!((proj[0] - obs[0]).hypot(proj[1] - obs[1]) < 2.0, "{proj:?} vs {obs:?}");
 }
+
+/// A slow sideways move past a distant scene, with features lost after 20 to 50 frames like on
+/// real footage: the reconstruction grows over many keyframes with little parallax between them.
+#[test]
+fn a_slow_long_take_is_solved_to_its_last_frame() {
+    let (f, n, speed, depth) = (1000.0, 400usize, 0.01, 40.0);
+    let cams: Vec<(M3, V3, f64)> = (0..n)
+        .map(|k| {
+            let t = k as f64;
+            let c = [speed * t, 0.05 * (t * 0.03).sin(), 0.3 * (t * 0.01).sin()];
+            let yaw = 0.0015 * t;
+            let fwd = normalize([yaw.sin(), 0.05, yaw.cos()]);
+            let right = normalize(cross([0.0, 1.0, 0.0], fwd));
+            let down = cross(fwd, right);
+            ([right, down, fwd], c, f)
+        })
+        .collect();
+    let t = Truth { cams };
+    let pts = random_points(6000, 2, [depth * 0.4, 0.0, depth], [depth * 2.5, depth * 0.5, depth * 0.6]);
+    let mut tr = tracks_of(&pts, &t, 12, true);
+    let mut rng = Rng(22);
+    let mut cut = vec![];
+    for t0 in &tr.tracks {
+        let mut s = 0usize;
+        while s < t0.pts.len() {
+            let e = (s + 20 + (rng.next_u64() as usize % 31)).min(t0.pts.len());
+            if e - s >= 3 {
+                cut.push(Track2D { id: 0, start: t0.start + s as u32, pts: t0.pts[s..e].to_vec() });
+            }
+            s = e + 1;
+        }
+    }
+    tr.tracks = cut.into_iter().step_by(3).enumerate().map(|(i, t)| Track2D { id: i as u32, ..t }).collect();
+    let s = solve(&tr, &settings(ShotType::FixedAngle, SolveMethod::Auto), None).expect("solve");
+    let unsolved: Vec<usize> = (0..n).filter(|k| !s.frames[*k].solved).collect();
+    assert!(unsolved.is_empty(), "{} frames unsolved, from frame {:?}", unsolved.len(), unsolved.first());
+    let (path, _) = path_error(&s, &t);
+    assert!(path < 0.05, "path {path}");
+}

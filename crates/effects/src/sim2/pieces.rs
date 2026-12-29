@@ -7,15 +7,24 @@ use crate::card3d::mat_mul;
 
 pub(crate) type M3 = [[f64; 3]; 3];
 
-/// Rotation from Euler angles (radians), applied X then Y then Z.
-pub(super) fn rot_xyz(x: f64, y: f64, z: f64) -> M3 {
+/// Rotation by `x`, `y`, `z` (radians) about the axes in `order` (Card Dance's Rotation Order:
+/// 0 XYZ, 1 XZY, 2 YXZ, 3 YZX, 4 ZXY, 5 ZYX; the first named turns first).
+pub(super) fn rot_in_order(x: f64, y: f64, z: f64, order: u32) -> M3 {
     let (sx, cx) = x.sin_cos();
     let (sy, cy) = y.sin_cos();
     let (sz, cz) = z.sin_cos();
     let rx = [[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]];
     let ry = [[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]];
     let rz = [[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]];
-    mat_mul(&rz, &mat_mul(&ry, &rx))
+    let [a, b, c] = match order {
+        1 => [&rx, &rz, &ry],
+        2 => [&ry, &rx, &rz],
+        3 => [&ry, &rz, &rx],
+        4 => [&rz, &rx, &ry],
+        5 => [&rz, &ry, &rx],
+        _ => [&rx, &ry, &rz],
+    };
+    mat_mul(c, &mat_mul(b, a))
 }
 
 /// Rotation by `angle` about unit `axis` (Rodrigues).
@@ -35,7 +44,7 @@ pub(crate) fn rot_axis(axis: [f64; 3], angle: f64) -> M3 {
 }
 
 /// Perspective camera looking down +z at the layer plane z = 0, `d` pixels away, centred on
-/// `c` (buffer pixels): screen = c + (P - c) · d / (d + z).
+/// `c` (buffer pixels): screen = c + (P - c) ֲ· d / (d + z).
 #[derive(Clone, Copy)]
 pub(super) struct Cam {
     pub(super) c: [f64; 2],
@@ -51,7 +60,7 @@ impl Cam {
 /// A planar textured piece ready to draw.
 #[derive(Clone, Copy, Debug)]
 pub struct Piece {
-    /// Screen (buffer px, homogeneous) → piece-local (a, b, w).
+    /// Screen (buffer px, homogeneous) ג†’ piece-local (a, b, w).
     pub inv: [[f64; 3]; 3],
     /// Rest centre of the piece in texture pixels.
     pub c0: [f32; 2],
@@ -203,7 +212,7 @@ impl From<Cam> for Proj {
     }
 }
 
-/// Draw pieces (already sorted far → near) over `out`.
+/// Draw pieces (already sorted far ג†’ near) over `out`.
 pub(crate) fn draw_pieces(out: &mut Image, pieces: &[Piece], front: &Image, back: Option<&Image>) {
     raster(
         out,

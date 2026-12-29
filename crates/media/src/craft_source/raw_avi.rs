@@ -4,8 +4,8 @@ use craft_color::ColorInfo;
 use craft_frame::VideoFrame;
 use craft_media::{ByteSource, avi};
 use craft_media_source::{MediaError, Result, VideoStreamInfo};
-use craft_time::{FrameRate, Tick};
 use craft_video::raw_video::{self, RawFormat, RawPixels};
+use effectcraft_time::{FrameRate, Tick};
 
 pub(super) struct RawAvi {
     format: RawFormat,
@@ -69,6 +69,7 @@ impl RawAvi {
             has_alpha: false,
             bitrate: Some((bytes_per_slot * 8.0 * self.rate.as_f64()) as u64),
             hdr: None,
+            dolby_vision: None,
         }
     }
 

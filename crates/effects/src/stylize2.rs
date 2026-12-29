@@ -398,6 +398,9 @@ fn repetile(ctx: &EffectCtx, b: Buf) -> Buf {
     let blend = (ctx.params.f("blendBorders") / 100.0).clamp(0.0, 1.0);
     let (bw, bh) = (blend * 0.5 * w, blend * 0.5 * h);
     let fade = |d: f64, span: f64| if span > 0.0 && d < span { 0.5 * (1.0 - d / span) as f32 } else { 0.0 };
+    // A huge saved expansion is cut by one factor to the growth budget other growing effects
+    // use (#5020); the GPU path takes the same cut.
+    let [l, r, u, d] = crate::repetile_growth(w, h, s, [l, r, u, d]);
     let (nw, nh) = ((w + l + r).round().max(1.0) as u32, (h + u + d).round().max(1.0) as u32);
     let mut out = Image::new(nw, nh);
     let src = &b.img;
@@ -817,6 +820,99 @@ mod tests {
         for c in 0..4 {
             assert!((a[c] - b[c]).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn repetile_huge_expand_stays_within_budget() {
+        let out = run_at("ec.stylize.ccrepetile", &[("expandRight", num(1e12)), ("expandDown", num(1e12))], ramp(10, 8), 0.0);
+        assert!(f64::from(out.img.width) <= 16384.0 && f64::from(out.img.height) <= 16384.0);
+        assert!(f64::from(out.img.width) * f64::from(out.img.height) <= 16_777_216.0 + 1.0e6);
+        assert!(out.img.width > 10);
+    }
+
+    /// The grown size is the same in layer units at every render scale (#5020): the cut doesn't
+    /// depend on the preview resolution.
+    #[test]
+    fn repetile_growth_is_the_same_at_every_scale() {
+        let run = |scale: f64| {
+            let s = crate::find("ec.stylize.ccrepetile").unwrap();
+            let mut params = Params { values: s.params.iter().map(|p| (p.id.to_string(), p.default.clone())).collect() };
+            for k in ["expandLeft", "expandRight", "expandUp", "expandDown"] {
+                params.values.insert(k.to_string(), num(3000.0));
+            }
+            let img = ramp((2000.0 * scale) as u32, (1000.0 * scale) as u32);
+            let ctx = EffectCtx { params: &params, time: 0.0, layer_size: [2000.0, 1000.0], seed: 1, adjustment: false, env: Default::default() };
+            let out = crate::apply(s, &ctx, Buf { img, offset: [0.0, 0.0], scale });
+            (f64::from(out.img.width) / scale, f64::from(out.img.height) / scale)
+        };
+        let (qw, qh) = run(0.25);
+        let (ew, eh) = run(0.125);
+        // Whole pixels at each scale: within a pixel of each other.
+        assert!((qw - ew).abs() <= 8.0 && (qh - eh).abs() <= 8.0, "{qw}x{qh} vs {ew}x{eh}");
+        // And it is cut: the uncut request is 8000 x 7000.
+        assert!(qw < 6000.0 && qh < 6000.0, "{qw}x{qh}");
+        // The same through the function, in layer units.
+        let g1 = crate::repetile_growth(2000.0, 1000.0, 1.0, [3000.0; 4]);
+        let g4 = crate::repetile_growth(500.0, 250.0, 0.25, [750.0; 4]);
+        for (a, b) in g1.iter().zip(g4) {
+            assert!((a - b * 4.0).abs() < 1e-6, "{g1:?} {g4:?}");
+        }
+    }
+
+    /// Above render scale 1 the buffer itself stays within the side limit and the budget (#5020):
+    /// an output render at 400 % must not allocate four times 16384 px a side.
+    #[test]
+    fn repetile_growth_above_scale_one_bounds_the_buffer() {
+        let s = crate::find("ec.stylize.ccrepetile").unwrap();
+        let mut params = Params { values: s.params.iter().map(|p| (p.id.to_string(), p.default.clone())).collect() };
+        params.values.insert("expandRight".to_string(), num(1e12));
+        let ctx = EffectCtx { params: &params, time: 0.0, layer_size: [40.0, 30.0], seed: 1, adjustment: false, env: Default::default() };
+        let out = crate::apply(s, &ctx, Buf { img: ramp(160, 120), offset: [0.0, 0.0], scale: 4.0 });
+        let (w, h) = (f64::from(out.img.width), f64::from(out.img.height));
+        assert!(w <= 16384.0 && h <= 16384.0, "{w}x{h}");
+        assert!(w * h <= 16_777_216.0 + 1.0e6, "{w}x{h}");
+        assert!(w > 160.0, "{w}");
+        // The function: a 1920 x 1080 layer at 400 % (a 7680 x 4320 buffer).
+        let [l, r, u, d] = crate::repetile_growth(7680.0, 4320.0, 4.0, [0.0, 1e12, 0.0, 0.0]);
+        assert_eq!((l, u, d), (0.0, 0.0, 0.0));
+        assert!(7680.0 + r <= 16384.0 + 1e-6 && r > 1000.0, "{r}");
+    }
+
+    #[test]
+    fn repetile_growth_survives_overflowing_requests() {
+        let budget = 16_777_216.0;
+        for v in [1e150, 1e200, 1e300, f64::MAX] {
+            let [l, r, u, d] = crate::repetile_growth(10.0, 8.0, 1.0, [v, v, v, v]);
+            assert!(l > 1000.0 && r > 1000.0 && u > 1000.0 && d > 1000.0, "{v}: {l} {r} {u} {d}");
+            assert!((10.0 + l + r) * (8.0 + u + d) <= budget * (1.0 + 1e-9), "{v}");
+            assert!(10.0 + l + r <= 16384.0 + 1e-6 && 8.0 + u + d <= 16384.0 + 1e-6, "{v}");
+        }
+    }
+
+    #[test]
+    fn repetile_growth_keeps_proportions_and_limits() {
+        let budget = 16_777_216.0;
+        // 1e12 right vs 100 down: the cut keeps the 1e10:1 ratio, so down stays negligible.
+        let [l, r, u, d] = crate::repetile_growth(10.0, 8.0, 1.0, [0.0, 1e12, 0.0, 100.0]);
+        assert_eq!((l, u), (0.0, 0.0));
+        assert!(r > 1000.0 && d < 1e-3, "{r} {d}");
+        assert!((10.0 + r) * (8.0 + d) <= budget * (1.0 + 1e-9));
+        // Fits already: unchanged.
+        assert_eq!(crate::repetile_growth(10.0, 8.0, 1.0, [1.0, 2.0, 3.0, 4.5]), [1.0, 2.0, 3.0, 4.5]);
+        // Tiny right, large down on 10000 x 1000 (budget 40 Mpx): the stable root lands on it
+        // instead of cancelling to a wrong factor.
+        let budget = 40_000_000.0;
+        let [_, r, _, d] = crate::repetile_growth(10000.0, 1000.0, 1.0, [0.0, 1e-12, 0.0, 10000.0]);
+        assert!((10000.0 + r) * (1000.0 + d) <= budget * (1.0 + 1e-9), "{r} {d}");
+        assert!((10000.0 + r) * (1000.0 + d) >= budget * (1.0 - 1e-6), "{r} {d}");
+        let [_, _, _, d] = crate::repetile_growth(10000.0, 1000.0, 1.0, [0.0, 1e-15, 0.0, 10000.0]);
+        assert!((1000.0 + d) * 10000.0 >= budget * (1.0 - 1e-6), "{d}");
+        // Down only (the linear case): 10000 x 4000.
+        let [_, r, _, d] = crate::repetile_growth(10000.0, 1000.0, 1.0, [0.0, 0.0, 0.0, 10000.0]);
+        assert_eq!(r, 0.0);
+        assert!((d - 3000.0).abs() < 1e-6, "{d}");
+        // Infinite requests give no growth rather than NaN.
+        assert_eq!(crate::repetile_growth(10.0, 8.0, 1.0, [f64::INFINITY, 0.0, 0.0, 5.0]), [0.0; 4]);
     }
 
     #[test]
