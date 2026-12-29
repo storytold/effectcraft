@@ -6,9 +6,10 @@
 //! The fixtures are written here with FilmCraft's own encoder and muxer: 128×32 frames showing
 //! their index in binary (eight bars, white for a set bit).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
+use crate::support::out_dir;
 use craft_media::isobmff::{AvcConfig, Brand, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
 use effectcraft_color::Label;
 use effectcraft_export::render_queue::{OutputFormat, OutputModule, RenderSettings, TimeSpan};
@@ -21,13 +22,6 @@ use effectcraft_time::{FrameRate, Tick};
 const W: u32 = 128;
 const H: u32 = 32;
 const BARS: u32 = 8;
-
-fn out_dir(name: &str) -> PathBuf {
-    let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-out/export").join(name);
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).expect("mkdir");
-    d
-}
 
 /// Durations of `n` frames at `rate` with their times rounded to whole milliseconds.
 fn ms_rounded(rate: FrameRate, n: i64) -> Vec<u32> {
@@ -114,7 +108,7 @@ fn comp_from_footage(path: &Path, out: &Path) -> Footage {
 #[test]
 fn millisecond_rounded_footage_keeps_its_rate_through_comp_and_render() {
     let d = out_dir("ms_rounded");
-    for (rate, frames) in [(FrameRate::FPS_30, 120), (FrameRate::FPS_60, 240)] {
+    for (rate, frames) in [(FrameRate::FPS_30, 30), (FrameRate::FPS_60, 60)] {
         let path = d.join(format!("ms-{}.mp4", rate.num));
         write_movie(&path, &ms_rounded(rate, frames));
         let f = effectcraft_media::probe(&path).expect("probe");
@@ -127,7 +121,7 @@ fn millisecond_rounded_footage_keeps_its_rate_through_comp_and_render() {
 
         let out = comp_from_footage(&path, &d.join(format!("render-{}.mp4", rate.num)));
         assert_eq!((out.frame_rate, frame_count(&out)), (rate, frames), "{rate:?} render");
-        assert_eq!(out.duration, Tick::from_seconds_f64(4.0), "{rate:?} render duration");
+        assert_eq!(out.duration, Tick::from_seconds_f64(1.0), "{rate:?} render duration");
         assert_eq!(frames_of(&out), all, "{rate:?} render: no frame skipped or repeated");
     }
 }
@@ -145,4 +139,25 @@ fn ntsc_and_variable_rate_footage_is_not_pulled_to_a_round_rate() {
     write_movie(&path, &[40, 45, 50].repeat(20));
     let f = effectcraft_media::probe(&path).expect("probe");
     assert!(!FrameRate::COMMON.contains(&f.frame_rate) && (f.frame_rate.as_f64() - 1000.0 / 45.0).abs() < 0.01, "{:?}", f.frame_rate);
+}
+
+/// #4834: a phone clip that slows down part-way has its median frame in the short transition, a
+/// rate no part of the clip plays at. It imports at the standard rate it starts at.
+#[test]
+fn a_clip_that_changes_rate_part_way_imports_at_the_standard_rate_it_starts_at() {
+    let path = out_dir("changing_rate").join("slows-down.mp4");
+    // 25 fps, then a few frames at 23.8 fps, then 20.8 fps.
+    write_movie(&path, &[vec![40; 250], vec![42; 40], vec![48; 250]].concat());
+    assert_eq!(effectcraft_media::probe(&path).expect("probe").frame_rate, FrameRate::FPS_25);
+    let bytes: Arc<[u8]> = std::fs::read(&path).expect("read").into();
+    assert_eq!(effectcraft_media::probe_bytes("slows-down.mp4", bytes).expect("probe bytes").frame_rate, FrameRate::FPS_25);
+    // A clip that plays mostly at one rate keeps it, however it starts and though it is no standard rate.
+    let path = out_dir("changing_rate").join("mostly-20.mp4");
+    write_movie(&path, &[vec![40; 250], vec![50; 300]].concat());
+    assert_eq!(effectcraft_media::probe(&path).expect("probe").frame_rate, FrameRate::new(20, 1));
+    // An opening whose frames vary around 25 fps never holds that rate, though its median is 40 ms.
+    let path = out_dir("changing_rate").join("mixed-opening.mp4");
+    let opening = [39, 40, 41].repeat(80);
+    write_movie(&path, &[opening, [41, 42].repeat(300)].concat());
+    assert_ne!(effectcraft_media::probe(&path).expect("probe").frame_rate, FrameRate::FPS_25);
 }

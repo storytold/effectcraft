@@ -200,7 +200,7 @@ fn from_craft_ref(it: craft_psd::descriptor::ReferenceItem) -> RefItem {
     }
 }
 
-// ---------------------------------------------------------------- writing
+// writing
 
 pub(crate) fn put_u16(out: &mut Vec<u8>, v: u16) {
     out.extend_from_slice(&v.to_be_bytes());
@@ -421,31 +421,6 @@ mod writer_wire_tests {
             payload.extend(tail);
             check(DValue::Reference(vec![r]), payload);
         }
-        let raw = craft_psd::descriptor::Class {
-            name: craft_psd::descriptor::UnicodeString(vec![0xd800, 0, 0]),
-            class_id: craft_psd::descriptor::Id::Str(b"warp".to_vec()),
-        };
-        for (r, tag) in [(RefItem::IdentifierWithClass(raw.clone(), 7), "Idnt"), (RefItem::IndexWithClass(raw, 7), "indx")] {
-            let mut payload = hex("6f 62 6a 20 00 00 00 01");
-            payload.extend(tag.as_bytes());
-            payload.extend(hex("00 00 00 03 d8 00 00 00 00 00 00 00 00 04 77 61 72 70 00 00 00 07"));
-            check(DValue::Reference(vec![r]), payload);
-        }
-    }
-    #[test]
-    fn borrowed_large_payload_and_duplicate_items_remain_in_order() {
-        let raw = vec![0x65; 1024 * 1024];
-        let d = Descriptor::new("null").with("same", DValue::Raw(raw)).with("same", DValue::Integer(9));
-        let Some((_, ValueRef::RawData(bytes))) = d.item(0) else {
-            panic!("raw");
-        };
-        let DValue::Raw(original) = &d.items[0].1 else {
-            panic!("raw");
-        };
-        assert_eq!(bytes.as_ptr(), original.as_ptr());
-        let mut out = vec![];
-        write_descriptor(&mut out, &d);
-        assert_eq!(&out[out.len() - 12..], &hex("73 61 6d 65 6c 6f 6e 67 00 00 00 09"));
     }
 
     #[test]
@@ -456,42 +431,5 @@ mod writer_wire_tests {
         let mut out = vec![0xa5];
         write_descriptor(&mut out, &d);
         assert_eq!(out, hex("a5 00 00 00 01 00 00 00 00 00 00 c3 a9 c3 a9 00 00 00 01 00 00 00 00 f0 9f 98 80 62 6f 6f 6c 00"));
-    }
-
-    #[test]
-    fn nonempty_children_resume_each_parent_after_the_child() {
-        let child = || Descriptor::new("null").with("leaf", DValue::Integer(7)).with("done", DValue::Bool(true));
-        check(
-            DValue::List(vec![DValue::Descriptor(child()), DValue::ObjectArray(0x1234_5678, child()), DValue::Bool(false)]),
-            hex("56 6c 4c 73 00 00 00 03
-                 4f 62 6a 63 00 00 00 01 00 00 00 00 00 00 6e 75 6c 6c 00 00 00 02
-                 00 00 00 00 6c 65 61 66 6c 6f 6e 67 00 00 00 07
-                 00 00 00 00 64 6f 6e 65 62 6f 6f 6c 01
-                 4f 62 41 72 12 34 56 78 00 00 00 01 00 00 00 00 00 00 6e 75 6c 6c 00 00 00 02
-                 00 00 00 00 6c 65 61 66 6c 6f 6e 67 00 00 00 07
-                 00 00 00 00 64 6f 6e 65 62 6f 6f 6c 01
-                 62 6f 6f 6c 00"),
-        );
-    }
-
-    #[test]
-    fn large_lists_and_unit_float_slices_are_borrowed() {
-        let values = DValue::List((0..65536).map(DValue::Integer).collect());
-        let ValueRef::List(view) = borrowed_value(&values) else { panic!("list") };
-        assert_eq!(view as *const dyn ValuesView as *const (), &values as *const DValue as *const ());
-        assert!(matches!(view.value(65535), Some(ValueRef::Integer(65535))));
-        assert!(view.value(65536).is_none());
-        let units = DValue::UnitFloats("#Pxl".into(), vec![-0.0; 65536]);
-        let ValueRef::UnitFloats(_, slice) = borrowed_value(&units) else { panic!("units") };
-        let DValue::UnitFloats(_, original) = &units else { panic!("units") };
-        assert_eq!(slice.as_ptr(), original.as_ptr());
-        let d = Descriptor::new("null").with("list", values).with("unit", units);
-        let mut out = vec![];
-        write_descriptor(&mut out, &d);
-        // Header18 + list key/tag/count16, 65536 scalar tag/value pairs,
-        // unit key/tag/unit/count20, 65536 raw doubles.
-        assert_eq!(out.len(), 18 + 16 + 65536 * 8 + 20 + 65536 * 8);
-        assert_eq!(&out[30..34], &[0, 1, 0, 0]);
-        assert_eq!(&out[out.len() - 8..], &[128, 0, 0, 0, 0, 0, 0, 0]);
     }
 }

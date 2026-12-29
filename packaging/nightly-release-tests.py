@@ -126,7 +126,7 @@ def job_conditions(jobs):
     return found
 
 
-NIGHTLY_PLATFORMS = ("windows-x86_64", "linux-x86_64", "macos-aarch64")
+NIGHTLY_PLATFORMS = ("windows-x86_64", "linux-x86_64", "macos-aarch64", "macos-x86_64")
 # The pinned shared registry enables Windows, Linux and macOS for EffectCraft.
 SIGNER_SECRETS = {
     "AZURE_CERT_PROFILE", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET", "AZURE_SIGNING_ACCOUNT",
@@ -138,6 +138,7 @@ NIGHTLY_TRUST = {
                        "CN=Learning Machines Inc, O=Learning Machines Inc, L=Atlanta, S=Georgia, C=US"),
     "linux-x86_64": ("fingerprint", "2B76741B414AAD6CD33E631213A005C0B9D7C3ED"),
     "macos-aarch64": ("apple_team_id", "DJ6XS33FX8"),
+    "macos-x86_64": ("apple_team_id", "DJ6XS33FX8"),
 }
 
 # Mirrors the storytold release-managers team (id 19837241) minus echelon-robot.
@@ -159,6 +160,8 @@ def producer_platforms(source):
         raise ValueError("platforms must be distinct known nightly targets")
     if "windows-x86_64" not in platforms:
         raise ValueError("the Windows row stays in the producer")
+    if ("macos-aarch64" in platforms) != ("macos-x86_64" in platforms):
+        raise ValueError("the producer must build both macOS architectures together")
     return platforms
 
 
@@ -195,7 +198,7 @@ class TrustedSourcePreparation(unittest.TestCase):
 
     def test_malformed_or_narrowed_platform_lists_are_rejected(self):
         source = (ROOT / ".github/workflows/nightly.yml").read_text()
-        current = "platforms: '[\"windows-x86_64\",\"linux-x86_64\",\"macos-aarch64\"]'"
+        current = "platforms: '[\"windows-x86_64\",\"linux-x86_64\",\"macos-aarch64\",\"macos-x86_64\"]'"
         self.assertIn(current, source)
         for new in ("platforms: '[\"linux-x86_64\"]'",
                     "platforms: '[\"linux-x86_64\",\"macos-aarch64\"]'",
@@ -231,15 +234,21 @@ class TrustedSourcePreparation(unittest.TestCase):
         self.assertTrue(literal_off("${{ false }}"))
         self.assertTrue(literal_off("false && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')"))
 
-    def test_no_nightly_schedule_is_registered(self):
-        for name, event in (("nightly.yml", "workflow_dispatch"),
-                            ("nightly-sign.yml", "workflow_dispatch")):
+    def test_nightly_workflow_triggers_match_reviewed_schedule(self):
+        expected_triggers = {
+            "nightly.yml": ["  schedule:", "  workflow_dispatch:"],
+            "nightly-sign.yml": ["  workflow_dispatch:"],
+            "nightly-dispatch.yml": ["  workflow_run:"],
+        }
+        for name, expected in expected_triggers.items():
             source = (ROOT / ".github/workflows" / name).read_text()
             events = source.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
             triggers = [line for line in events.splitlines() if line.startswith("  ")
                         and not line.startswith("   ") and line.strip() and not line.lstrip().startswith("#")]
             with self.subTest(workflow=name):
-                self.assertEqual(triggers, [f"  {event}:"], "schedule/activation needs explicit review")
+                self.assertEqual(triggers, expected, "schedule/activation needs explicit review")
+        producer_events = (ROOT / ".github/workflows/nightly.yml").read_text().split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+        self.assertIn("    - cron: '0 2 * * *'\n", producer_events)
 
     def test_signer_serialization_contract_is_enforced(self):
         assert_nightly_serialization((ROOT / ".github/workflows/nightly-sign.yml").read_text())
@@ -259,7 +268,7 @@ class TrustedSourcePreparation(unittest.TestCase):
                 assert_nightly_serialization(source.replace(old, new))
 
     def test_no_cache_actions_or_cache_setup_options_in_app_trusted_closure(self):
-        for name in ("nightly.yml", "nightly-sign.yml"):
+        for name in ("nightly.yml", "nightly-sign.yml", "nightly-dispatch.yml"):
             source = (ROOT / ".github/workflows" / name).read_text()
             executable = "\n".join(line for line in source.splitlines()
                                    if not line.lstrip().startswith("#"))
@@ -357,6 +366,7 @@ class NightlyEnabledCallers(unittest.TestCase):
                        "github.event_name == 'workflow_dispatch')",
         "nightly-sign.yml": "github.repository == 'storytold/effectcraft' && github.event_name == 'workflow_dispatch' && "
                             "github.ref == 'refs/heads/nightly-signer' && github.ref_type == 'branch'",
+        "nightly-dispatch.yml": "github.repository == 'storytold/effectcraft' && github.event_name == 'workflow_run'",
     }
 
     def test_enabled_jobs_keep_exact_context_guards(self):
@@ -373,7 +383,8 @@ class NightlyEnabledCallers(unittest.TestCase):
         source = (ROOT / ".github/workflows/nightly.yml").read_text()
         policy = json.loads(INSTALLED_POLICY.read_text())
         self.assertEqual(reviewed_manual_actors(source, policy), RELEASE_MANAGERS)
-        self.assertEqual(policy["automatic_signer_actors"], [], "no automatic signer without a schedule")
+        self.assertEqual(policy["automatic_signer_actors"], ["github-actions[bot]"],
+                         "scheduled runs dispatch via github-actions[bot]")
 
     def test_an_actor_outside_the_release_managers_is_refused(self):
         source = (ROOT / ".github/workflows/nightly.yml").read_text()
@@ -796,9 +807,16 @@ class NightlySignerBranchTrustClosure(unittest.TestCase):
         self.assertIn("github.ref == 'refs/heads/" + SIGNER_BRANCH + "'", guard)
         self.assertNotIn("refs/heads/release", sign, "the signer no longer runs on the stable branch")
         self.assertEqual(re.findall(r"(?m)^      app-name: (\S+)$", sign), ["effectcraft"], "the shared signer needs the reviewed registry app")
-        # This app ships no completion dispatcher yet: that workflow forwards scheduled producers
-        # only, and no schedule is approved. Adding it is part of a reviewed cadence change.
-        self.assertFalse(DISPATCHER.exists(), "a completion dispatcher needs its own reviewed activation")
+        self.assertTrue(DISPATCHER.exists(), "automated scheduled nightlies require nightly-dispatch.yml")
+        dispatch = DISPATCHER.read_text()
+        (_, dispatch_guard), = job_conditions(dispatch.split("\njobs:\n", 1)[1])
+        self.assertFalse(literal_off(dispatch_guard), "nightly-dispatch.yml must be active for scheduled nightlies")
+        self.assertIn("workflows: [EffectCraft unsigned nightly]", dispatch)
+        self.assertIn("refs/heads/" + SIGNER_BRANCH, dispatch)
+        self.assertIn("https://api.github.com/repos/storytold/effectcraft/actions/workflows/nightly-sign.yml/dispatches",
+                      dispatch)
+        self.assertIn("producer.get('event') == 'schedule'", dispatch)
+        self.assertIn("attempt == 1", dispatch)
         self.assertEqual(json.loads(INSTALLED_POLICY.read_text())["release_branch"], SIGNER_BRANCH)
         self.assertFalse((ROOT / "docs/nightly-signing-policy.example.json").exists(),
                          "a policy example must then name the signer branch")

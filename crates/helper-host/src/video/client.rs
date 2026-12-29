@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use super::check_hello;
 use super::jobs::{Jobs, MAX_BYTES_IN_FLIGHT, MAX_FRAMES_IN_FLIGHT, SendError, Verdict};
 use super::wire::{
-    Codec, Colour, Device, EncodeOpen, ErrorCode, HELPER_ARG, MAX_LINE, Plane, Region, Slot, VIDEO_VERSION, VideoReply, VideoRequest, parse_reply, request_line,
+    Codec, Colour, ColourRange, Device, EncodeOpen, ErrorCode, HELPER_ARG, MAX_LINE, Plane, Region, Slot, VIDEO_VERSION, VideoReply, VideoRequest, parse_reply,
+    request_line,
 };
 use crate::blocklist;
 use crate::frames::Exchange;
@@ -139,7 +140,7 @@ struct JobState {
     width: u32,
     height: u32,
     slots: Vec<Slot>,
-    delay: u32,
+    flush: Region,
     sent: VecDeque<Instant>,
     packets: VecDeque<EncodedPacket>,
 }
@@ -149,8 +150,6 @@ pub struct VideoHelper {
     shared: Option<Shared>,
     jobs: Jobs,
     state: HashMap<u64, JobState>,
-    /// The first free byte of the exchange file; reset when no job is open.
-    top: u64,
     devices: Vec<Device>,
     opts: Options,
 }
@@ -175,15 +174,8 @@ impl VideoHelper {
         let file = OpenOptions::new().read(true).write(true).open(exchange.path()).map_err(|e| format!("can't open the frame exchange file: {e}"))?;
         let conn = spawn(&mut cmd)?;
         let first = NEXT_JOB.load(std::sync::atomic::Ordering::Relaxed);
-        let mut helper = VideoHelper {
-            conn: Some(conn),
-            shared: Some(Shared { exchange, file }),
-            jobs: Jobs::new(first),
-            state: HashMap::new(),
-            top: 0,
-            devices: vec![],
-            opts,
-        };
+        let mut helper =
+            VideoHelper { conn: Some(conn), shared: Some(Shared { exchange, file }), jobs: Jobs::new(first), state: HashMap::new(), devices: vec![], opts };
         helper.hello().map_err(|e| e.to_string())?;
         Ok(helper)
     }
@@ -219,19 +211,32 @@ impl VideoHelper {
     /// cancelled, so every job's error reaches its own caller. Settings the device can't do are
     /// refused here too, before anything is opened.
     pub fn open_encoder(&mut self, p: &EncodeParams) -> Result<Opened, VideoError> {
+        self.open_with_limits(p, MAX_FRAMES_IN_FLIGHT, u64::MAX)
+    }
+
+    /// For helpers that acknowledge copied inputs promptly, even when buffering output.
+    /// Use at most two slots and bound this job's exchange regions, including flush space.
+    /// This does not shrink an exchange file grown by a previous job.
+    pub fn open_encoder_bounded(&mut self, p: &EncodeParams, max_exchange_bytes: u64) -> Result<Opened, VideoError> {
+        self.open_with_limits(p, 2, max_exchange_bytes)
+    }
+
+    fn open_with_limits(&mut self, p: &EncodeParams, max_slots: usize, max_exchange_bytes: u64) -> Result<Opened, VideoError> {
         self.alive()?;
         if !self.state.is_empty() {
             return Err(VideoError::Request("a video job is already open on this helper: finish or cancel it first".into()));
         }
-        self.check_supported(p)?;
+        if p.width == 0 || p.height == 0 || !p.width.is_multiple_of(2) || !p.height.is_multiple_of(2) {
+            return Err(VideoError::Job { code: ErrorCode::Unsupported, message: format!("{}×{} is not an even size", p.width, p.height) });
+        }
         let in_len = u64::from(p.width).checked_mul(u64::from(p.height)).and_then(|n| n.checked_mul(3)).map(|n| n / 2).filter(|n| *n <= MAX_BYTES_IN_FLIGHT);
         let Some(in_len) = in_len else {
             let message = format!("a {}×{} picture is larger than {} MiB", p.width, p.height, MAX_BYTES_IN_FLIGHT >> 20);
             return Err(VideoError::Job { code: ErrorCode::Unsupported, message });
         };
         let out_len = (in_len / 4).max(1 << 20);
-        let count = (MAX_BYTES_IN_FLIGHT / in_len).clamp(1, MAX_FRAMES_IN_FLIGHT as u64);
-        let (slots, end) = layout(self.top, in_len, out_len, count);
+        let count = (MAX_BYTES_IN_FLIGHT / in_len).clamp(1, max_slots as u64);
+        let (slots, end) = layout(0, in_len, out_len, count);
         let build = |job| EncodeOpen {
             job,
             device: p.device.clone(),
@@ -247,12 +252,16 @@ impl VideoHelper {
         };
         // A request that can't be written is found before the job, the ids and the regions exist.
         request_line(&VideoRequest::EncodeOpen(build(self.jobs.next_id()))).map_err(VideoError::Request)?;
+        self.check_supported(p)?;
+        let over_budget =
+            || VideoError::Job { code: ErrorCode::Unsupported, message: format!("the video job needs more than {max_exchange_bytes} bytes of exchange space") };
+        if end > max_exchange_bytes {
+            return Err(over_budget());
+        }
         self.grow(end)?;
         let msg = self.jobs.open(build).map_err(|e| VideoError::Request(e.to_string()))?;
         let job = msg.job;
         NEXT_JOB.fetch_max(self.jobs.next_id(), std::sync::atomic::Ordering::Relaxed);
-        self.top = end;
-        self.state.insert(job, JobState { width: p.width, height: p.height, slots, delay: 0, sent: VecDeque::new(), packets: VecDeque::new() });
         self.send(&VideoRequest::EncodeOpen(msg), self.opts.load_timeout)?;
         let (config, delay) = loop {
             match self.receive(self.opts.load_timeout)? {
@@ -261,16 +270,21 @@ impl VideoHelper {
                 None => return Err(self.broke("the video helper did not answer encode.open in time".into())),
             }
         };
-        if let Some(st) = self.state.get_mut(&job) {
-            st.delay = delay;
-        }
         let Some(codec_config) = base64_decode(&config) else {
             return Err(self.broke("the video helper sent a codec_config that is not base64".into()));
         };
+        // Only the opened reply tells us how many outputs the encoder can hold.
+        // Reserve the exact region finish will use before accepting the first input.
+        let flush = Region { offset: end, len: out_len.saturating_mul(u64::from(delay) + 1) };
+        if flush.end().is_none_or(|size| size > max_exchange_bytes) {
+            self.cancel(job)?;
+            return Err(over_budget());
+        }
+        self.state.insert(job, JobState { width: p.width, height: p.height, slots, flush, sent: VecDeque::new(), packets: VecDeque::new() });
         Ok(Opened { job, codec_config, delay })
     }
 
-    /// Send one picture. Waits for a reply when 8 frames or 256 MiB are already out.
+    /// Send one picture. Waits for a reply when the slot or byte limit is reached.
     pub fn submit(&mut self, job: u64, picture: &Picture) -> Result<(), VideoError> {
         self.alive()?;
         self.drain(job)?;
@@ -317,14 +331,9 @@ impl VideoHelper {
         while self.state.get(&job).is_some_and(|st| !st.sent.is_empty()) {
             self.wait_for_reply(job)?;
         }
-        let (out_len, delay) = match self.state.get(&job) {
-            Some(st) => (st.slots.iter().map(|s| s.out.len).max().unwrap_or(0), st.delay),
-            None => return Err(VideoError::Request("no such video job".into())),
-        };
-        let out = Region { offset: align(self.top), len: out_len.saturating_mul(u64::from(delay) + 1) };
+        let out = self.state.get(&job).ok_or_else(|| VideoError::Request("no such video job".into()))?.flush;
         let Some(out_end) = out.end() else { return Err(VideoError::Request("the flush region is too large".into())) };
         self.grow(out_end)?;
-        self.top = out_end;
         self.jobs.start_flush(job, out).map_err(|e| VideoError::Request(e.to_string()))?;
         self.send(&VideoRequest::EncodeFlush { job, out }, self.opts.load_timeout)?;
         // The batch and `encode.flushed` share one timeout.
@@ -359,9 +368,6 @@ impl VideoHelper {
         self.jobs.close(job).map_err(|e| VideoError::Request(e.to_string()))?;
         self.send(&VideoRequest::EncodeClose { job }, self.opts.frame_timeout)?;
         self.state.remove(&job);
-        if self.state.is_empty() {
-            self.top = 0;
-        }
         Ok(())
     }
 
@@ -375,21 +381,26 @@ impl VideoHelper {
             Codec::H264 => "h264",
             Codec::Hevc => "hevc",
         };
-        if p.width == 0 || p.height == 0 || !p.width.is_multiple_of(2) || !p.height.is_multiple_of(2) {
-            return refuse(format!("{}×{} is not an even size", p.width, p.height));
-        }
         let Some(device) = self.devices.iter().find(|d| d.id == p.device) else {
             return refuse(format!("the video helper has no device {}", p.device));
         };
-        let Some(caps) = device.encode.iter().find(|c| c.codec == codec) else {
-            return refuse(format!("{} can't encode {codec}", device.name));
-        };
-        let fits = p.width >= caps.min_size[0] && p.height >= caps.min_size[1] && p.width <= caps.max_size[0] && p.height <= caps.max_size[1];
-        if !fits {
-            return refuse(format!(
-                "{} encodes {codec} from {}×{} to {}×{}",
-                device.name, caps.min_size[0], caps.min_size[1], caps.max_size[0], caps.max_size[1]
-            ));
+        if p.rate.contains(&0) || p.bitrate_kbps == 0 || p.keyint == 0 {
+            return refuse("the frame rate, bitrate and keyframe interval must be positive".into());
+        }
+        if p.colour.range != ColourRange::Limited {
+            return refuse("the video helper requires limited range".into());
+        }
+        // A device can advertise several configurations for a codec. Never combine
+        // the size of one with the profile, depth or rate control of another.
+        if !device.encode.iter().any(|caps| {
+            caps.codec == codec
+                && (caps.min_size[0]..=caps.max_size[0]).contains(&p.width)
+                && (caps.min_size[1]..=caps.max_size[1]).contains(&p.height)
+                && caps.profiles.contains(&p.profile)
+                && caps.bit_depths.contains(&8)
+                && caps.rate_control.iter().any(|mode| mode == "bitrate")
+        }) {
+            return refuse(format!("{} can't encode 8-bit {codec} profile {} at {}×{} with bitrate control", device.name, p.profile, p.width, p.height));
         }
         Ok(())
     }
@@ -536,15 +547,9 @@ impl VideoHelper {
         self.shared = None;
         let _ = conn.child.kill();
         let started = Instant::now();
-        loop {
-            match conn.child.try_wait() {
-                Ok(None) if started.elapsed() < self.opts.stop_wait => std::thread::sleep(Duration::from_millis(10)),
-                Ok(None) => {
-                    log::warn!("video helper: still running {} s after it was killed; giving up on it", self.opts.stop_wait.as_secs());
-                    break;
-                }
-                Ok(Some(_)) | Err(_) => break,
-            }
+        let stopped = poll_exit(|| matches!(conn.child.try_wait(), Ok(None)), || self.opts.stop_wait.saturating_sub(started.elapsed()), std::thread::sleep);
+        if !stopped {
+            log::warn!("video helper: still running {} s after it was killed; giving up on it", self.opts.stop_wait.as_secs());
         }
         if count && blocklist::note_crash(BLOCK_ID) {
             log::warn!("video helper: stopped {} times, turned off", blocklist::CRASH_LIMIT);
@@ -577,6 +582,21 @@ impl Drop for VideoHelper {
     fn drop(&mut self) {
         self.stop(false);
     }
+}
+
+/// Poll once even at a zero timeout so an already exited child is reaped. Most
+/// helpers exit promptly, but a slow exit should not keep a CPU busy.
+fn poll_exit(mut running: impl FnMut() -> bool, mut remaining: impl FnMut() -> Duration, mut sleep: impl FnMut(Duration)) -> bool {
+    let mut delay = Duration::from_micros(100);
+    while running() {
+        let left = remaining();
+        if left.is_zero() {
+            return false;
+        }
+        sleep(delay.min(left));
+        delay = (delay * 2).min(Duration::from_millis(10));
+    }
+    true
 }
 
 fn align(n: u64) -> u64 {
@@ -708,6 +728,20 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_polls_back_off_and_never_sleep_past_the_remaining_budget() {
+        let mut waits = vec![];
+        let mut polls = [true, true, true, false].into_iter();
+        assert!(poll_exit(|| polls.next().unwrap(), || Duration::from_secs(1), |d| waits.push(d)));
+        assert!(waits[0] < waits[1] && waits[1] < waits[2]);
+
+        let mut left = [Duration::from_nanos(1), Duration::ZERO].into_iter();
+        assert!(!poll_exit(|| true, || left.next().unwrap(), |d| waits.push(d)));
+        assert_eq!(waits.last(), Some(&Duration::from_nanos(1)));
+        assert!(poll_exit(|| false, || Duration::ZERO, |_| panic!("already exited")));
+        assert!(!poll_exit(|| true, || Duration::ZERO, |_| panic!("no time left")));
+    }
 
     #[test]
     fn base64_decodes_with_and_without_padding_and_refuses_other_characters() {

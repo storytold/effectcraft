@@ -326,6 +326,24 @@ impl Accountant {
         alive.iter().map(|h| h.bytes()).fold(0, usize::saturating_add)
     }
 
+    /// The bytes the holders hold now by [`MemoryHolder::name`] (holders of the same name summed,
+    /// in the order they registered), for Help ▸ System Compatibility Report: together they are
+    /// what [`Accountant::total`] gives at the same moment.
+    pub fn holdings(&self) -> Vec<(&'static str, usize)> {
+        let h = self.holders.lock().unwrap_or_else(PoisonError::into_inner);
+        let alive: Vec<Arc<dyn MemoryHolder>> = h.iter().filter_map(|r| r.holder.upgrade()).collect();
+        drop(h);
+        let mut by_name: Vec<(&'static str, usize)> = Vec::new();
+        for holder in &alive {
+            let (name, bytes) = (holder.name(), holder.bytes());
+            match by_name.iter_mut().find(|(n, _)| *n == name) {
+                Some((_, held)) => *held = held.saturating_add(bytes),
+                None => by_name.push((name, bytes)),
+            }
+        }
+        by_name
+    }
+
     /// Bytes freed by the accountant so far.
     pub fn freed(&self) -> usize {
         self.freed.load(Ordering::Relaxed)
@@ -671,6 +689,19 @@ mod tests {
             acc.note_growth(200);
         }
         assert!(frames.held() <= 1600 + 200, "{}", frames.held());
+    }
+
+    /// #4771: what each kind of holder holds, holders of the same name summed, adds up to the
+    /// total the accountant reports.
+    #[test]
+    fn holdings_by_name_add_up_to_the_total() {
+        let layers = Fake::new("layer cache", &[(0, 300, 1)]);
+        let frames = Fake::new("footage frames", &[(0, 100, 1), (0, 50, 1)]);
+        let more_frames = Fake::new("footage frames", &[(0, 25, 1)]);
+        let (acc, _held) = accountant(usize::MAX, &[&layers, &frames, &more_frames]);
+        let holdings = acc.holdings();
+        assert_eq!(holdings, vec![("layer cache", 300), ("footage frames", 175)]);
+        assert_eq!(holdings.iter().map(|(_, b)| b).sum::<usize>(), acc.total());
     }
 
     /// Holders that went away are forgotten; no budget means nothing is freed.

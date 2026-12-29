@@ -10,9 +10,8 @@
 //! layers. The raster / render pass runs here: items are binned into 16 × 16 tiles on the CPU
 //! and `fxm_raster` composites each pixel's items in the CPU's order with the CPU's shading
 //! (colours that depend on the layer's own pixels — refracting rain, star-burst and hair-root
-//! colours, bubble refraction — are sampled per pixel from the layer texture). Piece plans read
-//! the layer's pixels on the CPU (gradient maps and textures default to the layer), so those
-//! effects read the frame back once. Shatter's wireframe views draw their lines as sprites
+//! colours, bubble refraction — are sampled per pixel from the layer texture). Piece plans with
+//! gradient maps or CPU texture samples read the frame back once. Shatter's wireframe views draw their lines as sprites
 //! (`effects::pixel_plan`); Foam's User Defined texture, Environment Map and flow-map preview
 //! are drawn by `fx_particles` over the bubble sprites (`effects::foam_full_plan`). Sprite
 //! layers and back-less piece plans too large for one item table are drawn in several passes
@@ -28,21 +27,7 @@ use crate::effects::{GBuf, gaussian_blur};
 pub(crate) const KERNELS: &[&str] = &["fxm_raster", "fxm_post", "fxm_mercury", "fxm_drizzle", "fxm_wave", "fxm_caustics"];
 
 /// Effect ids implemented here.
-pub(crate) const IDS: &[&str] = &[
-    "ec.sim.ccrainfall",
-    "ec.sim.ccsnowfall",
-    "ec.sim.ccstarburst",
-    "ec.sim.ccbubbles",
-    "ec.sim.ccdrizzle",
-    "ec.sim.cchair",
-    "ec.sim.ccmrmercury",
-    "ec.sim.caustics",
-    "ec.sim.waveworld",
-    "ec.sim.foam",
-    "ec.sim.shatter",
-    "ec.sim.carddance",
-    "ec.transition.cardwipe",
-];
+pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::SIM;
 
 /// Largest item table (floats) the raster kernel takes; bigger plans render on the CPU.
 const MAX_FLOATS: usize = 1 << 24;
@@ -73,7 +58,7 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
     }
 }
 
-// ---------------------------------------------------------------- tiled item raster
+// tiled item raster
 
 /// Items with their integer pixel bounds, binned into tiles (sim::raster's bands, finer).
 pub(crate) struct Items {
@@ -245,7 +230,7 @@ pub(crate) fn sprite_layer(e: &mut Enc, src: &GpuImage, plan: &SpritePlan) -> Op
     ch.finish(e, src)
 }
 
-// ---------------------------------------------------------------- CC Bubbles / Mr. Mercury
+// CC Bubbles / Mr. Mercury
 
 fn bubbles(e: &mut Enc, ctx: &EffectCtx, b: GBuf, geo: &effectcraft_effects::Buf) -> Option<GBuf> {
     let (w, h) = (b.img.width, b.img.height);
@@ -297,7 +282,7 @@ fn norm3(v: [f32; 3]) -> [f32; 3] {
     if l > 1e-9 { [v[0] / l, v[1] / l, v[2] / l] } else { [0.0, -1.0, 0.0] }
 }
 
-// ---------------------------------------------------------------- CC Drizzle
+// CC Drizzle
 
 fn drizzle(e: &mut Enc, ctx: &EffectCtx, b: GBuf, geo: &effectcraft_effects::Buf) -> Option<GBuf> {
     let pr = ctx.params;
@@ -336,7 +321,7 @@ fn drizzle(e: &mut Enc, ctx: &EffectCtx, b: GBuf, geo: &effectcraft_effects::Buf
     Some(GBuf { img: out, ..b })
 }
 
-// ---------------------------------------------------------------- Wave World (Height Map)
+// Wave World (Height Map)
 
 fn wave_height(e: &mut Enc, ctx: &EffectCtx, b: GBuf, st: &effectcraft_effects::Waves, depth: Option<&[f32]>) -> Option<GBuf> {
     let pr = ctx.params;
@@ -360,11 +345,14 @@ fn wave_height(e: &mut Enc, ctx: &EffectCtx, b: GBuf, st: &effectcraft_effects::
     Some(GBuf { img: out, ..b })
 }
 
-// ---------------------------------------------------------------- pieces
-
 fn pieces(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
-    // Planning reads the layer (gradient maps and textures default to it).
-    let img = e.download(&b.img)?;
+    // Only Gradient order can sample the input during Card Wipe planning. Keep the
+    // dimensions for fitting a back layer. The raster pass samples the original texture.
+    let img = if id == "ec.transition.cardwipe" && ctx.params.e("flipOrder") != 8 {
+        Image { width: b.img.width, height: b.img.height, data: Vec::new() }
+    } else {
+        e.download(&b.img)?
+    };
     let cpu = effectcraft_effects::Buf { img, offset: b.offset, scale: b.scale };
     if id == "ec.sim.shatter" {
         // The rendered pieces or the wireframe views' lines.
@@ -430,8 +418,6 @@ pub(crate) fn piece_pass(e: &mut Enc, b: GBuf, plan: &effectcraft_effects::Piece
     let img = raster(e, items, 3, false, &front, back.as_ref(), p, w, h)?;
     Some(GBuf { img, ..b })
 }
-
-// ---------------------------------------------------------------- Caustics
 
 fn caustics(e: &mut Enc, ctx: &EffectCtx, b: GBuf, geo: &effectcraft_effects::Buf) -> Option<GBuf> {
     let st = effectcraft_effects::caustics_setup(ctx, geo);

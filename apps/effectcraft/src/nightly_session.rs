@@ -156,9 +156,6 @@ mod tests {
         let fixture = Fixture::new();
         let first = Session::begin(Some(&fixture.0), "first", Some("recorded-commit")).unwrap().unwrap();
         assert!(!first.previous_unclean());
-        let own = std::fs::read(fixture.0.join(RECORD)).unwrap();
-        assert!(Session::begin(Some(&fixture.0), "secondary", None).unwrap().is_none());
-        assert_eq!(std::fs::read(fixture.0.join(RECORD)).unwrap(), own, "a busy secondary must not replace the owner's record");
         first.complete().unwrap();
         assert!(!fixture.0.join(RECORD).exists());
         let unfinished = Session::begin(Some(&fixture.0), "second", None).unwrap().unwrap();

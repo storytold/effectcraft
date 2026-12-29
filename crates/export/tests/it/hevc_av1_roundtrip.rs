@@ -9,20 +9,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::support::write_tone;
-use effectcraft_color::Label;
+use crate::support::{H, W, check_frame, project};
 use effectcraft_export::render_queue::{
     AudioOutput, CodecProfile, OpusApplication, OutputFormat, OutputModule, RateControlMode, RenderSettings, TimeSpan, WebmVideoCodec,
 };
 use effectcraft_export::{Job, Progress, export};
 use effectcraft_media::MediaPool;
-use effectcraft_project::{Comp, ItemId, ItemKind, LayerSource, Project, Solid, build};
+use effectcraft_project::{ItemId, Project};
 use effectcraft_raster::Image;
 use effectcraft_render::{FootageSource, NoFootage};
-use effectcraft_time::{FrameRate, Tick};
+use effectcraft_time::Tick;
 
-const W: u32 = 64;
-const H: u32 = 48;
-const BG: [f32; 3] = [0.1, 0.1, 0.4];
 const FRAMES: u64 = 12;
 
 fn out_dir(name: &str) -> PathBuf {
@@ -32,25 +29,25 @@ fn out_dir(name: &str) -> PathBuf {
     d
 }
 
-fn project(audio: Option<&Path>) -> (Project, ItemId) {
-    let mut p = Project::default();
-    let mut comp = Comp::new(W, H, FrameRate::new(10, 1), Tick::from_seconds_f64(1.2));
-    comp.background = BG;
-    let sid = p.add_item("Red", Label::Red, None, ItemKind::Solid(Solid { color: [1.0, 0.0, 0.0], width: 32, height: H, pixel_aspect: 1.0 }));
-    let mut l = build::layer(&mut p, &comp, "Red", LayerSource::Solid { item: sid }, (32, H), None);
-    l.in_point = comp.frame_rate.tick_of(5);
-    comp.layers.push(l);
-    if let Some(path) = audio {
-        let f = effectcraft_media::probe(path).expect("probe wav");
-        let fid = p.add_item("tone.wav", Label::SeaFoam, None, ItemKind::Footage(f));
-        let l = build::layer(&mut p, &comp, "tone", LayerSource::Footage { item: fid }, (0, 0), None);
-        comp.layers.push(l);
-    }
-    let cid = p.add_item("Comp 1", Label::Sandstone, None, ItemKind::Comp(comp.into()));
-    (p, cid)
+fn run(p: &Project, cid: ItemId, footage: &dyn FootageSource, om: &OutputModule, path: &Path) -> effectcraft_export::Report {
+    let mut last = Progress::default();
+    let r = run_with_progress(p, cid, footage, om, path, &mut |pr| {
+        last = *pr;
+        true
+    })
+    .expect("export");
+    assert_eq!((last.done, r.frames), (FRAMES, FRAMES));
+    r
 }
 
-fn run(p: &Project, cid: ItemId, footage: &dyn FootageSource, om: &OutputModule, path: &Path) -> effectcraft_export::Report {
+fn run_with_progress(
+    p: &Project,
+    cid: ItemId,
+    footage: &dyn FootageSource,
+    om: &OutputModule,
+    path: &Path,
+    progress: &mut dyn FnMut(&Progress) -> bool,
+) -> Result<effectcraft_export::Report, effectcraft_export::ExportError> {
     let s = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
     let path = path.to_string_lossy().to_string();
     let job = Job {
@@ -66,30 +63,37 @@ fn run(p: &Project, cid: ItemId, footage: &dyn FootageSource, om: &OutputModule,
         nested_switches: true,
         options: Default::default(),
     };
-    let mut last = Progress::default();
-    let r = export(&job, &mut |pr| {
-        last = *pr;
-        true
-    })
-    .expect("export");
-    assert_eq!((last.done, r.frames), (FRAMES, FRAMES));
-    r
+    export(&job, progress)
 }
 
-fn px(img: &Image, x: u32, y: u32) -> [f32; 4] {
-    img.data[img.idx(x, y)]
-}
-
-fn near(a: [f32; 3], b: [f32; 3], tol: f32) -> bool {
-    a.iter().zip(b).all(|(x, y)| (x - y).abs() <= tol)
-}
-
-fn check_frame(img: &Image, k: u64, tol: f32) {
-    let corner = px(img, 2, 2);
-    assert!(near([corner[0], corner[1], corner[2]], BG, tol), "frame {k} corner {corner:?}");
-    let c = px(img, img.width / 2, img.height / 2);
-    let want = if k >= 5 { [1.0, 0.0, 0.0] } else { BG };
-    assert!(near([c[0], c[1], c[2]], want, tol), "frame {k} centre {c:?} want {want:?}");
+#[test]
+fn cancelling_during_repeated_hevc_gops_discards_the_movie() {
+    let (p, cid) = project(None);
+    let om = module(OutputFormat::Hevc, 2);
+    let path = out_dir("hevc-cancel").join("comp.mp4");
+    // One thread => one stream (closed GOPs encode in parallel only with more) and two-frame
+    // batches: the first progress call precedes file creation, so cancel on a later call and
+    // prove the partial movie existed.
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    let result = pool.install(|| {
+        run_with_progress(&p, cid, &NoFootage, &om, &path, &mut |pr| {
+            if pr.done < 4 {
+                true
+            } else {
+                // A new movie is staged privately until it is complete, so the partial
+                // file lives in the output folder's cleanup directory, not at its name.
+                let staged = std::fs::read_dir(path.parent().unwrap())
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .filter(|e| e.file_name().to_string_lossy().starts_with(".effectcraft-cleanup-"))
+                    .any(|dir| std::fs::read_dir(dir.path()).is_ok_and(|mut files| files.next().is_some()));
+                assert!(staged, "cancel must happen after the movie file is created");
+                false
+            }
+        })
+    });
+    assert!(matches!(result, Err(effectcraft_export::ExportError::Cancelled)));
+    assert!(!path.exists());
 }
 
 /// Import our file through the media layer and check every frame.
@@ -114,7 +118,7 @@ fn have(tool: &str) -> bool {
 /// `codec|w|h|pix_fmt|frames` of the video stream, or `None` without ffprobe.
 fn ffprobe_video(path: &Path) -> Option<String> {
     if !have("ffprobe") {
-        eprintln!("ffprobe not found: skipping the oracle");
+        crate::ffmpeg_skip("ffprobe not found: skipping the oracle");
         return None;
     }
     let out = Command::new("ffprobe")
@@ -129,7 +133,7 @@ fn ffprobe_video(path: &Path) -> Option<String> {
     // container: pix_fmt and the counted frames come back unknown/N/A, describing the build
     // rather than our output. Skip the oracle, as when ffprobe is absent.
     if s.contains("|unknown|") || s.ends_with("|N/A") {
-        eprintln!("ffprobe cannot decode this codec here: skipping the oracle ({s})");
+        crate::ffmpeg_skip(&format!("ffprobe cannot decode this codec here: skipping the oracle ({s})"));
         return None;
     }
     Some(s)
@@ -138,7 +142,7 @@ fn ffprobe_video(path: &Path) -> Option<String> {
 /// Decode every frame with ffmpeg (no errors allowed) and check frames 0, 4, 5 and the last.
 fn ffmpeg_check(path: &Path, decoder: Option<&str>, tol: f32) {
     if !have("ffmpeg") {
-        eprintln!("ffmpeg not found: skipping the oracle decode");
+        crate::ffmpeg_skip("ffmpeg not found: skipping the oracle decode");
         return;
     }
     let dir = path.with_extension("ffmpeg");
@@ -153,7 +157,7 @@ fn ffmpeg_check(path: &Path, decoder: Option<&str>, tol: f32) {
     // Same as ffprobe: an ffmpeg without this codec's decoder cannot judge our output, so the
     // oracle skips instead of failing (the in-repo decode above already proved the frames).
     if !out.status.success() && err.contains("no decoder found") {
-        eprintln!("ffmpeg cannot decode this codec here: skipping the oracle decode ({err})");
+        crate::ffmpeg_skip(&format!("ffmpeg cannot decode this codec here: skipping the oracle decode ({err})"));
         return;
     }
     assert!(out.status.success() && err.is_empty(), "ffmpeg ({decoder:?}) failed on {}: {}", path.display(), err);
@@ -175,6 +179,7 @@ fn module(format: OutputFormat, keyint: u32) -> OutputModule {
 /// Key-frame flags of the MP4 video samples (via ffprobe), or `None` without it.
 fn ffprobe_keyframes(path: &Path) -> Option<Vec<bool>> {
     if !have("ffprobe") {
+        crate::ffmpeg_skip("ffprobe not found: skipping the key-frame oracle");
         return None;
     }
     let out = Command::new("ffprobe")
@@ -292,6 +297,8 @@ fn webm_low_bitrate_opus_modes() {
             let out =
                 Command::new("ffmpeg").args(["-v", "error", "-xerror", "-i"]).arg(&path).args(["-map", "0:a", "-f", "null", "-"]).output().expect("ffmpeg");
             assert!(out.status.success() && out.stderr.is_empty(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+        } else {
+            crate::ffmpeg_skip("ffmpeg not found: skipping the audio oracle");
         }
     }
 }
@@ -299,4 +306,87 @@ fn webm_low_bitrate_opus_modes() {
 fn rms(v: impl Iterator<Item = f32>) -> f32 {
     let (s, n) = v.fold((0.0f64, 0usize), |(s, n), x| (s + (x as f64) * (x as f64), n + 1));
     (s / n.max(1) as f64).sqrt() as f32
+}
+
+/// Both opacities round to the same undithered 8-bit matte. A deep render into
+/// 10-bit video must still distinguish them, including the separate WebM writer.
+#[test]
+fn deep_mattes_survive_movie_packing() {
+    use effectcraft_export::render_queue::{Channels, ColorDepth};
+    let d = out_dir("deep-matte");
+    let (mut p, cid) = project(None);
+    let settings = RenderSettings {
+        time_span: TimeSpan::Custom { start: Tick::ZERO, end: Tick::from_seconds_f64(0.1) },
+        color_depth: ColorDepth::Bpc16,
+        ..Default::default()
+    };
+    for format in [OutputFormat::Hevc, OutputFormat::Av1, OutputFormat::WebM, OutputFormat::ProRes] {
+        let mut om = module(format, 1);
+        om.codec.profile = CodecProfile::Main10;
+        om.codec.quality = 100;
+        om.webm_codec = WebmVideoCodec::Av1;
+        om.channels = Channels::Alpha;
+        let mut encode = |opacity| {
+            let layer = &mut p.comp_mut(cid).unwrap().layers[0];
+            layer.in_point = Tick::ZERO;
+            layer.props.prop_mut("transform/opacity").unwrap().value = effectcraft_keyframe::Value::Scalar(opacity);
+            let path = d.join(format!("{format:?}-{opacity}.{}", format.extension()));
+            let job = Job {
+                project: &p,
+                footage: &NoFootage,
+                expr: None,
+                accel: None,
+                comp: cid,
+                settings: &settings,
+                output: &om,
+                path: path.to_str().unwrap(),
+                sink: None,
+                nested_switches: true,
+                options: Default::default(),
+            };
+            export(&job, &mut |_| true).unwrap();
+            let footage = effectcraft_media::probe(&path).unwrap();
+            let frame = MediaPool::new().frame_at(&footage, Tick::ZERO).unwrap();
+            let centre = crate::support::px(&frame, W / 2, H / 2)[0];
+            (std::fs::read(path).unwrap(), centre)
+        };
+        let (low, a) = encode(50.02);
+        let (high, b) = encode(50.36);
+        assert!(low != high, "{format:?} lost sub-8-bit coverage");
+        // File metadata alone could change the bytes. Check the actual matte too.
+        assert!(a < b, "{format:?} decoded coverage {a} did not increase at {b}");
+    }
+}
+
+#[test]
+fn parallel_closed_gops_match_serial_movie_bytes() {
+    use effectcraft_export::render_queue::Channels;
+
+    // One and two threads both mux two frames per batch. Five-frame GOPs
+    // cross those boundaries and leave a short final GOP on a reused encoder.
+    let serial = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    let parallel = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    let (p, cid) = project(None);
+    let dir = out_dir("closed-gops");
+    for (format, codec) in [
+        (OutputFormat::Hevc, WebmVideoCodec::Vp9),
+        (OutputFormat::Av1, WebmVideoCodec::Vp9),
+        (OutputFormat::WebM, WebmVideoCodec::Av1),
+        (OutputFormat::WebM, WebmVideoCodec::Vp9),
+    ] {
+        let mut om = module(format, 5);
+        om.audio = AudioOutput::On;
+        om.webm_codec = codec;
+        if format == OutputFormat::WebM && codec == WebmVideoCodec::Vp9 {
+            om.channels = Channels::Rgba;
+        } else {
+            om.codec.profile = CodecProfile::Main10;
+        }
+        let bytes = |pool: &rayon::ThreadPool, name| {
+            let path = dir.join(name);
+            pool.install(|| run(&p, cid, &NoFootage, &om, &path));
+            std::fs::read(path).unwrap()
+        };
+        assert!(bytes(&serial, "serial") == bytes(&parallel, "parallel"), "{format:?} {codec:?}");
+    }
 }

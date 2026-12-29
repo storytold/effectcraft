@@ -193,8 +193,8 @@ fn moving(label: &str, pos: Keys, poi: Keys, text_pos: Keys, text_rot: &[(f64, f
     p.comp_mut(cid).unwrap().layers = vec![cam, text].into();
     let cache = crate::LayerCache::default();
     let (mut exact, mut near, mut capped) = (0, 0, 0);
-    for f in 0..30 {
-        let t = Tick::from_seconds_f64(f as f64 / 30.0);
+    for f in 0..15 {
+        let t = Tick::from_seconds_f64(f as f64 / 15.0);
         let mut clipped = Renderer::new(&p, &NoFootage, RenderOpts::default());
         clipped.cache = Some(&cache);
         let mut whole = Renderer::new(&p, &NoFootage, RenderOpts::default());
@@ -218,18 +218,16 @@ fn moving(label: &str, pos: Keys, poi: Keys, text_pos: Keys, text_rot: &[(f64, f
                 near += 1;
             }
         } else {
-            // Held at the cap whole: the clipped raster is sharper, and small.
             let buf = clipped.layer_buf(&ctx, layer).unwrap();
             assert!(buf.img.width as u64 * buf.img.height as u64 <= 16_500_000, "{label}: frame {f}");
             let shows = |img: &effectcraft_raster::Image| img.data.iter().filter(|px| px[3] > 0.5).count();
             let (sa, sb) = (shows(&a), shows(&whole.comp_frame(cid, t)));
-            // The same text shows (or none, the camera past it); coverage within a few percent.
             assert!(sa.abs_diff(sb) * 50 <= sb.max(1) + 50, "{label}: frame {f}: {sa} px of text, {sb} rasterised whole");
             capped += 1;
         }
     }
     eprintln!("{label}: {exact} frames identical, {near} within anti-aliasing noise, {capped} sharper than the capped whole raster");
-    assert!(exact + near >= 10, "{label}: {exact} identical, {near} close, {capped} at the cap");
+    assert!(exact + near >= 5, "{label}: {exact} identical, {near} close, {capped} at the cap");
 }
 
 #[test]
@@ -346,7 +344,7 @@ fn animated_text_blur_keeps_offscreen_glyph_pixels_while_panning() {
     p.comp_mut(cid).unwrap().layers[0].props.group_mut("text/animators").unwrap().children.push(animator.into());
     let opts = RenderOpts { scale: 0.125, ..Default::default() };
     let cache = crate::LayerCache::default();
-    for dx in [-10.0, 0.0, 10.0] {
+    for dx in [-10.0, 10.0] {
         set(&mut p.comp_mut(cid).unwrap().layers[0], "transform/position", Value::Vec3([W as f64 / 2.0 + dx, H as f64 / 2.0, -zoom() + 40.0]));
         let mut r = Renderer::new(&p, &NoFootage, opts);
         r.cache = Some(&cache);

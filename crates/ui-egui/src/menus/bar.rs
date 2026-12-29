@@ -208,7 +208,13 @@ fn menu_nodes(
                 let browsing = nav.browsing();
                 let egui::InnerResponse { inner, response } = ui.menu_button((gutter(false), shown.as_str()), |ui| {
                     ui.set_min_width(if children.len() > 30 { 200.0 } else { 240.0 });
-                    crate::widgets::menu_scroll(ui, browsing, |ui| menu_nodes(app, ui, children, clicked, nav, depth + 1));
+                    crate::widgets::menu_scroll(ui, browsing, |ui| {
+                        if label == "Blending Mode" {
+                            ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| menu_nodes(app, ui, children, clicked, nav, depth + 1));
+                        } else {
+                            menu_nodes(app, ui, children, clicked, nav, depth + 1);
+                        }
+                    });
                 });
                 let response = browse_hover(nav, response);
                 nav.entry(ui, depth, &response, true);
@@ -305,7 +311,11 @@ fn menu_entry(app: &EffectcraftApp, ui: &mut egui::Ui, e: &MenuEntry) -> egui::R
         return out.response;
     }
     let mut b = egui::Button::new((check, label));
-    if let Some(s) = entry_shortcut(app, e) {
+    let shortcut = entry_shortcut(app, e).or_else(|| {
+        // Display the context-sensitive marker key without registering a second native accelerator.
+        (e.command == "layer.addMarker").then(|| app.session.shortcuts().shortcut_of("comp.addMarker", &Value::Null).map(str::to_owned)).flatten()
+    });
+    if let Some(s) = shortcut {
         b = b.shortcut_text(shortcut_text(&s));
     }
     ui.add_enabled(enabled, b)

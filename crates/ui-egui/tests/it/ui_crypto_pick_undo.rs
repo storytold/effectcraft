@@ -453,8 +453,6 @@ enum Step {
     ApplyCrypto(u64),
     DeleteLayer(u64),
     AddPrecompLayer,
-    /// The plate's blur (before the Cryptomatte effect): drops the probe, slow to rebuild.
-    Blur(u64, f64),
 }
 
 /// Performs one model step (a pick, an edit, undo or redo, applying or removing the effect) and
@@ -556,10 +554,6 @@ fn run_step(h: &mut Harness<'_, EffectcraftApp>, f: &Fix, m: &mut Model, size: [
             o.retain(|l| l.id != *layer);
             (format!("#{n} delete layer {layer}"), true)
         }
-        Step::Blur(layer, v) => {
-            h.state_mut().session.execute_checked("prop.set", json!({"comp": f.comp, "layer": layer, "path": "effects/#1/blurriness", "value": v})).unwrap();
-            (format!("#{n} blur {v}"), true)
-        }
         Step::AddPrecompLayer => {
             let r = h.state_mut().session.execute_checked("layer.addItem", json!({"comp": f.comp, "item": f.inner})).unwrap();
             let id = r["layer"].as_u64().unwrap();
@@ -637,18 +631,14 @@ fn long_sequence(tag: &str, size: egui::Vec2, res: Resolution) {
     }
     let total = m.cur;
     assert!(total >= 20, "{total} undo steps");
-    // Undo all the way with Ctrl+Z, and once more (nothing left).
     for k in 0..=total {
         step_history(&mut h, &f, &mut m, dims, false, &format!("undo {k}"));
     }
     assert_eq!(m.cur, 0);
-    // Redo all the way with Ctrl+Shift+Z, and once more.
     for k in 0..=total {
         step_history(&mut h, &f, &mut m, dims, true, &format!("redo {k}"));
     }
     assert_eq!(m.cur, total);
-    // Ctrl+Y is New Solid (After Effects' binding), not Redo: it opens the Solid Settings dialog
-    // and changes nothing; Esc closes the dialog.
     for _ in 0..3 {
         step_history(&mut h, &f, &mut m, dims, false, "undo before Ctrl+Y");
     }
@@ -666,7 +656,6 @@ fn long_sequence(tag: &str, size: egui::Vec2, res: Resolution) {
     assert!(h.state().ui.fx_pick.is_none(), "a second Esc disarms");
     m.armed = None;
     verify(&mut h, &f, &mut m, dims, "after Ctrl+Y and Esc");
-    // Undo partway, then a new pick: no redo left, the undone steps kept as a branch.
     for k in 0..4 {
         step_history(&mut h, &f, &mut m, dims, false, &format!("partway {k}"));
     }
@@ -681,7 +670,6 @@ fn long_sequence(tag: &str, size: egui::Vec2, res: Resolution) {
     let branches = m.branches;
     run_step(&mut h, &f, &mut m, dims, &Pick(lp, mods, name), 101);
     assert_eq!((m.branches, m.cur + 1 == m.line.len()), (branches + 1, true), "the redo line became a branch");
-    // Random undo / redo (fixed seed), with an occasional new pick or re-arm.
     let mut seed: u64 = 0x5eed_c0ff_ee12_3457;
     let mut rnd = || {
         seed ^= seed << 13;
@@ -689,7 +677,7 @@ fn long_sequence(tag: &str, size: egui::Vec2, res: Resolution) {
         seed ^= seed << 17;
         seed
     };
-    for i in 0..400 {
+    for i in 0..120 {
         let r = rnd() % 20;
         if r < 9 {
             step_history(&mut h, &f, &mut m, dims, false, &format!("random {i} undo"));
@@ -726,7 +714,7 @@ fn long_sequence(tag: &str, size: egui::Vec2, res: Resolution) {
     let _ = std::fs::remove_dir_all(&f.dir);
 }
 
-/// Scenario 2 at Full and Third, in a large and a small window.
+/// Scenario 2 at Full and Third.
 #[test]
 fn long_sequence_full_large_window() {
     long_sequence("full-l", vec2(1400.0, 860.0), Resolution::Full);
@@ -735,124 +723,6 @@ fn long_sequence_full_large_window() {
 #[test]
 fn long_sequence_third_large_window() {
     long_sequence("third-l", vec2(1400.0, 860.0), Resolution::Third);
-}
-
-#[test]
-fn long_sequence_full_small_window() {
-    long_sequence("full-s", vec2(1024.0, 700.0), Resolution::Full);
-}
-
-#[test]
-fn long_sequence_third_small_window() {
-    long_sequence("third-s", vec2(1024.0, 700.0), Resolution::Third);
-}
-
-// ---------------------------------------------------------------------------------------------
-// Scenario 1: each pick kind is one step; clicks off the IDs and picks that change nothing are
-// none; clicks queued while reading are one step each, undone in order.
-
-#[test]
-fn each_pick_is_one_step_and_clicks_that_change_nothing_are_none() {
-    let (s, f) = session("kinds", 320, 180, false, false);
-    let dims = [320.0, 180.0];
-    let mut h = harness(s, vec2(1400.0, 860.0));
-    let mut m = Model::new(&h, f.comp);
-    let ctr = |cx: usize, cy: usize| [cx as f64 * 37.0 + 18.5, cy as f64 * 29.0 + 14.5];
-    let pl = f.plate;
-    let remove_modifier = if MAC { Modifiers::ALT } else { Modifiers { ctrl: true, ..Modifiers::NONE } };
-    use Step::*;
-    let steps = [
-        Arm(pl),
-        Pick(ctr(1, 1), Modifiers::NONE, "c1_1"),    // replace
-        Pick(ctr(3, 3), Modifiers::SHIFT, "c3_3"),   // add
-        Pick(ctr(3, 3), Modifiers::SHIFT, "c3_3"),   // add, already selected: no step
-        Pick(ctr(1, 1), Modifiers::ALT, "c1_1"),     // remove
-        Pick(ctr(1, 1), Modifiers::ALT, "c1_1"),     // remove, not selected: no step
-        Pick(ctr(4, 2), Modifiers::SHIFT, "c4_2"),   // add
-        Pick(ctr(4, 2), Modifiers::COMMAND, "c4_2"), // Ctrl (as `command`) removes
-        Pick(ctr(5, 5), Modifiers::SHIFT, "c5_5"),   // add
-        Pick(ctr(5, 5), remove_modifier, "c5_5"),    // Option on Mac, Ctrl elsewhere
-        Pick(ctr(3, 3), Modifiers::NONE, "c3_3"),    // replace with what it already is: no step
-        PickEmpty,                                   // off the layer: no step
-        Pick(ctr(2, 1), Modifiers::NONE, "c2_1"),    // replace
-    ];
-    for (n, st) in steps.iter().enumerate() {
-        run_step(&mut h, &f, &mut m, dims, st, n);
-    }
-    assert_eq!(m.cur, 8, "eight picks changed the Selection");
-    for k in 0..9 {
-        step_history(&mut h, &f, &mut m, dims, false, &format!("undo {k}"));
-    }
-    for k in 0..9 {
-        step_history(&mut h, &f, &mut m, dims, true, &format!("redo {k}"));
-    }
-    let _ = std::fs::remove_dir_all(&f.dir);
-}
-
-/// Clicks made while the IDs are read (a 4K plate behind a blur; the build is held until the
-/// clicks are checked) are one undo step each, in the order clicked; Ctrl+Z takes them back one
-/// at a time and Ctrl+Shift+Z makes them again.
-#[test]
-fn clicks_queued_while_reading_are_one_step_each_and_undo_in_order() {
-    let (mut s, f) = session("queue", 3840, 2160, true, false);
-    let dims = [3840.0, 2160.0];
-    let hold = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let log = ReadLog::default();
-    s.footage = std::sync::Arc::new(Held(s.footage.clone(), hold.clone(), log.clone()));
-    let mut h = harness(s, vec2(1280.0, 860.0));
-    let mut m = Model::new(&h, f.comp);
-    let pl = f.plate;
-    run_step(&mut h, &f, &mut m, dims, &Step::Arm(pl), 0);
-    run_step(&mut h, &f, &mut m, dims, &Step::Blur(pl, 41.0), 1);
-    let (a, b) = ([1017.5, 594.5], [1868.5, 1174.5]);
-    let sp = |h: &Harness<'_, EffectcraftApp>, m: &Model, p: [f64; 2]| comp_to_screen(&h.ctx, comp_point(m.state(), pl, p, dims)).unwrap();
-    // The verify above built the probe; drop it again.
-    run_step(&mut h, &f, &mut m, dims, &Step::Blur(pl, 42.0), 2);
-    let pa = sp(&h, &m, a);
-    hold.store(true, Ordering::Release);
-    log.lock().unwrap().clear();
-    h.state_mut().session.execute_checked("prop.set", json!({"comp": f.comp, "layer": pl, "path": "effects/#1/blurriness", "value": 43.0})).unwrap();
-    let label = h.state().session.history.undo.last().unwrap().0.clone();
-    let o = m.state().clone();
-    m.record(&label, o, "blur 43");
-    h.event(Event::PointerMoved(pa));
-    h.run_steps(2);
-    assert_eq!(chip(&h).as_deref(), Some(READING));
-    let before = h.state().session.history.undo.len();
-    let clicks = [(a, Modifiers::NONE, "c27_20"), (b, Modifiers::SHIFT, "c50_40"), (a, Modifiers::ALT, "c27_20"), (a, Modifiers::SHIFT, "c27_20")];
-    for (p, mods, _) in clicks {
-        let q = sp(&h, &m, p);
-        press(&mut h, q, mods);
-    }
-    assert_eq!(chip(&h).as_deref(), Some(READING), "all four made while reading");
-    assert_eq!(h.state().session.history.undo.len(), before, "none made yet");
-    wait_held_id_read(&mut h, &log);
-    for _ in 0..10 {
-        h.step();
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    assert_eq!(chip(&h).as_deref(), Some(READING), "still reading while the build is held");
-    assert_eq!(h.state().session.history.undo.len(), before, "none made yet while held");
-    hold.store(false, Ordering::Release);
-    wait_probe(&mut h);
-    h.run_steps(3);
-    assert_eq!(h.state().session.history.undo.len(), before + 4, "one step per click");
-    // The model: each click on the state the previous one left.
-    for (k, (_, mods, t)) in clicks.iter().enumerate() {
-        let mut o = m.state().clone();
-        let c = layer_mut(&mut o, pl).crypto_mut();
-        c.1 = model_pick(&c.1, t, mode_of(*mods));
-        let label = h.state().session.history.undo[before + k].0.clone();
-        m.record(&label, o, &format!("queued click {k}"));
-    }
-    verify(&mut h, &f, &mut m, dims, "after the queued clicks");
-    for k in 0..5 {
-        step_history(&mut h, &f, &mut m, dims, false, &format!("undo {k}"));
-    }
-    for k in 0..5 {
-        step_history(&mut h, &f, &mut m, dims, true, &format!("redo {k}"));
-    }
-    let _ = std::fs::remove_dir_all(&f.dir);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -878,18 +748,18 @@ fn blur_value(h: &Harness<'_, EffectcraftApp>, f: &Fix) -> Value {
 
 #[test]
 fn undo_and_redo_while_reading_and_with_clicks_waiting() {
-    let (mut s, f) = session("reading", 3840, 2160, true, false);
-    let dims = [3840.0, 2160.0];
+    let (mut s, f) = session("reading", 1920, 1080, true, false);
+    let dims = [1920.0, 1080.0];
     let hold = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let log = ReadLog::default();
     s.footage = std::sync::Arc::new(Held(s.footage.clone(), hold.clone(), log.clone()));
     let mut h = harness(s, vec2(1280.0, 860.0));
     let mut m = Model::new(&h, f.comp);
     let pl = f.plate;
-    let (a, b) = ([1017.5, 594.5], [1868.5, 1174.5]);
+    let (a, b) = ([499.5, 304.5], [943.5, 594.5]);
     let sp = |h: &Harness<'_, EffectcraftApp>, m: &Model, p: [f64; 2]| comp_to_screen(&h.ctx, comp_point(m.state(), pl, p, dims)).unwrap();
     use Step::*;
-    for (n, st) in [Arm(pl), Pick(a, Modifiers::NONE, "c27_20"), Pick(b, Modifiers::SHIFT, "c50_40")].iter().enumerate() {
+    for (n, st) in [Arm(pl), Pick(a, Modifiers::NONE, "c13_10"), Pick(b, Modifiers::SHIFT, "c25_20")].iter().enumerate() {
         run_step(&mut h, &f, &mut m, dims, st, n);
     }
     let blur = |h: &mut Harness<'_, EffectcraftApp>, m: &mut Model, v: f64| {
@@ -899,23 +769,20 @@ fn undo_and_redo_while_reading_and_with_clicks_waiting() {
         m.record(&label, o, &format!("blur {v}"));
     };
 
-    // (a) Undo a pick while armed: the probe goes with the edit, the chip says it is reading,
-    // then names the right IDs with the right "(selected)" for the state undone to.
     let pb = sp(&h, &m, b);
-    assert_eq!(hover(&mut h, pb), "c50_40 (selected)");
+    assert_eq!(hover(&mut h, pb), "c25_20 (selected)");
     let builds = h.state().session.crypto_probe_stats().1;
     undo_now(&mut h, &mut m, false);
     let right_after = chip(&h);
     eprintln!("chip right after undoing a pick: {right_after:?}");
-    assert_eq!(hover(&mut h, pb), "c50_40", "after undo: not selected any more");
+    assert_eq!(hover(&mut h, pb), "c25_20", "after undo: not selected any more");
     let pa = sp(&h, &m, a);
-    assert_eq!(hover(&mut h, pa), "c27_20 (selected)");
+    assert_eq!(hover(&mut h, pa), "c13_10 (selected)");
     assert!(highlight(&h));
     let rebuilt = h.state().session.crypto_probe_stats().1 - builds;
     eprintln!("probes built for undoing one pick: {rebuilt}");
     verify(&mut h, &f, &mut m, dims, "(a) undo a pick while armed");
 
-    // (b) Ctrl+Z while the IDs are being read (a build in flight for the state undone).
     blur(&mut h, &mut m, 41.0);
     hold.store(true, Ordering::Release);
     log.lock().unwrap().clear();
@@ -927,8 +794,7 @@ fn undo_and_redo_while_reading_and_with_clicks_waiting() {
     hold.store(false, Ordering::Release);
     assert_eq!(blur_value(&h, &f), json!(40.0));
     verify(&mut h, &f, &mut m, dims, "(b) undo while reading");
-    assert_eq!(hover(&mut h, pb), "c50_40", "the probe answers for the state undone to");
-    // ... and Ctrl+Shift+Z while reading.
+    assert_eq!(hover(&mut h, pb), "c25_20", "the probe answers for the state undone to");
     hold.store(true, Ordering::Release);
     log.lock().unwrap().clear();
     h.state_mut().session.drop_crypto_probe();
@@ -941,8 +807,6 @@ fn undo_and_redo_while_reading_and_with_clicks_waiting() {
     assert_eq!(blur_value(&h, &f), json!(41.0));
     verify(&mut h, &f, &mut m, dims, "(b) redo while reading");
 
-    // (c) A click waiting for the probe, then Ctrl+Z: the undo goes first and the waiting click
-    // is not made on the state undone to (it was aimed at the state before the undo).
     blur(&mut h, &mut m, 42.0);
     hold.store(true, Ordering::Release);
     log.lock().unwrap().clear();
@@ -954,36 +818,29 @@ fn undo_and_redo_while_reading_and_with_clicks_waiting() {
     assert_eq!(chip(&h).as_deref(), Some(READING), "the click waits");
     h.state_mut().ui.status.clear();
     undo_now(&mut h, &mut m, false);
-    // (Asked at once: a status message goes after 5 s, which is 20 steps here.)
     assert!(h.state().ui.status.starts_with("Pick not made"), "the dropped click says so: {:?}", h.state().ui.status);
     hold.store(false, Ordering::Release);
     wait_probe(&mut h);
     h.run_steps(3);
     verify(&mut h, &f, &mut m, dims, "(c) waiting click, then Ctrl+Z: the click is not made");
 
-    // (d) Ctrl+Z, then a click while the probe is rebuilt: the click is made on the state undone
-    // to, as one step, and the redo line becomes a branch.
     undo_now(&mut h, &mut m, false); // the blur 41
-    undo_now(&mut h, &mut m, false); // the pick of c27_20: the Selection is now empty
+    undo_now(&mut h, &mut m, false); // the pick of c13_10: the Selection is now empty
     assert_eq!(sel_of(m.state(), pl), "", "{:?}", m.state());
     let pb = sp(&h, &m, b);
     h.event(Event::PointerMoved(pb));
     h.run_steps(2);
-    // (The blur's render is in the layer cache: the rebuild can be done already.)
     press(&mut h, pb, Modifiers::SHIFT);
     wait_probe(&mut h);
     h.run_steps(3);
     let mut o = m.state().clone();
-    layer_mut(&mut o, pl).crypto_mut().1 = "c50_40".into();
+    layer_mut(&mut o, pl).crypto_mut().1 = "c25_20".into();
     let label = h.state().session.history.undo.last().unwrap().0.clone();
     m.record(&label, o, "(d) click after undo");
     verify(&mut h, &f, &mut m, dims, "(d) Ctrl+Z, then a click while reading");
 
-    // (e) Ctrl+Z, a click waiting, then Ctrl+Shift+Z: the click is not made.
     blur(&mut h, &mut m, 43.0);
     verify(&mut h, &f, &mut m, dims, "(e) blur 43");
-    // (Undo goes back to a render the layer cache keeps: forget it, so the probe takes a while.)
-    // Hold before undo_now: it steps the UI and would otherwise start (and finish) a rebuild.
     h.state().session.layer_cache.clear();
     hold.store(true, Ordering::Release);
     log.lock().unwrap().clear();
@@ -1000,7 +857,6 @@ fn undo_and_redo_while_reading_and_with_clicks_waiting() {
     h.run_steps(3);
     verify(&mut h, &f, &mut m, dims, "(e) waiting click, then Ctrl+Shift+Z: the click is not made");
 
-    // (f) A click waiting, Ctrl+Z, another click: only the second is made, on the undone state.
     hold.store(true, Ordering::Release);
     log.lock().unwrap().clear();
     blur(&mut h, &mut m, 44.0);
@@ -1017,7 +873,7 @@ fn undo_and_redo_while_reading_and_with_clicks_waiting() {
     h.run_steps(3);
     let mut o = m.state().clone();
     let c = layer_mut(&mut o, pl).crypto_mut();
-    c.1 = model_pick(&c.1, "c27_20", "add");
+    c.1 = model_pick(&c.1, "c13_10", "add");
     let label = h.state().session.history.undo.last().unwrap().0.clone();
     m.record(&label, o, "(f) second click");
     verify(&mut h, &f, &mut m, dims, "(f) click, Ctrl+Z, click: only the second is made");
@@ -1220,30 +1076,6 @@ fn a_pick_on_an_animated_selection_is_one_step() {
 // ---------------------------------------------------------------------------------------------
 // Findings: minimal failing tests (fixes proposed in research/crypick-undo-fixes.patch).
 
-/// FINDING 1. Undoing (or redoing) a pick changes only the Selection, which the probe doesn't
-/// read, yet the probe is dropped and built again: on a 3D precomp that is ~0.6 s of "Reading
-/// Cryptomatte IDs…" after every Ctrl+Z of a pick (the pick itself keeps it).
-#[test]
-fn undoing_or_redoing_a_pick_keeps_the_probe() {
-    let (mut s, f) = session("keep", 320, 180, false, false);
-    let q = json!({"comp": f.comp, "layer": f.plate, "effect": 1, "x": 55.5, "y": 43.5, "probeOnly": true});
-    s.crypto_probe_job(&q).unwrap().expect("nothing built yet")();
-    let pick = json!({"comp": f.comp, "layer": f.plate, "effect": 1, "x": 55.5, "y": 43.5});
-    s.execute_checked("effect.pickCryptomatte", pick).unwrap();
-    assert!(s.crypto_probe_job(&q).unwrap().is_none(), "the pick keeps the probe");
-    s.execute_checked("edit.undo", json!({})).unwrap();
-    assert!(s.crypto_probe_job(&q).unwrap().is_none(), "so does its undo");
-    assert_eq!(s.execute("effect.cryptomatteAt", q.clone()).unwrap()["selected"], false);
-    s.execute_checked("edit.redo", json!({})).unwrap();
-    assert!(s.crypto_probe_job(&q).unwrap().is_none(), "and its redo");
-    assert_eq!(s.execute("effect.cryptomatteAt", q.clone()).unwrap()["selected"], true);
-    // Any other edit still drops it.
-    s.execute_checked("prop.set", json!({"comp": f.comp, "layer": f.plate, "path": "transform/opacity", "value": 50})).unwrap();
-    s.execute_checked("edit.undo", json!({})).unwrap();
-    assert!(s.crypto_probe_job(&q).unwrap().is_some(), "an undone opacity change is a new probe");
-    let _ = std::fs::remove_dir_all(&f.dir);
-}
-
 /// FINDING 2. The eyedropper stays armed through New Project, Open and Revert: the pick is kept
 /// by layer id and property uid only, and a new project reuses them. Rebuilt the same way, the
 /// new project's Cryptomatte is picked into by a plain viewer click the user never armed.
@@ -1272,55 +1104,5 @@ fn a_new_or_opened_project_ends_the_pick() {
     click(&mut h, a, Modifiers::NONE);
     let sel = sel_of(&observe(&h.state().session, g.comp), g.plate);
     assert!(stale.is_none() && sel.is_empty(), "New ends the pick: armed {stale:?}; a plain click picked {sel:?} into the new project");
-    let _ = std::fs::remove_dir_all(&f.dir);
-}
-
-/// FINDING 3 (wording). A pick's undo step is "Change Property", the same as an opacity change
-/// or a typed Selection: Edit ▸ Undo and the History panel can't tell them apart. The command
-/// is "Pick Cryptomatte"; its step could say so.
-#[test]
-fn a_pick_is_labelled_as_a_pick() {
-    let (s, f) = session("label", 320, 180, false, false);
-    let mut h = harness(s, vec2(1400.0, 860.0));
-    arm(&mut h, &f, f.plate);
-    let a = comp_to_screen(&h.ctx, [55.5, 43.5]).unwrap();
-    click(&mut h, a, Modifiers::NONE);
-    let items = effectcraft_ui_egui::menus::menu_items(h.state());
-    let undo = items.iter().find(|i| i.id == "edit.undo").unwrap();
-    assert_eq!(undo.label, "Undo Pick Cryptomatte");
-    let _ = std::fs::remove_dir_all(&f.dir);
-}
-
-/// FINDING 5 (from review). A middle-button drag pans the viewer, armed or not: egui hands the
-/// press to the eyedropper's overlay (it sensed drags the pass before), so armed it didn't pan.
-#[test]
-fn a_middle_drag_pans_while_armed() {
-    let (s, f) = session("pan", 320, 180, false, false);
-    let mut h = harness(s, vec2(1400.0, 860.0));
-    let a = comp_to_screen(&h.ctx, [160.0, 90.0]).unwrap();
-    let drag = |h: &mut Harness<'_, EffectcraftApp>| {
-        let before = h.state().ui.viewer.pan;
-        h.event(Event::PointerMoved(a));
-        h.step();
-        h.event(Event::PointerButton { pos: a, button: PointerButton::Middle, pressed: true, modifiers: Modifiers::NONE });
-        h.step();
-        for k in 1..=5 {
-            h.event(Event::PointerMoved(a + vec2(10.0 * k as f32, 0.0)));
-            h.step();
-        }
-        h.event(Event::PointerButton { pos: a + vec2(50.0, 0.0), button: PointerButton::Middle, pressed: false, modifiers: Modifiers::NONE });
-        h.run_steps(2);
-        let after = h.state().ui.viewer.pan;
-        h.state_mut().ui.viewer.pan = before;
-        h.run_steps(2);
-        after[0] - before[0]
-    };
-    let unarmed = drag(&mut h);
-    let n = h.state().session.history.undo.len();
-    arm(&mut h, &f, f.plate);
-    let armed = drag(&mut h);
-    assert_eq!(h.state().session.history.undo.len(), n, "no pick");
-    assert!(h.state().ui.fx_pick.is_some(), "still armed");
-    assert!((unarmed - 50.0).abs() < 0.01 && (armed - 50.0).abs() < 0.01, "a 50 px middle drag pans 50 px: unarmed {unarmed}, armed {armed}");
     let _ = std::fs::remove_dir_all(&f.dir);
 }

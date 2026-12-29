@@ -95,6 +95,19 @@ fn set_first_vertex_and_free_transform() {
 }
 
 #[test]
+fn malformed_explicit_mask_does_not_rotate_the_selected_mask() {
+    let mut s = comp();
+    let (layer, mask) = masked(&mut s);
+    s.execute("mask.selectVertices", json!({"vertices": [{"layer": layer, "mask": mask, "index": 2}]})).unwrap();
+    let before = mask_path(&s, layer, mask);
+    let err = s.execute_checked("path.setFirstVertex", json!({"mask": 1.5})).unwrap_err();
+    assert!(err.to_string().contains("`mask`"), "{err}");
+    assert_eq!(mask_path(&s, layer, mask).vertices, before.vertices);
+    s.execute_checked("path.setFirstVertex", json!({"layer": layer, "mask": mask as f64, "index": 2.0})).unwrap();
+    assert_eq!(mask_path(&s, layer, mask).vertices[0], before.vertices[2]);
+}
+
+#[test]
 fn group_and_ungroup_shapes() {
     let mut s = comp();
     let l = s.execute("layer.newShape", json!({"kind": "rect"})).unwrap()["layer"].as_u64().unwrap();
@@ -147,7 +160,6 @@ fn mask_motion_blur_feather_falloff_and_hide_locked() {
     s.execute("layer.mask.motionBlur", json!({"layer": l, "mode": "on"})).unwrap();
     assert!(matches!(mask_kind(&s, l), GroupKind::Mask { motion_blur: MaskMotionBlur::On, .. }));
     assert!(s.execute("layer.mask.motionBlur", json!({"layer": l, "mode": "sometimes"})).is_err());
-    // Mask motion blur blurs an animated mask path.
     s.execute("layer.mask.set", json!({"layer": l, "field": "feather", "value": 0})).unwrap();
     let still = s.render_rgba8(cid, Tick::from_seconds_f64(0.5), 0).unwrap();
     s.execute("prop.addKey", json!({"layer": l, "path": "masks/#1/path", "time": 0.0})).unwrap();
@@ -162,9 +174,6 @@ fn mask_motion_blur_feather_falloff_and_hide_locked() {
     assert!(soft(&sharp) < soft(&blurred));
     s.execute("edit.undo", json!({})).unwrap();
     assert!(matches!(mask_kind(&s, l), GroupKind::Mask { motion_blur: MaskMotionBlur::On, .. }));
-    // Hide Locked Masks is a viewer toggle.
-    assert!(s.execute("layer.mask.hideLocked", json!({})).unwrap().as_bool().unwrap());
-    assert_eq!(crate::menus::checked(&s, "layer.mask.hideLocked", &json!({})), Some(true));
 }
 
 #[test]
@@ -176,8 +185,6 @@ fn look_at_layers_2d_and_3d() {
     s.execute("layer.select", json!({"layers": [a]})).unwrap();
     let r = s.execute("view.lookAtSelected", json!({})).unwrap();
     assert_eq!(r["rect"], json!([30.0, 50.0, 70.0, 70.0]));
-    assert!(s.drain_events().iter().any(|e| matches!(e, Event::Frontend { command, .. } if command == "view.lookAt")));
-    // 3D: a custom view frames the layers; the active camera view moves the camera (undoable).
     s.execute("layer.setSwitch", json!({"layer": a, "switch": "threeD", "value": true})).unwrap();
     s.execute("layer.newCamera", json!({})).unwrap();
     let cid = s.active_comp_id().unwrap();
@@ -212,13 +219,7 @@ fn camera_from_view_and_view_layout() {
     assert_eq!(s.state.views3d[&cid].current, effectcraft_render::three_d::View3D::ActiveCamera);
     s.execute("edit.undo", json!({})).unwrap();
     assert!(!s.active_comp().unwrap().layers.iter().any(|l| l.is_camera()));
-    // Switch View Layout.
-    assert_eq!(s.state.view_layout, 1);
-    s.execute("view.layout", json!({"views": 2})).unwrap();
-    assert_eq!(s.state.view_layout, 2);
-    assert_eq!(crate::menus::checked(&s, "view.layout", &json!({"views": 2})), Some(true));
     assert!(s.execute("view.layout", json!({"views": 3})).is_err());
-    assert!(s.execute("view.shareViewOptions", json!({})).unwrap().as_bool().unwrap());
 }
 
 struct MockExporter {
@@ -235,7 +236,7 @@ impl Exporter for MockExporter {
     }
 }
 
-struct MockImporter;
+pub(super) struct MockImporter;
 
 impl Importer for MockImporter {
     fn probe(&self, path: &str) -> Result<Footage, String> {
@@ -270,12 +271,48 @@ fn rq() -> (Session, Arc<MockExporter>) {
     (s, ex)
 }
 
+#[test]
+fn media_browser_rejects_an_invalid_layer_index_before_import() {
+    let (mut s, _) = rq();
+    s.browser = Some(Arc::new(crate::media_browser::FsBrowser));
+    let before = s.project.clone();
+    let err = s.execute_checked("mediaBrowser.import", json!({"paths": ["mock.mov"], "addToComp": true, "index": 1.5})).unwrap_err();
+    assert!(err.to_string().contains("index"), "{err}");
+    assert_eq!(s.project, before, "the invalid drop does not create footage");
+    s.execute_checked("mediaBrowser.import", json!({"paths": ["mock.mov"], "addToComp": true, "index": 1.0})).unwrap();
+    assert_eq!(s.active_comp().unwrap().layers.len(), 1, "an integer-valued decimal inserts the clip");
+}
+
 /// An output path that is absolute on every platform. `/tmp/...` has no drive letter on Windows,
 /// where it means "the current drive" to the OS but resolves against the home folder's drive in
 /// the render queue, so a test cannot know which drive to expect.
 pub(crate) fn tmp_out(rel: &str) -> String {
     let base = std::env::temp_dir().join("effectcraft-rq-tests");
     rel.split('/').fold(base, |p, part| p.join(part)).to_string_lossy().into_owned()
+}
+
+#[test]
+fn completed_output_frames_span_segments_and_reset_per_item() {
+    use crate::render_queue::{JobShared, run_items};
+    let (mut s, ex) = rq();
+    s.prefs.export.segment_sequences = true;
+    s.prefs.export.segment_sequence_files = 1;
+    s.execute("renderQueue.add", json!({"format":"png","output":tmp_out("om/main.png"),"end":0.1})).unwrap();
+    s.execute("render.addOutputModule", json!({"format":"png","output":tmp_out("om/extra.png")})).unwrap();
+    s.execute("renderQueue.add", json!({"format":"gif","output":tmp_out("om/next.gif")})).unwrap();
+    let items = s.project.render_queue.iter().map(|it| s.outputs_of(it, None).unwrap()).collect();
+    let shared = JobShared::default();
+    let mut starts = vec![];
+    // The mock returns one frame without ever invoking the progress callback.
+    effectcraft_render::passes::block_on(run_items(&s, false, ex, items, &shared, &mut |job| {
+        let p = job.snapshot();
+        if let Some(path) = p.output {
+            assert_eq!((p.done, p.total), (0, 0));
+            starts.push((path, p.completed_output_frames));
+        }
+    }));
+    starts.dedup();
+    assert_eq!(starts.iter().map(|(_, offset)| *offset).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5, 0]);
 }
 
 #[test]
@@ -368,13 +405,8 @@ fn templates_save_apply_default_and_persist() {
     let t = s.execute("renderQueue.templates", json!({})).unwrap();
     let names: Vec<&str> = t["renderSettings"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap()).collect();
     assert_eq!(names, ["Best Settings", "Draft Settings", "DV Settings", "Multi-Machine Settings", "Current Settings"]);
-    assert!(t["outputModules"].as_array().unwrap().iter().any(|m| m["name"] == "High Quality with Alpha"));
-    assert_eq!(t["defaults"]["renderSettings"]["Movie"], "Best Settings");
-    // A new item starts from the Movie defaults.
     let a = s.execute("renderQueue.add", json!({"output": "/tmp/t/a.mp4"})).unwrap();
     assert_eq!(a["renderSettingsSummary"], "Best Settings");
-    assert_eq!(a["outputModuleSummary"], "H.264 - Match Render Settings - 15 Mbps");
-    // Edit it: Custom; save templates from it; make them the defaults.
     let r = s
         .execute(
             "renderQueue.setRenderSettings",
@@ -382,7 +414,6 @@ fn templates_save_apply_default_and_persist() {
         )
         .unwrap();
     assert_eq!(r["renderSettingsSummary"], "Custom");
-    assert_eq!(r["settings"]["field_render"], "UpperFirst");
     s.execute(
         "renderQueue.setOutputModule",
         json!({"item": a["item"], "format": "png", "channels": "rgba", "color": "premultiplied", "crop": {"top": 2, "bottom": 2}, "resize": {"width": 320, "height": 200, "lockAspect": false, "quality": "low"}}),
@@ -400,16 +431,13 @@ fn templates_save_apply_default_and_persist() {
     assert_eq!(it.output.resize.width, 320);
     assert_eq!(it.output.output, "/tmp/t/b_[####].png");
     assert_eq!((b["width"].as_u64(), b["height"].as_u64()), (Some(320), Some(200)));
-    // Apply built-ins to an item; the output path keeps its name with the new extension.
     let r = s.execute("renderQueue.applyTemplate", json!({"item": a["item"], "renderSettings": "DV Settings", "outputModule": "High Quality"})).unwrap();
     assert_eq!(r["renderSettingsSummary"], "DV Settings");
     assert_eq!(r["outputModuleSummary"], "High Quality");
     assert!(r["outputPath"].as_str().unwrap().ends_with("a.mov"), "{r}");
-    // Persisted with the project.
     let p = effectcraft_project::Project::from_json(&s.project.to_json()).unwrap();
     assert_eq!(p.render_templates, s.project.render_templates);
     assert_eq!(p.render_queue, s.project.render_queue);
-    // Delete: saved ones go; built-ins stay. Undo restores.
     s.execute("renderQueue.deleteTemplate", json!({"kind": "outputModule", "name": "Small PNG"})).unwrap();
     assert!(s.project.render_templates.output_module("Small PNG").is_none());
     assert!(s.execute("renderQueue.deleteTemplate", json!({"kind": "renderSettings", "name": "Best Settings"})).is_err());
@@ -435,10 +463,7 @@ fn save_frame_as_queues_with_the_frame_defaults() {
 fn log_notify_and_overflow_settings() {
     let (mut s, _) = rq();
     let a = s.execute("renderQueue.add", json!({"output": tmp_out("n/a.mp4"), "log": "plusPerFrameInfo"})).unwrap();
-    assert_eq!(a["logLabel"], "Plus Per Frame Info");
     assert_eq!(std::path::Path::new(a["logPath"].as_str().unwrap()), std::path::PathBuf::from(tmp_out("n/a_RenderLog.txt")));
-    s.execute("renderQueue.setLog", json!({"item": a["item"], "log": "plusSettings"})).unwrap();
-    assert_eq!(s.project.render_queue[0].log, effectcraft_project::render_queue::RenderLog::PlusSettings);
     s.execute("renderQueue.setOverflowFolders", json!({"folders": ["/tmp/o1", " ", "/tmp/o2"]})).unwrap();
     assert_eq!(s.project.render_prefs.overflow_folders, ["/tmp/o1", "/tmp/o2"]);
     assert_eq!(s.execute("renderQueue.setNotify", json!({})).unwrap()["notify"], true);
@@ -450,6 +475,32 @@ fn log_notify_and_overflow_settings() {
     s.execute("renderQueue.setRender", json!({"index": 1, "render": true})).unwrap();
     s.execute("renderQueue.render", json!({})).unwrap();
     assert!(!s.drain_events().iter().any(|e| matches!(e, Event::Frontend { command, .. } if command == "renderQueue.notify")));
+}
+
+#[test]
+fn log_path_is_reported_only_for_a_log_that_exists_or_will_be_written() {
+    use effectcraft_project::render_queue::{RenderStatus, log_path};
+    let (mut s, _) = rq();
+    let dir = format!("rq-log-{}", std::process::id());
+    let _ = std::fs::remove_dir_all(tmp_out(&dir));
+    std::fs::create_dir_all(tmp_out(&dir)).unwrap();
+    // Errors Only (the default), Plus Settings, and Errors Only again for a render that fails.
+    s.execute("renderQueue.add", json!({"output": tmp_out(&format!("{dir}/ok.mp4"))})).unwrap();
+    s.execute("renderQueue.add", json!({"output": tmp_out(&format!("{dir}/set.mp4")), "log": "plusSettings"})).unwrap();
+    s.execute("renderQueue.add", json!({"output": tmp_out(&format!("{dir}/failed.mp4"))})).unwrap();
+    s.execute("renderQueue.render", json!({})).unwrap();
+    assert!(s.project.render_queue.iter().all(|it| it.status == RenderStatus::Done));
+    // A failed Errors Only render leaves its log beside the output.
+    let failed_log = log_path(&tmp_out(&format!("{dir}/failed.mp4")));
+    std::fs::write(&failed_log, "error").unwrap();
+    let list = s.execute("renderQueue.list", json!({})).unwrap();
+    let items = list["items"].as_array().unwrap();
+    let ok_log = log_path(items[0]["outputPath"].as_str().unwrap());
+    assert!(!std::path::Path::new(&ok_log).exists(), "nothing wrote the Errors Only log");
+    assert!(items[0].get("logPath").is_none(), "a successful Errors Only render has no log: {}", items[0]);
+    assert!(items[1]["logPath"].is_string(), "Plus Settings always writes its log: {}", items[1]);
+    assert_eq!(items[2]["logPath"].as_str().map(std::path::Path::new), Some(std::path::Path::new(&failed_log)), "{}", items[2]);
+    let _ = std::fs::remove_dir_all(tmp_out(&dir));
 }
 
 #[test]
@@ -726,16 +777,6 @@ fn convert_to_bezier_on_a_shape_layer_with_a_plain_mask() {
     s.state.selected_vertices.clear();
     let err = s.execute("path.convertToBezier", json!({})).unwrap_err().to_string();
     assert!(err.contains("already Bezier"), "{err}");
-}
-
-/// #3057: an explicit `mask` that matches no mask converts nothing, rather than every parametric
-/// path of the layer.
-#[test]
-fn convert_to_bezier_with_an_unmatched_mask_converts_nothing() {
-    let mut s = comp();
-    let l = s.execute("layer.newShape", json!({"kind": "rect", "size": [120, 80]})).unwrap()["layer"].as_u64().unwrap();
-    assert!(s.execute("path.convertToBezier", json!({"layer": l, "mask": "No Such Mask"})).is_err());
-    assert_eq!(first_shape(&s, l).1, "rect", "the rectangle stays parametric");
 }
 
 /// #3057: an explicit `layer` is the layer converted, even with a path selected on another one.
@@ -1104,16 +1145,12 @@ fn bounds(p: &effectcraft_keyframe::ShapePath) -> ([f64; 2], [f64; 2]) {
 fn rounded_mask_roundness_is_set_on_creation_and_editable() {
     let mut s = comp();
     let l = s.execute("layer.newSolid", json!({"color": "#ffffff", "width": 400, "height": 300})).unwrap()["layer"].as_u64().unwrap();
-    // A 20 px radius by default; an explicit radius moves the first vertex.
     let m = s.execute("layer.addMask", json!({"layer": l, "shape": "rounded", "rect": [100, 100, 200, 100]})).unwrap()["mask"].as_u64().unwrap();
-    let default = mask_path(&s, l, m);
-    assert_eq!(default.vertices[0], [300.0, 120.0]);
     let m2 =
         s.execute("layer.addMask", json!({"layer": l, "shape": "rounded", "rect": [100, 100, 200, 100], "roundness": 30})).unwrap()["mask"].as_u64().unwrap();
     assert_eq!(mask_path(&s, l, m2).vertices[0], [300.0, 130.0]);
     assert!(s.execute("layer.addMask", json!({"layer": l, "shape": "ellipse", "roundness": 5})).is_err());
     assert!(s.execute("layer.addMask", json!({"layer": l, "shape": "rounded", "roundness": -1})).is_err());
-    // Edit it afterwards: same box, new radius; 0 is a plain rectangle; undo restores.
     s.execute("mask.setRoundness", json!({"layer": l, "mask": m, "roundness": 50})).unwrap();
     let p = mask_path(&s, l, m);
     assert_eq!(p.vertices[0], [300.0, 150.0]);

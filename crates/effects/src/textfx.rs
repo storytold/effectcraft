@@ -14,18 +14,11 @@ use effectcraft_raster::{Image, Px};
 use rayon::prelude::*;
 
 use crate::generate3::{Seg, mask_px, poly_segs, raster_segs};
-use crate::util::{Plane, gauss_plane, hash1, poly_length, poly_point_at};
-use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
+use crate::keying::spec;
+use crate::util::{Plane, gauss_plane, hash1, over, poly_length, poly_point_at};
+use crate::{Buf, EffectCtx, EffectSpec, col, num, p, pct, popup, slider};
 
-fn spec(id: &'static str, name: &'static str, category: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
-    EffectSpec { id, name, category, params, render, gpu: false, float: true }
-}
-
-fn pct() -> ParamUi {
-    slider(0.0, 100.0, 0.0, 100.0, 1)
-}
-
-// ---------------------------------------------------------------- stroke font
+// stroke font
 
 /// Glyph strokes on a grid x ∈ [0, 4], y ∈ [0, 6] (y down, baseline at 6): polylines separated
 /// by `;`, points by spaces. A single point is a dot.
@@ -205,11 +198,6 @@ pub fn text_passes(id: &str, ctx: &EffectCtx, b: &Buf) -> Option<Vec<TextPass>> 
     }
 }
 
-fn over(dst: Px, src: Px) -> Px {
-    let k = 1.0 - src[3];
-    [src[0] + dst[0] * k, src[1] + dst[1] * k, src[2] + dst[2] * k, src[3] + dst[3] * k]
-}
-
 fn tint(c: [f32; 4], a: f32) -> Px {
     let a = (a * c[3]).clamp(0.0, 1.0);
     [c[0] * a, c[1] * a, c[2] * a, a]
@@ -284,7 +272,7 @@ fn look_from(ctx: &EffectCtx, b: &Buf, on_original_id: &str) -> TextLook {
     }
 }
 
-// ---------------------------------------------------------------- Numbers
+// Numbers
 
 const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 const DAYS: [&str; 7] = ["Saturday", "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday"];
@@ -488,7 +476,7 @@ pub fn text_layer(id: &str, ctx: &EffectCtx, b: &Buf) -> Option<TextLayer> {
     Some(TextLayer { coverage, display: plan.look.display, fill: plan.look.fill, stroke: plan.look.stroke, keep: plan.keep, boxed: plan.boxed })
 }
 
-// ---------------------------------------------------------------- Timecode
+// Timecode
 
 /// SMPTE drop-frame label for nominal 30/60 fps rates.
 fn drop_frame(frames: i64, nominal: i64) -> String {
@@ -547,8 +535,6 @@ fn timecode_fx(ctx: &EffectCtx, b: Buf) -> Buf {
     draw_plan(b, &plan)
 }
 
-// ---------------------------------------------------------------- Basic Text
-
 fn basic_text(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let pass = basic_text_pass(ctx, &b);
     draw_text(&mut b, &pass.polys, pass.r, &pass.look);
@@ -578,8 +564,6 @@ fn basic_text_pass(ctx: &EffectCtx, b: &Buf) -> TextPass {
     let look = look_from(ctx, b, "compositeOnOriginal");
     TextPass { polys, r: weight(size), look }
 }
-
-// ---------------------------------------------------------------- Path Text
 
 fn path_text(ctx: &EffectCtx, mut b: Buf) -> Buf {
     for pass in path_text_passes(ctx, &b) {
@@ -745,7 +729,7 @@ fn path_text_passes(ctx: &EffectCtx, b: &Buf) -> Vec<TextPass> {
     passes
 }
 
-// ---------------------------------------------------------------- Lightning (obsolete)
+// Lightning (obsolete)
 
 /// Smooth 1-D value noise in [-1, 1].
 fn vnoise(i: u32, t: f64, seed: u32) -> f64 {
@@ -917,7 +901,7 @@ pub fn bolt_plan(ctx: &EffectCtx, b: &Buf) -> BoltPlan {
     BoltPlan { segs, width, core, outside: pr.color("outsideColor"), inside: pr.color("insideColor"), mode: pr.e("blendingMode") }
 }
 
-// ---------------------------------------------------------------- registry
+// registry
 
 pub fn specs() -> Vec<EffectSpec> {
     let ang = || ParamUi::Angle;

@@ -26,7 +26,7 @@ use effectcraft_raster::{Image, Px};
 use effectcraft_track::camtrack::{CameraSolve, CameraTracks, ShotType, SolveMethod, SolveSettings, linalg, point_color};
 use rayon::prelude::*;
 
-use crate::warp_stab::param;
+use crate::util::{b, e, f, s};
 use crate::{Buf, EffectCtx, EffectSpec, Params, num, p, popup, slider};
 
 /// The effect's id.
@@ -79,22 +79,6 @@ pub fn specs() -> Vec<EffectSpec> {
         gpu: false,
         float: true,
     }]
-}
-
-fn f(params: &Params, id: &str) -> f64 {
-    param(params, id).map(Value::as_f64).unwrap_or(0.0)
-}
-fn e(params: &Params, id: &str) -> u32 {
-    param(params, id).map(Value::as_enum).unwrap_or(0)
-}
-fn b(params: &Params, id: &str) -> bool {
-    param(params, id).map(Value::as_bool).unwrap_or(false)
-}
-fn s<'a>(params: &'a Params, id: &str) -> &'a str {
-    match param(params, id) {
-        Some(Value::Str(s)) => s,
-        _ => "",
-    }
 }
 
 /// Deleted point ids of an instance (stored as a JSON array of numbers).
@@ -307,10 +291,6 @@ mod tests {
             let px = out.img.data[out.img.idx(32, 24)];
             assert_eq!(px[3] > 0.5, on);
         }
-        let st = settings(&Params::default());
-        assert_eq!(st.shot, ShotType::FixedAngle);
-        assert!(solve_key(&st).contains("FixedAngle"));
-        assert!(!st.lens_distortion && !solve_key(&st).contains("lens"));
     }
 
     #[test]

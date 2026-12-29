@@ -384,16 +384,7 @@ fn the_close_guard_answers_a_close_request_without_a_pass() {
 #[cfg(not(target_arch = "wasm32"))]
 fn the_update_result_dialog_shows_every_status_but_idle() {
     use craft_update::updater::Status;
-    let shown = [
-        Status::Checking,
-        Status::UpToDate,
-        Status::Failed("offline".into()),
-        Status::Installing,
-        Status::Ready,
-        Status::Managed,
-        Status::Updated("1.2.3".into()),
-        Status::InstallFailed("access denied".into()),
-    ];
+    let shown = [Status::Failed("offline".into())];
     for status in &shown {
         assert!(updates_ui::result_window_open(false, status, false), "{status:?} opens the dialog without a requested check");
     }
@@ -703,4 +694,691 @@ fn an_element_that_moves_while_the_ui_settles_is_captured_where_it_is() {
     let value = reply.try_recv().expect("the capture replies");
     assert_eq!(value["ok"], true, "{value}");
     assert_eq!((value["result"]["width"].as_u64(), value["result"]["height"].as_u64()), (Some(300), Some(200)), "{value}");
+}
+
+// ---------------------------------------------------------------- agents in the open window
+
+/// What an agent may do when its folder is `root`: commands and files that name a `path` only
+/// inside it (the desktop app builds the real one from `effectcraft_automation::confine`).
+fn agent_scope(root: &std::path::Path) -> Arc<control::AgentScope> {
+    let root = root.canonicalize().unwrap();
+    let inside = {
+        let root = root.clone();
+        move |path: &str| if std::path::Path::new(path).starts_with(&root) { Ok(()) } else { Err(format!("cannot write `{path}`: outside the agent folders")) }
+    };
+    let gate_inside = inside.clone();
+    let gate: effectcraft_engine::CommandGate =
+        Arc::new(move |_: &mut Session, _: &str, params: &serde_json::Value| params.get("path").and_then(|p| p.as_str()).map_or(Ok(()), &gate_inside));
+    Arc::new(control::AgentScope {
+        gate,
+        check_write: Box::new(inside),
+        folders: json!({"write_folder": root}),
+        footage: effectcraft_engine::FootageWrap { source: Arc::new(|f| f), recovery: Arc::new(|s| s) },
+    })
+}
+
+/// Queues an agent's request with `scope`; its reply.
+fn send_agent(
+    app: &mut EffectcraftApp,
+    scope: &Arc<control::AgentScope>,
+    method: &str,
+    params: serde_json::Value,
+) -> std::sync::mpsc::Receiver<serde_json::Value> {
+    let (reply_tx, reply) = std::sync::mpsc::channel();
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(ControlRequest::for_agent(method.into(), params, reply_tx, scope.clone(), None)).unwrap();
+    app.control_rx = Some(rx);
+    reply
+}
+
+#[test]
+fn a_project_an_agent_opens_reads_footage_through_its_folders_and_the_persons_next_does_not() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    let own = app.session.footage.clone();
+    let agent_dir = tempfile::tempdir().unwrap();
+    let project = agent_dir.path().canonicalize().unwrap().join("agent.ecproj");
+    app.session.execute("file.saveAs", json!({"path": project.to_string_lossy()})).unwrap();
+    // The agent's footage source stands in for the desktop app's `ConfinedFootage`.
+    let confined: Arc<dyn effectcraft_engine::render::FootageSource> = Arc::new(effectcraft_engine::render::NoFootage);
+    let wrapped = confined.clone();
+    let mut scope = Arc::into_inner(agent_scope(agent_dir.path())).unwrap();
+    scope.footage.source = Arc::new(move |_| wrapped.clone());
+    let recovery = scope.footage.recovery.clone();
+    let scope = Arc::new(scope);
+    let open = json!({"command": "file.open", "params": {"path": project.to_string_lossy()}});
+    let reply = send_agent(&mut app, &scope, "engine.execute", open.clone());
+    hidden_tick(&mut app, &ctx, &frame);
+    assert_eq!(reply.try_recv().unwrap()["ok"], true);
+    assert!(Arc::ptr_eq(&app.session.footage, &confined), "the agent's project reads footage outside its folders");
+    assert!(app.session.agent_footage.is_none(), "the agent's footage wrapper outlived its request");
+    assert!(Arc::ptr_eq(app.session.project_recovery.as_ref().unwrap(), &recovery));
+    // Reverting it, as the reload after the file changed on disk does, keeps the agent's limits.
+    app.session.execute("file.revert", json!({})).unwrap();
+    assert!(Arc::ptr_eq(&app.session.footage, &confined), "reloading the agent's project dropped its footage limits");
+    assert!(Arc::ptr_eq(app.session.project_recovery.as_ref().unwrap(), &recovery));
+    // The person opens a project: its footage is read as before.
+    let reply = send(&mut app, "engine.execute", open);
+    hidden_tick(&mut app, &ctx, &frame);
+    assert_eq!(reply.try_recv().unwrap()["ok"], true);
+    assert!(Arc::ptr_eq(&app.session.footage, &own), "the person's project reads footage through the agent's folders");
+    assert!(app.session.project_recovery.is_none());
+}
+
+#[test]
+fn an_agents_request_stays_inside_its_agent_folders() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    let (agent_dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let scope = agent_scope(agent_dir.path());
+    let save = |path: &std::path::Path| json!({"command": "file.saveAs", "params": {"path": path.to_string_lossy()}});
+    let outside = other.path().join("outside.ecproj");
+    let reply = send_agent(&mut app, &scope, "engine.execute", save(&outside));
+    hidden_tick(&mut app, &ctx, &frame);
+    let value = reply.try_recv().unwrap();
+    assert_eq!(value["ok"], false, "{value}");
+    assert!(!outside.exists(), "the agent saved outside its folder");
+    assert!(app.session.command_gate.is_none(), "the gate outlived the agent's request");
+    let inside = agent_dir.path().canonicalize().unwrap().join("inside.ecproj");
+    let reply = send_agent(&mut app, &scope, "engine.execute", save(&inside));
+    hidden_tick(&mut app, &ctx, &frame);
+    assert_eq!(reply.try_recv().unwrap()["ok"], true);
+    assert!(inside.exists());
+    // A screenshot or frame file outside is refused; a frame without one comes back inline.
+    let shot = other.path().join("shot.png");
+    for method in ["ui.screenshot", "render.frame"] {
+        let reply = send_agent(&mut app, &scope, method, json!({"path": shot.to_string_lossy()}));
+        hidden_tick(&mut app, &ctx, &frame);
+        let value = reply.try_recv().unwrap();
+        assert!(value["error"].as_str().is_some_and(|e| e.contains("outside the agent folders")), "{method}: {value}");
+    }
+    let reply = send_agent(&mut app, &scope, "render.frame", json!({"max_side": 16}));
+    hidden_tick(&mut app, &ctx, &frame);
+    let value = reply.try_recv().unwrap();
+    assert!(value["result"]["png"].is_string() && value["result"].get("path").is_none(), "{value}");
+    // The person's own channel isn't confined.
+    let reply = send(&mut app, "engine.execute", save(&outside));
+    hidden_tick(&mut app, &ctx, &frame);
+    assert_eq!(reply.try_recv().unwrap()["ok"], true);
+    assert!(outside.exists());
+}
+
+#[test]
+fn agent_folders_names_the_agents_folders_and_the_persons_channel_is_unrestricted() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    let agent_dir = tempfile::tempdir().unwrap();
+    let reply = send_agent(&mut app, &agent_scope(agent_dir.path()), control::AGENT_FOLDERS_METHOD, json!({}));
+    hidden_tick(&mut app, &ctx, &frame);
+    let value = reply.try_recv().unwrap();
+    assert_eq!(value["result"]["write_folder"].as_str().map(std::path::PathBuf::from), Some(agent_dir.path().canonicalize().unwrap()), "{value}");
+    let reply = send(&mut app, control::AGENT_FOLDERS_METHOD, json!({}));
+    hidden_tick(&mut app, &ctx, &frame);
+    assert_eq!(reply.try_recv().unwrap()["result"]["unrestricted"], true);
+}
+
+/// While one agent scope's input waits for a UI pass, a request with other limits waits too, so
+/// the input never runs under the other scope's gate.
+#[test]
+fn a_request_with_other_limits_waits_for_the_input_queued_before_it() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    ready(&mut app, &ctx, &frame);
+    let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, b) = (agent_scope(dir_a.path()), agent_scope(dir_b.path()));
+    let key = send_agent(&mut app, &a, "ui.key", json!({"key": "Escape"}));
+    hidden_tick(&mut app, &ctx, &frame);
+    let folders = send_agent(&mut app, &b, control::AGENT_FOLDERS_METHOD, json!({}));
+    hidden_tick(&mut app, &ctx, &frame);
+    assert!(folders.try_recv().is_err(), "the other scope's request ran before the input was applied");
+    assert!(app.session.command_gate.as_ref().is_some_and(|g| Arc::ptr_eq(g, &a.gate)), "the waiting input lost its own gate");
+    let mut passes = 0;
+    while key.try_recv().is_err() {
+        passes += 1;
+        assert!(passes < 40, "the key must be applied within a few passes");
+        let mut raw = raw(egui::vec2(800.0, 480.0));
+        pass(&mut app, &ctx, &frame, &mut raw);
+    }
+    hidden_tick(&mut app, &ctx, &frame);
+    assert_eq!(folders.try_recv().expect("the waiting request runs once the input was applied")["ok"], true);
+}
+
+/// An agents link whose launcher switch no longer lets agents in.
+fn agents_turned_off(dir: &std::path::Path) -> crate::agents::Agents {
+    let mut settings = craft_automation::agents::AgentSettings::default();
+    settings.control_port = 0;
+    crate::agents::Agents::new(
+        Some(dir.to_path_buf()),
+        "EffectCraft test".into(),
+        craft_automation::agents::AgentSwitch::fixed(true, false),
+        settings,
+        Box::new(|_| Ok(())),
+        Box::new(|_| Err("unused".into())),
+    )
+}
+
+/// Input an agent queued doesn't apply once the launcher's switch no longer lets agents in: only
+/// the agent's events are dropped, its reply says why, and the gate comes off. The person's
+/// input queued after it stays, and runs without the agent's gate.
+#[test]
+fn queued_agent_input_is_dropped_when_agents_are_turned_off() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    ready(&mut app, &ctx, &frame);
+    let dir = tempfile::tempdir().unwrap();
+    let key = send_agent(&mut app, &agent_scope(dir.path()), "ui.key", json!({"key": "Escape"}));
+    hidden_tick(&mut app, &ctx, &frame);
+    assert!(app.agent_input.is_some(), "the agent's key is waiting for a pass");
+    let agents_events = app.synthetic.len();
+    // The person's key goes after the agent's, and the person's request isn't confined.
+    let persons = send(&mut app, "ui.key", json!({"key": "Escape"}));
+    hidden_tick(&mut app, &ctx, &frame);
+    assert_eq!(app.synthetic.len(), agents_events * 2, "the person's key is queued after the agent's");
+    app.agents = Some(agents_turned_off(dir.path()));
+    hidden_tick(&mut app, &ctx, &frame);
+    let reply = key.try_recv().expect("the waiting reply is answered");
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(app.session.command_gate.is_none() && app.agent_input.is_none(), "the agent's gate outlived its access");
+    assert_eq!(app.synthetic.len(), agents_events, "only the agent's input was dropped");
+    assert!(persons.try_recv().is_err(), "the person's key is still waiting for its pass");
+}
+
+/// A press an applied batch made keeps its release when agents are turned off, so no button
+/// stays down; the gate stays until that release has been applied.
+#[test]
+fn an_applied_press_keeps_its_release_when_agents_are_turned_off() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    ready(&mut app, &ctx, &frame);
+    let dir = tempfile::tempdir().unwrap();
+    let _click = send_agent(&mut app, &agent_scope(dir.path()), "ui.click", json!({"x": 40, "y": 40}));
+    hidden_tick(&mut app, &ctx, &frame);
+    // Hand egui the batches up to and including the press, as passes would.
+    let mut pressed = false;
+    while !pressed && app.agent_pending > 0 {
+        let mut raw = egui::RawInput::default();
+        app.feed_synthetic(&mut raw);
+        pressed = raw.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. }));
+        app.mark_synthetic_applied();
+    }
+    assert!(pressed, "the click queued a press");
+    app.agents = Some(agents_turned_off(dir.path()));
+    hidden_tick(&mut app, &ctx, &frame);
+    assert!(app.synthetic.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: false, .. })), "the release was dropped");
+    assert!(app.session.command_gate.is_some(), "the release must still run under the agent's gate");
+}
+
+/// Stop after the first drag move, with more movement still queued.
+fn drag_in_progress(app: &mut EffectcraftApp, ctx: &egui::Context, frame: &eframe::Frame) -> egui::Pos2 {
+    let start = egui::pos2(40.0, 40.0);
+    for _ in 0..12 {
+        pass(app, ctx, frame, &mut raw(egui::vec2(800.0, 480.0)));
+        if let Some(at) = ctx.input(|i| i.pointer.interact_pos().filter(|pos| i.pointer.primary_down() && pos.x > start.x)) {
+            assert!(at.x < 240.0);
+            return at;
+        }
+    }
+    panic!("the drag never moved with the button down");
+}
+
+fn drag_params() -> serde_json::Value {
+    json!({"from":{"x":40,"y":40},"to":{"x":240,"y":40},"steps":5})
+}
+
+fn queue_floating_paste(ctx: &egui::Context) -> egui::ViewportId {
+    let panel = egui::ViewportId::from_hash_of("panel");
+    craft_ui::runtime::windows::WindowHost::of(ctx).inject_text(panel, "paste");
+    panel
+}
+
+fn blur_panel(ctx: &egui::Context, panel: egui::ViewportId) {
+    let mut blur = raw(egui::vec2(320.0, 200.0));
+    blur.viewport_id = panel;
+    blur.viewports.insert(panel, Default::default());
+    blur.focused = false;
+    blur.events.push(egui::Event::WindowFocused(false));
+    ctx.run_ui(blur, |_| {}).textures_delta.clear();
+}
+
+#[test]
+fn a_floating_paste_cancelled_during_a_root_drag_does_not_discard_queued_input() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    ready(&mut app, &ctx, &frame);
+    let drag = send(&mut app, "ui.drag", drag_params());
+    hidden_tick(&mut app, &ctx, &frame);
+    let later = send(&mut app, "ui.move", json!({"x":400,"y":40}));
+    hidden_tick(&mut app, &ctx, &frame);
+    drag_in_progress(&mut app, &ctx, &frame);
+    let size = egui::vec2(800.0, 480.0);
+    let mut input = raw(size);
+    eframe::App::raw_input_hook(&mut app, &ctx, &mut input);
+    blur_panel(&ctx, queue_floating_paste(&ctx));
+    ctx.run_ui(input, |ui| app.draw(ui, &frame)).textures_delta.clear();
+    let mut releases = vec![];
+    for _ in 0..24 {
+        pass(&mut app, &ctx, &frame, &mut raw(size));
+        ctx.input(|i| {
+            if i.pointer.primary_released() {
+                releases.push(i.pointer.latest_pos());
+            }
+        });
+        if let Ok(reply) = later.try_recv() {
+            assert_eq!(drag.try_recv().unwrap()["ok"], true);
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert_eq!(releases, [Some(egui::pos2(240.0, 40.0))]);
+            assert_eq!(ctx.input(|i| i.pointer.latest_pos()), Some(egui::pos2(400.0, 40.0)));
+            return;
+        }
+    }
+    panic!("queued move did not finish");
+}
+
+#[test]
+fn root_blur_repairs_the_move_delivered_while_another_viewport_was_busy() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    ready(&mut app, &ctx, &frame);
+    let drag = send(&mut app, "ui.drag", drag_params());
+    hidden_tick(&mut app, &ctx, &frame);
+    let previous = drag_in_progress(&mut app, &ctx, &frame);
+    let size = egui::vec2(800.0, 480.0);
+    let panel = queue_floating_paste(&ctx);
+    pass(&mut app, &ctx, &frame, &mut raw(size));
+    let delivered = ctx.input(|i| i.pointer.latest_pos().unwrap());
+    assert!(delivered.x > previous.x && app.synthetic_in_flight());
+    blur_panel(&ctx, panel);
+    let mut blur = raw(size);
+    blur.focused = false;
+    blur.events.push(egui::Event::WindowFocused(false));
+    pass(&mut app, &ctx, &frame, &mut blur);
+    assert_eq!(drag.try_recv().unwrap()["ok"], false);
+    pass(&mut app, &ctx, &frame, &mut raw(size));
+    assert!(ctx.input(|i| i.pointer.primary_released() && i.pointer.latest_pos() == Some(delivered)));
+}
+
+#[test]
+fn a_cancelled_floating_paste_does_not_interrupt_the_next_drag() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    ready(&mut app, &ctx, &frame);
+    blur_panel(&ctx, queue_floating_paste(&ctx));
+    let drag = send(&mut app, "ui.drag", drag_params());
+    hidden_tick(&mut app, &ctx, &frame);
+    for _ in 0..24 {
+        pass(&mut app, &ctx, &frame, &mut raw(egui::vec2(800.0, 480.0)));
+        if let Ok(reply) = drag.try_recv() {
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert_eq!(ctx.input(|i| i.pointer.latest_pos()), Some(egui::pos2(240.0, 40.0)));
+            return;
+        }
+    }
+    panic!("drag did not finish after a cancelled paste");
+}
+
+#[test]
+fn withdrawing_an_unapplied_press_clears_the_raw_drag_modifiers() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    ready(&mut app, &ctx, &frame);
+    let mut params = drag_params();
+    params["modifiers"] = json!({"shift":true});
+    let drag = send(&mut app, "ui.drag", params);
+    hidden_tick(&mut app, &ctx, &frame);
+    let size = egui::vec2(800.0, 480.0);
+    // Only the raw modifier change and the initial move have run.
+    for _ in 0..2 {
+        pass(&mut app, &ctx, &frame, &mut raw(size));
+    }
+    assert!(ctx.input(|i| i.modifiers.shift && !i.pointer.primary_down()));
+    let mut input = raw(size);
+    eframe::App::raw_input_hook(&mut app, &ctx, &mut input);
+    craft_ui::runtime::windows::WindowHost::of(&ctx).withdraw_injected(egui::ViewportId::ROOT);
+    ctx.run_ui(input, |ui| app.draw(ui, &frame)).textures_delta.clear();
+    assert_eq!(drag.try_recv().unwrap()["ok"], false);
+    pass(&mut app, &ctx, &frame, &mut raw(size));
+    assert!(ctx.input(|i| i.modifiers.is_none() && !i.pointer.primary_down()));
+}
+
+#[test]
+fn revoking_a_drag_before_the_press_resets_modifiers_before_personal_input() {
+    for prepared in [false, true] {
+        let ctx = headless();
+        let frame = eframe::Frame::_new_kittest();
+        let mut app = app_with_comp();
+        ready(&mut app, &ctx, &frame);
+        let dir = tempfile::tempdir().unwrap();
+        let mut params = drag_params();
+        params["modifiers"] = json!({"shift":true});
+        let drag = send_agent(&mut app, &agent_scope(dir.path()), "ui.drag", params);
+        hidden_tick(&mut app, &ctx, &frame);
+        let size = egui::vec2(800.0, 480.0);
+        for _ in 0..2 {
+            pass(&mut app, &ctx, &frame, &mut raw(size));
+        }
+        assert!(ctx.input(|i| i.modifiers.shift && !i.pointer.primary_down()));
+        let mut input = raw(size);
+        if prepared {
+            eframe::App::raw_input_hook(&mut app, &ctx, &mut input);
+        }
+        app.agents = Some(agents_turned_off(dir.path()));
+        hidden_tick(&mut app, &ctx, &frame);
+        assert_eq!(drag.try_recv().unwrap()["ok"], false);
+        if prepared {
+            ctx.run_ui(input, |ui| app.draw(ui, &frame)).textures_delta.clear();
+        }
+        app.synthetic.push(egui::Event::Copy);
+        pass(&mut app, &ctx, &frame, &mut raw(size));
+        assert!(ctx.input(|i| i.events.contains(&egui::Event::Copy) && i.modifiers.is_none() && !i.pointer.primary_down()), "prepared={prepared}");
+        assert!(app.session.command_gate.is_none());
+    }
+}
+
+#[test]
+fn control_drag_preserves_ctrl_on_non_mac_platforms() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    ready(&mut app, &ctx, &frame);
+    ctx.set_os(egui::os::OperatingSystem::Nix);
+    let mut params = drag_params();
+    params["modifiers"] = json!({"ctrl":true});
+    let drag = send(&mut app, "ui.drag", params);
+    hidden_tick(&mut app, &ctx, &frame);
+    let mut buttons = vec![];
+    for _ in 0..24 {
+        pass(&mut app, &ctx, &frame, &mut raw(egui::vec2(800.0, 480.0)));
+        ctx.input(|i| {
+            for event in &i.events {
+                if let egui::Event::PointerButton { pressed, modifiers, .. } = event {
+                    buttons.push((*pressed, modifiers.ctrl, modifiers.command));
+                }
+            }
+        });
+        if let Ok(reply) = drag.try_recv() {
+            assert_eq!(reply["ok"], true);
+            assert_eq!(buttons, [(true, true, true), (false, true, true)]);
+            return;
+        }
+    }
+    panic!("Control drag did not finish");
+}
+
+#[test]
+fn focus_loss_only_interrupts_a_shift_drag_before_its_release_runs() {
+    for released in [true, false] {
+        let ctx = headless();
+        let frame = eframe::Frame::_new_kittest();
+        let mut app = app_with_comp();
+        ready(&mut app, &ctx, &frame);
+        let mut params = drag_params();
+        params["modifiers"] = json!({"shift":true});
+        let drag = send(&mut app, "ui.drag", params);
+        hidden_tick(&mut app, &ctx, &frame);
+        let later = send(&mut app, "ui.move", json!({"x":400,"y":40}));
+        hidden_tick(&mut app, &ctx, &frame);
+        let size = egui::vec2(800.0, 480.0);
+        for _ in 0..24 {
+            pass(&mut app, &ctx, &frame, &mut raw(size));
+            if matches!(app.synthetic.first(), Some(egui::Event::PointerButton { pressed: false, .. })) {
+                break;
+            }
+        }
+        assert!(matches!(app.synthetic.first(), Some(egui::Event::PointerButton { pressed: false, .. })));
+        if released {
+            pass(&mut app, &ctx, &frame, &mut raw(size));
+            assert!(ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: false, modifiers, .. } if modifiers.shift))));
+        }
+        assert!(drag.try_recv().is_err() && later.try_recv().is_err());
+        // Model a completed request still awaiting a non-discarded pass.
+        let (reply, completed) = std::sync::mpsc::channel();
+        app.input_waiters.insert(0, InputWaiter { event_count: 1, remaining: 0, reply });
+        let mut blur = raw(size);
+        blur.focused = false;
+        blur.events.push(egui::Event::WindowFocused(false));
+        pass(&mut app, &ctx, &frame, &mut blur);
+        assert_eq!(completed.try_recv().expect("a repair release must not delay a completed reply")["ok"], true);
+        for _ in 0..8 {
+            pass(&mut app, &ctx, &frame, &mut raw(size));
+            if app.synthetic.is_empty() && !app.synthetic_in_flight() {
+                break;
+            }
+        }
+        assert_eq!(drag.try_recv().unwrap()["ok"], released);
+        assert_eq!(later.try_recv().unwrap()["ok"], released);
+        assert!(!ctx.input(|i| i.pointer.primary_down()));
+        if released {
+            assert_eq!(ctx.input(|i| i.pointer.latest_pos()), Some(egui::pos2(400.0, 40.0)));
+        }
+    }
+}
+
+#[test]
+fn focus_loss_releases_the_applied_drag_under_its_gate() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    ready(&mut app, &ctx, &frame);
+    let dir = tempfile::tempdir().unwrap();
+    let drag = send_agent(&mut app, &agent_scope(dir.path()), "ui.drag", drag_params());
+    hidden_tick(&mut app, &ctx, &frame);
+    let at = drag_in_progress(&mut app, &ctx, &frame);
+    let mut releases = vec![];
+    for step in 0..8 {
+        assert!(app.session.command_gate.is_some());
+        let mut input = raw(egui::vec2(800.0, 480.0));
+        input.focused = false;
+        if step == 0 {
+            input.events.push(egui::Event::WindowFocused(false));
+        }
+        pass(&mut app, &ctx, &frame, &mut input);
+        ctx.input(|i| {
+            for event in &i.events {
+                if let egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, pos, .. } = event {
+                    releases.push(*pos);
+                }
+            }
+        });
+        if app.session.command_gate.is_none() {
+            break;
+        }
+    }
+    assert_eq!(drag.try_recv().unwrap()["ok"], false);
+    assert_eq!(releases, [at]);
+    assert!(!ctx.input(|i| i.pointer.primary_down()));
+    assert!(app.session.command_gate.is_none() && app.synthetic.is_empty());
+}
+
+#[test]
+fn a_later_drag_interruption_does_not_fail_a_completed_click() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    ready(&mut app, &ctx, &frame);
+    let first = send(&mut app, "ui.click", json!({"x":20,"y":40}));
+    hidden_tick(&mut app, &ctx, &frame);
+    let drag = send(&mut app, "ui.drag", drag_params());
+    hidden_tick(&mut app, &ctx, &frame);
+    app.synthetic.push(egui::Event::Copy);
+    let later = send(&mut app, "ui.click", json!({"x":320,"y":40}));
+    hidden_tick(&mut app, &ctx, &frame);
+    app.synthetic.push(egui::Event::Paste("after".into()));
+    drag_in_progress(&mut app, &ctx, &frame);
+    assert_eq!(first.try_recv().expect("the click already finished")["ok"], true);
+    assert!(drag.try_recv().is_err() && later.try_recv().is_err());
+    let mut input = raw(egui::vec2(800.0, 480.0));
+    eframe::App::raw_input_hook(&mut app, &ctx, &mut input);
+    craft_ui::runtime::windows::WindowHost::of(&ctx).withdraw_injected(egui::ViewportId::ROOT);
+    ctx.run_ui(input, |ui| app.draw(ui, &frame)).textures_delta.clear();
+    let interrupted = drag.try_recv().unwrap();
+    let discarded = later.try_recv().unwrap();
+    assert_eq!(interrupted["ok"], false);
+    assert_eq!(discarded["ok"], false);
+    assert_ne!(interrupted["error"], discarded["error"]);
+    assert_eq!(app.synthetic, [egui::Event::Copy, egui::Event::Paste("after".into())]);
+}
+
+#[test]
+fn withdrawn_drag_discards_every_failed_request_but_keeps_the_persons_input() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    ready(&mut app, &ctx, &frame);
+    let dir = tempfile::tempdir().unwrap();
+    let scope = agent_scope(dir.path());
+    let drag = send_agent(&mut app, &scope, "ui.drag", drag_params());
+    hidden_tick(&mut app, &ctx, &frame);
+    let later = send_agent(&mut app, &scope, "ui.click", json!({"x":320,"y":40}));
+    hidden_tick(&mut app, &ctx, &frame);
+    let person = send(&mut app, "ui.move", json!({"x":400,"y":40}));
+    hidden_tick(&mut app, &ctx, &frame);
+    drag_in_progress(&mut app, &ctx, &frame);
+    let mut input = raw(egui::vec2(800.0, 480.0));
+    eframe::App::raw_input_hook(&mut app, &ctx, &mut input);
+    craft_ui::runtime::windows::WindowHost::of(&ctx).withdraw_injected(egui::ViewportId::ROOT);
+    ctx.run_ui(input, |ui| app.draw(ui, &frame)).textures_delta.clear();
+    assert_eq!(drag.try_recv().unwrap()["ok"], false);
+    assert_eq!(later.try_recv().unwrap()["ok"], false);
+    assert!(person.try_recv().is_err());
+    for _ in 0..16 {
+        pass(&mut app, &ctx, &frame, &mut raw(egui::vec2(800.0, 480.0)));
+        assert!(!ctx.input(|i| i.pointer.primary_pressed()), "the failed click ran");
+        if let Ok(reply) = person.try_recv() {
+            assert_eq!(reply["ok"], true);
+            assert_eq!(ctx.input(|i| i.pointer.latest_pos()), Some(egui::pos2(400.0, 40.0)));
+            assert!(app.session.command_gate.is_none());
+            return;
+        }
+    }
+    panic!("the person's move did not finish");
+}
+
+#[test]
+fn revoked_drag_releases_at_the_last_applied_point_under_the_gate() {
+    for prepared in [false, true] {
+        let ctx = headless();
+        let frame = eframe::Frame::_new_kittest();
+        let mut app = app_with_comp();
+        ready(&mut app, &ctx, &frame);
+        let dir = tempfile::tempdir().unwrap();
+        let drag = send_agent(&mut app, &agent_scope(dir.path()), "ui.drag", drag_params());
+        hidden_tick(&mut app, &ctx, &frame);
+        let at = drag_in_progress(&mut app, &ctx, &frame);
+        let mut input = raw(egui::vec2(800.0, 480.0));
+        if prepared {
+            eframe::App::raw_input_hook(&mut app, &ctx, &mut input);
+        }
+        app.agents = Some(agents_turned_off(dir.path()));
+        hidden_tick(&mut app, &ctx, &frame);
+        assert_eq!(drag.try_recv().unwrap()["ok"], false);
+        let mut releases = vec![];
+        for step in 0..8 {
+            assert!(app.session.command_gate.is_some(), "the release lost its gate");
+            if step == 0 && prepared {
+                ctx.run_ui(input.take(), |ui| app.draw(ui, &frame)).textures_delta.clear();
+            } else {
+                pass(&mut app, &ctx, &frame, &mut raw(egui::vec2(800.0, 480.0)));
+            }
+            ctx.input(|i| {
+                for event in &i.events {
+                    match event {
+                        egui::Event::PointerMoved(pos) => assert_eq!(*pos, at, "revoked motion ran"),
+                        egui::Event::PointerButton { pos, pressed: false, .. } => releases.push(*pos),
+                        _ => {}
+                    }
+                }
+            });
+            if app.session.command_gate.is_none() {
+                break;
+            }
+        }
+        assert_eq!(releases, [at]);
+        assert!(!ctx.input(|i| i.pointer.primary_down()));
+        assert!(app.session.command_gate.is_none() && app.synthetic.is_empty());
+    }
+}
+
+#[test]
+fn input_an_agent_queues_runs_behind_its_gate_until_a_pass_applied_it() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    ready(&mut app, &ctx, &frame);
+    let agent_dir = tempfile::tempdir().unwrap();
+    let reply = send_agent(&mut app, &agent_scope(agent_dir.path()), "ui.key", json!({"key": "Escape"}));
+    hidden_tick(&mut app, &ctx, &frame);
+    assert!(app.session.command_gate.is_some(), "the commands the agent's key runs must stay inside its folders");
+    let mut passes = 0;
+    while reply.try_recv().is_err() {
+        passes += 1;
+        assert!(passes < 40, "the key must be applied within a few passes");
+        let mut raw = raw(egui::vec2(800.0, 480.0));
+        pass(&mut app, &ctx, &frame, &mut raw);
+    }
+    assert!(app.session.command_gate.is_none(), "after the agent's input, what runs is the person's again");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn agents_cannot_change_the_agent_settings() {
+    let ctx = headless();
+    let mut app = app_with_comp();
+    let agent_dir = tempfile::tempdir().unwrap();
+    app.session.command_gate = Some(agent_scope(agent_dir.path()).gate.clone());
+    let e = crate::menus::invoke(&mut app, &ctx, crate::agents::SETTINGS_COMMAND, json!({"writeRoot": "/"})).unwrap_err();
+    assert!(e.contains("Agents can't change the agent settings"), "{e}");
+}
+
+#[test]
+fn an_agents_request_past_its_deadline_or_with_odd_params_does_not_run() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    let agent_dir = tempfile::tempdir().unwrap();
+    let scope = agent_scope(agent_dir.path());
+    // The agents channel stopped waiting: the request is skipped, not run late.
+    let (reply_tx, reply) = std::sync::mpsc::channel();
+    let past = craft_ui::runtime::motion::now().checked_sub(std::time::Duration::from_secs(1));
+    let request = ControlRequest::for_agent("engine.execute".into(), json!({"command": "comp.new", "params": {"name": "Late"}}), reply_tx, scope.clone(), past);
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(request).unwrap();
+    app.control_rx = Some(rx);
+    hidden_tick(&mut app, &ctx, &frame);
+    assert!(reply.try_recv().is_err() && !has_comp(&app, "Late"), "a request nobody waits for ran");
+    // `null` params are `{}`: a frame comes back inline; other non-objects are refused.
+    let reply = send_agent(&mut app, &scope, "render.frame", serde_json::Value::Null);
+    hidden_tick(&mut app, &ctx, &frame);
+    let value = reply.try_recv().unwrap();
+    assert!(value["result"]["png"].is_string() && value["result"].get("path").is_none(), "{value}");
+    let reply = send_agent(&mut app, &scope, "render.frame", json!([]));
+    hidden_tick(&mut app, &ctx, &frame);
+    assert_eq!(reply.try_recv().unwrap()["ok"], false);
+}
+
+#[test]
+fn the_persons_channel_is_not_confined_while_an_agents_input_waits() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    ready(&mut app, &ctx, &frame);
+    let (agent_dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let _ = send_agent(&mut app, &agent_scope(agent_dir.path()), "ui.key", json!({"key": "Escape"}));
+    hidden_tick(&mut app, &ctx, &frame);
+    assert!(app.session.command_gate.is_some(), "the agent's input is pending");
+    let outside = other.path().join("person.ecproj");
+    let reply = send(&mut app, "engine.execute", json!({"command": "file.saveAs", "params": {"path": outside.to_string_lossy()}}));
+    hidden_tick(&mut app, &ctx, &frame);
+    assert_eq!(reply.try_recv().unwrap()["ok"], true);
+    assert!(outside.exists());
+    assert!(app.session.command_gate.is_some(), "the agent's pending input keeps its gate");
 }

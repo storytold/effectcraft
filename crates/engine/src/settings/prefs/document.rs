@@ -57,14 +57,7 @@ pub fn migrate(mut v: Value) -> Value {
     {
         g.insert("createSplitLayersAbove".into(), json!(true));
     }
-    // Version 4 and earlier had three cache budgets (#3298): the caches now share one budget
-    // from RAM Reserved for Other Applications. The old keys are removed whatever the version
-    // says, not kept as unknown keys (the page keeps those and would write them back forever).
-    if let Some(m) = obj.get_mut("memory").and_then(Value::as_object_mut) {
-        for key in ["layerCacheMb", "mediaCacheMb", "previewCacheMb"] {
-            m.remove(key);
-        }
-    }
+    remove_retired_keys(obj);
     if version < 6
         && let Some(p) = obj.get_mut("previews").and_then(Value::as_object_mut)
         && p.get("cacheFramesWhenIdle") == Some(&json!(false))
@@ -83,6 +76,23 @@ pub fn migrate(mut v: Value) -> Value {
     }
     obj.insert("version".into(), json!(PREFS_VERSION));
     v
+}
+
+/// Remove settings that no longer exist, whatever the version says, instead of keeping them as
+/// unknown keys (a page keeps those and would write them back forever). Loading and setting a
+/// whole page both go through this.
+fn remove_retired_keys(obj: &mut Map<String, Value>) {
+    // Version 4 and earlier had three cache budgets (#3298): the caches now share one budget
+    // from RAM Reserved for Other Applications.
+    if let Some(m) = obj.get_mut("memory").and_then(Value::as_object_mut) {
+        for key in ["layerCacheMb", "mediaCacheMb", "previewCacheMb"] {
+            m.remove(key);
+        }
+    }
+    // Use Gradients never had an effect.
+    if let Some(a) = obj.get_mut("appearance").and_then(Value::as_object_mut) {
+        a.remove("useGradients");
+    }
 }
 
 impl Prefs {
@@ -225,6 +235,9 @@ impl Prefs {
         let slot = v.pointer_mut(&ptr).ok_or_else(|| format!("unknown setting `{key}`"))?;
         let value = coerce(slot, value).ok_or_else(|| format!("`{key}` expects a {}", kind_name(slot)))?;
         *slot = value;
+        if let Some(obj) = v.as_object_mut() {
+            remove_retired_keys(obj);
+        }
         let mut next: Prefs = serde_json::from_value(v).map_err(|e| format!("`{key}`: {e}"))?;
         let (a, b) = (&self.appearance, &next.appearance);
         let only_theme_changed = a.theme != b.theme && a.appearance_mode == b.appearance_mode && a.dark_theme == b.dark_theme && a.light_theme == b.light_theme;

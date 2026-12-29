@@ -354,7 +354,6 @@ fn style_out(s: &effectcraft_keyframe::text_doc::CharStyle, what: &str, col: &mu
     }
 }
 
-// ---------------------------------------------------------------------------------------------
 // The document.
 
 /// The number an atom holds (`1`, `1.0`, `.5`).

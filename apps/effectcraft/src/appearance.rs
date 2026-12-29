@@ -102,8 +102,12 @@ pub fn service() -> Option<effectcraft_ui_egui::SystemThemeFn> {
                 let _ = ready.send(());
                 let Some(signals) = signals else { return };
                 for message in signals {
-                    let Ok((namespace, key, changed)) = message.body().deserialize::<(String, String, zbus::zvariant::OwnedValue)>() else {
-                        continue;
+                    let (namespace, key, changed) = match message.body().deserialize::<(String, String, zbus::zvariant::OwnedValue)>() {
+                        Ok(parts) => parts,
+                        Err(e) => {
+                            log::debug!("appearance: unreadable portal signal: {e}");
+                            continue;
+                        }
                     };
                     if namespace != PORTAL_NAMESPACE || key != PORTAL_KEY {
                         continue;

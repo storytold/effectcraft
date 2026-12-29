@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use candle_core::{Device, Tensor};
 
-use super::{Act, Buf, GLinear, GNorm, Gpu};
+use super::{Act, Buf, GLinear, GNorm, Gpu, Post};
 use crate::weights::Weights;
 use crate::{Error, Result};
 
@@ -34,6 +34,8 @@ pub struct GpuMemoryEncoder {
     feature_projection: GLinear,
     fuser: Vec<GFuser>,
     projection: GLinear,
+    /// The occlusion embedding `[64]`, added to the memory of a frame where the object is absent.
+    occlusion: Buf,
 }
 
 fn conv(g: &Gpu, w: &Weights, name: &str, ci: usize, co: usize, k: usize, groups: usize) -> Result<GConv> {
@@ -73,6 +75,7 @@ impl GpuMemoryEncoder {
             final_conv: GLinear::load_conv1x1(&gpu, w, "memory_encoder.mask_downsampler.final_conv", 256, 256)?,
             feature_projection: GLinear::load_conv1x1(&gpu, w, "memory_encoder.feature_projection", 256, 256)?,
             projection: GLinear::load_conv1x1(&gpu, w, "memory_encoder.projection", 256, 64)?,
+            occlusion: gpu.upload(&w.get("occlusion_spatial_embedding_parameter", &[1, 64])?.flatten_all()?.to_vec1::<f32>()?),
             down,
             fuser,
             gpu,
@@ -90,7 +93,37 @@ impl GpuMemoryEncoder {
         }
         let tokens = features.permute((0, 2, 3, 1))?.contiguous()?;
         let ftok = g.upload(&flat(&tokens)?);
-        let mut cur = g.upload(&flat(mask)?);
+        let out = self.queue(&ftok, &g.upload(&flat(mask)?))?;
+        g.flush()?;
+        Ok(Tensor::from_vec(g.download(&out)?, (4096, 64), &Device::Cpu)?)
+    }
+
+    /// The memory of a frame on the GPU: [`GpuMemoryEncoder::encode`] of the frame's features (channels-last
+    /// `[4096, 256]`) and the scaled mask (`[1024 * 1024]`), then as [`crate::memory::MemoryEncoder::finish`]: the
+    /// occlusion embedding added when the object is absent, rounded through bfloat16. Returns `[4096, 64]` on the
+    /// GPU; the caller holds [`Gpu::exclusive`] and submits.
+    pub fn memory(&self, features: &Buf, mask: &Buf, present: bool) -> Result<Buf> {
+        let raw = self.queue(features, mask)?;
+        self.finish(&raw, present)
+    }
+
+    /// [`crate::memory::MemoryEncoder::finish`] on raw memory tokens `[4096, 64]` on the GPU.
+    pub fn finish(&self, raw: &Buf, present: bool) -> Result<Buf> {
+        let g = &self.gpu;
+        let n = 4096 * 64;
+        let out = g.zeros(n)?;
+        let occlusion = (!present).then_some((&self.occlusion, 0, 64));
+        g.ew((raw, 0), occlusion, (&out, 0), n, Post::Bf16)?;
+        Ok(out)
+    }
+
+    /// The encoder's dispatches on uploaded or resident buffers; returns the raw tokens `[4096, 64]`.
+    fn queue(&self, ftok: &Buf, mask: &Buf) -> Result<Buf> {
+        let g = &self.gpu;
+        if ftok.len < 4096 * 256 || mask.len < 1024 * 1024 {
+            return Err(Error::Input("memory encoder: the features or the mask are smaller than 64 x 64 and 1024 x 1024".into()));
+        }
+        let mut cur = mask.clone();
         let (mut h, mut w) = (1024usize, 1024usize);
         for (c, ln) in &self.down {
             let (ho, wo) = (h / 2, w / 2);
@@ -107,7 +140,7 @@ impl GpuMemoryEncoder {
         let m = g.zeros(n * 256)?;
         g.linear(&cur, n, &self.final_conv, &m, Act::None, None)?;
         let mut x = g.zeros(n * 256)?;
-        g.linear(&ftok, n, &self.feature_projection, &x, Act::None, Some(&m))?;
+        g.linear(ftok, n, &self.feature_projection, &x, Act::None, Some(&m))?;
         for b in &self.fuser {
             let d = g.zeros(n * 256)?;
             g.conv2d(&x, &b.dw.w, &b.dw.b, &d, (h, w, 256, 256), 7, 1, 3, 256)?;
@@ -121,7 +154,6 @@ impl GpuMemoryEncoder {
         }
         let out = g.zeros(n * 64)?;
         g.linear(&x, n, &self.projection, &out, Act::None, None)?;
-        g.flush()?;
-        Ok(Tensor::from_vec(g.download(&out)?, (n, 64), &Device::Cpu)?)
+        Ok(out)
     }
 }

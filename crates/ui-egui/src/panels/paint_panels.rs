@@ -136,7 +136,7 @@ fn colour_swatches(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painte
 /// channels, duration, erase mode and the Clone Stamp options. Every change is sent as a
 /// `paint.options` command. Mode and Channels are disabled for the Eraser; Erase is enabled
 /// only for it. The Clone Options heading is dimmed for other tools, but its controls stay enabled.
-pub fn paint(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
+pub fn paint(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 {
     let t = app.tokens;
     let p = ui.painter().with_clip_rect(rect);
     let o = app.session.state.paint.clone();
@@ -239,10 +239,12 @@ pub fn paint(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             .enumerate()
     {
         let r = Rect::from_min_size(pos2(x0 + i as f32 * (w / 2.0), y), vec2(18.0, 20.0));
-        if widgets::checkbox(ui, r, on, &t, egui::Id::unique(key)).changed() {
+        // The label stays in its own half of the row, whatever the language.
+        let right = if i == 0 { x0 + w / 2.0 - 4.0 } else { f32::INFINITY };
+        let text = widgets::label_painter(&p, right).text(pos2(r.max.x + 4.0, r.center().y), Align2::LEFT_CENTER, label, Tokens::ui(11.5), t.text_dim);
+        if widgets::checkbox_labelled_within(ui, r, text, right, on, &t, egui::Id::unique(key)).changed() {
             set(app, json!({k: !on}));
         }
-        p.text(pos2(r.max.x + 4.0, r.center().y), Align2::LEFT_CENTER, label, Tokens::ui(11.5), t.text_dim);
         app.auto.add(key, r, label);
     }
     y += 26.0;
@@ -273,11 +275,20 @@ pub fn paint(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     y += 26.0;
     let r = Rect::from_min_size(pos2(x0, y), vec2(18.0, 20.0));
-    if widgets::checkbox(ui, r, o.show_overlay, &t, egui::Id::unique("paint.showOverlay")).changed() {
+    // The opacity field starts 150 points in and the Difference box sits at the row's right
+    // edge; the label and its click area end before whichever comes first.
+    let right = (x0 + 146.0).min(x0 + w - 18.0);
+    let label = widgets::label_painter(&p, right).text(
+        pos2(r.max.x + 4.0, r.center().y),
+        Align2::LEFT_CENTER,
+        tr("Clone Source Overlay:"),
+        Tokens::ui(11.5),
+        t.text_dim,
+    );
+    if widgets::checkbox_labelled_within(ui, r, label, right, o.show_overlay, &t, egui::Id::unique("paint.showOverlay")).changed() {
         set(app, json!({"showOverlay": !o.show_overlay}));
     }
     app.auto.add("paint.showOverlay", r, "Clone Source Overlay");
-    p.text(pos2(r.max.x + 4.0, r.center().y), Align2::LEFT_CENTER, tr("Clone Source Overlay:"), Tokens::ui(11.5), t.text_dim);
     if let Some(nv) = number(app, ui, &p, x0 + 150.0, y, "", "paint.overlayOpacity", o.overlay_opacity, (0.0, 100.0), " %", true) {
         set(app, json!({"overlayOpacity": nv}));
     }
@@ -286,6 +297,7 @@ pub fn paint(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         set(app, json!({"overlayDifference": !o.overlay_difference}));
     }
     app.auto.add("paint.overlayDifference", dr, "Difference mode overlay");
+    dr.max.y
 }
 
 /// Draw a brush tip preview in `r`.
@@ -314,7 +326,7 @@ fn tip_preview(p: &egui::Painter, r: Rect, diameter: f64, angle: f64, roundness:
 /// The Brushes panel: a grid of built-in brush presets (each runs `paint.brushPreset`), a tip
 /// preview, diameter/angle/roundness/hardness/spacing fields and the size/opacity/flow pressure
 /// options. Values are sent as `paint.options` commands and failures land in `app.ui.status`.
-pub fn brushes(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
+pub fn brushes(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 {
     let t = app.tokens;
     let p = ui.painter().with_clip_rect(rect);
     let o = app.session.state.paint.clone();
@@ -384,7 +396,6 @@ pub fn brushes(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         set(app, json!({"spacing": nv}));
     }
     y += 30.0;
-    // Brush Dynamics.
     p.text(pos2(x0, y + 8.0), Align2::LEFT_CENTER, tr("Brush Dynamics"), Tokens::semibold(11.5), t.text);
     y += 22.0;
     let opts = vec!["Off".to_string(), "Pen Pressure".to_string()];
@@ -404,4 +415,5 @@ pub fn brushes(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             y += 26.0;
         }
     }
+    y
 }

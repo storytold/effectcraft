@@ -353,16 +353,7 @@ pub fn procrustes(a: &[V3], b: &[V3]) -> Option<M3> {
     for (x, y) in a.iter().zip(b) {
         m = madd(&m, &outer(*y, *x), 1.0);
     }
-    let (u, _, v) = svd3(&m);
-    let mut r = mm(&u, &mt(&v));
-    if det3(&r) < 0.0 {
-        let mut u2 = u;
-        for row in u2.iter_mut() {
-            row[2] = -row[2];
-        }
-        r = mm(&u2, &mt(&v));
-    }
-    Some(r)
+    Some(nearest_rotation(&m))
 }
 
 #[cfg(test)]

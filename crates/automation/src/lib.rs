@@ -6,7 +6,9 @@
 //!   hand-rolled on `serde_json`; no async runtime, starts instantly.
 //! * [`Backend`]: where tools run. **Headless** owns an in-process [`Session`] (no window);
 //!   **bridge** forwards to a running desktop app over its JSON-lines control channel
-//!   (`effectcraft --control 9877`, `docs/control-protocol.md`), adding screenshots and UI input.
+//!   (`effectcraft --control 9877`, `docs/control-protocol.md`), adding screenshots and UI input;
+//!   **live** ([`agents`]) looks up the open window before every call, through the ArtCraft
+//!   Launcher's switch, and runs headless without one.
 //! * [`tools`]: the tool catalogue (names, descriptions, JSON schemas) and their implementations,
 //!   shared by the MCP server and `effectcraft-cli`'s one-shot subcommands.
 //!
@@ -15,18 +17,21 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub mod agents;
 mod autosave;
 pub mod backend;
 pub mod base64;
 pub mod bridge;
 pub mod confine;
+pub mod control_token;
 mod long_job;
 pub mod server;
 pub mod sheet;
 pub mod tools;
 
+pub use autosave::base_folder as autosave_folder;
 pub use backend::{Backend, Frame};
-pub use bridge::BridgeClient;
+pub use bridge::{BridgeClient, SignIn};
 pub use effectcraft_engine::Session;
 pub use server::McpServer;
 
@@ -98,5 +103,7 @@ pub fn png_size(png: &[u8]) -> Option<(u32, u32)> {
     Some((be(16), be(20)))
 }
 
+#[cfg(test)]
+mod agents_tests;
 #[cfg(test)]
 mod tests;
