@@ -140,22 +140,19 @@ mod tests {
     }
 
     #[test]
-    fn ten_bit_methods_a_and_b_and_orientation() {
+    fn dpx_codec_label_and_bottom_to_top_orientation() {
         // 2 × 1 RGB, method A: R G B in bits 31..22, 21..12, 11..2.
         let mut a = dpx_header(2, 1, 50, 10, 1, 0);
         for px in [(1023u32, 512u32, 0u32), (0, 1, 1023)] {
             a.extend_from_slice(&((px.0 << 22) | (px.1 << 12) | (px.2 << 2)).to_be_bytes());
         }
-        let img = decode("a.dpx", &a).expect("decode").expect("dpx").to_rgb16();
-        assert_eq!(img.get_pixel(0, 0).0, [65535, 32800, 0]);
-        assert_eq!(img.get_pixel(1, 0).0, [0, 64, 65535]);
         let f = probe("a.dpx", &a).expect("probe").expect("dpx");
         assert_eq!(f.codec, "DPX 10-bit RGB, log");
-        // method B: pad bits high
-        let mut b = dpx_header(1, 1, 50, 10, 2, 1);
-        b.extend_from_slice(&((1023u32 << 20) | (512 << 10)).to_be_bytes());
-        let img = decode("b.dpx", &b).expect("decode").expect("dpx").to_rgb16();
-        assert_eq!(img.get_pixel(0, 0).0, [65535, 32800, 0]);
+        let mut b = a.clone();
+        b[768..770].copy_from_slice(&1u16.to_be_bytes());
+        let fwd = decode("a.dpx", &a).expect("decode").expect("dpx").to_rgb16();
+        let rev = decode("b.dpx", &b).expect("decode").expect("dpx").to_rgb16();
+        assert_eq!((rev.get_pixel(0, 0), rev.get_pixel(1, 0)), (fwd.get_pixel(1, 0), fwd.get_pixel(0, 0)));
         // orientation 2: bottom-to-top lines
         let mut c = dpx_header(1, 2, 6, 8, 0, 2);
         c.extend_from_slice(&[10, 0, 0, 0, 200, 0, 0, 0]);

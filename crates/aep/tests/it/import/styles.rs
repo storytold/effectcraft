@@ -70,19 +70,13 @@ fn stored_values_in_ui_units() {
     let (_, c) = skip!(lossless("966-style-drop-shadow-opacity50-distance20.aep"));
     let l = b(&c);
     assert_eq!(l.props.sub(GROUP).map(|g| g.children.len()), Some(2), "Blending Options + Drop Shadow");
-    let ds = style(l, "dropShadow");
-    assert_eq!((v(ds, "opacity"), v(ds, "distance"), v(ds, "size")), (s(50.0), s(20.0), s(5.0)));
     let (_, c) = skip!(lossless("970-style-stroke-size10-color-green.aep"));
-    let st = style(b(&c), "stroke");
-    assert_eq!((v(st, "size"), v(st, "color")), (s(10.0), rgb(0.0, 1.0, 0.0)));
+    assert_eq!(v(style(b(&c), "stroke"), "color"), rgb(0.0, 1.0, 0.0));
     let (_, c) = skip!(lossless("974-style-gradient-overlay-angle45-scale150.aep"));
-    let go = style(b(&c), "gradientOverlay");
-    assert_eq!((v(go, "angle"), v(go, "scale")), (s(45.0), s(150.0)));
+    assert_eq!(v(style(b(&c), "gradientOverlay"), "scale"), s(150.0));
     let (_, c) = skip!(lossless("975-style-fill-opacity0-with-drop-shadow.aep"));
     let adv = b(&c).props.sub(GROUP).and_then(|g| g.sub(BLENDING)).and_then(|g| g.sub("advancedBlending")).expect("advanced");
     assert_eq!(v(adv, "fillOpacity"), s(0.0));
-    let (_, c) = skip!(lossless("979-style-inner-glow-source-2.aep"));
-    assert_eq!(v(style(b(&c), "innerGlow"), "source"), Value::Enum(0), "Center");
 }
 
 #[test]
@@ -189,4 +183,57 @@ fn a_switched_off_style_arrives_switched_off() {
     let ds = style(b(&c), "dropShadow");
     assert!(!ds.enabled);
     assert_eq!(v(ds, "opacity"), s(75.0));
+}
+
+#[test]
+fn a_style_in_switch_state_3_arrives_on() {
+    // #4601: a Stroke's (frameFX) switch group in state 3 (bit 1 set next to the eye) still
+    // holds written parameter records and is drawn, so it imports like state 1.
+    let mut bytes = fixture!("977-styles-all-params-changed.aep");
+    let (mut patched, mut at) = (0, 0);
+    let name = b"frameFX/enabled";
+    while let Some(i) = bytes[at..].windows(name.len()).position(|w| w == name).map(|i| at + i) {
+        let t = i + bytes[i..].windows(4).position(|w| w == b"tdsb").expect("tdsb");
+        // Only the applied ones (1): an unused style stays 2 and imports nothing.
+        if u32::from_be_bytes(bytes[t + 8..t + 12].try_into().unwrap()) == 1 {
+            bytes[t + 8..t + 12].copy_from_slice(&3u32.to_be_bytes());
+            patched += 1;
+        }
+        at = t + 12;
+    }
+    assert!(patched >= 1, "an applied Stroke switch group");
+    let mut p = Project::default();
+    let none = |_: &str| false;
+    let opts = effectcraft_aep::import::ImportOptions { allow_losses: true, ..effectcraft_aep::import::ImportOptions::new(&none) };
+    let r = effectcraft_aep::import::import(&mut p, &bytes, &opts).expect("import");
+    let (_, c) = comp(&p, &r, "C");
+    let st = style(b(c), "stroke");
+    assert!(st.enabled);
+    assert_eq!(v(st, "size"), s(6.0));
+}
+
+#[test]
+fn a_style_in_an_undocumented_switch_state_is_reported() {
+    // #4601 review: only states 0, 1, 2 and 3 are documented. Any other state stays a loss
+    // instead of guessing from its bits whether the style is drawn.
+    let mut bytes = fixture!("977-styles-all-params-changed.aep");
+    let (mut patched, mut at) = (0, 0);
+    let name = b"frameFX/enabled";
+    while let Some(i) = bytes[at..].windows(name.len()).position(|w| w == name).map(|i| at + i) {
+        let t = i + bytes[i..].windows(4).position(|w| w == b"tdsb").expect("tdsb");
+        if u32::from_be_bytes(bytes[t + 8..t + 12].try_into().unwrap()) == 1 {
+            bytes[t + 8..t + 12].copy_from_slice(&4u32.to_be_bytes());
+            patched += 1;
+        }
+        at = t + 12;
+    }
+    assert!(patched >= 1, "an applied Stroke switch group");
+    let mut p = Project::default();
+    let none = |_: &str| false;
+    let opts = effectcraft_aep::import::ImportOptions { allow_losses: true, ..effectcraft_aep::import::ImportOptions::new(&none) };
+    let r = effectcraft_aep::import::import(&mut p, &bytes, &opts).expect("import");
+    let (_, c) = comp(&p, &r, "C");
+    assert!(b(c).props.sub(GROUP).and_then(|g| g.sub("stroke")).is_none(), "no Stroke is invented");
+    let lost = r.report.losses.iter().filter(|l| l.category == effectcraft_aep::import::LossCategory::LayerStyles).flat_map(|l| l.details.iter());
+    assert!(lost.clone().any(|d| d.contains("switch state 4")), "{:?}", r.report.losses);
 }

@@ -70,6 +70,72 @@ fn a_hostile_project_opens_within_the_limits_and_says_what_changed() {
 }
 
 #[test]
+fn a_project_whose_id_counter_is_exhausted_is_refused_and_the_session_carries_on() {
+    // A saved project whose id counter is at the top of the range: the next new layer, key or
+    // effect would overflow it, or wrap to ids already in use (#1251).
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Main", "width": 64, "height": 32, "frameRate": 30, "duration": 2})).unwrap();
+    s.execute("layer.newSolid", json!({"color": "#ff0000", "width": 64, "height": 2})).unwrap();
+    let mut v: Value = serde_json::from_str(&s.project.to_file_json().unwrap()).unwrap();
+    v["next_id"] = json!(u64::MAX);
+    let path = tmp("exhausted.ecproj");
+    std::fs::write(&path, v.to_string()).unwrap();
+
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Mine", "width": 64, "height": 32, "frameRate": 30, "duration": 2})).unwrap();
+    let before = s.project.next_id;
+    for cmd in ["file.open", "file.importProject"] {
+        let e = s.execute(cmd, json!({"path": path})).expect_err(cmd);
+        assert!(e.to_string().contains("ids"), "{cmd}: {e}");
+        assert_eq!(s.project.next_id, before, "{cmd} left the open project alone");
+    }
+    // New ids keep coming from the open project's own counter.
+    let l = s.execute("layer.newSolid", json!({"color": "#00ff00", "width": 8, "height": 8})).unwrap()["layer"].as_u64().unwrap();
+    assert!(l >= before && l < limits::MAX_NEXT_ID);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn a_project_whose_counter_passed_the_limit_is_not_written_to_a_file() {
+    // Loading accepts a counter up to the limit, so the save must refuse one past it: the file
+    // would not open again.
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Main", "width": 64, "height": 32, "frameRate": 30, "duration": 2})).unwrap();
+    let path = tmp("counter-saved.ecproj");
+    let _ = std::fs::remove_file(&path);
+    std::sync::Arc::make_mut(&mut s.project).next_id = limits::MAX_NEXT_ID;
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    s.execute("file.open", json!({"path": path})).unwrap();
+    assert_eq!(s.project.next_id, limits::MAX_NEXT_ID);
+    std::fs::remove_file(&path).unwrap();
+
+    s.execute("layer.newSolid", json!({"color": "#00ff00", "width": 8, "height": 8})).unwrap();
+    assert!(s.project.next_id > limits::MAX_NEXT_ID);
+    let e = s.execute("file.saveAs", json!({"path": path})).unwrap_err();
+    assert!(e.to_string().contains("can't be saved"), "{e}");
+    assert!(!std::path::Path::new(&path).exists(), "no file is written");
+}
+
+#[test]
+fn collect_files_refuses_a_counter_past_the_limit() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Main", "width": 64, "height": 32, "frameRate": 30, "duration": 2})).unwrap();
+    let folder = tmp("collect-counter");
+    let _ = std::fs::remove_dir_all(&folder);
+    // Exactly at the limit: collected, and the project file it writes opens again.
+    std::sync::Arc::make_mut(&mut s.project).next_id = limits::MAX_NEXT_ID;
+    let r = s.execute("file.collectFiles", json!({"folder": folder})).unwrap();
+    let out = r["project"].as_str().unwrap().to_string();
+    effectcraft_project::Project::from_json(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+    // One past: refused before anything is written.
+    std::sync::Arc::make_mut(&mut s.project).next_id = limits::MAX_NEXT_ID + 1;
+    let e = s.execute("file.collectFiles", json!({"folder": folder})).unwrap_err();
+    assert!(e.to_string().contains("can't be saved"), "{e}");
+    assert!(!std::path::Path::new(&folder).exists(), "no folder or file is written");
+}
+
+#[test]
 fn a_project_within_the_limits_opens_unchanged() {
     let mut s = Session::default();
     s.execute("comp.new", json!({"name": "Main", "width": 64, "height": 32, "frameRate": 24, "duration": 2})).unwrap();
@@ -118,6 +184,20 @@ fn time_stretch_refuses_more_than_9900_percent() {
     for pct in [limits::MAX_STRETCH, -limits::MAX_STRETCH] {
         s.execute("layer.timeStretch", json!({"layers": [layer], "percent": pct})).unwrap();
         assert_eq!(stretch(&s), pct);
+    }
+}
+
+/// Seconds past the tick range clamp to its bounds: a start time of ±1e300 s stores a tick inside
+/// `Tick::MIN..=Tick::MAX` on the correct side of zero, not a value that later arithmetic overflows.
+#[test]
+fn out_of_range_start_seconds_clamp_to_the_tick_bounds() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Main", "width": 64, "height": 32, "frameRate": 30, "duration": 2})).unwrap();
+    for (secs, positive) in [(1e300, true), (-1e300, false)] {
+        s.execute("comp.settings", json!({"startTime": secs})).unwrap();
+        let start = s.active_comp().unwrap().display_start;
+        assert!((Tick::MIN..=Tick::MAX).contains(&start), "{secs} s stored {start:?}");
+        assert_eq!(start > Tick::ZERO, positive, "{secs} s stored {start:?}");
     }
 }
 

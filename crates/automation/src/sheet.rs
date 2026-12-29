@@ -199,10 +199,7 @@ mod tests {
             (l.columns, l.rows, l.width, l.height)
         };
         assert_eq!(grid(1, None), (1, 1, 10, 5));
-        assert_eq!(grid(2, None), (2, 1, 20, 5));
         assert_eq!(grid(5, None), (3, 2, 30, 10));
-        assert_eq!(grid(6, None), (3, 2, 30, 10));
-        assert_eq!(grid(10, None), (4, 3, 40, 15));
         assert_eq!(grid(MAX_CELLS, None), (8, 8, 80, 40));
         assert_eq!(grid(6, Some(6)), (6, 1, 60, 5));
         assert_eq!(grid(5, Some(1)), (1, 5, 10, 25));

@@ -1,8 +1,10 @@
 #[cfg(test)]
 use super::counters;
-use super::limits::{Budget, DECODE_BUDGET, Error, Result, decode_pixels, finite_sample, inflate, release_bytes, too_large};
+use super::descriptor::desc_err;
+use super::limits::{Budget, DECODE_BUDGET, Error, Result, decode_pixels, finite_sample, release_bytes, too_large};
 use super::model::{ColorMode, Layer, Pixels, Rect};
 use super::{Psd, Reader};
+use craft_psd::compression::PlaneStream;
 use std::borrow::Cow;
 
 impl Psd {
@@ -32,13 +34,15 @@ impl Psd {
     pub(crate) fn plane_bytes<'a>(&self, comp: u16, r: &mut Reader<'a>, w: usize, h: usize, budget: &mut Budget) -> Result<Cow<'a, [u8]>> {
         let rowb = self.row_bytes(w);
         let size = rowb.checked_mul(h).ok_or_else(|| too_large(w, h))?;
-        Ok(match self.open_planes(comp, r, 1, 1, (w, h), budget)? {
-            PlaneStream::Raw => Cow::Borrowed(r.bytes(size)?),
-            PlaneStream::Rle(counts) => Cow::Owned(Self::unpack_plane(&counts, 0, r, rowb, h, budget)?),
-            PlaneStream::Zip(mut v) => {
-                v.resize(size, 0);
-                self.zip_plane(comp, &mut v, 0, w, h, budget)?;
-                Cow::Owned(v)
+        let mut stream = self.open_planes(comp, r, 1, 1, (w, h), budget)?;
+        Ok(match &mut stream {
+            PlaneStream::Raw { .. } => Cow::Borrowed(stream.next_raw_plane(size).map_err(desc_err)?),
+            PlaneStream::Rle { .. } => Cow::Owned(Self::unpack_plane(&mut stream, 0, rowb, h, budget)?),
+            PlaneStream::Zip { data } => {
+                // Single-channel recovery: zero-pad short ZIP streams before un-predicting.
+                data.resize(size, 0);
+                self.zip_plane(comp, data, 0, w, h, budget)?;
+                Cow::Owned(std::mem::take(data))
             }
         })
     }
@@ -47,39 +51,31 @@ impl Psd {
     /// `w`×`h` samples, of which the first `want` are decoded: the RLE row sizes of every plane,
     /// or the inflated ZIP data, which holds all planes one after another (charged to `budget`
     /// before it is inflated).
-    fn open_planes(&self, comp: u16, r: &mut Reader, total: usize, want: usize, size: (usize, usize), budget: &mut Budget) -> Result<PlaneStream> {
+    fn open_planes<'a>(&self, comp: u16, r: &mut Reader<'a>, total: usize, want: usize, size: (usize, usize), budget: &mut Budget) -> Result<PlaneStream<'a>> {
         let (w, h) = size;
-        let size = self.row_bytes(w).checked_mul(h).ok_or_else(|| too_large(w, h))?;
-        Ok(match comp {
-            0 => PlaneStream::Raw,
-            1 => {
-                let n = total.saturating_mul(h);
-                let mut counts = Vec::with_capacity(n.min(r.remaining() / 2));
-                for _ in 0..n {
-                    counts.push(if self.psb { r.u32()? as usize } else { r.u16()? as usize });
-                }
-                PlaneStream::Rle(counts)
-            }
-            2 | 3 => {
-                let rest = r.bytes(r.remaining())?;
-                // One stream holds every plane: what it may decode to is what they need.
-                let all = size.checked_mul(want).ok_or_else(|| too_large(w, h))?;
-                budget.charge(all as u64)?;
-                PlaneStream::Zip(inflate(rest, all)?)
-            }
-            c => return Err(Error::Unsupported(format!("compression {c}"))),
-        })
+        let plane_size = self.row_bytes(w).checked_mul(h).ok_or_else(|| too_large(w, h))?;
+        let zip_limit = if matches!(comp, 2 | 3) { plane_size.checked_mul(want).ok_or_else(|| too_large(w, h))? } else { 0 };
+        let rest = r.bytes(r.remaining())?;
+        PlaneStream::open(
+            craft_psd::Compression::from_u16(comp),
+            rest,
+            total,
+            h,
+            if self.psb { craft_psd::Version::Psb } else { craft_psd::Version::Psd },
+            zip_limit,
+            |bytes| budget.charge(bytes as u64).map_err(|e| craft_psd::PsdError::Unsupported(e.to_string())),
+        )
+        .map_err(desc_err)
     }
 
     /// The raw bytes (`row_bytes(w)` × `h`, ZIP prediction undone) of plane `c`: raw and RLE
-    /// planes are read from `r` in order, raw ones borrowed from the file data, ZIP ones from the
-    /// inflated buffer (un-predicted in place; already charged by `open_planes`), RLE ones charged
-    /// to `budget`.
+    /// planes are read from `stream` in order, raw ones borrowed from the file data, ZIP ones from
+    /// the inflated buffer (un-predicted in place; already charged by `open_planes`), RLE ones
+    /// charged to `budget`.
     fn decode_plane<'x, 'a: 'x>(
         &self,
         comp: u16,
-        planes: &'x mut PlaneStream,
-        r: &mut Reader<'a>,
+        planes: &'x mut PlaneStream<'a>,
         c: usize,
         size: (usize, usize),
         budget: &mut Budget,
@@ -88,20 +84,20 @@ impl Psd {
         let rowb = self.row_bytes(w);
         let size = rowb.checked_mul(h).ok_or_else(|| too_large(w, h))?;
         Ok(match planes {
-            PlaneStream::Raw => Cow::Borrowed(r.bytes(size)?),
-            PlaneStream::Rle(counts) => Cow::Owned(Self::unpack_plane(counts, c, r, rowb, h, budget)?),
-            PlaneStream::Zip(v) => Cow::Borrowed(self.zip_plane(comp, v, c, w, h, budget)?),
+            PlaneStream::Raw { .. } => Cow::Borrowed(planes.next_raw_plane(size).map_err(desc_err)?),
+            PlaneStream::Rle { .. } => Cow::Owned(Self::unpack_plane(planes, c, rowb, h, budget)?),
+            PlaneStream::Zip { data } => Cow::Borrowed(self.zip_plane(comp, data, c, w, h, budget)?),
         })
     }
 
-    /// Unpack the `h` RLE rows of plane `c` (row byte counts `counts`, plane after plane) into a
-    /// buffer charged to `budget`.
-    fn unpack_plane(counts: &[usize], c: usize, r: &mut Reader, rowb: usize, h: usize, budget: &mut Budget) -> Result<Vec<u8>> {
+    /// Unpack the `h` RLE rows of plane `c` into a buffer charged to `budget`, using padded
+    /// PackBits recovery.
+    fn unpack_plane(planes: &mut PlaneStream<'_>, c: usize, rowb: usize, h: usize, budget: &mut Budget) -> Result<Vec<u8>> {
         let mut out = budget.vec::<u8>(rowb.checked_mul(h).ok_or(Error::Truncated)?)?;
-        for row in 0..h {
-            let n = *counts.get(c * h + row).ok_or(Error::Truncated)?;
-            unpack_bits(r.bytes(n)?, rowb, &mut out)?;
-        }
+        planes.next_rle_plane_into(c, rowb, h, true, &mut out).map_err(|e| match e {
+            craft_psd::PsdError::UnexpectedEof { .. } | craft_psd::PsdError::Decompress(_) => Error::Truncated,
+            other => Error::Invalid(other.to_string()),
+        })?;
         Ok(out)
     }
 
@@ -263,7 +259,7 @@ impl Psd {
         let mut black = if self.mode == ColorMode::Cmyk && want > 3 { Some(budget.filled(n, 0.0f32)?) } else { None };
         let mut stream = self.open_planes(comp, &mut r, nch, want, (w, h), &mut budget)?;
         for c in 0..want {
-            let raw = self.decode_plane(comp, &mut stream, &mut r, c, (w, h), &mut budget)?;
+            let raw = self.decode_plane(comp, &mut stream, c, (w, h), &mut budget)?;
             self.store_merged_channel(c, &raw, &mut data, &mut black);
             release_bytes(&mut budget, raw);
         }
@@ -273,6 +269,27 @@ impl Psd {
             *p = [r, g, b, p[3]];
         }
         Ok(Pixels { width: w as u32, height: h as u32, data })
+    }
+
+    /// Dimensions returned by [`Self::layer_pixels`] without decoding the channel data.
+    pub fn layer_size(&self, index: usize, canvas: bool) -> Option<(u32, u32)> {
+        let (_, out) = self.layer_rects(self.layers.get(index)?, canvas);
+        Some((out.width(), out.height()))
+    }
+
+    fn layer_rects(&self, l: &Layer, canvas: bool) -> (Rect, Rect) {
+        let doc = Rect { top: 0, left: 0, bottom: self.height as i32, right: self.width as i32 };
+        // Fill layers often have no pixel data: they cover the canvas (or the mask).
+        let fill_rect =
+            if l.fill.is_some() && !l.has_pixels() { l.mask.filter(|m| !m.rect.is_empty() && m.default_color == 0).map_or(doc, |m| m.rect) } else { l.rect };
+        let out_rect = if canvas {
+            doc
+        } else if fill_rect.is_empty() {
+            Rect { top: 0, left: 0, bottom: 1, right: 1 }
+        } else {
+            fill_rect
+        };
+        (fill_rect, out_rect)
     }
 
     /// One layer's pixels with its layer mask (and vector-less fill colour) applied to alpha.
@@ -287,17 +304,7 @@ impl Psd {
     pub(crate) fn layer_pixels_with_budget(&self, index: usize, canvas: bool, limit: u64) -> Result<Pixels> {
         let mut budget = Budget::new(limit);
         let l = self.layers.get(index).ok_or_else(|| Error::Invalid(format!("no layer {index}")))?;
-        let doc = Rect { top: 0, left: 0, bottom: self.height as i32, right: self.width as i32 };
-        // Fill layers often have no pixel data: they cover the canvas (or the mask).
-        let fill_rect =
-            if l.fill.is_some() && !l.has_pixels() { l.mask.filter(|m| !m.rect.is_empty() && m.default_color == 0).map_or(doc, |m| m.rect) } else { l.rect };
-        let out_rect = if canvas {
-            doc
-        } else if fill_rect.is_empty() {
-            Rect { top: 0, left: 0, bottom: 1, right: 1 }
-        } else {
-            fill_rect
-        };
+        let (fill_rect, out_rect) = self.layer_rects(l, canvas);
         let (ow, oh) = (out_rect.width() as usize, out_rect.height() as usize);
         let n = decode_pixels(ow, oh)?;
         let src = fill_rect;
@@ -461,16 +468,8 @@ impl Psd {
     }
 }
 
-/// The pixel data of a run of planes, as prepared by `Psd::open_planes`.
-enum PlaneStream {
-    Raw,
-    /// RLE row byte counts of every plane, plane after plane.
-    Rle(Vec<usize>),
-    /// The inflated ZIP data of all planes.
-    Zip(Vec<u8>),
-}
-
 /// PackBits decoding of one row (appends exactly `row` bytes, zero-padded).
+#[cfg(test)]
 pub(crate) fn unpack_bits(src: &[u8], row: usize, out: &mut Vec<u8>) -> Result<()> {
     // The production caller already charges/reserves the complete plane in Budget.
     // Keep the shared recovery API bounded to this row; never relax the app budget.

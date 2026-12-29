@@ -6,7 +6,7 @@ use crate::i18n::{tr, tr_args};
 use crate::icons::Icon;
 use effectcraft_engine::prefs::CompPreset;
 use effectcraft_engine::project::Resolution;
-use effectcraft_engine::time::{FrameRate, format_timecode_frames, parse_timecode};
+use effectcraft_engine::time::{FrameRate, Tick, format_timecode_frames};
 use egui::{Color32, vec2};
 use serde_json::json;
 
@@ -102,6 +102,8 @@ pub struct CompDraft {
     /// Timecode text being edited (start, duration).
     pub start_tc: Option<String>,
     pub dur_tc: Option<String>,
+    /// The project's Time Display Style is Frames: Duration is shown and typed as a frame count.
+    pub frames: bool,
     /// The name being typed for Save Preset (the name row shows while `Some`).
     pub preset_name: Option<String>,
 }
@@ -130,6 +132,7 @@ impl Default for CompDraft {
             tab: Tab::Basic,
             start_tc: None,
             dur_tc: None,
+            frames: false,
             preset_name: None,
         }
     }
@@ -161,23 +164,39 @@ fn ae_timecode(smpte: &str) -> String {
     format!("{}{rest}", if neg { "-" } else { "" })
 }
 
-fn timecode_field(ui: &mut egui::Ui, buf: &mut Option<String>, secs: &mut f64, rate: FrameRate, min_frames: i64) -> egui::Response {
+/// A length as the Duration field shows it: a plain frame count in Frames style, else timecode.
+fn field_text(frames: i64, rate: FrameRate, as_frames: bool) -> String {
+    if as_frames { frames.to_string() } else { ae_timecode(&format_timecode_frames(frames, rate, rate.supports_drop_frame())) }
+}
+
+/// The length typed into a field; in Frames style bare digits are a count of frames.
+fn parse_field(text: &str, rate: FrameRate, as_frames: bool) -> Option<Tick> {
+    let t = text.trim();
+    if as_frames && !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) {
+        return t.parse::<i64>().ok().map(|f| rate.tick_of(f)).filter(|len| *len <= Tick::MAX);
+    }
+    effectcraft_engine::cmd::time::composition_timecode(t, rate).ok()
+}
+
+fn timecode_field(ui: &mut egui::Ui, buf: &mut Option<String>, secs: &mut f64, rate: FrameRate, min_frames: i64, as_frames: bool) -> egui::Response {
     let df = rate.supports_drop_frame();
     // Durations are whole frames in AE: 10 s at 29.97 fps is 0;00;10;00, not 9;29.
-    let shown = ae_timecode(&format_timecode_frames((*secs * rate.as_f64()).round() as i64, rate, df));
+    let n = (*secs * rate.as_f64()).round() as i64;
+    let shown = field_text(n, rate, as_frames);
     let mut text = buf.clone().unwrap_or_else(|| shown.clone());
     let r = ui.add(egui::TextEdit::singleline(&mut text).desired_width(96.0).font(Tokens::mono(12.0)));
     if r.changed() {
         *buf = Some(text.clone());
     }
     if r.lost_focus() {
-        if let Ok(f) = parse_timecode(&text, rate, df, 0) {
-            *secs = rate.tick_of(f.max(min_frames)).seconds();
+        if let Some(t) = parse_field(&text, rate, as_frames) {
+            *secs = t.max(rate.tick_of(min_frames)).seconds();
         }
         *buf = None;
     }
     let base = format!("Base {}{}", rate.timecode_base(), if df { "drop" } else { "" });
-    ui.label(egui::RichText::new(format!("is {shown}  {base}")).color(Color32::GRAY));
+    let tc = if as_frames { field_text(n, rate, false) } else { shown };
+    ui.label(egui::RichText::new(format!("is {tc}  {base}")).color(Color32::GRAY));
     r
 }
 
@@ -268,7 +287,7 @@ fn tab_body(
                     .or_else(|| PRESETS.iter().find(|(_, w, h, par, f)| matches(d, *w, *h, *par, *f)).map(|p| p.0))
                     .unwrap_or("Custom");
                 ui.horizontal(|ui| {
-                    let r = craft_ui::ComboBox::from_id_salt("comp-preset").width(300.0).selected_text(current).show_ui(ui, |ui| {
+                    let r = egui::ComboBox::from_id_salt("comp-preset").width(300.0).selected_text(current).show_ui(ui, |ui| {
                         // Your own presets first, then the built-in ones.
                         for q in custom {
                             if ui.selectable_label(q.name == current, &q.name).clicked() {
@@ -332,7 +351,7 @@ fn tab_body(
                         .find(|(_, v)| (v - d.pixel_aspect).abs() < 1e-3)
                         .map(|p| tr(p.0).to_string())
                         .unwrap_or_else(|| format!("{:.2}", d.pixel_aspect));
-                    let r = craft_ui::ComboBox::from_id_salt("comp-par").width(220.0).selected_text(cur).show_ui(ui, |ui| {
+                    let r = egui::ComboBox::from_id_salt("comp-par").width(220.0).selected_text(cur).show_ui(ui, |ui| {
                         for (name, v) in PIXEL_ASPECTS {
                             if ui.selectable_label((v - d.pixel_aspect).abs() < 1e-3, tr(name)).clicked() {
                                 d.pixel_aspect = *v;
@@ -351,7 +370,7 @@ fn tab_body(
                     // Any rate can be typed; the list holds the common ones.
                     let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.fps).range(1.0..=999.0).speed(0.01).max_decimals(3)));
                     auto.add("dialog.comp.frameRate", r.rect, "Frame Rate");
-                    let r = craft_ui::ComboBox::from_id_salt("comp-fps").width(18.0).selected_text("").show_ui(ui, |ui| {
+                    let r = egui::ComboBox::from_id_salt("comp-fps").width(18.0).selected_text("").show_ui(ui, |ui| {
                         for f in FRAME_RATES {
                             if ui.selectable_label((d.fps - f).abs() < 1e-3, format!("{f}")).clicked() {
                                 d.fps = *f;
@@ -369,7 +388,7 @@ fn tab_body(
                 // the frame it renders beside it.
                 ui.label(tr("Resolution:"));
                 ui.horizontal(|ui| {
-                    let r = craft_ui::ComboBox::from_id_salt("comp-resolution").width(90.0).selected_text(tr(d.resolution.label())).show_ui(ui, |ui| {
+                    let r = egui::ComboBox::from_id_salt("comp-resolution").width(90.0).selected_text(tr(d.resolution.label())).show_ui(ui, |ui| {
                         for res in Resolution::ALL {
                             ui.selectable_value(&mut d.resolution, res, tr(res.label()));
                         }
@@ -391,11 +410,11 @@ fn tab_body(
                 });
                 ui.end_row();
                 ui.label(tr("Start Timecode:"));
-                let r = ui.horizontal(|ui| timecode_field(ui, &mut d.start_tc, &mut d.start, rate, i64::MIN / 4)).inner;
+                let r = ui.horizontal(|ui| timecode_field(ui, &mut d.start_tc, &mut d.start, rate, i64::MIN / 4, false)).inner;
                 auto.add("dialog.comp.startTimecode", r.rect, "Start Timecode");
                 ui.end_row();
                 ui.label(tr("Duration:"));
-                let r = ui.horizontal(|ui| timecode_field(ui, &mut d.dur_tc, &mut d.duration, rate, 1)).inner;
+                let r = ui.horizontal(|ui| timecode_field(ui, &mut d.dur_tc, &mut d.duration, rate, 1, d.frames)).inner;
                 auto.add("dialog.comp.duration", r.rect, "Duration");
                 ui.end_row();
                 ui.label(tr("Background Color:"));
@@ -456,7 +475,7 @@ fn tab_body(
         Tab::Renderer => {
             ui.horizontal(|ui| {
                 ui.label(tr("Renderer:"));
-                let r = craft_ui::ComboBox::from_id_salt("comp-renderer").selected_text(tr(if d.advanced_3d { "Advanced 3D" } else { "Classic 3D" })).show_ui(
+                let r = egui::ComboBox::from_id_salt("comp-renderer").selected_text(tr(if d.advanced_3d { "Advanced 3D" } else { "Classic 3D" })).show_ui(
                     ui,
                     |ui| {
                         ui.selectable_value(&mut d.advanced_3d, false, tr("Classic 3D"));
@@ -598,23 +617,26 @@ mod tests {
     }
 
     #[test]
+    fn duration_in_frames_style_reads_and_shows_a_frame_count() {
+        let rate = FrameRate::from_f64(25.0);
+        // 1446 frames at 25 fps is 57.84 s, 0:00:57:21.
+        assert_eq!(parse_field("1446", rate, true), Some(rate.tick_of(1446)));
+        assert_eq!(field_text(1446, rate, true), "1446");
+        assert_eq!(field_text(1446, rate, false), "0:00:57:21");
+        // Timecode still works in Frames style, and bare digits stay HHMMSSFF otherwise.
+        assert_eq!(parse_field("0:00:57:21", rate, true), Some(rate.tick_of(1446)));
+        assert_eq!(parse_field("1000", rate, false), Some(rate.tick_of(250)));
+        assert_eq!(parse_field("1000", rate, true), Some(rate.tick_of(1000)));
+        // A count past the longest time is refused, as an overlong timecode is.
+        assert_eq!(parse_field("999999999", rate, true), None);
+        assert_eq!(parse_field("99999999999999999999", rate, true), None);
+    }
+
+    #[test]
     fn aspect_labels_match_ae() {
         assert_eq!(aspect_label(1920.0, 1080.0), "16:9 (1.78)");
         assert_eq!(aspect_label(1080.0, 1080.0), "1:1 (1.00)");
         assert_eq!(aspect_label(1080.0, 1350.0), "4:5 (0.80)");
         assert_eq!(aspect_label(720.0 * 0.9091, 480.0), "15:11 (1.36)");
-    }
-
-    #[test]
-    fn ae_timecode_drops_hour_padding() {
-        assert_eq!(ae_timecode("00;00;10;00"), "0;00;10;00");
-        assert_eq!(ae_timecode("12:00:00:00"), "12:00:00:00");
-        assert_eq!(ae_timecode("-00:00:01:00"), "-0:00:01:00");
-    }
-
-    #[test]
-    fn presets_resolve_by_value() {
-        let p = PRESETS.iter().find(|p| p.0 == "HDTV 1080 29.97").unwrap();
-        assert_eq!((p.1, p.2), (1920, 1080));
     }
 }

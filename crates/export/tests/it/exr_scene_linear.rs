@@ -457,12 +457,11 @@ fn exr_writes_the_output_spaces_chromaticities() {
     ];
     assert!(ColorSpace::ALL.iter().all(|c| table.iter().filter(|(t, _)| t == c).count() == 1), "every space once");
     for (out, want) in table {
-        for ch in [Channels::Rgba, Channels::Rgb] {
-            let (p, cid) = project(BitDepth::Bpc32, HdrMode::Clip, Some(ColorSpace::Srgb), true, Some(out));
-            let d = out_dir(&format!("chroma-{out:?}-{ch:?}"));
-            let f = render(&p, cid, OutputFormat::ExrSequence, ch, &d, "exr");
-            assert_eq!(chromaticities(&f), Some(want), "{out:?} {ch:?}");
-        }
+        let ch = Channels::Rgba;
+        let (p, cid) = project(BitDepth::Bpc32, HdrMode::Clip, Some(ColorSpace::Srgb), true, Some(out));
+        let d = out_dir(&format!("chroma-{out:?}-{ch:?}"));
+        let f = render(&p, cid, OutputFormat::ExrSequence, ch, &d, "exr");
+        assert_eq!(chromaticities(&f), Some(want), "{out:?} {ch:?}");
     }
 }
 

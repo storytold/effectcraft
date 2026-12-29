@@ -1,5 +1,6 @@
 use super::common::{Actions, gesture_key};
 use super::{Align2, Color32, EffectcraftApp, EvalCtx, Layer, PropGroup, Rect, Sense, Tokens, Value, fw, json, pos2, vec2, widgets};
+use crate::panels::fx_editors::graph_size;
 
 /// Warp Stabilizer's Analyze / Cancel buttons and analysis status.
 pub(super) fn warp_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, layer: &Layer, g: &PropGroup, r: Rect, actions: &mut Actions) {
@@ -38,13 +39,14 @@ pub(super) fn roto_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui:
     let running = app.session.roto_target().is_some_and(|(_, l, u, _)| l == layer.id && u == g.uid) && app.session.is_roto_running();
     let b1 = Rect::from_min_size(pos2(r.min.x + 24.0, r.min.y + 4.0), vec2(84.0, 22.0));
     let b2 = Rect::from_min_size(pos2(b1.max.x + 8.0, b1.min.y), vec2(84.0, 22.0));
-    let label = if frozen { "Unfreeze" } else { "Freeze" };
+    let label = crate::i18n::tr(if frozen { "Unfreeze" } else { "Freeze" });
     if widgets::text_button(ui, b1, label, frozen, &t, egui::Id::unique(("roto-freeze-ec", g.uid))).clicked() && !running {
         let id = if frozen { "roto.unfreeze" } else { "roto.freeze" };
         actions.push((id.into(), json!({"layer": layer.id.0, "effect": g.uid})));
     }
     app.auto.add(&format!("effectControls.roto.{}.freeze", g.uid), b1, label);
     let (l2, id2) = if running { ("Stop", "roto.cancel") } else { ("Propagate", "roto.propagate") };
+    let l2 = crate::i18n::tr(l2);
     if widgets::text_button(ui, b2, l2, false, &t, egui::Id::unique(("roto-prop-ec", g.uid))).clicked() && !frozen {
         actions.push((id2.into(), json!({"layer": layer.id.0, "effect": g.uid})));
     }
@@ -55,23 +57,44 @@ pub(super) fn roto_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui:
         (_, Some(b)) => format!("Base frame {b}, span {}–{}{}", d.span[0], d.span[1], if frozen { " (frozen)" } else { "" }),
     };
     p.text(pos2(r.min.x + 24.0, r.min.y + 38.0), Align2::LEFT_CENTER, status, Tokens::ui(11.5), t.text_dim);
+    if let Some(comp) = app.session.active_comp() {
+        let limits = effectcraft_engine::roto::frame_limits(comp, layer);
+        let outside = d.stroke_bounds().is_some_and(|[first, last]| first < limits[0] || last > limits[1]);
+        let can_extend = d.base.is_some() && !outside && d.span != limits && !frozen && !app.session.is_roto_running() && !layer.switches.locked;
+        let button = Rect::from_min_size(pos2(b1.min.x, r.min.y + 50.0), vec2((r.width() - 32.0).clamp(0.0, 164.0), 24.0));
+        let label = crate::i18n::tr("Use Full Layer Range");
+        let response = ui
+            .add_enabled_ui(can_extend, |ui| widgets::text_button(ui, button, label, false, &t, egui::Id::unique(("roto-full-span", g.uid))))
+            .inner
+            .on_hover_text(crate::i18n::tr("Set the segmentation span to the layer’s visible frames in this composition"));
+        crate::a11y::button(&response, label, response.enabled());
+        let response = if outside {
+            let reason = crate::i18n::tr("Restore the layer or composition timing, or clear the strokes outside the layer range");
+            response.ctx.accesskit_node_builder(response.id, |node| node.set_description(reason));
+            response.on_disabled_hover_text(reason)
+        } else {
+            response
+        };
+        app.auto.add_response(&format!("effectControls.roto.{}.fullSpan", g.uid), &response, label);
+        if response.clicked() {
+            actions.push(("roto.span".into(), json!({"layer": layer.id.0, "effect": g.uid, "start": limits[0], "end": limits[1]})));
+        }
+    }
 }
 
 /// Object Matte: Freeze / Unfreeze and Track / Stop buttons (the background job that computes
 /// the matte over the tracked frames) and its status.
-pub(super) fn object_matte_editor(
-    app: &mut EffectcraftApp,
-    ui: &mut egui::Ui,
-    p: &egui::Painter,
-    layer: &Layer,
-    g: &PropGroup,
-    r: Rect,
-    actions: &mut Actions,
-) {
+pub(super) fn object_matte_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, layer: &Layer, g: &PropGroup, r: Rect, actions: &mut Actions) {
     use effectcraft_engine::effects::object_matte as om;
+    use effectcraft_engine::roto::ObjectMatteFreezeStatus::{AnimatedMismatch, NeedsRefreeze, NoMismatch};
     let t = app.tokens;
-    let params = effectcraft_engine::effects::flatten_params(g, &mut |pr| pr.value.clone());
+    // The status follows the live composition time, also while the panel's readouts are held
+    // during playback: the frame being played is the one that may use a live matte.
+    let live = EvalCtx { time: app.session.time_of(ectx.comp_id), expr: app.session.expr.as_deref(), ..*ectx };
+    let params = effectcraft_engine::effects::flatten_params(g, &mut |pr| live.value(layer, pr));
     let frozen = om::is_frozen(&params);
+    let saved = saved_freeze(app, ui.ctx(), ectx, layer, g, &params);
+    let freeze_status = app.session.object_matte_freeze_status_with(ectx.comp_id, layer, g, &params, live.time, &saved);
     let mine = app.session.roto_target().is_some_and(|(_, l, u, _)| l == layer.id && u == g.uid);
     let running = mine && app.session.is_roto_running();
     let busy = app.session.is_roto_running();
@@ -91,19 +114,67 @@ pub(super) fn object_matte_editor(
     let base = om::reference_frame(&params);
     let status = match app.session.roto_progress() {
         Some(pr) if running => pr.banner(),
+        _ if freeze_status == NeedsRefreeze => crate::i18n::tr("Unfreeze and freeze again").to_string(),
+        _ if freeze_status == AnimatedMismatch => crate::i18n::tr("Animated settings use a live matte").to_string(),
         _ if frozen => format!("Frozen from reference frame {base}"),
         _ if app.session.roto_pending.iter().any(|(_, l, u)| *l == layer.id && *u == g.uid) => "Waiting to track".to_string(),
         _ => format!("Reference frame {base}: Track computes the matte ahead of playback"),
     };
-    p.text(pos2(r.min.x + 24.0, r.min.y + 38.0), Align2::LEFT_CENTER, &status, Tokens::ui(11.5), t.text_dim);
-    app.auto.add(
-        &format!("effectControls.objectMatte.{}.status", g.uid),
-        Rect::from_min_size(pos2(r.min.x + 24.0, r.min.y + 30.0), vec2(r.width() - 24.0, 16.0)),
-        &status,
-    );
+    let status_rect = Rect::from_min_size(pos2(r.min.x + 24.0, r.min.y + 30.0), vec2((r.width() - 24.0).max(0.0), 16.0));
+    let warning = freeze_status != NoMismatch && !running;
+    let color = if warning { t.text } else { t.text_dim };
+    let response = ui.put(status_rect, egui::Label::new(egui::RichText::new(&status).font(Tokens::ui(11.5)).color(color)).truncate().selectable(false));
+    if !running {
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            node.set_role(egui::Role::Status);
+            node.clear_value();
+            node.set_label(status.as_str());
+            node.set_live(egui::accesskit::Live::Polite);
+        });
+    }
+    app.auto.add(&format!("effectControls.objectMatte.{}.status", g.uid), status_rect, &status);
 }
 
-// ---------------------------------------------------------------------------------------------
+/// What an earlier redraw read from an Object Matte's saved freeze, and the project it read.
+#[derive(Clone)]
+struct SavedFreezeMemo {
+    project: std::sync::Weak<effectcraft_engine::project::Project>,
+    comp: effectcraft_engine::project::ItemId,
+    saved: effectcraft_engine::effects::object_matte::SavedFreeze,
+}
+
+/// The effect's saved freeze ([`effectcraft_engine::Session::object_matte_saved_freeze`]), read
+/// again only when the project changes: reading it hashes the whole payload, every frame's matte.
+/// The memo's `Weak` keeps the project's allocation from being reused, and an `Arc` with a `Weak`
+/// outstanding is never changed in place (`Arc::make_mut` moves it out first), so the same
+/// allocation holds the same payload.
+fn saved_freeze(
+    app: &EffectcraftApp,
+    ctx: &egui::Context,
+    ectx: &EvalCtx,
+    layer: &Layer,
+    g: &PropGroup,
+    params: &effectcraft_engine::effects::Params,
+) -> effectcraft_engine::effects::object_matte::SavedFreeze {
+    let comp = ectx.comp_id;
+    let project = &app.session.project;
+    // `layer` and `g` come from the panel's snapshot: memoize only while that is the session's project.
+    if !std::ptr::eq(ectx.project, std::sync::Arc::as_ptr(project)) {
+        return app.session.object_matte_saved_freeze(comp, layer, params);
+    }
+    let id = egui::Id::unique(("effectControls.objectMatte.savedFreeze", layer.id.0, g.uid));
+    let memo = ctx.data(|d| d.get_temp::<SavedFreezeMemo>(id));
+    if let Some(memo) = memo
+        && memo.comp == comp
+        && std::ptr::eq(memo.project.as_ptr(), std::sync::Arc::as_ptr(project))
+    {
+        return memo.saved;
+    }
+    let saved = app.session.object_matte_saved_freeze(comp, layer, params);
+    ctx.data_mut(|d| d.insert_temp(id, SavedFreezeMemo { project: std::sync::Arc::downgrade(project), comp, saved: saved.clone() }));
+    saved
+}
+
 // Curves / Levels editors
 
 /// Height of the custom editor shown under an effect's header (0 when none).
@@ -112,18 +183,15 @@ pub(super) fn editor_height(effect: &str, g: &PropGroup, width: f32) -> f32 {
         crate::panels::fx_editors::GLOW | crate::panels::fx_editors::RESHAPE | crate::panels::fx_editors::EXTRACTOR => {
             crate::panels::fx_editors::header_height(effect, g, width)
         }
-        "ec.color.curves" => 34.0 + curves_size(width) + 26.0,
+        "ec.color.curves" => 34.0 + graph_size(width) + 26.0,
         effectcraft_engine::effects::warp_stab::ID => 50.0,
         effectcraft_engine::effects::camera_tracker::ID => crate::panels::camera_tracker_ui::editor_height(g),
-        effectcraft_engine::effects::roto::ID | effectcraft_engine::effects::object_matte::ID => 50.0,
+        effectcraft_engine::effects::roto::ID => 79.0,
+        effectcraft_engine::effects::object_matte::ID => 50.0,
         "ec.color.levels" | "ec.color.levelsic" => 34.0 + 80.0 + 58.0,
         "ec.color.autolevels" | "ec.color.autocontrast" | "ec.color.autocolor" => 24.0 + 80.0 + 12.0,
         _ => 0.0,
     }
-}
-
-fn curves_size(width: f32) -> f32 {
-    (width - 72.0).clamp(120.0, 256.0)
 }
 
 /// Cached histogram of the displayed frame (recomputed when the frame changes).
@@ -233,7 +301,7 @@ pub(super) fn curves_editor(
     if rresp.clicked() {
         actions.push(("prop.set".into(), json!({"layer": layer.id.0, "prop": prop.uid, "value": fw::CurvePoints::identity().format()})));
     }
-    let size = curves_size(r.width());
+    let size = graph_size(r.width());
     let gr = Rect::from_min_size(pos2(x0 + 8.0, r.min.y + 38.0), vec2(size, size));
     // Input/output gradients along the axes.
     let col = channel_color(ch);

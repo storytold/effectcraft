@@ -8,20 +8,19 @@ use effectcraft_project::build::{self, Ids};
 use effectcraft_project::{Layer, MaskMode, PropGroup, Uid};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, b_p, bad, has_comp, has_layers, layer_mut, layer_p, merge_p, resolve_layer, str_p};
+use super::paint::pt;
+use super::{CommandSpec, b_p, bad, fit, has_comp, has_layers, layer_mut, layer_p, merge_p, resolve_layer, str_p, uint_fit, uint_p};
 use crate::{EngineError, Result, Session, VertexRef, cmd};
-
-fn pt(v: Option<&Value>) -> Option<[f64; 2]> {
-    let a = v?.as_array()?;
-    Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?])
-}
 
 fn pts(v: Option<&Value>) -> Vec<[f64; 2]> {
     v.and_then(Value::as_array).map(|a| a.iter().filter_map(|p| pt(Some(p))).collect()).unwrap_or_default()
 }
 
-/// Index of a mask group by uid, 1-based index or name.
+/// Index of a mask group by uid, `"@uid"` (that uid and nothing else), 1-based index or name.
 fn mask_index(masks: &PropGroup, key: &Value) -> Option<usize> {
+    if let Some(r) = super::id_ref(key) {
+        return masks.children.iter().position(|c| Some(c.uid()) == r.uid());
+    }
     match key {
         Value::Number(n) => {
             let n = n.as_u64()?;
@@ -32,7 +31,7 @@ fn mask_index(masks: &PropGroup, key: &Value) -> Option<usize> {
     }
 }
 
-/// Find a mask group by uid, 1-based index or name.
+/// Find a mask group by uid, `"@uid"`, 1-based index or name.
 fn find_mask<'a>(masks: &'a mut PropGroup, key: &Value) -> Option<&'a mut PropGroup> {
     let i = mask_index(masks, key)?;
     masks.children.get_mut(i)?.as_group_mut()
@@ -43,12 +42,12 @@ pub(crate) fn is_path_group(g: &PropGroup) -> bool {
     matches!(g.get("path").map(|p| &p.value), Some(KV::Path(_))) && (matches!(g.kind, effectcraft_project::GroupKind::Mask { .. }) || g.match_id == "path")
 }
 
-/// A mask (uid, 1-based index or name) or, by uid, a shape layer's Path item.
+/// A mask (uid, `"@uid"`, 1-based index or name) or, by uid or `"@uid"`, a shape layer's Path item.
 pub(crate) fn path_group<'a>(props: &'a mut PropGroup, key: &Value) -> Option<&'a mut PropGroup> {
     if let Some(i) = props.sub("masks").and_then(|m| mask_index(m, key)) {
         return props.sub_mut("masks")?.children.get_mut(i)?.as_group_mut();
     }
-    let uid = key.as_u64()?;
+    let uid = key.as_u64().or_else(|| super::id_ref(key)?.uid())?;
     props.find_group_mut(uid).filter(|g| is_path_group(g))
 }
 
@@ -121,13 +120,13 @@ fn sync_keys(pr: &mut effectcraft_project::Property, lt: effectcraft_time::Tick,
 /// [`edit_path`] whose edit may change the vertex count (`f` says how).
 fn edit_path_counted<T>(s: &mut Session, p: &Value, label: &str, f: impl FnOnce(&mut ShapePath) -> Result<(T, Option<CountOp>)>) -> Result<(Uid, T)> {
     let (cid, lid) = layer_p(s, p, label)?;
-    let key = p.get("mask").cloned().ok_or_else(|| bad(label, "missing `mask` (uid, index or name)"))?;
+    let key = p.get("mask").cloned().ok_or_else(|| bad(label, "missing `mask` (uid, @uid, index or name)"))?;
     let t = s.time();
     let preserve = s.prefs.general.preserve_constant_vertex_count;
     s.edit(label, merge_p(p), |proj, _| {
         let l = layer_mut(proj, cid, lid)?;
         let lt = l.layer_time(t);
-        let g = path_group(&mut l.props, &key).ok_or_else(|| bad(label, "no such mask or shape path"))?;
+        let g = path_group(&mut l.props, &key).ok_or_else(|| bad(label, format!("no such mask or shape path {key}")))?;
         let uid = g.uid;
         let roto = super::paths::is_roto(g);
         let pr = g.get_mut("path").ok_or_else(|| bad(label, "mask has no path"))?;
@@ -185,7 +184,7 @@ fn add_vertex(s: &mut Session, p: &Value) -> Result<Value> {
     let point = pt(p.get("point")).ok_or_else(|| bad("mask.addVertex", "missing `point` [x,y]"))?;
     let tin = pt(p.get("in")).unwrap_or([0.0; 2]);
     let tout = pt(p.get("out")).unwrap_or([0.0; 2]);
-    let at = p.get("index").and_then(Value::as_u64).map(|i| i as usize);
+    let at = uint_fit::<usize>(p, "index")?;
     let (_, lid) = layer_p(s, p, "mask.addVertex")?;
     let (uid, i) = edit_path_counted(s, p, "mask.addVertex", |sp| {
         let i = at.unwrap_or(sp.vertices.len()).min(sp.vertices.len());
@@ -200,7 +199,7 @@ fn add_vertex(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn set_vertex(s: &mut Session, p: &Value) -> Result<Value> {
-    let i = p.get("index").and_then(Value::as_u64).ok_or_else(|| bad("mask.setVertex", "missing `index`"))? as usize;
+    let i = uint_fit::<usize>(p, "index")?.ok_or_else(|| bad("mask.setVertex", "missing `index`"))?;
     let (point, tin, tout) = (pt(p.get("point")), pt(p.get("in")), pt(p.get("out")));
     edit_path(s, p, "mask.setVertex", |sp| {
         if i >= sp.vertices.len() {
@@ -241,12 +240,12 @@ fn set_roundness(s: &mut Session, p: &Value) -> Result<Value> {
     let radius = p.get("roundness").and_then(Value::as_f64).filter(|r| r.is_finite() && *r >= 0.0);
     let radius = radius.ok_or_else(|| bad(c, "need `roundness`: a corner radius in pixels, 0 or more"))?;
     let (cid, lid) = layer_p(s, p, c)?;
-    let key = p.get("mask").cloned().ok_or_else(|| bad(c, "missing `mask` (uid, index or name)"))?;
+    let key = p.get("mask").cloned().ok_or_else(|| bad(c, "missing `mask` (uid, @uid, index or name)"))?;
     let t = s.time();
     s.edit(c, merge_p(p), |proj, _| {
         let l = layer_mut(proj, cid, lid)?;
         let lt = l.layer_time(t);
-        let g = path_group(&mut l.props, &key).ok_or_else(|| bad(c, "no such mask or shape path"))?;
+        let g = path_group(&mut l.props, &key).ok_or_else(|| bad(c, format!("no such mask or shape path {key}")))?;
         let roto = super::paths::is_roto(g);
         let pr = g.get_mut("path").ok_or_else(|| bad(c, "mask has no path"))?;
         let KV::Path(mut sp) = pr.value_at(lt) else { return Err(bad(c, "not a path")) };
@@ -256,12 +255,7 @@ fn set_roundness(s: &mut Session, p: &Value) -> Result<Value> {
         let bez = effectcraft_path::rect(size, [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0], radius);
         let mut new = effectcraft_path::from_kurbo(&bez).into_iter().next().ok_or_else(|| bad(c, "could not rebuild the path"))?;
         if new.vertices.len() != sp.vertices.len() {
-            if !pr.keys.is_empty() {
-                return Err(bad(c, "the path is keyed: changing between square and rounded corners would change its vertex count"));
-            }
-            if !sp.feather.is_empty() {
-                return Err(bad(c, "the path has feather points: changing between square and rounded corners would change its vertex count"));
-            }
+            refuse_count_change(c, pr, &sp, "changing between square and rounded corners")?;
         }
         align_like(&mut new, &sp);
         new.feather = std::mem::take(&mut sp.feather);
@@ -272,6 +266,18 @@ fn set_roundness(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     Ok(Value::Null)
+}
+
+/// Refuse a new path for `pr` whose vertex count differs from `old`'s when the path is keyed (the
+/// other keys would no longer interpolate to it) or has feather points (they sit on its segments).
+pub(crate) fn refuse_count_change(c: &str, pr: &effectcraft_project::Property, old: &ShapePath, change: &str) -> Result<()> {
+    if !pr.keys.is_empty() {
+        return Err(bad(c, format!("the path is keyed: {change} would change its vertex count")));
+    }
+    if !old.feather.is_empty() {
+        return Err(bad(c, format!("the path has feather points: {change} would change its vertex count")));
+    }
+    Ok(())
 }
 
 /// The bounding box of `sp` when it is a closed plain rectangle (four corner vertices, straight
@@ -312,7 +318,7 @@ fn rect_box(sp: &ShapePath) -> Option<([f64; 2], [f64; 2])> {
 
 /// Turn the rebuilt closed path `new` so it runs the same way round as `old` and starts at the
 /// vertex nearest `old`'s first one, keeping vertex correspondence for keys and feather points.
-fn align_like(new: &mut ShapePath, old: &ShapePath) {
+pub(crate) fn align_like(new: &mut ShapePath, old: &ShapePath) {
     let area = |sp: &ShapePath| {
         let n = sp.vertices.len();
         (0..n)
@@ -350,9 +356,9 @@ fn vertex_groups(s: &Session, p: &Value) -> Result<std::collections::BTreeMap<(u
     if let Some(Value::Array(a)) = p.get("vertices") {
         for v in a {
             let l = v.get("layer").and_then(|x| resolve_layer(comp, x)).ok_or_else(|| bad("mask", "vertex needs `layer`"))?;
-            let m = v.get("mask").and_then(Value::as_u64).ok_or_else(|| bad("mask", "vertex needs `mask` uid"))?;
-            let i = v.get("index").and_then(Value::as_u64).ok_or_else(|| bad("mask", "vertex needs `index`"))?;
-            g.entry((l.0, m)).or_default().push(i as usize);
+            let m = uint_p(v, "mask")?.ok_or_else(|| bad("mask", "vertex needs `mask` uid"))?;
+            let i = uint_p(v, "index")?.ok_or_else(|| bad("mask", "vertex needs `index`"))?;
+            g.entry((l.0, m)).or_default().push(fit::<usize>(i, "index")?);
         }
     } else {
         for v in &s.state.selected_vertices {
@@ -459,7 +465,7 @@ fn delete_vertices(s: &mut Session, p: &Value) -> Result<Value> {
 /// Convert Vertex tool: a corner vertex becomes smooth (tangents along its neighbours, a sixth
 /// of their distance each way), a smooth one becomes a corner (no tangents). `smooth` forces one.
 fn convert_vertex(s: &mut Session, p: &Value) -> Result<Value> {
-    let i = p.get("index").and_then(Value::as_u64).ok_or_else(|| bad("mask.convertVertex", "missing `index`"))? as usize;
+    let i = uint_fit::<usize>(p, "index")?.ok_or_else(|| bad("mask.convertVertex", "missing `index`"))?;
     let force = b_p(p, "smooth");
     let (_, smooth) = edit_path(s, p, "Convert Vertex", |sp| {
         let n = sp.vertices.len();
@@ -506,9 +512,10 @@ fn convert_vertex(s: &mut Session, p: &Value) -> Result<Value> {
 /// Split cubic segment `i` (vertex i → i+1) at parameter `t`; the path keeps its shape.
 pub(crate) fn split_segment(sp: &mut ShapePath, seg: usize, t: f64) -> Option<usize> {
     let n = sp.vertices.len();
-    let j = if seg + 1 < n {
-        seg + 1
-    } else if sp.closed && seg + 1 == n {
+    let next = seg.checked_add(1)?;
+    let j = if next < n {
+        next
+    } else if sp.closed && next == n {
         0
     } else {
         return None;
@@ -525,7 +532,7 @@ pub(crate) fn split_segment(sp: &mut ShapePath, seg: usize, t: f64) -> Option<us
     let m = lerp(d, e);
     sp.out_tangents[seg] = [a[0] - p0[0], a[1] - p0[1]];
     sp.in_tangents[j] = [c[0] - p3[0], c[1] - p3[1]];
-    let at = seg + 1;
+    let at = next;
     sp.vertices.insert(at, m);
     sp.in_tangents.insert(at, [d[0] - m[0], d[1] - m[1]]);
     sp.out_tangents.insert(at, [e[0] - m[0], e[1] - m[1]]);
@@ -611,7 +618,7 @@ fn point_on(sp: &ShapePath, seg: usize, t: f64) -> Option<[f64; 2]> {
 }
 
 fn feather_index(p: &Value, sp: &ShapePath, c: &str) -> Result<usize> {
-    let i = p.get("index").and_then(Value::as_u64).ok_or_else(|| bad(c, "missing `index` (feather point, 0-based)"))? as usize;
+    let i = uint_fit::<usize>(p, "index")?.ok_or_else(|| bad(c, "missing `index` (feather point, 0-based)"))?;
     if i >= sp.feather.len() {
         return Err(bad(c, format!("no feather point {i} (the mask has {})", sp.feather.len())));
     }
@@ -623,7 +630,7 @@ fn feather_index(p: &Value, sp: &ShapePath, c: &str) -> Result<usize> {
 /// distance (outside the mask = outer feather, inside = inner).
 fn feather_add(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "mask.featherPoint.add";
-    let seg = p.get("segment").and_then(Value::as_u64).map(|v| v as usize);
+    let seg = uint_fit::<usize>(p, "segment")?;
     let t = super::f_p(p, "t").map(|v| v.clamp(0.0, 1.0));
     let q = pt(p.get("point"));
     let radius = super::f_p(p, "radius");
@@ -652,7 +659,7 @@ fn feather_add(s: &mut Session, p: &Value) -> Result<Value> {
 /// its `radius` (signed: negative = inner) and `tension` (%).
 fn feather_set(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "mask.featherPoint.set";
-    let seg = p.get("segment").and_then(Value::as_u64).map(|v| v as usize);
+    let seg = uint_fit::<usize>(p, "segment")?;
     let t = super::f_p(p, "t").map(|v| v.clamp(0.0, 1.0));
     let q = pt(p.get("point"));
     let radius = super::f_p(p, "radius");
@@ -715,7 +722,7 @@ fn feather_list(s: &mut Session, p: &Value) -> Result<Value> {
     let t = s.time();
     let mut props = s.project.comp(cid).and_then(|cc| cc.layer(lid)).ok_or(EngineError::NoComp)?.props.clone();
     let lt = s.project.comp(cid).and_then(|cc| cc.layer(lid)).map(|l| l.layer_time(t)).unwrap_or(t);
-    let g = path_group(&mut props, &key).ok_or_else(|| bad(c, "no such mask"))?;
+    let g = path_group(&mut props, &key).ok_or_else(|| bad(c, format!("no such mask {key}")))?;
     let Some(KV::Path(sp)) = g.get("path").map(|pr| pr.value_at(lt)) else { return Err(bad(c, "mask has no path")) };
     Ok(
         json!({"points": sp.feather.iter().map(|f| json!({"segment": f.segment, "t": f.t, "radius": f.radius, "tension": f.tension * 100.0})).collect::<Vec<_>>()}),
@@ -724,8 +731,7 @@ fn feather_list(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Add Vertex tool: insert a vertex on segment `segment` at parameter `t` (default 0.5).
 fn insert_vertex(s: &mut Session, p: &Value) -> Result<Value> {
-    let seg =
-        p.get("segment").and_then(Value::as_u64).ok_or_else(|| bad("mask.insertVertex", "missing `segment` (index of the segment's first vertex)"))? as usize;
+    let seg = uint_fit::<usize>(p, "segment")?.ok_or_else(|| bad("mask.insertVertex", "missing `segment` (index of the segment's first vertex)"))?;
     let t = super::f_p(p, "t").unwrap_or(0.5).clamp(0.0, 1.0);
     let (_, lid) = layer_p(s, p, "mask.insertVertex")?;
     let (uid, i) = edit_path_counted(s, p, "Add Vertex", |sp| {
@@ -743,14 +749,16 @@ fn remove_masks(s: &mut Session, p: &Value, all: bool) -> Result<Value> {
         return Err(bad("mask.remove", "missing `mask`"));
     }
     s.edit(if all { "Remove All Masks" } else { "Remove Mask" }, None, |proj, st| {
-        let l: &mut Layer = layer_mut(proj, cid, lid)?;
-        let masks = l.props.sub_mut("masks").ok_or_else(|| bad("mask.remove", "this layer has no masks"))?;
-        if all {
-            masks.children.clear();
-        } else if let Some(k) = &key {
-            let uid = find_mask(masks, k).map(|g| g.uid).ok_or_else(|| bad("mask.remove", "no such mask"))?;
-            masks.children.retain(|c| c.uid() != uid);
-        }
+        super::prop_groups::remove_and_deselect(st, layer_mut(proj, cid, lid)?, |l: &mut Layer| {
+            let masks = l.props.sub_mut("masks").ok_or_else(|| bad("mask.remove", "this layer has no masks"))?;
+            if all {
+                masks.children.clear();
+            } else if let Some(k) = &key {
+                let uid = find_mask(masks, k).map(|g| g.uid).ok_or_else(|| bad("mask.remove", format!("no such mask {k}")))?;
+                masks.children.retain(|c| c.uid() != uid);
+            }
+            Ok(())
+        })?;
         st.selected_vertices.retain(|v| v.layer != lid);
         Ok(())
     })?;

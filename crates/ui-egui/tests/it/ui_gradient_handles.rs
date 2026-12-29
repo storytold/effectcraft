@@ -4,11 +4,12 @@
 //! point in one undo step and doesn't move the layer. Uses only APIs that existed before the
 //! handles, so it runs (and fails) on the code without them.
 
+use crate::support::drag_handle;
 use effectcraft_engine::Session;
 use effectcraft_engine::project::{LayerId, PropGroup};
 use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::panels::viewer::comp_to_screen;
-use egui::{Event, Modifiers, PointerButton, Pos2, pos2, vec2};
+use egui::{Pos2, pos2, vec2};
 use egui_kittest::Harness;
 use serde_json::json;
 
@@ -53,7 +54,10 @@ fn setup(in_group: bool, prep: impl FnOnce(&mut Session, u64, u64)) -> (Session,
 }
 
 fn harness(s: Session) -> Harness<'static, EffectcraftApp> {
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(4);
     h
 }
@@ -71,19 +75,6 @@ fn zoom(h: &Harness<'_, EffectcraftApp>) -> f32 {
     let a = comp_to_screen(&h.ctx, [0.0, 0.0]).unwrap();
     let b = comp_to_screen(&h.ctx, [100.0, 0.0]).unwrap();
     (b.x - a.x) / 100.0
-}
-
-fn drag(h: &mut Harness<'_, EffectcraftApp>, from: Pos2, to: Pos2) {
-    h.event(Event::PointerMoved(from));
-    h.step();
-    h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
-    h.step();
-    for k in 1..=8 {
-        h.event(Event::PointerMoved(from + (to - from) * (k as f32 / 8.0)));
-        h.step();
-    }
-    h.event(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
-    h.run_steps(3);
 }
 
 fn near(a: [f64; 2], b: [f64; 2], tol: f64) -> bool {
@@ -104,7 +95,7 @@ fn dragging_the_end_point_moves_it_in_one_undo_step() {
     let position = h.state().session.active_comp().unwrap().layer(LayerId(ids.layer)).unwrap().props.prop("transform/position").unwrap().value.clone();
     let undo = h.state().session.history.undo.len();
     let z = zoom(&h);
-    drag(&mut h, at, at + vec2(60.0, 30.0) * z);
+    drag_handle(&mut h, at, at + vec2(60.0, 30.0) * z);
     let moved = point(&h, &ids, ids.end);
     assert!(near(moved, [end[0] + 60.0, end[1] + 30.0], 1.5), "End Point {end:?} moved by the drag: {moved:?}");
     assert_eq!(point(&h, &ids, ids.start), start, "the Start Point stays");
@@ -132,7 +123,7 @@ fn points_follow_the_group_transform() {
     let at = handle(&h, ids.start).expect("a Start Point handle (selecting a property in the gradient shows it)");
     assert!((at - want).length() < 1.5, "the handle is where the group draws the point: {at:?} vs {want:?}");
     let z = zoom(&h);
-    drag(&mut h, at, at + vec2(40.0, 20.0) * z);
+    drag_handle(&mut h, at, at + vec2(40.0, 20.0) * z);
     let moved = point(&h, &ids, ids.start);
     assert!(near(moved, [start[0] + 20.0, start[1] + 10.0], 1.0), "in group space, half the comp drag: {start:?} → {moved:?}");
 }

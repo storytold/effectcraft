@@ -11,12 +11,12 @@ use craft_video::av1::{Encoder, EncoderConfig, Packet, RateControl};
 
 fn have_libdav1d() -> bool {
     let Ok(out) = Command::new("ffmpeg").args(["-hide_banner", "-decoders"]).output() else {
-        eprintln!("ffmpeg not found: skipping the external oracle");
+        crate::ffmpeg_skip("ffmpeg not found: skipping the external oracle");
         return false;
     };
     let ok = out.status.success() && String::from_utf8_lossy(&out.stdout).contains("libdav1d");
     if !ok {
-        eprintln!("ffmpeg without libdav1d: skipping the external oracle");
+        crate::ffmpeg_skip("ffmpeg without libdav1d: skipping the external oracle");
     }
     ok
 }

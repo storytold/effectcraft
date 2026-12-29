@@ -172,15 +172,20 @@ fn param_name(fx: &Fx, i: usize) -> String {
 
 /// The effect's `sspc`: its name, the parameter definitions (`parT`) and the stored values
 /// (`tdgp`), each value record copied from `template`.
-fn sspc(fx: &Fx, template: &Chunk<'_>) -> Chunk<'static> {
+pub fn sspc(fx: &Fx, template: &Chunk<'_>) -> Chunk<'static> {
+    sspc_named(fx, template, |index| param_name(fx, index))
+}
+
+/// A synthetic fixture whose parameter match names may differ from its effect match name.
+pub fn sspc_named(fx: &Fx, template: &Chunk<'_>, name: impl Fn(usize) -> String) -> Chunk<'static> {
     let n = fx.defs.len() + 2;
     let mut part = vec![
         Chunk::data(*b"parn", (n as u32).to_be_bytes().to_vec()),
-        tdmn(&param_name(fx, 0)),
+        tdmn(&name(0)),
         pard(&Def { kind: ParamKind::Layer, name: "", default: Default::None, valid: (0.0, 0.0), items: &[] }),
     ];
     for (i, d) in fx.defs.iter().enumerate() {
-        part.push(tdmn(&param_name(fx, i + 1)));
+        part.push(tdmn(&name(i + 1)));
         part.push(pard(d));
         if d.kind == ParamKind::Popup {
             part.push(nested(*b"pdnm", vec![utf8(&d.items.join("|"))]));
@@ -190,14 +195,14 @@ fn sspc(fx: &Fx, template: &Chunk<'_>) -> Chunk<'static> {
     part.push(pard(&Def { kind: ParamKind::NoData, name: "", default: Default::None, valid: (0.0, 0.0), items: &[] }));
     let mut values = vec![Chunk::data(*b"tdsb", 1u32.to_be_bytes().to_vec())];
     for (i, v) in &fx.values {
-        values.push(tdmn(&param_name(fx, *i)));
+        values.push(tdmn(&name(*i)));
         values.push(record(template, *v));
         if let Some((_, d)) = fx.data.iter().find(|(j, _)| j == i) {
             values.push(Chunk::list(*b"aRbs", vec![Chunk::data(*b"aRbp", d.clone())]));
         }
     }
     for (i, keys) in &fx.keys {
-        values.push(tdmn(&param_name(fx, *i)));
+        values.push(tdmn(&name(*i)));
         values.push(keyed_record(template, keys));
     }
     Chunk::list(*b"sspc", vec![nested(*b"fnam", vec![utf8(fx.name)]), Chunk::list(*b"parT", part), Chunk::list(*b"tdgp", values)])

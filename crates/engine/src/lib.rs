@@ -20,6 +20,7 @@ mod interchange;
 pub mod menus;
 mod output_guard;
 pub mod preview;
+pub mod project_reload;
 pub mod render_queue;
 pub mod replay;
 pub mod scriptui;
@@ -98,10 +99,21 @@ pub use doc_state::{CompSelection, EditorState, KeyClip, KeyMove, KeyRef, LinkCl
 pub use error::{EngineError, Result};
 pub use event::Event;
 pub use fonts::{FontRow, font_features, font_menu, font_preview, font_styles, text_families};
-pub use services::{FsServices, Importer, Services};
+pub use output_guard::OutputGuard;
+#[cfg(windows)]
+pub use services::windows_file_id;
+pub use services::{FsServices, Importer, PCRAFT_MAX_INPUT, PictureInput, Services, pcraft_too_large};
 pub use session::upgrade_effects;
 
+#[derive(Debug)]
+pub struct MaskTarget {
+    comp: ItemId,
+    layer: LayerId,
+    mask: Uid,
+}
+
 pub struct Session {
+    pub mask_target: std::sync::Weak<MaskTarget>,
     pub project: Arc<Project>,
     pub history: History,
     pub revision: u64,
@@ -116,9 +128,26 @@ pub struct Session {
     pub ime_revision: u64,
     pub saved_revision: u64,
     /// The project as last opened or saved: the project is unmodified while it is this very
-    /// snapshot, so undoing back to the saved state clears the modified mark.
+    /// snapshot, so undoing back to the saved state clears the modified mark. After a plug-in
+    /// upgrade of a saved project it is the upgraded project, which was never written to a file.
     pub saved_project: Arc<Project>,
+    /// Advances whenever [`Session::mark_saved`] or `mark_unsaved` sets the baseline: a save, an
+    /// open or a restore, and a footage check or reload that changes only the disk state of a
+    /// clean project. An in-memory plug-in upgrade keeps the generation because it only adapts the
+    /// existing baseline.
+    pub saved_baseline_generation: u64,
     pub path: Option<String>,
+    /// Size + mtime of `path` as last opened/saved by this session. The project watcher uses it
+    /// to tell its own writes from an external edit.
+    pub project_stamp: Option<(u64, u128)>,
+    /// A save whose post-write check failed: the first observation of this path must be reported
+    /// as an external change, never adopted as the baseline.
+    pub project_stamp_unverified: bool,
+    /// `path` as last opened or saved, with the file it led to then (as the footage paths are
+    /// resolved against): itself, or the file at the end of its symbolic links. Save refuses to write that path
+    /// when it now leads to another file (#2873): the project would replace a file it never
+    /// came from. `None` for a project that has no file yet.
+    pub project_document: Option<(String, String)>,
     pub state: EditorState,
     pub services: Arc<dyn Services>,
     pub footage: Arc<dyn FootageSource>,
@@ -142,6 +171,8 @@ pub struct Session {
     pub storage_quota: Option<Arc<dyn effectcraft_project::render_queue::StorageQuota>>,
     /// The running (or finished, not yet polled) render.
     pub render_job: Option<render_queue::RenderJob>,
+    /// Latest Render Queue outcome in this open project.
+    pub last_render_item: Option<render_queue::LastRenderItem>,
     /// The running (or finished, not yet polled) track analysis.
     pub track_job: Option<tracking::TrackJob>,
     /// The running (or finished, not yet polled) mask track.
@@ -163,6 +194,9 @@ pub struct Session {
     /// Roto Brush instances edited since their last propagation: (comp, layer, effect uid).
     pub roto_pending: Vec<(ItemId, LayerId, Uid)>,
     pub events: Vec<Event>,
+    /// Stepped each time Edit ▸ Copy or Cut replaces the clipboard, also when Cut then refuses to
+    /// remove anything, so a frontend knows to replace the system clipboard.
+    pub copies: u64,
     /// Commands executed: (id, params).
     pub journal: Vec<(String, Value)>,
     /// Processed-layer pixels reused across frames and edits (content-keyed, never stale).
@@ -215,6 +249,11 @@ pub struct Session {
     /// External effect helpers (native hosts link `effectcraft-helper-host`):
     /// `effect.helpers.list`, `effect.helpers.scan`, `effect.helpers.load`.
     pub helpers: Option<HelperHooks>,
+    /// How many plug-in effects were registered when the open project's plug-in instances were
+    /// last brought up to date (see [`Session::upgrade_new_plugin_effects`]). `usize::MAX` marks
+    /// the instances stale (after Undo, Redo, a history jump or a rolled-back batch), so the next
+    /// command upgrades them again.
+    pub plugins_seen: usize,
     /// Renders a module without registering it (`library.preview`; set with `plugin_loader`).
     pub plugin_previewer: Option<PluginPreviewer>,
     /// Where effect plug-ins live (hosts set it; else `Plug-ins` next to the settings): the
@@ -230,6 +269,11 @@ pub struct Session {
     /// The system is in a low-memory episode (the cache budgets stay reduced until it ends, see
     /// [`sysinfo::SysMemory::still_low`] and [`Session::memory_budget`]).
     pub memory_low: bool,
+    /// The most the footage frames (and decoded planes) hold by themselves, below the common
+    /// budget ([`Session::apply_cache_budgets`]); `None`: the whole budget, as in the desktop app.
+    /// Headless sessions (the CLI, its MCP server) set it: their renders read each footage frame
+    /// about once, so frames kept up to the whole budget only cost memory (#4157).
+    pub footage_cap: Option<usize>,
     /// The keyframe drag in progress (`keys.move` with a merge key).
     pub key_move: Option<KeyMove>,
     /// Reads the system's memory in the background for [`Session::memory_tick`].
@@ -272,6 +316,10 @@ pub struct Session {
     /// Footage reloaded so far ([`Session::forget_decoded`]): part of the Project panel's
     /// thumbnail keys ([`Session::thumbnail_key`]), which otherwise look at no file.
     pub footage_reloads: std::sync::atomic::AtomicU64,
+    /// The footage paths forgotten since the frontend last took them
+    /// ([`Session::take_reloaded_paths`]), so a purge after a reload can tell which clips'
+    /// files were actually reloaded.
+    pub reloaded_paths: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// The footage files effects read the channels of, as last given to the footage source
     /// ([`Session::refresh_aux_footage`]); `None` = not given yet.
     pub aux_footage: Option<Vec<String>>,
@@ -282,7 +330,83 @@ pub struct Session {
     /// is, settings that guard what scripts may do can't change (see
     /// [`prefs::Scripting::same_permissions`]).
     pub script_calls: ScriptCalls,
+    /// Output guards built so far ([`Session::output_guard`]; a command checks all the files it
+    /// writes with one, #3328).
+    pub output_guards: std::sync::atomic::AtomicU64,
+    /// Checks each command before it runs while set ([`Session::execute`]): the desktop app sets it
+    /// while it runs an agent's request, so the agent stays inside its agent folders.
+    pub command_gate: Option<CommandGate>,
+    /// Set with the [`Session::command_gate`] while an agent's request or input runs (it stays set
+    /// while the gate is taken for the command itself): a project opened then
+    /// reads its footage through this wrapper (the agent folders), as a headless agent session does
+    /// (#4387). The person's next project reads through [`Session::footage`] as before.
+    pub agent_footage: Option<FootageWrap>,
+    /// The footage source from before an agent's project wrapped it ([`Session::agent_footage`]).
+    pub unconfined_footage: Option<Arc<dyn FootageSource>>,
+    /// Recovery follows the same project lifetime as the wrapped footage source.
+    pub project_recovery: Option<ReadWrap<dyn Services>>,
+    /// Set while `file.revert` reopens the open project from its own file (also the reload after
+    /// it changed on disk): an agent's project keeps the agent's footage limits then.
+    pub reverting: bool,
 }
+
+/// Apply a folder policy to a host resource.
+pub type ReadWrap<T> = Arc<dyn Fn(Arc<T>) -> Arc<T> + Send + Sync>;
+
+/// Keep the playback and recovery policies together for requests and queued input.
+#[derive(Clone)]
+pub struct FootageWrap {
+    pub source: ReadWrap<dyn FootageSource>,
+    pub recovery: ReadWrap<dyn Services>,
+}
+
+impl Session {
+    /// A person can choose a file directly even in a project opened by an
+    /// agent. Inferred companions always go through recovery_services.
+    pub(crate) fn selected_services(&self) -> Arc<dyn Services> {
+        if self.agent_footage.is_some() { self.recovery_services() } else { self.services.clone() }
+    }
+
+    /// A direct choice does not lift the project's existing playback limits.
+    pub(crate) fn check_selected_playback(&self, f: &effectcraft_project::Footage) -> Result<()> {
+        if self.agent_footage.is_none()
+            && self.project_recovery.is_some()
+            && !self.selected_inside_project(f)
+            && let Some(reason) = self.footage.problem(f)
+        {
+            return Err(EngineError::Other(format!(
+                "This project cannot play the selected footage. {reason}. Reopen the project directly and select the file again."
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether the project's policy allows the footage's path and every sequence frame.
+    fn selected_inside_project(&self, f: &effectcraft_project::Footage) -> bool {
+        let services = self.recovery_services();
+        services.exists(&f.path) && f.sequence.iter().all(|p| services.exists(p))
+    }
+
+    /// Capture both the project's policy and that of the request starting a
+    /// recovery job. The job may finish after the request leaves the window.
+    pub(crate) fn recovery_services(&self) -> Arc<dyn Services> {
+        let mut services = self.services.clone();
+        if let Some(project) = &self.project_recovery {
+            services = project(services);
+        }
+        if let Some(scope) = &self.agent_footage
+            && !self.project_recovery.as_ref().is_some_and(|p| Arc::ptr_eq(p, &scope.recovery))
+        {
+            services = (scope.recovery)(services);
+        }
+        services
+    }
+}
+
+/// A check run before a command (id, params), with the session to look things up in: `Err` refuses
+/// the command with that reason. While it runs, the session has no gate, so the commands it runs
+/// to look things up aren't checked again.
+pub type CommandGate = Arc<dyn Fn(&mut Session, &str, &Value) -> std::result::Result<(), String> + Send + Sync>;
 
 /// The count behind [`Session::running_for_script`]; only the engine changes it.
 #[derive(Clone, Copy, Debug, Default)]
@@ -334,7 +458,9 @@ impl Default for Session {
     fn default() -> Self {
         let project = Arc::new(Project::default());
         Session {
+            mask_target: Default::default(),
             saved_project: project.clone(),
+            saved_baseline_generation: 0,
             project,
             history: History::default(),
             revision: 0,
@@ -342,7 +468,10 @@ impl Default for Session {
             ime_revision: commands::text_edit::next_ime_revision().unwrap_or(u64::MAX),
             saved_revision: 0,
             path: None,
-            state: EditorState { snapping: true, view_layout: 1, ..Default::default() },
+            project_stamp: None,
+            project_stamp_unverified: false,
+            project_document: None,
+            state: EditorState { view_layout: 1, ..Default::default() },
             services: Arc::new(FsServices),
             footage: Arc::new(NoFootage),
             expr: None,
@@ -354,6 +483,7 @@ impl Default for Session {
             exporter: None,
             storage_quota: None,
             render_job: None,
+            last_render_item: None,
             track_job: None,
             mask_job: None,
             warp_job: None,
@@ -365,6 +495,7 @@ impl Default for Session {
             models_dir: None,
             roto_pending: vec![],
             events: vec![],
+            copies: 0,
             journal: vec![],
             layer_cache: Arc::new(LayerCache::default()),
             project_closed: Default::default(),
@@ -384,12 +515,14 @@ impl Default for Session {
             script: None,
             plugin_loader: None,
             helpers: None,
+            plugins_seen: 0,
             plugin_previewer: None,
             plugins_dir: None,
             library: Default::default(),
             script_ui: scriptui::ScriptUi::default(),
             sys_memory: None,
             memory_low: false,
+            footage_cap: None,
             key_move: None,
             memory_watch: Default::default(),
             disk_watch: Default::default(),
@@ -408,9 +541,16 @@ impl Default for Session {
             stored_paths: Default::default(),
             footage_stamps: Default::default(),
             footage_reloads: Default::default(),
+            reloaded_paths: Default::default(),
             aux_footage: None,
             aux_needs: None,
             script_calls: ScriptCalls::default(),
+            output_guards: Default::default(),
+            command_gate: None,
+            agent_footage: None,
+            unconfined_footage: None,
+            project_recovery: None,
+            reverting: false,
         }
     }
 }

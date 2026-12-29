@@ -34,6 +34,7 @@ use effectcraft_track::roto::{FrameSeg, RotoData, SegOpts, Stroke, StrokeKind, r
 use rayon::prelude::*;
 
 use crate::roto::{self, Chain, FROZEN, FrozenCache, INPUT_KEY};
+use crate::util::{b, f, fnv, s};
 use crate::warp_stab::param;
 use crate::{Buf, EffectCtx, EffectSpec, Params, num, p, popup, slider};
 
@@ -83,30 +84,10 @@ pub fn specs() -> Vec<EffectSpec> {
     }]
 }
 
-fn f(params: &Params, id: &str) -> f64 {
-    param(params, id).map(Value::as_f64).unwrap_or(0.0)
-}
-fn b(params: &Params, id: &str) -> bool {
-    param(params, id).map(Value::as_bool).unwrap_or(false)
-}
 fn v2(params: &Params, id: &str) -> Option<[f64; 2]> {
     let v = param(params, id)?.as_vec2();
     v.iter().all(|c| c.is_finite()).then_some(v)
 }
-fn s<'a>(params: &'a Params, id: &str) -> &'a str {
-    match param(params, id) {
-        Some(Value::Str(s)) => s,
-        _ => "",
-    }
-}
-
-fn fnv(h: &mut u64, bytes: &[u8]) {
-    for b in bytes {
-        *h ^= *b as u64;
-        *h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-}
-
 /// A frame count parameter (finite, clamped to `lo..=hi`).
 fn frames(params: &Params, id: &str, lo: f64, hi: f64) -> i64 {
     let v = f(params, id);
@@ -191,14 +172,14 @@ pub fn roto_data(params: &Params, layer_size: [f64; 2], f: i64, with_model: bool
 /// Seed of the chain keys: what the frames are (the Input Key), the layer size, the frame rate,
 /// the mode and the model. The prompt is in each frame's key.
 pub fn seed(params: &Params, layer_size: [f64; 2], fps: f64, model: Option<&dyn MaskModel>) -> u64 {
-    seed_of(params, layer_size, fps, model.map_or(effectcraft_segment::CLASSICAL, |m| m.info().id))
+    seed_of(params, layer_size, fps, model.map_or(effectcraft_segment::CLASSICAL, |m| m.info().id), s(params, INPUT_KEY))
 }
 
 /// [`seed`] for the model with id `model` ([`effectcraft_segment::CLASSICAL`]: no model).
-fn seed_of(params: &Params, layer_size: [f64; 2], fps: f64, model: &str) -> u64 {
+fn seed_of(params: &Params, layer_size: [f64; 2], fps: f64, model: &str, input_key: &str) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325;
     fnv(&mut h, ID.as_bytes());
-    fnv(&mut h, s(params, INPUT_KEY).as_bytes());
+    fnv(&mut h, input_key.as_bytes());
     for v in [layer_size[0], layer_size[1], fps] {
         fnv(&mut h, &v.to_bits().to_le_bytes());
     }
@@ -260,12 +241,12 @@ pub fn frame_keys(params: &Params, layer_size: [f64; 2], fps: f64, frames: &[i64
 /// What frozen mattes depend on: what the frames are (the seed: Input Key, size, rate, mode,
 /// model), the prompt, the tracked span and the matte settings.
 pub fn frozen_key(params: &Params, layer_size: [f64; 2], fps: f64, model: Option<&dyn MaskModel>) -> String {
-    frozen_key_of(params, layer_size, fps, model.map_or(effectcraft_segment::CLASSICAL, |m| m.info().id))
+    frozen_key_of(params, layer_size, fps, model.map_or(effectcraft_segment::CLASSICAL, |m| m.info().id), s(params, INPUT_KEY))
 }
 
 /// [`frozen_key`] for the model with id `model` ([`effectcraft_segment::CLASSICAL`]: no model).
-fn frozen_key_of(params: &Params, layer_size: [f64; 2], fps: f64, model: &str) -> String {
-    let mut h = seed_of(params, layer_size, fps, model);
+fn frozen_key_of(params: &Params, layer_size: [f64; 2], fps: f64, model: &str, input_key: &str) -> String {
+    let mut h = seed_of(params, layer_size, fps, model, input_key);
     let base = reference_frame(params);
     if let Some(st) = prompt_strokes(params, layer_size, base, model != effectcraft_segment::CLASSICAL) {
         fnv(&mut h, serde_json::to_string(&st).unwrap_or_default().as_bytes());
@@ -277,9 +258,95 @@ fn frozen_key_of(params: &Params, layer_size: [f64; 2], fps: f64, model: &str) -
     format!("{h:016x}")
 }
 
+fn known_models() -> impl Iterator<Item = &'static str> {
+    std::iter::once(effectcraft_segment::CLASSICAL).chain(effectcraft_segment::MODELS.iter().map(|m| m.id))
+}
+
+/// Reassign the Input Key of a freeze whose matte settings and original key still match.
+/// The native-project importer does this after reassigning the IDs of otherwise unchanged inputs.
+pub fn rekey_frozen_input(params: &Params, layer_size: [f64; 2], fps: f64, input_key: &str, media_fingerprint: &str) -> Option<String> {
+    let mut cache = FrozenCache::from_json(s(params, FROZEN))?;
+    if cache.media_fingerprint.as_deref().unwrap_or_default() != media_fingerprint {
+        return None;
+    }
+    let old_input = s(params, INPUT_KEY);
+    let model = known_models().find(|id| cache.key == frozen_key_of(params, layer_size, fps, id, old_input))?;
+    cache.key = frozen_key_of(params, layer_size, fps, model, input_key);
+    Some(cache.to_json())
+}
+
 /// Whether the instance is frozen (has frozen mattes).
 pub fn is_frozen(params: &Params) -> bool {
     !s(params, FROZEN).is_empty()
+}
+
+enum FrozenMatch {
+    Missing,
+    /// The saved key no longer matches, or the payload does not parse or is not on the layer's
+    /// grid. A frame whose matte does not decode is found only when that frame is decoded.
+    Stale,
+    Current(Arc<ParsedFreeze>),
+}
+
+fn frozen_match(params: &Params, layer_size: [f64; 2], fps: f64, model: Option<&dyn MaskModel>) -> FrozenMatch {
+    let j = s(params, FROZEN);
+    if j.is_empty() {
+        return FrozenMatch::Missing;
+    }
+    let Some(saved) = parsed_on_grid(j, layer_size) else { return FrozenMatch::Stale };
+    if frozen_key_matches(&saved.cache.key, params, layer_size, fps, model) { FrozenMatch::Current(saved) } else { FrozenMatch::Stale }
+}
+
+fn frozen_key_matches(key: &str, params: &Params, layer_size: [f64; 2], fps: f64, model: Option<&dyn MaskModel>) -> bool {
+    key == frozen_key(params, layer_size, fps, model) || known_models().any(|id| key == frozen_key_of(params, layer_size, fps, id, s(params, INPUT_KEY)))
+}
+
+/// What the Frozen parameter holds for a layer of `layer_size` ([`saved_freeze`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SavedFreeze {
+    /// The instance is not frozen.
+    Missing,
+    /// The payload cannot be used: it does not parse, it is not on the layer's grid, or a
+    /// frame's matte does not decode. The renderer uses a live matte, as for a stale key (for a
+    /// frame whose matte does not decode, only for that frame).
+    Malformed,
+    /// A payload whose mattes all decode on the layer's grid, saved under this key ([`frozen_key`]).
+    Key(String),
+}
+
+/// Read and check the whole Frozen parameter, for the status of the freeze. The renderer checks
+/// less: it decodes only the frame it renders, so a frame that does not decode is a live matte
+/// for that frame only. The payload is parsed once per content, and its mattes are decoded once
+/// per content, only when it is on the layer's grid; later calls with the same content only hash
+/// it. This decodes every frame on first use, so call it off the render path.
+pub fn saved_freeze(params: &Params, layer_size: [f64; 2]) -> SavedFreeze {
+    let j = s(params, FROZEN);
+    if j.is_empty() {
+        return SavedFreeze::Missing;
+    }
+    usable_freeze(j, layer_size).map_or(SavedFreeze::Malformed, |saved| SavedFreeze::Key(saved.cache.key.clone()))
+}
+
+/// Whether `saved` ([`saved_freeze`]) cannot be used with the evaluated inputs and matte
+/// settings `params`: a malformed payload, or a key that no longer matches.
+pub fn saved_freeze_mismatch(saved: &SavedFreeze, params: &Params, layer_size: [f64; 2], fps: f64) -> bool {
+    match saved {
+        SavedFreeze::Missing => false,
+        SavedFreeze::Malformed => true,
+        SavedFreeze::Key(key) => !frozen_key_matches(key, params, layer_size, fps, roto::installed_model().as_deref()),
+    }
+}
+
+/// Whether the renderer makes a live matte for layer frame `f` with `params`, were the saved
+/// freeze unusable: the prompt is usable and `f` is inside the tracked span. Outside it, or
+/// without a prompt, the frame has no matte (or passes the layer) whatever the freeze holds.
+pub fn makes_live_matte(params: &Params, layer_size: [f64; 2], f: i64) -> bool {
+    roto_data(params, layer_size, f, roto::installed_model().is_some()).is_some_and(|data| data.in_span(f))
+}
+
+/// Whether a saved freeze is malformed or no longer matches the evaluated inputs and matte settings.
+pub fn frozen_settings_mismatch(params: &Params, layer_size: [f64; 2], fps: f64) -> bool {
+    saved_freeze_mismatch(&saved_freeze(params, layer_size), params, layer_size, fps)
 }
 
 /// Frame `f`'s frozen matte on a `w`×`h` grid, when the instance is frozen, the mattes still
@@ -287,22 +354,23 @@ pub fn is_frozen(params: &Params) -> bool {
 /// or under the model that froze them (which this session may not have loaded, e.g. a fresh
 /// headless render): frozen mattes need no segmentation.
 pub fn frozen_alpha(params: &Params, layer_size: [f64; 2], fps: f64, f: i64, w: usize, h: usize, model: Option<&dyn MaskModel>) -> Option<Vec<f32>> {
-    let j = s(params, FROZEN);
-    if j.is_empty() {
-        return None;
-    }
-    let fc = frozen_cache(j)?;
-    if fc.key != frozen_key(params, layer_size, fps, model) {
-        let ids = std::iter::once(effectcraft_segment::CLASSICAL).chain(effectcraft_segment::MODELS.iter().map(|m| m.id));
-        if !ids.into_iter().any(|id| fc.key == frozen_key_of(params, layer_size, fps, id)) {
-            return None;
-        }
-    }
+    let FrozenMatch::Current(saved) = frozen_match(params, layer_size, fps, model) else { return None };
+    decode_frozen(&saved.cache, layer_size, f, w, h)
+}
+
+/// The pixels of one frozen plane (`None` when the stored size cannot be a plane).
+fn frozen_plane_len(fc: &FrozenCache) -> Option<usize> {
+    let [fw, fh] = fc.size;
+    let n = fw.checked_mul(fh)?;
+    (fw > 0 && fh > 0 && n <= rle::MAX_PLANE_BYTES).then_some(n)
+}
+
+fn decode_frozen(fc: &FrozenCache, layer_size: [f64; 2], f: i64, w: usize, h: usize) -> Option<Vec<f32>> {
     let fr = fc.frames.get(&f)?;
     let [fw, fh] = fc.size;
-    let expected = fw.checked_mul(fh)?;
+    let expected = frozen_plane_len(fc)?;
     // Only the layer's own full-resolution grid (see Roto Brush's frozen mattes).
-    if fc.size != roto::frozen_grid(layer_size) || fw == 0 || fh == 0 || expected > rle::MAX_PLANE_BYTES {
+    if fc.size != roto::frozen_grid(layer_size) {
         return None;
     }
     let a = rle::decode_bounded(&fr.a, expected)?;
@@ -323,24 +391,44 @@ pub fn frozen_alpha(params: &Params, layer_size: [f64; 2], fps: f64, f: i64, w: 
     Some(out)
 }
 
-/// The parsed Frozen parameter (parsed once per content).
-fn frozen_cache(j: &str) -> Option<Arc<FrozenCache>> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static C: OnceLock<Mutex<HashMap<u64, Arc<FrozenCache>>>> = OnceLock::new();
-    let mut h = 0xcbf2_9ce4_8422_2325;
-    fnv(&mut h, j.as_bytes());
-    let c = C.get_or_init(Default::default);
-    if let Some(d) = c.lock().unwrap_or_else(|e| e.into_inner()).get(&h) {
-        return Some(d.clone());
+/// A parsed Frozen parameter and, once checked, whether every frame's matte decodes to one
+/// plane of its stored size. The check is the status path's ([`usable_freeze`]) and only runs
+/// for a freeze on the layer's grid, so the size a project file claims never sets how much is decoded.
+struct ParsedFreeze {
+    cache: FrozenCache,
+    frames_decode: std::sync::OnceLock<bool>,
+}
+
+/// The parsed Frozen parameter (parsed once per content, nothing decoded).
+fn parsed_freeze(j: &str) -> Option<Arc<ParsedFreeze>> {
+    static C: crate::util::JsonCache<ParsedFreeze> = std::sync::OnceLock::new();
+    crate::util::parsed(&C, j, 8, |j| Some(ParsedFreeze { cache: FrozenCache::from_json(j)?, frames_decode: Default::default() }))
+}
+
+/// The parsed Frozen parameter `j` when it holds no frames or its frames are on the layer's grid
+/// (`None`: malformed). Nothing is decoded: this is the check of the render, which decodes (and
+/// so checks) only the frame it uses ([`decode_frozen`]), never every frame of the freeze.
+fn parsed_on_grid(j: &str, layer_size: [f64; 2]) -> Option<Arc<ParsedFreeze>> {
+    let saved = parsed_freeze(j)?;
+    if !saved.cache.frames.is_empty() && saved.cache.size != roto::frozen_grid(layer_size) {
+        return None;
     }
-    let d = Arc::new(FrozenCache::from_json(j)?);
-    let mut m = c.lock().unwrap_or_else(|e| e.into_inner());
-    if m.len() > 8 {
-        m.clear();
+    Some(saved)
+}
+
+/// The Frozen parameter `j` when all its mattes can be used on the layer's grid (`None`:
+/// malformed), for the status of the freeze. A freeze that holds no frames has no grid to
+/// check. Any other size than the layer's grid is refused before a plane is decoded, and the
+/// mattes are decoded once per content. The render does not call this ([`parsed_on_grid`]).
+fn usable_freeze(j: &str, layer_size: [f64; 2]) -> Option<Arc<ParsedFreeze>> {
+    let saved = parsed_on_grid(j, layer_size)?;
+    if saved.cache.frames.is_empty() {
+        return Some(saved);
     }
-    m.insert(h, d.clone());
-    Some(d)
+    let decodes = *saved.frames_decode.get_or_init(|| {
+        frozen_plane_len(&saved.cache).is_some_and(|n| saved.cache.frames.par_iter().all(|(_, fr)| rle::decode_bounded(&fr.a, n).is_some_and(|a| a.len() == n)))
+    });
+    decodes.then_some(saved)
 }
 
 /// Segmentation settings at `scale` (Roto Brush's defaults).
@@ -424,12 +512,29 @@ fn render(ctx: &EffectCtx, buf: Buf) -> Buf {
         (im.width as usize == w && im.height as usize == h).then(|| Arc::new(im))
     };
     let model = roto::installed_model();
-    // Frozen mattes are used as they are (no segmentation).
-    if let Some(a) = frozen_alpha(ctx.params, layer_size, fps, f, w, h, model.as_deref()) {
+    // Frozen mattes are used as they are (no segmentation). `saved_unusable`: a saved matte
+    // exists for this frame but cannot be used, so a live matte would stand in for it.
+    let (frozen, saved_unusable) = match frozen_match(ctx.params, layer_size, fps, model.as_deref()) {
+        FrozenMatch::Current(saved) => {
+            let alpha = decode_frozen(&saved.cache, layer_size, f, w, h);
+            let unusable = alpha.is_none() && saved.cache.frames.contains_key(&f);
+            (alpha, unusable)
+        }
+        FrozenMatch::Missing => (None, false),
+        FrozenMatch::Stale => (None, true),
+    };
+    if let Some(a) = frozen {
         return compose(&buf, Some(&a), w, h, b(ctx.params, "invert"), param(ctx.params, "view").map(Value::as_enum).unwrap_or(0) == 1);
     }
     let alpha = match frame_matte(ctx.params, &MatteFrame { layer_size, fps, frame: f, scale: sc, img: &img }, model, &mut frame, &|| false) {
-        FrameMatte::Alpha(a) if a.len() == w * h => Some(a),
+        FrameMatte::Alpha(a) if a.len() == w * h => {
+            // Only a live matte actually used in place of the saved one is reported: outside
+            // the tracked span or without a usable prompt there is none.
+            if saved_unusable && let Some(host) = host {
+                host.note_object_matte_mismatch();
+            }
+            Some(a)
+        }
         FrameMatte::NoPrompt => return buf,
         _ => None,
     };
@@ -466,6 +571,18 @@ mod tests {
     use super::*;
     use crate::{EffectEnv, EffectHost, LayerPixels};
 
+    /// The saved key is read from the serialized payload; a key that is not one this instance
+    /// could have written reads as a freeze that needs replacing.
+    #[test]
+    fn reads_the_frozen_key_from_the_serialized_header() {
+        let mut p = params(&[]);
+        let cache = FrozenCache { key: "0123456789abcdef".into(), ..Default::default() };
+        p.values.insert(FROZEN.into(), Value::Str(cache.to_json()));
+        assert_eq!(saved_freeze(&p, [100.0, 80.0]), SavedFreeze::Key(cache.key.clone()));
+        p.values.insert(FROZEN.into(), Value::Str(r#"{"key":"not a hex key"}"#.into()));
+        assert!(frozen_settings_mismatch(&p, [100.0, 80.0], 25.0));
+    }
+
     /// A red disk of radius 15 moving 2 px a frame right over a textured blue background
     /// (100×80, 25 fps), plus a still green square in the corner.
     fn frame_at(fi: i64) -> Image {
@@ -487,7 +604,10 @@ mod tests {
         frame_at((t * 25.0 + 1e-6).floor() as i64)
     }
 
-    struct Seq;
+    #[derive(Default)]
+    struct Seq {
+        mismatch: std::sync::atomic::AtomicBool,
+    }
     impl EffectHost for Seq {
         fn layer(&self, _: u64, _: bool) -> Option<LayerPixels> {
             None
@@ -497,6 +617,9 @@ mod tests {
         }
         fn self_at(&self, t: f64, _: usize) -> Option<Buf> {
             Some(Buf { img: frame_of_time(t), offset: [0.0; 2], scale: 1.0 })
+        }
+        fn note_object_matte_mismatch(&self) {
+            self.mismatch.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -510,7 +633,10 @@ mod tests {
     }
 
     fn run(p: &Params, fi: i64) -> Image {
-        let host = Seq;
+        run_with_host(p, fi, &Seq::default())
+    }
+
+    fn run_with_host(p: &Params, fi: i64, host: &Seq) -> Image {
         let t = fi as f64 / 25.0 + 0.001;
         let ctx = EffectCtx {
             params: p,
@@ -518,9 +644,137 @@ mod tests {
             layer_size: [100.0, 80.0],
             seed: 1,
             adjustment: false,
-            env: EffectEnv { host: Some(&host), frame_rate: 25.0, ..Default::default() },
+            env: EffectEnv { host: Some(host), frame_rate: 25.0, ..Default::default() },
         };
         crate::apply(&specs()[0], &ctx, Buf { img: frame_of_time(t), offset: [0.0; 2], scale: 1.0 }).img
+    }
+
+    #[test]
+    fn a_truncated_freeze_needs_replacing_and_render_reports_it() {
+        let mut p = params(&[("objectPoint", Value::Vec2([40.0, 40.0]))]);
+        let key = frozen_key(&p, [100.0, 80.0], 25.0, None);
+        let mut cache = FrozenCache { key, size: [100, 80], ..Default::default() };
+        for with_frame in [false, true] {
+            if with_frame {
+                cache.frames.insert(0, roto::freeze_frame(&[1.0; 100 * 80], &[]));
+            }
+            let mut truncated = cache.to_json();
+            truncated.pop();
+            p.values.insert(FROZEN.into(), Value::Str(truncated));
+            assert!(frozen_settings_mismatch(&p, [100.0, 80.0], 25.0));
+
+            let host = Seq::default();
+            run_with_host(&p, 0, &host);
+            assert!(host.mismatch.load(std::sync::atomic::Ordering::Relaxed));
+        }
+    }
+
+    /// A payload that parses but cannot be used is not a valid freeze: the status asks for a
+    /// refreeze and the render reports the live matte it uses instead, the same as for a stale key.
+    #[test]
+    fn a_malformed_freeze_needs_replacing_and_render_reports_it() {
+        let mut p = params(&[("objectPoint", Value::Vec2([40.0, 40.0]))]);
+        let key = frozen_key(&p, [100.0, 80.0], 25.0, None);
+        let valid = FrozenCache { key, size: [100, 80], frames: [(0, roto::freeze_frame(&[1.0; 100 * 80], &[]))].into(), ..Default::default() };
+        let json = valid.to_json();
+        // Damage in the middle: the key at the start and the end of the frame map are intact.
+        let broken_syntax = json.replacen("\"size\":", "\"size\";", 1);
+        assert!(broken_syntax.starts_with(&json[..24]) && broken_syntax.ends_with(&json[json.len() - 8..]));
+        let mut bad_base64 = valid.clone();
+        bad_base64.frames.insert(0, roto::FrozenFrame { a: "!!!!".into(), b: String::new() });
+        let mut short_plane = valid.clone();
+        short_plane.frames.insert(0, roto::FrozenFrame { a: rle::encode(&[255; 10]), b: String::new() });
+        // A plane that decodes, on another grid than the layer's.
+        let wrong_grid = FrozenCache { size: [50, 40], frames: [(0, roto::freeze_frame(&[1.0; 50 * 40], &[]))].into(), ..valid.clone() };
+        for (case, frozen) in [
+            ("broken syntax", broken_syntax),
+            ("invalid base64", bad_base64.to_json()),
+            ("short RLE plane", short_plane.to_json()),
+            ("wrong grid", wrong_grid.to_json()),
+        ] {
+            p.values.insert(FROZEN.into(), Value::Str(frozen));
+            assert!(is_frozen(&p), "{case}");
+            assert_eq!(saved_freeze(&p, [100.0, 80.0]), SavedFreeze::Malformed, "{case}");
+            assert!(frozen_settings_mismatch(&p, [100.0, 80.0], 25.0), "{case}: the status must not read as a valid freeze");
+            let host = Seq::default();
+            run_with_host(&p, 0, &host);
+            assert!(host.mismatch.load(std::sync::atomic::Ordering::Relaxed), "{case}: the render uses a live matte and says so");
+        }
+        // The intact payload is a valid freeze, used without a warning.
+        p.values.insert(FROZEN.into(), Value::Str(json));
+        assert!(matches!(saved_freeze(&p, [100.0, 80.0]), SavedFreeze::Key(_)));
+        assert!(!frozen_settings_mismatch(&p, [100.0, 80.0], 25.0));
+        let host = Seq::default();
+        assert!(run_with_host(&p, 0, &host).data.iter().all(|px| px[3] > 0.99), "the frozen matte is used");
+        assert!(!host.mismatch.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// The render decodes only the frame it renders. Another frame that does not decode makes the
+    /// status ask for a refreeze, but renders the good frame from the freeze without a warning,
+    /// and the bad frame as a live matte with one.
+    #[test]
+    fn a_render_decodes_only_its_own_frame() {
+        let mut p = params(&[("objectPoint", Value::Vec2([40.0, 40.0])), ("objectTracking/framesAfter", Value::Scalar(1.0))]);
+        let key = frozen_key(&p, [100.0, 80.0], 25.0, None);
+        let bad = roto::FrozenFrame { a: "!!!!".into(), b: String::new() };
+        let frames = [(0, roto::freeze_frame(&[1.0; 100 * 80], &[])), (1, bad)].into();
+        let json = FrozenCache { key, size: [100, 80], frames, ..Default::default() }.to_json();
+        p.values.insert(FROZEN.into(), Value::Str(json.clone()));
+        let host = Seq::default();
+        assert!(run_with_host(&p, 0, &host).data.iter().all(|px| px[3] > 0.99), "the good frame is the frozen matte");
+        assert!(!host.mismatch.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(parsed_freeze(&json).is_some_and(|saved| saved.frames_decode.get().is_none()), "the render checked no other frame");
+        let host = Seq::default();
+        run_with_host(&p, 1, &host);
+        assert!(host.mismatch.load(std::sync::atomic::Ordering::Relaxed), "the bad frame is a live matte, and says so");
+        assert_eq!(saved_freeze(&p, [100.0, 80.0]), SavedFreeze::Malformed);
+    }
+
+    /// The size a payload claims never decides how much is decoded: a freeze that is not on the
+    /// layer's grid is refused before any plane is read, even when its one frame is a single run
+    /// that would expand to the largest plane the format allows.
+    #[test]
+    fn a_freeze_off_the_layer_grid_is_refused_without_decoding() {
+        // Declared length 2^28 (16384 × 16384) as one run of 255: LEB128 varints, then base64.
+        let varint = [0x80, 0x80, 0x80, 0x80, 0x01];
+        let plane: Vec<u8> = varint.iter().copied().chain([255]).chain(varint).collect();
+        assert_eq!(1usize << 28, rle::MAX_PLANE_BYTES, "the claimed plane is the largest the format allows");
+        let mut p = params(&[("objectPoint", Value::Vec2([40.0, 40.0]))]);
+        let key = frozen_key(&p, [100.0, 80.0], 25.0, None);
+        let frame = roto::FrozenFrame { a: rle::base64_encode(&plane), b: String::new() };
+        let json = FrozenCache { key, size: [16384, 16384], frames: [(0, frame)].into(), ..Default::default() }.to_json();
+        p.values.insert(FROZEN.into(), Value::Str(json.clone()));
+        assert_eq!(saved_freeze(&p, [100.0, 80.0]), SavedFreeze::Malformed);
+        assert!(frozen_settings_mismatch(&p, [100.0, 80.0], 25.0));
+        assert!(parsed_freeze(&json).is_some_and(|saved| saved.frames_decode.get().is_none()), "no frame was decoded");
+        let host = Seq::default();
+        run_with_host(&p, 0, &host);
+        assert!(host.mismatch.load(std::sync::atomic::Ordering::Relaxed), "the render falls back to a live matte and says so");
+        assert!(parsed_freeze(&json).is_some_and(|saved| saved.frames_decode.get().is_none()), "the render decoded nothing either");
+    }
+
+    /// A stale freeze is reported only where a live matte replaces it. Outside the tracked span
+    /// and without a usable prompt no live matte is made, so there is nothing to warn about.
+    #[test]
+    fn a_stale_freeze_warns_only_where_a_live_matte_is_used() {
+        let mut p = params(&[("objectPoint", Value::Vec2([40.0, 40.0])), ("objectTracking/framesAfter", Value::Scalar(3.0))]);
+        let frames = (0..=3).map(|f| (f, roto::freeze_frame(&[1.0; 100 * 80], &[]))).collect();
+        let cache = FrozenCache { key: frozen_key(&p, [100.0, 80.0], 25.0, None), size: [100, 80], frames, ..Default::default() };
+        p.values.insert(FROZEN.into(), Value::Str(cache.to_json()));
+        let warns = |p: &Params, frame: i64| {
+            let host = Seq::default();
+            run_with_host(p, frame, &host);
+            host.mismatch.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let mut stale = p.clone();
+        stale.values.insert("objectMatte/feather".into(), Value::Scalar(1.0));
+        assert!(frozen_settings_mismatch(&stale, [100.0, 80.0], 25.0));
+        assert!(warns(&stale, 0), "inside the span the live matte stands in for the saved one");
+        assert!(!warns(&stale, 6), "beyond Frames After there is no live matte either");
+        let mut no_prompt = p.clone();
+        no_prompt.values.insert("objectPoint".into(), Value::Vec2([-5.0, 40.0]));
+        assert!(frozen_settings_mismatch(&no_prompt, [100.0, 80.0], 25.0));
+        assert!(!warns(&no_prompt, 0), "an unusable prompt passes the layer through");
     }
 
     /// Pixels whose alpha disagrees with the disk centred at `cx` (1 px of slack at the edge).

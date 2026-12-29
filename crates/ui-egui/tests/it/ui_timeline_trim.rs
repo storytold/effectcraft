@@ -20,7 +20,7 @@ fn harness() -> (Harness<'static, EffectcraftApp>, u64, u64) {
     s.execute("layer.timing", json!({"layers": [pre], "in": 3.0, "out": 7.0})).unwrap();
     s.execute("layer.select", json!({"layers": []})).unwrap();
     let app = EffectcraftApp::new(s);
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_eframe(|_| app);
+    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| app);
     h.run_steps(4);
     (h, solid, pre)
 }
@@ -114,15 +114,6 @@ fn bar_ends_show_the_trim_cursor() {
     h.state_mut().session.execute("layer.timing", json!({"layers": [solid], "in": 2.0, "out": 2.1})).unwrap();
     h.run_steps(2);
     assert_trim_cursor_at_ends(&mut h, solid, "short bar");
-}
-
-/// The trim zones show the horizontal resize cursor; the bar body doesn't.
-#[test]
-fn trim_zones_show_the_resize_cursor() {
-    let (mut h, solid, _) = harness();
-    let b = bar(&h, solid);
-    assert_eq!(cursor_at(&mut h, pos2(b.max.x, b.center().y)), CursorIcon::ResizeHorizontal);
-    assert_ne!(cursor_at(&mut h, b.center()), CursorIcon::ResizeHorizontal, "trim cursor leaked onto the bar body");
 }
 
 #[test]

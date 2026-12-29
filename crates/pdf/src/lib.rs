@@ -129,9 +129,10 @@ pub fn parse_page_framed(bytes: &[u8], index: usize, framing: Framing) -> Result
     }
 }
 
-/// Number of pages (1 for EPS).
+/// Number of selectable pages (1 for EPS). A damaged or excessive tree returns only
+/// the prefix with known page numbers. Selecting beyond it reports [`Error::Read`] with the unverified page number.
 pub fn page_count(bytes: &[u8]) -> usize {
-    let pdf_pages = |bytes: &[u8]| object::File::parse(bytes).map(|file| page::pages(&file).len()).unwrap_or(0);
+    let pdf_pages = |bytes: &[u8]| object::File::parse(bytes).map(|file| page::page_tree(&file).pages.len()).unwrap_or(0);
     match sniff(bytes) {
         Some(Format::Pdf) => pdf_pages(bytes),
         Some(Format::Eps) => 1,
@@ -144,7 +145,14 @@ pub fn page_count(bytes: &[u8]) -> usize {
 /// Create PDF-Compatible File. The preview is not read, so a damaged preview does not stop the
 /// import.
 fn carried_pdf(bytes: &[u8]) -> Result<Vec<u8>, Error> {
-    let pdf = craft_doc::rendition(bytes, craft_doc::RenditionKind::Pdf, &carried_limits())
+    // craft-doc can extract a preview from a newer envelope. Import still
+    // requires a supported document version, including for page counts.
+    let limits = carried_limits();
+    let info = craft_doc::info(bytes, &limits).map_err(|e| Error::Read(format!("VectorCraft document: {e}")))?;
+    if !info.supported {
+        return Err(Error::Read(format!("VectorCraft document version {} is newer than this reader supports", info.version)));
+    }
+    let pdf = craft_doc::rendition(bytes, craft_doc::RenditionKind::Pdf, &limits)
         .map_err(|e| Error::Read(format!("VectorCraft document: {e}")))?
         .ok_or(Error::NoCarriedPdf)?;
     if sniff(&pdf.bytes) != Some(Format::Pdf) {
@@ -202,7 +210,10 @@ fn finish(nodes: Vec<Node>, flags: Vec<bool>, skipped: Vec<String>, width: f64, 
 /// Page `index` of a PDF framed as `framing` says, as a document in points (y down).
 fn parse_pdf(bytes: &[u8], index: usize, framing: Framing) -> Result<Doc, Error> {
     let file = object::File::parse(bytes)?;
-    let pages = page::pages(&file);
+    let page::PageTree { pages, truncated } = page::page_tree(&file);
+    if truncated && index >= pages.len() {
+        return Err(Error::Read(format!("cannot verify page {} because the PDF page tree is incomplete", index.saturating_add(1))));
+    }
     if pages.is_empty() {
         return Err(Error::NoPages);
     }
@@ -223,6 +234,9 @@ fn parse_pdf(bytes: &[u8], index: usize, framing: Framing) -> Result<Doc, Error>
     let content = page::page_content(&file, pg);
     let mut it = page::Interp::new(&file, pg.bbox);
     it.b.skipped.extend(file.repairs.iter().cloned());
+    if truncated {
+        it.b.skip("PDF page tree truncated (damaged branch or traversal limit)");
+    }
     it.run(&content, &pg.resources, Affine::IDENTITY, 0);
     let (nodes, flags, skipped) = it.b.finish();
     Ok(finish(nodes, flags, skipped, dw.max(1.0), dh.max(1.0), to_doc))
@@ -253,11 +267,11 @@ fn eps_fallback_font(name: &[u8]) -> Option<&'static [u8]> {
 }
 
 fn parse_eps(bytes: &[u8]) -> Result<Doc, Error> {
+    let steps = (bytes.len() as u64).saturating_mul(4).clamp(8_000_000, 256_000_000);
     let limits = craft_ps::read::Limits {
-        // Preserve EffectCraft's established 8,000,000-unit PostScript execution budget.
-        steps: 8_000_000,
+        steps,
         stack_overflow_noop: true,
-        skip_images: true,
+        skip_images: false,
         keep_unpainted: true,
         zero_division_zero: true,
         fallback_font: Some(eps_fallback_font),

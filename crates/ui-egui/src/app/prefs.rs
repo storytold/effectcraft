@@ -17,11 +17,13 @@ impl EffectcraftApp {
         ctx.set_theme(theme::theme_preference(&p.appearance.appearance_mode, self.ui.theme.is_light()));
         let tips = p.general.show_tool_tips;
         ctx.all_styles_mut(|s| s.interaction.tooltip_delay = if tips { 0.5 } else { f32::INFINITY });
-        // Settings ▸ Appearance ▸ UI Scale (#284). egui's own Ctrl+= / Ctrl+- / Ctrl+0 zoom stays
-        // off: Ctrl+0 is Window ▸ Project, and the scale is a setting.
-        ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        ctx.set_zoom_factor(p.appearance.ui_scale as f32 / 100.0);
+        // Settings ▸ Appearance ▸ UI Scale (#284) is the runtime's root scale (`frame_input`), which
+        // writes the zoom factor; egui's own Ctrl+= / Ctrl+- / Ctrl+0 zoom is off under the runtime
+        // (Ctrl+0 is Window ▸ Project).
         self.ui.cache_when_idle = p.previews.cache_frames_when_idle;
+        self.ui.only_cache_active_comp = p.previews.only_cache_active_comp;
+        // Turning it on now also drops and calls off the other comps' frames already queued.
+        self.frames.set_only_cache_active_comp(p.previews.only_cache_active_comp);
         self.ui.viewer.fast_preview = p.previews.fast_previews;
         // No limit of its own below the common budget on the desktop, the browser's cap there:
         // the memory accountant keeps it (#3298).
@@ -34,6 +36,42 @@ impl EffectcraftApp {
         self.session.prefs_changed();
         self.session.save_prefs();
         Ok(())
+    }
+
+    /// Change a setting the app keeps up to date itself (the Video Preview window's position and
+    /// its closing), not one the user edits in Settings. While the Settings dialog holds its copy
+    /// for Cancel, the change goes into both the live settings and that copy, so Cancel keeps
+    /// it, and only that one key is written into the saved settings (the document in the config
+    /// store, not the dialog's copy, which predates settings other writers saved since it opened):
+    /// the dialog's unconfirmed edits stay out of the config store until OK, and what was saved
+    /// meanwhile stays saved.
+    pub fn set_app_pref(&mut self, key: &str, value: serde_json::Value) -> Result<(), String> {
+        let Some(mut confirmed) = self.dialog_state.prefs_snapshot.take() else {
+            return self.set_pref(key, value);
+        };
+        let result = confirmed.set(key, value.clone()).and_then(|()| self.session.prefs.set(key, value.clone()));
+        if result.is_ok() {
+            confirmed.normalize();
+            self.session.prefs_changed();
+            self.save_saved_pref(key, value, &confirmed);
+        }
+        self.dialog_state.prefs_snapshot = Some(confirmed);
+        result
+    }
+
+    /// Write `key` into the settings document in the config store. `confirmed` (the settings the
+    /// Settings dialog opened with) stands in for a document that is missing.
+    fn save_saved_pref(&self, key: &str, value: serde_json::Value, confirmed: &effectcraft_engine::prefs::Prefs) {
+        use effectcraft_engine::prefs::{PREFS_FILE, Prefs};
+        let Some(config) = &self.session.config else { return };
+        let mut saved = config.read(PREFS_FILE).map_or_else(|| confirmed.clone(), |text| Prefs::from_json(&text));
+        if saved.set(key, value).is_err() {
+            return;
+        }
+        saved.normalize();
+        if let Err(e) = config.write(PREFS_FILE, &saved.to_json()) {
+            log::warn!("saving settings: {e}");
+        }
     }
 
     /// Show theme `k`: the appearance mode becomes its family's (Dark or Light), and `k` that
@@ -129,6 +167,7 @@ mod appearance_tests {
     #[test]
     fn auto_mode_leaves_the_native_window_following_the_system() {
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         let mut app = app();
         app.hooks.system_theme = Some(Box::new(|_| Some(egui::Theme::Light)));
         app.set_pref("appearance.appearanceMode", json!("auto")).unwrap();

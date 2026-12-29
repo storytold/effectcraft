@@ -18,7 +18,7 @@ use effectcraft_keyframe::{Ease, Interp, ShapePath, Value};
 use effectcraft_project::{FeatherFalloff, GroupKind, Layer, MaskMode, MaskMotionBlur, PropGroup};
 
 use crate::export::keys::{set_key_list, timed_keys};
-use crate::export::plan::{CompPlan, EaseSlot, KeyPlan, LIMIT, cut_name};
+use crate::export::plan::{CompPlan, EaseSlot, KeyPlan, cut_name, sane};
 use crate::export::report::{Collector, LossCategory};
 use crate::export::synth::GROUP_END;
 use crate::export::tree::{Fixed, R, child_data, child_mut, kids_mut, list_mut, put_f32, put_f64, put_i32, put_u8, put_u16, put_u32, split_group, tpl};
@@ -82,10 +82,6 @@ fn mode_id(m: MaskMode) -> u32 {
     }
 }
 
-fn finite(v: f64) -> Option<f64> {
-    (v.is_finite() && v.abs() <= LIMIT).then_some(v)
-}
-
 /// A project path (layer pixels) in the file's units for a layer source of `size` pixels.
 pub(crate) fn shape_plan(p: &ShapePath, size: (u32, u32)) -> Result<ShapePlan, &'static str> {
     let n = p.vertices.len();
@@ -110,7 +106,7 @@ pub(crate) fn shape_plan(p: &ShapePath, size: (u32, u32)) -> Result<ShapePlan, &
         let (_, next_in, _) = at((i + 1) % n).ok_or("its path is incomplete")?;
         abs.extend([v, out, next_in]);
     }
-    if !abs.iter().flatten().all(|c| finite(*c).is_some()) {
+    if !abs.iter().flatten().all(|c| sane(*c).is_some()) {
         return Err("its path holds a number that is not valid");
     }
     // Normalised to the layer size, then the box of all points.
@@ -194,7 +190,7 @@ fn plan_mask(g: &PropGroup, size: (u32, u32), cp: &CompPlan, what: &str, col: &m
             return (0.0, 0.0);
         }
         let e = e.first().copied().unwrap_or(effectcraft_keyframe::Ease { speed: 0.0, influence: 1.0 / 3.0 });
-        let speed = finite(e.speed).filter(|v| v.abs() <= 1e9).unwrap_or(0.0);
+        let speed = sane(e.speed).filter(|v| v.abs() <= 1e9).unwrap_or(0.0);
         let influence = if e.influence.is_finite() { e.influence.clamp(0.001, 1.0) } else { 1.0 / 3.0 };
         (speed, influence)
     };
@@ -246,7 +242,7 @@ fn plan_mask(g: &PropGroup, size: (u32, u32), cp: &CompPlan, what: &str, col: &m
         Some(Value::Vec2(v)) => *v,
         _ => [0.0, 0.0],
     };
-    let feather = match (finite(feather_value[0]), finite(feather_value[1])) {
+    let feather = match (sane(feather_value[0]), sane(feather_value[1])) {
         (Some(x), Some(y)) if (0.0..=MASK_LIMIT).contains(&x) && (0.0..=MASK_LIMIT).contains(&y) => ([x, y] != [0.0, 0.0]).then_some([x, y]),
         _ => {
             col.lose(LossCategory::InvalidValues, format!("{what}: feather {feather_value:?} is not valid, the default was written"));
@@ -260,7 +256,7 @@ fn plan_mask(g: &PropGroup, size: (u32, u32), cp: &CompPlan, what: &str, col: &m
             col.lose(LossCategory::Masks, format!("{what}: keys on Mask {id} are not written (no keyed prototype), the static value is"));
         }
         let Value::Scalar(v) = p.value else { return None };
-        match finite(v) {
+        match sane(v) {
             Some(v) if (lo..=hi).contains(&v) => ((v - default).abs() > 1e-12).then_some(v),
             _ => {
                 col.lose(LossCategory::InvalidValues, format!("{what}: Mask {id} {v} is not valid, the default was written"));
@@ -286,7 +282,7 @@ fn plan_feather_keys(src: &[effectcraft_keyframe::Keyframe], cp: &CompPlan, what
             continue;
         };
         let value = match &k.value {
-            Value::Vec2([x, y]) => match (finite(*x), finite(*y)) {
+            Value::Vec2([x, y]) => match (sane(*x), sane(*y)) {
                 (Some(x), Some(y)) if (0.0..=MASK_LIMIT).contains(&x) && (0.0..=MASK_LIMIT).contains(&y) => vec![x, y],
                 _ => {
                     col.lose(LossCategory::InvalidValues, format!("{what}: a feather key that is not valid was dropped"));
@@ -309,7 +305,7 @@ fn plan_feather_keys(src: &[effectcraft_keyframe::Keyframe], cp: &CompPlan, what
                 return EaseSlot::default();
             }
             let e = crate::export::plan::key_ease(eases, i);
-            let speed = finite(e.speed).filter(|v| v.abs() <= 1e9).unwrap_or_else(|| {
+            let speed = sane(e.speed).filter(|v| v.abs() <= 1e9).unwrap_or_else(|| {
                 beyond.set(true);
                 0.0
             });
@@ -337,7 +333,7 @@ fn plan_feather_keys(src: &[effectcraft_keyframe::Keyframe], cp: &CompPlan, what
     out
 }
 
-// ---------------------------------------------------------------- chunks
+// chunks
 
 /// The mask prototypes.
 pub(crate) struct MaskProtos {

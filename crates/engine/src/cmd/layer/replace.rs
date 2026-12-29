@@ -1,6 +1,6 @@
 use super::{
-    EngineError, FootageKind, Ids, ItemId, ItemKind, Layer, LayerSource, Project, Result, Session, Value, bad, build, has_comp, json, layer_mut, layers_p,
-    unlocked,
+    EngineError, FootageKind, Ids, ItemId, ItemKind, Layer, LayerSource, Project, Result, Session, Value, bad, build, has_comp, item_p, json, layer_mut,
+    layers_p, unlocked,
 };
 
 /// A layer whose source is an item (footage, precomposition or solid), as in After Effects'
@@ -59,11 +59,9 @@ pub(super) fn replace_source(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return Err(bad(CMD, "select a layer first"));
     }
-    let item = match p.get("item") {
-        Some(Value::Number(n)) => ItemId(n.as_u64().ok_or_else(|| bad(CMD, "item: a project item id"))?),
-        Some(Value::String(name)) => s.project.find_by_name(name).map(|i| i.id).ok_or_else(|| bad(CMD, format!("no item `{name}`")))?,
-        _ => *s.state.project_selection.first().ok_or_else(|| bad(CMD, "select a footage item, a composition or a solid in the Project panel"))?,
-    };
+    let item = item_p(s, p, "item")?
+        .or_else(|| s.state.project_selection.first().copied())
+        .ok_or_else(|| bad(CMD, "select a footage item, a composition or a solid in the Project panel"))?;
     let it = s.project.item(item).ok_or_else(|| bad(CMD, format!("no item {}", item.0)))?;
     let source = replacement_source(item, it)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;

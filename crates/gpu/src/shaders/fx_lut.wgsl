@@ -1,7 +1,8 @@
 // ---------------------------------------------------------------- colour management (fx_lut.rs)
 //
-// A colour program in `data`: opcodes with their arguments, ending in 0, then LUT tables
-// (layout in fx_lut.rs::push_lut). Every step mirrors effects::ocio / effects::utility.
+// A colour program in `data`: opcodes with their arguments, ending in 0. LUT and shaper
+// offsets address a separate buffer so tables can stay resident across dispatches.
+@group(1) @binding(0) var<storage, read> lut_tables: array<f32>;
 
 fn fxl_d3(i: u32) -> vec3<f32> {
     return vec3<f32>(data[i], data[i + 1u], data[i + 2u]);
@@ -9,37 +10,43 @@ fn fxl_d3(i: u32) -> vec3<f32> {
 
 // ---- LUTs (utility::Lut)
 
+fn fxl_table3(i: u32) -> vec3<f32> {
+    return vec3<f32>(lut_tables[i], lut_tables[i + 1u], lut_tables[i + 2u]);
+}
+
 fn fxl_lut_norm(o: u32, c: vec3<f32>) -> vec3<f32> {
-    let dmin = fxl_d3(o + 2u);
-    let dmax = fxl_d3(o + 5u);
+    let dmin = fxl_table3(o + 2u);
+    let dmax = fxl_table3(o + 5u);
     return clamp((c - dmin) / max(dmax - dmin, vec3<f32>(1e-9)), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn fxl_lut_3d(base: u32, n: u32, r: u32, g: u32, b: u32) -> vec3<f32> {
-    return fxl_d3(base + (r + g * n + b * n * n) * 3u);
+    return fxl_table3(base + (r + g * n + b * n * n) * 3u);
 }
 
 // Lut::apply_interp: 0 nearest, 1 trilinear, otherwise tetrahedral (1D tables linear unless 0).
 fn fxl_lut_apply(o: u32, c0: vec3<f32>, interp: u32) -> vec3<f32> {
-    let n1 = u32(data[o]);
-    let n3 = u32(data[o + 1u]);
+    let n1 = u32(lut_tables[o]);
+    let n3 = u32(lut_tables[o + 1u]);
     let b1 = o + 8u;
     let b3 = b1 + n1 * 3u;
     var c = c0;
     if (n1 > 1u) {
         let t = fxl_lut_norm(o, c);
+        var ca = array<f32, 3>(c.x, c.y, c.z);
         for (var i = 0u; i < 3u; i++) {
             let x = t[i] * f32(n1 - 1u);
             if (interp == 0u) {
-                c[i] = data[b1 + min(u32(round_away(x)), n1 - 1u) * 3u + i];
+                ca[i] = lut_tables[b1 + min(u32(round_away(x)), n1 - 1u) * 3u + i];
             } else {
                 let i0 = min(u32(floor(x)), n1 - 2u);
                 let f = x - f32(i0);
-                let a = data[b1 + i0 * 3u + i];
-                let b = data[b1 + (i0 + 1u) * 3u + i];
-                c[i] = a + (b - a) * f;
+                let a = lut_tables[b1 + i0 * 3u + i];
+                let b = lut_tables[b1 + (i0 + 1u) * 3u + i];
+                ca[i] = a + (b - a) * f;
             }
         }
+        c = vec3<f32>(ca[0], ca[1], ca[2]);
     }
     if (n3 > 1u) {
         let t = fxl_lut_norm(o, c);
@@ -120,6 +127,14 @@ fn mix_exact(a: vec3<f32>, b: vec3<f32>, t: f32) -> vec3<f32> {
     return a + (b - a) * t;
 }
 
+// Halvings for the partition searches (fxl_shape, fxl_inv_1d): written per dispatch by fx_lut.rs
+// (enough for the largest table the program searches) and capped here. Every invocation runs the
+// same count, so the loops stay bounded and non-divergent, but because the count isn't known when
+// the shader is compiled, a software driver doesn't unroll every search into the kernel.
+fn fxl_search_steps() -> u32 {
+    return min(P.u[0].y, 32u);
+}
+
 // ocio::shape over `n` (x, y) points at `at` (`flip`: the curve with x and y swapped).
 fn fxl_shape(at: u32, n: u32, x: f32, flip: bool) -> f32 {
     if (n < 2u) {
@@ -130,11 +145,11 @@ fn fxl_shape(at: u32, n: u32, x: f32, flip: bool) -> f32 {
     // partition_point(|p| p.x < x).
     var lo = 0u;
     var hi = n;
-    // Bound the partition search as for inverse 1D LUTs below.
-    for (var step = 0u; step < 32u; step++) {
+    // Bounded as for inverse 1D LUTs below.
+    for (var step = 0u; step < fxl_search_steps(); step++) {
         if (lo < hi) {
             let mid = lo + (hi - lo) / 2u;
-            if (data[at + mid * 2u + kx] < x) {
+            if (lut_tables[at + mid * 2u + kx] < x) {
                 lo = mid + 1u;
             } else {
                 hi = mid;
@@ -142,10 +157,10 @@ fn fxl_shape(at: u32, n: u32, x: f32, flip: bool) -> f32 {
         }
     }
     let i = clamp(lo, 1u, n - 1u);
-    let ax = data[at + (i - 1u) * 2u + kx];
-    let ay = data[at + (i - 1u) * 2u + ky];
-    let bx = data[at + i * 2u + kx];
-    let by = data[at + i * 2u + ky];
+    let ax = lut_tables[at + (i - 1u) * 2u + kx];
+    let ay = lut_tables[at + (i - 1u) * 2u + ky];
+    let bx = lut_tables[at + i * 2u + kx];
+    let by = lut_tables[at + i * 2u + ky];
     let t = clamp((x - ax) / max(bx - ax, 1e-12), 0.0, 1.0);
     return ay + (by - ay) * t;
 }
@@ -154,21 +169,24 @@ fn fxl_shape(at: u32, n: u32, x: f32, flip: bool) -> f32 {
 fn fxl_shaper_at(s: u32, k: u32) -> vec2<u32> {
     var at = s + 3u;
     for (var j = 0u; j < k; j++) {
-        at += u32(data[s + j]) * 2u;
+        at += u32(lut_tables[s + j]) * 2u;
     }
-    return vec2<u32>(at, u32(data[s + k]));
+    return vec2<u32>(at, u32(lut_tables[s + k]));
 }
 
 // Evaluate independent shaper channels without dynamically writing vector lanes.
 fn fxl_shaper_apply(sh: u32, c: vec3<f32>, flip: bool) -> vec3<f32> {
-    let r = fxl_shaper_at(sh, 0u);
-    let g = fxl_shaper_at(sh, 1u);
-    let b = fxl_shaper_at(sh, 2u);
-    return vec3<f32>(
-        fxl_shape(r.x, r.y, c.x, flip),
-        fxl_shape(g.x, g.y, c.y, flip),
-        fxl_shape(b.x, b.y, c.z, flip)
-    );
+    // One search per kernel instead of three: a software driver unrolls each fixed-length
+    // search, so every extra call multiplies compile time. Lanes are read and written with
+    // select(), never by a dynamic index.
+    var r = c;
+    for (var k = 0u; k < 3u; k++) {
+        let lane = vec3<bool>(k == 0u, k == 1u, k == 2u);
+        let a = fxl_shaper_at(sh, k);
+        let v = fxl_shape(a.x, a.y, select(select(c.z, c.y, k == 1u), c.x, k == 0u), flip);
+        r = select(r, vec3<f32>(v), lane);
+    }
+    return r;
 }
 
 fn fxl_file_fwd(o: u32, sh: i32, c0: vec3<f32>, interp: u32) -> vec3<f32> {
@@ -181,19 +199,20 @@ fn fxl_file_fwd(o: u32, sh: i32, c0: vec3<f32>, interp: u32) -> vec3<f32> {
 
 // The inverse of a 1D table channel (ocio::FileXform::apply: points (table, domain)).
 fn fxl_inv_1d(o: u32, i: u32, y: f32) -> f32 {
-    let n = u32(data[o]);
-    let dmin = data[o + 2u + i];
-    let dmax = data[o + 5u + i];
+    let n = u32(lut_tables[o]);
+    let dmin = lut_tables[o + 2u + i];
+    let dmax = lut_tables[o + 5u + i];
     let b1 = o + 8u;
     // partition_point over the table's values.
     var lo = 0u;
     var hi = n;
-    // A u32 interval needs at most 32 halvings. A fixed trip count avoids
-    // a divergent data-dependent loop on software Vulkan without changing lookup.
-    for (var step = 0u; step < 32u; step++) {
+    // fxl_search_steps() halvings cover every table this program searches. A trip count shared
+    // by every invocation avoids a divergent data-dependent loop on software Vulkan without
+    // changing lookup.
+    for (var step = 0u; step < fxl_search_steps(); step++) {
         if (lo < hi) {
             let mid = lo + (hi - lo) / 2u;
-            if (data[b1 + mid * 3u + i] < y) {
+            if (lut_tables[b1 + mid * 3u + i] < y) {
                 lo = mid + 1u;
             } else {
                 hi = mid;
@@ -201,8 +220,8 @@ fn fxl_inv_1d(o: u32, i: u32, y: f32) -> f32 {
         }
     }
     let k = clamp(lo, 1u, n - 1u);
-    let ax = data[b1 + (k - 1u) * 3u + i];
-    let bx = data[b1 + k * 3u + i];
+    let ax = lut_tables[b1 + (k - 1u) * 3u + i];
+    let bx = lut_tables[b1 + k * 3u + i];
     let ay = dmin + (dmax - dmin) * f32(k - 1u) / f32(n - 1u);
     let by = dmin + (dmax - dmin) * f32(k) / f32(n - 1u);
     let t = clamp((y - ax) / max(bx - ax, 1e-12), 0.0, 1.0);
@@ -213,12 +232,17 @@ fn fxl_file(o: u32, sh: i32, c: vec3<f32>, interp: u32, inverse: bool) -> vec3<f
     if (!inverse) {
         return fxl_file_fwd(o, sh, c, interp);
     }
-    let n1 = u32(data[o]);
-    let n3 = u32(data[o + 1u]);
+    let n1 = u32(lut_tables[o]);
+    let n3 = u32(lut_tables[o + 1u]);
     if (n3 == 0u) {
         var x = c;
         if (n1 > 1u) {
-            x = vec3<f32>(fxl_inv_1d(o, 0u, c.x), fxl_inv_1d(o, 1u, c.y), fxl_inv_1d(o, 2u, c.z));
+            // One search call for all three channels, as in fxl_shaper_apply.
+            for (var k = 0u; k < 3u; k++) {
+                let lane = vec3<bool>(k == 0u, k == 1u, k == 2u);
+                let v = fxl_inv_1d(o, k, select(select(c.z, c.y, k == 1u), c.x, k == 0u));
+                x = select(x, vec3<f32>(v), lane);
+            }
         }
         if (sh >= 0) {
             x = fxl_shaper_apply(u32(sh), x, true);
@@ -349,7 +373,7 @@ fn fxl_cdl(a: u32, c0: vec3<f32>) -> vec3<f32> {
     let zero = vec3<f32>(0.0);
     let one = vec3<f32>(1.0);
     if (data[a + 11u] == 0.0) {
-        var o = vec3<f32>(0.0);
+        var o = array<f32, 3>(0.0, 0.0, 0.0);
         for (var i = 0u; i < 3u; i++) {
             let v = c0[i] * slope[i] + offset[i];
             if (clampo) {
@@ -360,12 +384,13 @@ fn fxl_cdl(a: u32, c0: vec3<f32>) -> vec3<f32> {
                 o[i] = v;
             }
         }
-        let l = o.x * FXL_LUMA.x + o.y * FXL_LUMA.y + o.z * FXL_LUMA.z;
-        o = l + sat * (o - l);
+        let ov = vec3<f32>(o[0], o[1], o[2]);
+        let l = ov.x * FXL_LUMA.x + ov.y * FXL_LUMA.y + ov.z * FXL_LUMA.z;
+        var ores = l + sat * (ov - l);
         if (clampo) {
-            o = clamp(o, zero, one);
+            ores = clamp(ores, zero, one);
         }
-        return o;
+        return ores;
     }
     var c = c0;
     if (clampo) {
@@ -377,7 +402,7 @@ fn fxl_cdl(a: u32, c0: vec3<f32>) -> vec3<f32> {
         s = 1e-9;
     }
     let o = l + (c - l) / s;
-    var r = vec3<f32>(0.0);
+    var r = array<f32, 3>(0.0, 0.0, 0.0);
     for (var i = 0u; i < 3u; i++) {
         var v = o[i];
         if (clampo) {
@@ -394,10 +419,11 @@ fn fxl_cdl(a: u32, c0: vec3<f32>) -> vec3<f32> {
         }
         r[i] = (u - offset[i]) / sl;
     }
+    var rv = vec3<f32>(r[0], r[1], r[2]);
     if (clampo) {
-        r = clamp(r, zero, one);
+        rv = clamp(rv, zero, one);
     }
-    return r;
+    return rv;
 }
 
 fn fxl_tonemap(v: f32, inverse: bool) -> f32 {
@@ -533,18 +559,22 @@ fn fxl_run(c0: vec3<f32>) -> vec3<f32> {
                 let lio = fxl_d3(pc + 11u);
                 let lnb = log(base);
                 if (data[pc + 14u] != 0.0) {
+                    var ca = array<f32, 3>(c.x, c.y, c.z);
                     for (var i = 0u; i < 3u; i++) {
-                        c[i] = (exp((c[i] - lo[i]) / ls[i] * lnb) - lio[i]) / lis[i];
+                        ca[i] = (exp((ca[i] - lo[i]) / ls[i] * lnb) - lio[i]) / lis[i];
                     }
+                    c = vec3<f32>(ca[0], ca[1], ca[2]);
                 } else {
+                    var ca = array<f32, 3>(c.x, c.y, c.z);
                     for (var i = 0u; i < 3u; i++) {
-                        let v = lis[i] * c[i] + lio[i];
+                        let v = lis[i] * ca[i] + lio[i];
                         var ln = data[pc + 15u];
                         if (v >= 1.1754944e-38) {
                             ln = log(v);
                         }
-                        c[i] = ls[i] * (ln / lnb) + lo[i];
+                        ca[i] = ls[i] * (ln / lnb) + lo[i];
                     }
+                    c = vec3<f32>(ca[0], ca[1], ca[2]);
                 }
                 pc += 16u;
             }
@@ -554,9 +584,11 @@ fn fxl_run(c0: vec3<f32>) -> vec3<f32> {
                 let o = fxl_d3(pc + 4u);
                 let inv = data[pc + 7u] != 0.0;
                 let mirror = data[pc + 8u] != 0.0;
+                var ca = array<f32, 3>(c.x, c.y, c.z);
                 for (var i = 0u; i < 3u; i++) {
-                    c[i] = fxl_moncurve(c[i], g[i], o[i], inv, mirror);
+                    ca[i] = fxl_moncurve(ca[i], g[i], o[i], inv, mirror);
                 }
+                c = vec3<f32>(ca[0], ca[1], ca[2]);
                 pc += 9u;
             }
             case 13u: {
@@ -586,7 +618,7 @@ fn fxl_point(@builtin(global_invocation_id) gid: vec3<u32>) {
         textureStore(out, p, px);
         return;
     }
-    var c = px.xyz / a;
+    var c = unpremul_rgb(px.xyz, a);
     if (P.u[0].x == 0u && a <= 1e-6) {
         c = vec3<f32>(0.0);
     }
