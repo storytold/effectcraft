@@ -75,6 +75,10 @@ fn needs_headless(id: &str) -> Error {
 pub struct Confinement {
     read: Vec<PathBuf>,
     write: Vec<PathBuf>,
+    /// Absolute spellings of the read roots as configured, before canonicalization (e.g. a mapped drive).
+    configured_read: Vec<PathBuf>,
+    /// Absolute spellings of the write roots as configured, before canonicalization.
+    configured_write: Vec<PathBuf>,
     /// Every path looked up on the way to the roots as they were given: a link may spell its
     /// target through them, with any of the links above or at a root already followed.
     way: Vec<PathBuf>,
@@ -82,6 +86,13 @@ pub struct Confinement {
     /// directory handle is held only while opening a candidate.
     #[cfg(any(unix, windows))]
     directories: Arc<Vec<(PathBuf, DirectoryIdentity)>>,
+}
+
+/// Roots and recorded route allowed while preflight-walking a path and its links.
+struct LinkScope<'a> {
+    roots: &'a [&'a Path],
+    configured: &'a [&'a Path],
+    way: &'a [PathBuf],
 }
 
 /// Where a link in a listed folder leads ([`Confinement::follow`]).
@@ -253,9 +264,11 @@ impl Confinement {
     /// written; write roots may also be read.
     pub fn new(read: &[PathBuf], write: &[PathBuf]) -> Result<Self> {
         let real = |p: &PathBuf| p.canonicalize().map_err(|e| Error::BadArgs(format!("automation root {}: {e}", p.display())));
+        let configured_read: Vec<PathBuf> = read.iter().filter_map(|p| std::path::absolute(p).ok()).collect();
+        let configured_write: Vec<PathBuf> = write.iter().filter_map(|p| std::path::absolute(p).ok()).collect();
         let mut way = vec![];
-        for root in read.iter().chain(write).filter_map(|p| std::path::absolute(p).ok()) {
-            walk(root, &mut |at| {
+        for root in configured_read.iter().chain(&configured_write) {
+            walk(root.clone(), &mut |at| {
                 way.push(at.to_path_buf());
                 true
             });
@@ -281,6 +294,8 @@ impl Confinement {
         Ok(Self {
             read,
             write,
+            configured_read,
+            configured_write,
             way,
             #[cfg(any(unix, windows))]
             directories: Arc::new(directories),
@@ -324,11 +339,13 @@ impl Confinement {
     fn follow(&self, link: &str) -> Link {
         let link = Path::new(link);
         let roots: Vec<&Path> = self.roots(Access::Read).map(PathBuf::as_path).collect();
-        if cfg!(windows) && link_leads_to_refused_prefix(link, &roots, &self.way).is_some() {
+        let configured: Vec<&Path> = self.configured_roots(Access::Read).map(PathBuf::as_path).collect();
+        let scope = LinkScope { roots: &roots, configured: &configured, way: &self.way };
+        if cfg!(windows) && link_leads_to_refused_prefix(link, &scope).is_some() {
             return Link::Outward;
         }
         // The walk starts from the folder as it resolves, however it was spelled.
-        let (Some(folder), Some(name)) = (link.parent().and_then(|p| resolve(p, &roots, &self.way).ok()), link.file_name()) else { return Link::NoFile };
+        let (Some(folder), Some(name)) = (link.parent().and_then(|p| resolve(p, &scope).ok()), link.file_name()) else { return Link::NoFile };
         match walk(folder.join(name), &mut |at| self.on_the_way(at)) {
             Walk::Stopped => Link::Outward,
             // Every step is all right to look at, so the system may follow the link itself: it
@@ -340,14 +357,20 @@ impl Confinement {
 
     /// Whether `at` is inside a root, or a folder or link on the way to one.
     fn on_the_way(&self, at: &Path) -> bool {
-        let at = parts(at);
-        self.read.iter().chain(&self.write).map(|r| parts(r)).any(|root| at.starts_with(&root) || root.starts_with(&at))
-            || self.way.iter().any(|p| parts(p) == at)
+        let roots: Vec<&Path> = self.roots(Access::Read).map(PathBuf::as_path).collect();
+        let configured: Vec<&Path> = self.configured_roots(Access::Read).map(PathBuf::as_path).collect();
+        on_the_way_to_roots(at, &LinkScope { roots: &roots, configured: &configured, way: &self.way })
     }
 
     fn roots(&self, access: Access) -> impl Iterator<Item = &PathBuf> {
         let read = if access == Access::Read { &self.read[..] } else { &[] };
         read.iter().chain(&self.write)
+    }
+
+    /// Configured absolute spellings of the roots for `access`, before canonicalization.
+    fn configured_roots(&self, access: Access) -> impl Iterator<Item = &PathBuf> {
+        let read = if access == Access::Read { &self.configured_read[..] } else { &[] };
+        read.iter().chain(&self.configured_write)
     }
 
     /// `path` resolved, if it is inside the roots for `access`.
@@ -386,11 +409,13 @@ impl Confinement {
             return Err(denied("`..` is not allowed"));
         }
         let real = if follow_last {
-            resolve(p, &roots, &self.way).map_err(denied)?
+            let configured: Vec<&Path> = self.configured_roots(access).map(PathBuf::as_path).collect();
+            resolve(p, &LinkScope { roots: &roots, configured: &configured, way: &self.way }).map_err(denied)?
         } else {
             let name = p.file_name().ok_or_else(|| denied("it can't be resolved"))?;
             let parent = p.parent().ok_or_else(|| denied("it can't be resolved"))?;
-            resolve(parent, &roots, &self.way).map_err(denied)?.join(name)
+            let configured: Vec<&Path> = self.configured_roots(access).map(PathBuf::as_path).collect();
+            resolve(parent, &LinkScope { roots: &roots, configured: &configured, way: &self.way }).map_err(denied)?.join(name)
         };
         if self.roots(access).any(|r| real.starts_with(r)) { Ok(real) } else { Err(denied("it is outside the automation roots")) }
     }
@@ -425,6 +450,8 @@ impl Confinement {
             Err(e) => return Err(Error::BadArgs(format!("cannot render to `{output}`: its numbered folders in `{}` can't be checked: {e}", scan.display()))),
         };
         let write_roots: Vec<&Path> = self.roots(Access::Write).map(PathBuf::as_path).collect();
+        let configured_write: Vec<&Path> = self.configured_roots(Access::Write).map(PathBuf::as_path).collect();
+        let write_scope = LinkScope { roots: &write_roots, configured: &configured_write, way: &self.way };
         let mut seen = 0;
         for e in entries {
             let e =
@@ -442,7 +469,7 @@ impl Confinement {
             let frame_file = e.path().join(rest);
             let frame_file = frame_file.to_string_lossy();
             self.check(&frame_file, Access::Write)?;
-            if let Some(dir) = Path::new(&*frame_file).parent().and_then(|p| resolve(p, &write_roots, &self.way).ok()) {
+            if let Some(dir) = Path::new(&*frame_file).parent().and_then(|p| resolve(p, &write_scope).ok()) {
                 self.check_no_outward_links(&dir, output)?;
             }
         }
@@ -459,6 +486,8 @@ impl Confinement {
             Err(e) => return Err(cannot(e)),
         };
         let write_roots: Vec<&Path> = self.write.iter().map(PathBuf::as_path).collect();
+        let configured_write: Vec<&Path> = self.configured_write.iter().map(PathBuf::as_path).collect();
+        let write_scope = LinkScope { roots: &write_roots, configured: &configured_write, way: &self.way };
         for e in entries {
             let e = e.map_err(cannot)?;
             if !e.file_type().map_err(cannot)?.is_symlink() {
@@ -466,7 +495,7 @@ impl Confinement {
             }
             let link = e.path();
             // Judged from its own text first: canonicalizing a link to a network path would open that host.
-            let refused = if cfg!(windows) { link_leads_to_refused_prefix(&link, &write_roots, &self.way) } else { None };
+            let refused = if cfg!(windows) { link_leads_to_refused_prefix(&link, &write_scope) } else { None };
             if refused.is_some() || !link.canonicalize().is_ok_and(|r| self.write.iter().any(|w| r.starts_with(w))) {
                 let why = refused.map_or(String::new(), |why| format!(" ({why})"));
                 return Err(Error::BadArgs(format!(
@@ -734,12 +763,14 @@ impl Confinement {
         let found = ask("footage.folderReads", json!({"command": id, "params": params})).map_err(|e| unknown(e.to_string()))?;
         let reads = found["reads"].as_array().ok_or_else(|| unknown("update the connected app".into()))?;
         let roots: Vec<&Path> = self.roots(Access::Read).map(PathBuf::as_path).collect();
+        let configured: Vec<&Path> = self.configured_roots(Access::Read).map(PathBuf::as_path).collect();
+        let scope = LinkScope { roots: &roots, configured: &configured, way: &self.way };
         for read in reads {
             let path = read["path"].as_str().ok_or_else(|| unknown("update the connected app".into()))?;
             let sequence = read["sequence"] == true;
             let opts = SequenceOptions { sequence, folders: sequence, alphabetical: read["alphabetical"] == true, preserve_runs: false };
             // Replace Footage takes what its path gives; the others only add what a run brings.
-            self.check_taken(id, &[without_dot_dot(path, &roots, &self.way)], opts, id == "file.replaceFootage")?;
+            self.check_taken(id, &[without_dot_dot(path, &scope)], opts, id == "file.replaceFootage")?;
         }
         Ok(())
     }
@@ -1151,11 +1182,11 @@ fn turns_on_sequence_reload(params: &Value) -> bool {
 
 /// `path` with its folder resolved where it climbs with `..` (a timeline's media may), which
 /// [`Confinement::check`] would refuse as spelled.
-fn without_dot_dot(path: &str, roots: &[&Path], way: &[PathBuf]) -> String {
+fn without_dot_dot(path: &str, scope: &LinkScope<'_>) -> String {
     let p = Path::new(path);
     if p.components().any(|c| matches!(c, Component::ParentDir))
-        && refused_prefix(p, roots).is_none()
-        && let (Some(folder), Some(name)) = (p.parent().and_then(|parent| resolve(parent, roots, way).ok()), p.file_name())
+        && refused_prefix(p, scope.roots).is_none()
+        && let (Some(folder), Some(name)) = (p.parent().and_then(|parent| resolve(parent, scope).ok()), p.file_name())
     {
         return folder.join(name).to_string_lossy().into_owned();
     }
@@ -1180,10 +1211,10 @@ impl Services for Listing<'_> {
     /// Lists `dir` without following links outside the roots, refusing disallowed Windows prefixes before opening it.
     fn list_dir(&self, dir: &str) -> Vec<String> {
         let roots: Vec<&Path> = self.confinement.roots(Access::Read).map(PathBuf::as_path).collect();
+        let configured: Vec<&Path> = self.confinement.configured_roots(Access::Read).map(PathBuf::as_path).collect();
+        let scope = LinkScope { roots: &roots, configured: &configured, way: &self.confinement.way };
         let dir_path = Path::new(dir);
-        if let Some(why) =
-            refused_prefix(dir_path, &roots).or_else(|| cfg!(windows).then(|| link_leads_to_refused_prefix(dir_path, &roots, &self.confinement.way)).flatten())
-        {
+        if let Some(why) = refused_prefix(dir_path, &roots).or_else(|| cfg!(windows).then(|| link_leads_to_refused_prefix(dir_path, &scope)).flatten()) {
             let _ = self.unread.set(format!("cannot read the folder `{dir}`: {why}"));
             return vec![];
         }
@@ -1250,22 +1281,44 @@ fn walk(mut path: PathBuf, look: &mut dyn FnMut(&Path) -> bool) -> Walk {
 }
 
 /// `p` as comparable parts, for [`Confinement::on_the_way`]: Windows' drive or share without
-/// case, and its `\\?\` form as the plain one. Names compare exactly, as [`Confinement::check`]
-/// compares them, so that another folder spelled with other case is never looked into.
+/// case, and its `\\?\` (including lowercase `\\?\unc\`) form as the plain one. Names compare
+/// exactly, as [`Confinement::check`] compares them, so that another folder spelled with other
+/// case is never looked into.
 fn parts(p: &Path) -> Vec<OsString> {
-    p.components()
-        .filter_map(|part| match part {
-            Component::RootDir => None,
-            Component::Prefix(prefix) => Some(OsString::from(match prefix.kind() {
-                Prefix::Disk(d) | Prefix::VerbatimDisk(d) => format!("{}:", char::from(d)).to_lowercase(),
-                Prefix::UNC(host, share) | Prefix::VerbatimUNC(host, share) => {
-                    format!("//{}/{}", host.to_string_lossy(), share.to_string_lossy()).to_lowercase()
-                }
-                _ => prefix.as_os_str().to_string_lossy().to_lowercase(),
-            })),
-            part => Some(part.as_os_str().to_os_string()),
-        })
-        .collect()
+    let mut comps = p.components();
+    let mut out = Vec::new();
+    while let Some(part) = comps.next() {
+        match part {
+            Component::RootDir => {}
+            Component::Prefix(prefix) => out.push(prefix_part(prefix.kind(), &mut comps, prefix.as_os_str())),
+            other => out.push(other.as_os_str().to_os_string()),
+        }
+    }
+    out
+}
+
+/// Normalizes a Windows path prefix into a comparable component, folding lowercase `\\?\unc\server\share`
+/// into the same `//server/share` spelling used by `Prefix::UNC` and `Prefix::VerbatimUNC`.
+fn prefix_part(kind: Prefix<'_>, rest: &mut std::path::Components<'_>, raw: &OsStr) -> OsString {
+    match kind {
+        Prefix::Disk(d) | Prefix::VerbatimDisk(d) => OsString::from(format!("{}:", char::from(d)).to_lowercase()),
+        Prefix::UNC(host, share) | Prefix::VerbatimUNC(host, share) => {
+            OsString::from(format!("//{}/{}", host.to_string_lossy(), share.to_string_lossy()).to_lowercase())
+        }
+        Prefix::Verbatim(name) if name.eq_ignore_ascii_case("UNC") => {
+            let mut look = rest.clone();
+            if matches!(look.clone().next(), Some(Component::RootDir)) {
+                look.next();
+            }
+            if let (Some(Component::Normal(host)), Some(Component::Normal(share))) = (look.next(), look.next()) {
+                *rest = look;
+                OsString::from(format!("//{}/{}", host.to_string_lossy(), share.to_string_lossy()).to_lowercase())
+            } else {
+                OsString::from(raw.to_string_lossy().to_lowercase())
+            }
+        }
+        _ => OsString::from(raw.to_string_lossy().to_lowercase()),
+    }
 }
 
 /// Whether a `prefs.set` key reaches the Scripting page. `Prefs::set` turns the key into a JSON
@@ -1331,13 +1384,13 @@ fn absolute_strings(v: &Value, skip: &[&str], out: &mut Vec<String>) {
 /// (which doesn't exist yet, so can't be a link). `Err` says why not: a link whose text leads to a
 /// Windows network, device or non-disk verbatim path that none of `roots` stands on is refused
 /// before it is followed, and a path that can't be resolved says so.
-fn resolve(p: &Path, roots: &[&Path], way: &[PathBuf]) -> std::result::Result<PathBuf, &'static str> {
+fn resolve(p: &Path, scope: &LinkScope<'_>) -> std::result::Result<PathBuf, &'static str> {
     const CANT: &str = "it can't be resolved";
     // A link is judged by its own text: canonicalizing one that leads to a network path would
     // contact that host. Only Windows has such prefixes. One walk of the whole path covers every
     // shorter one the loop below tries.
     if cfg!(windows)
-        && let Some(why) = link_leads_to_refused_prefix(p, roots, way)
+        && let Some(why) = link_leads_to_refused_prefix(p, scope)
     {
         return Err(why);
     }
@@ -1447,14 +1500,14 @@ const MAX_SPELLINGS: usize = 1024;
 /// only an ancestor of the name. A link whose target can't be read, the one after
 /// [`MAX_LINK_HOPS`] in a row, or a walk past [`MAX_SPELLINGS`] spellings, is refused rather than
 /// opened.
-fn link_leads_to_refused_prefix(path: &Path, roots: &[&Path], way: &[PathBuf]) -> Option<&'static str> {
-    follow_links(path, roots, way, &mut std::collections::HashSet::new(), MAX_LINK_HOPS)
+fn link_leads_to_refused_prefix(path: &Path, scope: &LinkScope<'_>) -> Option<&'static str> {
+    follow_links(path, scope, &mut std::collections::HashSet::new(), MAX_LINK_HOPS)
 }
 
 /// [`link_leads_to_refused_prefix`] for one spelling of the path. `judged` holds every spelling the
 /// walk has scanned (so none is scanned twice, nor in a cycle forever) and `hops_left` the links
 /// still allowed in this chain, which the other spelling of a target does not use up.
-fn follow_links(path: &Path, roots: &[&Path], way: &[PathBuf], judged: &mut std::collections::HashSet<PathBuf>, hops_left: usize) -> Option<&'static str> {
+fn follow_links(path: &Path, scope: &LinkScope<'_>, judged: &mut std::collections::HashSet<PathBuf>, hops_left: usize) -> Option<&'static str> {
     // Without a trailing separator, the rest as written: Windows reads `remote\` as a folder to go into, so the probe itself would follow a link
     // named `remote` to wherever it leads instead of seeing a link.
     let normalized = without_trailing_separator(path);
@@ -1466,11 +1519,11 @@ fn follow_links(path: &Path, roots: &[&Path], way: &[PathBuf], judged: &mut std:
         return Some("too many links");
     }
     // The whole path decides about its prefix: a shorter ancestor can be the bare prefix (`\\?\unc\`), which names no share.
-    if let Some(why) = refused_prefix(path, roots) {
+    if let Some(why) = refused_prefix(path, scope.roots) {
         return Some(why);
     }
     for prefix in link_walk_ancestors(path) {
-        if !on_the_way_to_roots(prefix, roots, way) {
+        if !on_the_way_to_roots(prefix, scope) {
             return Some("outside the automation roots");
         }
         let meta = match std::fs::symlink_metadata(prefix) {
@@ -1495,7 +1548,7 @@ fn follow_links(path: &Path, roots: &[&Path], way: &[PathBuf], judged: &mut std:
             return Some("a link to a name Windows trims");
         }
         // Judged as written: joined onto the link's folder, a bare `\\server` would keep that folder's drive.
-        if let Some(why) = refused_prefix(&target, roots) {
+        if let Some(why) = refused_prefix(&target, scope.roots) {
             return Some(why);
         }
         let joined = match prefix.parent() {
@@ -1506,26 +1559,27 @@ fn follow_links(path: &Path, roots: &[&Path], way: &[PathBuf], judged: &mut std:
             Ok(rest) if !rest.as_os_str().is_empty() => join_as_written(&joined, rest),
             _ => joined,
         };
-        if let Some(why) = refused_prefix(&next, roots) {
+        if let Some(why) = refused_prefix(&next, scope.roots) {
             return Some(why);
         }
         // Windows takes the `..` of a relative target by name, so `missing\..\remote` is `remote`
         // though `missing` isn't there: judge that spelling as well as the one written.
         let by_name = lexical(&next);
         if by_name != next
-            && let Some(why) = follow_links(&by_name, roots, way, judged, hops_left - 1)
+            && let Some(why) = follow_links(&by_name, scope, judged, hops_left - 1)
         {
             return Some(why);
         }
-        return follow_links(&next, roots, way, judged, hops_left - 1);
+        return follow_links(&next, scope, judged, hops_left - 1);
     }
     None
 }
 
-/// Whether `at` is within a root, an ancestor of one, or on its recorded route.
-fn on_the_way_to_roots(at: &Path, roots: &[&Path], way: &[PathBuf]) -> bool {
+/// Whether `at` is within a canonical or configured root, an ancestor of one, or on a recorded route.
+fn on_the_way_to_roots(at: &Path, scope: &LinkScope<'_>) -> bool {
     let at = parts(at);
-    roots.iter().map(|root| parts(root)).any(|root| at.starts_with(&root) || root.starts_with(&at)) || way.iter().any(|p| parts(p) == at)
+    scope.roots.iter().chain(scope.configured).map(|root| parts(root)).any(|root| at.starts_with(&root) || root.starts_with(&at))
+        || scope.way.iter().any(|p| parts(p).starts_with(&at))
 }
 
 /// Returns ancestors of `path` that are safe lookup targets (skipping empty paths and incomplete UNC prefixes).
@@ -1941,9 +1995,57 @@ mod tests {
         let outside = base.join("outside");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
-        let res = link_leads_to_refused_prefix(&outside.join("stalled/frame.png"), &[&root], &[]);
+        let roots = [root.as_path()];
+        let scope = LinkScope { roots: &roots, configured: &roots, way: &[] };
+        let res = link_leads_to_refused_prefix(&outside.join("stalled/frame.png"), &scope);
         let _ = std::fs::remove_dir_all(&base);
         assert_eq!(res, Some("outside the automation roots"));
+    }
+
+    /// Configured root spellings and their ancestors remain usable when canonicalization resolves to another path (e.g. a symlink or mapped drive).
+    #[cfg(unix)]
+    #[test]
+    fn configured_symlink_root_spelling_is_accepted_by_check() {
+        let base = std::env::temp_dir().join(format!("ec-configured-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real = base.join("real");
+        let alias = base.join("alias");
+        let clip = real.join("clip.aep");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(&clip, b"").unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let c = Confinement::new(std::slice::from_ref(&alias), &[]).unwrap();
+        let ok = c.check(&alias.join("clip.aep").to_string_lossy(), Access::Read);
+        let outside = c.check(&base.join("other/clip.aep").to_string_lossy(), Access::Read);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(ok.is_ok(), "{ok:?}");
+        assert!(outside.is_err(), "{outside:?}");
+    }
+
+    /// A mapped-drive root spelling (`P:\work`) and its drive ancestor (`P:\`) stay on the route when the canonical root is UNC.
+    #[cfg(windows)]
+    #[test]
+    fn mapped_drive_route_is_accepted_when_canonical_root_is_unc() {
+        let canonical = [Path::new(r"\\server\share\work")];
+        let configured = [Path::new(r"P:\work")];
+        let way = [PathBuf::from(r"P:\work")];
+        let scope = LinkScope { roots: &canonical, configured: &configured, way: &way };
+        assert!(on_the_way_to_roots(Path::new(r"P:\"), &scope));
+        assert!(on_the_way_to_roots(Path::new(r"P:\work\clip.aep"), &scope));
+        assert!(!on_the_way_to_roots(Path::new(r"P:\other\clip.aep"), &scope));
+    }
+
+    /// Lowercase `\\?\unc\server\share` normalizes to the same `parts` and route match as `\\SERVER\SHARE`.
+    #[cfg(windows)]
+    #[test]
+    fn lowercase_verbatim_unc_matches_plain_unc_in_route_comparison() {
+        let plain = Path::new(r"\\SERVER\SHARE\work\a.aep");
+        let lower_verbatim = Path::new(r"\\?\unc\server\share\work\a.aep");
+        assert_eq!(parts(lower_verbatim), parts(plain));
+        let roots = [Path::new(r"\\SERVER\SHARE\work")];
+        let scope = LinkScope { roots: &roots, configured: &roots, way: &[] };
+        assert!(on_the_way_to_roots(Path::new(r"\\?\unc\server\share"), &scope));
+        assert!(on_the_way_to_roots(lower_verbatim, &scope));
     }
 
     /// A link whose text is a bare `\\server` (no share) is refused as written: joined onto the link's folder
