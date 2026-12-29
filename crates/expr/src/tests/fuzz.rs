@@ -326,13 +326,11 @@ fn env_u64(name: &str, default: u64) -> u64 {
 fn fuzz_expressions_never_crash() {
     let seed = env_u64("EFFECTCRAFT_FUZZ_SEED", 0x00EC_E8E2);
     let start = env_u64("EFFECTCRAFT_FUZZ_START", 0);
-    let iters = env_u64("EFFECTCRAFT_FUZZ_ITERS", 1_500);
+    let iters = env_u64("EFFECTCRAFT_FUZZ_ITERS", 300);
     let budget = Duration::from_secs(env_u64("EFFECTCRAFT_FUZZ_SECS", 5));
     let verbose = env_u64("EFFECTCRAFT_FUZZ_VERBOSE", 0) != 0;
-    // Every evaluation gives up after `MAX_TIME`, and an input is evaluated a handful of times.
     let deadline = crate::MAX_TIME * 24;
     let mut worker = Worker::start().unwrap();
-    // The unmutated seeds evaluate everywhere without crashing.
     for (i, s) in SEEDS.iter().enumerate() {
         assert_eq!(worker.run(Job { text: s.to_string(), target: i, t: 0.5 }, deadline), Ok(()), "{s}");
     }

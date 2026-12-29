@@ -270,6 +270,39 @@ fn levels_ic_clip_popups() {
     assert!(run("ec.color.levelsic", &img, &off).data[0][0] > 1.5);
 }
 
+/// #3487-#3491: over After Effects' valid ranges (levels ±10000, gamma from 0) the output stays
+/// finite: gamma 0 renders as 0.01, whose curve on an HDR value overflows `f32` unbounded.
+#[test]
+fn levels_ic_stays_finite_over_the_whole_range() {
+    let img = Image::filled(2, 2, [3.0, 0.5, -2.0, 1.0]);
+    for (ib, iw, ob, ow) in [
+        (0.0, 1.0, 0.0, 1.0),
+        (0.0, 1.0, 1.0, 1.0),
+        (-10000.0, 10000.0, -10000.0, 10000.0),
+        (10000.0, -10000.0, 10000.0, -10000.0),
+        (0.0, 1e-3, -10000.0, 10000.0),
+    ] {
+        let lv = [
+            ("rgb/rgbInBlack", num(ib)),
+            ("rgb/rgbInWhite", num(iw)),
+            ("rgb/rgbGamma", num(0.0)),
+            ("rgb/rgbOutBlack", num(ob)),
+            ("rgb/rgbOutWhite", num(ow)),
+            ("clipToOutputBlack", Value::Enum(0)),
+            ("clipToOutputWhite", Value::Enum(0)),
+        ];
+        let out = run("ec.color.levelsic", &img, &lv);
+        assert!(out.data.iter().flatten().all(|v| v.is_finite()), "{ib} {iw} {ob} {ow}: {:?}", out.data[0]);
+    }
+    // The bound only stops the overflow: an HDR value that was finite before keeps its level
+    // (gamma 0.1 at 4 x Input White: 4^10).
+    let bright = run("ec.color.levelsic", &Image::filled(1, 1, [4.0, 4.0, 4.0, 1.0]), &[("rgb/rgbGamma", num(0.1)), ("clipToOutputWhite", Value::Enum(0))]);
+    assert_eq!(bright.data[0][0], 4.0f32.powf(10.0));
+    // Gamma 0 is the limit of a small gamma: below Input White the curve goes to 0.
+    let dark = run("ec.color.levelsic", &Image::filled(1, 1, [0.5, 0.5, 0.5, 1.0]), &[("rgb/rgbGamma", num(0.0))]);
+    assert!(dark.data[0][0] < 1e-6, "{:?}", dark.data[0]);
+}
+
 /// A host whose other layers and other frames are a fixed image.
 struct ImgHost(Image);
 impl crate::EffectHost for ImgHost {
@@ -287,6 +320,44 @@ impl crate::EffectHost for ImgHost {
 fn run_host(id: &str, img: &Image, over: &[(&str, Value)], host: &ImgHost) -> Image {
     let env = crate::EffectEnv { host: Some(host), frame_rate: 10.0, ..Default::default() };
     crate::run_fx(id, over, img.clone(), 1.0, env).img
+}
+
+#[test]
+fn color_link_average_weights_visible_pixels_in_source_order() {
+    let mut img = Image::new(5, 1);
+    assert_eq!(sample_color(&img, 0, 0.0), ([0.0; 3], 1.0));
+    img.data.copy_from_slice(&[
+        [4.0, 2.0, 1.0, 0.001],
+        [1e9, -1.0, 0.5, 0.25],
+        [0.5, 2.0, -0.25, 0.5],
+        [-1e9, 1.0, 0.0, 0.25],
+        [f32::NAN, f32::INFINITY, 1.0, 0.0],
+    ]);
+    assert_eq!(sample_color(&img, 0, 0.0), ([0.5, 2.0, 0.25], 1.0));
+    img.data[4][3] = 1.0;
+    let (c, _) = sample_color(&img, 0, 0.0);
+    assert!(c[0].is_nan());
+    assert_eq!(c[1], f32::INFINITY);
+    assert_eq!(c[2], 0.625);
+}
+
+#[test]
+fn color_link_extremes_preserve_ties_and_ignore_transparent_pixels() {
+    // Swapping the red and green luminance coefficients gives distinct colours with equal luma.
+    let mut img = Image::new(4, 1);
+    img.data.copy_from_slice(&[[4.0, 2.0, 1.0, 0.001], [0.7152, 0.0, 0.0, 1.0], [0.0, 0.2126, 0.0, 1.0], [-1.0; 4]]);
+    assert_eq!(sample_color(&img, 2, 0.0).0, [0.0, 0.2126, 0.0]);
+    assert_eq!(sample_color(&img, 3, 0.0).0, [0.7152, 0.0, 0.0]);
+    for how in [2, 3] {
+        for extra in [[-0.0, -0.0, -0.0, 1.0], [f32::MAX, -2.0, 0.0, 0.5], [f32::NAN, f32::INFINITY, 0.0, 1.0]] {
+            img.data[0] = extra;
+            img.data[3] = [0.0, 0.0, 0.0, 1.0];
+            // A tiny positive clip uses the sorted path but rounds to the same rank.
+            let sorted = sample_color(&img, how, f64::EPSILON).0;
+            assert_eq!(sample_color(&img, how, 0.0).0.map(f32::to_bits), sorted.map(f32::to_bits));
+        }
+        assert_eq!(sample_color(&Image::new(0, 0), how, 0.0), ([0.0; 3], 1.0));
+    }
 }
 
 #[test]
@@ -335,4 +406,35 @@ fn shadow_highlight_clip_keeps_the_tonal_range() {
     let clipped = run("ec.color.shadowhighlight", &img, &[lift[0].clone(), lift[1].clone(), ("moreOptions/blackClip", num(1.0))]);
     let min = |im: &Image| im.data.iter().filter(|p| p[3] > 0.99).map(|p| luminance(p[0], p[1], p[2])).fold(f32::MAX, f32::min);
     assert!(min(&clipped) < min(&unclipped));
+}
+
+#[test]
+fn luma_only_analysis_matches_full_histograms_through_scene_cuts() {
+    let mut img = ramp();
+    img.data[0] = [0.8, -0.5, 1.1, 0.25];
+    img.data[1] = [1.0, 2.0, 3.0, 1e-5];
+    assert_eq!(equalize_tables(&img, 1), [cdf(&histograms::<4>(&img)[3])]);
+    let host = ImgHost(Image::filled(8, 8, [0.0, 0.0, 0.0, 0.5]));
+    let env = crate::EffectEnv { host: Some(&host), frame_rate: 10.0, ..Default::default() };
+    for scene in [false, true] {
+        let params = Params { values: [("temporalSmoothing".into(), num(0.2)), ("sceneDetect".into(), Value::Bool(scene))].into() };
+        let ctx = EffectCtx { params: &params, time: 0.0, layer_size: [16.0, 8.0], seed: 1, adjustment: false, env };
+        let [luma] = smoothed_histograms(&ctx, histograms::<1>(&img));
+        assert_eq!(luma, smoothed_histograms(&ctx, histograms::<4>(&img))[3]);
+        assert_eq!(luma == histograms::<1>(&img)[0], scene);
+    }
+}
+
+#[test]
+fn shadow_clip_uses_current_frame_while_auto_amounts_use_neighbours() {
+    let host = ImgHost(Image::filled(16, 8, [0.0, 0.0, 0.0, 1.0]));
+    let img = ramp();
+    let params = Params { values: [("autoAmounts".into(), Value::Bool(true)), ("temporalSmoothing".into(), num(0.2))].into() };
+    let env = crate::EffectEnv { host: Some(&host), frame_rate: 10.0, ..Default::default() };
+    let ctx = EffectCtx { params: &params, time: 0.0, layer_size: [16.0, 8.0], seed: 1, adjustment: false, env };
+    let (amounts, points) = shadow_highlight_analysis(&ctx, &img, 0.05, 0.05);
+    assert_eq!(points, Some(luma_clip_points(&img, 0.05, 0.05)));
+    assert_eq!(amounts, shadow_highlight_amounts(&ctx, &img));
+    let alone = EffectCtx { env: Default::default(), ..ctx };
+    assert_ne!(amounts, shadow_highlight_amounts(&alone, &img));
 }

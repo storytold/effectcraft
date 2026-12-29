@@ -1,13 +1,15 @@
 //! Keyframe clipboard, selection, nudging, direct key/ease edits (Graph Editor handles) and key
 //! inspection for the Keyframe Velocity / Keyframe Interpolation dialogs.
 
-use effectcraft_keyframe::{Ease, Interp, Keyframe, ShapePath, Value as KValue, key_at, retime_roving, side_ease};
-use effectcraft_project::{ItemId, LayerId, Property, Uid};
+use effectcraft_keyframe::{Interp, Keyframe, ShapePath, Value as KValue, key_at, retime_roving, side_ease};
+use effectcraft_project::{ItemId, LayerId, LayerSource, Project, Property, Uid, essential, styles};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
-use super::prop::{KeyTimeBase, key_time, key_timing, prop_ref};
-use super::{CommandSpec, bad, comp_id, f_p, has_comp, has_keys, layers_p, merge_p, str_p, time_p};
+use super::prop::{KeyTimeBase, key_comp_time, key_time, key_timing, prop_ref};
+use super::{CommandSpec, bad, comp_id, f_p, has_comp, has_keys, int_p, layers_p, merge_p, resolve_effect_path, str_p, time_p, uint_fit, uint_of, uint_p};
 use crate::{EngineError, KeyClip, KeyRef, Result, Session, cmd, query};
 
 fn has_key_clip(s: &Session) -> std::result::Result<(), String> {
@@ -42,7 +44,7 @@ fn copy(s: &mut Session, _: &Value) -> Result<Value> {
         for k in &mut keys {
             k.time = l.comp_time(k.time) - earliest;
         }
-        clip.push(KeyClip { layer: lid, path, keys });
+        clip.push(KeyClip { layer: lid, path, keys, mirrored: false });
     }
     let n: usize = clip.iter().map(|c| c.keys.len()).sum();
     s.state.keyframe_text = crate::keyframe_text::text(&s.project, comp, &s.state.selected_keys, &[]);
@@ -54,6 +56,17 @@ fn copy(s: &mut Session, _: &Value) -> Result<Value> {
 /// Values of the same kind (and dimensionality) can receive each other's keys.
 fn compatible(a: &Property, b: &effectcraft_keyframe::Value) -> bool {
     a.value.kind_name() == b.kind_name() && a.value.components().len() == b.components().len()
+}
+
+/// A copied value (keyframe or unanimated property) shaped for the property `target` it is pasted
+/// into. A copied Source Text keeps its whole document, characters and style, as in After Effects
+/// (#3901): its JSON form is the characters only, so going through it would take the font, size
+/// and colours from the target's current value. Every other kind goes through the JSON form.
+pub(super) fn pasted_value(target: &KValue, copied: &KValue) -> Option<KValue> {
+    match (target, copied) {
+        (KValue::Text(_), KValue::Text(_)) => Some(copied.clone()),
+        _ => target.coerce_json(&copied.to_json()),
+    }
 }
 
 pub(crate) fn locked_selection(comp: &effectcraft_project::Comp, selected: &[KeyRef]) -> Vec<KeyRef> {
@@ -75,15 +88,16 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let cid = comp_id(s, p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
-    let t = time_p(s, p, Some(comp));
+    let t = time_p(s, p, Some(comp))?;
     let (_, mut targets) = layers_p(s, p)?;
     if targets.is_empty() {
         targets = clip.iter().map(|c| c.layer).collect();
         targets.dedup();
     }
-    let explicit = p.get("prop").and_then(Value::as_u64).or_else(|| {
+    let explicit = uint_p(p, "prop")?.or_else(|| {
         let path = str_p(p, "path")?;
-        comp.layer(*targets.first()?)?.props.prop(path).map(|pr| pr.uid)
+        let l = comp.layer(*targets.first()?)?;
+        l.props.prop(&resolve_effect_path(l, path)).map(|pr| pr.uid)
     });
     // Keys copied from several layers, pasted onto as many layers: the first copied layer's keys
     // go to the first target and so on (else every target gets every copied property).
@@ -108,9 +122,11 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                     .or_else(|| {
                         s.state.selected_props.iter().filter(|(sl, _)| sl == lid).filter_map(|(_, u)| l.props.find(*u)).find(|pr| compatible(pr, sample))
                     })
-                    .or_else(|| l.props.prop(&c.path))
+                    .or_else(|| l.props.prop(&resolve_effect_path(l, &c.path)))
             } else {
-                l.props.prop(&c.path)
+                // Effect properties (Puppet pins...) are found through the effect's uid: the dots in a match id
+                // like `ec.distort.puppet` would otherwise cut the path apart.
+                l.props.prop(&resolve_effect_path(l, &c.path))
             };
             if let Some(pr) = target.filter(|pr| compatible(pr, sample) && !pr.static_only) {
                 plan.push((*lid, pr.uid, ci));
@@ -128,20 +144,41 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             let Some(l) = comp.layer_mut(*lid) else { continue };
             let times: Vec<Tick> = clip[*ci].keys.iter().map(|k| l.layer_time(t + k.time)).collect();
             let Some(pr) = l.props.find_mut(*uid) else { continue };
+            // A sorted prefix can move the old keys once. Check layer times after stretch
+            // and rounding: collisions still need the per-key replacement order.
+            let count = times.len();
+            let prepend = count > 16
+                && times.last().zip(pr.keys.first()).is_some_and(|(last, first)| *last < first.time)
+                && times.is_sorted_by(|a, b| a < b)
+                && pr.keys.is_sorted_by(|a, b| a.time < b.time);
+            if prepend {
+                pr.keys.reserve(count);
+            }
             for (k, lt) in clip[*ci].keys.iter().zip(times) {
                 let mut k = k.clone();
                 k.time = lt;
-                if let Some(v) = pr.value.coerce_json(&k.value.to_json()) {
+                if let Some(v) = pasted_value(&pr.value, &k.value) {
                     k.value = v;
+                }
+                // Paste Reversed Keyframes: the sign of the speeds follows the property pasted into.
+                if clip[*ci].mirrored {
+                    effectcraft_keyframe::flip_ease_speeds(&mut k, eases_along_arc(pr));
                 }
                 if pr.hold_only {
                     k = k.hold();
                 }
-                match pr.keys.binary_search_by(|x| x.time.cmp(&k.time)) {
-                    Ok(i) => pr.keys[i] = k,
-                    Err(i) => pr.keys.insert(i, k),
+                if prepend {
+                    pr.keys.push(k);
+                } else {
+                    match pr.keys.binary_search_by(|x| x.time.cmp(&k.time)) {
+                        Ok(i) => pr.keys[i] = k,
+                        Err(i) => pr.keys.insert(i, k),
+                    }
                 }
                 sel.push(KeyRef { layer: *lid, prop: *uid, time: lt });
+            }
+            if prepend {
+                pr.keys.rotate_right(count);
             }
             retime_roving(&mut pr.keys, pr.spatial);
         }
@@ -157,11 +194,12 @@ pub(super) fn path_target(s: &Session, p: &Value) -> Result<Option<(ItemId, Laye
     let (cid, targets) = layers_p(s, p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let motion = |pr: &Property| pr.spatial && !pr.static_only && matches!(pr.value, KValue::Vec2(_) | KValue::Vec3(_));
+    let prop = uint_p(p, "prop")?;
     let explicit = targets.first().and_then(|lid| {
         let l = comp.layer(*lid)?;
-        let pr = match p.get("prop").and_then(Value::as_u64) {
+        let pr = match prop {
             Some(u) => l.props.find(u),
-            None => l.props.prop(str_p(p, "path")?),
+            None => l.props.prop(&resolve_effect_path(l, str_p(p, "path")?)),
         }?;
         Some((*lid, pr))
     });
@@ -183,7 +221,7 @@ pub(super) fn path_target(s: &Session, p: &Value) -> Result<Option<(ItemId, Laye
 /// vertices are pasted as they are (layer-space numbers, not converted to the target's space).
 pub(super) fn paste_path(s: &mut Session, p: &Value, (cid, lid, uid): (ItemId, LayerId, Uid), path: &ShapePath) -> Result<Value> {
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
-    let t = time_p(s, p, Some(comp));
+    let t = time_p(s, p, Some(comp))?;
     let target = comp.layer(lid).ok_or(EngineError::NoComp)?;
     if target.switches.locked {
         return Err(bad("keys.paste", "the target layer is locked"));
@@ -242,9 +280,10 @@ pub(super) fn paste_path(s: &mut Session, p: &Value, (cid, lid, uid): (ItemId, L
 /// Select every keyframe of the selected properties, or of the given / selected layers.
 fn select_all(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, mut layers) = layers_p(s, p)?;
+    let visible = super::visible_p(p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let mut sel = vec![];
-    if let Some(visible) = super::visible_p(p) {
+    if let Some(visible) = visible {
         // Ctrl+Alt+A in the Timeline: every key it shows (its revealed properties).
         for (lid, uid) in visible {
             if let Some(pr) = comp.layer(lid).and_then(|l| l.props.find(uid)) {
@@ -277,12 +316,15 @@ fn select_all(s: &mut Session, p: &Value) -> Result<Value> {
 fn select_related(s: &mut Session, which: &str) -> Result<Value> {
     let comp = s.active_comp().ok_or(EngineError::NoComp)?;
     let mut sel = s.state.selected_keys.clone();
+    // Keep the original selection (including duplicates) in order. Index only membership.
+    let mut selected: std::collections::HashSet<_> = sel.iter().copied().collect();
     let mut props: Vec<(LayerId, Uid)> = sel.iter().map(|k| (k.layer, k.prop)).collect();
     props.sort();
     props.dedup();
     for (lid, uid) in props {
         let Some(pr) = comp.layer(lid).and_then(|l| l.props.find(uid)) else { continue };
-        let picked: Vec<&Keyframe> = pr.keys.iter().filter(|k| sel.iter().any(|r| r.layer == lid && r.prop == uid && r.time == k.time)).collect();
+        let key_ref = |k: &Keyframe| KeyRef { layer: lid, prop: uid, time: k.time };
+        let picked: Vec<&Keyframe> = pr.keys.iter().filter(|k| selected.contains(&key_ref(k))).collect();
         let (Some(first), Some(last)) = (picked.iter().map(|k| k.time).min(), picked.iter().map(|k| k.time).max()) else { continue };
         for k in &pr.keys {
             let hit = match which {
@@ -290,8 +332,8 @@ fn select_related(s: &mut Session, which: &str) -> Result<Value> {
                 "previous" => k.time < first,
                 _ => k.time > last,
             };
-            let r = KeyRef { layer: lid, prop: uid, time: k.time };
-            if hit && !sel.contains(&r) {
+            let r = key_ref(k);
+            if hit && selected.insert(r) {
                 sel.push(r);
             }
         }
@@ -302,7 +344,7 @@ fn select_related(s: &mut Session, which: &str) -> Result<Value> {
 
 /// Move the selected keys by whole frames (Alt+→ / Alt+←, Shift for 10 frames).
 fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
-    let frames = p.get("frames").and_then(Value::as_i64).ok_or_else(|| bad("keys.nudge", "missing `frames`"))?;
+    let frames = int_p(p, "frames")?.ok_or_else(|| bad("keys.nudge", "missing `frames`"))?;
     let comp = s.active_comp().ok_or(EngineError::NoComp)?;
     let d = Tick(comp.frame_duration().0.saturating_mul(frames));
     super::prop::shift_keys(s, "Nudge Keyframes", merge_p(p), d)
@@ -358,68 +400,275 @@ fn nearest_key(keys: &[Keyframe], t: Tick) -> Option<usize> {
 
 /// Set one side's temporal ease of a key (Graph Editor handle drags, scripting).
 fn set_ease(s: &mut Session, p: &Value) -> Result<Value> {
-    let (cid, lid, uid) = prop_ref(s, p, "keys.setEase")?;
+    // Resolve targets before borrowing the session for one copy-on-write edit per drag frame.
+    let updates = match p.get("updates") {
+        None => std::slice::from_ref(p),
+        Some(Value::Array(items)) if !items.is_empty() => items.as_slice(),
+        _ => return Err(bad("keys.setEase", "`updates` must be a non-empty array")),
+    };
+    let targets = updates.iter().map(|item| prop_ref(s, item, "keys.setEase")).collect::<Result<Vec<_>>>()?;
+    // Session::edit syncs once and expects one edited property, so a batch first gives each
+    // handle what the handles before it changed: here to the tied properties also being edited
+    // (directly or through ties that meet in a property the batch leaves alone), below to the
+    // other layers' Global Light. Session::edit syncs the rest.
+    let peers = peer_groups(&s.project, &targets);
+    s.edit("Keyframe Velocity", merge_p(p), |proj, _| {
+        // In each comp, the layer whose Global Light was edited last.
+        let mut lit = HashMap::new();
+        for (target, item) in targets.into_iter().zip(updates) {
+            let (cid, lid, _) = target;
+            // Share that layer's before another's is edited: the sync keeps only one layer's.
+            if is_global_light(proj, target)
+                && lit.insert(cid, lid).is_some_and(|last| last != lid)
+                && let Some(comp) = proj.comp_mut(cid)
+            {
+                styles::sync_comp(comp);
+            }
+            apply_ease(proj, target, item, peers.get(&target).map_or(&[][..], |g| g))?;
+        }
+        Ok(Value::Null)
+    })
+}
+
+/// What makes `Session::edit` keep a property equal to others.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Tie {
+    /// An Essential Graphics control of the comp drives it.
+    Control(ItemId, u64),
+    /// A master or one of its mirrors in a precomp layer's Essential Properties.
+    Mirrored(ItemId, LayerId, u64),
+    /// The Global Light setting (Angle or Altitude, by match id) every layer of the comp shares.
+    Light(ItemId, &'static str),
+}
+
+/// The Global Light match ids of a layer's Blending Options.
+const LIGHT: [&str; 2] = ["globalLightAngle", "globalLightAltitude"];
+
+/// Every property a tie keeps equal, whether or not the batch edits it.
+fn tied_props(proj: &Project, tie: Tie) -> Vec<(ItemId, LayerId, Uid)> {
+    let mut out = vec![];
+    match tie {
+        Tie::Control(cid, id) => {
+            let control = proj.comp(cid).and_then(|c| c.essential.as_ref()).and_then(|eg| eg.find(id));
+            if let Some(c) = control.filter(|c| c.as_type != Some(essential::ControlType::Font)) {
+                out.extend(c.kind.targets().into_iter().map(|(l, u)| (cid, l, u)));
+            }
+        }
+        Tie::Mirrored(cid, lid, master) => {
+            let layer = proj.comp(cid).and_then(|c| c.layer(lid));
+            if let Some(layer) = layer
+                && let LayerSource::Comp { item } = layer.source
+                && let Some(eg) = proj.comp(item).and_then(|c| c.essential.as_ref())
+                && let Some(group) = essential::group(layer)
+            {
+                group.walk("", &mut |_, p| {
+                    if essential::control_of(&p.match_id).and_then(|id| eg.resolve(id)).is_some_and(|m| m.id == master) {
+                        out.push((cid, lid, p.uid));
+                    }
+                });
+            }
+        }
+        Tie::Light(cid, m) => {
+            if let Some(comp) = proj.comp(cid) {
+                out.extend(comp.layers.iter().filter_map(|l| Some((cid, l.id, l.layer_styles()?.sub(styles::BLENDING)?.get(m)?.uid))));
+            }
+        }
+    }
+    out
+}
+
+/// Every tie reachable from `start` through the properties the ties keep equal: a control that
+/// drives a master also reaches that master's mirrors, and a Global Light reaches the control that
+/// drives it, even when the property that joins them is not in the batch.
+fn tie_closure(proj: &Project, start: Vec<Tie>) -> Vec<Tie> {
+    let mut all = start;
+    let mut i = 0;
+    while let Some(&tie) = all.get(i) {
+        for member in tied_props(proj, tie) {
+            for t in ties(proj, member) {
+                if !all.contains(&t) {
+                    all.push(t);
+                }
+            }
+        }
+        i += 1;
+    }
+    all
+}
+
+fn ties(proj: &Project, (cid, lid, uid): (ItemId, LayerId, Uid)) -> Vec<Tie> {
+    let mut out = vec![];
+    let Some(comp) = proj.comp(cid) else { return out };
+    if let Some(m) = light_of(proj, (cid, lid, uid)) {
+        out.push(Tie::Light(cid, m));
+    }
+    if let Some(control) = comp.essential.as_ref().and_then(|eg| eg.driver_of(lid, uid))
+        && control.as_type != Some(essential::ControlType::Font)
+    {
+        out.push(Tie::Control(cid, control.id));
+    }
+    if let Some(layer) = comp.layer(lid)
+        && let LayerSource::Comp { item } = layer.source
+        && let Some(pr) = essential::group(layer).and_then(|g| g.find(uid))
+        && let Some(id) = essential::control_of(&pr.match_id)
+        && let Some(master) = proj.comp(item).and_then(|c| c.essential.as_ref()).and_then(|eg| eg.resolve(id))
+    {
+        out.push(Tie::Mirrored(cid, lid, master.id));
+    }
+    out
+}
+
+/// For each edited property tied to other edited ones: all of them, itself included. Ties chain:
+/// a property with two ties (a mirror that a control also drives) joins both groups into one, and
+/// so do two ties that meet in a property the batch does not edit (a control whose main property
+/// is a master, and that master's mirror; a Global Light that a control drives).
+fn peer_groups(proj: &Project, targets: &[(ItemId, LayerId, Uid)]) -> HashMap<(ItemId, LayerId, Uid), Rc<[(LayerId, Uid)]>> {
+    let mut peers = HashMap::new();
+    if targets.len() < 2 {
+        return peers;
+    }
+    let mut groups: Vec<(Vec<Tie>, Vec<(ItemId, LayerId, Uid)>)> = vec![];
+    let mut seen = HashSet::new();
+    for &target in targets {
+        if !seen.insert(target) {
+            continue;
+        }
+        let mut tied = ties(proj, target);
+        if tied.is_empty() {
+            continue;
+        }
+        // A group already holds everything reachable from its ties: the walk is for the first
+        // property of each chain only.
+        if !groups.iter().any(|(other, _)| other.iter().any(|t| tied.contains(t))) {
+            tied = tie_closure(proj, tied);
+        }
+        let mut members = vec![target];
+        groups.retain_mut(|(other, m)| {
+            let joins = other.iter().any(|t| tied.contains(t));
+            if joins {
+                tied.append(other);
+                members.append(m);
+            }
+            !joins
+        });
+        groups.push((tied, members));
+    }
+    for (_, members) in groups {
+        let shared: Rc<[(LayerId, Uid)]> = members.iter().map(|&(_, l, u)| (l, u)).collect();
+        peers.extend(members.into_iter().map(|m| (m, shared.clone())));
+    }
+    peers
+}
+
+/// The match id when the property is a layer's Global Light Angle or Altitude (one setting per comp).
+fn light_of(proj: &Project, (cid, lid, uid): (ItemId, LayerId, Uid)) -> Option<&'static str> {
+    let blending = proj.comp(cid).and_then(|c| c.layer(lid)).and_then(|l| l.layer_styles()?.sub(styles::BLENDING))?;
+    LIGHT.into_iter().find(|m| blending.get(m).is_some_and(|p| p.uid == uid))
+}
+
+fn is_global_light(proj: &Project, target: (ItemId, LayerId, Uid)) -> bool {
+    light_of(proj, target).is_some()
+}
+
+fn apply_ease(proj: &mut Project, (cid, lid, uid): (ItemId, LayerId, Uid), p: &Value, peers: &[(LayerId, Uid)]) -> Result<()> {
     let t = Tick::from_seconds_f64(f_p(p, "time").ok_or_else(|| bad("keys.setEase", "missing `time`"))?);
     let out = match str_p(p, "side") {
         Some("in") => false,
         Some("out") => true,
         _ => return Err(bad("keys.setEase", "`side` must be in or out")),
     };
-    let dim = p.get("dim").and_then(Value::as_u64).map(|d| d as usize);
+    let dim = uint_fit::<usize>(p, "dim")?;
     let speed = f_p(p, "speed");
     let influence = f_p(p, "influence").map(|v| (v / 100.0).clamp(0.001, 1.0));
-    s.edit("Keyframe Velocity", merge_p(p), |proj, _| {
-        let l = super::layer_mut(proj, cid, lid)?;
-        if l.switches.locked {
-            return Err(bad("keys.setEase", "the layer is locked"));
-        }
-        let pr = l.props.find_mut(uid).ok_or_else(|| bad("keys.setEase", "no property"))?;
-        let i = nearest_key(&pr.keys, t).ok_or_else(|| bad("keys.setEase", "no keyframes"))?;
-        let spatial = pr.spatial;
-        let n = if spatial && matches!(pr.keys[i].value, effectcraft_keyframe::Value::Vec2(_) | effectcraft_keyframe::Value::Vec3(_)) {
-            1
-        } else {
-            pr.keys[i].value.dims().max(1)
-        };
-        // Start from what the side presents now so untouched dimensions keep their shape.
-        let cur: Vec<Ease> = (0..n).map(|d| side_ease(&pr.keys, i, d, spatial, out).unwrap_or_default()).collect();
+    let l = super::layer_mut(proj, cid, lid)?;
+    if l.switches.locked {
+        return Err(bad("keys.setEase", "the layer is locked"));
+    }
+    let pr = l.props.find_mut(uid).ok_or_else(|| bad("keys.setEase", "no property"))?;
+    let i = nearest_key(&pr.keys, t).ok_or_else(|| bad("keys.setEase", "no keyframes"))?;
+    let spatial = pr.spatial;
+    let n = if spatial && matches!(pr.keys[i].value, effectcraft_keyframe::Value::Vec2(_) | effectcraft_keyframe::Value::Vec3(_)) {
+        1
+    } else {
+        pr.keys[i].value.dims().max(1)
+    };
+    // Auto-Bezier stores placeholders on both sides. Capture the slopes before switching to manual ease.
+    let key = &pr.keys[i];
+    let side = if out { &key.out_ease } else { &key.in_ease };
+    let presented = |out| (0..n).map(|d| side_ease(&pr.keys, i, d, spatial, out).unwrap_or_default()).collect();
+    if key.auto_bezier {
+        let both = (presented(false), presented(true));
         let k = &mut pr.keys[i];
-        let list = if out { &mut k.out_ease } else { &mut k.in_ease };
-        if list.len() != n {
-            *list = cur.clone();
-        }
-        for (d, e) in list.iter_mut().enumerate() {
-            if dim.is_some_and(|x| x != d) && n > 1 {
-                continue;
-            }
-            if let Some(v) = speed {
-                e.speed = v;
-            }
-            if let Some(v) = influence {
-                e.influence = v;
-            }
-        }
+        (k.in_ease, k.out_ease) = both;
+    } else if side.len() != n {
+        let initial = presented(out);
+        let k = &mut pr.keys[i];
         if out {
-            k.out_interp = Interp::Bezier;
+            k.out_ease = initial;
         } else {
-            k.in_interp = Interp::Bezier;
+            k.in_ease = initial;
         }
-        k.auto_bezier = false;
-        // Continuous Bezier keys keep matching speeds on both sides.
-        if k.continuous {
-            let src = if out { k.out_ease.clone() } else { k.in_ease.clone() };
-            let other = if out { &mut k.in_ease } else { &mut k.out_ease };
-            if other.len() != src.len() {
-                *other = src.clone();
-            }
-            for (o, sv) in other.iter_mut().zip(&src) {
+    }
+    let k = &mut pr.keys[i];
+    let (list, other) = if out { (&mut k.out_ease, &mut k.in_ease) } else { (&mut k.in_ease, &mut k.out_ease) };
+    for (d, e) in list.iter_mut().enumerate() {
+        if dim.is_some_and(|x| x != d) && n > 1 {
+            continue;
+        }
+        if let Some(v) = speed {
+            e.speed = v;
+        }
+        if let Some(v) = influence {
+            e.influence = v;
+        }
+    }
+    if out {
+        k.out_interp = Interp::Bezier;
+    } else {
+        k.in_interp = Interp::Bezier;
+    }
+    k.auto_bezier = false;
+    // Continuous Bezier keys keep matching speeds on both sides.
+    if k.continuous {
+        if other.len() != list.len() {
+            other.clone_from(list);
+        } else {
+            for (o, sv) in other.iter_mut().zip(list) {
                 o.speed = sv.speed;
             }
-            k.in_interp = Interp::Bezier;
-            k.out_interp = Interp::Bezier;
         }
-        Ok(Value::Null)
-    })
+        k.in_interp = Interp::Bezier;
+        k.out_interp = Interp::Bezier;
+    }
+    // The link and mirror syncs copy keys in order, converting only their times. Share this edit at
+    // the same index so the next handle sees it in its own layer time, even under stretch.
+    // Like the link sync, skip a peer that is missing, not linkable or has no key at this index:
+    // the final sync in Session::edit copies the lead's keys to it.
+    if peers.len() > 1 {
+        let (inn, out) = (k.in_interp, k.out_interp);
+        let (in_ease, out_ease) = (k.in_ease.clone(), k.out_ease.clone());
+        let comp = proj.comp(cid);
+        let src = comp.and_then(|c| c.layer(lid)).and_then(|l| l.props.find(uid));
+        let targets: Vec<(LayerId, Uid)> = peers
+            .iter()
+            .copied()
+            .filter(|&(layer, prop)| {
+                let dst = comp.and_then(|c| c.layer(layer)).and_then(|l| l.props.find(prop));
+                (layer, prop) != (lid, uid) && src.zip(dst).is_some_and(|(a, b)| essential::linkable(a, b) && b.keys.len() > i)
+            })
+            .collect();
+        for (layer, prop) in targets {
+            let Some(key) = super::layer_mut(proj, cid, layer).ok().and_then(|l| l.props.find_mut(prop)).and_then(|p| p.keys.get_mut(i)) else {
+                continue;
+            };
+            key.in_interp = inn;
+            key.out_interp = out;
+            key.in_ease.clone_from(&in_ease);
+            key.out_ease.clone_from(&out_ease);
+            key.auto_bezier = false;
+        }
+    }
+    Ok(())
 }
 
 /// Speed units for a property (Keyframe Velocity dialog).
@@ -450,13 +699,17 @@ fn interp_name(i: Interp) -> &'static str {
 fn info(s: &mut Session, p: &Value) -> Result<Value> {
     let comp = s.active_comp().ok_or(EngineError::NoComp)?;
     let refs: Vec<KeyRef> = match p.get("keys") {
-        Some(Value::Array(a)) => a
-            .iter()
-            .filter_map(|k| {
-                let l = super::resolve_layer(comp, k.get("layer")?)?;
-                Some(KeyRef { layer: l, prop: k.get("prop")?.as_u64()?, time: Tick::from_seconds_f64(k.get("time")?.as_f64()?) })
-            })
-            .collect(),
+        Some(Value::Array(a)) => {
+            let mut refs = Vec::with_capacity(a.len());
+            for k in a {
+                let layer = k.get("layer").ok_or_else(|| bad("keys.info", format!("{k}: missing `layer`")))?;
+                let layer = super::resolve_layer(comp, layer).ok_or_else(|| bad("keys.info", format!("{k}: no layer {layer}")))?;
+                let prop = uint_of(k.get("prop"), "prop")?.ok_or_else(|| bad("keys.info", format!("{k}: missing `prop` (a uid)")))?;
+                let time = k.get("time").and_then(Value::as_f64).ok_or_else(|| bad("keys.info", format!("{k}: `time` must be a number of seconds")))?;
+                refs.push(KeyRef { layer, prop, time: Tick::from_seconds_f64(time) });
+            }
+            refs
+        }
         _ => s.state.selected_keys.clone(),
     };
     let mut out = vec![];
@@ -498,13 +751,19 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
         };
         out.push(json!({
             "layer": l.id.0, "prop": pr.uid, "name": pr.name, "path": l.props.match_path_of(pr.uid),
-            "time": k.time.seconds(), "compTime": l.comp_time(k.time).seconds(), "value": k.value.to_json(),
+            "time": k.time.seconds(), "compTime": key_comp_time(l, k.time).seconds(), "value": k.value.to_json(),
             "in": interp_name(k.in_interp), "out": interp_name(k.out_interp), "temporal": temporal,
             "autoBezier": k.auto_bezier, "continuous": k.continuous, "roving": k.roving, "spatial": spatial_kind,
             "dims": dims, "units": units(pr), "inEase": side(false), "outEase": side(true),
         }));
     }
     Ok(json!(out))
+}
+
+/// Whether the property's 2D/3D eases are speeds along a motion path or a rotation arc: spatial
+/// properties, and 3D Orientation, which `Property::value_at` routes to the shortest-arc slerp.
+pub(super) fn eases_along_arc(pr: &Property) -> bool {
+    pr.spatial || (pr.match_id == "orientation" && matches!(pr.value, KValue::Vec3(_)))
 }
 
 /// Keyframe Assistant ▸ Time-Reverse Keyframes: mirror the selected keys of each property.
@@ -527,7 +786,7 @@ fn time_reverse(s: &mut Session, _: &Value) -> Result<Value> {
             }
             let Some(pr) = layer.props.find_mut(uid) else { continue };
             let (mut picked, rest): (Vec<Keyframe>, Vec<Keyframe>) = pr.keys.drain(..).partition(|k| times.contains(&k.time));
-            effectcraft_keyframe::time_reverse(&mut picked);
+            effectcraft_keyframe::time_reverse(&mut picked, eases_along_arc(pr));
             new_sel.extend(picked.iter().map(|k| KeyRef { layer: lid, prop: uid, time: k.time }));
             pr.keys = rest;
             for k in picked {
@@ -587,7 +846,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Keyframe Ease",
             [],
             None,
-            "{layer?, path|prop, time (layer s), side: in|out, dim?, speed?, influence? %, merge?}",
+            "{layer?, path|prop, time? (layer s), side?: in|out, dim?, speed?, influence? %, updates?: [object], merge?} \
+             Supply path or prop, time and side for one handle, or a non-empty updates array of such handles. Merge applies to the whole edit.",
             has_comp,
             set_ease
         ),

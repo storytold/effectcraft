@@ -1,5 +1,5 @@
 //! Channel effects, batch 2: layer-to-layer combinations (Blend, Calculations, Compound
-//! Arithmetic) and CC Composite. Second layers come from layer parameters through the effect
+//! Arithmetic) and Source Composite. Second layers come from layer parameters through the effect
 //! host; with no layer chosen the effect uses the layer itself, as After Effects does.
 
 use effectcraft_color::{BlendMode, blend_pixel, hsl_to_rgb, luminance, rgb_to_hsl};
@@ -7,24 +7,15 @@ use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 use rayon::prelude::*;
 
+use crate::channel::spec;
 use crate::util::{layer_or_self, lerp4, premul, unpremul};
-use crate::{Buf, EffectCtx, EffectSpec, num, p, popup, slider};
-
-fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
-    EffectSpec { id, name, category: "Channel", params, render, gpu: false, float: true }
-}
-
-fn pct() -> ParamUi {
-    slider(0.0, 100.0, 0.0, 100.0, 1)
-}
+use crate::{Buf, EffectCtx, EffectSpec, num, p, pct, popup};
 
 fn layer_param(id: &'static str, name: &'static str) -> crate::ParamSpec {
     p(id, name, Value::Layer(None), ParamUi::Layer)
 }
 
 const SIZE_DIFF: [&str; 2] = ["Center", "Stretch to Fit"];
-
-// ---------------------------------------------------------------- Blend
 
 fn blend(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let mode = ctx.params.e("mode");
@@ -67,9 +58,7 @@ fn blend(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Calculations
-
-/// Blending modes offered by Calculations / CC Composite (menu order).
+/// Blending modes offered by Calculations / Source Composite (menu order).
 const CALC_MODES: [BlendMode; 22] = [
     BlendMode::Normal,
     BlendMode::Darken,
@@ -150,7 +139,7 @@ fn calculations(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- CC Composite
+// Source Composite
 
 const CC_COMPOSITE_MODES: [&str; 16] = [
     "In Front",
@@ -171,12 +160,8 @@ const CC_COMPOSITE_MODES: [&str; 16] = [
     "Stencil Alpha",
 ];
 
-/// Composites the original stack input over/under/with the result of preceding effects.
-fn cc_composite(ctx: &EffectCtx, mut b: Buf) -> Buf {
-    let op = (ctx.params.f("opacity") as f32 / 100.0).clamp(0.0, 1.0);
-    let m = ctx.params.e("compositeOriginal");
-    let rgb_only = ctx.params.b("rgbOnly");
-    let mode = match m {
+pub fn cc_composite_mode(m: u32) -> BlendMode {
+    match m {
         2 => BlendMode::Add,
         3 => BlendMode::Multiply,
         4 => BlendMode::Screen,
@@ -192,8 +177,18 @@ fn cc_composite(ctx: &EffectCtx, mut b: Buf) -> Buf {
         14 => BlendMode::Luminosity,
         15 => BlendMode::StencilAlpha,
         _ => BlendMode::Normal,
-    };
-    let original = ctx.env.host.and_then(|h| h.original()).map(|o| crate::util::fit_buffer(o, b.img.width, b.img.height, b.offset, b.scale));
+    }
+}
+
+/// Composites the original stack input over/under/with the result of preceding effects.
+fn cc_composite(ctx: &EffectCtx, mut b: Buf) -> Buf {
+    let op = (ctx.params.f("opacity") as f32 / 100.0).clamp(0.0, 1.0);
+    let m = ctx.params.e("compositeOriginal");
+    let rgb_only = ctx.params.b("rgbOnly");
+    let mode = cc_composite_mode(m);
+    // Top Layer: a chosen layer takes the place of the original as what is composited.
+    let top = ctx.layer_param("topLayer", true).map(|o| crate::util::fit_layer(ctx, &b, &o, true));
+    let original = top.or_else(|| ctx.env.host.and_then(|h| h.original()).map(|o| crate::util::fit_buffer(o, b.img.width, b.img.height, b.offset, b.scale)));
     b.img.data.par_iter_mut().enumerate().for_each(|(i, px)| {
         let result = *px;
         let orig = original.as_ref().and_then(|o| o.data.get(i)).copied().unwrap_or(result).map(|v| v * op);
@@ -208,7 +203,7 @@ fn cc_composite(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Compound Arithmetic
+// Compound Arithmetic
 
 const OPERATORS: [&str; 15] =
     ["Copy", "Add", "Subtract", "Multiply", "Difference", "And", "Or", "Xor", "Lighten", "Darken", "Minimum", "Maximum", "Screen", "Overlay", "Hard Light"];
@@ -321,8 +316,9 @@ pub fn specs() -> Vec<EffectSpec> {
         ),
         spec(
             "ec.channel.cccomposite",
-            "CC Composite",
+            "Source Composite",
             vec![
+                layer_param("topLayer", "Top Layer"),
                 p("opacity", "Opacity", num(100.0), pct()),
                 p("compositeOriginal", "Composite Original", Value::Enum(0), popup(&CC_COMPOSITE_MODES)),
                 p("rgbOnly", "RGB Only", Value::Bool(false), ParamUi::Checkbox),

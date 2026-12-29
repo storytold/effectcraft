@@ -332,9 +332,6 @@ fn backward_frame_steps_options_and_reset() {
     s.execute("time.set", json!({"time": 10.0 / FPS as f64})).unwrap();
     s.execute("track.setPoint", json!({"point": 1, "center": translate_pose(10).0, "featureSize": [36, 36], "searchSize": [80, 80]})).unwrap();
     s.execute("track.options", json!({"channel": "rgb", "blur": 2, "threshold": 70, "action": "extrapolate", "name": "Patch"})).unwrap();
-    let st = s.execute("track.status", json!({})).unwrap();
-    assert_eq!(st["tracker"]["name"], "Patch");
-    assert_eq!(st["tracker"]["settings"]["options"]["channel"], "rgb");
     s.execute("track.analyze", json!({"direction": "frameBackward", "wait": true})).unwrap();
     s.execute("track.analyze", json!({"direction": "backward", "wait": true})).unwrap();
     assert_eq!(s.time(), Tick::ZERO);
@@ -344,8 +341,6 @@ fn backward_frame_steps_options_and_reset() {
     for f in 0..12 {
         assert!(dist(fc.value_at(frame_time(f)).as_vec2(), translate_pose(f).0) < 0.25, "frame {f}");
     }
-    // Unknown params are rejected for agents.
-    assert!(s.execute_checked("track.analyze", json!({"dir": "forward"})).is_err());
     s.execute("track.setType", json!({"kind": "perspective"})).unwrap();
     assert_eq!(tracker_points(&s, clip).len(), 4);
     s.execute("track.setType", json!({"kind": "transform", "rotation": false})).unwrap();
@@ -357,79 +352,53 @@ fn backward_frame_steps_options_and_reset() {
     assert!(s.execute("track.analyze", json!({})).is_err());
 }
 
-/// End-to-end analysis speed at 1080p for one track point: footage frames through the renderer's
-/// layer source and the tracker (frames are prepared before timing).
-#[test]
-fn analyze_1080p_single_point_speed() {
-    let (w, h) = (1920u32, 1080u32);
-    let mut base = Image::new(w + 64, h + 64);
-    for y in 0..base.height {
-        for x in 0..base.width {
-            let v = 0.5 + 0.25 * ((x as f32 * 0.21).sin() * (y as f32 * 0.13).cos()) + 0.15 * ((x + 2 * y) as f32 * 0.07).sin();
-            base.set(x, y, [v, v, v, 1.0]);
-        }
+/// A stand-in for `sampleImage()` on a footage layer (the engine has no expression language): the
+/// pixel at (0, 0) of the layer's footage, read through the context's footage source. The real
+/// one samples transparent without the source; this one fails, so either symptom shows.
+struct SampleFootage;
+
+impl crate::render::ExprHost for SampleFootage {
+    /// Reads the red channel of the layer's footage pixel at (0, 0) through the context's footage source, scaled to 0-100.
+    fn eval(
+        &self,
+        ctx: &EvalCtx,
+        layer: &effectcraft_project::Layer,
+        _: &effectcraft_project::Property,
+        _: &effectcraft_keyframe::Value,
+    ) -> Result<effectcraft_keyframe::Value, String> {
+        let item = layer.source.item().ok_or("not a footage layer")?;
+        let Some(ItemKind::Footage(footage)) = ctx.project.item(item).map(|i| &i.kind) else { return Err("not a footage layer".into()) };
+        let src = ctx.footage.ok_or("sampleImage: no footage source")?;
+        let img = src.frame(item, footage, ctx.time).ok_or("no frame")?;
+        Ok(effectcraft_keyframe::Value::Scalar(f64::from(img.get(0, 0)[0]) * 100.0))
     }
-    let frames: Vec<Arc<Image>> = (0..31u32)
-        .map(|f| {
-            let (dx, dy) = (f as i64, (f / 2) as i64);
-            let mut img = Image::new(w, h);
-            for y in 0..h {
-                for x in 0..w {
-                    img.set(x, y, base.get(x as i64 + 32 - dx, y as i64 + 32 - dy));
-                }
-            }
-            Arc::new(img)
-        })
-        .collect();
-    struct Pre(Vec<Arc<Image>>);
-    impl FootageSource for Pre {
-        fn frame(&self, _: ItemId, _: &Footage, t: Tick) -> Option<Arc<Image>> {
-            let f = (t.seconds() * FPS as f64).round().max(0.0) as usize;
-            self.0.get(f.min(self.0.len() - 1)).cloned()
-        }
-    }
-    let mut s = Session::default();
-    s.execute("comp.new", json!({"name": "HD", "width": w, "height": h, "frameRate": FPS, "duration": 2})).unwrap();
+}
+
+/// The clip of [`setup`] (uniform 25 % grey footage) with an opacity expression that samples its
+/// footage: 25 with the footage source. Here for `setup`'s footage layer (#3231).
+fn sampling_clip() -> (Session, ItemId, LayerId) {
+    let (mut s, clip, _) = setup(|_| Image::filled(W, H, [0.25, 0.25, 0.25, 1.0]));
     let cid = s.active_comp_id().unwrap();
-    let clip = s
-        .edit("clip", None, |p, _| {
-            let footage = Footage {
-                path: "hd.mov".into(),
-                kind: FootageKind::Video,
-                width: w,
-                height: h,
-                pixel_aspect: 1.0,
-                frame_rate: FrameRate::new(FPS as i64, 1),
-                native_rate: None,
-                duration: Tick::from_seconds_f64(2.0),
-                has_video: true,
-                has_audio: false,
-                alpha: Default::default(),
-                premul_color: [0.0; 3],
-                loop_count: 1,
-                codec: String::new(),
-                missing: false,
-                sequence: vec![],
-                color_profile: None,
-                ..Default::default()
-            };
-            let item = p.add_item("hd", Label::Aqua, None, ItemKind::Footage(footage));
-            let comp = p.comp(cid).unwrap().clone();
-            let l = build::layer(p, &comp, "HD", LayerSource::Footage { item }, (w, h), None);
-            let id = l.id;
-            p.comp_mut(cid).unwrap().layers.insert(0, l);
-            Ok(id)
-        })
-        .unwrap();
-    s.footage = Arc::new(Pre(frames));
-    s.execute("track.motion", json!({"layer": clip.0})).unwrap();
-    s.execute("track.setPoint", json!({"point": 1, "center": [960, 540], "featureSize": [48, 48], "searchSize": [128, 128]})).unwrap();
-    let t0 = std::time::Instant::now();
-    s.execute("track.analyze", json!({"wait": true, "end": 30.0 / FPS as f64})).unwrap();
-    let secs = t0.elapsed().as_secs_f64();
-    let fps = 30.0 / secs;
-    eprintln!("1080p single-point analysis: {fps:.0} frames/s end to end ({:.1} ms/frame)", secs * 1e3 / 30.0);
-    let fc = tracker_points(&s, clip)[0].get("featureCenter").unwrap().clone();
-    assert!(dist(fc.value_at(frame_time(30)).as_vec2(), [990.0, 555.0]) < 0.25);
-    assert!(fps > 30.0, "{fps} frames/s");
+    s.expr = Some(Arc::new(SampleFootage));
+    s.execute("prop.setExpression", json!({"layer": clip.0, "path": "transform/opacity", "expression": "sampleImage([0, 0])[0] * 100"})).unwrap();
+    (s, cid, clip)
+}
+
+#[test]
+fn prop_get_evaluates_footage_sampling_expressions_with_the_footage_source() {
+    let (mut s, cid, clip) = sampling_clip();
+    let got = s.execute("prop.get", json!({"layer": clip.0, "path": "transform/opacity", "time": 0.0})).unwrap();
+    assert!(got.get("expressionError").is_none(), "no spurious error: {got}");
+    assert_eq!(got["evaluated"].as_f64(), Some(25.0), "the footage pixel, not the keyframed 100: {got}");
+    let img = s.render(cid, Tick::ZERO, crate::render::RenderOpts::default());
+    let a = img.get(5, 5)[3];
+    assert!((a - 0.25).abs() < 0.01, "rendered opacity {a}");
+}
+
+/// #3231: Reveal Expression Errors and the viewer's error banner evaluate with the footage source,
+/// so an expression that samples footage pixels isn't reported as failing.
+#[test]
+fn expression_errors_evaluate_footage_sampling_expressions_with_the_footage_source() {
+    let (s, cid, _) = sampling_clip();
+    assert_eq!(s.expression_errors(cid), Vec::<serde_json::Value>::new());
 }

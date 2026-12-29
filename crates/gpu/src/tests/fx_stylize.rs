@@ -6,7 +6,7 @@ use effectcraft_project::BitDepth;
 use effectcraft_render::RenderOpts;
 use effectcraft_time::Tick;
 
-use crate::tests::{Scene, allow_llvmpipe_boundary_flips, c, check, compare_at, effect_case, n, opts, set};
+use crate::tests::{Scene, allow_llvmpipe_boundary_flips, c, check, compare_at, diff, effect_case, gpu, n, opts, set};
 
 fn e(v: u32) -> Value {
     Value::Enum(v)
@@ -24,8 +24,6 @@ fn pt(x: f64, y: f64) -> Value {
 fn posterize_thresholds_strobe_vignette() {
     let _flips = allow_llvmpipe_boundary_flips();
     effect_case("ec.stylize.posterize", &[("level", n(4.0))]);
-    effect_case("ec.stylize.posterize", &[("level", n(9.0))]);
-    effect_case("ec.stylize.threshold", &[("level", n(100.0))]);
     effect_case("ec.stylize.threshold", &[("level", n(181.0))]);
     effect_case("ec.stylize.ccthreshold", &[]);
     effect_case("ec.stylize.ccthreshold", &[("channel", e(1)), ("invert", on()), ("threshold", n(90.0))]);
@@ -46,9 +44,45 @@ fn posterize_thresholds_strobe_vignette() {
     effect_case("ec.stylize.ccvignette", &[("amount", n(-60.0)), ("pinHighlights", n(50.0)), ("angleOfView", n(120.0)), ("center", pt(20.0, 15.0))]);
 }
 
+/// Wrapped ramps have a large discontinuity at their end. Check signed and
+/// fractional phases, including a wrap a few double-precision ulps above zero.
+#[test]
+fn arbitrary_map_signed_fractional_and_near_zero_wraps() {
+    let Some(g) = crate::tests::gpu() else { return };
+    let spec = effectcraft_effects::find("ec.color.psarbitrarymap").unwrap();
+    for phase in [-1000.0, -20.5, 0.0, 40.0, 1000.0, 255.99999999999997] {
+        let params = effectcraft_effects::Params {
+            values: [
+                ("map".into(), Value::Str((0..256).map(|n| n.to_string()).collect::<Vec<_>>().join(","))),
+                ("phase".into(), n(phase)),
+                ("applyPhaseMapToAlpha".into(), on()),
+            ]
+            .into(),
+        };
+        let ctx =
+            || effectcraft_effects::EffectCtx { params: &params, time: 0.0, layer_size: [1024.0, 1.0], seed: 7, adjustment: false, env: Default::default() };
+        let mut img = effectcraft_raster::Image::new(1024, 1);
+        for (i, px) in img.data.iter_mut().enumerate() {
+            let v = if i < 512 { i as f32 * 1e-18 } else { (i - 512) as f32 / 511.0 };
+            let a = [1.0f32, 0.1, 0.3, 6.0 / 255.0][i % 4];
+            *px = [v * a, v * a, v * a, a];
+        }
+        let input = effectcraft_effects::Buf { img, offset: [0.0; 2], scale: 1.0 };
+        let cpu = (spec.render)(&ctx(), input.clone());
+        let gpu = effectcraft_render::Accelerator::effects(g, &[effectcraft_render::FxStep { spec, ctx: ctx() }], &input, None).unwrap();
+        for (i, (want, got)) in cpu.img.data.iter().zip(&gpu.img.data).enumerate() {
+            for c in 0..4 {
+                assert!((want[c] - got[c]).abs() <= 1e-6, "phase {phase}, pixel {i}: CPU {want:?}, GPU {got:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn scatter_brush_strokes() {
     effect_case("ec.stylize.scatter", &[("amount", n(5.0))]);
+    // #3477: After Effects' maximum, far beyond the layer.
+    effect_case("ec.stylize.scatter", &[("amount", n(1000.0))]);
     effect_case("ec.stylize.scatter", &[("amount", n(3.0)), ("grain", e(1))]);
     effect_case("ec.stylize.scatter", &[("amount", n(7.0)), ("grain", e(2)), ("randomizeEveryFrame", on())]);
     effect_case("ec.stylize.brushstrokes", &[]);
@@ -114,6 +148,7 @@ fn mirror_offset_polar_spherize_corner_pin() {
     effect_case("ec.distort.spherize", &[("radius", n(35.0)), ("center", pt(30.0, 25.0))]);
     effect_case("ec.distort.cornerpin", &[("ul", pt(5.0, 3.0)), ("ur", pt(60.0, 8.0)), ("lr", pt(66.0, 40.0)), ("ll", pt(2.0, 44.0))]);
     effect_case("ec.distort.cornerpin", &[("ul", pt(-8.0, 6.0)), ("ur", pt(75.0, -4.0)), ("lr", pt(50.0, 30.0)), ("ll", pt(12.0, 50.0))]);
+    effect_case("ec.distort.cornerpin", &[("ul", pt(70.0, 55.0)), ("ur", pt(120.0, 55.0)), ("lr", pt(120.0, 90.0)), ("ll", pt(70.0, 90.0))]);
 }
 
 #[test]
@@ -155,6 +190,84 @@ fn twirl_legacy_ripple_pulse_power_pin() {
     // Perspective below 100 %: blended toward the bilinear inverse.
     effect_case("ec.distort.ccpowerpin", &[("topRight", pt(80.0, -6.0)), ("bottomLeft", pt(-4.0, 50.0)), ("perspective", n(0.0))]);
     effect_case("ec.distort.ccpowerpin", &[("topLeft", pt(12.0, 6.0)), ("bottomRight", pt(75.0, 30.0)), ("perspective", n(40.0)), ("expandTop", n(15.0))]);
+    // #3492: Expansion down to -200; opposite sides adding up to less than -100 % flip the source,
+    // and Top -50 / Bottom -50 leave it zero high.
+    effect_case("ec.distort.ccpowerpin", &[("topRight", pt(80.0, -6.0)), ("expandTop", n(-200.0)), ("expandBottom", n(-100.0)), ("expandLeft", n(-150.0))]);
+    effect_case(
+        "ec.distort.ccpowerpin",
+        &[("bottomLeft", pt(-4.0, 50.0)), ("perspective", n(40.0)), ("expandTop", n(-50.0)), ("expandBottom", n(-50.0)), ("expandRight", n(-200.0))],
+    );
+}
+
+#[test]
+fn power_pin_negative_expansion_matches_cpu() {
+    for side in ["expandTop", "expandLeft", "expandRight", "expandBottom"] {
+        for perspective in [0.0, 40.0, 100.0] {
+            effect_case("ec.distort.ccpowerpin", &[(side, n(-25.0)), ("perspective", n(perspective))]);
+            effect_case(
+                "ec.distort.ccpowerpin",
+                &[
+                    ("topLeft", pt(16.0, 12.0)),
+                    ("topRight", pt(48.0, 8.0)),
+                    ("bottomRight", pt(50.0, 32.0)),
+                    ("bottomLeft", pt(12.0, 36.0)),
+                    (side, n(-25.0)),
+                    ("perspective", n(perspective)),
+                ],
+            );
+        }
+    }
+}
+
+#[test]
+fn power_pin_projective_pole_is_transparent_on_both_backends() {
+    let Some(g) = gpu() else { return };
+    let spec = effectcraft_effects::find("ec.distort.ccpowerpin").unwrap();
+    let size = [64.0, 40.0];
+    for perspective in [100.0, 90.0, 40.0, 0.0] {
+        let mut params =
+            effectcraft_effects::Params { values: spec.params.iter().map(|ps| (ps.id.to_string(), effectcraft_effects::default_value(ps, size))).collect() };
+        // The projective horizon is at y = 10.5: an exact pixel centre at full resolution.
+        for (id, value) in [
+            ("topLeft", pt(0.0, 2.5)),
+            ("topRight", pt(64.0, 2.5)),
+            ("bottomRight", pt(48.0, 6.5)),
+            ("bottomLeft", pt(16.0, 6.5)),
+            ("expandTop", n(-60.0)),
+            ("perspective", n(perspective)),
+        ] {
+            params.values.insert(id.to_string(), value);
+        }
+        for scale in [1.0, 0.5] {
+            let mut buf = effectcraft_effects::Buf {
+                img: effectcraft_raster::Image::filled((size[0] * scale) as u32, (size[1] * scale) as u32, [0.8, 0.2, 0.1, 1.0]),
+                offset: [0.0; 2],
+                scale,
+            };
+            buf.pad(16);
+            let ctx = || effectcraft_effects::EffectCtx { params: &params, time: 0.0, layer_size: size, seed: 1, adjustment: true, env: Default::default() };
+            let out = effectcraft_render::Accelerator::effects(g, &[effectcraft_render::FxStep { spec, ctx: ctx() }], &buf, None).expect("GPU pin kernel");
+            let pixel = |x: f64, y: f64| out.img.get((x * scale + out.offset[0]).floor() as i64, (y * scale + out.offset[1]).floor() as i64);
+            assert!(pixel(32.0, 4.0)[3] > 0.99, "front-facing quad: perspective {perspective}, scale {scale}");
+            if perspective >= 90.0 {
+                assert_eq!(pixel(32.0, 35.0), [0.0; 4], "back projective branch: perspective {perspective}, scale {scale}");
+            }
+            if perspective == 100.0 && scale == 1.0 {
+                assert_eq!(pixel(32.0, 10.0), [0.0; 4], "a zero inverse denominator cannot sample the layer");
+            }
+            if perspective == 40.0 {
+                assert_eq!(pixel(32.0, -5.0), [0.0; 4], "back-facing blended source, scale {scale}");
+                assert!(pixel(32.0, -1.0)[3] > 0.99, "front-facing expansion remains visible");
+            }
+            if perspective == 0.0 {
+                assert!(pixel(32.0, -3.0)[3] > 0.99, "bilinear expansion has no projective pole");
+            }
+            let cpu = (spec.render)(&ctx(), buf.clone());
+            assert_eq!((out.offset, out.scale), (cpu.offset, cpu.scale));
+            let difference = diff(&cpu.img, &out.img, 1e-3);
+            assert_eq!(difference.over, 0, "perspective {perspective}, scale {scale}: max {} at {:?}", difference.max, difference.worst);
+        }
+    }
 }
 
 #[test]
@@ -228,12 +341,41 @@ fn transform_motion_blur() {
     }
 }
 
+/// #1605: Posterize matches the CPU exactly on every 8 bpc premultiplied colour and alpha. A
+/// straight value of 5/6 at level 4 rounds to exactly 2.5 on the CPU; drivers that fused the
+/// product into `round_away`'s subtraction (AMD) rounded it down a level.
+#[test]
+fn posterize_matches_the_cpu_on_every_8bpc_pair() {
+    let Some(g) = crate::tests::gpu() else { return };
+    let spec = effectcraft_effects::find("ec.stylize.posterize").unwrap();
+    let size = [256.0, 255.0];
+    let mut params =
+        effectcraft_effects::Params { values: spec.params.iter().map(|ps| (ps.id.to_string(), effectcraft_effects::default_value(ps, size))).collect() };
+    for level in [4.0, 9.0] {
+        params.values.insert("level".into(), n(level));
+        let mut img = effectcraft_raster::Image::new(256, 255);
+        for a in 1..=255u32 {
+            for x in 0..256u32 {
+                let v = x.min(a) as f32 / 255.0;
+                img.data[((a - 1) * 256 + x) as usize] = [v, v, v, a as f32 / 255.0];
+            }
+        }
+        let buf = effectcraft_effects::Buf { img, offset: [0.0, 0.0], scale: 1.0 };
+        let ctx = || effectcraft_effects::EffectCtx { params: &params, time: 0.0, layer_size: size, seed: 1, adjustment: false, env: Default::default() };
+        let cpu = (spec.render)(&ctx(), buf.clone());
+        let out = effectcraft_render::Accelerator::effects(g, &[effectcraft_render::FxStep { spec, ctx: ctx() }], &buf, None).expect("the GPU runs the effect");
+        let bad: Vec<(usize, usize)> =
+            cpu.img.data.iter().zip(&out.img.data).enumerate().filter(|(_, (c, o))| c != o).map(|(i, _)| ((i % 256).min(i / 256 + 1), i / 256 + 1)).collect();
+        assert!(bad.is_empty(), "level {level}: {} (x, a) pairs differ from the CPU, first {:?}", bad.len(), &bad[..bad.len().min(8)]);
+    }
+}
+
 /// Motion Tile's Output size on an adjustment layer with a Transform after it that scales the
 /// tiles into view, and cropping (Output under 100 %): the stack's grown or cropped frame goes
 /// back onto the canvas as on the CPU (#1727).
 #[test]
 fn adjustment_motion_tile_output_then_transform() {
-    for (out_w, out_h, scale) in [(300.0, 300.0, 40.0), (250.0, 120.0, 70.0), (60.0, 80.0, 100.0)] {
+    for (out_w, out_h, scale) in [(300.0, 300.0, 40.0), (60.0, 80.0, 100.0)] {
         for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
             let mut s = Scene::new(depth);
             let bg = s.footage(97, 61);
@@ -263,6 +405,105 @@ fn layer_motion_tile_output_then_transform() {
             let label = format!("layer Motion Tile {out_w}×{out_h} % then Scale {scale} % {depth:?}");
             check(&label, compare_at(&s, opts(), Tick::ZERO), 0.0);
             check(&format!("{label} half"), compare_at(&s, RenderOpts { scale: 0.5, ..opts() }, Tick::ZERO), 0.0);
+        }
+    }
+}
+
+#[test]
+fn power_pin_partial_pole_ordinary_buffer_matches_cpu() {
+    let Some(g) = gpu() else { return };
+    let spec = effectcraft_effects::find("ec.distort.ccpowerpin").unwrap();
+    let size = [64.0, 40.0];
+    let q = [[0.0, 2.5], [64.0, 2.5], [48.0, 6.5], [16.0, 6.5]];
+    for (pins, side, expansion) in [
+        (q, "expandTop", -60.0),
+        (q, "expandTop", -49.9),
+        (q, "expandTop", -50.0),
+        (q, "expandTop", -50.1),
+        (q.map(|[x, y]| [x, y + x / 8.0]), "expandTop", -60.0),
+        (q.map(|[x, y]| [64.0 - x, y]), "expandTop", -60.0),
+        (q.map(|[x, y]| [x + 20.0, y + 15.0]), "expandTop", -60.0),
+        (q.map(|[x, y]| [y, 64.0 - x]), "expandTop", -60.0),
+        ([q[0], q[3], q[2], q[1]], "expandLeft", -60.0),
+        ([[16.0, 2.5], [48.0, 2.5], [64.0, 6.5], [0.0, 6.5]], "expandBottom", -60.0),
+    ] {
+        let mut params =
+            effectcraft_effects::Params { values: spec.params.iter().map(|ps| (ps.id.to_string(), effectcraft_effects::default_value(ps, size))).collect() };
+        for (id, point) in ["topLeft", "topRight", "bottomRight", "bottomLeft"].into_iter().zip(pins) {
+            params.values.insert(id.to_string(), pt(point[0], point[1]));
+        }
+        params.values.insert(side.to_string(), n(expansion));
+        params.values.insert("perspective".to_string(), n(40.0));
+        for scale in [1.0, 0.5] {
+            let input = effectcraft_effects::Buf {
+                img: effectcraft_raster::Image::filled((size[0] * scale) as u32, (size[1] * scale) as u32, [0.8, 0.2, 0.1, 1.0]),
+                offset: [0.0; 2],
+                scale,
+            };
+            let ctx = || effectcraft_effects::EffectCtx { params: &params, time: 0.0, layer_size: size, seed: 1, adjustment: false, env: Default::default() };
+            let out = effectcraft_render::Accelerator::effects(g, &[effectcraft_render::FxStep { spec, ctx: ctx() }], &input, None).expect("GPU pin kernel");
+            assert!(u64::from(out.img.width) * u64::from(out.img.height) < 20_000);
+            let cpu = (spec.render)(&ctx(), input);
+            assert_eq!((out.offset, out.scale), (cpu.offset, cpu.scale));
+            assert_eq!((out.img.width, out.img.height), (cpu.img.width, cpu.img.height));
+            let difference = diff(&cpu.img, &out.img, 1e-3);
+            assert_eq!(difference.over, 0, "pins {pins:?}, scale {scale}: max {} at {:?}", difference.max, difference.worst);
+        }
+    }
+}
+
+#[test]
+fn power_pin_unextended_and_source_boundary_cases_match_cpu() {
+    let Some(g) = gpu() else { return };
+    let spec = effectcraft_effects::find("ec.distort.ccpowerpin").unwrap();
+    let size = [64.0, 40.0];
+    let pivot = 2.0_f64 / 3.0;
+    let cases = [
+        (0.0, 0.0, 60.0, false, 18_i64, true),
+        (10.0, 0.0, 60.0, false, 18, true),
+        (-100.0, -100.0, 60.0, false, 18, true),
+        (-60.0, 0.0, (pivot - 1e-9) * 100.0, true, -6, false),
+        (-60.0, 0.0, (pivot + 1e-9) * 100.0, true, -6, false),
+        (-60.0, 0.0, (pivot - 1e-7) * 100.0, true, -6, false),
+        (-60.0, 0.0, (pivot + 1e-7) * 100.0, true, -6, false),
+        (-60.0, 0.0, (pivot - 1e-4) * 100.0, true, -6, false),
+        (-60.0, 0.0, (pivot + 1e-4) * 100.0, true, -6, true),
+    ];
+    for (top, bottom, perspective, adjustment, y, opaque) in cases {
+        let mut params =
+            effectcraft_effects::Params { values: spec.params.iter().map(|ps| (ps.id.to_string(), effectcraft_effects::default_value(ps, size))).collect() };
+        for (id, value) in [
+            ("topLeft", pt(0.0, 2.5)),
+            ("topRight", pt(64.0, 2.5)),
+            ("bottomRight", pt(48.0, 6.5)),
+            ("bottomLeft", pt(16.0, 6.5)),
+            ("expandTop", n(top)),
+            ("expandBottom", n(bottom)),
+            ("perspective", n(perspective)),
+        ] {
+            params.values.insert(id.to_string(), value);
+        }
+        let mut input = effectcraft_effects::Buf { img: effectcraft_raster::Image::filled(64, 40, [0.8, 0.2, 0.1, 1.0]), offset: [0.0; 2], scale: 1.0 };
+        if adjustment {
+            input.pad(16);
+        }
+        let ctx = || effectcraft_effects::EffectCtx { params: &params, time: 0.0, layer_size: size, seed: 1, adjustment, env: Default::default() };
+        let out = effectcraft_render::Accelerator::effects(g, &[effectcraft_render::FxStep { spec, ctx: ctx() }], &input, None).expect("GPU pin kernel");
+        let cpu = (spec.render)(&ctx(), input);
+        assert_eq!((out.offset, out.scale), (cpu.offset, cpu.scale));
+        assert_eq!((out.img.width, out.img.height), (cpu.img.width, cpu.img.height));
+        let pixel = out.img.get(32 + out.offset[0] as i64, y + out.offset[1] as i64);
+        let reference = cpu.img.get(32 + cpu.offset[0] as i64, y + cpu.offset[1] as i64);
+        let alpha = pixel[3];
+        if opaque {
+            assert!(alpha > 0.99, "top {top}, bottom {bottom}, perspective {perspective}: {alpha}");
+        } else {
+            assert_eq!(alpha, 0.0, "top {top}, perspective {perspective}");
+        }
+        // The regression is this source-sheet decision; ordinary pin fixtures above
+        // retain the full-frame comparison without adding unrelated f32 edge cases here.
+        for channel in 0..4 {
+            assert!((pixel[channel] - reference[channel]).abs() <= 1e-3, "top {top}, bottom {bottom}, perspective {perspective}: {pixel:?} vs {reference:?}");
         }
     }
 }

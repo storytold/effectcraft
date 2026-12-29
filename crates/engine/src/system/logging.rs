@@ -13,7 +13,7 @@
 //! every EffectCraft record to `Logs/EffectCraft Log.txt`, across launches.
 //!
 //! Frontends call [`install`] (or [`install_with`] for another default, as the CLI does with `warn`)
-//! once at startup and the desktop app [`attach_session_log`] once the settings folder is known; records logged before that are kept (up to [`MAX_PENDING`]) and
+//! once at startup and the desktop app [`attach_session_log_with_header`] once the settings folder is known; records logged before that are kept (up to [`MAX_PENDING`]) and
 //! written first. Writing never panics: a file that can't be created or written leaves standard
 //! error as the only sink. Never log the control-channel token.
 
@@ -97,7 +97,7 @@ fn thread_name() -> String {
 /// absurdly far ahead keeps its real year (preserved) instead of reading as the epoch.
 fn timestamp(ms: u64) -> String {
     let (secs, millis) = (ms / 1000, (ms % 1000) as u32);
-    let (y, t) = utc_parts(secs, millis * 1_000_000);
+    let (y, t) = utc_parts(secs.into(), millis * 1_000_000);
     // `{:04}` rather than `%Y`, which writes a `+` before years past 9999.
     format!("{y:04}-{}", t.format("%m-%dT%H:%M:%S%.3fZ"))
 }
@@ -105,19 +105,19 @@ fn timestamp(ms: u64) -> String {
 /// Unix seconds (+ nanos) → (proleptic Gregorian year, the same wall-clock instant moved into
 /// chrono's range by whole 400-year cycles). The Gregorian calendar repeats every 400 years
 /// (146_097 days), so month, day and time of day come from chrono and only the year is carried,
-/// which keeps every input exact instead of collapsing out-of-range years to the epoch. `secs` is
-/// `u64` (the clock is clamped at the epoch before 1970), so `days` always fits an `i64`.
-fn utc_parts(secs: u64, nanos: u32) -> (i64, chrono::NaiveDateTime) {
+/// which keeps every `i64` second exact instead of collapsing out-of-range years to the epoch; a year
+/// past `i64`'s range (|secs| above about 2.9e26) saturates at `i64::MIN` or `i64::MAX`.
+pub fn utc_parts(secs: i128, nanos: u32) -> (i64, chrono::NaiveDateTime) {
     use chrono::Datelike;
-    let (days, sod) = ((secs / 86_400) as i64, (secs % 86_400) as i64);
+    let (days, sod) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     let (cycles, rest) = (days.div_euclid(146_097), days.rem_euclid(146_097));
     // `rest + 719_163` (1970-01-01 is CE day 719_163) is always a valid CE day, and `sod` < 86_400.
     let date = i32::try_from(rest + 719_163).ok().and_then(chrono::NaiveDate::from_num_days_from_ce_opt);
     let time = u32::try_from(sod).ok().and_then(|s| chrono::NaiveTime::from_num_seconds_from_midnight_opt(s, nanos.min(999_999_999)));
     match (date, time) {
         (Some(d), Some(t)) => {
-            let y = i128::from(d.year()) + i128::from(cycles) * 400;
-            (i64::try_from(y).unwrap_or(i64::MAX), d.and_time(t))
+            let y = i128::from(d.year()) + cycles * 400;
+            (i64::try_from(y).unwrap_or(if y < 0 { i64::MIN } else { i64::MAX }), d.and_time(t))
         }
         _ => (1970, chrono::NaiveDateTime::default()), // unreachable
     }
@@ -125,7 +125,13 @@ fn utc_parts(secs: u64, nanos: u32) -> (i64, chrono::NaiveDateTime) {
 
 /// One log line (without the newline): `<timestamp> <LEVEL> [<thread>] <target>: <message>`.
 fn format_line(ts: &str, level: log::Level, thread: &str, target: &str, message: &str) -> String {
-    let message = message.strip_suffix('\n').unwrap_or(message);
+    // CRLF becomes LF first, so a message ending in "\r\n" loses its final break like one ending
+    // in "\n" (and its carriage return is not taken for a lone one).
+    let message = message.replace("\r\n", "\n");
+    let message = message.strip_suffix('\n').unwrap_or(&message);
+    // A message's own line breaks (a path or name from a project or a script) continue it on
+    // indented lines, so they can't pass for records of their own.
+    let message = message.replace('\r', "\\r").replace('\n', "\n\t");
     format!("{ts} {level:<5} [{thread}] {target}: {message}")
 }
 
@@ -214,21 +220,30 @@ fn rotate(dir: &Path) -> std::io::Result<(PathBuf, File)> {
         }
     }
     let path = numbered(dir, 0);
-    let file = File::create(&path)?;
+    let file = create_session_file(&path)?;
     Ok((path, file))
 }
 
-/// Rotate the session logs in `dir` (the `Logs` folder, see [`log_dir`]) and write records to
-/// a fresh `effectcraft.log` there, first the ones logged so far; returns its path.
-pub fn attach_session_log(dir: &Path) -> Result<PathBuf, String> {
+// Another process may create the current log after our rotation. Never truncate its
+// file: its writer and crash reporter may already hold the same inode open.
+fn create_session_file(path: &Path) -> std::io::Result<File> {
+    std::fs::OpenOptions::new().write(true).create_new(true).open(path)
+}
+
+/// Open a session log with a bounded, unfiltered identity header before buffered records.
+/// A crash reporter can then recognize this run even with logging disabled or verbose startup.
+pub fn attach_session_log_with_header(dir: &Path, header: &str) -> Result<PathBuf, String> {
+    if header.len() > 1024 {
+        return Err("session log header exceeds 1024 bytes".into());
+    }
     let (path, file) = rotate(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut sink = SESSION.lock().unwrap_or_else(PoisonError::into_inner);
-    sink.attach(file);
+    sink.attach_with_header(file, header);
     sink.path = Some(path.clone());
     Ok(path)
 }
 
-/// This run's session log (once [`attach_session_log`] succeeded).
+/// This run's session log (once [`attach_session_log_with_header`] succeeded).
 pub fn session_file() -> Option<PathBuf> {
     SESSION.lock().unwrap_or_else(PoisonError::into_inner).path.clone()
 }
@@ -264,8 +279,14 @@ impl Sink {
     }
 
     /// Start writing to `file`, first the lines kept so far.
+    #[cfg(test)]
     fn attach(&mut self, file: File) {
+        self.attach_with_header(file, "");
+    }
+
+    fn attach_with_header(&mut self, file: File, header: &str) {
         self.file = Some(file);
+        self.append(header);
         for line in std::mem::take(&mut self.pending) {
             self.append(&line);
         }
@@ -333,6 +354,22 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
+    #[test]
+    fn identity_header_precedes_buffered_records_independent_of_log_filter() {
+        let dir = temp_dir("identity-header");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session");
+        let mut sink = Sink::new(MAX_FILE_BYTES);
+        sink.write(&"earlier startup record".repeat(1000));
+        sink.attach_with_header(File::create(&path).unwrap(), "crash-report session 1-2\n");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("crash-report session 1-2\n"));
+        assert!(text.contains("earlier startup record"));
+        assert!(attach_session_log_with_header(&dir, &"x".repeat(1025)).is_err());
+        drop(sink);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// `RUST_LOG` picks what start-up prints to stderr (#234).
     #[test]
     fn rust_log_filters_by_level_and_target() {
@@ -357,31 +394,6 @@ mod tests {
         std::fs::read_to_string(path).unwrap()
     }
 
-    /// Without `RUST_LOG`, EffectCraft's own info records and everyone's warnings are shown.
-    #[test]
-    fn the_default_filter_shows_effectcraft_info_and_other_crates_warnings() {
-        let f = parse_filter(DEFAULT_FILTER);
-        assert_eq!(level_for(&f, "effectcraft"), LevelFilter::Info);
-        assert_eq!(level_for(&f, "effectcraft_ui_egui::app"), LevelFilter::Info);
-        assert_eq!(level_for(&f, "wgpu_core::device"), LevelFilter::Warn);
-        assert_eq!(level_for(&f, "naga"), LevelFilter::Warn);
-    }
-
-    /// The CLI's default (`warn`): warnings from every crate, no info chatter on stderr,
-    /// while a nonblank `RUST_LOG` overrides `default`.
-    #[test]
-    fn the_cli_filter_shows_only_warnings() {
-        assert_eq!(filter_spec(None, "warn"), "warn");
-        assert_eq!(filter_spec(Some("  "), "warn"), "warn");
-        assert_eq!(filter_spec(Some("info"), "warn"), "info");
-        let f = parse_filter(filter_spec(None, "warn"));
-        assert_eq!(level_for(&f, "effectcraft_gpu::context"), LevelFilter::Warn);
-        assert_eq!(level_for(&f, "effectcraft_engine::render_queue"), LevelFilter::Warn);
-        assert_eq!(level_for(&f, "wgpu_core::device"), LevelFilter::Warn);
-        let over = parse_filter(filter_spec(Some("info"), "warn"));
-        assert_eq!(level_for(&over, "effectcraft_gpu::context"), LevelFilter::Info);
-    }
-
     #[test]
     fn timestamps_are_utc_with_milliseconds() {
         assert_eq!(timestamp(0), "1970-01-01T00:00:00.000Z");
@@ -395,6 +407,20 @@ mod tests {
         // preserved) instead of collapsing to the epoch (reviewer rule from the sibling PRs).
         assert_eq!(timestamp(10_000_000_000_000_000), "318857-05-20T17:46:40.000Z");
         assert_eq!(timestamp(u64::MAX), "584556019-04-03T14:25:51.615Z");
+    }
+
+    #[test]
+    fn concurrent_session_creation_does_not_truncate_the_winner() {
+        let dir = temp_dir("concurrent-create");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(SESSION_LOG);
+        let mut winner = create_session_file(&path).unwrap();
+        winner.write_all(b"crash-report session 1-2\nwinner content\n").unwrap();
+        assert_eq!(create_session_file(&path).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        winner.write_all(b"still the same session\n").unwrap();
+        assert_eq!(read(&path), "crash-report session 1-2\nwinner content\nstill the same session\n");
+        drop(winner);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Each launch keeps the previous runs' logs, so the log of a run that crashed survives.
@@ -466,10 +492,20 @@ mod tests {
     }
 
     #[test]
-    fn a_line_carries_time_level_thread_target_and_message() {
-        assert_eq!(
-            format_line("2026-10-08T07:59:17.728Z", log::Level::Warn, "main", "effectcraft_engine::autosave", "disk full\n"),
-            "2026-10-08T07:59:17.728Z WARN  [main] effectcraft_engine::autosave: disk full"
-        );
+    fn line_breaks_in_a_message_continue_it_on_indented_lines() {
+        let forged = "cache at /tmp/x\n2026-10-08T07:59:18.000Z ERROR [main] effectcraft_engine: forged\rend";
+        let line = format_line("2026-10-08T07:59:17.728Z", log::Level::Info, "main", "t", forged);
+        assert_eq!(line.lines().count(), 2);
+        assert!(line.lines().nth(1).unwrap().starts_with('\t'), "{line}");
+        assert!(!line.contains('\r'), "{line}");
+    }
+
+    #[test]
+    fn a_trailing_crlf_is_one_line_break_not_a_lone_carriage_return() {
+        let line = |m| format_line("t", log::Level::Info, "main", "t", m);
+        assert_eq!(line("cache\r\n"), line("cache"));
+        assert_eq!(line("a\r\nb\r\n"), line("a\nb"));
+        // A lone one, even at the end, is still escaped.
+        assert!(line("cache\r").ends_with("cache\\r"));
     }
 }

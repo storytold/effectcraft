@@ -61,21 +61,86 @@ pub struct HotSpec<'a> {
     pub suffix: &'a str,
 }
 
+const HOT_NUMBER_PAD: f32 = 4.0;
+const HOT_EDITOR_X_INSET: f32 = 2.0;
+const HOT_EDITOR_MIN_W: f32 = 54.0;
+const HOT_EDITOR_EXTRA_W: f32 = 24.0;
+
+/// The horizontal space of a hot number in the current pass, including its wider typing field
+/// while it is typed into. `typing` forces that (`Some(true)`) or the field at rest (`Some(false)`).
+pub(crate) fn hot_number_width(ui: &Ui, id: egui::Id, value: f64, decimals: usize, suffix: &str, color: Color32, typing: Option<bool>) -> f32 {
+    let width = hot_number_text(ui, value, decimals, suffix, color).size().x;
+    let pass = ui.ctx().cumulative_pass_nr();
+    let editing = typing.unwrap_or_else(|| {
+        ui.data_mut(|data| {
+            if data.get_temp::<String>(id.with("editing")).is_some() {
+                return true;
+            }
+
+            let order = data.get_temp_mut_or_default::<TabOrder>(tab_order_id(ui));
+            let Some((from, back, at)) = order.pending else { return false };
+            if pass > at.saturating_add(2) {
+                return false;
+            }
+
+            let previous = if order.pass == pass { &order.last } else { &order.current };
+            let next = previous.iter().position(|field| *field == from).and_then(|i| if back { i.checked_sub(1) } else { i.checked_add(1) });
+            next.and_then(|i| previous.get(i)) == Some(&id)
+        })
+    });
+    if editing { (width + HOT_EDITOR_EXTRA_W).max(HOT_EDITOR_MIN_W) - HOT_EDITOR_X_INSET } else { width + HOT_NUMBER_PAD }
+}
+
+fn hot_number_text(ui: &Ui, value: f64, decimals: usize, suffix: &str, color: Color32) -> std::sync::Arc<egui::Galley> {
+    ui.painter().layout_no_wrap(format!("{value:.decimals$}{suffix}"), Tokens::ui(12.0), color)
+}
+
 /// "Hot text": a blue number you drag horizontally to scrub, click to type. Tab / Shift+Tab
 /// while typing commits and types in the panel's next / previous one, as in After Effects.
+/// Typed text may be arithmetic, `960/2` or `*2` for twice the value ([`crate::num_math`]).
 /// Returns (response, Some(new value) when changed, drag finished).
 pub fn hot_number_at(ui: &mut Ui, rect_min: egui::Pos2, id: egui::Id, value: f64, spec: &HotSpec, t: &Tokens) -> (Rect, Option<f64>, bool) {
+    let (rect, out, done, _) = hot_number_step_at(ui, rect_min, id, value, spec, t);
+    (rect, out, done)
+}
+
+/// Marks the controls drawn in `f` as showing a value another control sets (a linked Global Light
+/// Angle): their hot numbers are disabled, and a typed edit that ends while disabled is dropped,
+/// not written to the hidden value. A disabled window (a dialog open over it) still commits.
+pub fn with_follows_other_value<R>(ctx: &egui::Context, f: impl FnOnce() -> R) -> R {
+    let key = egui::Id::unique(FOLLOWS_OTHER_VALUE);
+    ctx.data_mut(|d| d.insert_temp(key, true));
+    let out = f();
+    ctx.data_mut(|d| d.remove::<bool>(key));
+    out
+}
+
+const FOLLOWS_OTHER_VALUE: &str = "hot-number-follows-other-value";
+
+fn follows_other_value(ui: &Ui) -> bool {
+    ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique(FOLLOWS_OTHER_VALUE))).unwrap_or(false)
+}
+
+/// [`hot_number_at`], also returning the typed step (`*2`, `+50`) the new value came from, so
+/// that other selected layers can take the same step from their own value (#3195).
+pub fn hot_number_step_at(
+    ui: &mut Ui,
+    rect_min: egui::Pos2,
+    id: egui::Id,
+    value: f64,
+    spec: &HotSpec,
+    t: &Tokens,
+) -> (Rect, Option<f64>, bool, Option<crate::num_math::Step>) {
     let HotSpec { speed, range, decimals, suffix } = *spec;
     let editing_id = id.with("editing");
     let mut editing: Option<String> = ui.data(|d| d.get_temp(editing_id));
-    if tab_stop(ui, id) && editing.is_none() {
+    if ui.is_enabled() && tab_stop(ui, id) && editing.is_none() {
         editing = Some(format!("{value:.decimals$}"));
     }
-    let text = format!("{value:.decimals$}{suffix}");
-    let galley = ui.painter().layout_no_wrap(text, Tokens::ui(12.0), t.hot_text);
-    let rect = Rect::from_min_size(rect_min, galley.size() + vec2(4.0, 4.0));
+    let galley = hot_number_text(ui, value, decimals, suffix, t.hot_text);
+    let rect = Rect::from_min_size(rect_min, galley.size() + vec2(HOT_NUMBER_PAD, HOT_NUMBER_PAD));
     if let Some(mut buf) = editing {
-        let er = Rect::from_min_size(rect_min - vec2(2.0, 1.0), vec2((galley.size().x + 24.0).max(54.0), 18.0));
+        let er = Rect::from_min_size(rect_min - vec2(HOT_EDITOR_X_INSET, 1.0), vec2((galley.size().x + HOT_EDITOR_EXTRA_W).max(HOT_EDITOR_MIN_W), 18.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(er));
         // (Tab stays with the field: it moves to the next hot-text field, not the next widget.)
         let r = child.add(
@@ -86,15 +151,25 @@ pub fn hot_number_at(ui: &mut Ui, rect_min: egui::Pos2, id: egui::Id, value: f64
                 .margin(egui::Margin::symmetric(2, 1))
                 .lock_focus(true),
         );
+        // The field that holds the keyboard while typed: a hidden one ends its typed value (#4894).
+        crate::pointer_wrap::track_typing(&r);
         let tab = r.has_focus().then(|| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab).then_some(i.modifiers.shift))).flatten();
-        let mut out = None;
+        let (mut out, mut step) = (None, None);
         if r.lost_focus() || tab.is_some() {
-            let txt = buf.trim().trim_end_matches(suffix).trim().replace(',', ".");
-            if !ui.input(|i| i.key_pressed(egui::Key::Escape))
-                && let Ok(v) = txt.parse::<f64>()
-                && v.is_finite()
+            // Typed arithmetic reads too (`960/2`), a leading `*`, `/` or `+` applied to the value
+            // shown (#3195).
+            if !follows_other_value(ui)
+                && !ui.input(|i| i.key_pressed(egui::Key::Escape))
+                && let Some(typed) = crate::num_math::read(buf.trim().trim_end_matches(suffix), true)
             {
-                out = Some(v.clamp(range.0, range.1));
+                let v = match typed {
+                    crate::num_math::Typed::Value(v) => Some(v),
+                    crate::num_math::Typed::Step(s) => s.apply(value).inspect(|_| step = Some(s)),
+                };
+                out = v.map(|v| v.clamp(range.0, range.1));
+            }
+            if out.is_some() {
+                crate::pointer_wrap::end_typed_gesture(ui.ctx());
             }
             ui.data_mut(|d| d.remove::<String>(editing_id));
             if let Some(back) = tab {
@@ -106,7 +181,7 @@ pub fn hot_number_at(ui: &mut Ui, rect_min: egui::Pos2, id: egui::Id, value: f64
             keep_focus(ui.ctx(), &r, &buf);
             ui.data_mut(|d| d.insert_temp(editing_id, buf));
         }
-        return (er, out, out.is_some());
+        return (er, out, out.is_some(), step);
     }
     let resp = ui.interact(rect, id, Sense::click_and_drag());
     crate::pointer_wrap::track(&resp);
@@ -140,7 +215,21 @@ pub fn hot_number_at(ui: &mut Ui, rect_min: egui::Pos2, id: egui::Id, value: f64
     if resp.clicked() {
         ui.data_mut(|d| d.insert_temp(editing_id, format!("{value:.decimals$}")));
     }
-    (rect, out, resp.drag_stopped())
+    (rect, out, resp.drag_stopped(), None)
+}
+
+/// Mark a queued `prop.set` (with `selected`) as the typed `step` it came from, so every other
+/// selected layer takes that step from its own value rather than the edited layer's result
+/// (#3195): `+n` adds `n` to each (`addend`; not the edited layer's change, which its range may
+/// have clamped), `*n` and `/n` multiply each by the same `factor`.
+pub fn mark_step(action: Option<&mut (String, serde_json::Value)>, step: Option<crate::num_math::Step>) {
+    let (Some((_, a)), Some(step)) = (action, step) else { return };
+    match (step, step.factor()) {
+        (crate::num_math::Step::Add(n), _) => a["addend"] = serde_json::json!(n),
+        (_, Some(k)) => a["factor"] = serde_json::json!(k),
+        // (A factor too large to send: the other layers take the typed result.)
+        (_, None) => {}
+    }
 }
 
 /// Ctrl+Alt (Cmd+Opt on macOS) held while scrubbing hot text: After Effects' Proportional
@@ -162,10 +251,19 @@ pub fn slider_scrub_speed(ui: &ParamUi) -> f64 {
 
 /// [`hot_number_at`] for a whole number (an angle's revolutions): a drag steps it once every
 /// `1 / speed` pixels however slowly the pointer moves (the fractions add up between frames),
-/// and a typed value is truncated. Returns (rect, Some(new value) when changed, drag finished).
+/// and a typed value is rounded (`5/2` is 3). Returns (rect, Some(new value) when changed, drag
+/// finished).
 pub fn hot_int_at(ui: &mut Ui, rect_min: egui::Pos2, id: egui::Id, value: i64, speed: f64, suffix: &str, t: &Tokens) -> (Rect, Option<i64>, bool) {
     let (rect, nv, done) = hot_number_at(ui, rect_min, id, value as f64, &HotSpec { speed, range: (-1e6, 1e6), decimals: 0, suffix }, t);
     let acc_id = id.with("acc");
+    if let Some(n) = nv
+        && !ui.ctx().is_being_dragged(id)
+    {
+        // Typed (a drag changes the value only while it is dragged). (Within ±1e6: the cast is exact.)
+        ui.data_mut(|d| d.remove::<f64>(acc_id));
+        let typed = n.round() as i64;
+        return (rect, (typed != value).then_some(typed), done);
+    }
     let acc = ui.data(|d| d.get_temp::<f64>(acc_id)).unwrap_or(0.0) + nv.map_or(0.0, |n| n - value as f64);
     // (Ten 0.1 steps add up to just under 1.)
     let step = (acc + acc.signum() * 1e-9).trunc();
@@ -177,11 +275,17 @@ pub fn hot_int_at(ui: &mut Ui, rect_min: egui::Pos2, id: egui::Id, value: i64, s
     (rect, (step != 0.0).then(|| value.saturating_add(step as i64)), done)
 }
 
-/// Standard numeric editors use the same continuous native scrubbing as hot text.
+/// Standard numeric editors use the same continuous native scrubbing as hot text, and read typed
+/// arithmetic (`960/2`) too. They read their text on every keystroke, so a leading `*` or `/`
+/// (relative to the value) is left to hot text, where it would otherwise compound (#3195).
+/// Leaving the field after typing ends the numeric gesture, so each typed value is its own undo
+/// step (#4894).
 pub fn drag_value(value: egui::DragValue<'_>) -> impl egui::Widget {
+    let value = value.custom_parser(|text| crate::num_math::calc(text, None));
     move |ui: &mut Ui| {
         let response = ui.add(value);
         crate::pointer_wrap::track(&response);
+        crate::pointer_wrap::track_typing(&response);
         response
     }
 }
@@ -422,7 +526,8 @@ pub fn text_button(ui: &mut Ui, rect: Rect, text: &str, primary: bool, t: &Token
         t.hover
     };
     ui.painter().rect_filled(rect, rect.height() / 2.0, bg);
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, Tokens::medium(12.0), if primary { Color32::WHITE } else { t.text });
+    // Cut short with "…" only when the caption is wider than the button; the accessible name stays whole.
+    text_fit(ui.painter(), rect.center(), Align2::CENTER_CENTER, text, Tokens::medium(12.0), rect.width(), if primary { Color32::WHITE } else { t.text });
     crate::a11y::role_name(&resp, egui::accesskit::Role::Button, text);
     focus_outline(ui, &resp, t);
     resp
@@ -472,10 +577,13 @@ fn pointer_steps(ui: &Ui) -> Vec<(Step, egui::Pos2)> {
 fn drag_toggle(ui: &Ui, response: &Response, value: Option<bool>) -> Option<bool> {
     let (pressed, down, released) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.primary_released()));
     let frame = ui.ctx().cumulative_frame_nr();
-    // clicked() reads Context input; do not call it while Context data is locked.
-    let clicked = response.clicked();
     // Whether the pointer at `pos` is over this checkbox itself (not a window above it).
     let over = |pos: egui::Pos2| response.rect.contains(pos) && ui.clip_rect().contains(pos) && ui.ctx().layer_id_at(pos) == Some(response.layer_id);
+    // A click by keyboard or accessibility, or by the pointer on the checkbox's hit area itself:
+    // egui also gives a widget clicks up to its interaction radius outside its rectangle, which
+    // would make the space just past a label toggle it. Read before the Context data lock below.
+    let clicked = response.flags.contains(egui::response::Flags::FAKE_PRIMARY_CLICKED)
+        || (response.clicked_by(egui::PointerButton::Primary) && ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| response.rect.contains(p)));
     // Resolved before the data lock below: layer_id_at reads the Context.
     let steps: Vec<(Step, bool)> = pointer_steps(ui).into_iter().map(|(step, pos)| (step, over(pos))).collect();
     ui.data_mut(|data| {
@@ -587,9 +695,55 @@ pub fn labelled_checkbox(ui: &mut Ui, value: &mut bool, text: impl Into<egui::Wi
 }
 
 /// Checkbox in the AE look (small square). `changed()` requests a toggle, including
-/// keyboard activation and entry during a drag begun on another checkbox.
+/// keyboard activation and entry during a drag begun on another checkbox. A checkbox with a
+/// label beside it uses [`checkbox_labelled`], so the label toggles it too.
 pub fn checkbox(ui: &mut Ui, rect: Rect, on: bool, t: &Tokens, id: egui::Id) -> Response {
-    let mut resp = ui.interact(rect, id, Sense::click());
+    checkbox_hit(ui, rect, rect, on, t, id)
+}
+
+/// A [`checkbox`] in `rect` whose label, painted at `label` (the rectangle `Painter::text`
+/// returned), toggles it as well, as clicking a checkbox's name does in After Effects. The hit
+/// area runs from the box to the end of the label text, not past it; the label is not
+/// highlighted on hover. A drag across several checkboxes also takes in the ones whose label
+/// it crosses. The response's rectangle is that hit area.
+pub fn checkbox_labelled(ui: &mut Ui, rect: Rect, label: Rect, on: bool, t: &Tokens, id: egui::Id) -> Response {
+    checkbox_labelled_within(ui, rect, label, f32::INFINITY, on, t, id)
+}
+
+/// A [`checkbox_labelled`] whose hit area stops at `right`, the x where the next widget in the
+/// row begins. A translation wider than the English label then cannot reach over that widget and
+/// take its clicks; paint the label with [`label_painter`] so it does not draw over it either.
+pub fn checkbox_labelled_within(ui: &mut Ui, rect: Rect, label: Rect, right: f32, on: bool, t: &Tokens, id: egui::Id) -> Response {
+    let mut hit = if label.is_positive() { rect.union(label) } else { rect };
+    hit.max.x = hit.max.x.min(right).max(rect.max.x);
+    checkbox_hit(ui, rect, hit, on, t, id)
+}
+
+/// Where the label of the `index`th checkbox in a row of columns ends, so that it stays out of
+/// the next column: `width` past `left` for the first, and unbounded for the last.
+pub fn column_right(index: usize, left: f32, width: f32) -> f32 {
+    if index == 0 { left + width } else { f32::INFINITY }
+}
+
+/// `p` clipped at `right`: the painter for a checkbox label that must stay out of the next
+/// widget's cell (see [`checkbox_labelled_within`]).
+pub fn label_painter(p: &egui::Painter, right: f32) -> egui::Painter {
+    let mut clip = p.clip_rect();
+    clip.max.x = clip.max.x.min(right);
+    p.with_clip_rect(clip)
+}
+
+/// Tell assistive technology what the checkbox behind `resp` is: a check box called `name`,
+/// checked when `on`, disabled when the response is. Call it after the checkbox with the name
+/// its label shows, so a screen reader speaks the same text the user clicks.
+pub fn checkbox_semantics(resp: &Response, name: &str, on: bool) {
+    let enabled = resp.enabled();
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, on, name));
+}
+
+/// The box drawn in `rect`, sensing clicks and drags in `hit`.
+fn checkbox_hit(ui: &mut Ui, rect: Rect, hit: Rect, on: bool, t: &Tokens, id: egui::Id) -> Response {
+    let mut resp = ui.interact(hit, id, Sense::click());
     let next = drag_toggle(ui, &resp, Some(on));
     if next.is_some() {
         resp.mark_changed();
@@ -611,20 +765,63 @@ pub fn checkbox(ui: &mut Ui, rect: Rect, on: bool, t: &Tokens, id: egui::Id) -> 
 /// press the track beside it to centre the thumb there. The thumb's length is the share in view
 /// (the view is about as long as its track), at least 16 points but never longer than the track
 /// (a panel only a few points tall still draws, #231). Returns the new scroll.
+///
+/// With keyboard focus (it is a Tab stop, unless there is nothing to scroll) the arrows along its
+/// axis, which it keeps the focus for, step it, Page Up / Page Down
+/// move a page and Home / End go to either end (see [`key_scroll`]).
+///
+/// For assistive technology it is a scroll bar whose value is the share scrolled, as a percentage
+/// (see [`scroll_percent`]), named by its orientation ("Vertical scroll bar" / "Horizontal scroll
+/// bar"). Where a screen holds several bars of one orientation, use [`scroll_bar_named`].
 pub fn scroll_bar(ui: &mut Ui, auto: &mut Registry, key: &str, track: Rect, scroll: f32, max: f32, t: &Tokens) -> f32 {
+    bar(ui, auto, Spec { key, name: None, vertical: None }, track, scroll, max, t)
+}
+
+/// What a caller says about a [`scroll_bar_named`], beyond where it is.
+#[derive(Clone, Copy)]
+pub struct BarLabel<'a> {
+    /// The key the bar is registered for automation under.
+    pub key: &'a str,
+    /// Its accessible name, already translated.
+    pub name: &'a str,
+    /// Whether it scrolls vertically. [`scroll_bar`] reads this off the track's shape, which is
+    /// wrong for a track squeezed shorter than it is wide.
+    pub vertical: bool,
+}
+
+/// [`scroll_bar`] with the accessible name and the axis said by the caller, for a bar that its
+/// orientation alone does not tell from another, or whose track may be squeezed.
+pub fn scroll_bar_named(ui: &mut Ui, auto: &mut Registry, label: BarLabel, track: Rect, scroll: f32, max: f32, t: &Tokens) -> f32 {
+    bar(ui, auto, Spec { key: label.key, name: Some(label.name), vertical: Some(label.vertical) }, track, scroll, max, t)
+}
+
+/// A [`scroll_bar`]'s identity: what the caller said about it, if anything.
+struct Spec<'a> {
+    key: &'a str,
+    name: Option<&'a str>,
+    vertical: Option<bool>,
+}
+
+/// Whether a bar on `track` scrolls vertically: as said, or else as its shape suggests.
+fn bar_axis(track: Rect, vertical: Option<bool>) -> bool {
+    vertical.unwrap_or_else(|| track.height() >= track.width())
+}
+
+fn bar(ui: &mut Ui, auto: &mut Registry, Spec { key, name, vertical }: Spec, track: Rect, scroll: f32, max: f32, t: &Tokens) -> f32 {
     if !track.is_positive() {
         // (A panel too short for its bar.)
         return scroll.clamp(0.0, max.max(0.0));
     }
-    let vertical = track.height() >= track.width();
+    let vertical = bar_axis(track, vertical);
     let a = usize::from(vertical);
     let len = track.size()[a];
     let thumb_len = (len * len / (len + max.max(0.0)).max(1.0)).max(16.0).min(len).max(0.0);
     let travel = (len - thumb_len).max(1.0);
     let thumb_at = |s: f32| track.min[a] + (len - thumb_len) * if max > 0.0 { (s / max).clamp(0.0, 1.0) } else { 0.0 };
-    // Dragged with the mouse only: a Tab stop that no key could move would be a trap. The panels
-    // scroll with their own keys (the arrows, Page Up / Page Down) and the wheel.
-    let resp = ui.interact(track.expand2(if vertical { vec2(3.0, 0.0) } else { vec2(0.0, 3.0) }), egui::Id::unique(key), Sense::DRAG);
+    // A Tab stop, so the keys below can move it; with nothing to scroll it stays drawn but is not
+    // interactive, as a stop no key could move would be a trap.
+    let hit = track.expand2(if vertical { vec2(3.0, 0.0) } else { vec2(0.0, 3.0) });
+    let resp = ui.interact(hit, egui::Id::unique(key), bar_sense(max));
     let pressed = resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.any_pressed());
     let mut s = scroll;
     if let Some(p) = resp.interact_pointer_pos().filter(|p| pressed && !(thumb_at(scroll)..=thumb_at(scroll) + thumb_len).contains(&p[a])) {
@@ -632,7 +829,37 @@ pub fn scroll_bar(ui: &mut Ui, auto: &mut Registry, key: &str, track: Rect, scro
     } else if resp.dragged() {
         s += resp.drag_delta()[a] * max / travel;
     }
+    if resp.has_focus() {
+        // Keep the focus on the bar while its own arrows scroll it: egui would otherwise also move
+        // it to a control lying in the arrow's direction. Tab still leaves.
+        ui.ctx().memory_mut(|m| m.set_focus_lock_filter(resp.id, bar_event_filter(vertical)));
+        s = ui.input_mut(|i| apply_key_events(&mut i.events, vertical, s, max, len));
+    }
+    if max > 0.0 {
+        let (steps, set) = ui.input(|i| accesskit_range_requests(i, resp.id));
+        s = accessibility_scroll(s, max, steps, set);
+    }
     let s = s.clamp(0.0, max.max(0.0));
+    crate::a11y::role(&resp, egui::accesskit::Role::ScrollBar);
+    let name = name
+        .map_or_else(|| if vertical { crate::i18n::tr("Vertical scroll bar") } else { crate::i18n::tr("Horizontal scroll bar") }.to_string(), str::to_string);
+    crate::a11y::name(&resp, &name);
+    crate::a11y::value(&resp, &format!("{}%", scroll_percent(s, max)));
+    // The numeric range (Windows' UI Automation reads a RangeValue from numbers, not from text)
+    // and the actions that move it, which `accessibility_scroll` answers.
+    ui.ctx().accesskit_node_builder(resp.id, |node| {
+        use egui::accesskit::Action;
+        node.set_numeric_value(f64::from(s));
+        node.set_min_numeric_value(0.0);
+        node.set_max_numeric_value(f64::from(max.max(0.0)));
+        node.set_numeric_value_step(f64::from(SCROLL_KEY_STEP));
+        node.set_numeric_value_jump(f64::from(len));
+        if max > 0.0 {
+            node.add_action(Action::Increment);
+            node.add_action(Action::Decrement);
+            node.add_action(Action::SetValue);
+        }
+    });
     let thumb = if vertical {
         Rect::from_min_size(pos2(track.min.x, thumb_at(s)), vec2(track.width(), thumb_len))
     } else {
@@ -640,11 +867,95 @@ pub fn scroll_bar(ui: &mut Ui, auto: &mut Registry, key: &str, track: Rect, scro
     };
     ui.painter().rect_filled(track, 2.0, t.field_bg);
     ui.painter().rect_filled(thumb, 2.0, if resp.hovered() || resp.dragged() { t.text_dim } else { t.text_faint });
+    focus_outline(ui, &resp, t);
     auto.add(key, track, &format!("{s}/{max}"));
     if s != scroll {
         ui.ctx().request_repaint();
     }
     s
+}
+
+/// The assistive technology's requests for a range widget this frame: net increments and the last explicit value.
+pub(crate) fn accesskit_range_requests(input: &egui::InputState, id: egui::Id) -> (i32, Option<f64>) {
+    use egui::accesskit::{Action, ActionData};
+    let count = |action| input.accesskit_action_requests(id, action).count() as i32;
+    let set = input
+        .accesskit_action_requests(id, Action::SetValue)
+        .filter_map(|request| match request.data {
+            Some(ActionData::NumericValue(value)) => Some(value),
+            _ => None,
+        })
+        .fold(None, |_, value| Some(value));
+    (count(Action::Increment) - count(Action::Decrement), set)
+}
+
+/// Where the assistive technology's requests take a [`scroll_bar`] from `scroll` of `max`: to the
+/// value it set (if it gave a finite one), then one step per net Increment, within the range.
+fn accessibility_scroll(scroll: f32, max: f32, steps: i32, set: Option<f64>) -> f32 {
+    let from = set.filter(|value| value.is_finite()).map_or(scroll, |value| value as f32);
+    (from + steps as f32 * SCROLL_KEY_STEP).clamp(0.0, max.max(0.0))
+}
+
+/// What a [`scroll_bar`] senses: the mouse and the keyboard focus while there is something to
+/// scroll, and only hovering when there is not. `Sense::drag()` is a Tab stop that starts a drag
+/// on press; `Sense::click_and_drag()` would not start one until egui rules out a click, and the
+/// movement before that would be lost.
+fn bar_sense(max: f32) -> Sense {
+    if max > 0.0 { Sense::drag() } else { Sense::hover() }
+}
+
+/// The keys a focused [`scroll_bar`] keeps for itself: the arrows of its own axis. The other
+/// axis' arrows and Tab still move the focus on.
+fn bar_event_filter(vertical: bool) -> egui::EventFilter {
+    egui::EventFilter { tab: false, horizontal_arrows: !vertical, vertical_arrows: vertical, escape: false }
+}
+
+/// Take the key presses that move a [`scroll_bar`] out of `events`, in the order they arrived and
+/// every repeat of them, and return where they leave `scroll`. The other events stay.
+fn apply_key_events(events: &mut Vec<egui::Event>, vertical: bool, scroll: f32, max: f32, page: f32) -> f32 {
+    let mut s = scroll;
+    events.retain(|event| {
+        if let egui::Event::Key { key, pressed: true, modifiers, .. } = event
+            && modifiers.is_none()
+            && let Some(next) = key_scroll(*key, vertical, s, max, page)
+        {
+            s = next;
+            false
+        } else {
+            true
+        }
+    });
+    s
+}
+
+/// How far one arrow key press moves a [`scroll_bar`], in points.
+const SCROLL_KEY_STEP: f32 = 40.0;
+
+/// Where `key` takes a [`scroll_bar`] from `scroll` of `max`, whose track is `page` points long:
+/// the arrows along its own axis step, Page Up / Page Down move a page, Home / End go to either end.
+/// `None` for a key that does not move it, such as a Left arrow on a vertical bar, and for every
+/// key when there is nothing to scroll.
+fn key_scroll(key: egui::Key, vertical: bool, scroll: f32, max: f32, page: f32) -> Option<f32> {
+    use egui::Key::*;
+    if max <= 0.0 {
+        return None;
+    }
+    let to = match (key, vertical) {
+        (ArrowDown, true) | (ArrowRight, false) => scroll + SCROLL_KEY_STEP,
+        (ArrowUp, true) | (ArrowLeft, false) => scroll - SCROLL_KEY_STEP,
+        (PageDown, _) => scroll + page,
+        (PageUp, _) => scroll - page,
+        (Home, _) => 0.0,
+        (End, _) => max,
+        _ => return None,
+    };
+    Some(to.clamp(0.0, max))
+}
+
+/// How far a [`scroll_bar`] is scrolled, as a whole percentage of `max` (0 when there is nothing
+/// to scroll), for its accessible value.
+fn scroll_percent(scroll: f32, max: f32) -> u32 {
+    if max > 0.0 && scroll.is_finite() { (scroll / max * 100.0).round().clamp(0.0, 100.0) as u32 } else { 0 }
 }
 
 /// The width a scrolled panel keeps clear on its right for the [`scroll_bar`] (its track, and a
@@ -739,8 +1050,9 @@ impl PanelScroll {
             gutter = Gutter { on: true, wide: Some(content), shrunk: 0.0 };
         }
         ui.data_mut(|d| d.insert_temp(self.id.with("gutter"), gutter));
-        // The rows were laid out for the other width: lay them out again.
-        if gutter.on != self.gutter.on {
+        // The rows were laid out for the other width, or drawn at an offset their height no longer
+        // allows (they got shorter while scrolled): lay them out again.
+        if gutter.on != self.gutter.on || offset != self.offset {
             ui.ctx().request_repaint();
         }
     }
@@ -841,31 +1153,43 @@ pub fn focus_when_opened(ui: &Ui, id: egui::Id, entry: &Response) {
     }
 }
 
-/// Show a popup menu anchored at `pos` with string options; returns the chosen index.
+/// Show a popup menu anchored at `pos` with full-width options; returns the chosen index.
 pub fn popup_menu(ui: &mut Ui, id: egui::Id, pos: egui::Pos2, options: &[String], current: Option<usize>) -> Option<usize> {
     if !popup_is_open(ui, id) {
         return None;
     }
     let seps = options.iter().filter(|o| *o == "-").count();
     popup_list(ui, id, pos, Rect::NOTHING, options.len().saturating_sub(seps), seps, |ui| {
-        ui.set_min_width(160.0);
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let padding = 2.0 * ui.spacing().button_padding.x;
+        let width = options
+            .iter()
+            .filter(|o| o.as_str() != "-")
+            .map(|label| ui.painter().layout_no_wrap(label.clone(), font.clone(), egui::Color32::PLACEHOLDER).size().x + padding)
+            .fold(160.0_f32, f32::max);
+        let frame = egui::Frame::popup(ui.style());
+        let room = ui.ctx().content_rect().width() - frame.total_margin().sum().x - ui.spacing().scroll.allocated_width();
+        // Justified rows fill the chosen width. Long labels can wrap inside the viewport.
+        ui.set_width(width.ceil().min(room.max(1.0)));
         let mut chosen = None;
         let mut first = true;
-        for (i, o) in options.iter().enumerate() {
-            if o == "-" {
-                ui.separator();
-            } else {
-                let r = ui.selectable_label(current == Some(i), o);
-                // The keyboard starts on the current entry (the first one, with none current).
-                if current == Some(i) || (current.is_none() && first) {
-                    focus_when_opened(ui, id, &r);
-                }
-                first = false;
-                if r.clicked() {
-                    chosen = Some(i);
+        ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+            for (i, o) in options.iter().enumerate() {
+                if o == "-" {
+                    ui.separator();
+                } else {
+                    let r = ui.add(egui::Button::selectable(current == Some(i), o).wrap());
+                    // The keyboard starts on the current entry (the first one, with none current).
+                    if current == Some(i) || (current.is_none() && first) {
+                        focus_when_opened(ui, id, &r);
+                    }
+                    first = false;
+                    if r.clicked() {
+                        chosen = Some(i);
+                    }
                 }
             }
-        }
+        });
         chosen
     })
 }
@@ -915,18 +1239,62 @@ pub fn layer_picker(
 /// returns a choice, on Escape, or on a press outside it and outside `anchor` (a control that
 /// toggles the list itself). Returns the choice.
 pub fn popup_list<R>(ui: &mut Ui, id: egui::Id, pos: egui::Pos2, anchor: Rect, rows: usize, seps: usize, body: impl FnOnce(&mut Ui) -> Option<R>) -> Option<R> {
+    popup_list_anchored(ui, id, (pos, egui::Align2::LEFT_TOP), anchor, rows, seps, body)
+}
+
+/// Like [`popup_list`], but places the popup's bottom edge above `anchor` using its actual
+/// rendered height instead of an estimate, so it stays off the bar below it. The list is as tall
+/// as the room above `anchor` allows (down to one row), scrolling beyond that, so it neither
+/// covers `anchor` nor runs off the top of the window, however short the window is.
+pub fn popup_list_above<R>(ui: &mut Ui, id: egui::Id, anchor: Rect, rows: usize, seps: usize, body: impl FnOnce(&mut Ui) -> Option<R>) -> Option<R> {
+    popup_list_anchored(ui, id, (egui::pos2(anchor.left(), anchor.top() - 4.0), egui::Align2::LEFT_BOTTOM), anchor, rows, seps, body)
+}
+
+fn popup_list_anchored<R>(
+    ui: &mut Ui,
+    id: egui::Id,
+    (pos, pivot): (egui::Pos2, egui::Align2),
+    anchor: Rect,
+    rows: usize,
+    seps: usize,
+    body: impl FnOnce(&mut Ui) -> Option<R>,
+) -> Option<R> {
     let screen = ui.ctx().content_rect();
-    let max_h = (screen.height() - 24.0).max(120.0);
+    let above = pivot == egui::Align2::LEFT_BOTTOM;
+    let max_h = if above {
+        // Only the room above the pivot: a floor taller than that would push the list's top off
+        // the window, and egui would move it down over `anchor`. One row is the least worth showing.
+        (pos.y - screen.top() - 8.0).max(ui.spacing().interact_size.y)
+    } else {
+        (screen.height() - 24.0).max(120.0)
+    };
     let sp = ui.spacing();
     let est = (rows as f32 * (sp.interact_size.y + sp.item_spacing.y + 4.0) + seps as f32 * (2.0 * sp.item_spacing.y + 2.0) + 16.0).min(max_h + 12.0);
-    let pos = egui::pos2(pos.x, pos.y.min(screen.bottom() - est).max(screen.top()));
+    let pos = if above {
+        egui::pos2(pos.x, pos.y.min(screen.bottom()).max(screen.top()))
+    } else {
+        egui::pos2(pos.x, pos.y.min(screen.bottom() - est).max(screen.top()))
+    };
+    let area_id = id.with("area");
+    let first_layout = ui.ctx().memory(|m| m.area_rect(area_id)).is_none();
     let mut chosen = None;
-    let area = egui::Area::new(id.with("area")).order(egui::Order::Foreground).fixed_pos(pos).show(ui.ctx(), |ui| {
+    // A bottom pivot moves the top edge with the height, so a list that grew since last frame
+    // is laid out again at its new height rather than drawn one frame off its rect.
+    let area = egui::Area::new(area_id).order(egui::Order::Foreground).pivot(pivot).fixed_pos(pos).max_height_from_constrain(above).show(ui.ctx(), |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             // (An area's content is laid out in last frame's size: ask for the estimate.)
-            egui::ScrollArea::vertical().max_height(max_h).min_scrolled_height((est - 16.0).min(max_h)).show(ui, |ui| chosen = body(ui));
+            // Justified: each row spans the list, so a press anywhere along it takes the entry, not
+            // only a press on its words.
+            egui::ScrollArea::vertical().max_height(max_h).min_scrolled_height((est - 16.0).min(max_h)).show(ui, |ui| {
+                ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| chosen = body(ui));
+            });
         });
     });
+    if above && first_layout {
+        // The first pass only measures the list, drawn off the spot it ends up at: lay it out
+        // again in this frame, so the rows (and what is registered for them) are where they stay.
+        ui.ctx().request_discard("popup list measured");
+    }
     note_open_popup_list(ui.ctx());
     let outside = pressed_outside(ui.ctx(), &area.response) && !ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| anchor.contains(p));
     if chosen.is_some() || outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -1057,6 +1425,177 @@ pub fn menu_style(style: &mut egui::Style) {
     style.spacing.item_spacing.y = 0.0;
 }
 
+/// How far the Left / Right Arrow keys move a focused column edge (points per press).
+pub const EDGE_KEY_STEP: f32 = 10.0;
+
+/// A column-resize edge: `full` cut to `clip`, sensing clicks and drags, with the part shown.
+/// An edge moved out of `clip` stays registered (a Tab stop, and it keeps a drag), but its rect is
+/// empty (not positive): it takes no clicks and draws nothing outside `clip`, so callers register
+/// and paint it only while `edge.is_positive()`; focused, it is brought back with
+/// [`reveal_resize_edge`].
+pub fn resize_edge(ui: &Ui, full: Rect, clip: Rect, id: egui::Id) -> (Response, Rect) {
+    let edge = full.intersect(clip);
+    (ui.interact(edge, id, Sense::click_and_drag()), edge)
+}
+
+/// Scroll offset after the focused edge `resp` (whose whole, uncut rect is `full`) gained the
+/// focus or was moved by a key or a screen reader's request: far enough to put it in `clip`.
+/// A pointer drag is not followed, it keeps the edge under the pointer.
+pub fn reveal_resize_edge(ui: &Ui, resp: &Response, full: Rect, clip: Rect, scroll: f32, overflow: f32) -> f32 {
+    let moved = ui.data_mut(|d| d.remove_temp::<bool>(resp.id.with("reveal-edge"))).unwrap_or(false);
+    if !resp.has_focus() || !(resp.gained_focus() || moved) {
+        return scroll;
+    }
+    let delta = if full.min.x < clip.min.x {
+        full.min.x - clip.min.x
+    } else if full.max.x > clip.max.x {
+        full.max.x - clip.max.x
+    } else {
+        0.0
+    };
+    (scroll + delta).clamp(0.0, overflow)
+}
+
+/// Bounds for the accessibility node `id` of a control that is out of `view`: a line down the
+/// nearest edge of `view`, so assistive technology can place it without it taking pointer hits.
+/// Where part of `full` is in `view`, that part.
+pub fn offscreen_bounds(ui: &Ui, id: egui::Id, full: Rect, view: Rect) {
+    let shown = full.intersect(view);
+    let bounds = if shown.is_positive() {
+        shown
+    } else {
+        let x = full.min.x.clamp(view.min.x, view.max.x.max(view.min.x));
+        Rect::from_min_max(pos2(x, view.min.y), pos2(x, view.max.y))
+    };
+    ui.ctx().accesskit_node_builder(id, |node| {
+        node.set_bounds(egui::accesskit::Rect {
+            x0: f64::from(bounds.min.x),
+            y0: f64::from(bounds.min.y),
+            x1: f64::from(bounds.max.x),
+            y1: f64::from(bounds.max.y),
+        })
+    });
+}
+
+/// A [`resize_edge`]'s cues: the resize cursor while hovered or dragged, and its line at `x`
+/// from `top` to `bottom` while hovered, dragged or focused (focused: twice as thick, in the
+/// text colour, which keeps 3:1 against the header in every theme), only where `edge` shows.
+pub fn resize_edge_cue(ui: &Ui, painter: &egui::Painter, resp: &Response, edge: Rect, x: f32, (top, bottom): (f32, f32), t: &Tokens) {
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
+    }
+    if (resp.hovered() || resp.dragged() || resp.has_focus()) && edge.is_positive() && edge.x_range().contains(x) {
+        let stroke = if resp.has_focus() { Stroke::new(2.0, t.text) } else { Stroke::new(1.0, t.text_dim) };
+        painter.with_clip_rect(painter.clip_rect().intersect(edge)).line_segment([pos2(x, top), pos2(x, bottom)], stroke);
+    }
+}
+
+/// Name a [`resize_edge`] for assistive technology: a slider called `name` ("Resize the Name
+/// column") whose value is the column's `width`, with how the keyboard moves it.
+pub fn resize_edge_info(resp: &Response, name: &str, width: f32) {
+    resp.widget_info(|| egui::WidgetInfo::slider(true, f64::from(width), name));
+    crate::a11y::slider(resp, name, width, crate::i18n::tr("Left/Right arrow keys resize, Enter resets the width"));
+}
+
+/// Left and Right Arrow presses a focused widget takes for itself. egui moves the focus with the
+/// arrows unless the focused widget's filter locks them, and it stores that filter only once
+/// the widget has had the focus for a pass; an arrow pressed before that already turned into a
+/// focus move, which is cancelled here.
+fn take_horizontal_arrows(ui: &Ui, id: egui::Id) -> (usize, usize) {
+    ui.memory_mut(|m| m.set_focus_lock_filter(id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
+    let (left, right) = ui.input_mut(|i| {
+        (i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft), i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight))
+    });
+    if left + right > 0 {
+        ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+    }
+    (left, right)
+}
+
+/// The width a [`resize_edge`] asks for this pass, given the `width` its column shows: while the
+/// primary button drags it, the width the column had when the drag began plus how far the pointer
+/// moved since (so a drag past the narrowest width and back follows the pointer); otherwise a
+/// screen reader's increase and decrease requests, plus Left / Right Arrow while it has the focus
+/// ([`EDGE_KEY_STEP`] narrower or wider per request or press). A focused edge keeps the arrows
+/// (egui would move the focus with them); Tab and Escape still leave it.
+pub fn resize_edge_width(ui: &Ui, resp: &Response, width: f32) -> Option<f32> {
+    let start_id = resp.id.with("resize-start-width");
+    if resp.drag_started_by(egui::PointerButton::Primary) {
+        ui.data_mut(|d| d.insert_temp(start_id, width));
+    }
+    if resp.dragged_by(egui::PointerButton::Primary)
+        && let Some(start) = ui.data(|d| d.get_temp::<f32>(start_id))
+        && let Some((origin, now)) = ui.input(|i| i.pointer.press_origin().zip(i.pointer.latest_pos()))
+    {
+        let target = start + now.x - origin.x;
+        return (target != width).then_some(target);
+    }
+    let requests = ui.input(|i| {
+        i.num_accesskit_action_requests(resp.id, egui::accesskit::Action::Increment) as f32
+            - i.num_accesskit_action_requests(resp.id, egui::accesskit::Action::Decrement) as f32
+    });
+    let keys = if resp.has_focus() {
+        let (left, right) = take_horizontal_arrows(ui, resp.id);
+        right as f32 - left as f32
+    } else {
+        0.0
+    };
+    let steps = requests + keys;
+    if steps == 0.0 {
+        return None;
+    }
+    ui.data_mut(|d| d.insert_temp(resp.id.with("reveal-edge"), true));
+    Some(width + steps * EDGE_KEY_STEP)
+}
+
+/// Whether a [`resize_edge`] is asked for its default width: a double-click, or Enter while it
+/// has the focus.
+pub fn resize_edge_reset(ui: &Ui, resp: &Response) -> bool {
+    resp.double_clicked() || (resp.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)))
+}
+
+/// The column that a focused header moves before, in the `order` of all the columns of which
+/// `shown` are shown. The column goes right after the shown column that ends up on its left, so a
+/// step back undoes a step even next to hidden columns.
+pub fn column_move_by_keys<'a>(ui: &Ui, resp: &Response, order: &[&'a str], shown: &dyn Fn(&str) -> bool, column: &str, t: &Tokens) -> Option<Option<&'a str>> {
+    ui.ctx().accesskit_node_builder(resp.id, |node| node.set_description(crate::i18n::tr("Left/Right arrow keys move the column")));
+    if !resp.has_focus() {
+        return None;
+    }
+
+    if resp.rect.is_positive() {
+        ui.painter().rect_stroke(resp.rect, 0.0, Stroke::new(1.0, t.text), StrokeKind::Inside);
+    }
+    let (left, right) = take_horizontal_arrows(ui, resp.id);
+    let visible: Vec<&'a str> = order.iter().copied().filter(|id| shown(id)).collect();
+    let from = visible.iter().position(|id| *id == column)?;
+    let to = from.saturating_add_signed(right as isize - left as isize).min(visible.len().saturating_sub(1));
+    if to == from {
+        return None;
+    }
+
+    ui.data_mut(|d| d.insert_temp(resp.id.with("reveal-moved-column"), true));
+    // Right after the shown column that ends up on its left: hidden columns that sat beside it
+    // stay on the side they were, so a step back puts it where it was.
+    let after = |id: &str| order.iter().position(|c| *c == id).map(|at| order.get(at + 1).copied());
+    if to < from { to.checked_sub(1).map_or(Some(order.first().copied()), |previous| after(visible[previous])) } else { after(visible[to]) }
+}
+
+/// Scrolled header offset after moving the focused column, sufficient to put it back in view.
+pub fn reveal_moved_column(ui: &Ui, id: egui::Id, full: Rect, clip: Rect, scroll: f32, overflow: f32) -> f32 {
+    if !ui.data_mut(|d| d.remove_temp::<bool>(id.with("reveal-moved-column"))).unwrap_or(false) {
+        return scroll;
+    }
+
+    reveal_column(full, clip, scroll, overflow)
+}
+
+/// Scroll far enough to reveal a column, keeping its left edge visible if it is wider than the pane.
+pub fn reveal_column(full: Rect, clip: Rect, scroll: f32, overflow: f32) -> f32 {
+    let delta = if full.min.x < clip.min.x { full.min.x - clip.min.x } else { (full.max.x - clip.max.x).clamp(0.0, full.min.x - clip.min.x) };
+    (scroll + delta).clamp(0.0, overflow)
+}
+
 /// `resp`'s context menu in the app's [`menu_style`] (its submenus inherit it).
 pub fn context_menu(resp: &Response, add_contents: impl FnOnce(&mut Ui)) -> Option<egui::InnerResponse<()>> {
     egui::Popup::context_menu(resp).style(menu_style).show(add_contents)
@@ -1125,6 +1664,35 @@ mod tests {
         });
         output.textures_delta.clear();
         width
+    }
+
+    /// Rows that get shorter while scrolled to their end were drawn at an offset past their new
+    /// end: the pass that clamps it asks for another, so that frame does not stay on screen.
+    #[test]
+    fn panel_scroll_repaints_when_shorter_rows_clamp_the_offset() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let ctx = egui::Context::default();
+        // (Counted where they are asked for: egui reports one request in two passes' output.)
+        let requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&requests);
+        ctx.set_repaint_observer(move |i| {
+            if i.delay.is_zero() {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let repaints = |rows: f32| {
+            let before = requests.load(Ordering::SeqCst);
+            scroll_frame(&ctx, &|_| rows);
+            requests.load(Ordering::SeqCst) > before
+        };
+        repaints(200.0);
+        assert!(!repaints(200.0), "nothing moved: no other pass");
+        // Scrolled to the end: 100 of the 100 points the rows overflow the 100 tall area by.
+        PanelScroll::reveal(&ctx, egui::Id::unique("rows"), 190.0, 200.0, 100.0);
+        assert!(!repaints(200.0), "drawn at the offset it keeps: no other pass");
+        // They overflow by 50 now, so the frame drawn at 100 is displaced by 50.
+        assert!(repaints(150.0), "the offset is clamped: another pass");
+        assert!(!repaints(150.0), "drawn at the clamped offset: no other pass");
     }
 
     /// Rows that fit only in the narrower width (a graph sized by the width gets shorter) keep the
@@ -1354,6 +1922,7 @@ mod tests {
     #[test]
     fn inline_editors_select_all_only_as_they_open() {
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         let mut text = String::from("Comp 1");
         let mut id = egui::Id::NULL;
         let frame = |ctx: &egui::Context, text: &mut String, id: &mut egui::Id| {
@@ -1388,11 +1957,50 @@ mod tests {
         assert_eq!((r.primary.index.min(r.secondary.index), r.primary.index.max(r.secondary.index)), (ix(0), ix(6)));
     }
 
+    /// A typed edit that ends while its field is disabled. On a linked Angle (Global Light sets it)
+    /// the typed text is dropped; under a dialog that disables the whole window it is committed.
+    #[test]
+    fn a_hot_number_disabled_while_typing_follows_its_value_or_commits() {
+        // (enabled, follows the other value) at the commit.
+        for (enabled, follows) in [(true, false), (false, false), (false, true)] {
+            let ctx = egui::Context::default();
+            crate::framework::install_headless(&ctx);
+            let t = Tokens::for_kind(Default::default());
+            let id = egui::Id::unique("angle");
+            let editing = id.with("editing");
+            ctx.data_mut(|d| d.insert_temp(editing, "77".to_string()));
+            let frame = |enabled: bool, follows: bool, events: Vec<egui::Event>| {
+                let mut typed = None;
+                let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                    let spec = HotSpec { speed: 1.0, range: (-360.0, 360.0), decimals: 1, suffix: "°" };
+                    let flag_ctx = ui.ctx().clone();
+                    let draw = |ui: &mut Ui| ui.add_enabled_ui(enabled, |ui| hot_number_at(ui, pos2(20.0, 20.0), id, 45.0, &spec, &t).1).inner;
+                    let got = if follows { with_follows_other_value(&flag_ctx, || draw(ui)) } else { draw(ui) };
+                    typed = typed.or(got);
+                });
+                out.textures_delta.clear();
+                typed
+            };
+            for _ in 0..3 {
+                assert_eq!(frame(true, false, vec![]), None);
+            }
+            assert!(ctx.memory(|m| m.has_focus(id.with("text"))), "the field is being typed in");
+            let mut typed = None;
+            for events in [vec![key(egui::Key::Enter, egui::Modifiers::NONE)], vec![], vec![]] {
+                typed = typed.or(frame(enabled, follows, events));
+            }
+            let case = format!("enabled: {enabled}, follows: {follows}");
+            assert_eq!(typed, (!follows).then_some(77.0), "{case}");
+            assert_eq!(ctx.data(|d| d.get_temp::<String>(editing)), None, "{case}: the edit ends");
+        }
+    }
+
     /// #581: a field's text edit fills it, so its text and hint sit on the field's middle line
     /// (it was a row at the top of the field, its text high).
     #[test]
     fn field_text_is_vertically_centred() {
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         let t = Tokens::for_kind(Default::default());
         for h in [22.0, 26.0, 30.0] {
             let field = Rect::from_min_size(pos2(20.0, 40.0), vec2(220.0, h));
@@ -1405,5 +2013,167 @@ mod tests {
             let r = got.expect("the field was drawn");
             assert!((r.center().y - field.center().y).abs() < 0.5 && r.height() >= h - 2.5, "{h}: {r:?} in {field:?}");
         }
+    }
+
+    /// The scroll bars' accessible value is a clamped whole percentage, 0 with nothing to scroll.
+    #[test]
+    fn scroll_percent_is_a_clamped_share() {
+        assert_eq!(scroll_percent(0.0, 900.0), 0);
+        assert_eq!(scroll_percent(450.0, 900.0), 50);
+        assert_eq!(scroll_percent(900.0, 900.0), 100);
+        assert_eq!(scroll_percent(5000.0, 900.0), 100);
+        assert_eq!(scroll_percent(-5.0, 900.0), 0);
+        assert_eq!(scroll_percent(10.0, 0.0), 0);
+        assert_eq!(scroll_percent(f32::NAN, 100.0), 0);
+    }
+
+    /// A focused scroll bar steps with the arrows on its own axis, pages, and jumps to either end,
+    /// never leaving its range; keys that are not its own do nothing.
+    #[test]
+    fn scroll_bar_keys_move_it_within_its_range() {
+        use egui::Key::*;
+        assert_eq!(key_scroll(ArrowDown, true, 100.0, 900.0, 300.0), Some(140.0));
+        assert_eq!(key_scroll(ArrowUp, true, 100.0, 900.0, 300.0), Some(60.0));
+        assert_eq!(key_scroll(ArrowRight, false, 100.0, 900.0, 300.0), Some(140.0));
+        assert_eq!(key_scroll(ArrowLeft, false, 10.0, 900.0, 300.0), Some(0.0), "clamped at the start");
+        assert_eq!(key_scroll(PageDown, true, 800.0, 900.0, 300.0), Some(900.0), "clamped at the end");
+        assert_eq!(key_scroll(PageUp, false, 450.0, 900.0, 300.0), Some(150.0));
+        assert_eq!(key_scroll(Home, true, 450.0, 900.0, 300.0), Some(0.0));
+        assert_eq!(key_scroll(End, false, 450.0, 900.0, 300.0), Some(900.0));
+        assert_eq!(key_scroll(ArrowLeft, true, 100.0, 900.0, 300.0), None, "the other axis' arrows are not its own");
+        assert_eq!(key_scroll(ArrowUp, false, 100.0, 900.0, 300.0), None);
+        assert_eq!(key_scroll(A, true, 100.0, 900.0, 300.0), None);
+        assert_eq!(key_scroll(End, true, 0.0, 0.0, 300.0), None, "nothing to scroll: no key is taken");
+        assert_eq!(key_scroll(ArrowDown, true, 0.0, -1.0, 300.0), None);
+    }
+
+    fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    /// Presses are taken in the order they arrived, each repeat counts, and what is not the bar's
+    /// stays for the panel.
+    #[test]
+    fn scroll_bar_key_events_are_processed_in_order() {
+        use egui::Key::*;
+        let none = egui::Modifiers::NONE;
+        let mut events = vec![key(End, none), key(Home, none)];
+        assert_eq!(apply_key_events(&mut events, true, 300.0, 900.0, 300.0), 0.0, "End then Home ends at the start");
+        assert!(events.is_empty());
+        let mut events = vec![key(Home, none), key(End, none)];
+        assert_eq!(apply_key_events(&mut events, true, 300.0, 900.0, 300.0), 900.0, "Home then End ends at the end");
+        let mut events = vec![key(ArrowDown, none); 3];
+        assert_eq!(apply_key_events(&mut events, true, 0.0, 900.0, 300.0), 120.0, "three presses are three steps");
+        let ctrl = egui::Modifiers::CTRL;
+        let mut events = vec![key(ArrowLeft, none), key(End, ctrl), key(Tab, none), key(ArrowDown, none)];
+        assert_eq!(apply_key_events(&mut events, true, 0.0, 900.0, 300.0), 40.0);
+        assert_eq!(events.len(), 3, "the other axis' arrow, Ctrl+End and Tab are left to the panel");
+    }
+
+    /// The bar keeps the arrows of its axis and lets Tab and the other axis go.
+    #[test]
+    fn scroll_bar_focus_filter_follows_its_axis() {
+        let (v, h) = (bar_event_filter(true), bar_event_filter(false));
+        assert!(v.vertical_arrows && !v.horizontal_arrows && !v.tab && !v.escape);
+        assert!(h.horizontal_arrows && !h.vertical_arrows && !h.tab && !h.escape);
+    }
+
+    /// With nothing to scroll the bar is drawn but neither clickable nor a Tab stop.
+    #[test]
+    fn scroll_bar_without_range_is_not_interactive() {
+        assert_eq!(bar_sense(0.0), Sense::hover());
+        assert_eq!(bar_sense(-3.0), Sense::hover());
+        assert_eq!(bar_sense(1.0), Sense::drag(), "a Tab stop that starts dragging on press");
+    }
+
+    /// A track squeezed shorter than it is wide is still horizontal when its caller says so.
+    #[test]
+    fn scroll_bar_axis_can_be_said() {
+        let squeezed = Rect::from_min_size(pos2(0.0, 0.0), vec2(5.0, 8.0));
+        assert!(bar_axis(squeezed, None), "left to its shape it reads as vertical");
+        assert!(!bar_axis(squeezed, Some(false)));
+        assert!(bar_axis(Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 8.0)), Some(true)));
+        assert!(!bar_axis(Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 8.0)), None));
+    }
+
+    /// Assistive technology moves the bar by Increment, Decrement and a set value.
+    #[test]
+    fn scroll_bar_accessibility_requests_move_it_within_its_range() {
+        assert_eq!(accessibility_scroll(100.0, 900.0, 2, None), 180.0);
+        assert_eq!(accessibility_scroll(100.0, 900.0, -5, None), 0.0);
+        assert_eq!(accessibility_scroll(100.0, 900.0, 0, Some(500.0)), 500.0);
+        assert_eq!(accessibility_scroll(100.0, 900.0, 1, Some(500.0)), 540.0);
+        assert_eq!(accessibility_scroll(100.0, 900.0, 0, Some(5000.0)), 900.0);
+        assert_eq!(accessibility_scroll(100.0, 900.0, 0, Some(f64::NAN)), 100.0, "a non-finite value is ignored");
+        assert_eq!(accessibility_scroll(100.0, 0.0, 3, None), 0.0, "nothing to scroll");
+    }
+
+    /// One frame of a vertical bar of `max` with a control right below it, which an arrow press
+    /// would move the focus to unless the bar keeps it.
+    fn arrow_frame(ctx: &egui::Context, events: Vec<egui::Event>, scroll: f32, max: f32) -> f32 {
+        let t = Tokens::for_kind(Default::default());
+        let mut auto = Registry::default();
+        let track = Rect::from_min_size(pos2(20.0, 20.0), vec2(8.0, 100.0));
+        let below = Rect::from_min_size(pos2(20.0, 140.0), vec2(40.0, 20.0));
+        let mut s = scroll;
+        let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            s = scroll_bar(ui, &mut auto, "test.bar", track, scroll, max, &t);
+            ui.interact(below, egui::Id::unique("below"), Sense::click());
+        });
+        output.textures_delta.clear();
+        s
+    }
+
+    /// One frame of a bar whose axis the caller says, on a track squeezed to 5 by 8 points.
+    fn squeezed_frame(ctx: &egui::Context, events: Vec<egui::Event>, scroll: f32) -> f32 {
+        let t = Tokens::for_kind(Default::default());
+        let mut auto = Registry::default();
+        let track = Rect::from_min_size(pos2(20.0, 20.0), vec2(5.0, 8.0));
+        let label = BarLabel { key: "test.squeezed", name: "Squeezed", vertical: false };
+        let mut s = scroll;
+        let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            s = scroll_bar_named(ui, &mut auto, label, track, scroll, 900.0, &t);
+        });
+        output.textures_delta.clear();
+        s
+    }
+
+    /// A horizontal bar on a squeezed track answers Left and Right, not Up and Down.
+    #[test]
+    fn a_squeezed_horizontal_scroll_bar_keeps_its_axis() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::unique("test.squeezed");
+        squeezed_frame(&ctx, vec![], 0.0);
+        ctx.memory_mut(|m| m.request_focus(id));
+        squeezed_frame(&ctx, vec![], 0.0);
+        squeezed_frame(&ctx, vec![], 0.0);
+        let none = egui::Modifiers::NONE;
+        assert_eq!(squeezed_frame(&ctx, vec![key(egui::Key::ArrowRight, none)], 0.0), 40.0, "Right pans");
+        assert_eq!(squeezed_frame(&ctx, vec![key(egui::Key::ArrowDown, none)], 40.0), 40.0, "Down does not");
+    }
+
+    /// Repeated Down presses keep scrolling the focused bar and never hand the focus to the control
+    /// below it; a bar with nothing to scroll does not take the focus.
+    #[test]
+    fn a_focused_scroll_bar_keeps_the_focus_across_repeated_arrows() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::unique("test.bar");
+        arrow_frame(&ctx, vec![], 0.0, 900.0);
+        ctx.memory_mut(|m| m.request_focus(id));
+        arrow_frame(&ctx, vec![], 0.0, 900.0);
+        arrow_frame(&ctx, vec![], 0.0, 900.0);
+        assert!(ctx.memory(|m| m.has_focus(id)), "the bar has the focus");
+        let mut s = 0.0;
+        for presses in 1..=3 {
+            s = arrow_frame(&ctx, vec![key(egui::Key::ArrowDown, egui::Modifiers::NONE)], s, 900.0);
+            assert_eq!(s, 40.0 * presses as f32, "press {presses} scrolls one step");
+            assert!(ctx.memory(|m| m.has_focus(id)), "the focus stays on the bar after press {presses}");
+        }
+        let ctx = egui::Context::default();
+        arrow_frame(&ctx, vec![], 0.0, 0.0);
+        ctx.memory_mut(|m| m.request_focus(id));
+        arrow_frame(&ctx, vec![], 0.0, 0.0);
+        arrow_frame(&ctx, vec![], 0.0, 0.0);
+        assert!(!ctx.memory(|m| m.has_focus(id)), "a bar with no range is not a Tab stop");
     }
 }

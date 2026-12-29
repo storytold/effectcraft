@@ -5,7 +5,7 @@
 
 use effectcraft_engine::render::RenderOpts;
 use effectcraft_engine::{Session, footage_reload};
-use effectcraft_project::{Footage, ItemId, ItemKind};
+use effectcraft_project::{Footage, ItemId, ItemKind, Proxy, render_queue::RenderStatus};
 use effectcraft_psd::Rect;
 use effectcraft_psd::write::*;
 use effectcraft_time::Tick;
@@ -34,10 +34,14 @@ fn flat(rgba: [f32; 4], extra: bool) -> Vec<u8> {
     write(&d)
 }
 
-/// Write `bytes` to `path` so its modification time moves even on coarse file systems.
+/// Write `bytes` to `path` so its modification time moves even on coarse file systems. The file
+/// is replaced in one step, as an application's save does: written in place, a watcher looking
+/// every 20 ms can see it empty or half written and report the one save twice.
 fn save(path: &str, bytes: &[u8]) {
     std::thread::sleep(std::time::Duration::from_millis(30));
-    std::fs::write(path, bytes).unwrap();
+    let part = format!("{path}.part");
+    std::fs::write(&part, bytes).unwrap();
+    std::fs::rename(&part, path).unwrap();
 }
 
 fn footage(s: &Session, id: ItemId) -> Footage {
@@ -147,7 +151,7 @@ fn a_file_still_being_written_is_tried_again() {
 }
 
 /// The desktop app's watcher ([`footage_reload::Watcher`]) notices a footage file another app
-/// saved, hands its stamps over once, and reloads it through [`footage_reload::apply_stamps`];
+/// saved, hands its stamps over once, and reloads it through [`footage_reload::Scan::apply`];
 /// while nothing changes it hands over nothing (so the interface is never woken for it).
 #[test]
 fn the_watcher_notices_a_footage_file_changed_on_disk() {
@@ -186,14 +190,14 @@ fn the_watcher_notices_a_footage_file_changed_on_disk() {
         }
     };
     // First look: remembered, nothing to reload.
-    assert_eq!(footage_reload::apply_stamps(&mut s, next(&w, 1)).unwrap(), json!({"files": 0, "reloaded": 0}));
+    assert_eq!(next(&w, 1).apply(&mut s).unwrap(), json!({"files": 0, "reloaded": 0}));
     assert_eq!(wakes.load(Ordering::SeqCst), 1);
     std::thread::sleep(fast * 15);
     assert!(w.take().is_none(), "an unchanged file is never reported");
     assert_eq!(wakes.load(Ordering::SeqCst), 1, "and never wakes the interface");
     // Saved in another app: reported once, reloaded, shown.
     save(&path, &flat(GREEN, true));
-    assert_eq!(footage_reload::apply_stamps(&mut s, next(&w, 2)).unwrap(), json!({"files": 1, "reloaded": 1}));
+    assert_eq!(next(&w, 2).apply(&mut s).unwrap(), json!({"files": 1, "reloaded": 1}));
     assert!(near(pixel(&s, cid, 32, 24), GREEN));
     assert_eq!(wakes.load(Ordering::SeqCst), 2);
     std::thread::sleep(fast * 10);
@@ -320,4 +324,79 @@ fn background_import_refreshes_layered_sources_before_the_probe_job_finishes() {
     assert!(near(pixel(&s, s.active_comp_id().unwrap(), 32, 24), BLUE));
     std::fs::remove_file(path).unwrap();
     std::fs::remove_file(other).unwrap();
+}
+
+/// Generate both movies from our own solid, then save their probed metadata before
+/// replacing either file. Each render reopens with a fresh decoder cache (#5064).
+fn movie_project(dir: &std::path::Path) -> ItemId {
+    let source = dir.join("original.webm");
+    let proxy = dir.join("proxy.webm");
+    let mut maker = effectcraft_host::session();
+    maker.execute("comp.new", json!({"name":"Red","width":64,"height":48,"frameRate":10,"duration":0.1})).unwrap();
+    maker.execute("layer.newSolid", json!({"name":"Red","color":"#ff0000"})).unwrap();
+    maker.execute("renderQueue.add", json!({"comp":"Red","format":"webm","output":source})).unwrap();
+    maker.execute("renderQueue.render", json!({"wait":true})).unwrap();
+    std::fs::copy(&source, &proxy).unwrap();
+
+    let (mut s, item, comp) = flat_in_comp(source.to_str().unwrap());
+    assert!(pixel(&s, comp, 32, 24)[0] > 0.5);
+    let footage = effectcraft_media::probe(&proxy).unwrap();
+    std::sync::Arc::make_mut(&mut s.project).item_mut(item).unwrap().proxy = Some(Box::new(Proxy { footage, enabled: false }));
+    s.execute("file.saveAs", json!({"path":dir.join("movie.ecproj")})).unwrap();
+    comp
+}
+
+fn render_movie(dir: &std::path::Path, comp: ItemId, proxy_use: &str, allow_missing: bool, visible: bool) -> RenderStatus {
+    let mut s = effectcraft_host::session();
+    s.execute("file.open", json!({"path":dir.join("movie.ecproj")})).unwrap();
+    std::sync::Arc::make_mut(&mut s.project).comp_mut(comp).unwrap().layers[0].switches.video = visible;
+    let params = json!({"comp":comp.0,"format":"gif","output":dir.join("out.gif"),"proxyUse":proxy_use,"timeSpan":"custom","start":0,"duration":1.0/30.0});
+    s.execute("renderQueue.add", params).unwrap();
+    // Reopen the saved queue so no live probe or cached frame can supply the picture.
+    let queued = dir.join("queued.ecproj");
+    s.execute("file.saveAs", json!({"path":queued})).unwrap();
+    drop(s);
+    let mut s = effectcraft_host::session();
+    s.execute("file.open", json!({"path":queued})).unwrap();
+    s.execute("renderQueue.render", json!({"wait":true,"allowMissing":allow_missing})).unwrap();
+    s.project.render_queue[0].status.clone()
+}
+
+#[test]
+fn strict_movie_export_preserves_output_when_the_first_picture_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let comp = movie_project(dir);
+    let out = dir.join("out.gif");
+    std::fs::write(dir.join("original.webm"), b"plain text replaced the movie file.").unwrap();
+    std::fs::write(&out, b"prior deliverable").unwrap();
+    let status = render_movie(dir, comp, "none", false, true);
+    assert!(matches!(&status, RenderStatus::Failed(why) if why.contains("original.webm")), "{status:?}");
+    assert_eq!(std::fs::read(&out).unwrap(), b"prior deliverable");
+    assert_eq!(render_movie(dir, comp, "none", true, true), RenderStatus::Done);
+    assert!(std::fs::read(out).unwrap().starts_with(b"GIF"));
+}
+
+#[test]
+fn strict_movie_export_requires_only_the_visible_selected_picture() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let comp = movie_project(dir);
+    let original = dir.join("original.webm");
+    let proxy = dir.join("proxy.webm");
+    std::fs::write(&original, b"plain text").unwrap();
+    assert_eq!(render_movie(dir, comp, "none", false, false), RenderStatus::Done);
+    assert_eq!(render_movie(dir, comp, "all", false, true), RenderStatus::Done);
+
+    let mut options = gif::DecodeOptions::new();
+    options.set_color_output(gif::ColorOutput::RGBA);
+    let mut decoder = options.read_info(std::fs::File::open(dir.join("out.gif")).unwrap()).unwrap();
+    let frame = decoder.read_next_frame().unwrap().unwrap();
+    assert!(frame.buffer.as_chunks::<4>().0.iter().any(|p| p[0] > 128 && p[3] > 0), "expected red from the selected proxy");
+    drop(decoder);
+
+    std::fs::copy(&proxy, original).unwrap();
+    std::fs::write(proxy, b"plain text").unwrap();
+    let status = render_movie(dir, comp, "all", false, true);
+    assert!(matches!(&status, RenderStatus::Failed(why) if why.contains("proxy.webm")), "{status:?}");
 }

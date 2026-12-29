@@ -7,13 +7,13 @@
 use effectcraft_effects::EffectCtx;
 
 use crate::context::{Enc, GpuImage, Params};
-use crate::effects::{GBuf, gaussian_blur};
+use crate::effects::{GBuf, gaussian_blur, rgb};
 
 /// Compute entry points in `fx_light.wgsl`.
 pub(crate) const KERNELS: &[&str] = &["flt_rays", "flt_burst", "flt_sweep", "flt_wipe"];
 
 /// Effect ids implemented here.
-pub(crate) const IDS: &[&str] = &["ec.generate.cclightrays", "ec.generate.cclightburst", "ec.generate.cclightsweep", "ec.transition.cclightwipe"];
+pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::LIGHT;
 
 /// Run effect `id` (one of [`IDS`]); `None` = this parameter combination runs on the CPU.
 pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
@@ -34,13 +34,13 @@ fn run(e: &mut Enc, entry: &str, p: &Params, mut b: GBuf, aux: Option<&GpuImage>
     Some(b)
 }
 
-fn rgb(c: [f32; 4]) -> [f32; 4] {
-    [c[0], c[1], c[2], 0.0]
-}
-
-// ---------------------------------------------------------------- CC Light Rays / Burst (generate2.rs)
+// CC Light Rays / Burst (generate2.rs)
 
 fn light_rays(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+    // Not on the GPU path: Toward Center or Allow Brightening off; the CPU effect renders it.
+    if ctx.params.e("direction") == 1 || !ctx.params.get("allowBrightening").is_none_or(|v| v.as_bool()) {
+        return None;
+    }
     let pr = ctx.params;
     let c = b.to_px(pr.v2("center"));
     let k = (pr.f("intensity") / 100.0 * 0.5).clamp(0.0, 0.95);
@@ -56,6 +56,10 @@ fn light_rays(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
 }
 
 fn light_burst(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+    // Not on the GPU path: Halo Alpha off; the CPU effect renders it.
+    if !ctx.params.get("haloAlpha").is_none_or(|v| v.as_bool()) {
+        return None;
+    }
     let pr = ctx.params;
     let c = b.to_px(pr.v2("center"));
     let inten = (pr.f("intensity") / 100.0) as f32;
@@ -71,7 +75,7 @@ fn light_burst(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "flt_burst", &p, b, None)
 }
 
-// ---------------------------------------------------------------- CC Light Sweep (generate2.rs)
+// CC Light Sweep (generate2.rs)
 
 fn light_sweep(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
@@ -91,7 +95,7 @@ fn light_sweep(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "flt_sweep", &p, b, Some(&soft))
 }
 
-// ---------------------------------------------------------------- CC Light Wipe (transition.rs)
+// CC Light Wipe (transition.rs)
 
 fn light_wipe(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;

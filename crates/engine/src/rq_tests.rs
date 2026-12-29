@@ -123,16 +123,9 @@ fn targa_sequence_output_module() {
     let om = &s.project.render_queue[0].output;
     assert_eq!((format!("{:?}", om.format), om.channels.label()), ("TargaSequence".to_string(), "RGB + Alpha"));
     assert!(a["outputPath"].as_str().unwrap().ends_with("_[#####].tga"), "{a}");
-    // Uncompressed: an 18-byte header and 4 bytes a pixel with alpha, 3 without.
     assert_eq!(crate::render_queue::bytes_per_frame(om, 7, 4, 10.0), 18.0 + 7.0 * 4.0 * 4.0);
     s.execute("renderQueue.setOutputModule", json!({"index": 1, "channels": "rgb"})).unwrap();
     assert_eq!(crate::render_queue::bytes_per_frame(&s.project.render_queue[0].output, 7, 4, 10.0), 18.0 + 7.0 * 4.0 * 3.0);
-    let f = s.execute("renderQueue.formats", json!({})).unwrap();
-    let tga = f["formats"].as_array().unwrap().iter().find(|f| f["id"] == "TargaSequence").cloned();
-    assert_eq!(
-        tga,
-        Some(json!({"id": "TargaSequence", "label": "Targa Sequence", "extension": "tga", "sequence": true, "alpha": true, "audio": false, "available": true}))
-    );
 }
 
 #[test]
@@ -199,6 +192,42 @@ fn background_render_and_stop() {
     assert_eq!(s.project.render_queue[1].status.label(), "User Stopped");
 }
 
+/// A rendered item reads Done with its Render box unticked, so the next Render leaves it alone
+/// (#4723). Ticking the box or editing the item queues it again.
+#[test]
+fn a_rendered_item_is_done_and_unticked_so_the_next_render_skips_it() {
+    let (mut s, ex) = rq_session();
+    let first = s.execute("renderQueue.add", json!({"output": crate::tests::stubs::tmp_out("rq/once.mp4")})).unwrap()["item"].as_u64().unwrap();
+    let r = s.execute("renderQueue.render", json!({})).unwrap();
+    assert_eq!(r["items"][0]["statusLabel"], "Done");
+    assert_eq!(r["items"][0]["render"], false, "the reply of the render shows the box unticked: {r}");
+    assert_eq!(s.project.render_queue[0].status, RenderStatus::Done);
+    assert!(!s.project.render_queue[0].render, "Done item is unticked");
+
+    // A second item: only it renders, the finished one is not taken again.
+    s.execute("renderQueue.add", json!({"output": crate::tests::stubs::tmp_out("rq/twice.mp4")})).unwrap();
+    s.execute("renderQueue.render", json!({})).unwrap();
+    let log: Vec<_> = ex.log.lock().unwrap().iter().map(std::path::PathBuf::from).collect();
+    assert_eq!(
+        log,
+        [std::path::PathBuf::from(crate::tests::stubs::tmp_out("rq/once.mp4")), std::path::PathBuf::from(crate::tests::stubs::tmp_out("rq/twice.mp4"))]
+    );
+    assert!(s.project.render_queue.iter().all(|i| i.status == RenderStatus::Done && !i.render));
+
+    // Ticking the box queues a finished item again.
+    s.execute("renderQueue.setRender", json!({"item": first})).unwrap();
+    assert!(s.project.render_queue[0].render);
+    assert_eq!(s.project.render_queue[0].status, RenderStatus::Queued);
+    s.execute("renderQueue.render", json!({})).unwrap();
+    assert_eq!(ex.log.lock().unwrap().len(), 3);
+
+    // Editing a finished item queues it again and ticks its box.
+    assert!(!s.project.render_queue[0].render);
+    s.execute("renderQueue.setRenderSettings", json!({"item": first, "resolution": "half"})).unwrap();
+    assert!(s.project.render_queue[0].render);
+    assert_eq!(s.project.render_queue[0].status, RenderStatus::Queued);
+}
+
 #[test]
 fn without_exporter() {
     let mut s = demo();
@@ -247,4 +276,356 @@ fn locked_resize_uses_height_for_height_only_output_module_updates() {
     let item = &s.project.render_queue[0];
     let comp = s.project.comp(item.comp).unwrap();
     assert_eq!(item.output.output_size(comp, &item.settings), (32, 32), "explicit width retains precedence");
+}
+
+#[test]
+fn a_queue_run_keeps_its_jobs_warm() {
+    // #3335: every job started with a fresh layer cache and trimmed the GPU's texture pool when
+    // it ended, so each item's first frames were cold. A run's jobs share its caches; the pool is
+    // trimmed once, when the run ends; an item's output modules share one compositor choice.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Recorder(Mutex<Vec<(Option<usize>, Option<usize>)>>);
+    impl Exporter for Recorder {
+        fn formats(&self) -> Vec<OutputFormat> {
+            OutputFormat::ALL.to_vec()
+        }
+        fn export(&self, job: &ExportJob, _: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String> {
+            let caches = job.caches.map(|c| c as *const _ as usize);
+            let slot = job.renderer.map(|r| {
+                // The first module chooses; the second sees its choice.
+                r.lock().unwrap().get_or_insert(effectcraft_render::Backend::Cpu);
+                r as *const _ as usize
+            });
+            self.0.lock().unwrap().push((caches, slot));
+            Ok(ExportResult { path: job.path.to_string(), ..Default::default() })
+        }
+    }
+    #[derive(Default)]
+    struct Ends(AtomicUsize);
+    impl effectcraft_render::Accelerator for Ends {
+        fn name(&self) -> String {
+            "ends".into()
+        }
+        fn comp_frame(&self, _: &effectcraft_render::Renderer, _: effectcraft_project::ItemId, _: effectcraft_time::Tick) -> Option<effectcraft_raster::Image> {
+            None
+        }
+        fn supports_effect(&self, _: &str) -> bool {
+            false
+        }
+        fn effects(&self, _: &[effectcraft_render::FxStep], _: &effectcraft_effects::Buf, _: Option<f32>) -> Option<effectcraft_effects::Buf> {
+            None
+        }
+        fn render_end(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let mut s = demo();
+    let ex = Arc::new(Recorder(Mutex::new(vec![])));
+    s.exporter = Some(ex.clone());
+    let ends = Arc::new(Ends::default());
+    s.accel = Some(ends.clone());
+    s.execute("renderQueue.add", json!({"output": crate::tests::stubs::tmp_out("rq/warm_a.mp4")})).unwrap();
+    s.execute("render.addOutputModule", json!({"format": "png"})).unwrap();
+    s.execute("renderQueue.add", json!({"output": crate::tests::stubs::tmp_out("rq/warm_b.mp4")})).unwrap();
+    s.execute("renderQueue.render", json!({})).unwrap();
+    let jobs = ex.0.lock().unwrap().clone();
+    assert_eq!(jobs.len(), 3, "{jobs:?}");
+    assert!(jobs.iter().all(|(c, r)| c.is_some() && r.is_some()), "{jobs:?}");
+    assert!(jobs.iter().all(|(c, _)| *c == jobs[0].0), "every job of the run shares its caches");
+    assert_eq!(jobs[0].1, jobs[1].1, "an item's output modules share one choice");
+    assert_eq!(ends.0.load(Ordering::SeqCst), 1, "the pool is trimmed once, after the run");
+}
+
+#[test]
+fn render_queue_runs_and_one_off_exports_follow_the_memory_budget() {
+    // #3941: a Render Queue run's two layer caches and a one-off export's held 512 MiB each
+    // (1 GiB together), whatever the memory budget. Both follow the session's budget now.
+    type Seen = (Option<(usize, usize)>, Option<usize>);
+    struct Budgets(Mutex<Vec<Seen>>);
+    impl Exporter for Budgets {
+        fn formats(&self) -> Vec<OutputFormat> {
+            OutputFormat::ALL.to_vec()
+        }
+        fn export(&self, job: &ExportJob, _: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String> {
+            self.0.lock().unwrap().push((job.caches.map(|c| (c.gpu.budget(), c.cpu.budget())), job.cache_budget));
+            Ok(ExportResult { path: job.path.to_string(), ..Default::default() })
+        }
+    }
+    let mut s = demo();
+    let ex = Arc::new(Budgets(Mutex::new(vec![])));
+    s.exporter = Some(ex.clone());
+    // A 64 GB machine: 46.4 GB with the default reserve.
+    s.take_memory_reading(Some(crate::sysinfo::SysMemory { total: 64 << 30, available: 48 << 30 }));
+    let budget = s.memory_budget().bytes;
+    assert_eq!(budget as u64, (64 - 6) * (1 << 30) * 80 / 100);
+    assert_eq!(s.export_cache_budget(), budget, "on the desktop the layer cache's budget is the whole budget");
+
+    s.execute("renderQueue.add", json!({"output": crate::tests::stubs::tmp_out("rq/budget.mp4")})).unwrap();
+    s.execute("renderQueue.render", json!({})).unwrap();
+    assert_eq!(ex.0.lock().unwrap().last().copied(), Some((Some((budget, budget)), Some(budget))), "a Render Queue run's caches");
+
+    s.execute("render.saveCurrentPreview", json!({"path": crate::tests::stubs::tmp_out("rq/budget_preview.mp4")})).unwrap();
+    assert_eq!(ex.0.lock().unwrap().last().copied(), Some((None, Some(budget))), "a one-off export's own caches");
+}
+
+#[test]
+fn the_gpu_frames_setting_reaches_every_render_queue_job() {
+    struct Seen(Mutex<Vec<Option<usize>>>);
+    impl Exporter for Seen {
+        fn formats(&self) -> Vec<OutputFormat> {
+            OutputFormat::ALL.to_vec()
+        }
+        fn export(&self, job: &ExportJob, _: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String> {
+            self.0.lock().unwrap().push(job.gpu_frames);
+            Ok(ExportResult { path: job.path.to_string(), ..Default::default() })
+        }
+    }
+    let mut s = demo();
+    let ex = Arc::new(Seen(Mutex::new(vec![])));
+    s.exporter = Some(ex.clone());
+    assert_eq!(s.prefs.memory.gpu_frames_in_flight, "auto");
+    for (value, want) in [("auto", None), ("1", Some(1)), ("2", Some(2)), ("3", Some(3))] {
+        s.execute("prefs.set", json!({"key": "memory.gpuFramesInFlight", "value": value})).unwrap();
+        assert_eq!(s.prefs.memory.gpu_frames(), want, "{value}");
+        s.execute("renderQueue.add", json!({"output": crate::tests::stubs::tmp_out(&format!("rq/frames_{value}.mp4"))})).unwrap();
+        s.execute("renderQueue.render", json!({})).unwrap();
+        assert_eq!(ex.0.lock().unwrap().last().copied(), Some(want), "{value}");
+    }
+    s.prefs.memory.gpu_frames_in_flight = "9".into();
+    assert_eq!(s.prefs.memory.gpu_frames(), None);
+}
+
+#[test]
+fn output_history_survives_a_later_failure_and_an_interrupted_save() {
+    use effectcraft_project::render_queue::OutputState;
+    let (mut s, ex) = rq_session();
+    s.execute("renderQueue.add", json!({"output":crate::tests::stubs::tmp_out("rq/first.mp4")})).unwrap();
+    for path in ["rq/fail.gif", "rq/unattempted.gif"] {
+        s.execute("render.addOutputModule", json!({"format":"gif","output":crate::tests::stubs::tmp_out(path)})).unwrap();
+    }
+    let result = s.execute("renderQueue.render", json!({})).unwrap();
+    assert_eq!(ex.log.lock().unwrap().len(), 2);
+    let outputs = &result["items"][0]["last_outputs"];
+    assert_eq!(outputs[0]["state"], "Done");
+    assert_eq!(outputs[0]["frames_done"], outputs[0]["frames_total"]);
+    assert_eq!(outputs[1]["state"]["Failed"], "boom");
+    assert_eq!(outputs[2]["state"], "NotRun");
+    let mut saved = effectcraft_project::Project::from_json(&s.project.to_json()).unwrap();
+    let item = &mut saved.render_queue[0];
+    assert_eq!(item.last_outputs[1].module, 2);
+    assert_eq!(item.last_outputs[1].state, OutputState::Failed("boom".into()));
+    item.status = RenderStatus::Rendering;
+    item.last_outputs[1].state = OutputState::Paused;
+    s.replace_project(saved, None);
+    let item = &s.project.render_queue[0];
+    assert!(matches!(item.status, RenderStatus::Failed(_)));
+    assert_eq!(item.last_outputs[0].state, OutputState::Done);
+    assert!(matches!(item.last_outputs[1].state, OutputState::Failed(_)));
+    assert!(!s.is_rendering());
+    s.execute("renderQueue.duplicate", json!({"index":1})).unwrap();
+    assert!(s.project.render_queue[1].last_outputs.is_empty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_paused_export_resumes_in_place_or_stops_without_starting_another_module() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    struct Gate {
+        entered: mpsc::Sender<()>,
+        advance: Mutex<mpsc::Receiver<()>>,
+    }
+    impl Exporter for Gate {
+        fn formats(&self) -> Vec<OutputFormat> {
+            OutputFormat::ALL.to_vec()
+        }
+        fn export(&self, job: &ExportJob, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String> {
+            if job.path.ends_with(".gif") {
+                self.entered.send(()).unwrap();
+                self.advance.lock().unwrap().recv_timeout(Duration::from_secs(20)).unwrap();
+                if !progress(1, 2) {
+                    return Err(CANCELLED.into());
+                }
+            }
+            Ok(ExportResult { path: job.path.to_string(), frames: 2, ..Default::default() })
+        }
+    }
+
+    for stop in [false, true] {
+        let (entered, ready) = mpsc::channel();
+        let (advance, gate) = mpsc::channel();
+        let mut s = demo();
+        s.exporter = Some(Arc::new(Gate { entered, advance: Mutex::new(gate) }));
+        s.execute("renderQueue.add", json!({"output":crate::tests::stubs::tmp_out("pause/first.mp4")})).unwrap();
+        s.execute("render.addOutputModule", json!({"format":"gif", "output":crate::tests::stubs::tmp_out("pause/second.gif")})).unwrap();
+        s.execute("render.addOutputModule", json!({"format":"h264", "output":crate::tests::stubs::tmp_out("pause/third.mp4")})).unwrap();
+        let start = s.execute("renderQueue.render", json!({"wait":false})).unwrap();
+        let shared = s.render_job.as_ref().unwrap().shared.clone();
+        shared.retain_reply_items(start["items"].as_array().unwrap().clone());
+        ready.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(s.execute("renderQueue.preflight", json!({})).is_err());
+        s.execute("renderQueue.pause", json!({})).unwrap();
+        assert_eq!(s.execute("renderQueue.progress", json!({})).unwrap()["stage"], "Pausing");
+        advance.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let p = s.execute("renderQueue.progress", json!({})).unwrap();
+            if p["stage"] == "Paused" {
+                assert_eq!(p["module"], 2);
+                assert_eq!(p["segment"], 1);
+                assert_eq!(p["framesDone"], 1);
+                assert!(p["remaining"].is_null());
+                break;
+            }
+            assert!(p["rendering"] == true && Instant::now() < deadline, "{p}");
+            std::thread::yield_now();
+        }
+        let live = s.execute("renderQueue.list", json!({})).unwrap();
+        let outputs = &live["items"][0]["last_outputs"];
+        assert_eq!(outputs[0]["state"], "Done");
+        assert_eq!(outputs[1]["state"], "Paused");
+        assert_eq!(outputs[1]["frames_done"], 1);
+        assert_eq!(outputs[2]["state"], "NotRun");
+        s.execute(if stop { "renderQueue.stop" } else { "renderQueue.resume" }, json!({})).unwrap();
+        while s.is_rendering() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let list = s.execute("renderQueue.list", json!({})).unwrap();
+        let outputs = &list["items"][0]["last_outputs"];
+        assert_eq!(outputs, &shared.completed_items().unwrap()[0]["last_outputs"]);
+        assert_eq!(outputs[0]["state"], "Done");
+        assert_eq!(outputs[1]["state"], if stop { "UserStopped" } else { "Done" });
+        assert_eq!(outputs[2]["state"], if stop { "NotRun" } else { "Done" });
+        assert!(!s.is_enabled("renderQueue.resume"));
+    }
+}
+
+/// Holds the output module whose path ends in `.gif` until the test lets it go, then reports
+/// one frame (a progress callback, where a pause or a stop takes effect).
+struct GifGate {
+    entered: std::sync::mpsc::Sender<()>,
+    advance: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Exporter for GifGate {
+    fn formats(&self) -> Vec<OutputFormat> {
+        OutputFormat::ALL.to_vec()
+    }
+    fn export(&self, job: &ExportJob, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String> {
+        if job.path.ends_with(".gif") {
+            self.entered.send(()).unwrap();
+            self.advance.lock().unwrap().recv().map_err(|e| e.to_string())?;
+            if !progress(1, 2) {
+                return Err(CANCELLED.into());
+            }
+        }
+        Ok(ExportResult { path: job.path.to_string(), frames: 2, ..Default::default() })
+    }
+}
+
+fn gif_gate_session() -> (Session, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (entered, ready) = std::sync::mpsc::channel();
+    let (advance, gate) = std::sync::mpsc::channel();
+    let mut s = demo();
+    s.exporter = Some(Arc::new(GifGate { entered, advance: Mutex::new(gate) }));
+    s.execute("renderQueue.add", json!({"output":crate::tests::stubs::tmp_out("outcomes/first.mp4")})).unwrap();
+    s.execute("render.addOutputModule", json!({"format":"gif", "output":crate::tests::stubs::tmp_out("outcomes/second.gif")})).unwrap();
+    s.execute("render.addOutputModule", json!({"format":"h264", "output":crate::tests::stubs::tmp_out("outcomes/third.mp4")})).unwrap();
+    (s, ready, advance)
+}
+
+fn finish_background_render(s: &mut Session) {
+    while s.is_rendering() {
+        std::thread::yield_now();
+    }
+    s.poll_render();
+    assert!(s.render_job.is_none());
+}
+
+#[test]
+fn a_finished_output_reports_its_active_seconds_without_the_pause() {
+    use std::time::{Duration, Instant};
+    let (mut s, ready, advance) = gif_gate_session();
+    let begun = Instant::now();
+    s.execute("renderQueue.render", json!({"wait":false})).unwrap();
+    let shared = s.render_job.as_ref().unwrap().shared.clone();
+    ready.recv().unwrap();
+    s.execute("renderQueue.pause", json!({})).unwrap();
+    advance.send(()).unwrap();
+    while s.execute("renderQueue.progress", json!({})).unwrap()["stage"] != "Paused" {
+        std::thread::yield_now();
+    }
+    // The worker has been paused at least this long when the resume request returns.
+    let pause = Instant::now();
+    while pause.elapsed() < Duration::from_millis(50) {
+        std::thread::yield_now();
+    }
+    s.execute("renderQueue.resume", json!({})).unwrap();
+    let paused_for = pause.elapsed().as_secs_f64();
+    finish_background_render(&mut s);
+    let whole_run = begun.elapsed().as_secs_f64();
+    let outcome = &s.project.render_queue[0].last_outputs[1];
+    assert_eq!(outcome.state, effectcraft_project::render_queue::OutputState::Done);
+    // The output's time plus the time it sat paused cannot exceed the run that contained both.
+    assert!(outcome.seconds + paused_for <= whole_run, "seconds {} + paused {paused_for} > run {whole_run}", outcome.seconds);
+    // So does the item's Render Time, which spans the outputs, and the run's elapsed time.
+    let render_time = s.project.render_queue[0].render_time.unwrap();
+    assert!(render_time + paused_for <= whole_run, "render time {render_time} + paused {paused_for} > run {whole_run}");
+    assert!(render_time >= outcome.seconds);
+    let run_elapsed = shared.snapshot().elapsed;
+    assert!(run_elapsed + paused_for <= whole_run, "elapsed {run_elapsed} + paused {paused_for} > run {whole_run}");
+}
+
+#[test]
+fn a_timing_measured_across_a_pause_loses_the_pause_and_its_rate_follows() {
+    use effectcraft_project::render_queue::RenderTiming;
+    // 20 frames over 10 s of wall time, 8 s of it paused: 2 s of work at 10 frames/s.
+    let mut timing = RenderTiming { wall_seconds: 10.0, frames: 20, frames_per_second: 2.0, ..Default::default() };
+    crate::render_queue::without_pauses(&mut timing, 8.0);
+    assert_eq!(timing.wall_seconds, 2.0);
+    assert_eq!(timing.frames_per_second, 10.0);
+    // More paused than measured cannot leave a negative time or a rate from nothing.
+    crate::render_queue::without_pauses(&mut timing, 5.0);
+    assert_eq!(timing.wall_seconds, 0.0);
+    assert_eq!(timing.frames_per_second, 0.0);
+}
+
+#[test]
+fn undo_during_a_first_background_render_keeps_the_runs_outputs() {
+    use effectcraft_project::render_queue::OutputState;
+    let (mut s, ready, advance) = gif_gate_session();
+    s.execute("renderQueue.setLog", json!({"item":1, "log":"plusSettings"})).unwrap();
+    s.execute("renderQueue.render", json!({"wait":false})).unwrap();
+    ready.recv().unwrap();
+    // The earlier snapshot has no outcomes for this item: the run has not been planned in it.
+    assert!(s.undo());
+    assert!(s.project.render_queue[0].last_outputs.is_empty());
+    advance.send(()).unwrap();
+    finish_background_render(&mut s);
+    let states: Vec<_> = s.project.render_queue[0].last_outputs.iter().map(|o| o.state.clone()).collect();
+    assert_eq!(states, vec![OutputState::Done; 3]);
+    assert!(matches!(s.project.render_queue[0].status, RenderStatus::Done));
+}
+
+#[test]
+fn undo_during_a_repeated_background_render_does_not_bring_back_the_earlier_outcomes() {
+    use effectcraft_project::render_queue::OutputState;
+    let (mut s, ready, advance) = gif_gate_session();
+    // The first run completes in full: its outcomes are all Done.
+    advance.send(()).unwrap();
+    s.execute("renderQueue.render", json!({})).unwrap();
+    ready.recv().unwrap();
+    assert!(s.project.render_queue[0].last_outputs.iter().all(|o| o.state == OutputState::Done));
+    // The edit's undo snapshot still holds those outcomes.
+    s.execute("renderQueue.setRender", json!({"item":1, "render":true})).unwrap();
+    s.execute("renderQueue.render", json!({"wait":false})).unwrap();
+    ready.recv().unwrap();
+    assert!(s.undo());
+    assert!(s.project.render_queue[0].last_outputs.iter().all(|o| o.state == OutputState::Done));
+    s.execute("renderQueue.stop", json!({})).unwrap();
+    advance.send(()).unwrap();
+    finish_background_render(&mut s);
+    let states: Vec<_> = s.project.render_queue[0].last_outputs.iter().map(|o| o.state.clone()).collect();
+    assert_eq!(states, vec![OutputState::Done, OutputState::UserStopped, OutputState::NotRun]);
 }

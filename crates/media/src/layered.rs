@@ -1,7 +1,7 @@
 //! Layered and vector stills: Photoshop documents (`effectcraft-psd`: the merged image, or one
 //! layer for footage imported as a composition) and vector files rasterised at any scale: SVG
-//! (`effectcraft-svg`), PDF / Illustrator / EPS (`effectcraft-pdf`; one layer of the file for
-//! footage imported as a composition).
+//! (`effectcraft-svg`), PDF / Illustrator / EPS and the PDF a VectorCraft document carries
+//! (`effectcraft-pdf`; one layer of the file for footage imported as a composition).
 
 use effectcraft_project::{AlphaMode, Footage};
 use effectcraft_raster::Image;
@@ -14,19 +14,20 @@ fn is_svg(path: &str, bytes: &[u8]) -> bool {
 }
 
 /// The vector document of an SVG / PDF / AI / EPS file (`None` for other formats): page
-/// `page` of a PDF, restricted to the footage's layer when it names one.
+/// `page` of a PDF framed as `framing` says, restricted to the footage's layer when it names one.
 pub fn vector_doc(
     path: &str,
     bytes: &[u8],
     layer: Option<&effectcraft_project::SourceLayer>,
     page: u32,
+    framing: effectcraft_pdf::Framing,
 ) -> Option<std::result::Result<effectcraft_svg::Doc, String>> {
     if is_svg(path, bytes) {
         return Some(effectcraft_svg::parse(bytes).map_err(|e| format!("{path}: {e}")));
     }
     effectcraft_pdf::sniff(bytes)?;
     Some(
-        effectcraft_pdf::parse_page(bytes, page as usize)
+        effectcraft_pdf::parse_page_framed(bytes, page as usize, framing)
             .map(|d| match layer {
                 Some(l) => effectcraft_pdf::layer_doc_with_sizes(&d, l.index as usize, l.layer_size).0,
                 None => d,
@@ -43,11 +44,14 @@ fn is_pdf_like(path: &str, bytes: &[u8]) -> bool {
 /// Whether `bytes` (the first 64 KiB suffice) are a Photoshop or vector file [`probe`] handles.
 #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 pub(crate) fn sniff(path: &str, bytes: &[u8]) -> bool {
-    effectcraft_psd::is_psd(bytes) || is_svg(path, bytes) || is_pdf_like(path, bytes)
+    effectcraft_psd::is_psd(bytes) || crate::pcraft::sniff(path, bytes) || is_svg(path, bytes) || is_pdf_like(path, bytes)
 }
 
 /// Footage for a Photoshop or vector file (`None` for other formats).
 pub(crate) fn probe(path: &str, bytes: &[u8]) -> Result<Option<Footage>> {
+    if crate::pcraft::sniff(path, bytes) {
+        return crate::pcraft::probe(path, bytes).map(Some);
+    }
     if effectcraft_psd::is_psd(bytes) {
         let psd = effectcraft_psd::Psd::parse(bytes.to_vec()).map_err(|e| MediaError::Decode(format!("{path}: {e}")))?;
         let mut f = crate::probe::still_footage(path, psd.width, psd.height, image::ImageFormat::Png, true);
@@ -76,6 +80,9 @@ pub(crate) fn probe(path: &str, bytes: &[u8]) -> Result<Option<Footage>> {
 
 /// Decode a Photoshop or SVG still (`None` for other formats).
 pub(crate) fn decode(path: &str, bytes: &[u8], footage: &Footage, op: AlphaOp) -> Result<Option<Image>> {
+    if crate::pcraft::sniff(path, bytes) {
+        return crate::pcraft::decode(path, bytes, footage, op).map(Some);
+    }
     if effectcraft_psd::is_psd(bytes) {
         let psd = effectcraft_psd::Psd::parse(bytes.to_vec()).map_err(|e| MediaError::Decode(format!("{path}: {e}")))?;
         // A smart object's embedded file: an embedded document's merged image, or an image.
@@ -97,7 +104,7 @@ pub(crate) fn decode(path: &str, bytes: &[u8], footage: &Footage, op: AlphaOp) -
             {
                 let bb = so.placed_bounds(px.width as f64, px.height as f64);
                 let k = footage.width as f64 / (bb[2] - bb[0]).max(1e-9);
-                if let Some((baked, _)) = so.render_placed(&px, k, Some((footage.width, footage.height))) {
+                if let Some((baked, _)) = effectcraft_psd::placed::render_placed(so, &px, k, Some((footage.width, footage.height))) {
                     return Ok(Some(straight_to_image(baked.width, baked.height, &baked.data, op)));
                 }
             }
@@ -111,14 +118,14 @@ pub(crate) fn decode(path: &str, bytes: &[u8], footage: &Footage, op: AlphaOp) -
         return Ok(Some(straight_to_image(px.width, px.height, &px.data, op)));
     }
     if is_svg(path, bytes) || is_pdf_like(path, bytes) {
-        let doc = vector_doc(path, bytes, footage.layer.as_ref(), footage.page).unwrap_or(Err(String::new())).map_err(MediaError::Decode)?;
-        let (w, h) = doc.pixel_size();
+        let doc = footage_doc(path, bytes, footage).unwrap_or(Err(String::new())).map_err(MediaError::Decode)?;
+        let ((w, h), to_image) = fit(&doc, footage, 1.0);
         // A declared size up to 30000² would be a 14 GB allocation that aborts the app (#2136):
         // past what Continuously Rasterize can draw, the footage reports an error instead.
         if u64::from(w) * u64::from(h) > u64::from(MAX_VECTOR_SIDE) * u64::from(MAX_VECTOR_SIDE) {
             return Err(MediaError::Decode(format!("{path}: {w}×{h} pixels is larger than vector footage can be drawn ({MAX_VECTOR_SIDE}×{MAX_VECTOR_SIDE})")));
         }
-        let img = effectcraft_svg::rasterize(&doc, w, h, 1.0);
+        let img = effectcraft_svg::try_rasterize_with(&doc, w, h, to_image).map_err(|e| MediaError::Decode(format!("{path}: {e}")))?;
         // The rasteriser produces premultiplied pixels already.
         let _ = op;
         return Ok(Some(img));
@@ -129,17 +136,54 @@ pub(crate) fn decode(path: &str, bytes: &[u8], footage: &Footage, op: AlphaOp) -
 /// The largest side vector footage is drawn at, decoded or continuously rasterised.
 const MAX_VECTOR_SIDE: u32 = 16384;
 
-/// A vector file rasterised at `scale` × its pixel size (Continuously Rasterize).
-pub(crate) fn rasterize_vector(path: &str, bytes: &[u8], layer: Option<&effectcraft_project::SourceLayer>, page: u32, scale: f64) -> Option<Image> {
-    let doc = vector_doc(path, bytes, layer, page)?.ok()?;
-    let (w, h) = doc.pixel_size();
-    let (sw, sh) = (((w as f64 * scale).ceil() as u32).clamp(1, MAX_VECTOR_SIDE), ((h as f64 * scale).ceil() as u32).clamp(1, MAX_VECTOR_SIDE));
-    Some(effectcraft_svg::rasterize(&doc, sw, sh, scale))
+/// A failed continuous document parse still permits the renderer to try
+/// ordinary decoding. A drawing limit applies to the scale tried.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum VectorProblem {
+    #[error("{0}")]
+    Diagnostic(String),
+    #[error("{0}")]
+    Refusal(String),
+    #[error("{0}")]
+    DrawingLimit(String, f64),
+}
+
+/// The vector footage `footage` (of the file `path` with these `bytes`) rasterised at `scale` ×
+/// its size as [`effectcraft_render::vector_fit`] draws it (Continuously Rasterize).
+///
+/// `None` for other formats. Report a refused page or render budget to the caller so
+/// the affected footage item can explain why it could not be drawn.
+pub(crate) fn rasterize_vector(path: &str, bytes: &[u8], footage: &Footage, scale: f64) -> Option<std::result::Result<Image, VectorProblem>> {
+    let doc = match footage_doc(path, bytes, footage)? {
+        Ok(doc) => doc,
+        Err(reason) => return Some(Err(VectorProblem::Diagnostic(MediaError::Decode(reason).to_string()))),
+    };
+    let ((sw, sh), to_image) = fit(&doc, footage, scale);
+    let drawn = effectcraft_svg::try_rasterize_with(&doc, sw.clamp(1, MAX_VECTOR_SIDE), sh.clamp(1, MAX_VECTOR_SIDE), to_image);
+    Some(drawn.map_err(|e| VectorProblem::DrawingLimit(MediaError::Decode(format!("{path}: {e}")).to_string(), scale)))
+}
+
+/// The page framing of vector footage: as After Effects places it for footage from an After
+/// Effects project ([`Footage::placed_page`]), as a PDF viewer shows it otherwise.
+fn framing(footage: &Footage) -> effectcraft_pdf::Framing {
+    if footage.placed_page { effectcraft_pdf::Framing::Placed } else { effectcraft_pdf::Framing::Viewer }
+}
+
+/// [`vector_doc`] of `footage`'s page, layer and framing.
+fn footage_doc(path: &str, bytes: &[u8], footage: &Footage) -> Option<std::result::Result<effectcraft_svg::Doc, String>> {
+    vector_doc(path, bytes, footage.layer.as_ref(), footage.page, framing(footage))
+}
+
+/// The image size and document → image mapping of `doc` drawn for `footage` at `scale`.
+fn fit(doc: &effectcraft_svg::Doc, footage: &Footage, scale: f64) -> ((u32, u32), effectcraft_svg::Affine) {
+    let (size, [sx, sy]) = effectcraft_render::vector_fit(footage, [doc.width, doc.height], doc.pixel_size(), scale);
+    (size, effectcraft_svg::Affine::scale_non_uniform(sx, sy))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use effectcraft_render::RenderRead;
 
     /// #2136: an SVG that declares 30000×30000 asked for a 14 GB image and aborted the app; it
     /// is now an error, and a drawable size still decodes.
@@ -153,5 +197,139 @@ mod tests {
         let footage = probe("small.svg", small).unwrap().unwrap();
         let img = decode("small.svg", small, &footage, AlphaOp::new(footage.alpha, footage.premul_color)).unwrap().unwrap();
         assert_eq!((img.width, img.height), (40, 20));
+    }
+
+    /// Continuously Rasterize reports a layer scaled past the render budget as an error instead of
+    /// returning a partial or empty image, and still draws the same layer at an ordinary scale.
+    #[test]
+    fn rasterizing_vector_footage_past_the_budget_is_reported() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect width="100" height="100"/></svg>"#;
+        let footage = probe("scaled.svg", svg).unwrap().unwrap();
+        let ok = rasterize_vector("scaled.svg", svg, &footage, 1.0).unwrap().unwrap();
+        assert_eq!((ok.width, ok.height), (100, 100));
+        let e = rasterize_vector("scaled.svg", svg, &footage, 1000.0).unwrap().err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("scaled.svg"), "{e}");
+
+        use effectcraft_render::FootageSource;
+        let pool = crate::MediaPool::new();
+        pool.add_bytes("scaled.svg", svg.as_slice().into());
+        let id = effectcraft_project::ItemId(1);
+        assert!(pool.vector_frame(id, &footage, 1000.0).is_none());
+        assert!(pool.frame_at(&footage, effectcraft_time::Tick::ZERO).is_ok());
+        assert!(pool.problem(&footage).is_some(), "ordinary fallback does not retry the failed rasterization");
+        assert_eq!(pool.render_problem(&footage, RenderRead::Ordinary), None);
+        let draw = |scale| pool.render_problem(&footage, RenderRead::Continuous { scale, fallback_failed: false });
+        assert_eq!(draw(Some(1000.0)), pool.problem(&footage));
+        assert_eq!(draw(Some(1.0)), None);
+        assert_eq!(draw(None), None);
+        assert!(pool.vector_frame(id, &footage, 1.0).is_some());
+        assert_eq!(pool.problem(&footage), None);
+    }
+
+    /// A 200 × 100 pt page: red left half, blue right half.
+    fn halves_pdf() -> Vec<u8> {
+        effectcraft_pdf::write::pdf(
+            &[
+                (1, "<< /Type /Catalog /Pages 2 0 R >>".into(), None),
+                (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(), None),
+                (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R >>".into(), None),
+                (4, "<< >>".into(), Some(b"1 0 0 rg 0 0 100 100 re f 0 0 1 rg 100 0 100 100 re f".to_vec())),
+            ],
+            1,
+        )
+    }
+
+    #[test]
+    fn a_readable_pdf_page_cannot_clear_another_pages_decode_error() {
+        use effectcraft_project::ItemId;
+        use effectcraft_render::FootageSource;
+        use effectcraft_time::Tick;
+
+        let path = "damaged.pdf";
+        let bytes = effectcraft_pdf::write::pdf(
+            &[
+                (1, "<< /Type /Catalog /Pages 2 0 R >>".into(), None),
+                (2, "<< /Type /Pages /Kids [3 0 R 5 0 R 3 0 R] /Count 3 >>".into(), None),
+                (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 20 10] >>".into(), None),
+                (5, "<< /Type /Pages /Parent 2 0 R /Count 1 >>".into(), None),
+            ],
+            1,
+        );
+        let first = probe(path, &bytes).unwrap().unwrap();
+        // The third entry used to be selectable because the broken branch
+        // before it was incorrectly counted as one blank page.
+        let later = Footage { page: 2, ..first.clone() };
+        let pool = crate::MediaPool::new();
+        pool.add_bytes(path, bytes.into());
+        assert!(pool.frame_at(&later, Tick::ZERO).is_err());
+        let reason = pool.problem(&later).expect("the saved page cannot be decoded");
+        assert!(reason.contains("page 3"), "{reason}");
+        assert_eq!(pool.problem(&first), None);
+        assert!(pool.vector_frame(ItemId(1), &first, 1.0).is_some());
+        assert_eq!(pool.problem(&later), Some(reason));
+        assert_eq!(pool.problem(&Footage { placed_page: true, ..later.clone() }), None);
+        pool.forget(path);
+        assert_eq!(pool.problem(&later), None);
+        assert!(pool.vector_frame(ItemId(2), &later, 1.0).is_none());
+        assert!(pool.problem(&later).is_some());
+        assert_eq!(pool.render_problem(&later, RenderRead::Continuous { scale: None, fallback_failed: true }), pool.problem(&later));
+        assert_eq!(
+            pool.render_problem(&later, RenderRead::Continuous { scale: None, fallback_failed: false }),
+            None,
+            "a document error still permits the ordinary fallback"
+        );
+        assert!(pool.frame_at(&first, Tick::ZERO).is_ok());
+        assert_eq!(pool.problem(&first), None);
+        assert!(pool.problem(&later).is_some());
+        pool.add_bytes(path, halves_pdf().into());
+        assert_eq!(pool.problem(&later), None);
+    }
+
+    /// An opaque red pixel.
+    fn is_red(p: [f32; 4]) -> bool {
+        p[3] > 0.99 && p[0] > 0.9 && p[2] < 0.1
+    }
+
+    /// An opaque blue pixel.
+    fn is_blue(p: [f32; 4]) -> bool {
+        p[3] > 0.99 && p[2] > 0.9 && p[0] < 0.1
+    }
+
+    /// #3099: an After Effects project keeps the size After Effects measured for a placed .ai or
+    /// PDF, which can differ from this reader's page size. A placed page fills that size (the
+    /// layer's anchor and masks are measured against it), decoded and continuously rasterised;
+    /// other footage is drawn at the page's own size as before, whatever size it says.
+    #[test]
+    fn placed_vector_footage_fills_the_footage_size() {
+        let pdf = halves_pdf();
+        let mut footage = probe("art.ai", &pdf).unwrap().unwrap();
+        assert_eq!((footage.width, footage.height), (200, 100));
+        assert!(!footage.placed_page);
+        let op = AlphaOp::new(footage.alpha, footage.premul_color);
+        let own = decode("art.ai", &pdf, &footage, op).unwrap().unwrap();
+        assert_eq!((own.width, own.height), (200, 100));
+        assert!(is_red(own.get(50, 50)) && is_blue(own.get(150, 50)));
+
+        (footage.width, footage.height) = (100, 80);
+        let unplaced = decode("art.ai", &pdf, &footage, op).unwrap().unwrap();
+        assert!(unplaced == own, "not placed: drawn as before");
+        assert_eq!(rasterize_vector("art.ai", &pdf, &footage, 0.5).and_then(|r| r.ok()).map(|i| (i.width, i.height)), Some((100, 50)));
+
+        footage.placed_page = true;
+        let img = decode("art.ai", &pdf, &footage, op).unwrap().unwrap();
+        assert_eq!((img.width, img.height), (100, 80));
+        for (x, y) in [(25, 3), (25, 76)] {
+            assert!(is_red(img.get(x, y)), "red at ({x}, {y}): {:?}", img.get(x, y));
+        }
+        for (x, y) in [(75, 3), (75, 76)] {
+            assert!(is_blue(img.get(x, y)), "blue at ({x}, {y}): {:?}", img.get(x, y));
+        }
+
+        let sharp = rasterize_vector("art.ai", &pdf, &footage, 2.0).unwrap().unwrap();
+        assert_eq!((sharp.width, sharp.height), (200, 160));
+        assert!(is_red(sharp.get(50, 155)) && is_blue(sharp.get(150, 155)));
+        // Placed at the page's own size: 1:1.
+        (footage.width, footage.height) = (200, 100);
+        assert!(decode("art.ai", &pdf, &footage, op).unwrap().unwrap() == own, "placed at its own size: 1:1");
     }
 }

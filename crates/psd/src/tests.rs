@@ -1,8 +1,20 @@
 use super::write::*;
 use super::*;
+use crate::pixels::srgb_encode;
 
+mod descriptor_framing;
+mod fixed_adjustments;
+mod fixed_writers;
 mod integration;
 mod opt;
+mod parity;
+mod scalar_blocks;
+mod section_divider;
+mod shared_corpus;
+mod tagged_descriptors;
+mod tysh_prefix;
+mod unicode_name;
+mod vector_records;
 
 fn gradient(w: u32, h: u32) -> Vec<[f32; 4]> {
     (0..w * h).map(|i| [(i % w) as f32 / (w - 1).max(1) as f32, (i / w) as f32 / (h - 1).max(1) as f32, 0.25, 1.0]).collect()
@@ -166,16 +178,6 @@ fn text_effects_fill_and_adjustments() {
     let k = &vm.subpaths[0].knots;
     assert_eq!(k.len(), 3);
     assert!((k[1][1][0] - 40.0).abs() < 1e-4 && (k[2][1][1] - 20.0).abs() < 1e-4);
-}
-
-#[test]
-fn packbits_round_trip() {
-    for src in [vec![], vec![1u8], vec![5; 300], (0..=255).collect::<Vec<u8>>(), vec![1, 1, 2, 3, 3, 3, 4, 5, 5]] {
-        let enc = pack_bits(&src);
-        let mut out = vec![];
-        unpack_bits(&enc, src.len(), &mut out).unwrap();
-        assert_eq!(out, src);
-    }
 }
 
 #[test]
@@ -349,13 +351,6 @@ fn non_finite_32_bit_samples_become_finite() {
     assert!(p.rgb_from([s[1], s[1], s[1], 0.0]).iter().all(|v| v.is_finite()));
 }
 
-#[test]
-fn rect_new_near_i32_max_saturates() {
-    let r = Rect::new(i32::MAX, i32::MAX, 1, i32::MAX);
-    assert_eq!((r.right, r.bottom), (i32::MAX, i32::MAX));
-    assert!(r.is_empty());
-}
-
 fn find(bytes: &[u8], needle: &[u8]) -> usize {
     bytes.windows(needle.len()).position(|w| w == needle).expect("needle present")
 }
@@ -411,85 +406,76 @@ fn header_damage_and_missing_merged_image_still_fail() {
     assert!(Psd::parse(b).is_err());
 }
 
-/// A ZIP plane body for the decoder: the plane delta-coded per row when `predict`.
-fn zip_body(raw: &[u8], w: usize, depth: u16, predict: bool) -> Vec<u8> {
-    if !predict {
-        return raw.to_vec();
-    }
-    let mut out = raw.to_vec();
-    let bps = usize::from(depth / 8);
-    for row in out.chunks_exact_mut(w * bps) {
-        if depth == 16 {
-            let mut prev = 0u16;
-            for c in row.as_chunks_mut::<2>().0 {
-                let x = u16::from_be_bytes([c[0], c[1]]);
-                c.copy_from_slice(&x.wrapping_sub(prev).to_be_bytes());
-                prev = x;
-            }
-        } else {
-            for i in (1..row.len()).rev() {
-                row[i] = row[i].wrapping_sub(row[i - 1]);
-            }
+#[test]
+fn written_32_bit_documents_decode() {
+    // 32-bit samples are written as floats, raw or RLE, so both read back whole.
+    for rle in [true, false] {
+        let p = Psd::parse(write(&doc_with_layers(32, ColorMode::Rgb, rle))).expect("parse");
+        assert_eq!(p.depth, 32);
+        assert!(p.composite().is_ok(), "rle={rle}");
+        for i in 0..p.layers.len() {
+            assert!(p.layer_pixels(i, false).is_ok(), "rle={rle} layer {i}");
         }
     }
-    out
 }
 
-/// The same document with every channel and the merged image re-encoded as ZIP (`comp` 2) or
-/// ZIP with prediction (3), appended to the file data.
-fn rezip(p: &Psd, comp: u16) -> Psd {
-    let mut z = p.clone();
-    let mut data = p.data.to_vec();
-    let (depth, predict) = (p.depth, comp == 3);
-    let deflate = |body: &[u8]| {
-        let mut v = comp.to_be_bytes().to_vec();
-        v.extend(miniz_oxide::deflate::compress_to_vec_zlib(body, 6));
-        v
+#[test]
+fn deep_layers_go_in_their_global_block() {
+    for (depth, key) in [(16, b"Lr16"), (32, b"Lr32")] {
+        let bytes = write(&doc_with_layers(depth, ColorMode::Rgb, true));
+        let file = craft_psd::PsdFile::from_bytes(&bytes).expect("parse");
+        assert!(
+            matches!(file.layer_info_placement, craft_psd::LayerInfoPlacement::GlobalBlock { key: k, .. } if &k == key),
+            "{depth}-bit: {:?}",
+            file.layer_info_placement
+        );
+        assert_eq!(Psd::parse(bytes).expect("parse").layers.len(), doc_with_layers(depth, ColorMode::Rgb, true).layers.len());
+    }
+}
+
+#[test]
+fn rows_too_wide_for_rle_are_written_raw() {
+    // 20000 32-bit samples are 80000 bytes per row, past the 65535 an RLE row count holds.
+    let doc = |w: u32| {
+        let mut d = WDoc::new(w, 1);
+        d.depth = 32;
+        d.composite = Some(vec![[0.5, 0.25, 0.75, 1.0]; w as usize]);
+        d.layers.push(WLayer::solid("Wide", Rect::new(0, 0, w as i32, 1), [0.5, 0.25, 0.75, 1.0]));
+        d
     };
-    for (l, zl) in p.layers.iter().zip(&mut z.layers) {
-        for (c, zc) in l.channels.iter().zip(&mut zl.channels) {
-            let w = if c.id == -2 { l.mask.map_or(0, |m| m.rect.width() as usize) } else { l.rect.width() as usize };
-            let raw = &p.data[c.offset + 2..c.offset + c.len];
-            zc.offset = data.len();
-            data.extend(deflate(&zip_body(raw, w, depth, predict)));
-            zc.len = data.len() - zc.offset;
-        }
-    }
-    // The merged image: one ZIP stream holding all planes.
-    let (w, h) = (p.width as usize, p.height as usize);
-    let plane = w * h * usize::from(depth / 8);
-    let mut all = vec![];
-    for c in 0..usize::from(p.channels) {
-        let at = p.merged_offset + 2 + c * plane;
-        all.extend(zip_body(&p.data[at..at + plane], w, depth, predict));
-    }
-    z.merged_offset = data.len();
-    data.extend(deflate(&all));
-    z.data = data.into();
-    z
+    let want = Psd::parse(write(&doc(100))).expect("narrow").composite().expect("composite").data[0];
+    let p = Psd::parse(write(&doc(20_000))).expect("parse");
+    let c = p.composite().expect("composite");
+    assert_eq!(c.data.len(), 20_000);
+    assert!(c.data.iter().all(|px| *px == want), "{:?} vs {want:?}", c.data[0]);
+    assert!(p.layer_pixels(0, false).is_ok());
 }
 
 #[test]
-fn zip_channels_decode_like_raw_ones() {
-    for depth in [8, 16] {
-        let raw = Psd::parse(write(&doc_with_layers(depth, ColorMode::Rgb, false))).unwrap();
-        for comp in [2, 3] {
-            let zip = rezip(&raw, comp);
-            assert_eq!(zip.composite().unwrap().data, raw.composite().unwrap().data, "composite {depth} bit, compression {comp}");
-            for (i, canvas) in [(0, true), (0, false), (1, false), (2, false), (2, true)] {
-                let (want, got) = (raw.layer_pixels(i, canvas).unwrap(), zip.layer_pixels(i, canvas).unwrap());
-                assert_eq!(got.data, want.data, "layer {i} canvas {canvas}, {depth} bit, compression {comp}");
-            }
-        }
+fn written_32_bit_color_samples_keep_their_range() {
+    // The reader keeps finite 32-bit samples outside 0..1; the writer must be able to
+    // produce those fixtures. Integer depths stay clamped. A layer is present so the
+    // merged transparency flag is set and alpha is read back.
+    let want = [2.0, -0.5, 0.25, 1.5];
+    let mut d = WDoc::new(1, 1);
+    d.depth = 32;
+    d.rle = false;
+    d.composite = Some(vec![want]);
+    d.layers.push(WLayer::solid("HDR", Rect::new(0, 0, 1, 1), want));
+    let bytes = write(&d);
+    for v in want {
+        assert!(bytes.windows(4).any(|w| w == v.to_be_bytes()), "missing the {v} sample");
     }
-}
+    let p = Psd::parse(bytes).expect("parse");
+    assert!(p.merged_alpha);
+    let c = p.composite().expect("composite");
+    assert_eq!(c.data[0], [srgb_encode(2.0), srgb_encode(-0.5), srgb_encode(0.25), 1.5]);
+    assert_eq!(p.layer_pixels(0, false).expect("layer").data[0], c.data[0]);
 
-#[test]
-fn rle_composite_matches_the_raw_one() {
-    for depth in [8, 16] {
-        let raw = Psd::parse(write(&doc_with_layers(depth, ColorMode::Rgb, false))).unwrap();
-        let rle = Psd::parse(write(&doc_with_layers(depth, ColorMode::Rgb, true))).unwrap();
-        assert_eq!(rle.composite().unwrap().data, raw.composite().unwrap().data, "{depth} bit");
-        assert_eq!(rle.layer_pixels(2, true).unwrap().data, raw.layer_pixels(2, true).unwrap().data, "{depth} bit");
-    }
+    let mut d8 = WDoc::new(1, 1);
+    d8.composite = Some(vec![want]);
+    d8.layers.push(WLayer::solid("HDR", Rect::new(0, 0, 1, 1), want));
+    let p8 = Psd::parse(write(&d8)).expect("parse 8-bit");
+    let q = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() / 255.0;
+    assert_eq!(p8.composite().expect("composite").data[0], [q(2.0), q(-0.5), q(0.25), q(1.5)]);
 }

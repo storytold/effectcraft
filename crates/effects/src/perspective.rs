@@ -1,25 +1,21 @@
-//! Perspective effects (batch 2): Bevel Alpha, Bevel Edges, Radial Shadow, CC Cylinder,
-//! CC Sphere and CC Spotlight.
+//! Perspective effects (batch 2): Bevel Alpha, Bevel Edges, Radial Shadow, Cylinder Wrap,
+//! Sphere Wrap and Surface Spotlight.
 //!
 //! Angles follow the convention used by Drop Shadow: measured clockwise from "up", so a light
 //! angle `a` sits in the direction `(sin a, -cos a)` (y grows downwards). 3D vectors use x right,
 //! y down, z towards the viewer.
 
+use effectcraft_color::space::mul;
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 use effectcraft_raster::{Image, Px, gaussian_blur};
 use rayon::prelude::*;
 
-use crate::util::{Plane, gauss_plane, layer_rect, premul, smoothstep, unpremul};
+use crate::util::{Plane, gauss_plane, layer_rect, norm3, premul, smoothstep, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, ParamSpec, col, num, p, popup, slider};
 
-fn spec(id: &'static str, name: &'static str, params: Vec<ParamSpec>, render: crate::RenderFn) -> EffectSpec {
+pub(crate) fn spec(id: &'static str, name: &'static str, params: Vec<ParamSpec>, render: crate::RenderFn) -> EffectSpec {
     EffectSpec { id, name, category: "Perspective", params, render, gpu: false, float: true }
-}
-
-fn norm3(v: [f64; 3]) -> [f64; 3] {
-    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-12);
-    [v[0] / l, v[1] / l, v[2] / l]
 }
 
 fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -158,7 +154,7 @@ fn radial_shadow(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-/// Phong-style shading shared by CC Cylinder and CC Sphere.
+/// Phong-style shading shared by Cylinder Wrap and Sphere Wrap.
 struct Shading {
     l: [f64; 3],
     color: [f32; 4],
@@ -167,6 +163,8 @@ struct Shading {
     diffuse: f32,
     specular: f32,
     shininess: f32,
+    /// 0 = white highlights, 1 = highlights tinted by the surface colour.
+    metal: f32,
 }
 
 impl Shading {
@@ -179,6 +177,7 @@ impl Shading {
             diffuse: ctx.params.f("diffuse") as f32 / 100.0,
             specular: ctx.params.f("specular") as f32 / 100.0,
             shininess: 1.0 / (ctx.params.f("roughness") as f32).max(0.001),
+            metal: (ctx.params.f("metal") as f32 / 100.0).clamp(0.0, 1.0),
         }
     }
     /// Shade a premultiplied texel with surface normal `n`.
@@ -193,7 +192,8 @@ impl Shading {
         let mut o = [0.0f32; 3];
         for i in 0..3 {
             let lc = self.color[i] * self.intensity;
-            o[i] = c[i] * (self.ambient + self.diffuse * nl * lc) + spec * lc;
+            let spec_tint = 1.0 + self.metal * (c[i] - 1.0);
+            o[i] = c[i] * (self.ambient + self.diffuse * nl * lc) + spec * lc * spec_tint;
         }
         premul(o, a)
     }
@@ -217,13 +217,18 @@ fn texel(src: &Image, rect: (f64, f64, f64, f64), u: f64, v: f64) -> Px {
 fn cylinder(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let rect = layer_rect(ctx, &b);
     let (_, _, w, h) = rect;
-    let r = (ctx.params.f("radius") / 100.0 * w / std::f64::consts::TAU).max(0.5);
+    // Position Z moves the cylinder away from (positive) or toward the viewer: it shrinks or
+    // grows about Position, with the layer's width as the viewing distance.
+    let dist = w.max(1.0);
+    let zk = dist / (dist + ctx.params.f("positionZ") * b.scale).max(dist * 0.05);
+    let r = (ctx.params.f("radius") / 100.0 * w / std::f64::consts::TAU * zk).max(0.5);
+    let h = h * zk;
     let c = b.to_px(ctx.params.v2("position"));
     // Keep the pre-existing Rotation control as an additional texture spin.
     let spin = ctx.params.f("rotation").to_radians();
     let (rx, ry, rz) = (ctx.params.f("rotationX"), ctx.params.f("rotationY"), ctx.params.f("rotationZ"));
     let tilted = rx != 0.0 || ry != 0.0 || rz != 0.0;
-    let m = rot_xyz(rx, ry, rz);
+    let m = rot_ordered(rx, ry, rz, ctx.params.e("rotationOrder"));
     // The cylinder's local Y axis after rotation, in viewer coordinates.
     let axis = [m[0][1], m[1][1], m[2][1]];
     let a = 1.0 - axis[2] * axis[2];
@@ -286,34 +291,43 @@ fn cylinder(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-/// Rotation matrix R = Rz · Ry · Rx (degrees).
-fn rot_xyz(rx: f64, ry: f64, rz: f64) -> [[f64; 3]; 3] {
+/// Rotation Order options: the order the axis rotations are applied in.
+const ROT_ORDERS: [&str; 6] = ["X, Y, Z", "X, Z, Y", "Y, X, Z", "Y, Z, X", "Z, X, Y", "Z, Y, X"];
+
+/// Rotation matrix with the axis rotations applied in `order` (an index of [`ROT_ORDERS`]; 0 is
+/// X, then Y, then Z, Z · Y · X).
+fn rot_ordered(rx: f64, ry: f64, rz: f64, order: u32) -> [[f64; 3]; 3] {
     let (sx, cx) = rx.to_radians().sin_cos();
     let (sy, cy) = ry.to_radians().sin_cos();
     let (sz, cz) = rz.to_radians().sin_cos();
-    let mx = [[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]];
-    let my = [[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]];
-    let mz = [[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]];
-    let mul = |a: [[f64; 3]; 3], b: [[f64; 3]; 3]| {
-        let mut o = [[0.0; 3]; 3];
-        for i in 0..3 {
-            for j in 0..3 {
-                o[i][j] = (0..3).map(|k| a[i][k] * b[k][j]).sum();
-            }
-        }
-        o
+    let m =
+        [[[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]], [[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]], [[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]]];
+    let seq: [usize; 3] = match order {
+        1 => [0, 2, 1],
+        2 => [1, 0, 2],
+        3 => [1, 2, 0],
+        4 => [2, 0, 1],
+        5 => [2, 1, 0],
+        _ => [0, 1, 2],
     };
-    mul(mz, mul(my, mx))
+    // The first rotation applied is the rightmost factor.
+    mul(&m[seq[2]], &mul(&m[seq[1]], &m[seq[0]]))
 }
 
 fn sphere(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let rect = layer_rect(ctx, &b);
     let r = (ctx.params.f("radius") * b.scale).max(0.5);
     let c = b.to_px(ctx.params.v2("offset"));
-    let m = rot_xyz(ctx.params.f("rotationX"), ctx.params.f("rotationY"), ctx.params.f("rotationZ"));
+    let m = rot_ordered(ctx.params.f("rotationX"), ctx.params.f("rotationY"), ctx.params.f("rotationZ"), ctx.params.e("rotationOrder"));
     let mode = ctx.params.e("render");
     let sh = Shading::from(ctx);
     let src = b.img.clone();
+    let reflective = (ctx.params.f("reflective") as f32 / 100.0).clamp(0.0, 1.0);
+    let inner_shadow = (ctx.params.f("internalShadows") as f32 / 100.0).clamp(0.0, 1.0);
+    let falloff = (ctx.params.f("transparencyFalloff") as f32 / 100.0).clamp(0.0, 1.0);
+    // Reflection Map: the layer the surface mirrors (none: the sphere's own layer).
+    let env = if reflective > 0.0 { ctx.layer_param("reflectionMap", true).map(|o| crate::util::fit_layer(ctx, &b, &o, true)) } else { None };
+    let env_src = env.as_ref().unwrap_or(&src);
     // Texture lookup of a view-space unit vector: rotate by Rᵀ (inverse) then equirectangular.
     let tex = |p: [f64; 3]| {
         let t = [
@@ -335,8 +349,33 @@ fn sphere(ctx: &EffectCtx, mut b: Buf) -> Buf {
                 continue;
             }
             let z = (1.0 - d2).sqrt();
-            let front = || sh.shade(tex([sx, sy, z]), [sx, sy, z]);
-            let back = || sh.shade(tex([sx, sy, -z]), [-sx, -sy, z]);
+            let front = || {
+                let mut f = sh.shade(tex([sx, sy, z]), [sx, sy, z]);
+                if reflective > 0.0 && f[3] > 0.0 {
+                    // Mirror direction of the view ray (0, 0, -1) about the surface normal.
+                    let rv = [2.0 * z * sx, 2.0 * z * sy, 2.0 * z * z - 1.0];
+                    let e = texel(env_src, rect, rv[0].atan2(rv[2]) / std::f64::consts::TAU + 0.5, rv[1].clamp(-1.0, 1.0).asin() / std::f64::consts::PI + 0.5);
+                    let k = reflective * f[3];
+                    for i in 0..3 {
+                        f[i] = f[i] * (1.0 - reflective) + e[i] * k;
+                    }
+                }
+                // Transparency Falloff: the surface thins out toward the middle of the disc.
+                if falloff > 0.0 {
+                    let t = 1.0 - falloff * z as f32;
+                    f = f.map(|v| v * t);
+                }
+                f
+            };
+            let back = || {
+                let mut o = sh.shade(tex([sx, sy, -z]), [-sx, -sy, z]);
+                // Internal Shadows: the front half darkens the inside surface behind it.
+                if inner_shadow > 0.0 {
+                    let t = 1.0 - inner_shadow * 0.8;
+                    o = [o[0] * t, o[1] * t, o[2] * t, o[3]];
+                }
+                o
+            };
             *px = match mode {
                 1 => front(),
                 2 => back(),
@@ -359,12 +398,24 @@ fn spotlight(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let light_only = ctx.params.e("render") == 1;
     let axis = norm3([to.0 - from.0, to.1 - from.1, -height]);
     let inner = cone * (1.0 - soft);
+    // Gel Layer: the light is tinted by this layer (stretched over the effect layer); where it
+    // is transparent the light passes unchanged.
+    let gel = ctx.layer_param("gelLayer", true).map(|o| crate::util::fit_layer(ctx, &b, &o, true));
+    let gel_ref = gel.as_ref();
+    let width = b.img.width as usize;
     b.img.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
             let v = norm3([x as f64 + 0.5 - from.0, y as f64 + 0.5 - from.1, -height]);
             let ang = dot3(v, axis).clamp(-1.0, 1.0).acos();
             let i = 1.0 - smoothstep(inner as f32, cone as f32, ang as f32);
             let m = i * k;
+            let mut color = color;
+            if let Some(g) = gel_ref.and_then(|g| g.data.get(y * width + x)) {
+                let (gc, ga) = unpremul(*g);
+                for c in 0..3 {
+                    color[c] *= 1.0 - ga + gc[c] * ga;
+                }
+            }
             if light_only {
                 let a = m.clamp(0.0, 1.0);
                 *px = [color[0] * a, color[1] * a, color[2] * a, a];
@@ -390,16 +441,19 @@ pub fn specs() -> Vec<EffectSpec> {
             p("diffuse", "Diffuse", num(80.0), slider(0.0, 200.0, 0.0, 100.0, 1)),
             p("specular", "Specular", num(20.0), slider(0.0, 200.0, 0.0, 100.0, 1)),
             p("roughness", "Roughness", num(0.05), slider(0.001, 0.5, 0.001, 0.5, 3)),
+            p("metal", "Metal", num(0.0), slider(0.0, 100.0, 0.0, 100.0, 1)),
         ]
     };
     let render = || popup(&["Full", "Outside", "Inside"]);
     let mut cyl = vec![
-        p("radius", "Radius", num(100.0), slider(0.0, 400.0, 0.0, 200.0, 1)),
+        p("radius", "Radius", num(100.0), slider(0.0, 30000.0, 0.0, 200.0, 1)),
         p("position", "Position", pt(0.5, 0.5), ParamUi::Point),
+        p("positionZ", "Position Z", num(0.0), slider(-10000.0, 10000.0, -1000.0, 1000.0, 1)),
         p("rotation", "Rotation", num(0.0), ParamUi::Angle),
         p("rotationX", "Rotation X", num(0.0), ParamUi::Angle),
         p("rotationY", "Rotation Y", num(0.0), ParamUi::Angle),
         p("rotationZ", "Rotation Z", num(0.0), ParamUi::Angle),
+        p("rotationOrder", "Rotation Order", Value::Enum(0), popup(&ROT_ORDERS)),
         p("render", "Render", Value::Enum(0), render()),
     ];
     cyl.extend(shading());
@@ -409,9 +463,14 @@ pub fn specs() -> Vec<EffectSpec> {
         p("rotationX", "Rotation X", num(0.0), ParamUi::Angle),
         p("rotationY", "Rotation Y", num(0.0), ParamUi::Angle),
         p("rotationZ", "Rotation Z", num(0.0), ParamUi::Angle),
+        p("rotationOrder", "Rotation Order", Value::Enum(0), popup(&ROT_ORDERS)),
         p("render", "Render", Value::Enum(0), render()),
     ];
     sph.extend(shading());
+    sph.push(p("reflective", "Reflective", num(0.0), slider(0.0, 100.0, 0.0, 100.0, 1)));
+    sph.push(p("reflectionMap", "Reflection Map", Value::Layer(None), ParamUi::Layer));
+    sph.push(p("internalShadows", "Internal Shadows", num(0.0), slider(0.0, 100.0, 0.0, 100.0, 1)));
+    sph.push(p("transparencyFalloff", "Transparency Falloff", num(0.0), slider(0.0, 100.0, 0.0, 100.0, 1)));
     vec![
         spec(
             "ec.perspective.bevelalpha",
@@ -451,11 +510,11 @@ pub fn specs() -> Vec<EffectSpec> {
             ],
             radial_shadow,
         ),
-        spec("ec.perspective.cccylinder", "CC Cylinder", cyl, cylinder),
-        spec("ec.perspective.ccsphere", "CC Sphere", sph, sphere),
+        spec("ec.perspective.cccylinder", "Cylinder Wrap", cyl, cylinder),
+        spec("ec.perspective.ccsphere", "Sphere Wrap", sph, sphere),
         spec(
             "ec.perspective.ccspotlight",
-            "CC Spotlight",
+            "Surface Spotlight",
             vec![
                 p("from", "From", pt(0.3, 0.2), ParamUi::Point),
                 p("to", "To", pt(0.5, 0.5), ParamUi::Point),
@@ -465,6 +524,7 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("color", "Color", col(1.0, 1.0, 1.0), ParamUi::Color),
                 p("intensity", "Intensity", num(100.0), slider(0.0, 400.0, 0.0, 200.0, 1)),
                 p("render", "Render", Value::Enum(0), popup(&["Light", "Light Only"])),
+                p("gelLayer", "Gel Layer", Value::Layer(None), ParamUi::Layer),
             ],
             spotlight,
         ),
@@ -563,6 +623,20 @@ mod tests {
         assert!(out.get(50, 10)[3] > 0.99);
         assert!(out.get(50 + 14, 10)[3] > 0.99);
         assert_eq!(out.get(50 + 18, 10)[3], 0.0);
+    }
+
+    /// #3368: a cylinder with Radius up to 30000 % still renders (nearly flat, fully opaque)
+    /// instead of clamping to 400 %.
+    #[test]
+    fn cylinder_radius_goes_up_to_thirty_thousand_percent() {
+        // The cylinder's axis on the left edge: at 400 % its radius is 400 / 100 * 100 / 2π ≈ 63.7 px,
+        // so a pixel 70 px along is past it there and inside the 30000 % one.
+        let img = Image::filled(100, 20, [0.5, 0.5, 0.5, 1.0]);
+        let at_edge = |radius: f64| run("ec.perspective.cccylinder", &img, &[("radius", num(radius)), ("position", Value::Vec2([0.0, 10.0]))]).img;
+        let clamped = at_edge(400.0).get(70, 10);
+        assert_eq!(clamped[3], 0.0, "beyond a 400 % cylinder: {clamped:?}");
+        let px = at_edge(30000.0).get(70, 10);
+        assert!(px.iter().all(|v| v.is_finite()) && px[3] > 0.99, "{px:?}");
     }
 
     #[test]

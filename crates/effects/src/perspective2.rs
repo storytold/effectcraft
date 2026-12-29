@@ -1,4 +1,4 @@
-//! Perspective effects, batch 2: CC Environment (reflection mapping of an environment layer
+//! Perspective effects, batch 2: Environment Map (reflection mapping of an environment layer
 //! onto the layer's luminance/alpha relief) and 3D Glasses (stereo pairs and anaglyphs from a
 //! left and right view layer).
 
@@ -10,14 +10,9 @@ use effectcraft_project::ParamUi;
 use effectcraft_raster::{Image, Px};
 use rayon::prelude::*;
 
+use crate::perspective::spec;
 use crate::util::{Plane, fit_layer, gauss_plane, premul, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, LayerPixels, num, p, popup, slider};
-
-fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
-    EffectSpec { id, name, category: "Perspective", params, render, gpu: false, float: true }
-}
-
-// ---------------------------------------------------------------- CC Environment
 
 /// Environment direction (x right, y down, z towards the viewer) → normalised map coordinates.
 fn env_uv(mapping: u32, r: [f64; 3]) -> (f64, f64) {
@@ -60,6 +55,8 @@ fn cc_environment(ctx: &EffectCtx, mut b: Buf) -> Buf {
     };
     let mapping = ctx.params.e("mapping");
     let height = ctx.params.f("height") / 100.0 * 20.0;
+    // Horizontal Pan turns the environment around its vertical axis.
+    let (pan_s, pan_c) = ctx.params.f("horizontalPan").to_radians().sin_cos();
     // Relief: luminance inside, rounded off by the alpha edge.
     let relief = Plane::from_image(&b.img, |px| {
         let (c, a) = unpremul(px);
@@ -86,6 +83,7 @@ fn cc_environment(ctx: &EffectCtx, mut b: Buf) -> Buf {
             let d = -n[2];
             let r = [-2.0 * d * n[0], -2.0 * d * n[1], -1.0 - 2.0 * d * n[2]];
             let r = [r[0], r[1], -r[2]];
+            let r = [r[0] * pan_c - r[2] * pan_s, r[1], r[0] * pan_s + r[2] * pan_c];
             let (u, v) = env_uv(mapping, r);
             let ex = u.rem_euclid(1.0) * esz[0] * es + eo[0];
             let ey = v.clamp(0.0, 1.0) * esz[1] * es + eo[1];
@@ -99,7 +97,7 @@ fn cc_environment(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- 3D Glasses
+// 3D Glasses
 
 const VIEWS: [&str; 9] = [
     "Stereo Pair (Side by Side)",
@@ -194,10 +192,11 @@ pub fn specs() -> Vec<EffectSpec> {
     vec![
         spec(
             "ec.perspective.ccenvironment",
-            "CC Environment",
+            "Environment Map",
             vec![
                 p("environment", "Environment", Value::Layer(None), ParamUi::Layer),
                 p("mapping", "Mapping", Value::Enum(0), popup(&["Spherical", "Probe", "Vertical Cross"])),
+                p("horizontalPan", "Horizontal Pan", num(0.0), ParamUi::Angle),
                 p("filterEnvironment", "Filter Environment", Value::Bool(true), ParamUi::Checkbox),
                 p("height", "Height", num(10.0), slider(0.0, 100.0, 0.0, 100.0, 1)),
             ],

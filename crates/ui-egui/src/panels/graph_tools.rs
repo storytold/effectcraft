@@ -71,6 +71,7 @@ pub(crate) fn transform_box(
     vmap: &dyn Fn(f32) -> f64,
     speed: bool,
     handles: bool,
+    pal: &super::graph::GraphPalette,
     actions: &mut Actions,
 ) {
     if !app.ui.timeline.graph_transform_box {
@@ -79,7 +80,7 @@ pub(crate) fn transform_box(
     let Some(b) = bounds(keys) else { return };
     let r = Rect::from_min_max(pos2(tm.x(b[0]), ymap(b[3])), pos2(tm.x(b[2]), ymap(b[1]))).expand(6.0);
     let value_ok = !speed && keys.iter().all(|k| k.editable);
-    let col = Color32::from_rgb(0xd8, 0xd8, 0xd8);
+    let col = pal.box_line;
     let ctx = ui.ctx().clone();
     let drag_id = egui::Id::unique("graph-dragging");
     let hp = handle_points(r);
@@ -116,7 +117,7 @@ pub(crate) fn transform_box(
                 continue;
             }
             let hr = Rect::from_center_size(*h, vec2(7.0, 7.0));
-            p.rect_filled(hr, 0.0, Color32::from_gray(0x20));
+            p.rect_filled(hr, 0.0, pal.box_fill);
             p.rect_stroke(hr, 0.0, Stroke::new(1.0, col), StrokeKind::Middle);
             let resp = ui.interact(hr.expand(2.0), egui::Id::unique(("graph-box-handle", i)), Sense::drag());
             app.auto.add(&format!("timeline.graph.transformBox.{i}"), hr, "Transform box handle");
@@ -221,28 +222,6 @@ pub(crate) fn snap_px(tm: TMap, t: f64, cands: &[f64], tol: f32) -> f64 {
     cands.iter().copied().map(|c| (c, (tm.x(c) - x).abs())).filter(|(_, d)| *d < tol).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(c, _)| c).unwrap_or(t)
 }
 
-#[cfg(test)]
-mod snap_tests {
-    use super::*;
-
-    #[test]
-    fn graph_snap_targets_markers_and_layer_ends() {
-        use effectcraft_engine::Session;
-        let mut s = Session::default();
-        s.execute("comp.new", json!({"name": "S", "width": 100, "height": 100, "frameRate": 30, "duration": 4})).unwrap();
-        s.execute("layer.newSolid", json!({"color": "#ffffff", "width": 10, "height": 10})).unwrap();
-        s.execute("comp.addMarker", json!({"time": 1.5})).unwrap();
-        let c = s.active_comp().unwrap();
-        let cands = comp_snap_times(c);
-        assert!(cands.contains(&1.5), "{cands:?}");
-        assert!(cands.iter().any(|t| (*t - c.layers[0].out_point.seconds()).abs() < 1e-9));
-        let tm = TMap { x0: 0.0, start: 0.0, pps: 100.0 };
-        // 1.53 s is 3 points from the marker: snaps; 1.6 s (10 points) doesn't.
-        assert_eq!(snap_px(tm, 1.53, &cands, 6.0), 1.5);
-        assert_eq!(snap_px(tm, 1.6, &[1.5], 6.0), 1.6);
-    }
-}
-
 // ---------------------------------------------------------------- timeline Alt-drag scaling
 
 #[derive(Clone, Copy, Debug)]
@@ -320,4 +299,26 @@ pub(crate) fn reference_graph(p: &egui::Painter, plot: Rect, curves: &[(Color32,
         p.add(egui::Shape::line(pts.clone(), Stroke::new(1.0, c.gamma_multiply(0.35))));
     }
     let _ = plot;
+}
+
+#[cfg(test)]
+mod snap_tests {
+    use super::*;
+
+    #[test]
+    fn graph_snap_targets_markers_and_layer_ends() {
+        use effectcraft_engine::Session;
+        let mut s = Session::default();
+        s.execute("comp.new", json!({"name": "S", "width": 100, "height": 100, "frameRate": 30, "duration": 4})).unwrap();
+        s.execute("layer.newSolid", json!({"color": "#ffffff", "width": 10, "height": 10})).unwrap();
+        s.execute("comp.addMarker", json!({"time": 1.5})).unwrap();
+        let c = s.active_comp().unwrap();
+        let cands = comp_snap_times(c);
+        assert!(cands.contains(&1.5), "{cands:?}");
+        assert!(cands.iter().any(|t| (*t - c.layers[0].out_point.seconds()).abs() < 1e-9));
+        let tm = TMap { x0: 0.0, start: 0.0, pps: 100.0 };
+        // 1.53 s is 3 points from the marker: snaps; 1.6 s (10 points) doesn't.
+        assert_eq!(snap_px(tm, 1.53, &cands, 6.0), 1.5);
+        assert_eq!(snap_px(tm, 1.6, &[1.5], 6.0), 1.6);
+    }
 }

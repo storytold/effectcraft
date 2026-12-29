@@ -1,8 +1,7 @@
 use std::collections::HashMap;
 
 use super::extrude::{BevelStyle, ExtrudeParams, Outline, extrude, group_contours};
-use super::prim::{PrimParams, PrimitiveKind, mesh};
-use super::triangulate::{signed_area, triangulate};
+use super::prim::{ShapeKind, ShapeParams, mesh};
 use super::*;
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -120,6 +119,22 @@ fn obj_without_normals_gets_them() {
 }
 
 #[test]
+fn obj_mixed_authored_normals_keep_flat_missing_corners() {
+    let src = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nvn 0 1 0\ns off\nf 1//1 2 3\nf 1 3 4\n";
+    let m = obj::parse(src, &|_| None).unwrap();
+    let corners: Vec<_> = m.meshes[0]
+        .primitives
+        .iter()
+        .flat_map(|p| p.positions.iter().zip(&p.normals))
+        .filter(|(position, _)| **position == [0.0, 1.0, 0.0])
+        .map(|(_, normal)| *normal)
+        .collect();
+    assert!(corners.contains(&[0.0, 0.0, 1.0]), "{corners:?}");
+    assert!(corners.contains(&[1.0, 0.0, 0.0]), "{corners:?}");
+    assert!(m.meshes[0].primitives.iter().any(|p| p.normals.contains(&[0.0, 1.0, 0.0])));
+}
+
+#[test]
 fn obj_textures_from_another_machine_find_the_file_next_to_the_model() {
     // No committed media: the material file and its textures are written by the test itself.
     let d = std::env::temp_dir().join(format!("ec-obj-sibling-{}", std::process::id()));
@@ -226,7 +241,7 @@ fn channel_interpolation_modes() {
 
 #[test]
 fn skinning_moves_vertices_with_joints() {
-    let mut p = mesh(PrimitiveKind::Plane, &PrimParams { size: [2.0, 2.0, 0.0], ..Default::default() });
+    let mut p = mesh(ShapeKind::Plane, &ShapeParams { size: [2.0, 2.0, 0.0], ..Default::default() }).unwrap();
     p.joints = vec![[0, 0, 0, 0], [1, 0, 0, 0], [1, 0, 0, 0], [0, 0, 0, 0]];
     p.weights = vec![[1.0, 0.0, 0.0, 0.0]; 4];
     let mut m = Model::single(Mesh { name: "s".into(), primitives: vec![p] }, vec![Material::default()]);
@@ -308,49 +323,93 @@ fn assert_normals_outward(p: &Primitive) {
 
 #[test]
 fn primitive_vertex_counts_and_normals() {
-    let pr = PrimParams { segments: 16, rings: 8, ..Default::default() };
+    let pr = ShapeParams { segments: 16, rings: 8, ..Default::default() };
     let cases = [
-        (PrimitiveKind::Cube, 24, 36),
-        (PrimitiveKind::Plane, 4, 6),
-        (PrimitiveKind::Sphere, 17 * 9, 6 * 16 * 7),
-        (PrimitiveKind::Torus, 17 * 9, 6 * 16 * 8),
-        (PrimitiveKind::Cylinder, 2 * 17 + 2 * 18, 6 * 16 + 2 * 3 * 16),
-        (PrimitiveKind::Cone, 2 * 17 + 18, 3 * 16 + 3 * 16),
+        (ShapeKind::Cuboid, 24, 36),
+        (ShapeKind::Plane, 4, 6),
+        (ShapeKind::Sphere, 17 * 9, 6 * 16 * 7),
+        (ShapeKind::Torus, 17 * 9, 6 * 16 * 8),
+        (ShapeKind::Cylinder, 2 * 17 + 2 * 18, 6 * 16 + 2 * 3 * 16),
+        (ShapeKind::Cone, 2 * 17 + 18, 3 * 16 + 3 * 16),
     ];
     for (k, v, i) in cases {
-        let m = mesh(k, &pr);
+        let m = mesh(k, &pr).unwrap();
         assert_eq!((m.positions.len(), m.indices.len()), (v, i), "{k:?}");
         assert_eq!(m.normals.len(), v);
         assert_eq!(m.uvs.len(), v);
         assert_eq!(m.tangents.len(), v);
         assert_normals_outward(&m);
-        if k != PrimitiveKind::Plane {
+        if k != ShapeKind::Plane {
             assert!(volume(&m) > 0.0, "{k:?} winds inward");
             assert_watertight(&m);
         }
     }
     // Volumes approach the analytic ones.
-    let cube = mesh(PrimitiveKind::Cube, &PrimParams { size: [2.0, 3.0, 4.0], ..Default::default() });
+    let cube = mesh(ShapeKind::Cuboid, &ShapeParams { size: [2.0, 3.0, 4.0], ..Default::default() }).unwrap();
     assert!((volume(&cube) - 24.0).abs() < 1e-4);
-    let s = mesh(PrimitiveKind::Sphere, &PrimParams { radius: 1.0, segments: 128, rings: 64, ..Default::default() });
+    let s = mesh(ShapeKind::Sphere, &ShapeParams { radius: 1.0, segments: 128, rings: 64, ..Default::default() }).unwrap();
     assert!((volume(&s) - 4.0 / 3.0 * std::f64::consts::PI).abs() < 0.01);
 }
 
+/// The Geometry Options sliders reach 0 and give a torus a tube wider than its ring; an
+/// expression can also give a negative size or a segment count past the sliders' ends.
 #[test]
-fn triangulation_covers_polygon_with_hole() {
-    let outer = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [5.0, 12.0], [0.0, 10.0]];
-    let hole = vec![[3.0, 3.0], [3.0, 7.0], [7.0, 7.0], [7.0, 3.0]];
-    let pts: Vec<[f64; 2]> = outer.iter().chain(hole.iter()).copied().collect();
-    let tris = triangulate(&outer, std::slice::from_ref(&hole));
-    let area: f64 = tris.iter().map(|t| signed_area(&[pts[t[0]], pts[t[1]], pts[t[2]]]) * 0.5).sum();
-    let expect = signed_area(&outer).abs() * 0.5 - 16.0;
-    assert!((area - expect).abs() < 1e-9, "{area} vs {expect}");
-    assert!(tris.iter().all(|t| signed_area(&[pts[t[0]], pts[t[1]], pts[t[2]]]) >= 0.0));
-    // A concave "C".
-    let c = vec![[0.0, 0.0], [6.0, 0.0], [6.0, 2.0], [2.0, 2.0], [2.0, 4.0], [6.0, 4.0], [6.0, 6.0], [0.0, 6.0]];
-    let tris = triangulate(&c, &[]);
-    let area: f64 = tris.iter().map(|t| signed_area(&[c[t[0]], c[t[1]], c[t[2]]]) * 0.5).sum();
-    assert!((area - 28.0).abs() < 1e-9);
+fn primitives_take_every_size_the_sliders_reach() {
+    let zero = ShapeParams { size: [0.0; 3], radius: 0.0, tube: 0.0, height: 0.0, ..Default::default() };
+    for k in ShapeKind::ALL {
+        let m = mesh(k, &zero).unwrap();
+        assert!(!m.indices.is_empty() && m.tangents.iter().flatten().all(|v| v.is_finite()), "{k:?}");
+        assert!(mesh(k, &ShapeParams { size: [f32::NAN; 3], radius: f32::NAN, ..zero }).is_err(), "{k:?}: not a number");
+    }
+    let wide = mesh(ShapeKind::Torus, &ShapeParams { radius: 50.0, tube: 80.0, ..Default::default() }).unwrap();
+    assert!((wide.bounds().unwrap().1[1] - 80.0).abs() < 1e-3);
+    let size = |s: f32| ShapeParams { size: [s; 3], radius: s, tube: s * 0.5, height: s, ..Default::default() };
+    for k in ShapeKind::ALL {
+        assert_eq!(mesh(k, &size(-20.0)).unwrap(), mesh(k, &size(20.0)).unwrap(), "{k:?}");
+        let counts = |n: usize| mesh(k, &ShapeParams { segments: n, rings: n, ..Default::default() }).unwrap().positions.len();
+        assert_eq!(counts(prim::MAX_SEGMENTS + 1), counts(prim::MAX_SEGMENTS), "{k:?}");
+        assert!(counts(0) > 0, "{k:?}");
+    }
+    let rings = |k, rings| mesh(k, &ShapeParams { rings, ..Default::default() }).unwrap();
+    assert_eq!(rings(ShapeKind::Torus, 2), rings(ShapeKind::Torus, 3), "a tube has at least three sides");
+    assert_eq!(rings(ShapeKind::Sphere, 0), rings(ShapeKind::Sphere, 2));
+    assert_ne!(rings(ShapeKind::Sphere, 2), rings(ShapeKind::Sphere, 3), "a sphere of two rings is built as asked");
+}
+
+/// Bevels wider than a glyph's stem fold the caps over themselves, and contours can cross: such
+/// outlines are drawn, not left out.
+#[test]
+fn outlines_a_bevel_folds_or_that_cross_are_still_extruded() {
+    let stem = Outline { outer: vec![[0.0, 0.0], [2.0, 0.0], [2.0, 40.0], [0.0, 40.0]], holes: vec![] };
+    let crossed = Outline { outer: vec![[0.0, 0.0], [30.0, 20.0], [30.0, 0.0], [0.0, 10.0]], holes: vec![] };
+    for o in [stem, crossed] {
+        for bevel in BevelStyle::ALL {
+            let p = ExtrudeParams { bevel, bevel_depth: 5.0, hole_bevel: 1.0, depth: 20.0 };
+            let m = extrude(std::slice::from_ref(&o), &p, 0).unwrap();
+            assert!(m.positions.iter().any(|q| q[2] == 0.0) && m.positions.iter().any(|q| q[2] == 20.0), "{bevel:?}: both caps");
+        }
+    }
+}
+
+/// Values past the sliders' ends count as the nearest one that can be built.
+#[test]
+fn extrusion_parameters_are_brought_into_range() {
+    let square = Outline { outer: vec![[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]], holes: vec![] };
+    let build = |bevel_depth: f64, hole_bevel: f64, depth: f64| {
+        extrude(std::slice::from_ref(&square), &ExtrudeParams { bevel: BevelStyle::Angular, bevel_depth, hole_bevel, depth }, 0)
+    };
+    // A bevel deeper than half the extrusion is built at half of it.
+    assert_eq!(build(f64::INFINITY, 2.0, 40.0).unwrap(), build(20.0, 1.0, 40.0).unwrap());
+    // A hole takes its share of the whole bevel depth: 32 × 0.125 and 8 × 0.5 are both 4 px.
+    let ring =
+        |bevel_depth, hole_bevel| extrude(&[ring_outline()], &ExtrudeParams { bevel: BevelStyle::Angular, bevel_depth, hole_bevel, depth: 16.0 }, 0).unwrap();
+    assert_eq!(ring(32.0, 0.125), ring(8.0, 0.5));
+    assert_eq!(build(-1.0, -1.0, 40.0).unwrap(), build(0.0, 0.0, 40.0).unwrap());
+    assert_eq!(build(0.0, 0.0, 0.0).unwrap(), build(0.0, 0.0, 1e-3).unwrap());
+    for bad in [build(0.0, 0.0, f64::INFINITY), build(f64::NAN, 0.0, 40.0), build(0.0, f64::NAN, 40.0), build(0.0, 0.0, f64::NAN)] {
+        assert!(bad.is_err());
+    }
+    assert_eq!([0, 1, 2, 3, 4].map(super::extrude::bevel_style)[1..], [BevelStyle::Angular, BevelStyle::Concave, BevelStyle::Convex, BevelStyle::None]);
 }
 
 fn ring_outline() -> Outline {
@@ -365,7 +424,7 @@ fn extrusion_is_watertight_with_outward_normals() {
     for bevel in BevelStyle::ALL {
         for o in [square.clone(), ring_outline()] {
             let p = ExtrudeParams { bevel, bevel_depth: 8.0, hole_bevel: 0.5, depth: 40.0 };
-            let m = extrude(std::slice::from_ref(&o), &p);
+            let m = extrude(std::slice::from_ref(&o), &p, 0).unwrap();
             assert_watertight(&m);
             assert_normals_outward(&m);
             assert!(volume(&m) > 0.0, "{bevel:?}: inward winding");
@@ -374,7 +433,7 @@ fn extrusion_is_watertight_with_outward_normals() {
         }
     }
     // Without a bevel the square block's volume is exact.
-    let m = extrude(&[square], &ExtrudeParams { bevel: BevelStyle::None, bevel_depth: 0.0, hole_bevel: 1.0, depth: 10.0 });
+    let m = extrude(&[square], &ExtrudeParams { bevel: BevelStyle::None, bevel_depth: 0.0, hole_bevel: 1.0, depth: 10.0 }, 0).unwrap();
     assert!((volume(&m) - 100_000.0).abs() < 1e-2);
     // Front cap faces the camera (−z), back cap away.
     assert!(m.normals.iter().any(|n| n[2] < -0.99) && m.normals.iter().any(|n| n[2] > 0.99));
@@ -383,24 +442,24 @@ fn extrusion_is_watertight_with_outward_normals() {
 #[test]
 fn bevels_shrink_the_caps() {
     let square = Outline { outer: vec![[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]], holes: vec![] };
-    let m = extrude(std::slice::from_ref(&square), &ExtrudeParams { bevel: BevelStyle::Angular, bevel_depth: 10.0, hole_bevel: 1.0, depth: 50.0 });
+    let m = extrude(std::slice::from_ref(&square), &ExtrudeParams { bevel: BevelStyle::Angular, bevel_depth: 10.0, hole_bevel: 1.0, depth: 50.0 }, 0).unwrap();
     // Front cap vertices (z = 0) are inset by the bevel.
     let front: Vec<_> = m.positions.iter().filter(|p| p[2] == 0.0).collect();
     assert!(front.iter().all(|p| p[0] >= 9.999 && p[0] <= 90.001));
     // The widest ring (the walls) still reaches the outline.
     assert!(m.positions.iter().any(|p| p[0] == 0.0 && p[2] == 10.0));
     // Convex bevels have more profile steps than angular ones.
-    let c = extrude(std::slice::from_ref(&square), &ExtrudeParams { bevel: BevelStyle::Convex, bevel_depth: 10.0, hole_bevel: 1.0, depth: 50.0 });
+    let c = extrude(std::slice::from_ref(&square), &ExtrudeParams { bevel: BevelStyle::Convex, bevel_depth: 10.0, hole_bevel: 1.0, depth: 50.0 }, 0).unwrap();
     assert!(c.positions.len() > m.positions.len());
 }
 
 #[test]
 fn extrusions_split_into_front_bevel_side_and_back() {
-    use super::extrude::{Surface, extrude_surfaces, extrude_surfaces_stacked};
+    use super::extrude::{OutlineSurface, extrude_surfaces};
     let square = Outline { outer: vec![[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]], holes: vec![] };
     let p = ExtrudeParams { bevel: BevelStyle::Angular, bevel_depth: 10.0, hole_bevel: 1.0, depth: 50.0 };
-    let whole = extrude(std::slice::from_ref(&square), &p);
-    let parts = extrude_surfaces(std::slice::from_ref(&square), &p);
+    let whole = extrude(std::slice::from_ref(&square), &p, 0).unwrap();
+    let parts = extrude_surfaces(std::slice::from_ref(&square), &p, 0).unwrap();
     // The parts hold exactly the triangles of the whole mesh.
     assert_eq!(parts.iter().map(|m| m.triangle_count()).sum::<usize>(), whole.triangle_count());
     let [front, bevel, side, back] = &parts;
@@ -413,13 +472,13 @@ fn extrusions_split_into_front_bevel_side_and_back() {
     // Bevels: slanted between the caps and the walls, front and back.
     assert!(bevel.triangle_count() > 0 && bevel.normals.iter().all(|n| n[2].abs() > 0.1 && n[2].abs() < 0.99));
     assert!(bevel.positions.iter().any(|q| q[2] == 0.0) && bevel.positions.iter().any(|q| q[2] == 50.0));
-    assert_eq!(Surface::ALL.map(Surface::index), [0, 1, 2, 3]);
+    assert_eq!(OutlineSurface::ALL.map(OutlineSurface::index), [0, 1, 2, 3]);
     // Without a bevel there is nothing on the Bevel surface.
-    let flat = extrude_surfaces(std::slice::from_ref(&square), &ExtrudeParams { bevel: BevelStyle::None, ..p });
-    assert_eq!(flat[Surface::Bevel.index()].triangle_count(), 0);
-    assert!(flat[Surface::Side.index()].triangle_count() > 0);
-    // Stacked like `extrude_stacked`.
-    let up = extrude_surfaces_stacked(std::slice::from_ref(&square), &p, 2);
+    let flat = extrude_surfaces(std::slice::from_ref(&square), &ExtrudeParams { bevel: BevelStyle::None, ..p }, 0).unwrap();
+    assert_eq!(flat[OutlineSurface::Bevel.index()].triangle_count(), 0);
+    assert!(flat[OutlineSurface::Side.index()].triangle_count() > 0);
+    // Stacked like `extrude`.
+    let up = extrude_surfaces(std::slice::from_ref(&square), &p, 2).unwrap();
     assert!(up[0].positions.iter().all(|q| (q[2] + 2.0 * super::extrude::STACK_GAP as f32).abs() < 1e-6));
 }
 
@@ -427,9 +486,63 @@ fn extrusions_split_into_front_bevel_side_and_back() {
 fn contours_group_into_outlines_by_nesting() {
     let sq = |x: f64, y: f64, s: f64| vec![[x, y], [x + s, y], [x + s, y + s], [x, y + s]];
     // "O" (outer + hole) next to an island inside another hole.
-    let g = group_contours(vec![sq(0.0, 0.0, 10.0), sq(2.0, 2.0, 6.0), sq(20.0, 0.0, 10.0), sq(22.0, 2.0, 6.0), sq(24.0, 4.0, 2.0)]);
+    let g = group_contours(&[sq(0.0, 0.0, 10.0), sq(2.0, 2.0, 6.0), sq(20.0, 0.0, 10.0), sq(22.0, 2.0, 6.0), sq(24.0, 4.0, 2.0)]).unwrap();
     assert_eq!(g.len(), 3);
     assert_eq!(g.iter().map(|o| o.holes.len()).sum::<usize>(), 2);
+    assert!(group_contours(&[vec![[0.0, 0.0], [f64::NAN, 0.0], [1.0, 1.0]]]).is_err());
+}
+
+#[test]
+fn overlapping_contours_keep_every_container_in_their_depth() {
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64| vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    // C's first vertex lies inside both A and B, which overlap without nesting: C is two deep,
+    // an outer contour, not a hole cut out of B.
+    let g = group_contours(&[rect(0.0, 0.0, 10.0, 10.0), rect(5.0, -2.0, 13.0, 8.0), rect(9.0, 1.0, 12.0, 2.0)]).unwrap();
+    assert_eq!(g.len(), 3);
+    assert_eq!(g.iter().map(|o| o.holes.len()).sum::<usize>(), 0);
+}
+
+#[test]
+fn a_contour_inside_a_hole_takes_the_innermost_outline_not_the_hole() {
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64| vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    // A and B overlap; C lies in A only (a hole of A); D lies in A, B and C (three deep, a hole).
+    // The smallest container of D is the hole C, which has no outline of its own: D goes to B.
+    let g = group_contours(&[rect(0.0, 0.0, 10.0, 10.0), rect(5.0, -2.0, 13.0, 8.0), rect(1.0, 1.0, 9.0, 9.0), rect(6.0, 2.0, 7.0, 3.0)]).unwrap();
+    assert_eq!(g.len(), 2);
+    assert_eq!(g.iter().map(|o| o.holes.len()).collect::<Vec<_>>(), [1, 1], "C is a hole of A, D a hole of B (not dropped)");
+}
+
+#[test]
+fn a_hole_whose_outline_is_deeper_than_it_is_still_attached() {
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64| vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    // D is three deep and its innermost outline A four deep: A's slot must exist before D is attached.
+    let a = rect(0.0, 0.0, 10.0, 10.0);
+    let g = group_contours(&[
+        a.clone(),
+        rect(-1.0, -1.0, 20.0, 20.0),
+        rect(-2.0, -2.0, 25.0, 25.0),
+        rect(5.0, 5.0, 6.0, 6.0),
+        rect(-100.0, -100.0, 3.0, 3.0),
+        rect(-0.5, -1000.0, 0.5, 1000.0),
+    ])
+    .unwrap();
+    let o = g.iter().find(|o| o.outer == a).expect("A is an outline");
+    assert_eq!(o.holes.len(), 1, "D is a hole of A");
+}
+
+#[test]
+fn gltf_images_naming_one_file_share_their_wrap_variants() {
+    let png = {
+        let img = image::RgbaImage::from_fn(2, 2, |x, y| if (x + y) % 2 == 0 { image::Rgba([255, 0, 0, 255]) } else { image::Rgba([0, 0, 255, 255]) });
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
+    };
+    // Two image entries with one URI share a decode; two textures clamp it, so they share one copy.
+    let doc = br#"{"asset":{"version":"2.0"},"images":[{"uri":"t.png"},{"uri":"t.png"}],
+        "samplers":[{"wrapS":33071,"wrapT":33071}],"textures":[{"source":0,"sampler":0},{"source":1,"sampler":0}]}"#;
+    let m = gltf::parse(doc, &|u| (u == "t.png").then(|| png.clone())).unwrap();
+    assert_eq!(m.textures.len(), 1, "one clamped copy for both textures");
 }
 
 #[test]
@@ -480,8 +593,8 @@ fn gltf_cameras_and_punctual_lights() {
 fn stacked_extrusions_move_towards_the_camera() {
     let square = Outline { outer: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]], holes: vec![] };
     let p = ExtrudeParams { bevel: BevelStyle::None, bevel_depth: 0.0, hole_bevel: 1.0, depth: 10.0 };
-    let base = extrude(std::slice::from_ref(&square), &p);
-    let up = super::extrude::extrude_stacked(std::slice::from_ref(&square), &p, 3);
+    let base = extrude(std::slice::from_ref(&square), &p, 0).unwrap();
+    let up = extrude(std::slice::from_ref(&square), &p, 3).unwrap();
     assert_eq!(base.indices, up.indices);
     for (a, b) in base.positions.iter().zip(&up.positions) {
         assert!((a[2] - b[2] - 3.0 * super::extrude::STACK_GAP as f32).abs() < 1e-6);
@@ -597,9 +710,9 @@ fn gltf_accessor_counts_are_checked_against_the_buffer_before_allocating() {
     let view = r#"{"buffer": 0, "byteLength": 36}"#;
     let cases = [
         // A count far beyond the 36-byte buffer.
-        (r#"{"bufferView": 0, "componentType": 5126, "type": "VEC3", "count": 4000000000}"#, view, "past its buffer"),
+        (r#"{"bufferView": 0, "componentType": 5126, "type": "VEC3", "count": 4000000000}"#, view, "limit allows"),
         // count * components overflows.
-        (r#"{"bufferView": 0, "componentType": 5126, "type": "MAT4", "count": 9223372036854775807}"#, view, "too large"),
+        (r#"{"bufferView": 0, "componentType": 5126, "type": "MAT4", "count": 9223372036854775807}"#, view, "limit allows"),
         // Offsets that overflow when added.
         (
             r#"{"bufferView": 0, "componentType": 5126, "type": "VEC3", "count": 3, "byteOffset": 16}"#,
@@ -607,11 +720,11 @@ fn gltf_accessor_counts_are_checked_against_the_buffer_before_allocating() {
             "past its buffer",
         ),
         // A stride that overflows with the count.
-        (r#"{"bufferView": 0, "componentType": 5126, "type": "VEC3", "count": 3000000000}"#, r#"{"buffer": 0, "byteStride": 252}"#, "past its buffer"),
+        (r#"{"bufferView": 0, "componentType": 5126, "type": "VEC3", "count": 3000000000}"#, r#"{"buffer": 0, "byteStride": 252}"#, "limit allows"),
         // A stride smaller than an element would re-read the same bytes for a huge count.
         (r#"{"bufferView": 0, "componentType": 5126, "type": "MAT4", "count": 30}"#, r#"{"buffer": 0, "byteStride": 1}"#, "smaller than"),
         // No buffer view: nothing backs the count, so it is capped.
-        (r#"{"componentType": 5126, "type": "VEC3", "count": 1000000000}"#, view, "without a bufferView"),
+        (r#"{"componentType": 5126, "type": "VEC3", "count": 1000000000}"#, view, "limit allows"),
     ];
     let t0 = std::time::Instant::now();
     for (acc, v, want) in cases {
@@ -669,65 +782,100 @@ fn gltf_issue_2139_huge_mat4_count_is_an_error() {
 }
 
 #[test]
-fn gltf_buffer_less_accessors_share_one_zero_budget() {
-    // Each buffer-less accessor is capped, but nothing backs any of them, so referencing a capped
-    // one from many primitives must not multiply the allocation (#2139).
-    let acc = r#"{"componentType": 5126, "type": "VEC3", "count": 5000000}"#;
-    let prims = [r#"{"attributes": {"POSITION": 0}}"#; 4].join(", ");
-    let doc = gltf_doc(acc, r#"{"buffer": 0}"#, 3).replace(r#"[{"attributes": {"POSITION": 0}}]"#, &format!("[{prims}]"));
-    assert_eq!(doc.matches(r#""POSITION": 0"#).count(), 4);
-    let e = crate::gltf::parse(doc.as_bytes(), &|_| None).err().unwrap_or_else(|| panic!("imported"));
-    assert!(e.to_string().contains("without a bufferView"), "{e}");
-    // One such accessor read once still imports.
-    let doc = gltf_doc(acc, r#"{"buffer": 0}"#, 3);
-    assert!(crate::gltf::parse(doc.as_bytes(), &|_| None).is_ok());
-}
-
-/// `refs` primitives sharing one buffer-backed `verts`-vertex POSITION accessor, without indices.
-fn gltf_shared_positions(verts: usize, refs: usize) -> String {
-    let acc = format!(r#"{{"bufferView": 0, "componentType": 5126, "type": "VEC3", "count": {verts}}}"#);
-    let prims = vec![r#"{"attributes": {"POSITION": 0}}"#; refs].join(", ");
-    gltf_doc(&acc, r#"{"buffer": 0}"#, verts * 12).replace(r#"[{"attributes": {"POSITION": 0}}]"#, &format!("[{prims}]"))
+fn texture_decoding_is_charged_to_the_import_budget() {
+    let png = {
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 255, 0, 255]));
+        let mut b = std::io::Cursor::new(vec![]);
+        img.write_to(&mut b, image::ImageFormat::Png).unwrap();
+        b.into_inner()
+    };
+    let mut left = 4;
+    assert_eq!(Texture::decode_within(&png, &mut left).unwrap().data.len(), 4);
+    assert_eq!(left, 0);
+    assert!(matches!(Texture::decode_within(&png, &mut left), Err(ModelError::Unsupported(_))));
 }
 
 #[test]
-fn gltf_buffer_backed_reads_share_one_read_budget() {
-    // A buffer-backed accessor is checked against its buffer, but each primitive that references
-    // it reads and keeps its own copy, so a small file listing many references must not ask for
-    // memory set by the reference count (#2139 review). Everything a primitive keeps is charged
-    // to one per-file budget: 1,000 vertices without indices or normals cost 3,000 position
-    // components, 1,000 generated indices, a 999-index triangle list and 999 flat-shaded
-    // vertices of 6 components, 10,993 in all.
-    let one = gltf_shared_positions(1000, 1);
-    let m = crate::gltf::parse_with_budget(one.as_bytes(), &|_| None, 20_000).unwrap();
-    assert_eq!(m.meshes[0].primitives.len(), 1);
-    let three = gltf_shared_positions(1000, 3);
-    assert_eq!(three.matches(r#""POSITION": 0"#).count(), 3);
-    let e = crate::gltf::parse_with_budget(three.as_bytes(), &|_| None, 20_000).err().unwrap_or_else(|| panic!("imported"));
-    assert!(e.to_string().contains("more than 20000 components"), "{e}");
-    // The real cap leaves room for legitimate sharing: many primitives over one vertex buffer.
-    let m = crate::gltf::parse(gltf_shared_positions(1000, 50).as_bytes(), &|_| None).unwrap();
-    assert_eq!(m.meshes[0].primitives.len(), 50);
+fn obj_repeated_material_libraries_and_textures_load_once() {
+    let png = {
+        let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 255, 0, 255]));
+        let mut b = std::io::Cursor::new(vec![]);
+        img.write_to(&mut b, image::ImageFormat::Png).unwrap();
+        b.into_inner()
+    };
+    let mtl = b"newmtl A\nmap_Kd t.png\nnewmtl B\nmap_Kd t.png\n".to_vec();
+    let src = b"mtllib m.mtl\nmtllib m.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl A\nf 1 2 3\nusemtl B\nf 1 2 3\nusemtl A\nf 1 2 3\n";
+    let m = obj::parse(src, &|name| match name {
+        "m.mtl" => Some(mtl.clone()),
+        "t.png" => Some(png.clone()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(m.materials.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["A", "B"]);
+    assert_eq!(m.textures.len(), 1);
+    assert_eq!(m.meshes[0].primitives.iter().map(|p| (p.material, p.triangle_count())).collect::<Vec<_>>(), [(Some(0), 2), (Some(1), 1)]);
 }
 
 #[test]
-fn gltf_missing_indices_are_charged_to_the_read_budget() {
-    // Without `indices` every vertex gets a generated index, allocated like a read: after the
-    // 3,000 position components, 999 left is one short for the 1,000 indices.
-    let doc = gltf_shared_positions(1000, 1);
-    let e = crate::gltf::parse_with_budget(doc.as_bytes(), &|_| None, 3999).err().unwrap_or_else(|| panic!("imported"));
-    assert!(e.to_string().contains("(1000 requested, 999 left)"), "{e}");
+fn gltf_textures_naming_one_image_share_it() {
+    let doc = String::from_utf8(fixture("quad.gltf")).unwrap();
+    // Three textures of one image: the fixture's sampler, the same sampler again, no sampler.
+    let doc = doc.replace(
+        "\"textures\": [\n  {\n   \"source\": 0,\n   \"sampler\": 0\n  }\n ]",
+        "\"textures\": [{\"source\": 0, \"sampler\": 0}, {\"source\": 0, \"sampler\": 0}, {\"source\": 0}]",
+    );
+    let m = gltf::parse(doc.as_bytes(), &|_| None).unwrap();
+    assert_eq!(m.textures.len(), 2);
+    assert_eq!(m.textures[0].wrap, [Wrap::Clamp, Wrap::Repeat]);
+    assert_eq!(m.textures[1].wrap, [Wrap::Repeat, Wrap::Repeat]);
 }
 
 #[test]
-fn gltf_strip_expansion_is_charged_to_the_read_budget() {
-    // A strip of k indices becomes 3(k-2) triangle indices and as many flat-shaded vertices, so
-    // the output is charged, not only the 1,009 components read.
-    let doc = gltf_doc(r#"{"bufferView": 0, "componentType": 5126, "type": "VEC3", "count": 3}"#, r#"{"buffer": 0}"#, 1036)
-        .replace(r#""count": 3}]"#, r#""count": 3}, {"bufferView": 0, "componentType": 5121, "type": "SCALAR", "count": 1000}]"#)
-        .replace(r#""attributes": {"POSITION": 0}"#, r#""attributes": {"POSITION": 0}, "indices": 1, "mode": 5"#);
-    let m = crate::gltf::parse_with_budget(doc.as_bytes(), &|_| None, 30_000).unwrap();
-    assert_eq!(m.meshes[0].primitives[0].indices.len(), 2994);
-    let e = crate::gltf::parse_with_budget(doc.as_bytes(), &|_| None, 5000).err().unwrap_or_else(|| panic!("imported"));
-    assert!(e.to_string().contains("more than 5000 components"), "{e}");
+fn instances_of_one_skin_share_its_joint_matrices() {
+    let p = mesh(ShapeKind::Plane, &ShapeParams { size: [2.0, 2.0, 0.0], ..Default::default() }).unwrap();
+    let mut m = Model::single(Mesh { name: "s".into(), primitives: vec![p] }, vec![Material::default()]);
+    m.nodes[0].skin = Some(0);
+    m.nodes.push(Node { mesh: Some(0), skin: Some(0), ..Node::default() });
+    m.roots = vec![0, 1];
+    m.skins.push(Skin { joints: vec![0], inverse_bind: vec![Mat4::IDENTITY] });
+    let inst = m.instances(None, 0.0);
+    assert_eq!(inst.len(), 2);
+    assert!(Arc::ptr_eq(inst[0].joints.as_ref().unwrap(), inst[1].joints.as_ref().unwrap()));
+}
+
+#[test]
+fn contour_grouping_is_bounded() {
+    let sq = |x: f64, y: f64, s: f64| vec![[x, y], [x + s, y], [x + s, y + s], [x, y + s]];
+    let n = extrude::MAX_CONTOURS + 1;
+    let cs: Vec<Vec<[f64; 2]>> = (0..n).map(|i| sq(i as f64 * 2.0, 0.0, 1.0)).collect();
+    let g = group_contours(&cs).unwrap();
+    assert_eq!(g.len(), extrude::MAX_CONTOURS);
+    assert!(g.iter().all(|o| o.holes.is_empty()));
+}
+
+/// A texture the import leaves out (too large, or not an image) is named in `Model::warnings`,
+/// which the import shows the user; the model still loads.
+#[test]
+fn left_out_textures_are_reported_as_import_warnings() {
+    // A 24-bit BMP header claiming 9000×9000 (81 MP, over one texture's limit) over no pixel data.
+    let mut big = b"BM".to_vec();
+    big.extend_from_slice(&[0; 8]);
+    big.extend_from_slice(&54u32.to_le_bytes());
+    big.extend_from_slice(&40u32.to_le_bytes());
+    big.extend_from_slice(&9000u32.to_le_bytes());
+    big.extend_from_slice(&9000u32.to_le_bytes());
+    big.extend_from_slice(&[1, 0, 24, 0]);
+    big.extend_from_slice(&[0; 24]);
+    let mtl = b"newmtl A\nmap_Kd big.bmp\nnewmtl B\nmap_Kd junk.png\nnewmtl C\nmap_Kd gone.png\n".to_vec();
+    let src = b"mtllib m.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl A\nf 1 2 3\n";
+    let m = obj::parse(src, &|name| match name {
+        "m.mtl" => Some(mtl.clone()),
+        "big.bmp" => Some(big.clone()),
+        "junk.png" => Some(b"not an image".to_vec()),
+        _ => None,
+    })
+    .unwrap();
+    assert!(m.textures.is_empty());
+    let all = m.warnings.join("|");
+    assert!(all.contains("big.bmp") && all.contains("junk.png") && all.contains("gone.png"), "{all}");
 }

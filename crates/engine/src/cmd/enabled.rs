@@ -1,6 +1,6 @@
-use super::{EngineError, Result, Session, Value};
+use super::Session;
 
-// ---------- enablement ----------
+// enablement
 
 pub fn always(_: &Session) -> std::result::Result<(), String> {
     Ok(())
@@ -22,17 +22,4 @@ pub(crate) fn has_keys(s: &Session) -> std::result::Result<(), String> {
 
 pub(crate) fn has_project_selection(s: &Session) -> std::result::Result<(), String> {
     if s.state.project_selection.is_empty() { Err("select an item in the Project panel first".into()) } else { Ok(()) }
-}
-
-/// Disabled-command enablement (menu entries whose implementation lands with another milestone;
-/// none are left, kept for future stubs).
-#[allow(dead_code)]
-pub(crate) fn not_yet(_: &Session) -> std::result::Result<(), String> {
-    Err("not available yet in EffectCraft".into())
-}
-
-/// `run` of a not-yet-available command.
-#[allow(dead_code)]
-pub(crate) fn not_yet_run(_: &mut Session, _: &Value) -> Result<Value> {
-    Err(EngineError::Other("not available yet in EffectCraft".into()))
 }
