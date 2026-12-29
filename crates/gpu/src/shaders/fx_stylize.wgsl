@@ -221,7 +221,7 @@ fn fxs_point(@builtin(global_invocation_id) gid: vec3<u32>) {
 //    f[0] = (cx, cy, fit, f); f[1] = (reference radius, half FOV)
 //  8 CC Kaleida (stylize2::kaleida, edges repeated): u[0].y = mirror;
 //    f[0] = (cx, cy, size, rotation); f[1].x = segment angle
-//  9 Liquify (distort4::liquify): u[0].xy = (_, mesh nx, mesh ny); f[0] = (cell, mesh offset x, y,
+//  9 Liquify (distort4::liquify): u[0].xy = (_, mesh nx, mesh ny); f[0] = (cell, mesh offset + origin x, y,
 //    percentage); f[1] = (scale, buffer offset x, y); data = mesh offsets (x, y) per node
 // 10 Twirl (Legacy) (distort3::twirl_legacy): f[0] = (cx, cy, radius, angle)
 // 11 CC Ripple Pulse (distort3::cc_ripple_pulse): u[0].y = render bump; f[0] = (cx, cy, front,

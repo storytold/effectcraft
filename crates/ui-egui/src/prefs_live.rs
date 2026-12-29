@@ -22,6 +22,35 @@ pub fn frame(app: &mut EffectcraftApp, ctx: &egui::Context) {
     video_preview(app, ctx);
 }
 
+/// Whether this pass opens the Video Preview window. egui closes a window that a pass doesn't
+/// show, for whatever reason that pass skipped it (Video Preview off or in the background, the
+/// script render screen, the pass that installs fonts after a language change), so the window is
+/// open only when the previous pass showed it too: the number of the last pass that did is kept
+/// and compared. Call it once, in a pass that shows the window.
+fn video_preview_opening(ctx: &egui::Context) -> bool {
+    let id = video_preview_shown_pass_id();
+    let pass = ctx.cumulative_pass_nr();
+    let previous = ctx.data_mut(|d| d.get_temp::<u64>(id));
+    ctx.data_mut(|d| d.insert_temp(id, pass));
+    previous.is_none_or(|p| p.checked_add(1) != Some(pass))
+}
+
+/// Where the number of the last pass that showed the Video Preview window is kept.
+fn video_preview_shown_pass_id() -> egui::Id {
+    egui::Id::unique("video-preview-shown-pass")
+}
+
+/// The position the window was at in the previous pass it was shown (`None` for a window that
+/// opens now: its first position isn't a settled move of the old one), and remember `seen`.
+fn video_preview_last_position(ctx: &egui::Context, opening: bool, seen: Option<egui::Pos2>) -> Option<egui::Pos2> {
+    let id = egui::Id::unique("video-preview-last-position");
+    let last = ctx.data_mut(|d| d.remove_temp::<egui::Pos2>(id));
+    if let Some(p) = seen {
+        ctx.data_mut(|d| d.insert_temp(id, p));
+    }
+    last.filter(|_| !opening)
+}
+
 /// Import native file drops through the same command as the file picker. Run after the dock
 /// layout to use the current viewer rectangle for drops that also add layers.
 #[cfg(not(target_arch = "wasm32"))]
@@ -288,6 +317,7 @@ fn video_preview(app: &mut EffectcraftApp, ctx: &egui::Context) {
     let focused = ctx.input(|i| i.focused);
     let tex_id = egui::Id::unique("video-preview-tex");
     if !video_preview_active(app, focused) {
+        // Not shown this frame, so egui closes the window; showing it again opens a new one.
         if !app.session.prefs.video.enable_output {
             release_native_video(app);
             ctx.data_mut(|d| d.remove::<(FrameKey, egui::TextureHandle)>(tex_id));
@@ -323,14 +353,16 @@ fn video_preview(app: &mut EffectcraftApp, ctx: &egui::Context) {
     let title =
         format!("Video Preview — {}", app.session.active_comp_id().and_then(|c| app.session.project.item(c)).map(|i| i.name.clone()).unwrap_or_default());
 
-    let mut builder = egui::ViewportBuilder::default().with_title(title).with_inner_size([960.0, 540.0]);
-
-    if v.device == "fullscreen" {
-        builder = builder.with_fullscreen(true);
-    }
+    let opening = video_preview_opening(ctx);
+    let builder = preview_builder(&v, title, opening);
 
     let mut closed = false;
-    ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("effectcraft-video-preview"), builder, |vctx, _| {
+    let mut seen = None;
+    ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("effectcraft-video-preview"), builder, |vctx, class| {
+        // An embedded viewport (no second window on this platform) has the main window's rect.
+        if class != egui::ViewportClass::EmbeddedWindow {
+            seen = vctx.input(|i| i.viewport().outer_rect.map(|r| r.min));
+        }
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::BLACK)).show(vctx, |ui| {
             let area = ui.max_rect();
             if let Some((id, size)) = native.or_else(|| tex.as_ref().map(|t| (t.id(), t.size()))) {
@@ -345,7 +377,198 @@ fn video_preview(app: &mut EffectcraftApp, ctx: &egui::Context) {
         }
     });
 
-    if closed && let Err(e) = app.set_pref("video.enableOutput", Value::Bool(false)) {
+    let last = video_preview_last_position(ctx, opening, seen);
+    if let Some(p) = settled_move(&v, seen, last) {
+        let pos = Value::Array(vec![Value::from(p.x), Value::from(p.y)]);
+        if let Err(e) = app.set_app_pref("video.windowPosition", pos) {
+            app.ui.status = e;
+        }
+    }
+
+    if closed && let Err(e) = app.set_app_pref("video.enableOutput", Value::Bool(false)) {
         app.ui.status = e;
+    }
+}
+
+/// The saved Video Preview position (`video.windowPosition`), if it holds one.
+fn saved_position(v: &effectcraft_engine::prefs::Video) -> Option<egui::Pos2> {
+    match v.window_position[..] {
+        [x, y] if x.is_finite() && y.is_finite() => Some(egui::pos2(x, y)),
+        _ => None,
+    }
+}
+
+/// The Video Preview window. It opens where it last was, so full screen comes back on that
+/// monitor (#3839). The position goes only into the frame that opens it: on later frames a
+/// changed position would move the window to where it already is.
+fn preview_builder(v: &effectcraft_engine::prefs::Video, title: String, opening: bool) -> egui::ViewportBuilder {
+    let mut builder = egui::ViewportBuilder::default().with_title(title).with_inner_size([960.0, 540.0]);
+    if opening && let Some(p) = saved_position(v) {
+        builder = builder.with_position(p);
+    }
+    if v.device == "fullscreen" {
+        builder = builder.with_fullscreen(true);
+    }
+    builder
+}
+
+/// The position to save once the window has moved: where it is now (`seen`) when it was there a
+/// frame ago too (`last`, so a drag isn't saved every frame) and that isn't the saved one.
+fn settled_move(v: &effectcraft_engine::prefs::Video, seen: Option<egui::Pos2>, last: Option<egui::Pos2>) -> Option<egui::Pos2> {
+    let p = seen.filter(|p| p.is_finite() && Some(*p) == last)?;
+    saved_position(v).is_none_or(|s| s.distance(p) >= 0.5).then_some(p)
+}
+
+#[cfg(test)]
+mod video_position_tests {
+    use super::*;
+
+    /// #3839: the Video Preview window remembers the monitor it was moved to. A settled move is
+    /// saved, survives a settings reload, and the next launch opens the window there.
+    #[test]
+    fn video_preview_reopens_where_it_was_moved() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.session.prefs.video.device = "fullscreen".into();
+        let fresh = preview_builder(&app.session.prefs.video, String::new(), true);
+        assert_eq!(fresh.position, None);
+
+        // On a monitor left of the main one.
+        let moved = egui::pos2(-1920.0, 40.0);
+        assert_eq!(settled_move(&app.session.prefs.video, Some(moved), None), None, "a drag in progress isn't saved");
+        let p = settled_move(&app.session.prefs.video, Some(moved), Some(moved)).expect("a settled move is saved");
+        app.set_pref("video.windowPosition", Value::Array(vec![Value::from(p.x), Value::from(p.y)])).unwrap();
+        assert_eq!(settled_move(&app.session.prefs.video, Some(moved), Some(moved)), None, "an unchanged position isn't saved again");
+
+        let relaunched = effectcraft_engine::prefs::Prefs::from_json(&app.session.prefs.to_json());
+        let builder = preview_builder(&relaunched.video, String::new(), true);
+        assert_eq!(builder.position, Some(moved));
+        assert_eq!(builder.fullscreen, Some(true));
+        // Once open, the window isn't sent back there.
+        assert_eq!(preview_builder(&relaunched.video, String::new(), false).position, None);
+    }
+
+    /// egui closes a window a pass doesn't show: the window opens in the first pass that shows it
+    /// after any pass that didn't, and the old window's position isn't carried over.
+    #[test]
+    fn the_preview_opens_after_every_pass_that_skipped_it() {
+        let ctx = egui::Context::default();
+        let run = |show: bool, seen: Option<egui::Pos2>| {
+            let mut result = None;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |_| {
+                if show {
+                    let opening = video_preview_opening(&ctx);
+                    result = Some((opening, video_preview_last_position(&ctx, opening, seen)));
+                }
+            });
+            out.textures_delta.clear();
+            result
+        };
+        let (a, b) = (egui::pos2(-1920.0, 40.0), egui::pos2(10.0, 10.0));
+        assert_eq!(run(true, Some(a)), Some((true, None)), "the first pass opens it");
+        assert_eq!(run(true, Some(a)), Some((false, Some(a))), "the next one finds it open");
+        assert_eq!(run(false, None), None, "a pass that skips it (a font install, a render screen)");
+        assert_eq!(run(true, Some(b)), Some((true, None)), "closed by egui: opens again, the old position is dropped");
+        assert_eq!(run(true, Some(b)), Some((false, Some(b))));
+    }
+
+    /// A language change reinstalls the fonts in a pass that draws nothing, so egui closes the
+    /// Video Preview window: the pass that shows it next opens it again (at its saved position),
+    /// and the saved position isn't touched meanwhile.
+    #[test]
+    fn a_language_change_pass_makes_the_preview_open_again() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let frame = eframe::Frame::_new_kittest();
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.ui.start_screen = false;
+        app.session.prefs.video.enable_output = true;
+        app.session.prefs.video.window_position = vec![-1920.0, 40.0];
+        let shown = |ctx: &egui::Context| ctx.data(|d| d.get_temp::<u64>(video_preview_shown_pass_id()));
+        let pass = |app: &mut EffectcraftApp| {
+            let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 480.0))), ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| app.draw(ui, &frame));
+            out.textures_delta.clear();
+        };
+        for _ in 0..4 {
+            pass(&mut app);
+        }
+        let before = shown(&ctx).expect("the preview is shown once the fonts are ready");
+        pass(&mut app);
+        assert!(shown(&ctx) > Some(before), "a steady pass shows it");
+        let before = shown(&ctx).unwrap();
+
+        app.session.prefs.general.language = "sv".into();
+        let mut last = before;
+        let mut skipped = false;
+        for _ in 0..3 {
+            pass(&mut app);
+            let now = shown(&ctx).unwrap();
+            // Showing it in two passes in a row keeps it open; a gap means egui closed it.
+            skipped |= now > last + 1;
+            last = now;
+        }
+        assert!(skipped, "the font install pass skipped the window, so the next one opens it again");
+        assert!(last > before, "and the window is shown again");
+        assert_eq!(app.session.prefs.video.window_position, [-1920.0, 40.0]);
+    }
+
+    /// A settled position is saved while Settings is open without writing the dialog's
+    /// unconfirmed edits, and Cancel keeps the new position but drops the edits.
+    #[test]
+    fn saving_the_position_in_settings_leaves_the_cancelled_edits_out_of_the_saved_file() {
+        use effectcraft_engine::config::{ConfigStore, MemoryConfig};
+        use effectcraft_engine::prefs::{PREFS_FILE, Prefs};
+
+        let store = std::sync::Arc::new(MemoryConfig::default());
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session { config: Some(store.clone()), ..Default::default() });
+        app.session.save_prefs();
+        let saved = || Prefs::from_json(&store.read(PREFS_FILE).unwrap());
+        assert!(!saved().video.enable_output);
+
+        // Settings ▸ Video: Enable Video Preview Output ticked, applied live, not yet confirmed.
+        crate::panels::settings::open(&mut app, "Video");
+        app.session.prefs.video.enable_output = true;
+
+        let moved = egui::pos2(-1920.0, 40.0);
+        app.set_app_pref("video.windowPosition", Value::Array(vec![Value::from(moved.x), Value::from(moved.y)])).unwrap();
+        assert!(app.session.prefs.video.enable_output, "the dialog's edit stays live");
+        assert_eq!(saved_position(&app.session.prefs.video), Some(moved));
+        assert!(!saved().video.enable_output, "the unconfirmed edit isn't written");
+        assert_eq!(saved_position(&saved().video), Some(moved));
+
+        // Cancel: the copy from when the dialog opened, with the new position.
+        app.session.prefs = app.dialog_state.prefs_snapshot.take().expect("Settings holds its copy");
+        assert!(!app.session.prefs.video.enable_output);
+        assert_eq!(saved_position(&app.session.prefs.video), Some(moved));
+        assert!(!saved().video.enable_output);
+
+        // Outside the dialog it is an ordinary setting change.
+        app.set_app_pref("video.enableOutput", Value::Bool(true)).unwrap();
+        assert!(saved().video.enable_output);
+    }
+
+    /// A setting another writer (a control client, a script) saves while Settings is open stays
+    /// saved when the preview saves its position: the dialog's older copy isn't written back.
+    #[test]
+    fn saving_the_position_in_settings_keeps_what_another_writer_saved_since() {
+        use effectcraft_engine::config::{ConfigStore, MemoryConfig};
+        use effectcraft_engine::prefs::{PREFS_FILE, Prefs};
+
+        let store = std::sync::Arc::new(MemoryConfig::default());
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session { config: Some(store.clone()), ..Default::default() });
+        app.session.save_prefs();
+        let saved = || Prefs::from_json(&store.read(PREFS_FILE).unwrap());
+        let before = saved().general.recent_items;
+        let later = before + 3;
+
+        crate::panels::settings::open(&mut app, "Video");
+        // Saved by someone else after the dialog took its copy.
+        let mut other = saved();
+        other.set("general.recentItems", Value::from(later)).unwrap();
+        store.write(PREFS_FILE, &other.to_json()).unwrap();
+
+        app.set_app_pref("video.windowPosition", Value::Array(vec![Value::from(-1920.0), Value::from(40.0)])).unwrap();
+        assert_eq!(saved().general.recent_items, later, "the other writer's setting isn't rolled back");
+        assert_eq!(saved().video.window_position, [-1920.0, 40.0]);
     }
 }

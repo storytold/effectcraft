@@ -248,26 +248,6 @@ fn compact(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect()
 }
 
-/// AE attribute names that differ from our match ids.
-fn alias(key: &str) -> &str {
-    match key {
-        "anchorPoint" => "anchor",
-        "xRotation" => "rotationX",
-        "yRotation" => "rotationY",
-        "zRotation" => "rotation",
-        "pointOfInterest" => "poi",
-        "maskPath" => "path",
-        "maskOpacity" => "opacity",
-        "maskFeather" => "feather",
-        "maskExpansion" => "expansion",
-        "effect" => "effects",
-        "mask" => "masks",
-        "content" => "contents",
-        "strokeWidth" => "width",
-        k => k,
-    }
-}
-
 /// A child node as expression data (see [`Req::Child`]); `index` is 1-based among its siblings.
 fn node_resp(path: String, n: &Node, index: usize) -> Resp {
     Resp::List(vec![
@@ -326,13 +306,8 @@ fn find_child<'g>(g: &'g PropGroup, key: &Key) -> Option<&'g Node> {
     match key {
         Key::Index(i) => usize::try_from(*i).ok().filter(|i| *i >= 1).and_then(|i| g.children.get(i - 1)),
         Key::Name(name) => {
-            let m = alias(name);
             let c = compact(name);
-            g.children
-                .iter()
-                .find(|n| n.match_id() == m)
-                .or_else(|| g.children.iter().find(|n| n.name().eq_ignore_ascii_case(name)))
-                .or_else(|| g.children.iter().find(|n| compact(n.name()) == c || compact(n.match_id()) == c))
+            g.expression_child(name)
                 // An effect by its After Effects match name, an imported placeholder's effect id
                 // (`effect("Pseudo/0.25")`; its match id is one path segment, `Pseudo_0_25`).
                 .or_else(|| g.children.iter().find(|n| matches!(n.as_group().map(|g| &g.kind), Some(GroupKind::Effect { effect }) if effect == name)))

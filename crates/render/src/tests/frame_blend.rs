@@ -96,6 +96,48 @@ fn setup_rated(mode: FrameBlend, size: (u32, u32), rate: FrameRate, native: Opti
     (p, cid)
 }
 
+#[test]
+fn native_float_footage_moves_unique_pixels_and_isolates_shared_pixels() {
+    use effectcraft_keyframe::ShapePath;
+    use effectcraft_project::MaskMode;
+    use std::sync::Mutex;
+
+    struct Picture(Mutex<Option<Arc<Image>>>);
+    impl FootageSource for Picture {
+        fn frame(&self, _: ItemId, _: &Footage, _: Tick) -> Option<Arc<Image>> {
+            self.0.lock().unwrap().take()
+        }
+    }
+
+    let (mut p, cid) = setup(FrameBlend::Off, (16, 8));
+    let read = |p: &Project, img| {
+        let src = Picture(Mutex::new(Some(img)));
+        let r = Renderer::new(p, &src, RenderOpts::default());
+        let ctx = r.eval_ctx(cid, Tick::ZERO).unwrap();
+        r.layer_content(&ctx, &ctx.comp.layers[0]).unwrap()
+    };
+    let pixel = [1.7, -0.0, f32::from_bits(0x7fc0_0123), 0.5];
+    let img = Arc::new(Image::filled(16, 8, pixel));
+    let data = img.data.as_ptr();
+    let buf = read(&p, img);
+    assert_eq!(buf.img.data.as_ptr(), data);
+    assert!(buf.img.data.iter().all(|px| px.map(f32::to_bits) == pixel.map(f32::to_bits)));
+
+    let shared = Arc::new(Image::filled(16, 8, [1.7, 0.1, 0.3, 0.5]));
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16] {
+        p.settings.bit_depth = depth;
+        let expected = crate::color::Pipe::of(&p.settings).quantize_px(shared.get(0, 0));
+        assert_eq!(read(&p, shared.clone()).img.get(0, 0), expected);
+    }
+    p.settings.bit_depth = BitDepth::Bpc32;
+    let mask = build::mask(&mut build::Ids(&mut p.next_id), "Mask", ShapePath::rect([4.0, 4.0], 8.0, 8.0), MaskMode::Add, [255, 0, 0]);
+    p.comp_mut(cid).unwrap().layers[0].props.sub_mut("masks").unwrap().children.push(mask.into());
+    let masked = read(&p, shared.clone());
+    assert_eq!(masked.img.get(4, 4), shared.get(4, 4));
+    assert_eq!(masked.img.get(12, 4)[3], 0.0);
+    assert_eq!(shared.get(12, 4)[3], 0.5);
+}
+
 fn frame(p: &Project, cid: ItemId, k: i64, moving: bool) -> Image {
     let src = Frames { moving };
     Renderer::new(p, &src, RenderOpts::default()).comp_frame(cid, FrameRate::FPS_30.tick_of(k))

@@ -117,10 +117,7 @@ impl WebFrames {
             let w = &mut s.workers[k];
             for p in footage_files(&job.project) {
                 // What the job's project plays: a deferred replacement in the table is not sent.
-                let Some((d, version)) = crate::files::get_for_job(&p, &picture) else { continue };
-                if w.files.get(&p) == Some(&version) {
-                    continue;
-                }
+                let Some((d, version)) = crate::files::changed_for_job(&p, &picture, w.files.get(&p).copied()) else { continue };
                 let bytes = js_sys::Uint8Array::from(&d[..]);
                 frame_worker_post(w.index, &obj(&[("type", "file".into()), ("path", p.as_str().into()), ("bytes", bytes.into())]), &js_sys::Array::new());
                 w.files.insert(p, version);

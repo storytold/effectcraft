@@ -245,6 +245,23 @@ fn replace_footage_keeps_a_still_a_still() {
     assert_eq!((name.as_str(), f.kind, f.sequence.len()), ("shot_[0001-0005].png", FootageKind::Sequence, 4));
 }
 
+/// `sequence: true` keeps a one-frame sequence only for a numbered file whose run collapsed to it;
+/// a file with no frame number was never part of a run and stays a still.
+#[test]
+fn replace_footage_asking_for_a_sequence_keeps_an_unnumbered_file_a_still() {
+    let dir = folder(&["shot_0001.png", "solo_0007.png", "cover.png"]);
+    let mut s = session();
+    let item = s.execute("file.import", json!({"paths": [at(&dir, "shot_0001.png")], "sequence": false})).unwrap()["items"][0].clone();
+    s.state.project_selection = vec![ItemId(item.as_u64().unwrap())];
+    s.execute("file.replaceFootage", json!({"path": at(&dir, "cover.png"), "sequence": true})).unwrap();
+    let (name, f) = footage(&s, &item);
+    assert_eq!((name.as_str(), f.kind, f.sequence.len()), ("cover.png", FootageKind::Still, 0));
+    // A numbered file alone in its run is the collapsed run: a one-frame sequence.
+    s.execute("file.replaceFootage", json!({"path": at(&dir, "solo_0007.png"), "sequence": true})).unwrap();
+    let (name, f) = footage(&s, &item);
+    assert_eq!((name.as_str(), f.kind, f.sequence.len()), ("solo_0007.png", FootageKind::Sequence, 1));
+}
+
 #[test]
 fn replace_footage_keeps_a_one_frame_run_a_sequence() {
     let dir = folder(&["shot_0001.png", "shot_0002.png", "solo_0007.png", "cover.png"]);
