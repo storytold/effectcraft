@@ -670,10 +670,11 @@ impl Picker {
             return egui::InnerResponse { inner: None, response: ui.allocate_response(size, egui::Sense::hover()) };
         }
         let (_, rect) = ui.allocate_space(size);
+        // The dropdown face keeps its own side padding (not `tight`), which sets the value text and the arrow where egui's
+        // ComboBox set them (finding 9: tight put the text 6 px left and the arrow 5 px right of A's).
         let button = Button::new(value.clone())
             .id(id)
             .frame(craft_ui::buttons::ButtonFrame::Dropdown)
-            .tight()
             .align(craft_ui::primitives::HAlign::Start)
             .trailing_icon(craft_ui::controls::disclosure::DisclosureGlyph::dropdown_of(craft_ui::controls::disclosure::DropdownArrow::Triangle))
             .popup(craft_ui::contract::PopupKind::Listbox)

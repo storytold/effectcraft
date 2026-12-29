@@ -361,3 +361,68 @@ fn a_picker_opened_from_the_keyboard_takes_the_arrows_into_its_list() {
     assert_eq!(shown, ["Point"], "Enter picks the entry the arrows reached");
     assert!(h.state().dialog.is_some(), "picking an entry leaves the dialog open");
 }
+
+/// Each non-empty text painted inside `within`, with its painted bounds.
+fn painted(h: &Harness<'_, EffectcraftApp>, within: Rect) -> Vec<(String, Rect)> {
+    fn walk(shape: &egui::Shape, within: Rect, out: &mut Vec<(String, Rect)>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, within, out)),
+            egui::Shape::Text(t) if !t.galley.text().trim().is_empty() => {
+                let bounds = t.galley.rect.translate(t.pos.to_vec2());
+                if within.contains_rect(bounds) {
+                    out.push((t.galley.text().to_owned(), bounds));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for s in &h.output().shapes {
+        walk(&s.shape, within, &mut out);
+    }
+    out
+}
+
+/// v10 (batch 53, finding 9): a closed picker sets its value text as egui's ComboBox did, `button_padding.x` in from its left edge,
+/// and a picker sized from its value paints the whole value. A (4d57c38a): the text sits at the picker's left edge + button_padding.x
+/// (captures scratch-b51/measure-b51.txt: text column A 10, the tight face 4, the untight face 9, in both themes). The Falloff picker
+/// has no width and does not truncate, so its width comes from its value: on Inverse Square Clamped a face padded wider than egui's
+/// would cut the text. The two pickers share the dialog's value column, so their texts start in one column.
+#[test]
+fn a_closed_pickers_value_starts_a_button_padding_in_and_a_long_value_shows_whole() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Picker", "width": 640, "height": 360, "duration": 4})).unwrap();
+    let mut h = Harness::builder()
+        .with_size(vec2(1440.0, 900.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
+    h.run_steps(3);
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "layer.newLight", json!({})).unwrap();
+    h.run_steps(5);
+    let pad = h.ctx.global_style().spacing.button_padding.x;
+    let combo = rect(&h, "dialog.light.type");
+    let [(text, value)]: [(String, Rect); 1] =
+        painted(&h, combo.expand(1.0)).try_into().unwrap_or_else(|v: Vec<_>| panic!("the picker paints one text, got {v:?}"));
+    assert_eq!(text, "Spot", "the Light Type picker shows Spot");
+    let inset = value.min.x - combo.min.x;
+    eprintln!("light type picker {combo:?}: value text {value:?}, inset {inset}, button_padding.x {pad}");
+    // The 1 pt allowance is the residual the untight face measured against A (scratch-b51/measure-b51.txt, 9 vs 10 px).
+    assert!((inset - pad).abs() <= 1.0, "the value text starts {inset} pt into the picker; egui's ComboBox set it {pad} pt in");
+    // The Falloff picker sits under Light Type in the value column (Spot falls off), showing None.
+    let column = Rect::from_min_max(pos2(combo.min.x - 2.0, combo.max.y), pos2(combo.min.x + 420.0, combo.max.y + 260.0));
+    let none = painted(&h, column).into_iter().find(|(t, _)| t == "None").map(|(_, r)| r).expect("the Falloff picker shows None");
+    click(&mut h, none.center());
+    h.run_steps(2);
+    let entry = painted(&h, Rect::EVERYTHING)
+        .into_iter()
+        .find(|(t, _)| t == "Inverse Square Clamped")
+        .map(|(_, r)| r)
+        .expect("the Falloff list shows Inverse Square Clamped");
+    click(&mut h, entry.center());
+    h.run_steps(3);
+    let shown = painted(&h, column);
+    let long = shown.iter().find(|(t, _)| t.starts_with("Inverse")).unwrap_or_else(|| panic!("the Falloff picker shows the pick: {shown:?}"));
+    assert_eq!(long.0, "Inverse Square Clamped", "the picker sized from its value shows all of it");
+    assert!((long.1.min.x - value.min.x).abs() <= 0.5, "the Falloff value starts in the Light Type value's column: {:?} vs {value:?}", long.1);
+}
