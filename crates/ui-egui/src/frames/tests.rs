@@ -61,7 +61,7 @@ fn disk_fixture(stored_frames: &[i64]) -> (Frames, RenderSource, FrameKey, Rende
     disk.keys.lock().unwrap().extend(stored_frames.iter().map(|frame| disk_cache::frame_key(content, *frame, base.scale, base.view ^ opts_hash(&opts))));
     let mut frames = Frames::default();
     frames.set_remote(Some(disk.clone()));
-    frames.content_keys.lock().unwrap().insert((base.revision, base.comp), content);
+    frames.content_keys.lock().unwrap().insert(content_slot(base.revision, base.comp), content);
     let source = RenderSource {
         project: session.project.clone(),
         footage: session.footage.clone(),
@@ -150,7 +150,7 @@ fn disk_indicator_does_not_hash_on_ui_thread_and_coalesces_edits() {
     assert_eq!(frames.content_key_jobs.lock().unwrap().pending.len(), 1);
     release.send(()).unwrap();
     let until = Instant::now() + Duration::from_secs(3);
-    while !frames.content_keys.lock().unwrap().contains_key(&(base.revision, base.comp)) {
+    while !frames.content_keys.lock().unwrap().contains_key(&content_slot(base.revision, base.comp)) {
         assert!(Instant::now() < until);
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -177,7 +177,7 @@ fn disk_indicator_range_tracks_live_membership() {
 
     let mut revised = base;
     revised.revision += 1;
-    frames.content_keys.lock().unwrap().insert((revised.revision, revised.comp), 5678);
+    frames.content_keys.lock().unwrap().insert(content_slot(revised.revision, revised.comp), 5678);
     assert!(frames.disk_frames(&src, &revised, 10..13, &opts).is_empty());
 
     let changed = FrameKey { scale: base.scale + 1, ..base };
@@ -2616,8 +2616,9 @@ fn half_float_ram_frames_missing_on_disk_are_written() {
 /// holds the pixels from before: writing it later to the disk cache (an idle pass after the
 /// drop) would bring them back, also after a restart, since the file kept its size and time. It
 /// is written only with the drop generation its render started at, for the cache it started
-/// with: so it is not written, nor is a frame rendered without that cache. Frames of other files,
-/// and frames rendered after the drop, are written.
+/// with: so it is not written, nor is a frame rendered without that cache. Neither is one whose
+/// render started before a plug-in effect registered: it may lack the effect its key now names.
+/// Frames of other files, and frames rendered after the drop, are written.
 #[test]
 fn ram_frames_from_before_a_drop_are_not_written() {
     use effectcraft_engine::Session;
@@ -2641,18 +2642,20 @@ fn ram_frames_from_before_a_drop_are_not_written() {
     let f = Frames::default();
     let series = FrameKey { revision: 1, content: f.content_of(&src.project, 1, cid), comp: cid.0, opts: opts_hash(&RenderOpts::default()), ..key(0, 0, 0) };
     let read = |p: &str| Some(Arc::new([ReadFile::new(p, FileStamp::Native { len: 3, modified: Some(1) })].into_iter().collect::<ReadFiles>()));
-    let before = DiskSince::of(&disk, disk.drop_generation());
+    let before = DiskSince::now(&disk);
     {
         let mut c = f.cache.lock().unwrap();
         c.insert_with(FrameKey { frame: 0, ..series }, img(), read("/a.png"), Some(before.clone()));
+        let fewer_plugins = DiskSince { plugins: before.plugins.wrapping_sub(1), ..before.clone() };
         c.insert_with(FrameKey { frame: 1, ..series }, img(), read("/b.png"), Some(before));
         c.insert_with(FrameKey { frame: 2, ..series }, img(), read("/a.png"), None);
-        c.insert_with(FrameKey { frame: 3, ..series }, img(), read("/a.png"), Some(DiskSince::of(&other, other.drop_generation())));
+        c.insert_with(FrameKey { frame: 3, ..series }, img(), read("/a.png"), Some(DiskSince::now(&other)));
+        c.insert_with(FrameKey { frame: 5, ..series }, img(), read("/b.png"), Some(fewer_plugins));
     }
     // Reload Footage of a.png.
     disk.drop_files(["/a.png"]);
     disk.flush();
-    f.cache.lock().unwrap().insert_with(FrameKey { frame: 4, ..series }, img(), read("/a.png"), Some(DiskSince::of(&disk, disk.drop_generation())));
+    f.cache.lock().unwrap().insert_with(FrameKey { frame: 4, ..series }, img(), read("/a.png"), Some(DiskSince::now(&disk)));
     let on_disk = |fr: i64| {
         disk.contains(
             disk_cache::Kind::Frame,
@@ -2674,6 +2677,7 @@ fn ram_frames_from_before_a_drop_are_not_written() {
     assert!(on_disk(1) && on_disk(4), "another file's frame, and a frame rendered after the drop");
     assert!(!on_disk(0), "made of a.png as it was before the drop");
     assert!(!on_disk(2) && !on_disk(3), "rendered without this disk cache");
+    assert!(!on_disk(5), "rendered before a plug-in effect registered");
     assert_eq!(disk.stats().entries, 2);
 }
 
@@ -2700,7 +2704,7 @@ fn ram_frames_missing_on_disk_are_written_as(half: bool) {
         FrameKey { revision: 1, content: f.content_of(&src.project, 1, cid), comp: cid.0, opts: opts_hash(&RenderOpts::default()) ^ 1, ..key(0, 0, 0) };
     for fr in 0..10 {
         let frame = if half { FrameImage::CpuF16(Arc::new(F16Frame::from_image(&effectcraft_engine::render::Image::new(8, 8), SRGB))) } else { img() };
-        f.cache.lock().unwrap().insert_with(FrameKey { frame: fr, ..series }, frame, Some(Arc::default()), Some(DiskSince::of(&disk, disk.drop_generation())));
+        f.cache.lock().unwrap().insert_with(FrameKey { frame: fr, ..series }, frame, Some(Arc::default()), Some(DiskSince::now(&disk)));
     }
     let on_disk = |fr: i64| {
         disk.contains(
@@ -2783,7 +2787,7 @@ fn no_frame_is_encoded_while_the_disk_has_no_room() {
     let series =
         FrameKey { revision: 1, content: f.content_of(&src.project, 1, cid), comp: cid.0, opts: opts_hash(&RenderOpts::default()) ^ 1, ..key(0, 0, 0) };
     for fr in 0..10 {
-        f.cache.lock().unwrap().insert_with(FrameKey { frame: fr, ..series }, img(), Some(Arc::default()), Some(DiskSince::of(&disk, disk.drop_generation())));
+        f.cache.lock().unwrap().insert_with(FrameKey { frame: fr, ..series }, img(), Some(Arc::default()), Some(DiskSince::now(&disk)));
     }
     // Idle passes: nothing to do, nothing converted.
     for _ in 0..20 {

@@ -406,6 +406,12 @@ impl History {
         self.branches.retain(|_| k.next().unwrap_or(false));
     }
 
+    /// Every state held (all but the current one): the undo and redo steps and the branches.
+    pub(crate) fn states(&self) -> impl Iterator<Item = &Arc<Project>> {
+        let branches = self.branches.iter().flat_map(|b| &b.steps);
+        self.undo.iter().chain(&self.redo).chain(branches).map(|(_, p)| p)
+    }
+
     /// Drop every state but the current one (Edit ▸ Purge ▸ Undo). The current state keeps its id,
     /// and no id handed out so far is ever handed out again. An open `engine.batch` stays open
     /// (`batch_depth` is kept): clearing must not silently end the batch's transaction.

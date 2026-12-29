@@ -3,6 +3,7 @@
 mod flatpak_updates;
 mod gpu_test;
 mod native_menu_text_keys;
+mod plugin_frame_keys;
 mod roto_model_guard;
 mod shared_docking_ui;
 mod support;

@@ -151,19 +151,22 @@ fn installing_a_plugin_changes_the_content_keys_of_the_comps_that_draw_its_effec
     let off = project(&mut s);
     add_plugin_instance(&mut s, off, ID);
     s.execute("effect.toggle", json!({"layer": "#1", "effect": ID, "value": false})).unwrap();
+    let layer_off = project(&mut s);
+    add_plugin_instance(&mut s, layer_off, ID);
+    std::sync::Arc::make_mut(&mut s.project).comp_mut(layer_off).unwrap().layers[0].switches.effects = false;
     let inner = project(&mut s);
     add_plugin_instance(&mut s, inner, ID);
     let outer = project(&mut s);
     s.execute("layer.addItem", json!({"item": inner.0})).unwrap();
-    let keys = |s: &Session| [plain, off, inner, outer].map(|c| effectcraft_render::disk_cache::comp_content_key(&s.project, c));
+    let keys = |s: &Session| [plain, off, layer_off, inner, outer].map(|c| effectcraft_render::disk_cache::comp_content_key(&s.project, c));
     let before = keys(&s);
 
     install_plugin(ID);
 
     let after = keys(&s);
-    assert_eq!(after[..2], before[..2], "comps that don't draw it");
-    assert_ne!(after[2], before[2], "the comp with the effect");
-    assert_ne!(after[3], before[3], "the comp that nests it");
+    assert_eq!(after[..3], before[..3], "comps that don't draw it");
+    assert_ne!(after[3], before[3], "the comp with the effect");
+    assert_ne!(after[4], before[4], "the comp that nests it");
 }
 
 /// A helper started after the project opened (Scan for Effect Helpers) changes the pixels of the
@@ -196,6 +199,62 @@ fn a_helper_started_later_purges_the_frames_made_without_its_effects() {
     assert!(purges(&mut s), "the frames on screen hide the effect");
     s.helpers = Some(hooks(|_| json!({"paths": [], "helpers": [], "loaded": [], "errors": []})));
     assert!(!purges(&mut s), "a scan that finds nothing new");
+}
+
+/// Undo, redo and a jump to another branch of the history bring back states whose frames may still
+/// be in memory: an effect that only such a state uses counts as well.
+#[test]
+fn a_helper_started_later_purges_the_frames_of_states_in_the_history() {
+    type Leave = fn(&mut Session, effectcraft_project::ItemId, &str);
+    let removed: Leave = |s, cid, id| {
+        add_plugin_instance(s, cid, id);
+        s.execute("effect.remove", json!({"layer": "#1", "effect": id})).unwrap();
+    };
+    let undone: Leave = |s, cid, id| {
+        s.execute("comp.settings", json!({"name": "With"})).unwrap();
+        add_plugin_instance(s, cid, id);
+        s.execute("edit.undo", json!({})).unwrap();
+    };
+    for (id, leave, branch) in
+        [("org.test.engine.history-undo", removed, false), ("org.test.engine.history-redo", undone, false), ("org.test.engine.history-branch", undone, true)]
+    {
+        let mut s = Session::default();
+        let cid = project(&mut s);
+        leave(&mut s, cid, id);
+        if branch {
+            s.execute("comp.settings", json!({"name": "Another way"})).unwrap();
+            assert_eq!((s.history.redo.len(), s.history.branches.len()), (0, 1), "{id}");
+        }
+        assert!(!serde_json::to_string(&*s.project).unwrap().contains(id), "{id}: the project as it is doesn't use it");
+        s.helpers = Some(crate::HelperHooks {
+            scan: |_| json!({"paths": [], "helpers": [], "loaded": [], "errors": []}),
+            load: |_| Ok(json!({"loaded": [], "errors": []})),
+            list: || json!({"helpers": [], "blocked": []}),
+        });
+        install_plugin(id);
+        s.drain_events();
+        s.execute("effect.helpers.scan", json!({})).unwrap();
+        assert!(s.drain_events().contains(&crate::Event::PurgeCaches), "{id}");
+    }
+}
+
+/// A Plug-in Library install registers its effects on a thread, after the command that started it
+/// ended: the poll that finishes the job purges the frames made without them.
+#[test]
+fn an_effect_registered_in_the_background_purges_the_frames_made_without_it() {
+    const ID: &str = "org.test.engine.registered-in-the-background";
+    let mut s = Session::default();
+    let cid = project(&mut s);
+    add_plugin_instance(&mut s, cid, ID);
+    let purges = |s: &mut Session| {
+        s.poll_library();
+        s.drain_events().contains(&crate::Event::PurgeCaches)
+    };
+    s.drain_events();
+    assert!(!purges(&mut s), "nothing registered yet");
+    std::thread::spawn(|| install_plugin(ID)).join().unwrap();
+    assert!(purges(&mut s), "the frames on screen hide the effect");
+    assert!(!purges(&mut s), "only once");
 }
 
 /// The comp key comes from the project in memory: a footage file that changes on disk doesn't

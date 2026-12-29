@@ -242,7 +242,8 @@ impl Session {
     /// before its helper or plug-in loaded keeps the shape it was saved in, so a parameter the
     /// plug-in gained since is missing from it. As when the project opened, this is no undo step
     /// and leaves a saved project saved. The viewers' frames of a project that uses one of the new
-    /// effects were made without it, and no edit tells: they are purged.
+    /// effects, now or in a state of its history, were made without it, and no edit tells: they are
+    /// purged.
     pub(crate) fn upgrade_new_plugin_effects(&mut self) {
         let n = crate::effects::plugin::plugin_count();
         if (n == self.plugins_seen && !self.plugins_stale) || self.script_ui.render_host.is_some() {
@@ -252,7 +253,7 @@ impl Session {
         if n != self.plugins_seen {
             let new: Vec<_> = crate::effects::plugin::plugins().into_iter().skip(self.plugins_seen).collect();
             self.plugins_seen = n;
-            if uses_effects(&self.project, &new) {
+            if std::iter::once(&self.project).chain(self.history.states()).any(|p| uses_effects(p, &new)) {
                 self.events.push(Event::PurgeCaches);
             }
         }

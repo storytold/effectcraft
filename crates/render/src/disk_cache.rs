@@ -2824,7 +2824,7 @@ fn comp_content_key_for_renderer(project: &effectcraft_project::Project, comp: e
         match &it.kind {
             ItemKind::Comp(c) => {
                 let quiet = silent(id, c);
-                for l in c.layers.iter().filter(|l| !quiet.contains(&l.id)) {
+                for l in c.layers.iter().filter(|l| l.switches.effects && !quiet.contains(&l.id)) {
                     for g in l.effects().into_iter().flat_map(|fx| fx.groups()).filter(|g| g.enabled) {
                         if let Some(plugin) = crate::cache::plugin_version(g) {
                             hash_debug(&mut h, &plugin);
