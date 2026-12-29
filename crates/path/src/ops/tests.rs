@@ -34,9 +34,16 @@ fn trim_half_square() {
 
 #[test]
 fn trim_empty_keeps_slot() {
-    let t = trim(&[sq(0.0, 0.0, 10.0)], 30.0, 30.0, 0.0);
-    assert_eq!(t.len(), 1);
-    assert!(t[0].elements().is_empty());
+    let paths = [sq(0.0, 0.0, 10.0), circle(20.0, 0.0, 5.0)];
+    for op in [trim, trim_individually] {
+        for (s, e) in [(30.0, 30.0), (30.0 + 5e-8, 30.0), (-50.0, -1.0)] {
+            let t = op(&paths, s, e, -450.0);
+            assert_eq!(t.len(), paths.len());
+            assert!(t.iter().all(|p| p.elements().is_empty()));
+        }
+        assert_eq!(op(&paths, 100.0, 5e-8, 720.0), paths);
+        assert!(matches!(trim_range(30.0 + 2e-7, 30.0), TrimRange::Partial(..)));
+    }
 }
 
 #[test]
@@ -512,4 +519,39 @@ fn open_subpaths_reserve_one_element_of_overhead() {
     let line = BezPath::from_vec(vec![PathEl::MoveTo((0.0, 0.0).into()), PathEl::LineTo((1.0, 0.0).into())]);
     let lines = vec![line; 349_525];
     assert_eq!(pieces_within_budget(&lines, 3), 2);
+}
+
+#[test]
+fn sparse_merge_matches_dense_nonzero_flags() {
+    let mut ring = sq(0.0, 0.0, 12.0);
+    ring.extend(reverse(&[sq(3.0, 3.0, 6.0)])[0].elements().iter().copied());
+    let mut doubled = sq(1.0, 1.0, 8.0);
+    doubled.extend(sq(1.0, 1.0, 8.0).elements().iter().copied());
+    let mut bow = BezPath::new();
+    bow.move_to((0.0, 0.0));
+    bow.line_to((12.0, 12.0));
+    bow.line_to((0.0, 12.0));
+    bow.line_to((12.0, 0.0));
+    bow.close_path();
+    let mut paths = vec![BezPath::new(), ring, doubled, bow];
+    let mut seed = 7_u32;
+    let mut coord = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        f64::from(seed >> 28)
+    };
+    for _ in 0..8 {
+        paths.push(sq(coord(), coord(), 5.0));
+    }
+    for n in [2, 3, 4, paths.len()] {
+        let inputs: Vec<_> = paths[1..n].iter().map(|p| (p.clone(), FillRule::NonZero)).collect();
+        for mode in [MergeMode::Add, MergeMode::Subtract, MergeMode::Intersect, MergeMode::Exclude] {
+            let dense = crate::boolean::boolean_n(&inputs, |m| match mode {
+                MergeMode::Add | MergeMode::Merge => m.iter().any(|&b| b),
+                MergeMode::Subtract => m[0] && !m[1..].iter().any(|&b| b),
+                MergeMode::Intersect => m.iter().all(|&b| b),
+                MergeMode::Exclude => m.iter().filter(|&&b| b).count() % 2 == 1,
+            });
+            assert_eq!(merge(&paths[..n], mode), dense, "{mode:?}, {n} slots");
+        }
+    }
 }

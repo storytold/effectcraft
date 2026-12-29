@@ -29,6 +29,7 @@ description: |-
 overrides:
   deb:
     depends:
+      - ca-certificates
       - libc6 (>= 2.35)
       - libgcc-s1
       - libxkbcommon0

@@ -19,7 +19,7 @@
 //! * Payloads are LZ4-compressed (`lz4_flex`, MIT): frames as 8-bit premultiplied RGBA (or, for
 //!   32 bpc viewer frames, half-float RGBA with the bytes shuffled into planes; the entry
 //!   header's format byte tells them apart: 2 and 3, both with their source files first), layer
-//!   buffers (format 4, their source files first) as `f32` RGBA with the bytes shuffled into
+//!   buffers (format 7, their source files first) as `f32` RGBA with the bytes shuffled into
 //!   planes (exact, so cached and fresh renders are bit-identical), Roto Brush / Object Matte segmentations as
 //!   `FrameSeg::to_bytes` (keyed by their content-keyed chain key and scale, so they are
 //!   reused whenever the same frames, settings and prompt come back, also after a restart). Every file ends in a checksum; damaged files read as misses and
@@ -123,9 +123,9 @@ const FORMAT_RGBA8: u8 = 0;
 /// formats before them (0: 8-bit, 1: half float, without files) read as misses and are deleted.
 const FORMAT_RGBA8_FILES: u8 = 2;
 const FORMAT_F16_FILES: u8 = 3;
-/// Layer entries: their source files ([`EntryFiles`]), then the buffer. The format before it
-/// (0, without files) reads as a miss and is deleted.
-const FORMAT_LAYER_FILES: u8 = 4;
+/// Layer entries: their source files ([`EntryFiles`]), then the buffer. Format 4 predates
+/// Object Matte mismatch warnings, so its buffers may hide a stale freeze. It reads as a miss.
+const FORMAT_LAYER_FILES: u8 = 7;
 /// Plane entries: their source file ([`EntryFiles`]), then one named plane ([`encode_plane_after`]).
 /// (5, several `f32` planes per entry, reads as a miss and is deleted.)
 const FORMAT_PLANES_FILES: u8 = 6;
@@ -588,6 +588,7 @@ pub struct DiskCache {
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum At {
+    ReopenEntry,
     /// The writer thread wrote an entry's temporary file and is about to publish it.
     WriteBeforePublish,
     /// [`DiskCache::clear`] waits for the write in progress.
@@ -1566,7 +1567,7 @@ impl DiskCache {
 
     /// An entry's payload and its header's format byte.
     fn read_entry(&self, kind: Kind, key: u128) -> Option<(u8, Vec<u8>)> {
-        let entry = self.load(kind, key);
+        let entry = self.load(kind, key, &mut Vec::new()).map(|(format, payload)| (format, payload.to_vec()));
         match &entry {
             Some(_) => self.hit(kind, key),
             None => _ = self.misses.fetch_add(1, Ordering::Relaxed),
@@ -1576,25 +1577,25 @@ impl DiskCache {
 
     /// An entry's payload and format byte, without counting it as a hit or miss. A damaged file
     /// is deleted; a missing one forgotten.
-    fn load(&self, kind: Kind, key: u128) -> Option<(u8, Vec<u8>)> {
+    /// Borrow the verified payload from the caller's buffer so checked reads can
+    /// decode directly, without copying the compressed frame and dependency list.
+    fn load<'a>(&self, kind: Kind, key: u128, data: &'a mut Vec<u8>) -> Option<(u8, &'a [u8])> {
         if !self.contains(kind, key) {
             return None;
         }
         let path = self.path(kind, key);
         let t0 = web_time::Instant::now();
-        let data = std::fs::read(&path).ok();
-        let ok = data.as_deref().and_then(|d| Some((*d.get(5)?, verify(d, kind)?.to_vec())));
-        if let Some((_, payload)) = &ok {
-            self.note_read(payload.len(), u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
-        }
-        if ok.is_none() {
-            // Gone (another process evicted it) or damaged: forget it.
-            if data.is_some() {
-                let _ = std::fs::remove_file(&path);
-            }
+        let Ok(bytes) = std::fs::read(&path) else {
             self.forget(kind, key);
-        }
-        ok
+            return None;
+        };
+        *data = bytes;
+        let Some(payload) = verify(data, kind) else {
+            self.discard(kind, key);
+            return None;
+        };
+        self.note_read(payload.len(), u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
+        Some((data[5], payload))
     }
 
     /// Count a hit: the entry becomes the most recently used, also for the next session.
@@ -1629,7 +1630,8 @@ impl DiskCache {
         // (before the file is read: the writer may finish a drop's sweep between the read and the
         // check below, and a drop may start meanwhile)
         let drops = self.drops_now();
-        let Some((found, payload)) = self.load(kind, key) else { return miss() };
+        let mut data = Vec::new();
+        let Some((found, payload)) = self.load(kind, key, &mut data) else { return miss() };
         if found != format {
             let other_frame_format = kind == Kind::Frame && (found == FORMAT_RGBA8_FILES || found == FORMAT_F16_FILES);
             if !other_frame_format {
@@ -1637,7 +1639,7 @@ impl DiskCache {
             }
             return miss();
         }
-        let Some((files, body)) = EntryFiles::decode(&payload) else {
+        let Some((files, body)) = EntryFiles::decode(payload) else {
             self.discard(kind, key);
             return miss();
         };
@@ -1860,7 +1862,16 @@ impl DiskCache {
     fn made_of_dropped(&self, files: &EntryFiles, drops: &(u64, Vec<Arc<str>>)) -> bool {
         let (since, pending) = drops;
         let paths = || files.files().iter().map(|f| &f.path);
-        paths().any(|p| pending.contains(p)) || self.queue.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).drops.stale(paths(), *since)
+        // Index only the smaller dependency list for large cross products. Keep
+        // the snapshot intact and outside both locks, including on allocation failure.
+        let mut sources = std::collections::HashSet::new();
+        let overlaps = if files.len() >= 32 && pending.len() >= 128 && files.len() <= pending.len() && sources.try_reserve(files.len()).is_ok() {
+            sources.extend(paths().map(AsRef::as_ref));
+            pending.iter().any(|p| sources.contains(p.as_ref()))
+        } else {
+            paths().any(|p| pending.contains(p))
+        };
+        overlaps || self.queue.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).drops.stale(paths(), *since)
     }
 
     /// The writer's part of [`DiskCache::drop_files`]: delete the entries made of `paths`, then
@@ -1910,28 +1921,57 @@ impl DiskCache {
         }
     }
 
-    /// The source files a frame or layer entry lists, read from the start of its file (the
-    /// whole file only when the list is longer than that). `None` when it has none to read (an
+    /// The source files listed before the pixel payload. `None` when it has none to read (an
     /// earlier format, gone, damaged): such an entry is never used anyway.
     fn entry_files(&self, kind: Kind, key: u128) -> Option<EntryFiles> {
         use std::io::Read;
         // (a plane entry lists its one source file: a short read holds it; there are many of
         // them, one per channel and frame, and Reload Footage reads each one's head)
         let head_len: u64 = if kind == Kind::Plane { 4 << 10 } else { 64 << 10 };
+        use entry_files::DecodeError::{Invalid, Short};
         let parse = |d: &[u8]| {
-            let format = *d.get(5)?;
-            let ours = d.get(..4)? == MAGIC && *d.get(4)? == kind.tag();
+            let format = *d.get(5).ok_or(Short)?;
+            let ours = d.get(..4) == Some(MAGIC.as_slice()) && d.get(4) == Some(&kind.tag());
             if !ours || !matches!(format, FORMAT_RGBA8_FILES | FORMAT_F16_FILES | FORMAT_LAYER_FILES | FORMAT_PLANES_FILES) {
-                return None;
+                return Err(Invalid);
             }
-            EntryFiles::decode(d.get(8..)?).map(|(files, _)| files)
+            EntryFiles::decode_prefix(d.get(8..).ok_or(Short)?).map(|(files, _)| files)
         };
         let path = self.path(kind, key);
         let mut head = Vec::new();
         std::fs::File::open(&path).ok()?.take(head_len).read_to_end(&mut head).ok()?;
         #[cfg(test)]
         self.head_bytes.fetch_add(head.len() as u64, Ordering::Relaxed);
-        parse(&head).or_else(|| if head.len() as u64 == head_len { parse(&std::fs::read(&path).ok()?) } else { None })
+        if let Ok(files) = parse(&head) {
+            return Some(files);
+        }
+        if head.len() as u64 != head_len {
+            return None;
+        }
+        if kind == Kind::Plane {
+            return parse(&std::fs::read(&path).ok()?).ok();
+        }
+
+        // Reopen even after a malformed full head: a concurrent replacement
+        // may now be at this path. Never combine bytes from the two opens.
+        #[cfg(test)]
+        self.at(At::ReopenEntry);
+        let mut file = std::fs::File::open(&path).ok()?;
+        head.clear();
+        const CAP: usize = 8 + entry_files::MAX_LIST_BYTES;
+        let mut limit = 512 << 10;
+        loop {
+            let more = limit - head.len();
+            head.try_reserve_exact(more).ok()?;
+            let read = file.by_ref().take(more as u64).read_to_end(&mut head).ok()?;
+            #[cfg(test)]
+            self.head_bytes.fetch_add(read as u64, Ordering::Relaxed);
+            match parse(&head) {
+                Ok(files) => return Some(files),
+                Err(Short) if read == more && limit < CAP => limit = (limit * 2).min(CAP),
+                _ => return None,
+            }
+        }
     }
 
     // ------------------------------------------------------------ typed entries
@@ -3747,6 +3787,24 @@ mod tests {
     }
 
     #[test]
+    fn checked_reads_keep_other_frame_formats_but_discard_undecodable_bodies() {
+        let dir = tmpdir("checked-body");
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        dc.put_frame_now(5, 4, 4, &[1; 64], &ReadFiles::default());
+        assert!(dc.get_frame_f16(5, None).is_none());
+        assert_eq!(dc.get_frame(5, None).unwrap().0.rgba, [1; 64]);
+        let path = dc.path(Kind::Frame, 5);
+        let bytes = std::fs::read(&path).unwrap();
+        let payload = verify(&bytes, Kind::Frame).unwrap();
+        let (_, body) = EntryFiles::decode(payload).unwrap();
+        // Intact dependencies and checksum, missing the actual frame.
+        std::fs::write(&path, seal_format(Kind::Frame, FORMAT_RGBA8_FILES, &payload[..payload.len() - body.len()])).unwrap();
+        assert!(dc.get_frame(5, None).is_none());
+        assert!(!path.exists());
+        assert_eq!((dc.stats().hits, dc.stats().misses), (1, 2));
+    }
+
+    #[test]
     fn damaged_files_are_misses() {
         let dir = tmpdir("damaged");
         let dc = DiskCache::open(&dir, 1 << 30).unwrap();
@@ -3824,7 +3882,14 @@ mod tests {
         dc.flush();
         assert!(dc.get_layer(lk, Some(&two)).is_none() && !dc.contains(Kind::Layer, lk), "replaced: a miss, deleted");
         // The browser's sealed layer entries carry the same list.
-        let e = layer_entry(&buf(2, 3, 2), &EntryFiles::of(&files, Some(&one)).unwrap());
+        let entry_files = EntryFiles::of(&files, Some(&one)).unwrap();
+        let buffer = buf(2, 3, 2);
+        let old_payload = with_files(&entry_files, encode_layer(&buffer));
+        let old = seal_format(Kind::Layer, 4, &old_payload);
+        assert!(read_layer_entry(&old).is_none(), "layer entries predating Object Matte warnings are misses");
+        dc.write_format(Kind::Layer, lk, 4, &old_payload);
+        assert!(dc.get_layer(lk, Some(&one)).is_none(), "old desktop entries are also misses");
+        let e = layer_entry(&buffer, &entry_files);
         let (b, list) = read_layer_entry(&e).unwrap();
         assert!(b.img == buf(2, 3, 2).img && list.unchanged(Some(&one)) && !list.unchanged(Some(&two)));
         assert!(read_layer_entry(&seal_format(Kind::Layer, FORMAT_RGBA8, &encode_layer(&buf(2, 3, 2)))).is_none(), "the format before #3184");
@@ -3990,6 +4055,71 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn sweep_grows_for_incomplete_lists_and_stops_on_invalid_tags() {
+        use crate::reads::{FileStamp, ReadFile};
+        let dir = tmpdir("growing-sweep");
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        let paths: ReadFiles = (0..32).map(|i| ReadFile::new(format!("/{i}/{}", "x".repeat(20_000)), FileStamp::Missing)).collect();
+        let files = EntryFiles::of(&paths, None).unwrap();
+        let mut bytes = Vec::new();
+        files.encode(&mut bytes);
+        dc.write_format(Kind::Layer, 1, FORMAT_LAYER_FILES, &bytes);
+        assert_eq!(dc.entry_files(Kind::Layer, 1).as_ref(), Some(&files));
+        let valid_read = dc.head_bytes.swap(0, Ordering::Relaxed);
+        // A damaged tag well inside the first fallback block must stop growth.
+        let tag = 4 + 4 + files.files()[0].path.len();
+        bytes[tag] = 255;
+        dc.write_format(Kind::Layer, 2, FORMAT_LAYER_FILES, &bytes);
+        assert!(dc.entry_files(Kind::Layer, 2).is_none());
+        assert!(dc.head_bytes.load(Ordering::Relaxed) < valid_read);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn long_sweep_lists_reopen_and_stop_before_pixels() {
+        use crate::reads::{FileStamp, ReadFile};
+        let dir = tmpdir("long-sweep");
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        let paths: ReadFiles = (0..1050).map(|i| ReadFile::new(format!("/{i:064}"), FileStamp::Missing)).collect();
+        let expected = EntryFiles::of(&paths, None).unwrap();
+        let mut data = Vec::new();
+        expected.encode(&mut data);
+        let end = data.len();
+        data.resize(8 << 20, 0);
+        dc.write_format(Kind::Frame, 1, FORMAT_RGBA8_FILES, &data);
+        assert_eq!(dc.entry_files(Kind::Frame, 1).as_ref(), Some(&expected));
+        let read = dc.head_bytes.load(Ordering::Relaxed);
+        assert!(read >= end as u64 && read < data.len() as u64);
+        let path = dc.path(Kind::Frame, 1);
+        let mut encoded = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &encoded[..8 + end - 1]).unwrap();
+        assert!(dc.entry_files(Kind::Frame, 1).is_none());
+        encoded[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        std::fs::write(&path, &encoded).unwrap();
+        assert!(dc.entry_files(Kind::Frame, 1).is_none());
+        // Replace a malformed head between opens with a valid, shorter list.
+        encoded[8..12].copy_from_slice(&1u32.to_le_bytes());
+        *dc.hook.lock().unwrap() = Some(Arc::new(move |at| {
+            if at == At::ReopenEntry {
+                std::fs::write(&path, &encoded[..8 + end]).unwrap();
+            }
+        }));
+        let reopened = dc.entry_files(Kind::Frame, 1).unwrap();
+        assert_eq!(reopened.files(), &expected.files()[..1]);
+        *dc.hook.lock().unwrap() = None;
+
+        // The last dependency is beyond the initial read. Only the layer
+        // still lists it, even though both files contain the same path bytes.
+        dc.write_format(Kind::Layer, 2, FORMAT_LAYER_FILES, &data[..end]);
+        assert!(dc.contains(Kind::Layer, 2));
+        dc.drop_files([expected.files().last().unwrap().path.clone()]);
+        dc.flush();
+        assert!(dc.contains(Kind::Frame, 1));
+        assert!(!dc.contains(Kind::Layer, 2));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Reload Footage drops the entries made of the reloaded files (#3184): a file replaced by
     /// one with the same size and modification time passes the check on hit, so only the drop
     /// makes the next use a miss. Entries of other files stay; an entry written after the drop
@@ -4114,6 +4244,30 @@ mod tests {
         assert!(!dc.link_frame(1, 2));
         assert!(dc.get_frame(1, None).is_none() && !dc.contains(Kind::Frame, 1));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_pending_snapshots_remember_overlaps_after_duplicate_drops_end() {
+        use crate::reads::{FileStamp, ReadFile};
+        let dir = tmpdir("many-pending");
+        let dc = DiskCache::open(&dir, 1 << 30).unwrap();
+        let sources: ReadFiles = (0..128).map(|i| ReadFile::new(format!("/source{i}"), FileStamp::Missing)).collect();
+        let files = EntryFiles::of(&sources, None).unwrap();
+        let path: Arc<str> = "/source127".into();
+        dc.dropping.lock().unwrap().extend((0..1024).map(|i| (format!("/other{i}").into(), 1)));
+        let before = dc.drops_now();
+        dc.dropping.lock().unwrap().insert(path.clone(), 2);
+        dc.end_drop(std::slice::from_ref(&path));
+        let during = dc.drops_now();
+        dc.end_drop(&[path]);
+        assert!(!dc.made_of_dropped(&files, &before));
+        assert!(dc.made_of_dropped(&files, &during));
+        let after = dc.drops_now();
+        assert!(!dc.made_of_dropped(&files, &after));
+        dc.drop_files(["/source0"]);
+        dc.flush();
+        assert!(dc.made_of_dropped(&files, &after));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// An entry read while its file's drop was pending is a miss even when the writer ends the

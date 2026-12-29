@@ -110,15 +110,32 @@ pub(crate) fn reference(comp: &Comp, from: &Layer, target: &Layer, uid: Uid, com
 /// effect keeps its name. An index is the property's place among its group's children, as an
 /// expression's `(1)` reads it: it follows a renamed parameter, not one moved to another place.
 pub(crate) fn reference_with(comp: &Comp, from: &Layer, target: &Layer, uid: Uid, compact: bool, by_index: bool) -> Option<String> {
+    reference_opts(comp, from, target, uid, compact, by_index, false)
+}
+
+/// [`reference`] that reaches the same property when a shape group or item shares its name with a
+/// sibling, or whose name a sibling answers to first (a group named `group` or `maskPath`): such a
+/// one is selected by its index, `content(2)`, where `content("Group 1")` would find another. A uniquely named one keeps its name. For the code a command writes
+/// (Create Nulls From Paths), not the pick whip's, which follows After Effects.
+pub(crate) fn reference_distinct(comp: &Comp, from: &Layer, target: &Layer, uid: Uid) -> Option<String> {
+    reference_opts(comp, from, target, uid, true, false, true)
+}
+
+fn reference_opts(comp: &Comp, from: &Layer, target: &Layer, uid: Uid, compact: bool, by_index: bool, distinct: bool) -> Option<String> {
     let chain = target.props.node_chain(uid)?;
     // Each node's one-based index among its group's children, and whether it lies inside an
     // effect (below the effect itself): those are selected by index with `by_index`.
     let mut parent = &target.props;
     let mut depth_in_effects: Option<usize> = None;
     let mut by_number: Vec<Option<usize>> = vec![];
+    // Where a node shares its name with a sibling, its index (only with `distinct`).
+    let mut shared: Vec<Option<usize>> = vec![];
     for n in &chain {
         let at = parent.children.iter().position(|c| c.uid() == n.uid()).map(|i| i + 1);
         by_number.push(at.filter(|_| by_index && depth_in_effects.is_some_and(|d| d >= 1)));
+        // Selected by name, an expression would find another child (`PropGroup::expression_child`).
+        let twin = parent.expression_child(n.name()).is_some_and(|c| c.uid() != n.uid());
+        shared.push(at.filter(|_| distinct && twin));
         depth_in_effects = match depth_in_effects {
             Some(d) => Some(d + 1),
             None => (n.match_id() == "effects").then_some(0),
@@ -136,7 +153,10 @@ pub(crate) fn reference_with(comp: &Comp, from: &Layer, target: &Layer, uid: Uid
     let mut in_effect = false;
     for (i, n) in chain.iter().copied().enumerate() {
         if let Some(f) = pending.take() {
-            parts.push(format!("{f}({})", quote(n.name())));
+            match shared[i].filter(|_| f == "content") {
+                Some(at) => parts.push(format!("{f}({at})")),
+                None => parts.push(format!("{f}({})", quote(n.name()))),
+            }
             in_effect |= f == "effect";
             continue;
         }

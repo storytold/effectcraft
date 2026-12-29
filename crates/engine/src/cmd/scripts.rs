@@ -154,9 +154,13 @@ fn is_script(name: &str) -> bool {
 fn is_script_name(name: &str) -> bool {
     let part = |n: &str| is_bare_name(n) && !(cfg!(windows) && windows_unsafe_name(n));
     match name.split_once('/') {
-        Some((folder, file)) => part(folder) && part(file) && !RESERVED_FOLDERS.iter().any(|r| folder.eq_ignore_ascii_case(r)),
+        Some((folder, file)) => part(folder) && part(file) && !reserved_folder(folder),
         None => part(name),
     }
+}
+
+fn reserved_folder(folder: &str) -> bool {
+    RESERVED_FOLDERS.iter().any(|r| folder.eq_ignore_ascii_case(r))
 }
 
 /// One path component on every platform: not empty, `.` or `..`, and without `/`, `\` or NUL.
@@ -180,11 +184,20 @@ pub(crate) fn windows_unsafe_name(name: &str) -> bool {
 
 /// Installed scripts and panels, then the bundled ones not shadowed by an installed one, by name.
 pub fn scripts(s: &Session) -> Vec<ScriptEntry> {
+    discover(s, None)
+}
+
+/// Menus and shortcuts need just one of the two roots. The panel root
+/// remains discoverable even though its name is reserved as a subfolder.
+pub(crate) fn discover(s: &Session, panels: Option<bool>) -> Vec<ScriptEntry> {
     let mut v: Vec<ScriptEntry> = vec![];
     if let Some(cfg) = &s.config {
         for (dir, panel) in [(SCRIPTS_DIR, false), (PANELS_DIR, true)] {
+            if panels.is_some_and(|wanted| wanted != panel) {
+                continue;
+            }
             // The folder itself, then each subfolder, whose scripts are named `Folder/File.jsx`.
-            let subfolders = cfg.list_dirs(dir).into_iter().map(|f| (format!("{dir}/{f}"), format!("{f}/")));
+            let subfolders = cfg.list_dirs(dir).into_iter().filter(|f| !reserved_folder(f)).map(|f| (format!("{dir}/{f}"), format!("{f}/")));
             for (folder, prefix) in std::iter::once((dir.to_string(), String::new())).chain(subfolders) {
                 let names = cfg.list(&folder).into_iter().map(|n| format!("{prefix}{n}"));
                 for n in names.filter(|n| is_script(n) && is_script_name(n)) {
@@ -194,7 +207,7 @@ pub fn scripts(s: &Session) -> Vec<ScriptEntry> {
         }
     }
     for (name, panel, source, _) in BUNDLED {
-        if !v.iter().any(|e| e.name == *name && e.panel == *panel) {
+        if panels.is_none_or(|wanted| wanted == *panel) && !v.iter().any(|e| e.name == *name && e.panel == *panel) {
             v.push(ScriptEntry { name: name.to_string(), panel: *panel, source });
         }
     }
@@ -748,6 +761,38 @@ mod tests {
         let p = root.join("settings").join(rel);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, code).unwrap();
+    }
+
+    #[test]
+    fn shortcuts_avoid_panel_and_reserved_folder_listings() {
+        struct ScriptsOnly;
+        impl crate::config::ConfigStore for ScriptsOnly {
+            fn read(&self, _: &str) -> Option<String> {
+                None
+            }
+            fn write(&self, _: &str, _: &str) -> std::io::Result<()> {
+                panic!("script discovery wrote to the store")
+            }
+            fn remove(&self, _: &str) -> std::io::Result<()> {
+                panic!("script discovery removed a file")
+            }
+            fn list_dirs(&self, dir: &str) -> Vec<String> {
+                assert_eq!(dir, SCRIPTS_DIR);
+                ["ScriptUI Panels", "sTaRtuP", "Shutdown", "Tools"].map(String::from).into()
+            }
+            fn list(&self, dir: &str) -> Vec<String> {
+                match dir {
+                    SCRIPTS_DIR => vec!["Rename Layers.jsx".into()],
+                    "Scripts/Tools" => vec!["Custom.JS".into()],
+                    _ => panic!("unnecessary listing of {dir}"),
+                }
+            }
+        }
+        let s = Session { config: Some(Arc::new(ScriptsOnly)), ..Default::default() };
+        let _ = s.shortcuts();
+        let (entries, _) = crate::menus::dynamic(&s, "scripts", &Default::default());
+        assert!(entries.iter().any(|e| e.label == "Tools/Custom.JS"));
+        assert_eq!(entries.iter().filter(|e| e.label == "Rename Layers.jsx").count(), 1);
     }
 
     /// Every script command takes `Folder/File.jsx` names and refuses names outside one folder level.
