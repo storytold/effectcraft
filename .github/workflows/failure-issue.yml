@@ -63,7 +63,7 @@ jobs:
       CONCLUSION: ${{ github.event.workflow_run.conclusion }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@v2.24.0
         with:
           # Allows only api.github.com:443, for gh run view and gh issue (no step uses github.com),
           # and the Ubuntu runner image's own traffic (*.amazontrust.com:80, esm.ubuntu.com:443, motd.ubuntu.com:443).
@@ -130,7 +130,7 @@ jobs:
       GH_REPO: ${{ github.repository }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@v2.24.0
         with:
           # Allows only api.github.com:443, for gh api, gh run view and gh issue (no step uses github.com),
           # and the Ubuntu runner image's own traffic (*.amazontrust.com:80, esm.ubuntu.com:443, motd.ubuntu.com:443).
