@@ -241,13 +241,21 @@ impl Session {
     /// effects were registered since the last time ([`upgrade_plugin_effects`]). A project opened
     /// before its helper or plug-in loaded keeps the shape it was saved in, so a parameter the
     /// plug-in gained since is missing from it. As when the project opened, this is no undo step
-    /// and leaves a saved project saved.
+    /// and leaves a saved project saved. The viewers' frames of a project that uses one of the new
+    /// effects were made without it, and no edit tells: they are purged.
     pub(crate) fn upgrade_new_plugin_effects(&mut self) {
         let n = crate::effects::plugin::plugin_count();
-        if n == self.plugins_seen || self.script_ui.render_host.is_some() {
+        if (n == self.plugins_seen && !self.plugins_stale) || self.script_ui.render_host.is_some() {
             return;
         }
-        self.plugins_seen = n;
+        self.plugins_stale = false;
+        if n != self.plugins_seen {
+            let new: Vec<_> = crate::effects::plugin::plugins().into_iter().skip(self.plugins_seen).collect();
+            self.plugins_seen = n;
+            if uses_effects(&self.project, &new) {
+                self.events.push(Event::PurgeCaches);
+            }
+        }
         let Some(p) = upgrade_plugin_effects(&self.project) else { return };
         let was_saved = !self.is_dirty();
         let old = std::mem::replace(&mut self.project, Arc::new(p));
@@ -262,7 +270,7 @@ impl Session {
     /// batch): it may hold plug-in instances in the shape they had before the last upgrade, so the
     /// next command upgrades them again.
     pub(crate) fn plugin_instances_stale(&mut self) {
-        self.plugins_seen = usize::MAX;
+        self.plugins_stale = true;
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -472,6 +480,13 @@ pub fn upgrade_effects(p: &mut Project) -> Vec<String> {
 /// Whether `g` is an instance of a registered plug-in effect (an id that doesn't start with `ec.`).
 fn is_plugin_effect(g: &effectcraft_project::PropGroup) -> bool {
     matches!(&g.kind, effectcraft_project::GroupKind::Effect { effect } if !effect.starts_with("ec.") && effectcraft_effects::find(effect).is_some())
+}
+
+/// Whether a layer of `project` has an instance of one of `effects`.
+fn uses_effects(project: &Project, effects: &[&effectcraft_effects::EffectSpec]) -> bool {
+    let instance =
+        |g: &effectcraft_project::PropGroup| matches!(&g.kind, effectcraft_project::GroupKind::Effect { effect } if effects.iter().any(|e| e.id == effect));
+    project.comps().any(|(_, c)| c.layers.iter().any(|l| l.effects().is_some_and(|fx| fx.groups().any(instance))))
 }
 
 /// Whether upgrading `g` would change it: it is an instance of a registered plug-in effect that

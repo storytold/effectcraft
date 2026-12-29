@@ -7,7 +7,8 @@
 //!   file is looked at, [`comp_content_key`]) plus frame, scale and view; layer buffers by the
 //!   layer cache's content key (which names the footage items a buffer uses with their settings
 //!   and paths) and the renderer version ([`layer_disk_key`]). A changed project therefore never
-//!   reads stale pixels: its keys simply change, and an edit elsewhere keeps them.
+//!   reads stale pixels: its keys simply change, and an edit elsewhere keeps them. Both name the
+//!   plug-in effects that are drawn with their installed version, or that they are missing.
 //! * Frame and layer entries keep the source files they were made of (footage, and the font
 //!   files text is drawn with), each with the size and modification time it was read with
 //!   ([`EntryFiles`], #3184). An entry is used only while those files are unchanged: a handful
@@ -2790,6 +2791,7 @@ pub fn layer_disk_key(key: u64) -> u128 {
 /// they compute a name or reach items another way. An edit to an item the comp can't reach keeps
 /// its key and its frames on disk (#3184, #1492). Switches that don't change pixels (Audio, Lock,
 /// Shy, Hide Shy Layers) don't count, and neither do markers unless an expression can read them.
+/// Not from the project: which of its plug-in effects are installed, and in which version.
 pub fn comp_content_key(project: &effectcraft_project::Project, comp: effectcraft_project::ItemId) -> u128 {
     comp_content_key_for_renderer(project, comp, RENDER_VERSION)
 }
@@ -2822,6 +2824,13 @@ fn comp_content_key_for_renderer(project: &effectcraft_project::Project, comp: e
         match &it.kind {
             ItemKind::Comp(c) => {
                 let quiet = silent(id, c);
+                for l in c.layers.iter().filter(|l| !quiet.contains(&l.id)) {
+                    for g in l.effects().into_iter().flat_map(|fx| fx.groups()).filter(|g| g.enabled) {
+                        if let Some(plugin) = crate::cache::plugin_version(g) {
+                            hash_debug(&mut h, &plugin);
+                        }
+                    }
+                }
                 let heard = |l| heard.contains(id, l);
                 if quiet.is_empty() {
                     hash_debug(&mut h, &c.pixel_form_with(expressions, &heard));
