@@ -82,6 +82,7 @@ mod ui_panel_focus;
 mod ui_panel_windows;
 mod ui_panels;
 mod ui_parameter_spacing;
+mod ui_picker_arrows;
 mod ui_picker_list;
 mod ui_popup_rows;
 mod ui_presets_folder;

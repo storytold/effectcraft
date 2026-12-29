@@ -585,7 +585,9 @@ fn hold_plate(ui: &Ui, face: egui::layers::ShapeIdx, rect: egui::Rect) {
 }
 
 thread_local! {
-    static PICKER_LISTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// One entry per Picker list whose contents are running (a list can hold another picker): the ids of the entries
+    /// it has shown so far, in order.
+    static PICKER_LISTS: std::cell::RefCell<Vec<Vec<egui::Id>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The keyboard on a focused entry of a Picker's list, as on egui's selectable values there and on the menu rows the
@@ -594,6 +596,9 @@ thread_local! {
 /// did), but neither the arrows nor Enter (batch 45 keyboard probe, nm-logs/b45-keys.log: on the plate face the focus
 /// stayed put and Enter did nothing), so this adds those two.
 fn picker_entry_keys(ui: &mut Ui, mut response: Response) -> Response {
+    if response.enabled() {
+        PickerList::entry(response.id);
+    }
     if !ui.memory(|m| m.has_focus(response.id)) {
         return response;
     }
@@ -618,17 +623,29 @@ struct PickerList;
 
 impl PickerList {
     fn enter() -> Self {
-        PICKER_LISTS.with(|n| n.set(n.get() + 1));
+        PICKER_LISTS.with(|lists| lists.borrow_mut().push(Vec::new()));
         PickerList
     }
     fn open() -> bool {
-        PICKER_LISTS.with(|n| n.get() > 0)
+        PICKER_LISTS.with(|lists| !lists.borrow().is_empty())
+    }
+    /// An enabled entry of the innermost running list, which the arrows can reach from its picker.
+    fn entry(id: egui::Id) {
+        PICKER_LISTS.with(|lists| {
+            if let Some(entries) = lists.borrow_mut().last_mut() {
+                entries.push(id);
+            }
+        });
+    }
+    /// The entries this list has shown, in order.
+    fn entries(&self) -> Vec<egui::Id> {
+        PICKER_LISTS.with(|lists| lists.borrow().last().cloned().unwrap_or_default())
     }
 }
 
 impl Drop for PickerList {
     fn drop(&mut self) {
-        PICKER_LISTS.with(|n| n.set(n.get().saturating_sub(1)));
+        PICKER_LISTS.with(|lists| lists.borrow_mut().pop());
     }
 }
 
@@ -698,23 +715,46 @@ impl Picker {
                     .show(ui, |ui| {
                         ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
                         // Its choice rows show the current entry on the plate, as egui's ComboBox list did (R44).
-                        let _list = PickerList::enter();
-                        contents(ui)
+                        let list = PickerList::enter();
+                        let inner = contents(ui);
+                        (inner, list.entries())
                     })
                     .inner
             })
             .map(|outer| outer.inner);
+        let (inner, entries) = match inner {
+            Some((inner, entries)) => (Some(inner), entries),
+            None => (None, Vec::new()),
+        };
         if inner.is_some() {
             ui.ctx().accesskit_node_builder(list, |node| node.set_role(egui::accesskit::Role::ListBox));
-            // ArrowDown on the picker moves the focus into its open list, to the entry below it, as egui's arrow focus did from
-            // the ComboBox's button (A, R52a): the keyboard can open the list and then walk it. The Craft focus service drops
-            // egui's arrow direction while a framework control holds the focus (craft-libs a754ce6 `runtime::focus::begin`),
-            // so the picker asks for the move itself, as its entries do (`picker_entry_keys`).
-            let down = craft_ui::runtime::keys::pass_events(ui.ctx())
-                .iter()
-                .any(|(_, event)| matches!(event, egui::Event::Key { key: egui::Key::ArrowDown, pressed: true, .. }));
-            if down && ui.memory(|m| m.has_focus(response.id)) {
-                ui.memory_mut(|m| m.move_focus(egui::FocusDirection::Down));
+            // The arrows on the picker move the focus into its open list, as egui's arrow focus did from the ComboBox's
+            // button (A, R52a, R53a): ArrowDown to its first entry and ArrowUp to its last, whether the list opened below
+            // the picker or above it (batch 56 probe, scratch-b56/r55a/A.out), so the keyboard can open the list and then
+            // walk it. The Craft focus service drops egui's arrow direction while a framework control holds the focus
+            // (craft-libs a754ce6 `runtime::focus::begin`), so the picker moves the focus itself; its entries walk on
+            // (`picker_entry_keys`). A list without such entries keeps the downward move.
+            let pressed = |want: egui::Key| {
+                craft_ui::runtime::keys::pass_events(ui.ctx())
+                    .iter()
+                    .any(|(_, event)| matches!(event, egui::Event::Key { key, pressed: true, .. } if *key == want))
+            };
+            if ui.memory(|m| m.has_focus(response.id)) {
+                let target = if pressed(egui::Key::ArrowDown) {
+                    Some(entries.first())
+                } else if pressed(egui::Key::ArrowUp) {
+                    Some(entries.last())
+                } else {
+                    None
+                };
+                match target {
+                    Some(Some(&entry)) => ui.memory_mut(|m| {
+                        m.request_focus(entry);
+                        m.move_focus(egui::FocusDirection::None);
+                    }),
+                    Some(None) if pressed(egui::Key::ArrowDown) => ui.memory_mut(|m| m.move_focus(egui::FocusDirection::Down)),
+                    _ => {}
+                }
             }
         }
         ui.ctx().accesskit_node_builder(id, |node| {
