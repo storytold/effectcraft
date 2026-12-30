@@ -134,6 +134,60 @@ pub(crate) fn poll(app: &mut EffectcraftApp, ctx: &egui::Context) {
     }
 }
 
+/// Whether the shortcut `id` goes on to Edit ▸ Paste with a copied picture. The Project panel has
+/// no clipboard of its own, so there the picture is pasted here (#5646).
+pub(super) fn takes_image(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, image: &egui::ColorImage) -> bool {
+    if id != "edit.paste" {
+        return false;
+    }
+    if app.ui.focused != PanelKind::Project {
+        return app.hooks.clipboard_svg.is_some();
+    }
+    if app.session.command_gate.is_none()
+        && let Err(error) = paste_image(app, ctx, image, None)
+    {
+        app.push_error_toast(crate::ErrorToast::new([error.as_str()], None));
+    }
+    false
+}
+
+/// Paste a copied picture (#5646): save it as `Pasted/pasted_001.png` beside the project, so the
+/// project still finds it later, then import that file as a layer at the time of the paste. With
+/// no composition open it becomes a new one; with the Project panel focused it only imports. An
+/// unsaved project has no folder yet: its Save dialog opens first.
+fn paste_image(app: &mut EffectcraftApp, ctx: &egui::Context, image: &egui::ColorImage, requested_time: Option<Tick>) -> Result<Value, String> {
+    use crate::i18n::{tr, tr_args};
+    if app.session.path.is_none() {
+        super::invoke(app, ctx, "file.save", json!({}))?;
+    }
+    // Cancelled, or a dialog that answers in a later frame.
+    let Some(folder) = app.session.path.as_deref().and_then(|p| std::path::Path::new(p).parent()).map(|p| p.join("Pasted")) else {
+        return Err(tr("Save the project, then paste the image again: it is saved in a folder next to the project").into());
+    };
+    let failed = |error: String| tr_args("The pasted image could not be saved: {}", &[&error]);
+    let [width, height] = image.size;
+    let rgba: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_srgba_unmultiplied()).collect();
+    let png = crate::control::compressed_png(&rgba, width as u32, height as u32).map_err(failed)?;
+    let services = app.session.services.clone();
+    let mut n = 1u32;
+    let path = loop {
+        let path = folder.join(format!("pasted_{n:03}.png")).to_string_lossy().into_owned();
+        if !services.exists(&path) {
+            break path;
+        }
+        n += 1;
+    };
+    services.store_file(&path, &png).map_err(|e| failed(format!("{path}: {e}")))?;
+    let time = requested_time.unwrap_or_else(|| app.session.time());
+    let new_comp = app.session.active_comp_id().is_none();
+    let add_to_comp = !new_comp && app.ui.focused != PanelKind::Project;
+    let pasted = run_engine(app, ctx, "file.import", json!({"paths": [path], "newComp": new_comp, "addToComp": add_to_comp, "time": time.seconds()}))?;
+    match pasted["errors"].as_array().and_then(|errors| errors.first()).and_then(Value::as_str) {
+        Some(error) => Err(error.into()),
+        None => Ok(pasted),
+    }
+}
+
 fn paste_sources(
     app: &mut EffectcraftApp,
     ctx: &egui::Context,
@@ -141,10 +195,10 @@ fn paste_sources(
     offer: Option<PasteOffer>,
     requested_time: Option<Tick>,
 ) -> Result<Value, String> {
-    let image_only = matches!(offer, Some(PasteOffer::Image(_)));
-    let offered_text = match offer {
-        Some(PasteOffer::Text(text)) => Some(text),
-        _ => None,
+    let (offered_text, bitmap) = match offer {
+        Some(PasteOffer::Text(text)) => (Some(text), None),
+        Some(PasteOffer::Image(image)) => (None, Some(image)),
+        None => (None, None),
     };
     let mut last_error = native.error;
     let mut try_svg = |app: &mut EffectcraftApp, text: Option<String>, advertised_svg: bool| {
@@ -166,8 +220,13 @@ fn paste_sources(
     if native.changed {
         return Err(crate::i18n::tr("Clipboard paste canceled because the system clipboard changed").into());
     }
-    if image_only {
-        return last_error.map_or(Ok(Value::Null), Err);
+    if let Some(image) = bitmap {
+        // An agent's request never saves the user's clipboard.
+        return match last_error {
+            Some(error) => Err(error),
+            None if app.session.command_gate.is_some() => Ok(Value::Null),
+            None => paste_image(app, ctx, &image, requested_time).inspect_err(|error| app.push_error_toast(crate::ErrorToast::new([error.as_str()], None))),
+        };
     }
     let preview_time = app.session.time();
     let restore_preview = requested_time.filter(|time| *time != preview_time);

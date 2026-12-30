@@ -152,6 +152,69 @@ fn image_paste_can_find_native_svg_without_pasting_the_internal_clipboard() {
     assert_eq!(app.ui.status, "SVG exceeds the clipboard limit");
 }
 
+/// #5646: a copied picture (a screenshot) becomes a PNG beside the project and a layer at the time
+/// of the paste. An unsaved project has no folder for it, so its Save dialog opens first.
+#[test]
+fn a_copied_picture_becomes_a_png_beside_the_project_and_a_layer() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    let mut app = EffectcraftApp::new(effectcraft_host::session());
+    app.session.execute("comp.new", json!({"name": "Clipboard", "width": 100, "height": 100, "duration": 2, "frameRate": 24})).unwrap();
+    app.ui.focused = PanelKind::Composition;
+    app.ui.start_screen = false;
+    let time = effectcraft_engine::time::Tick::from_seconds_f64(0.5);
+    app.session.set_time(time);
+    let mut picture = egui::ColorImage::filled([3, 2], egui::Color32::RED);
+    picture.pixels[5] = egui::Color32::TRANSPARENT;
+    let picture = std::sync::Arc::new(picture);
+    let paste = |app: &mut EffectcraftApp| {
+        app.ui.status.clear();
+        app.hooks.clipboard_svg = Some(Box::new(|_, _| {
+            let (send, receive) = std::sync::mpsc::channel();
+            send.send(ClipboardSvgOffer::default()).unwrap();
+            Some(receive)
+        }));
+        app.forwarded.clips.push(egui::Event::PasteImage(picture.clone()));
+        ctx.run_ui(Default::default(), |ui| handle_shortcuts(app, ui.ctx())).textures_delta.clear();
+        clipboard::poll(app, &ctx);
+    };
+    app.hooks.pick_save = Some(Box::new(|_: &str| None));
+    paste(&mut app);
+    assert!(app.session.active_comp().unwrap().layers.is_empty(), "the Save dialog was cancelled");
+    assert!(!app.error_toasts.is_empty(), "says why nothing was pasted");
+
+    let project = dir.path().join("shot.ecproj").to_string_lossy().into_owned();
+    app.hooks.pick_save = Some(Box::new(move |_: &str| Some(project.clone())));
+    paste(&mut app);
+    paste(&mut app);
+    let layers = &app.session.active_comp().unwrap().layers;
+    assert_eq!(layers.len(), 2, "{}", app.ui.status);
+    assert!(layers.iter().all(|l| l.start_time == time));
+    for name in ["pasted_001.png", "pasted_002.png"] {
+        let saved = image::open(dir.path().join("Pasted").join(name)).unwrap().to_rgba8();
+        assert_eq!(saved.dimensions(), (3, 2));
+        assert_eq!((saved.get_pixel(0, 0).0, saved.get_pixel(2, 1).0[3]), ([255, 0, 0, 255], 0));
+    }
+
+    // With the Project panel focused it only joins the project.
+    let items = app.session.project.items.len();
+    app.ui.focused = PanelKind::Project;
+    paste(&mut app);
+    assert_eq!((app.session.project.items.len(), app.session.active_comp().unwrap().layers.len()), (items + 1, 2));
+
+    // Without a composition it becomes one, whichever panel has focus.
+    for panel in [PanelKind::Project, PanelKind::Timeline] {
+        app.session.execute("file.newProject", json!({})).unwrap();
+        app.session.execute("file.saveAs", json!({"path": dir.path().join("empty.ecproj")})).unwrap();
+        assert!(app.session.active_comp().is_none());
+        app.ui.focused = panel;
+        paste(&mut app);
+        let comp = app.session.active_comp().unwrap_or_else(|| panic!("{panel:?}: {}", app.ui.status));
+        assert_eq!((comp.width, comp.height, comp.layers.len()), (3, 2, 1));
+    }
+}
+
 /// #882: at 125 % / 150 % display scaling Zoom In reaches 100 % (one comp pixel per screen
 /// pixel), not 100 % in points (125 % / 150 % on screen).
 #[test]
