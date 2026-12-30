@@ -614,3 +614,24 @@ fn ui_scale_applies_when_the_drag_ends() {
         assert_eq!(scale(&h), (100, 1.0));
     }
 }
+
+/// Long VR environment names in the VR Comp Editor stay inside the panel's bounds and remain
+/// selectable.
+#[test]
+fn vr_editor_keeps_long_environment_names_inside_the_panel() {
+    let mut h = harness();
+    let first = h.state_mut().session.execute("comp.vr.createEnvironment", json!({"size": 64})).unwrap()["output"].as_u64().unwrap();
+    let second = h.state_mut().session.execute("comp.vr.createEnvironment", json!({"size": 64})).unwrap()["output"].as_u64().unwrap();
+    let long_name = "Very Long 360 VR Environment Comp Output Name That Exceeds The Panel Width";
+    h.state_mut().session.execute("project.rename", json!({"item": second, "name": long_name})).unwrap();
+    h.state_mut().show_panel(effectcraft_ui_egui::dock::PanelKind::VrCompEditor);
+    h.run_steps(4);
+    let panel = h.state().auto.find("panel.VrCompEditor").expect("VR Comp Editor panel").rect;
+    let first_r = h.state().auto.find(&format!("vrEditor.env.{first}")).expect("first env").rect;
+    let second_r = h.state().auto.find(&format!("vrEditor.env.{second}")).expect("long env").rect;
+    assert!(second_r[0] >= panel[0] && second_r[0] + second_r[2] <= panel[0] + panel[2], "long env {second_r:?} overflows panel {panel:?}");
+    assert!(second_r[2] > first_r[2], "long env uses the available panel width");
+    click(&mut h, &format!("vrEditor.env.{second}"));
+    click(&mut h, "vrEditor.open");
+    assert_eq!(h.state().session.active_comp_id().map(|id| id.0), Some(second), "clicking the constrained long choice selects that environment");
+}
