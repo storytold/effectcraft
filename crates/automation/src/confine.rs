@@ -1156,6 +1156,7 @@ impl Services for ConfinedServices {
         let counts = |link: &str| matches!(self.confinement.follow(link), Link::File);
         self.inner.list_dir_with_links(dir, &counts).into_iter().filter(|p| self.inside(p)).collect()
     }
+    /// Whether `path` is a directory the read roots allow. The root check runs first, so a refused path is never looked up.
     fn is_dir(&self, path: &str) -> bool {
         self.inside(path) && self.inner.is_dir(path)
     }
