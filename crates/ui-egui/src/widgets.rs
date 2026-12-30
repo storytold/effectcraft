@@ -1155,11 +1155,17 @@ pub fn focus_when_opened(ui: &Ui, id: egui::Id, entry: &Response) {
 
 /// Show a popup menu anchored at `pos` with full-width options; returns the chosen index.
 pub fn popup_menu(ui: &mut Ui, id: egui::Id, pos: egui::Pos2, options: &[String], current: Option<usize>) -> Option<usize> {
+    popup_menu_toggled_by(ui, id, pos, Rect::NOTHING, options, current)
+}
+
+/// [`popup_menu`] for a button at `anchor` that toggles the menu itself: a press on the button
+/// leaves the menu to the click, which would otherwise open it again.
+pub fn popup_menu_toggled_by(ui: &mut Ui, id: egui::Id, pos: egui::Pos2, anchor: Rect, options: &[String], current: Option<usize>) -> Option<usize> {
     if !popup_is_open(ui, id) {
         return None;
     }
     let seps = options.iter().filter(|o| *o == "-").count();
-    popup_list(ui, id, pos, Rect::NOTHING, options.len().saturating_sub(seps), seps, |ui| {
+    popup_list(ui, id, pos, anchor, options.len().saturating_sub(seps), seps, |ui| {
         let font = egui::TextStyle::Button.resolve(ui.style());
         let padding = 2.0 * ui.spacing().button_padding.x;
         let width = options
@@ -1615,6 +1621,12 @@ pub fn popup_is_open(ui: &Ui, id: egui::Id) -> bool {
 
 pub fn open_popup(ui: &Ui, id: egui::Id) {
     ui.data_mut(|d| d.insert_temp(id.with("open"), true));
+}
+
+/// Open the popup `id`, or close it when it is open (see [`popup_menu_toggled_by`]).
+pub fn toggle_popup(ui: &Ui, id: egui::Id) {
+    let open = popup_is_open(ui, id);
+    ui.data_mut(|d| d.insert_temp(id.with("open"), !open));
 }
 
 /// Linked values after component `d` of `c` became `v`: the others scale by the same ratio

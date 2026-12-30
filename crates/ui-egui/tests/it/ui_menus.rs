@@ -452,3 +452,20 @@ fn pointer_reentering_over_another_title_switches_menus() {
     assert!(shown(&h, "Keyboard Shortcuts"), "coming back over Edit opened it");
     assert!(!shown(&h, "Open Project"), "and closed File");
 }
+
+/// The header's » button toggles its menu: the press leaves the open menu alone and the release
+/// closes it, instead of the press closing it and the release opening it again (#5822).
+#[test]
+fn clicking_the_workspaces_button_again_closes_its_menu() {
+    let mut h = harness();
+    let more = rect(&h, "header.workspaces").center();
+    assert!(!shown(&h, "Motion Tracking"));
+    click_at(&mut h, more);
+    assert!(shown(&h, "Motion Tracking"), "the first click opened the menu");
+    click_at(&mut h, more);
+    assert!(!shown(&h, "Motion Tracking"), "the second click closed it");
+    click_at(&mut h, more);
+    assert!(shown(&h, "Motion Tracking"), "a third click opens it again");
+    click_at(&mut h, pos2(700.0, 890.0));
+    assert!(!shown(&h, "Motion Tracking"), "a press elsewhere still closes it");
+}
