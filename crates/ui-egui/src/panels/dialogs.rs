@@ -563,6 +563,7 @@ fn comp_settings(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens, exis
     // The measured width includes the vertical bar. Enable horizontal scrolling only when
     // the window constrains it so that the bars cannot trade space at fractional scales.
     let scroll = if width > room.x { egui::ScrollArea::both() } else { egui::ScrollArea::vertical().horizontal_scroll_offset(0.0) };
+    let naming_preset = d.preset_name.is_some();
     modal_fit_placed(ctx, "Composition Settings", vec2(width, 470.0), t, place, |ui, _| {
         // With horizontal scrolling disabled, egui inherits the parent's window-wide clip.
         // Limit it to the dialog so the registered viewport matches the visible scroll area.
@@ -578,7 +579,9 @@ fn comp_settings(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens, exis
     if d.preset_name.is_some() {
         // Save Preset asks for the name in its own window over the dialog, as After Effects does.
         result = None;
-        modal(ctx, "Choose Name", vec2(360.0, 150.0), t, |ui| super::comp_settings::choose_name(ui, &mut d, t, &mut app.auto, &custom, &mut cmds));
+        modal(ctx, "Choose Name", vec2(360.0, 150.0), t, |ui| {
+            super::comp_settings::choose_name(ui, &mut d, t, &mut app.auto, &custom, &mut cmds, naming_preset)
+        });
     }
     // Enter that saved a preset name (or while one is typed) doesn't also press OK.
     let preset_busy = !cmds.is_empty() || d.preset_name.is_some();

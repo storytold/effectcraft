@@ -137,7 +137,8 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
                                     // entered: UI Scale doesn't resize the interface under the
                                     // pointer mid-drag (#2582) or at a typed number's first digit.
                                     let held = egui::Id::unique(("settings-drag", key));
-                                    let mut x = ui.data(|d| d.get_temp::<i64>(held)).unwrap_or_else(|| v.as_i64().unwrap_or(0));
+                                    let draft = ui.data(|d| d.get_temp::<i64>(held));
+                                    let mut x = draft.unwrap_or_else(|| v.as_i64().unwrap_or(0));
                                     let drag = crate::controls::Number::new(&mut x).range(lo..=hi).step(0.25).on_commit();
                                     let r = ui.add(drag);
                                     if !unit.is_empty() {
@@ -145,9 +146,15 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
                                     }
                                     if r.dragged() {
                                         ui.data_mut(|d| d.insert_temp(held, x));
-                                    } else if r.changed() || r.drag_stopped() {
+                                    } else if draft.is_some() || r.changed() || r.drag_stopped() {
                                         ui.data_mut(|d| d.remove::<i64>(held));
-                                        acts.push(Act::Set(key.into(), json!(x)));
+                                        // A scrub can finish at the value already in the draft. In that case
+                                        // the field need not emit another edit on the release pass.
+                                        let released = draft.is_some()
+                                            && craft_ui::runtime::pointer::press_state(ui.ctx()).release == Some(craft_behavior::PointerButton::Primary);
+                                        if r.changed() || r.drag_stopped() || released {
+                                            acts.push(Act::Set(key.into(), json!(x)));
+                                        }
                                     }
                                     r
                                 }
@@ -163,7 +170,8 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
                                     r
                                 }
                                 Kind::Slider(lo, hi) => {
-                                    let mut x = v.as_f64().unwrap_or(0.0);
+                                    let before = v.as_f64().unwrap_or(0.0);
+                                    let mut x = before;
                                     ui.caption(RichText::new(tr("Darker")).color(t.text_dim));
                                     let size = vec2(ui.spacing().slider_width, ui.spacing().interact_size.y);
                                     let (id, rect) = ui.allocate_space(size);
@@ -175,8 +183,8 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
                                     ui.caption(RichText::new(tr("Lighter")).color(t.text_dim));
                                     if ui.compact_action(tr("Default")).clicked() {
                                         acts.push(Act::Set(key.into(), json!(0.0)));
-                                    }
-                                    if r.changed() {
+                                    } else if x != before {
+                                        // The binding previews each drag update before the slider reports a commit.
                                         acts.push(Act::Set(key.into(), json!(x)));
                                     }
                                     r

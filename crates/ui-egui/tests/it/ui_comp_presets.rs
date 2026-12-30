@@ -313,3 +313,52 @@ fn composition_pickers_open_and_change_the_visible_draft() {
         }
     }
 }
+
+#[test]
+fn enter_on_save_preset_opens_the_name_without_submitting_it() {
+    use egui_kittest::kittest::Queryable as _;
+    let mut h = harness();
+    open_settings(&mut h);
+    click(&mut h, "dialog.comp.presetSave");
+    h.input_mut().events.push(Event::Text("My preset".into()));
+    h.run_steps(2);
+    key(&mut h, Key::Enter);
+    assert_eq!(preset_names(&h), ["My preset"]);
+    h.get_by_label_contains("Save Preset").focus();
+    h.run_steps(2);
+    key(&mut h, Key::Enter);
+    assert!(h.state().auto.find("dialog.comp.presetName").is_some(), "the existing preset's name stays open");
+    assert_eq!(h.state().dialog, Some(Dialog::CompSettings));
+    assert_eq!(preset_names(&h), ["My preset"]);
+    key(&mut h, Key::Escape);
+    assert!(h.state().auto.find("dialog.comp.presetName").is_none());
+}
+
+/// The Composition Settings field uses the same two-axis scrub as the other ordinary numbers.
+#[test]
+fn effect_number_scrubs_both_axes_in_one_undo_step() {
+    let mut h = harness();
+    let before = h.state().session.active_comp().unwrap().width;
+    let undo = h.state().session.history.undo.len();
+    for (dx, dy) in [(40., 0.), (20., -20.), (0., -40.)] {
+        open_settings(&mut h);
+        let from = center(&h, "dialog.comp.width");
+        h.event(Event::PointerMoved(from));
+        h.step();
+        h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.step();
+        let delta = egui::vec2(dx, dy);
+        for n in 1..=4 {
+            h.event(Event::PointerMoved(from + delta * (n as f32 / 4.)));
+            h.step();
+        }
+        h.event(Event::PointerButton { pos: from + delta, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.run_steps(2);
+        click(&mut h, "dialog.comp.ok");
+        assert_eq!(h.state().session.active_comp().unwrap().width, before + 40, "right and upward travel add for {delta:?}");
+        assert_eq!(h.state().session.history.undo.len(), undo + 1);
+        h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+        h.run_steps(3);
+        assert_eq!(h.state().session.active_comp().unwrap().width, before);
+    }
+}

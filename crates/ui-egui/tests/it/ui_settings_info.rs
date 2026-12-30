@@ -197,3 +197,38 @@ fn gpu_information_enter_presses_ok() {
     enter(&mut h);
     assert_eq!(h.state().dialog, Some(Dialog::Settings), "Enter returned to the pending Settings transaction");
 }
+
+#[test]
+fn brightness_previews_each_drag_position_then_keeps_the_release_value() {
+    let mut session = Session::default();
+    session.prefs.disk.disk_cache_enabled = false;
+    session.execute("comp.new", json!({"width":32,"height":32,"duration":2})).unwrap();
+    let mut h = Harness::builder()
+        .with_size(vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(session));
+    h.run_steps(4);
+    let ctx = h.ctx.clone();
+    menus::invoke(h.state_mut(), &ctx, "app.settings", json!({"page":"appearance"})).unwrap();
+    h.run_steps(3);
+    let slider = rect(&h, "settings.appearance.brightness");
+    let at = slider.center();
+    h.event(Event::PointerMoved(at));
+    h.step();
+    h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.step();
+    let mut preview = h.state().session.prefs.appearance.brightness;
+    for fraction in [0.16, 0.32] {
+        h.event(Event::PointerMoved(at + vec2(slider.width() * fraction, 0.)));
+        h.run_steps(2);
+        let current = h.state().session.prefs.appearance.brightness;
+        assert!(current > preview, "brightness should change while held at {fraction}, got {current} after {preview}");
+        preview = current;
+    }
+    h.event(Event::PointerButton { pos: at + vec2(slider.width() * 0.32, 0.), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.run_steps(3);
+    assert_eq!(h.state().session.prefs.appearance.brightness, preview);
+    let default = h.get_by_label("Default").rect().center();
+    click(&mut h, default);
+    assert_eq!(h.state().session.prefs.appearance.brightness, 0.0);
+}

@@ -211,6 +211,7 @@ pub fn choose_name(
     auto: &mut Registry,
     custom: &[CompPreset],
     cmds: &mut Vec<(&'static str, serde_json::Value)>,
+    already_open: bool,
 ) {
     let Some(mut name) = d.preset_name.take() else { return };
     let mut keep = true;
@@ -233,7 +234,8 @@ pub fn choose_name(
     ui.add_space(4.0);
     ui.caption(egui::RichText::new(note).color(Color32::GRAY));
     ui.add_space(8.0);
-    let mut save = submitted;
+    // Enter on Save Preset opens this prompt. Only a subsequent Enter may accept the name.
+    let mut save = already_open && submitted;
     let mut cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         let b = ui.add_enabled(ok, crate::controls::Action::new(egui::RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent));

@@ -92,7 +92,7 @@ impl<T: Scalar> egui::Widget for Number<'_, T> {
             .commit_typed(self.commit)
             .whole_only(T::WHOLE)
             .select_on_focus();
-        if let Some(bounds) = self.range {
+        if let Some(bounds) = self.range.clone() {
             field = field.range(bounds);
         }
         if !self.unit.is_empty() {
@@ -106,6 +106,24 @@ impl<T: Scalar> egui::Widget for Number<'_, T> {
         }
         let (id, rect) = ui.allocate_space(size);
         let mut response = field.id(id).show_at(ui, rect).edit.response;
+        if response.dragged() {
+            // NumberField tracks one axis. Here dragging up adds to dragging right. Accumulate
+            // the unsnapped travel so a slow drag can move a whole number over several frames.
+            let delta = response.drag_delta();
+            let fine = craft_ui::runtime::pointer::mods(ui.ctx()) == craft_keymap::Mods::SHIFT;
+            let speed = if fine { self.step / 10.0 } else { self.step };
+            let key = id.with("scrub-distance");
+            let exact = ui.data_mut(|data| {
+                let start = if response.drag_started() { None } else { data.get_temp::<f64>(key) };
+                let exact = start.unwrap_or(current.number()) + f64::from(delta.x - delta.y) * speed;
+                data.insert_temp(key, exact);
+                exact
+            });
+            let aim = speed / f64::from(ui.ctx().pixels_per_point());
+            let snapped = egui::emath::smart_aim::best_in_range_f64(exact - aim, exact + aim);
+            let value = egui::emath::round_to_decimals(snapped, digits);
+            shown = Some(self.range.map_or(value, |r| value.clamp(*r.start(), *r.end())));
+        }
         if let Some(n) = shown
             && n.is_finite()
             && n != current.number()
