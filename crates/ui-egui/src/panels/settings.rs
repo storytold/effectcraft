@@ -234,16 +234,17 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
                         });
                     }
                 }
-                if let Some(r) = &resp {
-                    // The field's label is drawn beside it, not on it: give the control its name.
-                    let name = tr(label);
-                    match kind {
-                        Kind::Bool => {}
-                        Kind::Choice(_) => a11y::combo_box(r, name, &value_text, true),
-                        Kind::Text | Kind::Path => a11y::text_input(r, name, &value_text),
-                        Kind::Color => a11y::name_value(r, name, &value_text),
-                        _ => a11y::name(r, name),
-                    }
+                // The field's label is drawn beside it, not on it: give the control its name. A
+                // check box carries its label as its own text.
+                let control = match kind {
+                    Kind::Bool => None,
+                    Kind::Choice(_) => Some(a11y::FieldControl::Choice(&value_text)),
+                    Kind::Text | Kind::Path => Some(a11y::FieldControl::Text(&value_text)),
+                    Kind::Color => Some(a11y::FieldControl::Colour(&value_text)),
+                    Kind::Int(..) | Kind::Float(..) | Kind::Slider(..) => Some(a11y::FieldControl::Number),
+                };
+                if let (Some(r), Some(control)) = (&resp, control) {
+                    a11y::labelled_field(r, tr(label), control);
                 }
                 if let Some(r) = resp {
                     let r = match tip {
