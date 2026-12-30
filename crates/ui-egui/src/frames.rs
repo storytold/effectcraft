@@ -227,6 +227,10 @@ impl FrameKey {
         self.epoch == o.epoch && (self.comp, self.frame, self.scale, self.view, self.opts) == (o.comp, o.frame, o.scale, o.view, o.opts)
     }
 
+    fn content_request(&self) -> ContentRequest {
+        ContentRequest { revision: self.revision, comp: self.comp, epoch: self.epoch }
+    }
+
     fn disk_key(&self, content: u128, opts_hash: u64) -> u128 {
         disk_cache::frame_key_for_epoch(content, self.frame, self.scale, self.view ^ opts_hash, self.epoch)
     }
@@ -610,29 +614,35 @@ pub struct RenderSource {
 /// ([`Frames::identity`]).
 type Identity = (u64, Option<Arc<Project>>);
 
-/// Disk-cache content keys ([`disk_cache::comp_content_key`]) of (project revision, comp). They
-/// come from the project in memory alone: the files a frame read are checked by its entry
-/// when it is read (#3184).
-type ContentKeys = Arc<Mutex<HashMap<(u64, u64), u128>>>;
+/// A plug-in fallback can change the composition hash without a project edit.
+/// Keep the frame's epoch through both memoisation and background hashing.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct ContentRequest {
+    revision: u64,
+    comp: u64,
+    epoch: Option<u64>,
+}
+
+type ContentKeys = Arc<Mutex<HashMap<ContentRequest, u128>>>;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct ContentKeyJobs {
     running: bool,
-    pending: VecDeque<(Arc<Project>, u64, u64)>,
+    pending: VecDeque<(Arc<Project>, ContentRequest)>,
 }
 
-/// The content key of `comp` at `revision`, memoised per revision.
-fn content_key(keys: &ContentKeys, project: &Project, revision: u64, comp: u64) -> u128 {
-    if let Some(k) = keys.lock().ok().and_then(|m| m.get(&(revision, comp)).copied()) {
+/// The memoised composition hash for this frame request.
+fn content_key(keys: &ContentKeys, project: &Project, request: ContentRequest) -> u128 {
+    if let Some(k) = keys.lock().ok().and_then(|m| m.get(&request).copied()) {
         return k;
     }
-    let k = disk_cache::comp_content_key(project, ItemId(comp));
+    let k = disk_cache::comp_content_key_for_epoch(project, ItemId(request.comp), request.epoch);
     if let Ok(mut m) = keys.lock() {
         if m.len() > 256 {
             m.clear();
         }
-        m.insert((revision, comp), k);
+        m.insert(request, k);
     }
     k
 }
@@ -720,7 +730,7 @@ pub fn opts_hash(o: &RenderOpts) -> u64 {
 
 /// Disk key of a viewer frame (render options included: region of interest, draft…).
 fn frame_disk_key(keys: &ContentKeys, project: &Project, key: &FrameKey, opts_hash: u64) -> u128 {
-    let content = content_key(keys, project, key.revision, key.comp);
+    let content = content_key(keys, project, key.content_request());
     key.disk_key(content, opts_hash)
 }
 
@@ -1422,25 +1432,25 @@ impl Frames {
         if src.disk.is_none() && remote.is_none() {
             return vec![];
         }
+        let oh = opts_hash(opts);
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.note_disk_series(base.comp, base.scale, base.view ^ opts_hash(opts));
+            self.note_disk_series(base.comp, base.scale, base.view ^ oh);
             self.carry_disk(src);
         }
         #[cfg(not(target_arch = "wasm32"))]
         let content = {
-            let known = self.content_keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&(base.revision, base.comp)).copied();
+            let known = self.content_keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&base.content_request()).copied();
             let Some(content) = known else {
-                self.request_content_key(src.project.clone(), base.revision, base.comp);
+                self.request_content_key(src.project.clone(), base.content_request());
                 return vec![];
             };
             content
         };
         #[cfg(target_arch = "wasm32")]
-        let content = content_key(&self.content_keys, &src.project, base.revision, base.comp);
+        let content = content_key(&self.content_keys, &src.project, base.content_request());
         let ram = self.cached_snapshot(base);
         let mut at = ram.partition_point(|&frame| frame < start);
-        let oh = opts_hash(opts);
         (start..end)
             .filter(|f| {
                 let in_ram = ram.get(at) == Some(f);
@@ -1471,9 +1481,9 @@ impl Frames {
         if !dc.accepts_writes() {
             return false;
         }
-        let known = self.content_keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&(base.revision, base.comp)).copied();
+        let known = self.content_keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&base.content_request()).copied();
         let Some(content) = known else {
-            self.request_content_key(src.project.clone(), base.revision, base.comp);
+            self.request_content_key(src.project.clone(), base.content_request());
             return true;
         };
         let (missing, converting): (Vec<(u128, FrameImage, Arc<ReadFiles>, u64)>, bool) = {
@@ -1580,7 +1590,7 @@ impl Frames {
                         let n = c.to.comp(comp).map_or(0, |k| k.frame_rate.frame_at(k.duration)).clamp(0, 100_000);
                         // Link both ends within one epoch even if a fallback races the carry.
                         let epoch = effectcraft_engine::effects::plugin::cache_epoch();
-                        let key = |p: &Project| disk_cache::comp_content_key(p, comp);
+                        let key = |p: &Project| disk_cache::comp_content_key_for_epoch(p, comp, epoch);
                         let (a, b) = (key(&c.from), key(&c.to));
                         if a == b {
                             return false;
@@ -1609,15 +1619,15 @@ impl Frames {
 
     /// Queues a background hash of `comp` at `revision`, coalescing rapid edits so only a bounded number of snapshots are kept.
     #[cfg(not(target_arch = "wasm32"))]
-    fn request_content_key(&self, project: Arc<Project>, revision: u64, comp: u64) {
+    fn request_content_key(&self, project: Arc<Project>, request: ContentRequest) {
         let mut jobs = self.content_key_jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // Coalesce rapid edits. One worker hashes at most one revision at a time; retained
         // snapshots are bounded even with multiple timelines open.
-        jobs.pending.retain(|(_, _, c)| *c != comp);
+        jobs.pending.retain(|(_, pending)| pending.comp != request.comp);
         if jobs.pending.len() >= 8 {
             jobs.pending.pop_front();
         }
-        jobs.pending.push_back((project, revision, comp));
+        jobs.pending.push_back((project, request));
         if jobs.running {
             return;
         }
@@ -1633,8 +1643,8 @@ impl Frames {
                 }
                 next
             };
-            let Some((project, revision, comp)) = next else { return };
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| content_key(&keys, &project, revision, comp))).is_err() {
+            let Some((project, request)) = next else { return };
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| content_key(&keys, &project, request))).is_err() {
                 log::error!("could not compute a preview disk-cache key; the cache indicator will retry");
             }
             if let Some(ctx) = &ctx {

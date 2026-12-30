@@ -61,7 +61,7 @@ fn disk_fixture(stored_frames: &[i64]) -> (Frames, RenderSource, FrameKey, Rende
     disk.keys.lock().unwrap().extend(stored_frames.iter().map(|frame| disk_cache::frame_key(content, *frame, base.scale, base.view ^ opts_hash(&opts))));
     let mut frames = Frames::default();
     frames.set_remote(Some(disk.clone()));
-    frames.content_keys.lock().unwrap().insert((base.revision, base.comp), content);
+    frames.content_keys.lock().unwrap().insert(base.content_request(), content);
     let source = RenderSource {
         project: session.project.clone(),
         footage: session.footage.clone(),
@@ -72,6 +72,21 @@ fn disk_fixture(stored_frames: &[i64]) -> (Frames, RenderSource, FrameKey, Rende
         disk: None,
     };
     (frames, source, base, opts, disk, content)
+}
+
+#[test]
+fn worker_and_disk_carry_agree_after_fallback_without_an_edit() {
+    let (frames, src, base, opts, _, _) = disk_fixture(&[]);
+    let comp = ItemId(base.comp);
+    let hash = |epoch| disk_cache::comp_content_key_for_epoch(&src.project, comp, epoch);
+    // Simulate a fallback and a late pre-fallback job without mutating the global registry.
+    assert_ne!(hash(Some(41)), hash(Some(42)));
+    for epoch in [Some(41), Some(42), Some(41)] {
+        let key = FrameKey { epoch, ..base };
+        let worker = frame_disk_key(&frames.content_keys, &src.project, &key, opts_hash(&opts));
+        let carry = disk_cache::frame_key_for_epoch(hash(epoch), key.frame, key.scale, key.view ^ opts_hash(&opts), epoch);
+        assert_eq!(worker, carry);
+    }
 }
 
 #[test]
@@ -150,7 +165,7 @@ fn disk_indicator_does_not_hash_on_ui_thread_and_coalesces_edits() {
     assert_eq!(frames.content_key_jobs.lock().unwrap().pending.len(), 1);
     release.send(()).unwrap();
     let until = Instant::now() + Duration::from_secs(3);
-    while !frames.content_keys.lock().unwrap().contains_key(&(base.revision, base.comp)) {
+    while !frames.content_keys.lock().unwrap().contains_key(&base.content_request()) {
         assert!(Instant::now() < until);
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -177,7 +192,7 @@ fn disk_indicator_range_tracks_live_membership() {
 
     let mut revised = base;
     revised.revision += 1;
-    frames.content_keys.lock().unwrap().insert((revised.revision, revised.comp), 5678);
+    frames.content_keys.lock().unwrap().insert(revised.content_request(), 5678);
     assert!(frames.disk_frames(&src, &revised, 10..13, &opts).is_empty());
 
     let changed = FrameKey { scale: base.scale + 1, ..base };
@@ -2747,7 +2762,7 @@ fn ram_frames_missing_on_disk_are_written_as(half: bool, epoch: Option<u64>) {
     assert!(!series.same_series(&after));
     assert!(f.get_for_viewer(&after, None).is_none());
     assert!(persist(), "every RAM frame written");
-    let content = content_key(&f.content_keys, &src.project, series.revision, series.comp);
+    let content = disk_cache::comp_content_key_for_epoch(&src.project, cid, epoch);
     let oh = opts_hash(&RenderOpts::default());
     assert!(disk.contains(disk_cache::Kind::Frame, disk_cache::frame_key_for_epoch(content, 0, series.scale, series.view ^ oh, epoch)));
     assert!(f.disk_frames(&src, &after, 0..10, &RenderOpts::default()).is_empty());
