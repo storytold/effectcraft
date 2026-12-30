@@ -1379,19 +1379,19 @@ impl MediaPool {
         }
     }
 
-    /// Write `frames` sample frames of the audio of `opened` (a footage's source, `None` when it
-    /// can't be opened) at `rate` to `path` (raw interleaved stereo `f32`) a chunk at a time: the
-    /// whole track was held in memory before it was written. Fails when there is no source or any
-    /// chunk doesn't decode.
+    /// Write the audio of `opened` (a footage's source, `None` when it can't be opened) at `rate`
+    /// to `path` (raw interleaved stereo `f32`) a chunk at a time: the whole track was held in
+    /// memory before it was written. Of the footage's `frames` sample frames, only what the source
+    /// holds ([`MediaPool::conform_extent`]) is decoded and written: a saved duration far past the
+    /// file's own would otherwise write gigabytes of silence, and extending the file instead
+    /// would reserve them on file systems without holes (NTFS, FAT, HFS+). Readers expect that
+    /// same extent and answer silence past the end of the file. Fails when there is no source or
+    /// any chunk doesn't decode.
     #[cfg(not(target_arch = "wasm32"))]
     fn write_conformed(opened: Option<Opened>, path: &std::path::Path, frames: usize, rate: u32) -> std::io::Result<()> {
         use std::io::Write;
         let opened = opened.ok_or_else(|| std::io::Error::other("the file can't be opened"))?;
         let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
-        // The file is as long as the footage says its sound is (readers take a shorter file for
-        // an unfinished one), but only what the source holds is decoded and written: a saved
-        // duration far past the file's own would otherwise write gigabytes of silence. The rest
-        // is a hole that reads as zeros.
         let decode = Self::conform_extent(&opened.src, frames, rate);
         const BLOCK: usize = 1 << 16;
         // At most 512 KiB per writer. Keep the buffered scalar path under memory pressure.
@@ -1406,12 +1406,7 @@ impl MediaPool {
             Self::write_samples(&mut out, &samples, &mut scratch)?;
             at += n;
         }
-        out.flush()?;
-        if decode < frames {
-            let len = u64::try_from(frames).unwrap_or(u64::MAX).saturating_mul(8);
-            out.into_inner().map_err(|e| e.into_error())?.set_len(len)?;
-        }
-        Ok(())
+        out.flush()
     }
 
     /// How many of `frames` sample frames of a conform are decoded from `src`: all of them, or
@@ -1470,12 +1465,12 @@ impl MediaPool {
                 // name) plays none of it: the source is checked first, once per open, as the frames are.
                 let path: Arc<str> = footage.path.as_str().into();
                 let (opened, opened_as, _) = self.inner.opened(&path, footage.mpeg_picture_clock);
-                if opened.is_none() {
-                    // A failed open is an error here, as without a conform (`try_decode_audio`):
-                    // answering silence would let a waveform store it as the file's sound
-                    // instead of retrying. Playback's `audio_samples` still answers silence.
+                // A failed open is an error here, as without a conform (`try_decode_audio`):
+                // answering silence would let a waveform store it as the file's sound
+                // instead of retrying. Playback's `audio_samples` still answers silence.
+                let Some(opened) = opened else {
                     return Err("the file can't be opened".into());
-                }
+                };
                 // The conform is named after the file now at the path, but the pool may
                 // still hold the decoder of the file it replaced: that decoder is what a
                 // read without a conform decodes, until the path is invalidated, so its
@@ -1486,7 +1481,10 @@ impl MediaPool {
                     if skip >= frames {
                         return Ok(vec![0.0; frames * 2]);
                     }
-                    if let Some(v) = Self::read_conformed(&file, s0.max(0) as usize, frames - skip, conform) {
+                    // The file holds what the source covers (`write_conformed`); past its end
+                    // the read answers silence.
+                    let extent = Self::conform_extent(&opened.src, conform, rate);
+                    if let Some(v) = Self::read_conformed(&file, s0.max(0) as usize, frames - skip, extent) {
                         let mut out = vec![0.0; skip * 2];
                         out.extend(v);
                         return Ok(out);

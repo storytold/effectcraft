@@ -64,6 +64,7 @@ impl MediaSource {
     }
 
     /// The length the container reports (zero when it reports none).
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn duration(&self) -> Tick {
         match self {
             MediaSource::Craft(s) => s.info().duration,
