@@ -183,7 +183,7 @@ pub fn dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             if let Some(i) = remove {
                 d.cue_params.remove(i);
             }
-            let r = ui.small_button("+ Parameter");
+            let r = ui.small_button(tr("+ Parameter"));
             app.auto.add("dialog.marker.cue.addParam", r.rect, "Add Parameter");
             if r.clicked() {
                 d.cue_params.push((String::new(), String::new()));

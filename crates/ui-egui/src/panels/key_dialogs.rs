@@ -224,7 +224,10 @@ pub fn interpolation(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) 
             ui.end_row();
         });
         ui.add_space(6.0);
-        ui.label(egui::RichText::new(format!("{} keyframe{} selected", d.count, if d.count == 1 { "" } else { "s" })).color(t.text_dim));
+        ui.label(
+            egui::RichText::new(if d.count == 1 { tr("1 keyframe selected").to_owned() } else { crate::i18n::tr_args("{} keyframes selected", &[&d.count]) })
+                .color(t.text_dim),
+        );
         (ok, cancel) = buttons(ui, app, t, "dialog.interpolation");
     });
     app.dialog_state.interp = d.clone();

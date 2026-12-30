@@ -507,7 +507,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                         }
                     },
                 );
-                ui.label(RichText::new(format!("{} of {} commands", rows.len(), table.bindables.len())).color(t.text_faint));
+                ui.label(RichText::new(tr_args("{} of {} commands", &[&rows.len(), &table.bindables.len()])).color(t.text_faint));
             });
             ui.separator();
             // Selected command editor.
@@ -597,7 +597,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     if let Some(name) = st.confirm_delete.clone() {
         let mut answer: Option<bool> = None;
         super::dialogs::modal(ctx, "Delete Preset", vec2(460.0, 150.0), t, |ui| {
-            ui.label(RichText::new(format!("Delete the preset “{name}”?")).color(t.tab_text_active));
+            ui.label(RichText::new(tr_args("Delete the preset “{}”?", &[&name])).color(t.tab_text_active));
             ui.add_space(4.0);
             ui.label(RichText::new(tr("You can't undo this.")).color(t.text_dim).size(11.0));
             ui.add_space(18.0);

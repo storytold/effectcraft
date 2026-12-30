@@ -747,11 +747,13 @@ fn solid(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         });
         let pct = |a: u32, b: u32| 100.0 * a as f64 / b.max(1) as f64;
         ui.label(
-            egui::RichText::new(format!(
-                "Width: {:.1}% of comp\nHeight: {:.1}% of comp\nFrame Aspect Ratio: {}",
-                pct(size[0], comp_size.0),
-                pct(size[1], comp_size.1),
-                super::comp_settings::aspect_label(size[0] as f64 * par, size[1] as f64)
+            egui::RichText::new(tr_args(
+                "Width: {}% of comp\nHeight: {}% of comp\nFrame Aspect Ratio: {}",
+                &[
+                    &format!("{:.1}", pct(size[0], comp_size.0)),
+                    &format!("{:.1}", pct(size[1], comp_size.1)),
+                    &super::comp_settings::aspect_label(size[0] as f64 * par, size[1] as f64),
+                ],
             ))
             .color(Color32::GRAY),
         );
