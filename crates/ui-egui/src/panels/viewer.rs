@@ -1048,79 +1048,85 @@ fn phase_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
         let anchor_id = viewer.with("forwarded-menu");
         let point = forwarded.or_else(|| ui.data(|d| d.get_temp::<Pos2>(anchor_id)));
         let mut showing = point.is_some();
-        let mut menu = Menu::context(crate::i18n::tr("Composition"), &resp).id(viewer.with("context"));
-        if let Some(at) = point {
-            menu = menu.anchor(craft_ui::contract::overlay::Anchor::Point(at)).open(Bind::bound(&mut showing));
-        }
-        menu.show(ui, |ui, cx| {
-            // Escape dismisses a pointer-opened menu, as the old popup did (see `track_menu`).
-            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                cx.request_close();
-            }
-            let hits = ui.data(|d| d.get_temp::<Vec<(u64, String)>>(menu_hits_id)).unwrap_or_default();
-            if !hits.is_empty() {
-                Menu::submenu_row(ui, crate::i18n::tr("Select"), |ui, _| {
-                    for (id, name) in &hits {
-                        if MenuItem::new(literal(name)).id(ui.make_persistent_id(("select-layer", id))).show(ui).ran {
-                            context_actions.push(("layer.select".to_owned(), serde_json::json!({"layers":[id]})));
+        craft_ui::runtime::env::with_env(
+            ui,
+            |env| env.motion = Some(craft_behavior::MotionMode::Off),
+            |ui| {
+                let mut menu = Menu::context(crate::i18n::tr("Composition"), &resp).id(viewer.with("context"));
+                if let Some(at) = point {
+                    menu = menu.anchor(craft_ui::contract::overlay::Anchor::Point(at)).open(Bind::bound(&mut showing));
+                }
+                menu.show(ui, |ui, cx| {
+                    // Escape dismisses a pointer-opened menu, as the old popup did (see `track_menu`).
+                    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                        cx.request_close();
+                    }
+                    let hits = ui.data(|d| d.get_temp::<Vec<(u64, String)>>(menu_hits_id)).unwrap_or_default();
+                    if !hits.is_empty() {
+                        Menu::submenu_row(ui, crate::i18n::tr("Select"), |ui, _| {
+                            for (id, name) in &hits {
+                                if MenuItem::new(literal(name)).id(ui.make_persistent_id(("select-layer", id))).show(ui).ran {
+                                    context_actions.push(("layer.select".to_owned(), serde_json::json!({"layers":[id]})));
+                                }
+                            }
+                        });
+                        craft_ui::display::Divider::horizontal().show(ui);
+                    }
+                    if context_layers.is_empty() {
+                        super::timeline::new_layer_menu(ui, &mut app.auto, "viewer.context", &[], &mut context_actions);
+                    } else {
+                        let caps = context_layers.iter().filter_map(|id| comp.layer(effectcraft_engine::project::LayerId(*id))).fold(
+                            super::timeline::LayerMenuCaps::default(),
+                            |mut caps, layer| {
+                                let c = super::timeline::LayerMenuCaps::of(&app.session.project, layer);
+                                caps.vector |= c.vector;
+                                caps.text |= c.text;
+                                caps.source |= c.source;
+                                caps.fit_mask |= c.fit_mask;
+                                caps
+                            },
+                        );
+                        super::timeline::layer_menu(ui, &context_layers, caps, (&mut app.auto, "viewer.layerMenu"), &mut context_actions);
+                    }
+                    craft_ui::display::Divider::horizontal().show(ui);
+                    if let Some(action) = comp_entries(ui, &mut app.auto, &app.session, "viewer.context", cid) {
+                        context_actions.push(action);
+                    }
+                    let preview = Menu::submenu_row(ui, literal(crate::i18n::command_label("", "Preview")), |ui, _| {
+                        let params = serde_json::json!({});
+                        let label = "Play Current Preview";
+                        let play = MenuItem::new(literal(&crate::i18n::context_item("playback.toggle", &params, label))).show(ui);
+                        app.auto.add_response("viewer.context.preview.play", &play.response, label);
+                        if play.ran {
+                            context_actions.push(("playback.toggle".into(), params.clone()));
                         }
-                    }
+                        for (key, command, label, checked) in [
+                            ("cacheWhenIdle", "playback.cacheWhenIdle", "Cache Frames When Idle", app.ui.cache_when_idle),
+                            ("audio", "playback.audio", "Audio", app.session.prefs.preview.active().include_audio),
+                        ] {
+                            let response = MenuItem::new(literal(&crate::i18n::context_item(command, &params, label))).check(checked).show(ui);
+                            app.auto.add_response(&format!("viewer.context.preview.{key}"), &response.response, label);
+                            if response.ran {
+                                context_actions.push((command.into(), params.clone()));
+                            }
+                        }
+                    });
+                    app.auto.add_response("viewer.context.preview", &preview.response, "Preview");
+                    let layout = Menu::submenu_row(ui, literal(crate::i18n::command_label("", "Switch View Layout")), |ui, _| {
+                        for (views, label) in [(1, "1 View"), (2, "2 Views"), (4, "4 Views")] {
+                            let params = serde_json::json!({"views": views});
+                            let text = crate::i18n::context_item("view.layout", &params, label);
+                            let response = MenuItem::new(literal(&text)).radio_mark(app.session.state.view_layout.max(1) == views).show(ui);
+                            app.auto.add_response(&format!("viewer.context.layout.{views}"), &response.response, label);
+                            if response.ran {
+                                context_actions.push(("view.layout".into(), params));
+                            }
+                        }
+                    });
+                    app.auto.add_response("viewer.context.layout", &layout.response, "Switch View Layout");
                 });
-                craft_ui::display::Divider::horizontal().show(ui);
-            }
-            if context_layers.is_empty() {
-                super::timeline::new_layer_menu(ui, &mut app.auto, "viewer.context", &[], &mut context_actions);
-            } else {
-                let caps = context_layers.iter().filter_map(|id| comp.layer(effectcraft_engine::project::LayerId(*id))).fold(
-                    super::timeline::LayerMenuCaps::default(),
-                    |mut caps, layer| {
-                        let c = super::timeline::LayerMenuCaps::of(&app.session.project, layer);
-                        caps.vector |= c.vector;
-                        caps.text |= c.text;
-                        caps.source |= c.source;
-                        caps.fit_mask |= c.fit_mask;
-                        caps
-                    },
-                );
-                super::timeline::layer_menu(ui, &context_layers, caps, (&mut app.auto, "viewer.layerMenu"), &mut context_actions);
-            }
-            craft_ui::display::Divider::horizontal().show(ui);
-            if let Some(action) = comp_entries(ui, &mut app.auto, &app.session, "viewer.context", cid) {
-                context_actions.push(action);
-            }
-            let preview = Menu::submenu_row(ui, literal(crate::i18n::command_label("", "Preview")), |ui, _| {
-                let params = serde_json::json!({});
-                let label = "Play Current Preview";
-                let play = MenuItem::new(literal(&crate::i18n::context_item("playback.toggle", &params, label))).show(ui);
-                app.auto.add_response("viewer.context.preview.play", &play.response, label);
-                if play.ran {
-                    context_actions.push(("playback.toggle".into(), params.clone()));
-                }
-                for (key, command, label, checked) in [
-                    ("cacheWhenIdle", "playback.cacheWhenIdle", "Cache Frames When Idle", app.ui.cache_when_idle),
-                    ("audio", "playback.audio", "Audio", app.session.prefs.preview.active().include_audio),
-                ] {
-                    let response = MenuItem::new(literal(&crate::i18n::context_item(command, &params, label))).check(checked).show(ui);
-                    app.auto.add_response(&format!("viewer.context.preview.{key}"), &response.response, label);
-                    if response.ran {
-                        context_actions.push((command.into(), params.clone()));
-                    }
-                }
-            });
-            app.auto.add_response("viewer.context.preview", &preview.response, "Preview");
-            let layout = Menu::submenu_row(ui, literal(crate::i18n::command_label("", "Switch View Layout")), |ui, _| {
-                for (views, label) in [(1, "1 View"), (2, "2 Views"), (4, "4 Views")] {
-                    let params = serde_json::json!({"views": views});
-                    let text = crate::i18n::context_item("view.layout", &params, label);
-                    let response = MenuItem::new(literal(&text)).radio_mark(app.session.state.view_layout.max(1) == views).show(ui);
-                    app.auto.add_response(&format!("viewer.context.layout.{views}"), &response.response, label);
-                    if response.ran {
-                        context_actions.push(("view.layout".into(), params));
-                    }
-                }
-            });
-            app.auto.add_response("viewer.context.layout", &layout.response, "Switch View Layout");
-        });
+            },
+        );
         if let Some(at) = point {
             ui.data_mut(|d| {
                 if showing {
@@ -1149,6 +1155,11 @@ const COMP_ENTRIES: [(&str, &str, &str, bool); 4] = [
     ("revealComp", "comp.revealInProject", "Reveal Composition in Project", false),
 ];
 
+fn comp_entry_params(session: &effectcraft_engine::Session, comp: effectcraft_engine::project::ItemId, at_shown_time: bool) -> serde_json::Value {
+    if at_shown_time { serde_json::json!({"comp": comp.0, "time": session.time_of(comp).seconds()}) } else { serde_json::json!({"comp": comp.0}) }
+}
+
+/// Composition entries inside a Craft `Menu` (`Menu::context`).
 pub(crate) fn comp_entries(
     ui: &mut egui::Ui,
     auto: &mut crate::automation::Registry,
@@ -1162,8 +1173,29 @@ pub(crate) fn comp_entries(
         let response = MenuItem::new(literal(&crate::i18n::context_item(command, &params, label))).show(ui);
         auto.add_response(&format!("{scope}.{key}"), &response.response, label);
         if response.ran {
-            let params = if at_shown_time { serde_json::json!({"comp": comp.0, "time": session.time_of(comp).seconds()}) } else { params.clone() };
-            picked = Some((command.to_owned(), params));
+            picked = Some((command.to_owned(), comp_entry_params(session, comp, at_shown_time)));
+        }
+    }
+    picked
+}
+
+/// Composition entries inside the egui panel ≡ menu popup, using `EditorUi::action` so hover,
+/// focus highlight and row metrics match its sibling panel-menu rows.
+pub(crate) fn comp_panel_entries(
+    ui: &mut egui::Ui,
+    auto: &mut crate::automation::Registry,
+    session: &effectcraft_engine::Session,
+    scope: &str,
+    comp: effectcraft_engine::project::ItemId,
+) -> Option<(String, serde_json::Value)> {
+    use crate::controls::EditorUi as _;
+    let params = serde_json::json!({"comp": comp.0});
+    let mut picked = None;
+    for (key, command, label, at_shown_time) in COMP_ENTRIES {
+        let response = ui.action(crate::i18n::context_item(command, &params, label));
+        auto.add_response(&format!("{scope}.{key}"), &response, label);
+        if response.clicked() {
+            picked = Some((command.to_owned(), comp_entry_params(session, comp, at_shown_time)));
         }
     }
     picked

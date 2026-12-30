@@ -1,9 +1,8 @@
-//! R55a (batch 57): Space and Enter on a focused menu-bar row run it once, in the pass the key goes down, and close the menus,
-//! as egui's menu buttons did on the original (batch 56 probe, regression scratch-b56/r55a/{A,B}.out). A toggle row (View ▸
-//! Show Grid) flips once per tap; a submenu row (Edit ▸ Preferences) opens on Space with the focus on its first row, which Space
-//! then runs (General… opens Settings). Rows are found by the start of their accessible name: the original's names carry the
-//! shortcut ("General... Ctrl+Alt+;"). Rows drawn the same way outside the menu bar (a context menu, a panel's ≡ menu and a
-//! popup list) behave the same (batch 58 probe, regression scratch-b58/r55a/{A,B}.out).
+//! Space and Enter on a focused menu-bar row run it once, in the pass the key goes down, and close the menus.
+//! A toggle row (View ▸ Show Grid) flips once per tap; a submenu row (Edit ▸ Preferences) opens on Space with
+//! focus on its first row, which Space then runs (General… opens Settings). Rows are matched by the prefix of
+//! their accessible name because names may carry shortcut text. Rows drawn outside the menu bar (a context menu,
+//! a panel's ≡ menu, and a popup list) behave the same way.
 
 use effectcraft_engine::Session;
 use effectcraft_ui_egui::EffectcraftApp;
@@ -93,24 +92,32 @@ fn space_and_enter_run_a_focused_menu_bar_toggle_row_once() {
     }
 }
 
-/// Edit opened by the pointer, Up to Preferences (a submenu row): Space opens the submenu with the focus on General…, and
-/// Space there opens Settings in the press pass, closing the menus.
+/// Edit opened by the pointer, Up to a submenu row (Templates on macOS, where Preferences lives in the app menu;
+/// Preferences elsewhere): Space opens the submenu with focus on its first row, and Space there opens its dialog in
+/// the press pass, closing the menus.
 #[test]
 fn space_opens_a_focused_submenu_row_and_runs_its_first_row() {
     let mut h = harness();
     let at = title(&h, "menu.Edit");
     click_at(&mut h, at);
-    tap(&mut h, Key::ArrowUp);
-    assert!(focused(&h).starts_with("Preferences"), "Up from the opened Edit menu reaches Preferences; focused {:?}", focused(&h));
+    let (submenu, first_row, dialog) = if cfg!(target_os = "macos") {
+        tap(&mut h, Key::ArrowUp);
+        tap(&mut h, Key::ArrowUp);
+        ("Templates", "Render Settings", "Some(RenderTemplates)")
+    } else {
+        tap(&mut h, Key::ArrowUp);
+        ("Preferences", "General...", "Some(Settings)")
+    };
+    assert!(focused(&h).starts_with(submenu), "Up from the opened Edit menu reaches {submenu}; focused {:?}", focused(&h));
     tap(&mut h, Key::Space);
-    assert!(focused(&h).starts_with("General..."), "Space opens Preferences with the focus on General...; focused {:?}", focused(&h));
+    assert!(focused(&h).starts_with(first_row), "Space opens {submenu} with the focus on {first_row}; focused {:?}", focused(&h));
     assert!(h.state().dialog.is_none(), "opening the submenu runs nothing");
     press(&mut h, Key::Space);
-    assert_eq!(format!("{:?}", h.state().dialog), "Some(Settings)", "Space on General... opens Settings in the press pass");
+    assert!(format!("{:?}", h.state().dialog).starts_with(dialog), "Space on {first_row} opens {dialog} in the press pass; got {:?}", h.state().dialog);
     assert!(!egui::Popup::is_any_open(&h.ctx), "running the row closes the menus");
     release(&mut h, Key::Space);
     h.run_steps(3);
-    assert_eq!(format!("{:?}", h.state().dialog), "Some(Settings)", "Settings stays open");
+    assert!(format!("{:?}", h.state().dialog).starts_with(dialog), "dialog stays open; got {:?}", h.state().dialog);
 }
 
 /// Two compositions, nothing selected, at the size the outside-bar rows were probed at.

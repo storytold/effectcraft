@@ -1221,8 +1221,12 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     let previewing = f.preview.is_some();
     let place = if previewing { super::live_preview::PLACE } else { super::dialogs::Placement::default() };
     let mut preview_on = f.preview.as_ref().is_some_and(|p| p.on);
-    let (mut ok, mut close) =
-        (false, !crate::widgets::any_menu_open(ctx) && !crate::color_picker::open_recently(ctx) && craft_ui::runtime::keys::escape_mods(ctx).is_some());
+    let (mut ok, mut close) = (
+        false,
+        !crate::widgets::any_menu_open(ctx)
+            && !crate::color_picker::open_recently(ctx)
+            && (ctx.input(|i| i.key_pressed(egui::Key::Escape)) || crate::framework::field_escape(ctx)),
+    );
     let mut valid = true;
     // Rows are 30 px; a note wraps at about 40 characters a line, so OK and Cancel stay in view.
     let rows: f32 = f
@@ -1305,7 +1309,7 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     }
     ok |= keys.accept;
     close |= keys.cancel;
-    let enter = !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+    let enter = super::dialogs::ui_enter(ctx);
     if browse.is_some() {
         // A picked path changed the fields after the dialog was drawn; draw the new check next frame.
         ctx.request_repaint();
@@ -2195,5 +2199,46 @@ mod tests {
             }
             assert!(open_form(&mut app, command, &json!({"layer": layer.0, "prop": prop, "time": 0.0})));
         }
+    }
+
+    #[test]
+    fn numeric_value_form_commits_and_submits_on_enter() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.session.execute("comp.new", json!({"name": "Comp", "width": 640, "height": 360, "frameRate": 24, "duration": 2})).unwrap();
+        let layer = app.session.execute("layer.newSolid", json!({"color": "#406080"})).unwrap()["layer"].as_u64().unwrap();
+        assert!(open_form(&mut app, "prop.set", &json!({"layer": layer, "path": "transform/opacity"})));
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
+        let mut step = |events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                app.auto.begin_frame();
+                crate::panels::dialogs::show(&mut app, ui.ctx());
+            });
+            out.textures_delta.clear();
+        };
+        for _ in 0..3 {
+            step(vec![]);
+        }
+        step(vec![egui::Event::Text("42".into())]);
+        step(vec![]);
+        step(vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        step(vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        step(vec![]);
+        assert_eq!(app.dialog, None, "Enter in a numeric Form field submits the dialog");
+        let opacity = app.session.active_comp().unwrap().layers[0].props.prop("transform/opacity").unwrap().value.as_f64();
+        assert!((opacity - 42.0).abs() < 1e-6, "Enter commits the typed value 42, got {opacity}");
     }
 }

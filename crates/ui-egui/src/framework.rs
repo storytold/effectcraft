@@ -206,6 +206,12 @@ pub(crate) fn field_escape(ctx: &egui::Context) -> bool {
     escape_mods(ctx).is_some() && craft_ui::runtime::focus::focused_rec(ctx).is_some()
 }
 
+/// Whether a Craft popup (menu, list, dropdown) or modal layer is open in this viewport, excluding
+/// floating dock panels (which `OpenFilter::Keys` counts because of their focus scopes).
+pub(crate) fn popup_or_modal_open(ctx: &egui::Context) -> bool {
+    !craft_ui::runtime::overlay::open_popups(ctx).is_empty() || craft_ui::contract::overlay::any_open(ctx, craft_ui::contract::overlay::OpenFilter::Modal)
+}
+
 /// Takes the window's `intent` when it is there: no later reader sees it.
 fn take_window_intent(ctx: &egui::Context, intent: Intent) -> bool {
     let mut taken = false;

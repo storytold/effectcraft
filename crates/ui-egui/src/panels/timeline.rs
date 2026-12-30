@@ -4223,7 +4223,8 @@ fn layer_row_actions(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc
             None => start_rename(&ctx, layer.id.0, &layer.name),
         }
     }
-    layer_context_menu(ui, row_resp, &comp, layer, selected, &app.session.project, &mut app.auto, &mut *actions);
+    let target = LayerMenuTarget { comp: &comp, layer, selected, project: &app.session.project };
+    layer_context_menu(ui, row_resp, &target, &mut app.auto, &mut *actions);
 }
 
 /// The eight layer switches.
@@ -4586,7 +4587,8 @@ fn layer_bar_hits(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &
             set_anchor(&ctx, cid, layer.id);
         }
     }
-    layer_context_menu(ui, &body, &comp, layer, selected, &app.session.project, &mut app.auto, &mut *actions);
+    let target = LayerMenuTarget { comp: &comp, layer, selected, project: &app.session.project };
+    layer_context_menu(ui, &body, &target, &mut app.auto, &mut *actions);
     BarResps { body, lin, lout }
 }
 
@@ -7047,20 +7049,24 @@ pub(crate) fn new_layer_menu(
     auto.add_response(&format!("{prefix}.new"), &menu.response, "New");
 }
 
+struct LayerMenuTarget<'a> {
+    comp: &'a Comp,
+    layer: &'a Layer,
+    selected: &'a [LayerId],
+    project: &'a Project,
+}
+
 /// A layer row's or bar's context menu. As in After Effects, right-clicking a layer that is part
 /// of the selection keeps the selection and the menu acts on all of it; right-clicking an
 /// unselected layer selects only that layer.
-#[allow(clippy::too_many_arguments)] // the menu needs the ui, response, comp, layer, selection, project, registry and action queue
 fn layer_context_menu(
     ui: &mut egui::Ui,
     resp: &egui::Response,
-    comp: &Comp,
-    layer: &Layer,
-    selected: &[LayerId],
-    project: &Project,
+    target: &LayerMenuTarget<'_>,
     auto: &mut crate::automation::Registry,
     actions: &mut Vec<(String, serde_json::Value)>,
 ) {
+    let LayerMenuTarget { comp, layer, selected, project } = *target;
     let in_selection = selected.contains(&layer.id);
     if resp.secondary_clicked() && !in_selection && !layer.switches.locked {
         actions.push(("layer.select".into(), json!({"layers": [layer.id.0]})));

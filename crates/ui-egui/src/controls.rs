@@ -555,17 +555,14 @@ impl Widget for Action {
     }
 }
 
-/// Holds the plate of a plate row that is on (`Action::plate`: a list's current row, such as the font menu's font)
-/// at its resting fill under the pointer and while pressed, as egui's selectable value kept `selection.bg_fill` in
-/// every state (A, upstream 4d57c38aa7). Craft's solid on look takes the accent's hover and pressed fills there, which
-/// darken the plate under the row's own text ink (R46, batch 45: Light #004885, label contrast 1.72 vs A's 4.54), and
-/// `ToggleButton` has no look that keeps its on plate (craft-libs a754ce6). The plate keeps the face's own geometry and
-/// corners: only the fill of the rects the toggle painted over its row (`face` onwards) returns to the resting fill of
-/// the same solid accent look (`StyleCx::variant_look`), so a resting row paints exactly as before. The face's outline
-/// is drawn in the on plate's state fill too (`on_surface`), so it framed the held plate in the hover fill under the
-/// pointer (R46b, batch 46: Light #004885, Dark #0066ba), where egui's row looks as at rest: a stroke in the look's
-/// hover fill returns to the resting fill as well. While pressed the outline keeps the pressed fill, as egui's row
-/// showed its active stroke then, and any other stroke, such as a focus ring, is kept.
+/// Holds the plate of a selected plate row (`Action::plate`: a list's current row, such as the font menu's font)
+/// at its resting fill under the pointer and while pressed, keeping label contrast readable in every state.
+/// Craft's solid on look takes the accent's hover and pressed fills there, which darken the plate under the row's own
+/// text ink. The plate keeps the face's own geometry and corners: only the fill of the rects the toggle painted over
+/// its row (`face` onwards) returns to the resting fill of the same solid accent look (`StyleCx::variant_look`), so a
+/// resting row paints unchanged. The face's outline is drawn in the on plate's state fill too, so a stroke in the
+/// hover fill returns to the resting fill under the pointer; while pressed the outline keeps the pressed fill, and
+/// any other stroke (such as a focus ring) is kept.
 fn hold_plate(ui: &Ui, face: egui::layers::ShapeIdx, rect: egui::Rect) {
     use craft_theme::variant::Tone;
     let (rest, hover) = craft_ui::style::StyleCx::with_root(ui.ctx(), |cx| {
@@ -600,11 +597,8 @@ thread_local! {
     static PICKER_LISTS: std::cell::RefCell<Vec<Vec<egui::Id>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// The keyboard on a focused entry of a Picker's list, as on egui's selectable values there and on the menu rows the
-/// list had (`Action::menu_row`): the arrows move the focus one entry, Enter and Space pick it. The toggle face takes
-/// Space itself (Craft activates a focused toggle on a plain Space press, once, in the pass the key goes down, as egui
-/// did), but neither the arrows nor Enter (batch 45 keyboard probe, nm-logs/b45-keys.log: on the plate face the focus
-/// stayed put and Enter did nothing), so this adds those two.
+/// Keyboard handling on a focused entry of a Picker's list: arrows move focus one entry, and Enter and Space pick it.
+/// The toggle face handles Space itself (activating once on key-down), so this adds arrow traversal and Enter.
 fn picker_entry_keys(ui: &mut Ui, mut response: Response) -> Response {
     if response.enabled() {
         PickerList::entry(response.id);
@@ -699,8 +693,7 @@ impl Picker {
             return egui::InnerResponse { inner: None, response: ui.allocate_response(size, egui::Sense::hover()) };
         }
         let (_, rect) = ui.allocate_space(size);
-        // The dropdown face keeps its own side padding (not `tight`), which sets the value text and the arrow where egui's
-        // ComboBox set them (finding 9: tight put the text 6 px left and the arrow 5 px right of A's).
+        // The dropdown face keeps its own side padding (not `tight`) so the value text and arrow align inside the face.
         let button = Button::new(value.clone())
             .id(id)
             .frame(craft_ui::buttons::ButtonFrame::Dropdown)
@@ -724,7 +717,7 @@ impl Picker {
                     .max_height(height)
                     .show(ui, |ui| {
                         ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
-                        // Its choice rows show the current entry on the plate, as egui's ComboBox list did (R44).
+                        // Choice rows show the current entry on the plate.
                         let list = PickerList::enter();
                         let inner = contents(ui);
                         (inner, list.entries())
@@ -738,12 +731,11 @@ impl Picker {
         };
         if inner.is_some() {
             ui.ctx().accesskit_node_builder(list, |node| node.set_role(egui::accesskit::Role::ListBox));
-            // The arrows on the picker move the focus into its open list, as egui's arrow focus did from the ComboBox's
-            // button (A, R52a, R53a): ArrowDown to its first entry and ArrowUp to its last, whether the list opened below
-            // the picker or above it (batch 56 probe, scratch-b56/r55a/A.out), so the keyboard can open the list and then
-            // walk it. The Craft focus service drops egui's arrow direction while a framework control holds the focus
-            // (craft-libs a754ce6 `runtime::focus::begin`), so the picker moves the focus itself; its entries walk on
-            // (`picker_entry_keys`). A list without such entries keeps the downward move.
+            // Arrows on the picker move focus into its open list: ArrowDown to the first entry and ArrowUp to the last,
+            // whether the list opened below or above the picker, so the keyboard can open the list and walk it. Craft's
+            // focus service drops egui's arrow direction while a framework control holds focus, so the picker moves
+            // focus itself and its entries continue via `picker_entry_keys`. A list without choice entries keeps the
+            // downward move.
             let pressed = |want: egui::Key| {
                 craft_ui::runtime::keys::pass_events(ui.ctx())
                     .iter()
@@ -903,11 +895,17 @@ pub fn release_input(ctx: &egui::Context, id: egui::Id) {
 fn first_pass(ui: &Ui, id: egui::Id) -> bool {
     ui.is_visible() && !craft_ui::runtime::measure::active(ui.ctx()) && {
         let key = id.with("last-drawn");
-        let pass = ui.ctx().cumulative_pass_nr();
+        let frame = ui.ctx().cumulative_frame_nr();
         ui.data_mut(|d| {
-            let previous = d.get_temp::<u64>(key);
-            d.insert_temp(key, pass);
-            previous.is_none_or(|p| p.saturating_add(1) < pass)
+            let previous = d.get_temp::<(u64, bool)>(key);
+            if let Some((last, was_first)) = previous
+                && last == frame
+            {
+                return was_first;
+            }
+            let first = previous.is_none_or(|(last, _)| last.saturating_add(1) < frame);
+            d.insert_temp(key, (frame, first));
+            first
         })
     }
 }

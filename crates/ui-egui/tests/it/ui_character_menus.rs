@@ -1,8 +1,6 @@
-//! The Character panel's OpenType and font menus show what egui's selectable rows showed (A: upstream 4d57c38aa7).
-//! An OpenType feature or stylistic set the font lacks reads in the faint ink, and the feature rows' labels start
-//! where egui's selectable labels put them: in from the row by the button padding, the same in every row. The
-//! font menu marks its keyboard row (the current font when it opens) with a plate, and paints nothing over the
-//! font's name. Measured on the shapes the frame paints (egui_kittest).
+//! The Character panel's OpenType and font menus: an OpenType feature or stylistic set the font lacks reads in the
+//! faint ink, and the feature rows' labels align consistently inside their rows. The font menu marks its current font
+//! row with a plate without painting a check mark over the font's name. Measured on the shapes the frame paints.
 
 use effectcraft_engine::{Session, commands::text_edit::layer_doc, project::LayerId};
 use effectcraft_ui_egui::theme::ThemeKind;
@@ -182,6 +180,8 @@ fn the_font_menu_marks_its_row_with_a_plate_and_nothing_over_the_name() {
     let (mut h, layer) = text_layer();
     let at = rect(&h, "character.font").center();
     click(&mut h, at);
+    // Let the font list's initial scroll-to-selected settle into the automation snapshot on hosts with many system fonts.
+    h.run_steps(2);
     let current = layer_doc(&h.state().session, LayerId(layer)).unwrap().font;
     let rows: Vec<String> =
         h.state().auto.query("character.font.option.").iter().filter_map(|e| e.id.strip_prefix("character.font.option.").map(str::to_owned)).collect();
@@ -200,21 +200,26 @@ fn the_font_menu_marks_its_row_with_a_plate_and_nothing_over_the_name() {
         painted.iter().all(|(text, _, _)| text == &current || current.starts_with(text.as_str())),
         "only the name is painted at the row's start: {painted:?}"
     );
-    let marks = h
-        .output()
-        .shapes
-        .iter()
-        .filter(|s| matches!(&s.shape, egui::Shape::Path(_) | egui::Shape::LineSegment { .. }) && name.intersects(s.shape.visual_bounding_rect()))
-        .count();
+    // Check visible path/line marks painted over the name (after the popup/row fill, so Character
+    // panel icons underneath the opaque popup do not count, while nested `Shape::Vec` marks do).
+    fn visible_marks(shape: &egui::Shape, within: Rect, count: &mut usize) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| visible_marks(s, within, count)),
+            egui::Shape::Rect(r) if r.fill.a() > 0 && r.rect.expand(0.5).contains_rect(within) => *count = 0,
+            egui::Shape::Path(_) | egui::Shape::LineSegment { .. } if within.intersects(shape.visual_bounding_rect()) => *count += 1,
+            _ => {}
+        }
+    }
+    let mut marks = 0;
+    for s in &h.output().shapes {
+        visible_marks(&s.shape, name, &mut marks);
+    }
     assert_eq!(marks, 0, "no mark is painted over the {current} name");
 }
 
-/// R46 (batch 46): the current font's row keeps its plate under the pointer and while the pointer is pressed on it, in both
-/// themes, as egui's selectable button kept `selection.bg_fill` there (A). At 63026369 the Craft solid on look took the
-/// accent's hover fill (Light #004885 under the row's dark name, scratch-b46/review/fh-light-A-d5-open-hover-x2.png).
-/// Its edge does not change under the pointer either (R46b, batch 47): A's row paints the same edge at rest and under the
-/// pointer, where the held plate was framed in the hover fill by the on face's outline. While pressed, A's edge does change
-/// (egui's active stroke, white in Dark: nm-logs/b47-fix1b.log), so the row's edge shows the press there.
+/// The current font's row keeps its resting plate fill under the pointer and while pressed, in both themes, without
+/// switching to a darker hover fill that loses label contrast. Its border stays unchanged under the pointer and shows
+/// an active press border while pressed.
 #[test]
 fn the_font_menus_current_row_keeps_its_plate_under_the_pointer() {
     for (kind, name) in [(ThemeKind::Dark, "dark"), (ThemeKind::Light, "light")] {

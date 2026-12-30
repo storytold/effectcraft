@@ -1,8 +1,7 @@
-//! R53a (batch 57): the arrows on a picker whose list is open move the focus into the list, ArrowDown to its first entry and
-//! ArrowUp to its last, whether the list opened below the picker or above it, as egui's ComboBox list did on the original
-//! (batch 56 probe, regression scratch-b56/r55a/A.out, at 900, 560, 380 and 360 px). Composition Settings' lowest picker
-//! (Renderer, current entry Auto), focused by an AccessKit Focus request (the same path on both sides) and opened with Space;
-//! the entry the arrow reached then walks on and Enter picks.
+//! Arrow keys on a picker whose list is open move focus into the list: ArrowDown to the first entry and ArrowUp to
+//! the last, whether the list opened below or above the picker. Composition Settings' lowest picker (Renderer,
+//! current entry Auto) is focused via AccessKit and opened with Space; the entry reached by arrows then walks on
+//! and Enter picks it.
 
 use effectcraft_engine::Session;
 use effectcraft_ui_egui::EffectcraftApp;

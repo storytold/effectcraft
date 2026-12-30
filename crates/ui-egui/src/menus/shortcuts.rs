@@ -323,7 +323,7 @@ fn escape_dialog(app: &mut EffectcraftApp, ctx: &egui::Context) {
     if crate::panels::shortcut_editor::recording(app)
         || crate::panels::shortcut_editor::confirming(app)
         || egui::Popup::is_any_open(ctx)
-        || craft_ui::contract::overlay::any_open(ctx, craft_ui::contract::overlay::OpenFilter::Keys)
+        || crate::framework::popup_or_modal_open(ctx)
         || crate::color_picker::open_recently(ctx)
     {
         return;

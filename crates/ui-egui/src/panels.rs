@@ -412,7 +412,7 @@ pub(crate) fn panel_menu_area(app: &mut EffectcraftApp, ui: &mut egui::Ui) {
                         let comp = viewers::id_of(panel).and_then(|id| viewers::comp_of(app, id));
                         let mut picked = None;
                         if let Some(comp) = comp {
-                            picked = viewer::comp_entries(ui, &mut app.auto, &app.session, &scope, comp);
+                            picked = viewer::comp_panel_entries(ui, &mut app.auto, &app.session, &scope, comp);
                             ui.rule();
                         }
                         let params = serde_json::json!({});
@@ -445,7 +445,8 @@ pub(crate) fn panel_menu_area(app: &mut EffectcraftApp, ui: &mut egui::Ui) {
             });
         });
     });
-    if close || crate::widgets::pressed_outside(ui.ctx(), &area.response) {
+    let escaped = ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) || crate::framework::field_escape(ui.ctx());
+    if close || escaped || crate::widgets::pressed_outside(ui.ctx(), &area.response) {
         ui.ctx().data_mut(|d| d.remove::<OpenPanelMenu>(id));
     }
 }

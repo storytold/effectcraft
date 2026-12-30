@@ -132,7 +132,7 @@ pub fn dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     // Cmd+Backspace (Ctrl elsewhere) is Delete, in a text field too.
     let delete_key = super::dialogs::ui_command_key(ctx, egui::Key::Backspace);
     // Cmd+Enter (Ctrl elsewhere) is OK, also in Comment, where Enter types a new line.
-    let ok_key = super::dialogs::ui_command_key(ctx, egui::Key::Enter) || super::dialogs::ui_enter(ctx);
+    let ok_key = super::dialogs::ui_command_key(ctx, egui::Key::Enter);
     let title = d.title.clone();
     super::dialogs::modal(ctx, &title, vec2(520.0, 560.0), t, |ui| {
         egui::Grid::new("marker-grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
@@ -235,8 +235,8 @@ pub fn dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     });
     app.dialog_state.marker = d.clone();
     delete |= delete_key && !ok && !cancel;
-    // Enter is OK, unless a text field has it.
-    if ok || (!cancel && !delete && ok_key) {
+    // Enter is OK, unless a text field has it. Checked after `modal` so focused fields consume or commit first.
+    if ok || (!cancel && !delete && (ok_key || super::dialogs::ui_enter(ctx))) {
         if let Err(e) = app.session.execute("markers.set", draft_params(&d)) {
             app.ui.status = e.to_string();
         }
@@ -668,11 +668,13 @@ mod tests {
         crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
         // The dialog opens with Comment focused (#922), a multi-line field where Enter types a
         // new line; with the focus elsewhere, Enter is OK.
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            app.auto.begin_frame();
-            crate::panels::dialogs::show(&mut app, ui.ctx());
-        });
-        out.textures_delta.clear();
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.auto.begin_frame();
+                crate::panels::dialogs::show(&mut app, ui.ctx());
+            });
+            out.textures_delta.clear();
+        }
         ctx.memory_mut(|m| m.stop_text_input());
         app.dialog_state.marker.chapter = "Entered".into();
         crate::panels::dialogs::press_key(&mut app, &ctx, egui::Key::Enter, egui::Modifiers::NONE);
@@ -704,5 +706,79 @@ mod tests {
         crate::panels::dialogs::press_key(&mut app, &ctx, egui::Key::Backspace, egui::Modifiers::COMMAND);
         assert!(app.dialog.is_none());
         assert_eq!(app.session.execute("markers.list", json!({})).unwrap().as_array().map(Vec::len), Some(0), "deleted");
+    }
+
+    #[test]
+    fn marker_dialog_enter_keeps_comment_multiline_and_commits_typed_duration() {
+        let mut s = effectcraft_engine::Session::default();
+        s.execute("comp.new", json!({"name": "M", "width": 100, "height": 100, "frameRate": 30, "duration": 4})).unwrap();
+        s.execute("markers.set", json!({"new": true, "time": 1.0, "comment": "line1"})).unwrap();
+        let mut app = EffectcraftApp::new(s);
+        open_dialog(&mut app, MarkerRef { layer: None, index: 0 }).unwrap();
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.auto.begin_frame();
+                crate::panels::dialogs::show(&mut app, ui.ctx());
+            });
+            out.textures_delta.clear();
+        }
+        // Comment is focused on open: plain Enter inserts a newline instead of submitting.
+        crate::panels::dialogs::press_key(&mut app, &ctx, egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(app.dialog, Some(Dialog::Marker), "plain Enter in Comment must not submit the marker dialog");
+        assert!(app.dialog_state.marker.comment.contains('\n'), "plain Enter inserts a newline into Comment");
+
+        // Typing into Duration and pressing Enter must commit the typed value, not drop it.
+        let dur = app.auto.find("dialog.marker.duration").expect("duration field").clone();
+        let pos = egui::pos2(dur.rect[0] + dur.rect[2] / 2.0, dur.rect[1] + dur.rect[3] / 2.0);
+        for events in [
+            vec![egui::Event::PointerMoved(pos)],
+            vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }],
+            vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+            vec![],
+            vec![egui::Event::Text("2.5".into())],
+            vec![],
+        ] {
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                app.auto.begin_frame();
+                crate::panels::dialogs::show(&mut app, ui.ctx());
+            });
+            out.textures_delta.clear();
+        }
+        crate::panels::dialogs::press_key(&mut app, &ctx, egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(app.dialog, None, "Enter in Duration submits the marker dialog");
+        let dur_saved = app.session.execute("markers.list", json!({})).unwrap()[0]["duration"].as_f64().unwrap();
+        assert!((dur_saved - 2.5).abs() < 1e-6, "Enter in Duration must commit the typed value 2.5, got {dur_saved}");
+
+        // Typing into a single-line text field (Chapter) and pressing Enter submits the dialog.
+        open_dialog(&mut app, MarkerRef { layer: None, index: 0 }).unwrap();
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.auto.begin_frame();
+                crate::panels::dialogs::show(&mut app, ui.ctx());
+            });
+            out.textures_delta.clear();
+        }
+        let ch = app.auto.find("dialog.marker.chapter").expect("chapter field").clone();
+        let pos = egui::pos2(ch.rect[0] + ch.rect[2] / 2.0, ch.rect[1] + ch.rect[3] / 2.0);
+        for events in [
+            vec![egui::Event::PointerMoved(pos)],
+            vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }],
+            vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+            vec![],
+            vec![egui::Event::Text("Intro".into())],
+            vec![],
+        ] {
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                app.auto.begin_frame();
+                crate::panels::dialogs::show(&mut app, ui.ctx());
+            });
+            out.textures_delta.clear();
+        }
+        crate::panels::dialogs::press_key(&mut app, &ctx, egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(app.dialog, None, "Enter in Chapter submits the marker dialog");
+        assert_eq!(app.session.execute("markers.list", json!({})).unwrap()[0]["chapter"], "Intro");
     }
 }

@@ -1,8 +1,5 @@
-//! R44 parity tests (batch 41 draft, batch 45 v2). A Picker's open list shows its entries' labels in one column and marks
-//! the current entry with a fill, as egui's ComboBox + selectable_value did (A: upstream 4d57c38aa7, measured in
-//! scratch-b41/picker-rows.txt). New Light's Light Type list, current entry Spot. v2 adds the second test: the list's
-//! entries lie in its popup's frame, and a click on one picks it and closes the list (batch 45 probe v3 found a draft whose
-//! popup was sized from an empty body, 14 pt high, with its rows outside it and unclickable).
+//! A Picker's open list shows its entries' labels in one column, marks the current entry with a selection plate,
+//! keeps its entries inside its popup frame, and supports pointer and keyboard selection and Escape dismissal.
 
 use effectcraft_engine::Session;
 use effectcraft_ui_egui::EffectcraftApp;
@@ -106,7 +103,7 @@ fn a_picker_list_fills_its_current_entry_and_keeps_its_labels_in_one_column() {
     let at = rect(&h, "dialog.light.type").center();
     click(&mut h, at);
     h.run_steps(2);
-    // Light Type's entries (LightKind::ALL); the dialog opens on Spot (entry 1) on both sides (scratch-b41/pk-*-dark).
+    // Light Type's entries (LightKind::ALL); the dialog opens on Spot (entry 1).
     let entries: Vec<Rect> = (0..5).map(|i| rect(&h, &format!("dialog.light.typeItem.{i}"))).collect();
     let mut starts = Vec::new();
     for (i, entry) in entries.iter().enumerate() {
@@ -170,9 +167,7 @@ fn a_picker_list_lies_in_its_popup_and_a_click_on_an_entry_picks_it() {
     assert!(h.state().auto.find("dialog.light.typeItem.2").is_none(), "the list closed after the pick");
 }
 
-/// v3 (batch 45): the list is as wide as its picker and keeps egui's row pitch. A: the Light Type picker is 100 pt wide, its
-/// entries 88 pt wide at a 26 pt pitch (scratch-b44/r44/pk-A-dark replies). A Craft inline menu's least width (size.popup_min,
-/// ui-widgets menu/popup.rs:342-348) would make it about twice as wide.
+/// The list is no wider than its picker and keeps a consistent row pitch.
 #[test]
 fn a_picker_list_is_as_wide_as_its_picker_and_keeps_its_row_pitch() {
     let mut s = Session::default();
@@ -202,8 +197,7 @@ fn focused(h: &Harness<'_, EffectcraftApp>) -> Option<String> {
     h.root().children_recursive().find(|n| n.is_focused()).map(|n| n.accesskit_node().label().unwrap_or_default())
 }
 
-/// v4 (batch 45): the keyboard in an open list, as on A (nm-logs/b45-keys.log, A stage): with Parallel focused, each arrow moves the
-/// focus one entry, and Enter picks the focused entry.
+/// Keyboard traversal in an open list: with Parallel focused, each arrow moves focus one entry and Enter picks it.
 #[test]
 fn a_picker_list_moves_its_focus_one_entry_per_arrow_and_enter_picks() {
     let mut s = Session::default();
@@ -233,11 +227,8 @@ fn a_picker_list_moves_its_focus_one_entry_per_arrow_and_enter_picks() {
     assert_eq!(shown, ["Point"], "Enter picked the focused entry");
 }
 
-/// v5 (batch 46, R46): the current entry keeps its resting fill under the pointer and while the pointer is pressed on it, in
-/// both themes, as egui's selectable value kept `selection.bg_fill` in every state (A). Batch 45's draft4/draft5 plate took
-/// Craft's solid accent hover fill there (Light #004885: label contrast 1.72 vs A's 4.54). v6 (batch 47, R46b): its edge does
-/// not change under the pointer either, as A's entry paints the same edge at rest and under the pointer. v7: while pressed, A's
-/// edge does change (egui's active stroke, white in Dark: nm-logs/b47-fix1b.log), so the entry's edge shows the press there.
+/// The current entry keeps its resting fill under the pointer and while pressed, in both themes. Its border stays
+/// unchanged under the pointer and updates to the active press border while pressed.
 #[test]
 fn a_picker_lists_current_entry_keeps_its_fill_under_the_pointer() {
     for (kind, name) in [(ThemeKind::Dark, "dark"), (ThemeKind::Light, "light")] {
@@ -281,9 +272,8 @@ fn a_picker_lists_current_entry_keeps_its_fill_under_the_pointer() {
     }
 }
 
-/// v8 (batch 51 draft, batch 52 gate): Space on a focused entry picks it as Enter does and leaves the list open (A: the probe's "space"
-/// step, nm-logs/b51-picker-probe.log, entries 5, shown Point, focus on Point); the first Escape then closes only the list and keeps the
-/// pick, the second closes the dialog (A: "escape-after" and "esc-focused" escape-1/2).
+/// Space on a focused entry picks it and leaves the list open; the first Escape closes only the list while keeping
+/// the pick, and the second Escape closes the dialog.
 #[test]
 fn a_picker_lists_space_picks_and_escape_closes_the_list_before_the_dialog() {
     let mut s = Session::default();
@@ -323,10 +313,8 @@ fn focused_role(h: &Harness<'_, EffectcraftApp>) -> Option<egui::accesskit::Role
     h.root().children_recursive().find(|n| n.is_focused()).map(|n| n.accesskit_node().role())
 }
 
-/// v9 (batch 52, R52a): the keyboard opens the list from the picker and walks it, as on A (nm-logs/b51-picker-probe2.log, table
-/// scratch-b51/picker-probe2-table.txt: on A the first ArrowDown moves the focus from the picker to the first entry, Parallel; on b97fd074
-/// it stayed on the picker). Tab reaches the picker, found by its role (A's ComboBox node has no name); Space opens the list and keeps the
-/// focus on the picker; ArrowDown moves it into the list and on one entry per arrow (as T4); Enter picks the focused entry.
+/// Keyboard flow from the picker itself: Tab reaches the picker, Space opens the list with focus on the picker,
+/// ArrowDown moves into the list and walks entry by entry, and Enter picks the focused entry.
 #[test]
 fn a_picker_opened_from_the_keyboard_takes_the_arrows_into_its_list() {
     let mut s = Session::default();
@@ -383,11 +371,8 @@ fn painted(h: &Harness<'_, EffectcraftApp>, within: Rect) -> Vec<(String, Rect)>
     out
 }
 
-/// v10 (batch 53, finding 9): a closed picker sets its value text as egui's ComboBox did, `button_padding.x` in from its left edge,
-/// and a picker sized from its value paints the whole value. A (4d57c38a): the text sits at the picker's left edge + button_padding.x
-/// (captures scratch-b51/measure-b51.txt: text column A 10, the tight face 4, the untight face 9, in both themes). The Falloff picker
-/// has no width and does not truncate, so its width comes from its value: on Inverse Square Clamped a face padded wider than egui's
-/// would cut the text. The two pickers share the dialog's value column, so their texts start in one column.
+/// A closed picker aligns its value text near `button_padding.x` from its left edge, and a picker sized from its
+/// value paints the full label without clipping (e.g. Inverse Square Clamped in the Falloff picker).
 #[test]
 fn a_closed_pickers_value_starts_a_button_padding_in_and_a_long_value_shows_whole() {
     let mut s = Session::default();
@@ -406,9 +391,7 @@ fn a_closed_pickers_value_starts_a_button_padding_in_and_a_long_value_shows_whol
         painted(&h, combo.expand(1.0)).try_into().unwrap_or_else(|v: Vec<_>| panic!("the picker paints one text, got {v:?}"));
     assert_eq!(text, "Spot", "the Light Type picker shows Spot");
     let inset = value.min.x - combo.min.x;
-    eprintln!("light type picker {combo:?}: value text {value:?}, inset {inset}, button_padding.x {pad}");
-    // The 1 pt allowance is the residual the untight face measured against A (scratch-b51/measure-b51.txt, 9 vs 10 px).
-    assert!((inset - pad).abs() <= 1.0, "the value text starts {inset} pt into the picker; egui's ComboBox set it {pad} pt in");
+    assert!((inset - pad).abs() <= 1.0, "the value text starts {inset} pt into the picker; expected within 1 pt of {pad} pt");
     // The Falloff picker sits under Light Type in the value column (Spot falls off), showing None.
     let column = Rect::from_min_max(pos2(combo.min.x - 2.0, combo.max.y), pos2(combo.min.x + 420.0, combo.max.y + 260.0));
     let none = painted(&h, column).into_iter().find(|(t, _)| t == "None").map(|(_, r)| r).expect("the Falloff picker shows None");
