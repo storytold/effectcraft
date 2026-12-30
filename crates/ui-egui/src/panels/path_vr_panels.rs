@@ -82,14 +82,18 @@ pub fn vr_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32
     }
     let mut acts = vec![];
     ui.caption(RichText::new(tr("VR Environments")).strong());
-    for e in &envs {
-        let out = e["output"].as_u64().unwrap_or(0);
-        let r = ui.choice(out == sel, e["name"].as_str().unwrap_or(""));
-        app.auto.add(&format!("vrEditor.env.{out}"), r.rect, e["name"].as_str().unwrap_or(""));
-        if r.clicked() {
-            sel = out;
+    ui.scope(|ui| {
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+        for e in &envs {
+            let out = e["output"].as_u64().unwrap_or(0);
+            let name = e["name"].as_str().unwrap_or("");
+            let r = ui.choice(out == sel, name);
+            app.auto.add(&format!("vrEditor.env.{out}"), r.rect, name);
+            if r.clicked() {
+                sel = out;
+            }
         }
-    }
+    });
     ui.data_mut(|d| d.insert_temp(sel_id, sel));
     let Some(env) = envs.iter().find(|e| e["output"] == sel) else { return ui.min_rect().max.y };
     ui.rule();

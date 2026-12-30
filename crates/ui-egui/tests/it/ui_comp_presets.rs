@@ -396,3 +396,84 @@ fn escape_cancels_composition_settings_after_menus_closed_with_escape() {
     let comp = h.state().session.active_comp().expect("the comp");
     assert_eq!((comp.width, comp.height), (2560, 1440), "Cancel changes nothing");
 }
+
+/// Dragging inside a focused Number field selects text instead of scrubbing, and Escape during a
+/// vertical or diagonal scrub restores the starting value without closing the dialog.
+#[test]
+fn focused_number_drag_does_not_scrub_and_escape_restores_two_axis_scrub() {
+    let mut h = harness();
+    open_settings(&mut h);
+    let before = h.state().dialog_state().comp.width;
+    let w_rect = rect_of(&h, "dialog.comp.width");
+    click(&mut h, "dialog.comp.width");
+    assert!(h.ctx.egui_wants_keyboard_input(), "clicking focuses the number field");
+    let start = pos2(w_rect.left() + 4.0, w_rect.center().y);
+    let end = pos2(w_rect.right() - 4.0, w_rect.center().y);
+    h.event(Event::PointerMoved(start));
+    h.step();
+    h.event(Event::PointerButton { pos: start, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.step();
+    h.event(Event::PointerMoved(end));
+    h.step();
+    h.event(Event::PointerButton { pos: end, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.run_steps(2);
+    assert_eq!(h.state().dialog_state().comp.width, before, "dragging across a focused number selects text instead of scrubbing");
+
+    // Unfocus via another control, then scrub vertically and press Escape mid-drag.
+    click(&mut h, "dialog.comp.tab.basic");
+    let from = center(&h, "dialog.comp.width");
+    h.event(Event::PointerMoved(from));
+    h.step();
+    h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.step();
+    h.event(Event::PointerMoved(from + egui::vec2(10.0, -20.0)));
+    h.step();
+    assert!(h.state().dialog_state().comp.width > before, "diagonal scrub raises the draft value");
+    key(&mut h, Key::Escape);
+    assert_eq!(h.state().dialog, Some(Dialog::CompSettings), "Escape cancels the scrub before the dialog");
+    assert_eq!(h.state().dialog_state().comp.width, before, "Escape restores the pre-scrub value");
+    h.event(Event::PointerButton { pos: from + egui::vec2(10.0, -20.0), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.run_steps(2);
+    assert_eq!(h.state().dialog_state().comp.width, before, "releasing a cancelled scrub keeps the restored value");
+}
+
+/// Scrubbing a live Number field diagonally merges every frame into one undo step, and a second
+/// scrub creates its own undo step.
+#[test]
+fn live_layer_style_number_scrubs_diagonally_in_one_undo_step() {
+    let mut h = harness();
+    h.state_mut().session.execute("layer.newSolid", json!({"name": "S", "color": "#406080"})).unwrap();
+    h.state_mut().session.execute("layer.style.dropShadow", json!({})).unwrap();
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "layer.style.options", json!({})).unwrap();
+    h.run_steps(3);
+    let angle = |h: &Harness<'_, EffectcraftApp>| {
+        h.state().session.active_comp().unwrap().layers[0].props.prop("layerStyles/blendingOptions/globalLightAngle").unwrap().value.as_f64()
+    };
+    let start_val = angle(&h);
+    let start_undo = h.state().session.history.undo.len();
+    let mut after_first = start_val;
+    for (step_idx, delta) in [(1, egui::vec2(5.0, -5.0)), (2, egui::vec2(0.0, -10.0))] {
+        let before = angle(&h);
+        let from = center(&h, "dialog.layerStyle.value.blendingOptions/globalLightAngle");
+        h.event(Event::PointerMoved(from));
+        h.step();
+        h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.step();
+        for n in 1..=4 {
+            h.event(Event::PointerMoved(from + delta * n as f32));
+            h.step();
+        }
+        h.event(Event::PointerButton { pos: from + delta * 4.0, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.run_steps(3);
+        let now = angle(&h);
+        assert!(now > before, "scrub {step_idx} raised Global Light Angle");
+        assert_eq!(h.state().session.history.undo.len(), start_undo + step_idx, "scrub {step_idx} is one undo step");
+        if step_idx == 1 {
+            after_first = now;
+        }
+    }
+    assert!(angle(&h) > after_first && after_first > start_val);
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(angle(&h), after_first, "one undo reverses the entire vertical scrub");
+}

@@ -172,23 +172,36 @@ impl<'a, T: Scalar> Number<'a, T> {
             super::release_input(ui.ctx(), id);
         }
         let mut response = edit.response;
-        if response.dragged() {
+        let is_focused = craft_ui::runtime::focus::is_focused(ui.ctx(), id);
+        let key = id.with("scrub-distance");
+        if response.dragged() && !is_focused {
             // NumberField tracks one axis. Here dragging up adds to dragging right. Accumulate
             // the unsnapped travel so a slow drag can move a whole number over several frames.
             let delta = response.drag_delta();
             let fine = craft_ui::runtime::pointer::mods(ui.ctx()) == craft_keymap::Mods::SHIFT;
             let speed = if fine { self.step / 10.0 } else { self.step };
-            let key = id.with("scrub-distance");
-            let exact = ui.data_mut(|data| {
-                let start = if response.drag_started() { None } else { data.get_temp::<f64>(key) };
-                let exact = start.unwrap_or(current.number()) + f64::from(delta.x - delta.y) * speed;
-                data.insert_temp(key, exact);
-                exact
-            });
+            let frame = ui.ctx().cumulative_frame_nr();
             let aim = speed / f64::from(ui.ctx().pixels_per_point());
-            let snapped = egui::emath::smart_aim::best_in_range_f64(exact - aim, exact + aim);
-            let value = egui::emath::round_to_decimals(snapped, digits);
-            shown = Some(self.range.map_or(value, |r| value.clamp(*r.start(), *r.end())));
+            let travel = f64::from(delta.x - delta.y) * speed;
+            let state = ui.data_mut(|data| {
+                let fresh = Scrub { start: current.number(), exact: current.number(), prev_exact: current.number(), frame: u64::MAX, value: current.number() };
+                let mut state = if response.drag_started() { fresh } else { data.get_temp::<Scrub>(key).unwrap_or(fresh) };
+                if travel != 0.0 {
+                    let base = if state.frame == frame { state.prev_exact } else { state.exact };
+                    state.prev_exact = base;
+                    state.exact = base + travel;
+                    state.frame = frame;
+                    let snapped = egui::emath::smart_aim::best_in_range_f64(state.exact - aim, state.exact + aim);
+                    let value = egui::emath::round_to_decimals(snapped, digits);
+                    state.value = self.range.as_ref().map_or(value, |r| value.clamp(*r.start(), *r.end()));
+                }
+                data.insert_temp(key, state);
+                state
+            });
+            shown = Some(state.value);
+        } else if let Some(state) = ui.data_mut(|data| data.remove_temp::<Scrub>(key)) {
+            let released = craft_ui::runtime::pointer::press_state(ui.ctx()).release == Some(craft_behavior::PointerButton::Primary);
+            shown = Some(if released { state.value } else { state.start });
         }
         if let Some(n) = shown
             && n.is_finite()
@@ -203,6 +216,15 @@ impl<'a, T: Scalar> Number<'a, T> {
         crate::pointer_wrap::track_number(&response, edit.submitted || edit.text_lost_focus || edit.escaped);
         (response, edit.submitted, edit.escaped)
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Scrub {
+    start: f64,
+    exact: f64,
+    prev_exact: f64,
+    frame: u64,
+    value: f64,
 }
 
 impl<T: Scalar> egui::Widget for Number<'_, T> {
