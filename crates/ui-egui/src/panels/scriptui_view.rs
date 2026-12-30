@@ -15,6 +15,7 @@ use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, UiBuilder, pos2, ve
 use serde_json::{Value, json};
 
 use crate::EffectcraftApp;
+use crate::a11y;
 use crate::dock::{PanelKind, WorkspaceExt as _};
 use crate::theme::Tokens;
 
@@ -30,6 +31,58 @@ enum Act {
     Resize(u32, [f32; 2]),
 }
 
+/// Where keyboard focus is inside a ScriptUI window this frame, for [`enter_default`].
+#[derive(Clone, Copy, PartialEq)]
+enum Focus {
+    /// A field or slider: Enter commits it and presses the default button.
+    Edit,
+    /// A multiline field: Enter belongs to it.
+    Keeps,
+}
+
+fn focus_key(win: u32) -> egui::Id {
+    egui::Id::unique(("sui-focus", win))
+}
+
+/// Forgets last frame's focus record, so a stale one never outlives a frame in which the window
+/// was blocked (and so not asked).
+fn clear_focus(ui: &egui::Ui, win: u32) {
+    ui.data_mut(|d| d.remove::<Focus>(focus_key(win)));
+}
+
+fn note_focus(ui: &egui::Ui, win: u32, f: Focus) {
+    ui.data_mut(|d| d.insert_temp(focus_key(win), f));
+}
+
+/// The button Enter presses in `w`: its default button, if it is enabled and shown.
+fn default_button(w: &Widget) -> Option<&Widget> {
+    if w.is_default && matches!(w.kind, WidgetKind::Button | WidgetKind::IconButton) {
+        return w.enabled.then_some(w);
+    }
+    if w.kind == WidgetKind::TabbedPanel {
+        return w.children.get(w.active_tab).filter(|t| t.visible).and_then(default_button);
+    }
+    w.children.iter().filter(|c| c.visible).find_map(default_button)
+}
+
+/// Enter with focus in the window `win` (call after drawing it): runs the window's default
+/// button (`defaultElement`, or a dialog's OK) as a click, after the edit being committed (the
+/// field's own `Set`, queued while drawing). A multiline field keeps its Enter; so does a
+/// focused button, which Enter presses itself. A modal dialog takes Enter when nothing else has
+/// focus.
+fn enter_default(ui: &egui::Ui, win: u32, root: &Widget, modal: bool, acts: &mut Vec<Act>) {
+    let focus = ui.data(|d| d.get_temp::<Focus>(focus_key(win)));
+    ui.data_mut(|d| d.remove::<Focus>(focus_key(win)));
+    let pressed = ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.any());
+    let free = modal && ui.memory(|m| m.focused().is_none());
+    if !pressed || !(focus == Some(Focus::Edit) || free) {
+        return;
+    }
+    if let Some(b) = default_button(root) {
+        acts.push(Act::Click(win, b.id));
+    }
+}
+
 fn rect_of(origin: egui::Pos2, b: [f64; 4]) -> Rect {
     Rect::from_min_size(origin + vec2(b[0] as f32, b[1] as f32), vec2(b[2] as f32, b[3] as f32))
 }
@@ -43,13 +96,17 @@ fn register(app: &mut EffectcraftApp, win: u32, w: &Widget, rect: Rect) {
 }
 
 /// Draw `w`'s children (and, for containers, their children) at `origin` + bounds.
-fn draw_children(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, win: u32, w: &Widget, acts: &mut Vec<Act>) {
+///
+/// `group` is the label the container sits under (the statictext before it in its own parent, ""
+/// when none): it names a segmented row of toggle buttons for assistive technology.
+fn draw_children(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, win: u32, w: &Widget, group: &str, acts: &mut Vec<Act>) {
     let t = app.tokens;
     if w.kind == WidgetKind::TabbedPanel {
-        // Tab headers, then the active tab only.
+        // Tab headers (hidden tabs have none; the rest keep their index in `children`, which
+        // `active_tab` counts in), then the active tab only.
         let r = rect_of(origin, w.bounds);
         let mut x = r.min.x;
-        for (i, tab) in w.children.iter().enumerate() {
+        for (i, tab) in w.children.iter().enumerate().filter(|(_, t)| t.visible) {
             let tw = (tab.text.chars().count() as f32 * 7.0 + 20.0).max(48.0);
             let hr = Rect::from_min_size(pos2(x, r.min.y), vec2(tw, 22.0));
             let active = i == w.active_tab;
@@ -73,14 +130,77 @@ fn draw_children(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2
             x += tw + 2.0;
         }
         ui.painter().rect_stroke(Rect::from_min_max(pos2(r.min.x, r.min.y + 22.0), r.max), 3.0, Stroke::new(1.0, t.field_border), StrokeKind::Inside);
-        if let Some(tab) = w.children.get(w.active_tab) {
-            draw_children(app, ui, origin, win, tab, acts);
+        if let Some(tab) = w.children.get(w.active_tab).filter(|t| t.visible) {
+            draw_children(app, ui, origin, win, tab, group, acts);
         }
         return;
     }
-    for c in w.children.iter().filter(|c| c.visible) {
-        draw_widget(app, ui, origin, win, c, acts);
+    // Toggle buttons side by side in a row with no spacing join into one segmented control.
+    let visible: Vec<&Widget> = w.children.iter().filter(|c| c.visible).collect();
+    let row = match w.orientation.as_str() {
+        "" => w.kind == WidgetKind::Group,
+        o => o == "row",
+    };
+    let segmented = row && w.spacing == Some(0.0);
+    let toggle = |c: Option<&&Widget>| segmented && c.is_some_and(|c| c.toggle && c.fixed_bounds.is_none());
+    // A control is named from the statictext before it in its container (the visible label); the
+    // second control after one (a number next to its slider) is "<label> value".
+    let mut label = String::new();
+    let mut used = false;
+    for (i, c) in visible.iter().enumerate() {
+        let join = if toggle(Some(c)) { [i > 0 && toggle(visible.get(i.wrapping_sub(1))), toggle(visible.get(i + 1))] } else { [false; 2] };
+        if c.kind == WidgetKind::StaticText {
+            label = c.text.clone();
+            used = false;
+        }
+        let lead = if label.is_empty() { group } else { &label };
+        let name = match c.kind {
+            WidgetKind::Slider | WidgetKind::Scrollbar | WidgetKind::EditText => {
+                let base = if !lead.is_empty() {
+                    lead
+                } else if !c.help_tip.is_empty() {
+                    &c.help_tip
+                } else {
+                    &c.name
+                };
+                let named = if used && !lead.is_empty() { format!("{base} {}", tr("value")) } else { base.to_string() };
+                used = true;
+                named
+            }
+            _ => String::new(),
+        };
+        draw_widget(app, ui, origin, win, c, Names { name: &name, group: lead, join }, acts);
     }
+}
+
+/// A toggle button's role and pressed state for assistive technology, described by the label of
+/// the row it sits in.
+fn expose_toggle(r: &egui::Response, w: &Widget, group: &str) {
+    if !w.toggle {
+        return;
+    }
+    if group.is_empty() {
+        a11y::toggle_button(r, &w.text, w.checked);
+    } else {
+        a11y::choice_button(r, &w.text, group, w.checked);
+    }
+}
+
+/// Name a slider or field after its visible label (nothing when it has none).
+fn expose_name(r: &egui::Response, name: &str) {
+    if !name.is_empty() {
+        a11y::name(r, name);
+    }
+}
+
+/// How a control is announced: `name` (the visible label before it, for sliders and fields) and
+/// `group` (the label its container sits under, for a segmented switch).
+#[derive(Clone, Copy)]
+struct Names<'a> {
+    name: &'a str,
+    group: &'a str,
+    /// Whether a toggle button is joined to its left / right neighbour.
+    join: [bool; 2],
 }
 
 /// Draws ScriptUI widget `w` of window `win` at its bounds offset by `origin`, registering it for
@@ -88,7 +208,9 @@ fn draw_children(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2
 /// script (replacing the default look, or on top of it when it called `drawOSControl()`) while
 /// buttons, checkboxes and radios still take clicks. Edits and clicks are appended to `acts` for
 /// [`perform`]; while a field or slider is in use its live value lives in egui temp data.
-fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, win: u32, w: &Widget, acts: &mut Vec<Act>) {
+/// `join` says whether a toggle button is joined to its left / right neighbour (square corners
+/// there: a segmented control).
+fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, win: u32, w: &Widget, names: Names, acts: &mut Vec<Act>) {
     let t = app.tokens;
     let services = app.session.services.clone();
     let rect = rect_of(origin, w.bounds);
@@ -108,7 +230,7 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
     if custom && !os {
         if w.kind.is_container() {
             paint_draw(ui, rect, &w.draw, &t, &*services);
-            draw_children(app, ui, origin, win, w, acts);
+            draw_children(app, ui, origin, win, w, names.group, acts);
             return;
         }
         let clickable = matches!(w.kind, WidgetKind::Button | WidgetKind::IconButton | WidgetKind::Checkbox | WidgetKind::RadioButton);
@@ -123,7 +245,7 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
         paint_draw(ui, rect, &w.draw, &t, &*services);
     }
     match w.kind {
-        WidgetKind::Group | WidgetKind::Tab | WidgetKind::Window | WidgetKind::TabbedPanel => draw_children(app, ui, origin, win, w, acts),
+        WidgetKind::Group | WidgetKind::Tab | WidgetKind::Window | WidgetKind::TabbedPanel => draw_children(app, ui, origin, win, w, names.group, acts),
         WidgetKind::Panel => {
             let p = ui.painter();
             p.rect_stroke(rect.shrink(1.0), 4.0, Stroke::new(1.0, t.field_border), StrokeKind::Inside);
@@ -133,13 +255,20 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
                 p.rect_filled(Rect::from_min_size(at - vec2(3.0, 0.0), g.size() + vec2(6.0, 0.0)), 0.0, t.panel_bg);
                 p.galley(at, g, t.text_dim);
             }
-            draw_children(app, ui, origin, win, w, acts);
+            draw_children(app, ui, origin, win, w, names.group, acts);
         }
         WidgetKind::Button | WidgetKind::IconButton => {
-            let r = ui.add_enabled_ui(w.enabled, |ui| ui.put(rect, egui::Button::new(&w.text))).inner;
+            // A label too long for its button is cut short, never wrapped (ScriptUI buttons are one line).
+            let r = ui
+                .add_enabled_ui(w.enabled, |ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                    ui.put(rect, script_button(ui, w, names.join, &t))
+                })
+                .inner;
             if let Some(img) = &w.image {
                 paint_image(ui, rect.shrink(3.0), img, &*services);
             }
+            expose_toggle(&r, w, names.group);
             if tip(r).clicked() {
                 acts.push(Act::Click(win, w.id));
             }
@@ -154,11 +283,16 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
             let focused = ui.memory(|m| m.has_focus(id));
             if !focused {
                 buf = w.text.clone();
+            } else {
+                // Enter in a one-line field runs the window's default button; in a multiline
+                // one it is a new line.
+                note_focus(ui, win, if w.multiline { Focus::Keeps } else { Focus::Edit });
             }
             let te = if w.multiline { egui::TextEdit::multiline(&mut buf) } else { egui::TextEdit::singleline(&mut buf) };
             let te = te.id(id).interactive(!w.read_only).font(Tokens::ui(12.0));
             let r = ui.add_enabled_ui(w.enabled, |ui| ui.put(rect, te)).inner;
             let r = tip(r);
+            expose_name(&r, names.name);
             // Live updates already sent the text: the commit still runs onChange.
             let dirty_id = id.with("dirty");
             let dirty = ui.data(|d| d.get_temp::<bool>(dirty_id)).unwrap_or(false);
@@ -199,6 +333,10 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
                 })
                 .inner;
             let r = tip(r);
+            expose_name(&r, names.name);
+            if r.has_focus() {
+                note_focus(ui, win, Focus::Edit);
+            }
             if r.dragged() {
                 // Live: each step of the drag reaches the script (onChanging).
                 if r.changed() {
@@ -267,6 +405,24 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
     if custom && !w.kind.is_container() {
         paint_draw(ui, rect, &w.draw, &t, &*services);
     }
+}
+
+/// A button's look: the default button in the accent colour; a toggle button selected while
+/// pressed, its corners square where it joins a neighbour. The label is centred.
+fn script_button<'a>(ui: &egui::Ui, w: &'a Widget, join: [bool; 2], t: &Tokens) -> egui::Button<'a> {
+    let b = if w.is_default {
+        let fill = t.primary_fill;
+        egui::Button::new(egui::RichText::new(&w.text).color(t.on_primary)).fill(if w.enabled { fill } else { fill.gamma_multiply(0.5) })
+    } else {
+        egui::Button::new(&w.text)
+    };
+    let b = if w.toggle { b.selected(w.checked) } else { b };
+    if join == [false; 2] {
+        return b;
+    }
+    let r = ui.style().visuals.widgets.inactive.corner_radius;
+    let (l, rr) = (if join[0] { 0 } else { r.nw }, if join[1] { 0 } else { r.ne });
+    b.corner_radius(egui::CornerRadius { nw: l, sw: l, ne: rr, se: rr })
 }
 
 /// A draw-list colour (`None` is the theme colour). Script colours are display (sRGB) values
@@ -680,6 +836,7 @@ pub fn show_windows(app: &mut EffectcraftApp, ctx: &egui::Context) {
         });
         let _ = r;
     }
+    let top_modal = windows.iter().rfind(|w| w.modal).map(|w| w.id);
     for w in &windows {
         let size = vec2(w.root.bounds[2] as f32, w.root.bounds[3] as f32);
         let mut open = true;
@@ -694,8 +851,13 @@ pub fn show_windows(app: &mut EffectcraftApp, ctx: &egui::Context) {
             .frame(egui::Frame::window(&ctx.global_style()).fill(t.panel_bg))
             .show(ctx, |ui| {
                 let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-                draw_children(app, ui, rect.min, w.id, &w.root, &mut acts);
+                clear_focus(ui, w.id);
+                draw_children(app, ui, rect.min, w.id, &w.root, "", &mut acts);
                 mouse_events(ui, rect.min, rect, w.id, &w.root, w.modal || !blocked, &mut acts);
+                if w.modal || !blocked {
+                    // Only the topmost modal takes Enter when nothing has focus.
+                    enter_default(ui, w.id, &w.root, top_modal == Some(w.id), &mut acts);
+                }
                 rect
             });
         if let Some(r) = resp {
@@ -732,8 +894,12 @@ pub fn panel(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect, id: u32) {
     }
     let window = vec2(w.root.bounds[2] as f32, w.root.bounds[3] as f32);
     panel_scroll(ui, ("scriptui-panel", id), rect.size(), window, |ui, r| {
-        draw_children(app, ui, r.min, id, &w.root, &mut acts);
+        clear_focus(ui, id);
+        draw_children(app, ui, r.min, id, &w.root, "", &mut acts);
         mouse_events(ui, r.min, r.intersect(ui.clip_rect()), id, &w.root, !modal, &mut acts);
+        if !modal {
+            enter_default(ui, id, &w.root, false, &mut acts);
+        }
     });
     app.auto.add(&format!("scriptui.{id}"), rect, &w.title);
     let ctx = ui.ctx().clone();
@@ -792,6 +958,23 @@ mod tests {
     use super::*;
 
     const DOCK: egui::Vec2 = egui::vec2(300.0, 200.0);
+
+    /// PR #4359 review: Enter must not press a default button under a hidden active tab; a shown
+    /// one still takes it.
+    #[test]
+    fn enter_skips_a_default_button_under_a_hidden_tab() {
+        let button = Widget { id: 3, kind: WidgetKind::Button, is_default: true, enabled: true, visible: true, ..Default::default() };
+        let tab = |visible| Widget { id: 2, kind: WidgetKind::Tab, visible, children: vec![button.clone()], ..Default::default() };
+        let window = |visible| Widget {
+            id: 0,
+            kind: WidgetKind::Window,
+            visible: true,
+            children: vec![Widget { id: 1, kind: WidgetKind::TabbedPanel, visible: true, children: vec![tab(visible)], ..Default::default() }],
+            ..Default::default()
+        };
+        assert_eq!(default_button(&window(true)).map(|b| b.id), Some(3));
+        assert!(default_button(&window(false)).is_none());
+    }
 
     /// Twelve frames of a ScriptUI panel docked in `dock`, with the app's solid scroll bars
     /// (#269): its window is `first` big on the first frame and `then` big after that. The last
