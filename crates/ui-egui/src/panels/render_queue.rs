@@ -685,6 +685,7 @@ fn current_render_strip(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::P
         p.rect_filled(fill, 3.0, t.accent);
     }
     let bar_text = match (&progress, &cur_name) {
+        (Some(pr), Some(n)) if rendering && pr.measuring => tr_args("Measuring whether the GPU or the CPU renders “{}” faster", &[n]),
         (Some(pr), Some(n)) if rendering => format!("Rendering “{n}”   {} / {} frames", pr.done, pr.total),
         _ => {
             let n = queue.iter().filter(|i| i.is_queued()).count();

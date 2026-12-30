@@ -1077,7 +1077,14 @@ fn poll_render_query(s: &mut Session) {
 fn list(s: &mut Session, _: &Value) -> Result<Value> {
     poll_render_query(s);
     let items: Vec<Value> = s.project.render_queue.iter().enumerate().map(|(k, i)| item_json(s, i, k)).collect();
-    let mut reply = json!({"rendering": s.is_rendering(), "progress": s.render_progress()});
+    let progress = s.render_progress().map(|mut p| {
+        let since = p.since_report();
+        p.elapsed += since;
+        p.item_elapsed += since;
+        p.output_elapsed += since;
+        p
+    });
+    let mut reply = json!({"rendering": s.is_rendering(), "progress": progress});
     reply["items"] = Value::Array(items);
     Ok(reply)
 }
@@ -1091,6 +1098,8 @@ fn progress(s: &mut Session, _: &Value) -> Result<Value> {
             "Paused"
         } else if p.pause_requested {
             "Pausing"
+        } else if p.measuring {
+            "Measuring"
         } else if p.total > 0 && p.done >= p.total {
             "FramesComplete"
         } else if p.total == 0 {
@@ -1110,8 +1119,8 @@ fn progress(s: &mut Session, _: &Value) -> Result<Value> {
             "framesTotal": p.total,
             "percent": p.frame_fraction() * 100.0,
             "fps": (p.total > 0 && p.done > 0 && p.output_elapsed > 0.0).then_some(p.done as f64 / p.output_elapsed),
-            "elapsed": p.elapsed,
-            "itemElapsed": p.item_elapsed,
+            "elapsed": p.elapsed + p.since_report(),
+            "itemElapsed": p.item_elapsed + p.since_report(),
             "remaining": p.remaining,
             "itemsDone": p.items_done,
             "itemsTotal": p.items_total,
@@ -1240,6 +1249,7 @@ fn save_current_preview(s: &mut Session, p: &Value) -> Result<Value> {
     let job = crate::ExportJob {
         strict_footage: false,
         stop: None,
+        measuring: None,
         project: &s.project,
         footage: s.footage.as_ref(),
         expr: s.expr.as_deref(),

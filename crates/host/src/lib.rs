@@ -131,6 +131,7 @@ impl FileExporter {
                 options: effectcraft_export::JobOptions {
                     strict_footage: job.strict_footage,
                     stop: job.stop,
+                    measuring: job.measuring,
                     log: job.item.log,
                     label: job.label.clone(),
                     staged_timeline: job.staged_timeline,

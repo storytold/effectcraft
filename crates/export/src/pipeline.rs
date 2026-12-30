@@ -378,6 +378,22 @@ impl Phases {
     }
 }
 
+/// Holds [`crate::JobOptions::measuring`] on while a job times its compositors.
+struct Measuring<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl<'a> Measuring<'a> {
+    fn start(flag: &'a std::sync::atomic::AtomicBool) -> Self {
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        Measuring(flag)
+    }
+}
+
+impl Drop for Measuring<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// A job's layer caches: its own, or those of the Render Queue run it belongs to.
 enum Caches<'a> {
     Own { gpu: std::sync::Arc<LayerCache>, cpu: std::sync::Arc<LayerCache> },
@@ -695,17 +711,26 @@ impl<'a> Cx<'a> {
         *self.free.get_or_init(|| read.and_then(|read| read()))
     }
 
+    /// Whether the job was asked to stop ([`crate::JobOptions::stop`]).
+    fn stopped(&self) -> bool {
+        self.job.options.stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
     /// Output frames `ks`, each mapped by `f` (encoding): rendered in parallel batches, or one
-    /// by one in passes when readbacks are deferred ([`Cx::deferred`]).
-    pub async fn frames<T: Send>(&self, comp: &Comp, ks: Vec<u64>, f: impl Fn(u64, Image) -> T + Sync + Send) -> Vec<T> {
+    /// by one in passes when readbacks are deferred ([`Cx::deferred`]). `Err(Cancelled)` when the
+    /// job is stopped before the last of them, once the frames already rendering are done.
+    pub async fn frames<T: Send>(&self, comp: &Comp, ks: Vec<u64>, f: impl Fn(u64, Image) -> T + Sync + Send) -> crate::Result<Vec<T>> {
         let t = Instant::now();
         let out = if self.deferred() {
             let mut out = Vec::with_capacity(ks.len());
             for k in ks {
+                if self.stopped() {
+                    return Err(crate::ExportError::Cancelled);
+                }
                 let img = self.frame_async(comp, k).await;
                 out.push(f(k, img));
             }
-            out
+            Ok(out)
         } else {
             self.render_frames(ks, |k, on| self.frame_on(comp, k, on), f)
         };
@@ -715,25 +740,29 @@ impl<'a> Cx<'a> {
 
     /// `render` then `encode` over the frames `ks` on the job's compositor, results in `ks`
     /// order. The first call of a job that still has to choose its compositor measures both on
-    /// its first frames ([`Cx::probe`]) and keeps the faster one's.
+    /// its first frames ([`Cx::probe`]) and keeps the faster one's. A batch can take minutes, so
+    /// each frame looks for a stop before it starts (#841); one that leaves frames out is an error.
     fn render_frames<I: Send, T: Send>(
         &self,
         ks: Vec<u64>,
         render: impl Fn(u64, crate::JobRenderer) -> I + Sync + Send,
         encode: impl Fn(u64, I) -> T + Sync + Send,
-    ) -> Vec<T> {
+    ) -> crate::Result<Vec<T>> {
         use rayon::prelude::*;
+        let render = |k, on| (!self.stopped()).then(|| render(k, on));
+        let encode = |k, i: Option<I>| i.filter(|_| !self.stopped()).map(|i| encode(k, i));
+        let all = |out: Vec<Option<T>>| out.into_iter().collect::<Option<Vec<T>>>().ok_or(crate::ExportError::Cancelled);
         let probed = self.probe(&ks, &render);
         // The GPU cap is for the GPU's memory: once it has stopped for good, frames render on the
         // CPU, in parallel or under the CPU cap (#1615), which holds throughout.
         let gpu_live = || self.job.accel.is_none_or(|a| a.available());
         let on = self.backend();
         if probed.is_empty() {
-            return map_frames_while(ks, self.inflight(), gpu_live, |k| render(k, on), encode);
+            return all(map_frames_while(ks, self.inflight(), gpu_live, |k| render(k, on), encode));
         }
         let rest: Vec<u64> = ks.iter().copied().filter(|k| !probed.iter().any(|(p, _)| p == k)).collect();
-        let mut done: Vec<(u64, T)> = probed.into_par_iter().map(|(k, i)| (k, encode(k, i))).collect();
-        done.extend(rest.iter().copied().zip(map_frames_while(rest.clone(), self.inflight(), gpu_live, |k| render(k, on), &encode)));
+        let mut done: Vec<(u64, Option<T>)> = probed.into_par_iter().map(|(k, i)| (k, encode(k, i))).collect();
+        done.extend(rest.iter().copied().zip(map_frames_while(rest.clone(), self.inflight(), gpu_live, |k| render(k, on), encode)));
         // Back in `ks` order.
         let mut out = Vec::with_capacity(ks.len());
         for k in &ks {
@@ -741,7 +770,7 @@ impl<'a> Cx<'a> {
                 out.push(done.swap_remove(i).1);
             }
         }
-        out
+        all(out)
     }
 
     /// Choose the job's compositor by timing both on the first frames of `ks` (#3335), as the
@@ -766,6 +795,7 @@ impl<'a> Cx<'a> {
         if ks.is_empty() {
             return vec![];
         }
+        let _measuring = self.job.options.measuring.map(Measuring::start);
         // A resumed sequence can have only one or two missing frames in its first batch.
         // Settle before emitting them: measuring a later batch could otherwise switch to the
         // CPU after GPU pixels have already been written, including across output modules.
@@ -792,6 +822,9 @@ impl<'a> Cx<'a> {
             };
             let gpu_ms = measure(crate::JobRenderer::Gpu);
             let cpu_ms = measure(crate::JobRenderer::Cpu);
+            if self.stopped() {
+                return vec![];
+            }
             if let Some(ft) = &self.frame_times {
                 let mut v = ft.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 v.truncate(log0);
@@ -825,6 +858,10 @@ impl<'a> Cx<'a> {
         let (gpu, gpu_ms) = timed(crate::JobRenderer::Gpu, gpu_ks);
         let log1 = logged();
         let (cpu, cpu_ms) = timed(crate::JobRenderer::Cpu, cpu_ks);
+        // Frames a stop left out took no time: there is nothing to choose by.
+        if self.stopped() {
+            return vec![];
+        }
         // A GPU that stopped meanwhile rendered its frames on the CPU: it is no choice.
         let gpu_ms = self.job.accel.is_some_and(|a| a.available()).then_some(gpu_ms);
         let renderer = pick_renderer(gpu_ms, Some(cpu_ms));
@@ -860,7 +897,7 @@ impl<'a> Cx<'a> {
     pub async fn beside<T: Send, A: Send>(
         &self,
         beside: &Beside,
-        frames: impl std::future::Future<Output = Vec<T>>,
+        frames: impl std::future::Future<Output = crate::Result<Vec<T>>>,
         encode: impl FnOnce() -> A + Send,
     ) -> crate::Result<(A, Vec<T>)> {
         match &beside.0 {
@@ -871,9 +908,9 @@ impl<'a> Cx<'a> {
                     effectcraft_render::passes::block_on(frames)
                 });
                 let result = done.ok_or_else(|| crate::ExportError::Encode("the encoder stopped unexpectedly".into()))?;
-                Ok((result?, frames))
+                Ok((result?, frames?))
             }
-            _ => Ok((catch_encode(encode)?, frames.await)),
+            _ => Ok((catch_encode(encode)?, frames.await?)),
         }
     }
 
@@ -1051,7 +1088,7 @@ impl<'a> Cx<'a> {
         h: u32,
         planes: impl Fn(Vec<u8>) -> T + Sync + Send,
         fallback: impl Fn(u64, Image) -> T + Sync + Send,
-    ) -> Vec<T> {
+    ) -> crate::Result<Vec<T>> {
         // As in `frames`: once the GPU has stopped for good, the rest render in parallel.
         let t = Instant::now();
         let out = self.render_frames(
@@ -2091,12 +2128,12 @@ mod tests {
                     options: crate::JobOptions { renderer: Some(&shared), ..Default::default() },
                 };
                 let cx = Cx::new(&job);
-                let empty = cx.render_frames(Vec::new(), |_, on| on, |_, on| on);
+                let empty = cx.render_frames(Vec::new(), |_, on| on, |_, on| on).unwrap();
                 assert!(empty.is_empty());
                 assert_eq!(cx.choice(), None, "skipped batches do not choose");
                 // A memory-limited window still measures, before any pixels are emitted. Which
                 // compositor wins is timing; every frame must follow the one chosen.
-                let first = cx.render_frames((0..n).collect(), |_, on| on, |_, on| on);
+                let first = cx.render_frames((0..n).collect(), |_, on| on, |_, on| on).unwrap();
                 assert_eq!(first.len(), n as usize);
                 let chosen = first[0];
                 if stopped {
@@ -2105,10 +2142,76 @@ mod tests {
                 assert!(first.iter().all(|on| *on == chosen), "{first:?}");
                 let backend = if chosen == crate::JobRenderer::Cpu { Backend::Cpu } else { Backend::Gpu };
                 assert_eq!(*shared.lock().unwrap(), Some(backend), "settled before any pixels are emitted");
-                let later = cx.render_frames((n..12).collect(), |_, on| on, |_, on| on);
+                let later = cx.render_frames((n..12).collect(), |_, on| on, |_, on| on).unwrap();
                 assert!(later.iter().all(|on| *on == chosen), "{later:?}");
                 assert_eq!(Cx::new(&job).backend(), chosen, "the next output module follows");
             }
+        }
+    }
+
+    /// An accelerator whose first frame is where the user presses Stop.
+    #[derive(Default)]
+    struct StopsAtFirstFrame {
+        stop: AtomicBool,
+        measuring: AtomicBool,
+        measured: AtomicBool,
+        frames: AtomicUsize,
+    }
+    impl effectcraft_render::Accelerator for StopsAtFirstFrame {
+        fn name(&self) -> String {
+            "stops".into()
+        }
+        fn comp_frame(&self, _r: &Renderer, _comp: effectcraft_project::ItemId, _t: Tick) -> Option<Image> {
+            self.frames.fetch_add(1, Ordering::SeqCst);
+            self.measured.store(self.measuring.load(Ordering::SeqCst), Ordering::SeqCst);
+            self.stop.store(true, Ordering::SeqCst);
+            None
+        }
+        fn supports_effect(&self, _id: &str) -> bool {
+            false
+        }
+        fn effects(&self, _chain: &[effectcraft_render::FxStep], _buf: &effectcraft_effects::Buf, _levels: Option<f32>) -> Option<effectcraft_effects::Buf> {
+            None
+        }
+    }
+
+    /// #841: a stop in the first batch, where Auto times both compositors, renders no more
+    /// frames. It used to wait for the timing and the whole batch: minutes on a heavy comp.
+    #[test]
+    fn a_stop_while_measuring_renders_no_more_frames() {
+        if overridden(&[RENDERER_ENV]) {
+            return;
+        }
+        use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
+        let mut p = Project::default();
+        p.settings.gpu_acceleration = true;
+        let comp = Comp::new(16, 8, effectcraft_time::FrameRate::FPS_25, Tick::from_seconds_f64(4.0));
+        let cid = p.add_item("Comp", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(comp.into()));
+        let settings = RenderSettings::default();
+        for (format, path) in [(OutputFormat::PngSequence, "/r/f_[#####].png"), (OutputFormat::H264, "/r/m.mp4"), (OutputFormat::WebM, "/r/m.webm")] {
+            let output = OutputModule::for_format(format);
+            let accel = StopsAtFirstFrame::default();
+            let files = std::sync::Arc::new(Mutex::new(Vec::new()));
+            let delivered = files.clone();
+            let sink = move |path: &str, _: Vec<u8>| delivered.lock().unwrap().push(path.to_owned());
+            let job = Job {
+                project: &p,
+                footage: &effectcraft_render::NoFootage,
+                expr: None,
+                accel: Some(&accel),
+                comp: cid,
+                settings: &settings,
+                output: &output,
+                path,
+                sink: Some(&sink),
+                nested_switches: true,
+                options: crate::JobOptions { stop: Some(&accel.stop), measuring: Some(&accel.measuring), ..Default::default() },
+            };
+            let r = crate::export(&job, &mut |_| !accel.stop.load(Ordering::SeqCst));
+            assert!(matches!(r, Err(crate::ExportError::Cancelled)), "{format:?}: {r:?}");
+            assert_eq!(accel.frames.load(Ordering::SeqCst), 1, "{format:?}: no frame after the stop");
+            assert!(files.lock().unwrap().is_empty(), "{format:?}: nothing is delivered");
+            assert!(accel.measured.into_inner() && !accel.measuring.into_inner(), "{format:?}: said it was measuring, until it stopped");
         }
     }
 
@@ -2198,6 +2301,7 @@ mod tests {
                 0
             },
         );
+        let out = out.unwrap();
         let choice = cx.choice().expect("measured");
         assert_eq!(choice.renderer, crate::JobRenderer::Gpu, "{choice:?}");
         assert!(choice.cpu_ms.is_some_and(|c| c >= 20.0), "the CPU's time left out its conversion: {choice:?}");
@@ -2769,7 +2873,7 @@ mod tests {
         let cx = Cx::new(&job);
         let comp = cx.comp().unwrap();
         use effectcraft_render::passes::block_on;
-        let want = block_on(cx.frames(comp, (0..6).collect(), |k, img| (k, img.width, img.height)));
+        let want = block_on(cx.frames(comp, (0..6).collect(), |k, img| (k, img.width, img.height))).unwrap();
         // On threads of their own, and taking turns (no threads): the same frames, in order.
         for beside in [Beside::shared(), &Beside(None)] {
             let (a, frames) = block_on(cx.frames_beside(beside, comp, (0..6).collect(), |k, img| (k, img.width, img.height), || 7)).unwrap();

@@ -546,7 +546,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     // 133 MB of RGBA f32 read back at 4K); everything else renders and converts as before.
     // Deferred readbacks (a browser worker) keep their pass-based path: no blocking there.
     let gpu_yuv = matches!(input, Input::Yuv420) && channels == Channels::Rgb && !job.deferred();
-    let batch_frames = async |ks: Vec<u64>| -> Vec<Pixels> {
+    let batch_frames = async |ks: Vec<u64>| -> Result<Vec<Pixels>> {
         if gpu_yuv { job.h264_frames(comp, ks, w, h, |p| Pixels::Yuv420(Yuv420::Packed(p)), render) } else { job.frames(comp, ks, render).await }
     };
     // Read as each batch is encoded: Auto's CPU cap settles only once frames have rendered.
@@ -568,7 +568,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         let packets = gops.batch(job, comp, 0..first_end, render, cq, |n| st.advance(n)).await?;
         (packets.into_iter().flatten().collect(), Vec::new(), None)
     } else {
-        let mut first: Vec<Pixels> = batch_frames((0..first_end).collect()).await;
+        let mut first: Vec<Pixels> = batch_frames((0..first_end).collect()).await?;
         let next_end = window.movie_end(first_end, total);
         let cap = encode_cap();
         let (pending, ready) = job

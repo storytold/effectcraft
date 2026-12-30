@@ -39,6 +39,8 @@ pub struct ExportJob<'a> {
     pub strict_footage: bool,
     /// Background Stop remains observable after the final frame callback.
     pub stop: Option<&'a AtomicBool>,
+    /// The exporter keeps this on while it times the GPU against the CPU, before the first frame.
+    pub measuring: Option<&'a AtomicBool>,
     pub project: &'a Project,
     pub footage: &'a dyn FootageSource,
     pub expr: Option<&'a dyn ExprHost>,
@@ -191,6 +193,12 @@ pub struct JobState {
     pub pause_requested: bool,
     #[serde(default)]
     pub paused: bool,
+    /// The GPU and the CPU are being timed on the first frames: none is done yet.
+    #[serde(default)]
+    pub measuring: bool,
+    /// When the times below were taken.
+    #[serde(skip)]
+    pub timed_at: Option<web_time::Instant>,
     /// Frames in successful outputs and segments before the current one, within this item.
     /// Only the in-process CLI needs this offset. Keep the control protocol unchanged.
     #[serde(skip)]
@@ -213,6 +221,12 @@ pub struct JobState {
 }
 
 impl JobState {
+    /// Seconds since the times were reported, for a reader that has no clock of its own: a slow
+    /// frame, or the measuring before the first one, must not read as a stalled render.
+    pub fn since_report(&self) -> f64 {
+        if self.finished || self.paused { 0.0 } else { self.timed_at.map_or(0.0, |t| t.elapsed().as_secs_f64()) }
+    }
+
     pub fn frame_fraction(&self) -> f32 {
         if self.total == 0 { 0.0 } else { (self.done as f32 / self.total as f32).clamp(0.0, 1.0) }
     }
@@ -262,6 +276,7 @@ impl ItemUpdate {
 #[derive(Default)]
 pub struct JobShared {
     pub cancel: AtomicBool,
+    measuring: AtomicBool,
     pub state: Mutex<JobState>,
     wake: std::sync::Condvar,
     pub updates: Mutex<Vec<ItemUpdate>>,
@@ -318,6 +333,7 @@ impl JobShared {
         report(outcome.clone());
         state = self.wake.wait_while(state, |s| s.pause_requested && !self.cancel.load(Ordering::Relaxed)).unwrap_or_else(std::sync::PoisonError::into_inner);
         state.paused = false;
+        state.timed_at = Some(web_time::Instant::now());
         if !self.cancel.load(Ordering::Relaxed) {
             outcome.state = OutputState::Rendering;
             report(outcome.clone());
@@ -457,7 +473,9 @@ impl JobShared {
     }
 
     pub fn snapshot(&self) -> JobState {
-        lock(&self.state).clone()
+        let mut s = lock(&self.state).clone();
+        s.measuring |= self.measuring.load(Ordering::Relaxed);
+        s
     }
 }
 
@@ -707,6 +725,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                 s.completed_output_frames = completed_output_frames;
                 s.done = 0;
                 s.total = 0;
+                s.timed_at = Some(web_time::Instant::now());
                 s.elapsed = active_seconds(&t0, run_paused);
                 s.item_elapsed = active_seconds(&t1, item_paused);
                 s.output_elapsed = 0.0;
@@ -728,6 +747,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
             let job = ExportJob {
                 strict_footage: w.strict_footage,
                 stop: Some(&shared.cancel),
+                measuring: Some(&shared.measuring),
                 project: &w.project,
                 footage: w.footage.as_ref(),
                 expr: w.expr.as_deref(),
@@ -753,6 +773,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                         outcome.frames_total = total;
                         s.done = done;
                         s.total = total;
+                        s.timed_at = Some(web_time::Instant::now());
                         s.elapsed = active_seconds(&t0, run_paused);
                         s.item_elapsed = active_seconds(&t1, item_paused);
                         s.output_elapsed = active_seconds(&output_start, paused);

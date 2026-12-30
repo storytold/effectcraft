@@ -93,7 +93,7 @@ impl<E: Send, P: Send> Gops<E, P> {
         // Auto measures CPU and GPU on the first contiguous batch. Keep its
         // sample frames and assign each to the encoder that will continue it.
         if !self.parallel() || job.choice().is_none() {
-            let frames = job.frames(comp, range.clone().collect(), render).await;
+            let frames = job.frames(comp, range.clone().collect(), render).await?;
             let encoded = range.end.saturating_sub(range.start);
             let out: Result<Vec<P>> = job.timed(Stage::Encode, || {
                 catch_encode(|| frames.iter().zip(range).map(|(px, k)| encode(&mut self.encoders[lane(k)], px, k).map(|p| p.0)).collect())
@@ -129,7 +129,7 @@ impl<E: Send, P: Send> Gops<E, P> {
                 }
             }
             let encoded = indices.len() as u64;
-            let frames = job.frames(comp, indices.clone(), &render).await;
+            let frames = job.frames(comp, indices.clone(), &render).await?;
             let packets = job.timed(Stage::Encode, || {
                 catch_encode(|| encoders.par_iter_mut().zip(frames).zip(indices).map(|((encoder, px), index)| encode(encoder, &px, index)).collect::<Vec<_>>())
             })?;

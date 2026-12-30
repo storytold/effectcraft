@@ -501,6 +501,51 @@ fn a_paused_export_resumes_in_place_or_stops_without_starting_another_module() {
     }
 }
 
+/// #841: before the first frame a long job times the GPU against the CPU. It says so, and its
+/// clock runs, so it doesn't read as a stalled render.
+#[test]
+fn a_job_that_is_measuring_says_so_and_its_clock_runs() {
+    use std::sync::{atomic::Ordering, mpsc};
+    use std::time::{Duration, Instant};
+    struct Measures {
+        entered: mpsc::Sender<()>,
+        advance: Mutex<mpsc::Receiver<()>>,
+    }
+    impl Exporter for Measures {
+        fn formats(&self) -> Vec<OutputFormat> {
+            OutputFormat::ALL.to_vec()
+        }
+        fn export(&self, job: &ExportJob, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String> {
+            progress(0, 2);
+            job.measuring.unwrap().store(true, Ordering::Relaxed);
+            self.entered.send(()).unwrap();
+            self.advance.lock().unwrap().recv_timeout(Duration::from_secs(20)).unwrap();
+            Err(CANCELLED.into())
+        }
+    }
+    let (entered, ready) = mpsc::channel();
+    let (advance, gate) = mpsc::channel();
+    let mut s = demo();
+    s.exporter = Some(Arc::new(Measures { entered, advance: Mutex::new(gate) }));
+    s.execute("renderQueue.add", json!({"output":crate::tests::stubs::tmp_out("measuring/a.mp4")})).unwrap();
+    s.execute("renderQueue.render", json!({"wait":false})).unwrap();
+    ready.recv_timeout(Duration::from_secs(20)).unwrap();
+    let first = s.execute("renderQueue.progress", json!({})).unwrap();
+    assert_eq!(first["stage"], "Measuring");
+    std::thread::sleep(Duration::from_millis(5));
+    let list = s.execute("renderQueue.list", json!({})).unwrap();
+    assert_eq!(list["progress"]["measuring"], true);
+    assert!(list["progress"]["elapsed"].as_f64() > first["elapsed"].as_f64(), "{list}");
+    s.execute("renderQueue.stop", json!({})).unwrap();
+    assert_eq!(s.execute("renderQueue.progress", json!({})).unwrap()["stage"], "Stopping");
+    advance.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while s.is_rendering() {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+}
+
 /// Holds the output module whose path ends in `.gif` until the test lets it go, then reports
 /// one frame (a progress callback, where a pause or a stop takes effect).
 struct GifGate {
