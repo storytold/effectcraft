@@ -195,6 +195,8 @@ impl FrameImage {
 /// a later revision with the same content finds the frame.
 #[derive(Clone, Copy, Debug)]
 pub struct FrameKey {
+    /// Captured at request time. A delayed write must never promote old pixels after a plug-in fallback.
+    pub epoch: Option<u64>,
     pub revision: u64,
     /// The comp's content key ([`Frames::content_of`]).
     pub content: u64,
@@ -209,7 +211,7 @@ pub struct FrameKey {
 }
 
 impl FrameKey {
-    /// Everything but the revision.
+    /// The frame identity within a plug-in epoch.
     fn id(&self) -> (u64, u64, i64, u32, u64, u64) {
         (self.content, self.comp, self.frame, self.scale, self.view, self.opts)
     }
@@ -222,13 +224,17 @@ impl FrameKey {
     /// Whether `self` and `o` are the same frame of a comp (time, scale, view and options),
     /// whatever the comp's content: two revisions of it during an edit.
     fn same_frame(&self, o: &FrameKey) -> bool {
-        (self.comp, self.frame, self.scale, self.view, self.opts) == (o.comp, o.frame, o.scale, o.view, o.opts)
+        self.epoch == o.epoch && (self.comp, self.frame, self.scale, self.view, self.opts) == (o.comp, o.frame, o.scale, o.view, o.opts)
+    }
+
+    fn disk_key(&self, content: u128, opts_hash: u64) -> u128 {
+        disk_cache::frame_key_for_epoch(content, self.frame, self.scale, self.view ^ opts_hash, self.epoch)
     }
 }
 
 impl PartialEq for FrameKey {
     fn eq(&self, o: &FrameKey) -> bool {
-        self.id() == o.id()
+        self.epoch == o.epoch && self.id() == o.id()
     }
 }
 
@@ -236,7 +242,9 @@ impl Eq for FrameKey {}
 
 impl std::hash::Hash for FrameKey {
     fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
-        self.id().hash(h);
+        // Keep the ordinary hash unchanged and fold the epoch into the view for guarded renders.
+        let (content, comp, frame, scale, view, opts) = self.id();
+        (content, comp, frame, scale, view ^ self.epoch.unwrap_or(0), opts).hash(h);
     }
 }
 
@@ -713,7 +721,7 @@ pub fn opts_hash(o: &RenderOpts) -> u64 {
 /// Disk key of a viewer frame (render options included: region of interest, draft…).
 fn frame_disk_key(keys: &ContentKeys, project: &Project, key: &FrameKey, opts_hash: u64) -> u128 {
     let content = content_key(keys, project, key.revision, key.comp);
-    disk_cache::frame_key(content, key.frame, key.scale, key.view ^ opts_hash)
+    key.disk_key(content, opts_hash)
 }
 
 /// Queue `img` for the disk cache under `dk` with the source files it was made of. `false` when
@@ -1252,22 +1260,15 @@ impl Frames {
             *wanted
         } else {
             let shown = shown?;
-            if shown.comp != wanted.comp || shown.frame != wanted.frame || shown.view != wanted.view || shown.revision >= wanted.revision {
+            if shown.epoch != wanted.epoch
+                || shown.comp != wanted.comp
+                || shown.frame != wanted.frame
+                || shown.view != wanted.view
+                || shown.revision >= wanted.revision
+            {
                 return None;
             }
-            c.map
-                .keys()
-                .filter(|k| {
-                    k.revision > shown.revision
-                        && k.revision < wanted.revision
-                        && k.comp == wanted.comp
-                        && k.frame == wanted.frame
-                        && k.scale == wanted.scale
-                        && k.view == wanted.view
-                        && k.opts == wanted.opts
-                })
-                .max_by_key(|k| k.revision)
-                .copied()?
+            c.map.keys().filter(|k| k.revision > shown.revision && k.revision < wanted.revision && k.same_frame(wanted)).max_by_key(|k| k.revision).copied()?
         };
         let cached = c.map.get(&key)?;
         let frame = ViewerFrame { key, image: cached.img.clone(), render_time: cached.render_us.map(std::time::Duration::from_micros) };
@@ -1446,7 +1447,7 @@ impl Frames {
                 at += usize::from(in_ram);
                 !in_ram
             })
-            .filter(|f| contains(disk_cache::frame_key(content, *f, base.scale, base.view ^ oh)))
+            .filter(|f| contains(FrameKey { frame: *f, ..*base }.disk_key(content, oh)))
             .collect()
     }
 
@@ -1499,7 +1500,7 @@ impl Frames {
                     if !dc.pays_off(c.img.bytes(), c.cost_us) {
                         return None;
                     }
-                    let dk = disk_cache::frame_key(content, k.frame, k.scale, k.view ^ oh);
+                    let dk = k.disk_key(content, oh);
                     let tries = written.1.get(&dk).copied().unwrap_or(0);
                     (tries < 2 && !dc.contains(disk_cache::Kind::Frame, dk) && !dc.frame_pending(dk) && queued.insert(dk))
                         .then(|| (dk, c.img.clone(), files.clone(), since))
@@ -1577,6 +1578,8 @@ impl Frames {
                         let Some(series) = series.lock().ok().and_then(|m| m.get(&c.comp).cloned()) else { return false };
                         let comp = ItemId(c.comp);
                         let n = c.to.comp(comp).map_or(0, |k| k.frame_rate.frame_at(k.duration)).clamp(0, 100_000);
+                        // Link both ends within one epoch even if a fallback races the carry.
+                        let epoch = effectcraft_engine::effects::plugin::cache_epoch();
                         let key = |p: &Project| disk_cache::comp_content_key(p, comp);
                         let (a, b) = (key(&c.from), key(&c.to));
                         if a == b {
@@ -1585,7 +1588,8 @@ impl Frames {
                         let mut linked = false;
                         for f in (0..n).filter(|f| !c.dirty.iter().any(|(lo, hi)| (*lo..=*hi).contains(f))) {
                             for (scale, view) in &series {
-                                linked |= dc.link_frame(disk_cache::frame_key(a, f, *scale, *view), disk_cache::frame_key(b, f, *scale, *view));
+                                let dk = |content| disk_cache::frame_key_for_epoch(content, f, *scale, *view, epoch);
+                                linked |= dc.link_frame(dk(a), dk(b));
                             }
                         }
                         linked

@@ -332,7 +332,7 @@ fn active_exports_suspend_automatic_preview_requests_and_completion_resumes_them
         let s = &app.session;
         let cid = s.active_comp_id().unwrap();
         let opts = RenderOpts::default();
-        let key = FrameKey { revision: s.revision, content: 987654, comp: cid.0, frame: 100, scale: 1000, view: 0, opts: opts_hash(&opts) };
+        let key = FrameKey { epoch: None, revision: s.revision, content: 987654, comp: cid.0, frame: 100, scale: 1000, view: 0, opts: opts_hash(&opts) };
         let src = RenderSource {
             project: s.project.clone(),
             footage: s.footage.clone(),

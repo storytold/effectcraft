@@ -164,6 +164,7 @@ fn main() {
         disk: s.disk_cache.clone(),
     };
     let series = FrameKey {
+        epoch: effectcraft_engine::effects::plugin::cache_epoch(),
         revision: 1,
         content: frames.content_of(&src.project, 1, cid),
         comp: cid.0,

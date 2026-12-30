@@ -2849,10 +2849,15 @@ const FRAME_ENTRY_VERSION: &[u8] = b"frame-entry-files-2";
 
 /// Disk key of one viewer frame.
 pub fn frame_key(content: u128, frame: i64, scale_milli: u32, view: u64) -> u128 {
+    frame_key_for_epoch(content, frame, scale_milli, view, effectcraft_effects::plugin::cache_epoch())
+}
+
+/// Disk key using the plug-in epoch captured when the viewer requested the frame.
+#[inline]
+pub fn frame_key_for_epoch(content: u128, frame: i64, scale_milli: u32, view: u64, epoch: Option<u64>) -> u128 {
     let mut h = Hash128::default();
     h.write(FRAME_ENTRY_VERSION);
-    // The caller may have retained the composition key across a fallback.
-    if let Some(epoch) = effectcraft_effects::plugin::cache_epoch() {
+    if let Some(epoch) = epoch {
         h.write_u64(epoch);
     }
     h.write(&content.to_le_bytes());
