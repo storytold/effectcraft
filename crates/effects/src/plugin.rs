@@ -39,6 +39,33 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Buf, EffectCtx, EffectSpec, ParamSpec, Params, RenderFn};
 
+// The registry is process-wide. A compiled effect can also affect parent
+// compositions and dependent layers that don't name the plug-in themselves.
+#[cfg(feature = "plugin-cache-epochs")]
+static EPOCH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Isolate results after switching execution engines, including on fallback.
+#[cfg(feature = "plugin-cache-epochs")]
+pub fn advance_cache_epoch() {
+    EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// Preserve ordinary renderer keys until an experimental engine is selected.
+/// Salt the epoch per process so a restart cannot skip the first comparison.
+#[inline]
+pub fn cache_epoch() -> Option<u64> {
+    #[cfg(feature = "plugin-cache-epochs")]
+    {
+        use std::hash::{BuildHasher, RandomState};
+        static SESSION: OnceLock<RandomState> = OnceLock::new();
+        let epoch = EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        if epoch != 0 {
+            return Some(SESSION.get_or_init(RandomState::new).hash_one(epoch));
+        }
+    }
+    None
+}
+
 /// The plug-in API version this build implements (manifests with API 1 or 2 are accepted).
 pub const PLUGIN_API_VERSION: u32 = 2;
 /// The newest WebAssembly ABI this build implements (a module's `ec_api_version`). ABI 1 is

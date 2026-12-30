@@ -37,6 +37,7 @@ pub(crate) fn configure(mut plugin: WasmPlugin, bytes: &[u8]) -> WasmPlugin {
     let approved = std::env::var("EFFECTCRAFT_WASM_APPROVED").unwrap_or_default();
     if let Some(mode) = select(bytes, &mode, &approved) {
         plugin.guard = Some(Box::new(Guard::new(bytes, mode)));
+        effectcraft_effects::plugin::advance_cache_epoch();
     }
     plugin
 }
@@ -56,6 +57,7 @@ impl Guard {
 
     fn disable(&self, plugin: &WasmPlugin, reason: &str) {
         if !self.disabled.swap(true, Ordering::AcqRel) {
+            effectcraft_effects::plugin::advance_cache_epoch();
             eprintln!("WebAssembly effect {} using the interpreter: {reason}", plugin.manifest.id);
         }
     }

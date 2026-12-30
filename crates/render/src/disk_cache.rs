@@ -2799,6 +2799,9 @@ fn comp_content_key_for_renderer(project: &effectcraft_project::Project, comp: e
     use effectcraft_project::ItemKind;
     let mut h = Hash128::default();
     h.write(renderer.as_bytes());
+    if let Some(epoch) = effectcraft_effects::plugin::cache_epoch() {
+        h.write_u64(epoch);
+    }
     hash_debug(&mut h, &project.settings);
     let heard = project.heard_layers();
     let reach = project.pixel_reach(comp, &heard);
@@ -2848,6 +2851,10 @@ const FRAME_ENTRY_VERSION: &[u8] = b"frame-entry-files-2";
 pub fn frame_key(content: u128, frame: i64, scale_milli: u32, view: u64) -> u128 {
     let mut h = Hash128::default();
     h.write(FRAME_ENTRY_VERSION);
+    // The caller may have retained the composition key across a fallback.
+    if let Some(epoch) = effectcraft_effects::plugin::cache_epoch() {
+        h.write_u64(epoch);
+    }
     h.write(&content.to_le_bytes());
     h.write_u64(frame as u64);
     h.write_u64(scale_milli as u64);

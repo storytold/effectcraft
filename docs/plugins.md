@@ -346,6 +346,12 @@ apply the same memory and fuel limits, though they count instructions differentl
 First use can be slower and keeping both engines available takes extra memory.
 Measure a cold render separately from subsequent frames in the same process.
 
+Selecting a guarded effect starts a process-local cache namespace for rendered
+layers and frames, including dependent compositions. A fallback starts a fresh
+namespace. This allows reuse within a run, but a restart or fallback must render
+again instead of trusting earlier compiled pixels. Ordinary interpreter-only
+runs keep their existing cache keys. Decoded source media are unaffected.
+
 ### Rust plug-ins
 
 ```rust

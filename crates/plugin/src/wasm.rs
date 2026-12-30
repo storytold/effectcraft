@@ -16,6 +16,16 @@ const FUEL_BASE: u64 = 50_000_000;
 const FUEL_PER_PIXEL: u64 = 20_000;
 /// The most linear memory a plug-in instance may have (a 4K float frame is ~130 MB).
 const MAX_MEMORY: usize = 1 << 30;
+
+// Validate the whole guest allocation before reserving the host staging buffer.
+fn packed_size(pixels: usize, params: usize, frames: usize) -> Result<usize, String> {
+    let total = params.saturating_mul(8).saturating_add(pixels.saturating_mul(16).saturating_mul(frames));
+    if total > MAX_MEMORY {
+        return Err("frame too large for a 32-bit plug-in".into());
+    }
+    Ok(total)
+}
+
 /// The most elements one table of a plug-in may hold.
 const MAX_TABLE_ELEMENTS: usize = 1 << 16;
 /// The longest manifest read.
@@ -248,12 +258,9 @@ impl WasmPlugin {
         next: Option<(f64, &PluginImage)>,
     ) -> Result<(), String> {
         let n = frame.pixels.len();
-        let frame_bytes = n * 16;
         let frames = if self.abi == 1 { 1 } else { 3 };
-        let total = (params.flat.len() * 8).saturating_add(frame_bytes.saturating_mul(frames));
-        if total > i32::MAX as usize {
-            return Err("frame too large for a 32-bit plug-in".into());
-        }
+        let total = packed_size(n, params.flat.len(), frames)?;
+        let frame_bytes = n * 16;
         let mut buf = Vec::with_capacity(total);
         for v in params.flat {
             buf.extend_from_slice(&v.to_le_bytes());
@@ -351,6 +358,17 @@ impl EffectPlugin for WasmPlugin {
 #[cfg(test)]
 mod tests {
     use super::neighbour_times;
+
+    #[test]
+    fn guest_limit_includes_parameters_and_neighbour_slots() {
+        use super::{MAX_MEMORY, packed_size};
+        let pixels = MAX_MEMORY / 16;
+        assert_eq!(packed_size(pixels, 0, 1), Ok(MAX_MEMORY));
+        assert!(packed_size(pixels, 6, 1).is_err());
+        assert!(packed_size(pixels / 3 + 1, 0, 3).is_err());
+        assert!(packed_size(usize::MAX, 0, 3).is_err());
+        assert!(packed_size(1, usize::MAX, 1).is_err());
+    }
 
     /// NTSC frame times do not multiply back exactly; every frame boundary must still get the
     /// frames either side of it, never the frame itself.

@@ -14,7 +14,7 @@ workspace = true
 # it `load_wasm` reports that WebAssembly plug-ins are unavailable.
 wasm = ["dep:wasmi"]
 # Opt-in native experiment. Stock builds use only the interpreter.
-wasm-jit = ["wasm", "dep:wasmtime", "dep:sha2"]
+wasm-jit = ["wasm", "dep:wasmtime", "dep:sha2", "effectcraft-effects/plugin-cache-epochs"]
 
 [dependencies]
 effectcraft-effects = { workspace = true }

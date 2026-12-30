@@ -78,8 +78,10 @@ fn retry_uses_untouched_input_after_a_warm_failure() {
         let reference = sample(&plugin, 0.);
         let guard = plugin.guard.as_ref().unwrap();
         assert!(guard.matched.load(Ordering::Acquire));
+        let before = effectcraft_effects::plugin::cache_epoch();
         assert_eq!(sample(&plugin, 1.), reference);
         assert!(guard.disabled.load(Ordering::Acquire));
+        assert_ne!(effectcraft_effects::plugin::cache_epoch(), before);
         assert_eq!(sample(&plugin, 2.), reference);
     }
 }
