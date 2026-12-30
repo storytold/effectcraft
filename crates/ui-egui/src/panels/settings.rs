@@ -104,6 +104,9 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
             // chosen on the cards).
             Item::Setting { key: "appearance.appearanceMode", .. } => appearance_ui(app, ui, cur, t, acts),
             Item::Setting { key: "appearance.lightTheme" | "appearance.darkTheme", .. } => {}
+            Item::Setting { key: "project.defaultOcioConfig", .. } if !app.session.services.reads_ocio_configs() => {
+                ui.label(RichText::new(tr("Default OCIO Config is used in the desktop app only for now.")).color(t.text_dim));
+            }
             Item::Setting { key, label, kind, live } => {
                 let v = get(key);
                 let id = format!("settings.{key}");

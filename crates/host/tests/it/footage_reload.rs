@@ -44,6 +44,12 @@ fn save(path: &str, bytes: &[u8]) {
     std::fs::rename(&part, path).unwrap();
 }
 
+/// A host session that ignores this computer's `OCIO` variable: a new project would follow its
+/// config, and these tests compare unmanaged colours.
+fn session() -> Session {
+    Session { ocio_env: None, ..effectcraft_host::session() }
+}
+
 fn footage(s: &Session, id: ItemId) -> Footage {
     match &s.project.item(id).unwrap().kind {
         ItemKind::Footage(f) => f.clone(),
@@ -64,7 +70,7 @@ fn near(a: [f32; 3], b: [f32; 4]) -> bool {
 
 /// A flat file as footage in a comp of its size: (session, footage item, comp).
 fn flat_in_comp(path: &str) -> (Session, ItemId, ItemId) {
-    let mut s = effectcraft_host::session();
+    let mut s = session();
     let r = s.execute_checked("file.import", json!({"paths": [path]})).unwrap();
     let item = ItemId(r["items"][0].as_u64().unwrap());
     s.execute_checked("comp.new", json!({"name": "C", "width": 64, "height": 48, "frameRate": 30, "duration": 1})).unwrap();
@@ -92,7 +98,7 @@ fn reload_keeps_a_photoshop_layer_item_on_its_layer() {
     let mut d = WDoc::new(64, 48);
     d.layers = vec![WLayer::solid("Background", Rect::new(0, 0, 64, 48), RED), WLayer::solid("Patch", Rect::new(0, 0, 32, 48), BLUE)];
     std::fs::write(&path, write(&d)).unwrap();
-    let mut s = effectcraft_host::session();
+    let mut s = session();
     let r = s.execute_checked("file.import", json!({"paths": [path], "importAs": "compositionLayerSizes"})).unwrap();
     let cid = ItemId(r["comps"][0].as_u64().unwrap());
     let items: Vec<ItemId> = r["items"].as_array().unwrap().iter().filter_map(|v| v.as_u64()).map(ItemId).collect();
@@ -213,7 +219,7 @@ fn image_sequences_reload_by_themselves_only_with_all_footage() {
     let (a, b) = (tmp("seq_0001.png"), tmp("seq_0002.png"));
     png(&a, 255);
     png(&b, 255);
-    let mut s = effectcraft_host::session();
+    let mut s = session();
     let r = s.execute_checked("file.import", json!({"paths": [&a], "sequence": true})).unwrap();
     let item = ItemId(r["items"][0].as_u64().unwrap());
     assert_eq!(footage(&s, item).sequence.len(), 2, "imported as a sequence");
@@ -262,7 +268,7 @@ fn fresh_layered_composition_import_refreshes_its_sources() {
         let (red, blue) = (flat(RED, false), flat(BLUE, false));
         assert_eq!(red.len(), blue.len(), "the overwritten file has the same byte size");
         std::fs::write(&path, red).unwrap();
-        let mut s = effectcraft_host::session();
+        let mut s = session();
         let old_comp = layered_comp(&mut s, &path, import_as);
         assert!(near(pixel(&s, old_comp, 32, 24), RED));
         s.execute_checked("file.newProject", json!({})).unwrap();
@@ -282,7 +288,7 @@ fn layered_reimport_refreshes_existing_layers_and_keeps_unrelated_decoded_files(
     let other = tmp("layered-unchanged.psd");
     std::fs::write(&path, flat(RED, false)).unwrap();
     std::fs::write(&other, flat(GREEN, false)).unwrap();
-    let mut s = effectcraft_host::session();
+    let mut s = session();
     let comp = layered_comp(&mut s, &path, "compositionLayerSizes");
     let r = s.execute_checked("file.import", json!({"paths": [&other]})).unwrap();
     let other_item = ItemId(r["items"][0].as_u64().unwrap());
@@ -311,7 +317,7 @@ fn background_import_refreshes_layered_sources_before_the_probe_job_finishes() {
     let other = tmp("layered-background.png");
     std::fs::write(&path, flat(RED, false)).unwrap();
     image::RgbaImage::from_pixel(64, 48, image::Rgba([0, 255, 0, 255])).save(&other).unwrap();
-    let mut s = effectcraft_host::session();
+    let mut s = session();
     let comp = layered_comp(&mut s, &path, "compositionLayerSizes");
     assert!(near(pixel(&s, comp, 32, 24), RED));
     save(&path, &flat(BLUE, false));

@@ -224,6 +224,11 @@ pub struct ProjectSettings {
     /// Working Space (colour management). `None` = no colour management.
     #[serde(default)]
     pub working_space: Option<ColorSpace>,
+    /// Color ▸ OCIO Config: the `.ocio` file an OCIO-managed project works with. `None` = the
+    /// built-in config. The `OCIO` environment variable overrides it without changing it (see
+    /// `effectcraft_engine::ocio_project`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocio_config: Option<String>,
     /// Blend Colors Using 1.0 Gamma: layers blend in linear light (sources and effects stay in
     /// the working space's encoding).
     #[serde(default)]
@@ -274,6 +279,7 @@ impl Default for ProjectSettings {
             bit_depth: BitDepth::Bpc8,
             linearize: false,
             working_space: None,
+            ocio_config: None,
             blend_linear: false,
             time_display: TimeDisplayStyle::Timecode,
             frame_start: 0,

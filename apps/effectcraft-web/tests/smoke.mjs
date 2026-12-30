@@ -166,6 +166,38 @@ try {
     check(info.gpu.viewerOnGpu, "viewer frames on the GPU");
   }
 
+  // OCIO configs can't be read in the browser yet: choosing one says so, a project that stores one
+  // opens on the built-in config and keeps the path as saved, and Project Settings has no Browse….
+  const ocio = await js(`(async () => {
+    const field = async () => (await effectcraft.request("ui.elements", {prefix: "form.field.ocioConfig"})).map((e) => e.id).filter((id) => id !== "form.field.ocioConfigStatus");
+    const settings = async () => {
+      await effectcraft.request("ui.menu.invoke", {id: "file.projectSettings", params: {}});
+      await new Promise((r) => setTimeout(r, 500));
+      const ids = await field();
+      await effectcraft.request("ui.key", {key: "Escape"});
+      await new Promise((r) => setTimeout(r, 300));
+      return ids;
+    };
+    const refused = await effectcraft.execute("file.projectSettings", {ocioConfig: "/studio.ocio"}).then(() => null, (e) => String(e && e.message || e));
+    const none = await settings();
+    await effectcraft.saveToBrowser("/ocio-before.ecproj");
+    const project = JSON.parse(new TextDecoder().decode(effectcraft.readFile("/ocio-before.ecproj")));
+    Object.assign(project.settings, {ocio_config: "colour/studio.ocio", color_engine: "Ocio", working_space: "AcesCg"});
+    const path = await effectcraft.addFile(new File([JSON.stringify(project)], "ocio-stored.ecproj"));
+    const opened = await effectcraft.execute("file.open", {path});
+    const stored = await settings();
+    await effectcraft.saveToBrowser("/ocio-saved.ecproj");
+    const saved = JSON.parse(new TextDecoder().decode(effectcraft.readFile("/ocio-saved.ecproj"))).settings.ocio_config;
+    await effectcraft.execute("file.open", {path: "/ocio-before.ecproj"});
+    return {refused, none, opened: opened.ocio, stored, saved};
+  })()`);
+  report.steps.ocio = ocio;
+  check(ocio.refused?.includes("in the browser"), `choosing an OCIO config is refused: ${ocio.refused}`);
+  check(ocio.none.length === 0, `no OCIO config row: ${ocio.none}`);
+  check(ocio.opened.loaded === false && ocio.opened.error?.includes("in the browser"), `stored OCIO config: ${JSON.stringify(ocio.opened)}`);
+  check(ocio.stored.some((id) => id.endsWith(".clear")) && !ocio.stored.some((id) => id.endsWith(".browse")), `Clear without Browse…: ${ocio.stored}`);
+  check(ocio.saved === "colour/studio.ocio", `the stored path is kept: ${ocio.saved}`);
+
   // Comp pixels through the API.
   const f = await js("effectcraft.renderFrame({max_side: 480}).then(r => ({w: r.width, h: r.height, pngBytes: atob(r.png).length}))");
   report.steps.renderFrame = f;

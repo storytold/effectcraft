@@ -85,6 +85,18 @@ pub fn resolve(stored: &str, project: Option<&str>) -> Result<PathBuf, NotFollow
     })
 }
 
+impl crate::Session {
+    /// The document of the open project ([`document_of`]): the file its path led to when it was
+    /// opened or last saved, wherever a link there leads now.
+    pub(crate) fn document(&self) -> Option<String> {
+        self.path.as_deref().and_then(|path| match self.project_document.as_ref() {
+            Some((at, document)) if at == path => Some(document.clone()),
+            // no record for this path: where it leads now
+            _ => document_of(path).ok(),
+        })
+    }
+}
+
 /// Whether `p` is a Windows drive or share path, which a project cannot make absolute outside Windows.
 fn is_windows_rooted(p: &Path) -> bool {
     let s = p.to_string_lossy();
@@ -200,7 +212,7 @@ pub(crate) fn resolve_footage_of(p: &mut Project, pick: impl Fn(ItemId) -> bool,
 }
 
 /// The message for footage whose stored path is not followed.
-pub(crate) fn refusal(stored: &str, why: NotFollowed) -> String {
+pub fn refusal(stored: &str, why: NotFollowed) -> String {
     format!("the footage file {stored} is not opened: {why}")
 }
 

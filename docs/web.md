@@ -473,7 +473,7 @@ await effectcraft.saveToBrowser("/my-project.ecproj");            // File ▸ Op
 
 `apps/effectcraft-web/tests/smoke.mjs` drives headless Chrome over the DevTools protocol (Node ≥ 22,
 no npm packages): load, the GPU path (WebGPU → GPU compositor, viewer on the GPU), the demo comp
-in the viewer, `render.frame`, Render Queue GIF and PNG sequence (`.zip`) downloads, a background
+in the viewer, a project that stores an OCIO config, `render.frame`, Render Queue GIF and PNG sequence (`.zip`) downloads, a background
 render in a worker while measuring the page's event-loop gaps (must stay under 400 ms) and its
 progress, the AudioContext starting on a (simulated) key press and a tone playing through it
 with the meters moving, Save As and re-opening the saved project, a script opening a file from
@@ -551,3 +551,5 @@ layer buffers through the disk store and the prefetch plan (`remote.rs`
 - A layer buffer is fetched from disk only after some worker missed it in a recent frame (the
   first frame after a reload renders its layers).
 - Cancelling an analysis drops its partial result (the worker is terminated).
+- OCIO config files can't be read: Project Settings offers no config to choose, `file.projectSettings`
+  refuses one, and a project that stores one uses the built-in ACES config and keeps the path.
