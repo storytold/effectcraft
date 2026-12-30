@@ -120,3 +120,46 @@ fn a_name_in_a_deeply_nested_row_is_drawn() {
     assert_eq!(drawn_name(&h, at).1, "Position");
     assert!(assert_names_end_before_values(&h, &props) > 5);
 }
+
+/// An inline layer rename field stays inside its row so the next row cannot cover its bottom edge.
+#[test]
+fn a_layer_rename_field_stays_inside_its_row() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"width": 320, "height": 180, "duration": 4})).unwrap();
+    let bottom = s.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
+    let top = s.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [top]})).unwrap();
+    let mut app = EffectcraftApp::new(s);
+    app.show_panel(PanelKind::Timeline);
+    let mut h = Harness::builder().with_size(vec2(1280.0, 720.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| app);
+    h.run_steps(3);
+    let top_row = rect(&h, &format!("timeline.layer.{top}.row")).unwrap();
+    let bottom_row = rect(&h, &format!("timeline.layer.{bottom}.row")).unwrap();
+    assert!(bottom_row.min.y >= top_row.max.y, "bottom row ({bottom_row:?}) sits below top row ({top_row:?})");
+    h.event(Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+    h.event(Event::Key { key: egui::Key::Enter, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(3);
+    let edit = rect(&h, &format!("timeline.layer.{top}.nameEdit")).expect("Enter opened the layer rename field");
+    assert!(edit.min.y >= top_row.min.y, "rename field top ({}) is above row top ({})", edit.min.y, top_row.min.y);
+    assert!(edit.max.y <= top_row.max.y - 1.0, "rename field bottom ({}) overlaps row divider / next row ({})", edit.max.y, top_row.max.y);
+    assert!(edit.max.y <= bottom_row.min.y, "rename field bottom ({}) extends into the next row ({})", edit.max.y, bottom_row.min.y);
+}
+
+/// An inline group rename field in the Timeline stays inside its row.
+#[test]
+fn a_group_rename_field_stays_inside_its_row() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"width": 320, "height": 180, "duration": 4})).unwrap();
+    let layer = s.execute("layer.newSolid", json!({})).unwrap()["layer"].as_u64().unwrap();
+    let fx = s.execute("effect.apply", json!({"layer": layer, "effect": "Gaussian Blur"})).unwrap()["effects"][0].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [layer]})).unwrap();
+    s.execute("prop.select", json!({"layer": layer, "prop": fx, "selectKeys": false})).unwrap();
+    let (mut h, _) = open_harness(s);
+    let row = rect(&h, &format!("timeline.group.{fx}.name")).expect("effect group row is drawn");
+    h.event(Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+    h.event(Event::Key { key: egui::Key::Enter, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(3);
+    let edit = rect(&h, &format!("timeline.group.{fx}.nameEdit")).expect("Enter opened the group rename field");
+    assert!(edit.min.y >= row.min.y, "group rename field top ({}) is above row top ({})", edit.min.y, row.min.y);
+    assert!(edit.max.y <= row.max.y - 1.0, "group rename field bottom ({}) overlaps row divider ({})", edit.max.y, row.max.y);
+}
