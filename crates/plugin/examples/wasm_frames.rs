@@ -1,6 +1,7 @@
 //! Measure a registered effect on the same inputs across builds. See docs/plugins.md.
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use effectcraft_effects::plugin::{PluginHost, flatten_params, plugin};
@@ -90,6 +91,20 @@ impl Reference {
     }
 }
 
+// Close the writer before removing a failed recording. Never remove a reference
+// that was already there, even if opening it for recording failed.
+fn record(path: &Path, render: impl FnOnce(&mut Reference) -> Result<(), String>) -> Result<(), String> {
+    let file = File::create_new(path).map_err(|e| e.to_string())?;
+    let mut output = Reference::Record(BufWriter::new(file));
+    let result = render(&mut output).and_then(|()| output.finish());
+    if let Err(error) = &result
+        && let Err(cleanup) = fs::remove_file(path)
+    {
+        return Err(format!("{error}; could not remove partial reference: {cleanup}"));
+    }
+    result
+}
+
 fn main() -> Result<(), String> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     let [mode, path, reference] = args.as_slice() else {
@@ -100,11 +115,6 @@ fn main() -> Result<(), String> {
     let spec = load_wasm(&bytes, "benchmark")?;
     let effect = plugin(spec.id).ok_or("plug-in did not register")?;
     let load = start.elapsed();
-    let mut output = match mode.to_str() {
-        Some("record") => Reference::Record(BufWriter::new(File::create_new(reference).map_err(|e| e.to_string())?)),
-        Some("check") => Reference::Check(BufReader::new(File::open(reference).map_err(|e| e.to_string())?)),
-        _ => return Err("expected record or check".into()),
-    };
     // Odd dimensions catch row ends without making a large reference file.
     let (width, height) = (641, 359);
     let layer_size = [f64::from(width), f64::from(height)];
@@ -114,22 +124,56 @@ fn main() -> Result<(), String> {
     let params = PluginParams { manifest, flat: &flat, texts: &[] };
     let mut timings = [Duration::ZERO; COUNT];
     let mut changed = false;
-    for (index, elapsed) in timings.iter_mut().enumerate() {
-        seq.index = index;
-        let src = &seq.frames[index].pixels;
-        let mut pixels = src.clone();
-        let mut frame = PluginFrame { width, height, pixels: &mut pixels, scale: 1.0, origin: [0.0; 2], layer_size };
-        let start = Instant::now();
-        effect.render_v2(&mut frame, &params, seq.time(), &seq)?;
-        *elapsed = start.elapsed();
-        changed |= frame.pixels != src.as_slice();
-        output.frame(index, &frame)?;
+    let mut render = |output: &mut Reference| -> Result<(), String> {
+        for (index, elapsed) in timings.iter_mut().enumerate() {
+            seq.index = index;
+            let src = &seq.frames[index].pixels;
+            let mut pixels = src.clone();
+            let mut frame = PluginFrame { width, height, pixels: &mut pixels, scale: 1.0, origin: [0.0; 2], layer_size };
+            let start = Instant::now();
+            effect.render_v2(&mut frame, &params, seq.time(), &seq)?;
+            *elapsed = start.elapsed();
+            changed |= frame.pixels != src.as_slice();
+            output.frame(index, &frame)?;
+        }
+        Ok(())
+    };
+    match mode.to_str() {
+        Some("record") => record(Path::new(reference), render)?,
+        Some("check") => {
+            let mut output = Reference::Check(BufReader::new(File::open(reference).map_err(|e| e.to_string())?));
+            render(&mut output)?;
+            output.finish()?;
+        }
+        _ => return Err("expected record or check".into()),
     }
-    output.finish()?;
     let warm = timings[1..].iter().sum::<Duration>() / (COUNT as u32 - 1);
     println!("{}  load {load:?}  first {:?}  warm mean {warm:?}", spec.id, timings[0]);
     if !changed {
         eprintln!("No pixels changed at default parameters. This may only measure passing frames through the host.");
     }
     Ok(())
+}
+
+#[test]
+fn failed_recording_can_be_retried_without_overwriting_a_baseline() {
+    let path = std::env::temp_dir().join(format!(
+        "wasm-frames-{}-{:?}.rgba",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let write = |output: &mut Reference| {
+        let Reference::Record(writer) = output else { unreachable!() };
+        writer.write_all(b"frame").unwrap();
+        Ok(())
+    };
+    let error = record(&path, |output| {
+        write(output)?;
+        Err("render failed".into())
+    });
+    assert_eq!(error.unwrap_err(), "render failed");
+    record(&path, write).unwrap();
+    assert!(record(&path, write).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"frame");
+    fs::remove_file(path).unwrap();
 }
