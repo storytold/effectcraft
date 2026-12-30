@@ -396,6 +396,21 @@ pub fn layout_doc(doc: &TextDoc) -> TextLayout {
 }
 
 impl TextLayout {
+    /// The content box of every line that shows a character, in layer space, top line first: as
+    /// wide as the line's laid-out content (leading spaces count, trailing spaces do not) and as
+    /// tall as the line's font height (ascent to descent) at the Vertical Scale and baseline shift
+    /// of its characters ([`Line::content`]), so letters with and without descenders give the same
+    /// height, and stretched, raised and lowered letters stay inside. A line that is empty or holds
+    /// only spaces has none.
+    /// The line metrics do not describe vertical text, whose characters are placed one by one.
+    pub fn line_content_rects(&self) -> Vec<kurbo::Rect> {
+        let rect = |l: &Line| {
+            let [above, below] = l.content?;
+            let base = l.baseline as f64;
+            Some(self.to_layer.transform_rect_bbox(kurbo::Rect::new(l.x as f64, base - above, (l.x + l.width) as f64, base + below)))
+        };
+        self.layout.lines.iter().filter_map(rect).collect()
+    }
     /// Character index of byte offset `b`.
     pub fn char_of_byte(&self, b: usize) -> usize {
         self.byte_of_char.partition_point(|x| *x < b).min(self.chars)
@@ -562,6 +577,37 @@ pub fn char_glyph_style(s: &CharStyle, ch: char) -> (BezPath, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A baseline shift or superscript moves a letter by its full amount while the Vertical Scale
+    /// stretches only its outline: the content box still holds the letters, and is no taller than
+    /// the scaled font around them.
+    #[test]
+    fn content_box_holds_shifted_letters_at_any_vertical_scale() {
+        // The figure has a superscript glyph of its own in the font; the letters have none.
+        let plain = |v_scale| TextDoc { text: "Hg2".into(), size: 40.0, v_scale, ..Default::default() };
+        for v_scale in [50.0, 100.0, 200.0] {
+            let level = layout_doc(&plain(v_scale)).line_content_rects()[0].height();
+            let shifted = |shift| TextDoc { baseline_shift: shift, ..plain(v_scale) };
+            let mut superscript = plain(v_scale);
+            superscript.apply_style_all(|s| s.baseline = BaselineOption::Superscript);
+            // One letter raised, the other on the baseline.
+            let mut mixed = plain(v_scale);
+            mixed.apply_style(0..1, |s| s.baseline_shift = 100.0);
+            for (name, doc, one_height) in
+                [("up", shifted(100.0), true), ("down", shifted(-100.0), true), ("superscript", superscript, false), ("mixed", mixed, false)]
+            {
+                let l = layout_doc(&doc);
+                let rect = l.line_content_rects()[0];
+                for g in &l.glyphs {
+                    let ink = kurbo::Shape::bounding_box(&g.path) + g.origin.to_vec2();
+                    assert!(rect.y0 <= ink.y0 + 0.5 && rect.y1 >= ink.y1 - 0.5, "{name} at {v_scale}%: {:?} {ink:?} outside {rect:?}", g.ch);
+                }
+                if one_height {
+                    assert!((rect.height() - level).abs() < 1e-3, "{name} at {v_scale}%: {} tall, {level} without the shift", rect.height());
+                }
+            }
+        }
+    }
 
     #[test]
     fn outline_scale_tracks_face_and_style_changes() {

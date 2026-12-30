@@ -1274,7 +1274,7 @@ fn touching_glyphs_join_without_a_seam() {
         }
     };
     let draw = |glyphs: Vec<PlacedGlyph>, blend: BlendMode| {
-        let geom = TextGeom { doc: TextDoc::default(), glyphs, fill_stroke: 0, blend };
+        let geom = TextGeom { doc: TextDoc::default(), glyphs, fill_stroke: 0, blend, background: BackgroundState::None };
         let mut img = crate::Image::new(24, 20);
         draw_glyphs(&geom, &mut img, &Mat3::IDENTITY, 1.0, None);
         img
@@ -1343,7 +1343,7 @@ fn faux_bold_under_a_non_uniform_scale() {
         char_index: 0,
         rest: [0.0; 2],
     };
-    let geom = |glyphs| TextGeom { doc: TextDoc::default(), glyphs, fill_stroke: 0, blend: BlendMode::Normal };
+    let geom = |glyphs| TextGeom { doc: TextDoc::default(), glyphs, fill_stroke: 0, blend: BlendMode::Normal, background: BackgroundState::None };
     assert_eq!(runs(&geom(vec![glyph(2.0), glyph(6.0)])).len(), 2, "bold glyphs stretched unevenly are drawn one by one");
     // x 6..10 → 54..90, grown by 2 × 9 = 18 → 36..108; y 4..16 grown by 2 → 2..18.
     let mut img = crate::Image::new(120, 24);
@@ -1461,4 +1461,412 @@ fn selector_evaluations_are_counted_across_the_layer_not_timed() {
     // Taken by any animator's selectors in turn; the fourth finds none, and stays none.
     assert!([b.take(), b.take(), b.take()].iter().all(|t| *t));
     assert!(!b.take() && !b.take());
+}
+
+/// Give `l` a Background (`text/background`, just before `animators`), as
+/// `layer.setTextBackground` does.
+fn with_background(p: &mut Project, l: &mut Layer) {
+    let mut next = p.next_id;
+    let g = build::text_background(&mut Ids(&mut next));
+    p.next_id = next;
+    let text = l.props.sub_mut("text").unwrap();
+    let at = text.children.iter().position(|n| n.match_id() == "animators").unwrap_or(text.children.len());
+    text.children.insert(at, g.into());
+}
+
+/// A text layer and the same layer with a Background of padding `pad` (x, y), in a 400 × 200 comp.
+fn plain_and_boxed(d: TextDoc, pad: [f64; 2]) -> (Project, ItemId, Layer, Layer) {
+    let (mut p, cid, comp) = setup(400, 200);
+    let plain = text_layer(&mut p, &comp, d);
+    let mut boxed = plain.clone();
+    with_background(&mut p, &mut boxed);
+    set(&mut boxed, "text/background/paddingX", Value::Scalar(pad[0]));
+    set(&mut boxed, "text/background/paddingY", Value::Scalar(pad[1]));
+    (p, cid, plain, boxed)
+}
+
+/// The rectangles of a drawn Background.
+fn drawn(state: BackgroundState) -> TextBackground {
+    match state {
+        BackgroundState::Drawn(b) => b,
+        other => panic!("the Background is not drawn: {other:?}"),
+    }
+}
+
+/// The one rectangle of a Whole Text Background around `d` with padding `pad` on every side.
+fn background_rect(d: TextDoc, pad: f64) -> kurbo::Rect {
+    let (p, cid, _, boxed) = plain_and_boxed(d, [pad, pad]);
+    let b = drawn(background(&ctx(&p, cid, 0.0), &boxed));
+    assert_eq!(b.rects.len(), 1, "Whole Text is one rectangle: {:?}", b.rects);
+    b.rects[0]
+}
+
+/// How far `b`'s pixels sit from `a`'s (whole pixels: the Background only adds whole pixels
+/// around the glyph buffer, so the glyphs land on the same pixel grid).
+fn buffer_shift(a: &Buf, b: &Buf) -> [i64; 2] {
+    let d = [b.offset[0] - a.offset[0], b.offset[1] - a.offset[1]];
+    assert!((d[0] - d[0].round()).abs() < 1e-6 && (d[1] - d[1].round()).abs() < 1e-6, "the glyphs keep their pixel grid: {d:?}");
+    [d[0].round() as i64, d[1].round() as i64]
+}
+
+/// Rule 13 (Show off keeps the settings) and rule 1: a Background that is off draws nothing.
+#[test]
+fn text_background_off_changes_nothing() {
+    let (p, cid, plain, mut off) = plain_and_boxed(doc("Hi", 60.0), [10.0, 6.0]);
+    set(&mut off, "text/background/enabled", Value::Bool(false));
+    let c = ctx(&p, cid, 0.0);
+    let (a, b) = (render(&c, &plain, 1.0), render(&c, &off, 1.0));
+    assert_eq!((a.img.width, a.img.height, a.offset), (b.img.width, b.img.height, b.offset));
+    assert!(a.img.data == b.img.data, "the same pixels as without a Background");
+    assert_eq!(background(&c, &off), BackgroundState::None);
+}
+
+/// Rule 2: the box is behind the letters, around them, and the letters keep their pixels.
+#[test]
+fn text_background_covers_the_text_and_sits_behind_it() {
+    let (p, cid, plain, mut boxed) = plain_and_boxed(TextDoc { fill: [1.0; 4], ..doc("Hi", 60.0) }, [10.0, 6.0]);
+    set(&mut boxed, "text/background/color", Value::Color([1.0, 0.0, 0.0, 1.0]));
+    set(&mut boxed, "text/background/opacity", Value::Scalar(100.0));
+    let c = ctx(&p, cid, 0.0);
+    let (a, b) = (render(&c, &plain, 1.0), render(&c, &boxed, 1.0));
+    let [dx, dy] = buffer_shift(&a, &b);
+    let (ga, gb) = (alpha_bbox(&a.img).unwrap(), alpha_bbox(&b.img).unwrap());
+    // The letters' bounds, in the boxed buffer's pixels.
+    let ga = [ga[0] + dx, ga[1] + dy, ga[2] + dx, ga[3] + dy];
+    assert!(gb[0] < ga[0] - 5 && gb[1] < ga[1] && gb[2] > ga[2] + 5 && gb[3] > ga[3], "the box reaches past the letters on every side: {ga:?} in {gb:?}");
+    let mut solid = 0;
+    for y in 0..a.img.height as i64 {
+        for x in 0..a.img.width as i64 {
+            let px = a.img.get(x, y);
+            if px[3] >= 1.0 {
+                solid += 1;
+                assert_eq!(b.img.get(x + dx, y + dy), px, "a letter pixel at ({x}, {y}) keeps its value");
+            }
+        }
+    }
+    assert!(solid > 100, "the letters have solid pixels: {solid}");
+    // Between the letters' left edge and the box's: the box alone, solid red.
+    let beside = b.img.get(gb[0] + 3, (gb[1] + gb[3]) / 2);
+    assert!(gb[0] + 3 < ga[0], "{ga:?} {gb:?}");
+    assert!(beside[0] > 0.999 && beside[1] < 0.001 && beside[2] < 0.001 && beside[3] > 0.999, "{beside:?}");
+    // Under a letter's soft edge the box shows through, so no pixel inside the box is see-through.
+    for y in gb[1] + 2..gb[3] - 1 {
+        for x in gb[0] + 2..gb[2] - 1 {
+            assert!(b.img.get(x, y)[3] > 0.999, "a hole in the box at ({x}, {y}): {:?}", b.img.get(x, y));
+        }
+    }
+}
+
+/// Rules 4, 5 and 8: the box comes from the laid-out text, and Padding grows it on every side.
+#[test]
+fn text_background_follows_text_size_and_tracking() {
+    let base = background_rect(doc("Hi", 40.0), 0.0);
+    assert!(base.width() > 10.0 && base.height() > 30.0, "{base:?}");
+    let longer = background_rect(doc("Hi there", 40.0), 0.0);
+    assert!(longer.width() > base.width() + 40.0 && (longer.height() - base.height()).abs() < 1e-6, "more text is wider: {base:?} {longer:?}");
+    let bigger = background_rect(doc("Hi", 80.0), 0.0);
+    assert!(bigger.width() > base.width() * 1.5 && bigger.height() > base.height() * 1.5, "a bigger size is wider and taller: {base:?} {bigger:?}");
+    let tracked = background_rect(TextDoc { tracking: 500.0, ..doc("Hi", 40.0) }, 0.0);
+    assert!(tracked.width() > base.width() + 10.0, "tracking is wider: {base:?} {tracked:?}");
+    // The height is the font's, not the ink's: descenders do not change it.
+    let (ace, apg) = (background_rect(doc("ace", 40.0), 0.0), background_rect(doc("apg", 40.0), 0.0));
+    assert!((ace.height() - apg.height()).abs() < 1e-6 && (ace.y0 - apg.y0).abs() < 1e-6, "{ace:?} {apg:?}");
+    // Padding p: p more on each of the four sides.
+    let padded = background_rect(doc("Hi", 40.0), 7.0);
+    for (got, want) in [(padded.x0, base.x0 - 7.0), (padded.y0, base.y0 - 7.0), (padded.x1, base.x1 + 7.0), (padded.y1, base.y1 + 7.0)] {
+        assert!((got - want).abs() < 1e-6, "{base:?} {padded:?}");
+    }
+    // The box holds the letters' outlines (plain Latin in the bundled font).
+    let (p, cid, plain, _) = plain_and_boxed(doc("Hi", 40.0), [0.0, 0.0]);
+    let ink = bounds_of(&glyph_paths(&ctx(&p, cid, 0.0), &plain));
+    assert!(base.x0 <= ink.x0 + 0.5 && base.x1 >= ink.x1 - 0.5 && base.y0 < ink.y0 && base.y1 > ink.y1, "{ink:?} in {base:?}");
+}
+
+/// Rule 9: no text, or spaces only: no box, and the layer renders as it does without one.
+#[test]
+fn text_background_empty_text_draws_nothing() {
+    for text in ["", "   "] {
+        let (p, cid, plain, boxed) = plain_and_boxed(doc(text, 60.0), [10.0, 6.0]);
+        let c = ctx(&p, cid, 0.0);
+        assert_eq!(background(&c, &boxed), BackgroundState::None, "{text:?}");
+        let (a, b) = (render(&c, &plain, 1.0), render(&c, &boxed, 1.0));
+        assert_eq!((a.img.width, a.img.height), (b.img.width, b.img.height), "{text:?}");
+        assert!(a.img.data == b.img.data, "{text:?}");
+    }
+}
+
+/// Rule 15: where a straight box would be wrong it is not drawn at all, with a reason; the layer
+/// then looks exactly as without a Background.
+#[test]
+fn text_background_is_not_drawn_where_it_would_be_wrong() {
+    let mut reasons = Vec::new();
+    let mut check = |name: &str, change: &dyn Fn(&mut Project, &mut Layer)| {
+        let (mut p, cid, mut plain, mut boxed) = plain_and_boxed(doc("PATH", 30.0), [10.0, 6.0]);
+        change(&mut p, &mut plain);
+        change(&mut p, &mut boxed);
+        let c = ctx(&p, cid, 0.0);
+        let BackgroundState::NotDrawn(reason) = background(&c, &boxed) else { panic!("{name}: {:?}", background(&c, &boxed)) };
+        assert!(!reason.is_empty() && !reasons.contains(&reason), "{name}: its own reason, {reason:?} after {reasons:?}");
+        reasons.push(reason);
+        let (a, b) = (render(&c, &plain, 1.0), render(&c, &boxed, 1.0));
+        assert_eq!((a.img.width, a.img.height, a.offset), (b.img.width, b.img.height, b.offset), "{name}");
+        assert!(a.img.data == b.img.data, "{name}: the same pixels as without a Background");
+    };
+    check("text on a path", &|p, l| {
+        mask(p, l, &[[100.0, 20.0], [100.0, 380.0]], false);
+        set(l, "text/pathOptions/path", Value::Enum(1));
+    });
+    check("vertical text", &|_, l| {
+        let Value::Text(d) = &mut l.props.prop_mut("text/sourceText").unwrap().value else { panic!() };
+        d.vertical = true;
+    });
+    check("per-character 3D", &|_, l| {
+        l.switches.three_d = true;
+        set(l, "text/perChar3d", Value::Bool(true));
+    });
+    // Path Options names a mask that is not there: the text stays straight, so the box is drawn.
+    let (p, cid, _, mut boxed) = plain_and_boxed(doc("PATH", 30.0), [10.0, 6.0]);
+    set(&mut boxed, "text/pathOptions/path", Value::Enum(1));
+    assert_eq!(drawn(background(&ctx(&p, cid, 0.0), &boxed)).rects.len(), 1);
+}
+
+/// The Background rectangles of `d` with Fit To = Each Line and no padding, top line first.
+fn line_rects(d: TextDoc) -> Vec<kurbo::Rect> {
+    let (p, cid, _, mut boxed) = plain_and_boxed(d, [0.0, 0.0]);
+    set(&mut boxed, "text/background/fit", Value::Enum(1));
+    drawn(background(&ctx(&p, cid, 0.0), &boxed)).rects
+}
+
+/// The outline bounds of each line's visible characters in the plain layout, top line first.
+fn line_inks(d: &TextDoc) -> Vec<kurbo::Rect> {
+    let lay = layout_doc(d);
+    let mut out: Vec<Option<kurbo::Rect>> = vec![None; lay.lines];
+    for g in lay.glyphs.iter().filter(|g| !g.is_space && !g.path.elements().is_empty()) {
+        let b = kurbo::Shape::bounding_box(&g.path) + g.origin.to_vec2();
+        out[g.line_index] = Some(out[g.line_index].map_or(b, |a| a.union(b)));
+    }
+    out.into_iter().flatten().collect()
+}
+
+/// Rule 3: Each Line gives one box per line that shows a character; Whole Text one box around them.
+#[test]
+fn text_background_each_line_boxes_only_lines_with_text() {
+    for text in ["AB\n\nCDEF", "AB\n   \nCDEF"] {
+        let lines = line_rects(doc(text, 40.0));
+        assert_eq!(lines.len(), 2, "{text:?}: a line without a visible character has no box: {lines:?}");
+        assert!(lines[1].width() > lines[0].width() + 20.0, "{text:?}: the longer line has the wider box: {lines:?}");
+        assert!(lines[1].y0 > lines[0].y1 + 20.0, "{text:?}: the empty line between them stays open: {lines:?}");
+        let whole = background_rect(doc(text, 40.0), 0.0);
+        assert_eq!(whole, lines[0].union(lines[1]), "{text:?}: Whole Text is one box around the line boxes");
+    }
+    // Lines that follow each other are in reading order, one line height apart. (Each box is
+    // the font's height, ascent to descent, which can be a hair taller than the default line
+    // spacing: neighbours may then touch by part of a pixel, filled as one shape.)
+    let lines = line_rects(doc("AB\nCDEF\nG", 40.0));
+    assert_eq!(lines.len(), 3);
+    assert!(lines.windows(2).all(|w| w[1].y0 >= w[0].y1 - 1.0 && w[1].y0 > w[0].y0 + 0.9 * w[0].height()), "{lines:?}");
+}
+
+/// Rule 7: line boxes that overlap are filled as one shape: the overlap is not darker.
+#[test]
+fn text_background_overlapping_lines_do_not_darken() {
+    let (p, cid, plain, mut boxed) = plain_and_boxed(TextDoc { fill: [1.0; 4], ..doc("AB\nCD", 40.0) }, [30.0, 30.0]);
+    set(&mut boxed, "text/background/fit", Value::Enum(1));
+    set(&mut boxed, "text/background/color", Value::Color([1.0, 0.0, 0.0, 1.0]));
+    set(&mut boxed, "text/background/opacity", Value::Scalar(50.0));
+    let c = ctx(&p, cid, 0.0);
+    let rects = drawn(background(&c, &boxed)).rects;
+    assert!(rects.len() == 2 && rects[1].y0 < rects[0].y1 - 20.0, "the two boxes overlap: {rects:?}");
+    let (a, b) = (render(&c, &plain, 1.0), render(&c, &boxed, 1.0));
+    let [dx, dy] = buffer_shift(&a, &b);
+    let (mut most, mut filled) = (0.0f32, 0);
+    for y in 0..b.img.height as i64 {
+        for x in 0..b.img.width as i64 {
+            // Only where no letter is: there the picture is the box alone.
+            if a.img.get(x - dx, y - dy)[3] == 0.0 {
+                let alpha = b.img.get(x, y)[3];
+                most = most.max(alpha);
+                filled += usize::from(alpha > 0.45);
+            }
+        }
+    }
+    assert!(most < 0.51, "no pixel is darker than one box at 50 %: {most}");
+    assert!(filled > 2000, "and the boxes are filled at 50 %: {filled} pixels");
+    // The middle of the overlap is one of them.
+    let mid = [(rects[0].x0 + 8.0 + b.offset[0]) as i64, ((rects[1].y0 + rects[0].y1) / 2.0 + b.offset[1]) as i64];
+    let px = b.img.get(mid[0], mid[1]);
+    assert!((px[3] - 0.5).abs() < 0.01 && (px[0] - 0.5).abs() < 0.01, "{px:?} at {mid:?}");
+}
+
+/// Rule 8: the box sits where the line sits, for every alignment and for right-to-left text.
+#[test]
+fn text_background_alignment_and_direction_place_the_box() {
+    use effectcraft_keyframe::{Direction, Justify};
+    let centred = background_rect(TextDoc { justify: Justify::Center, ..doc("Hello", 40.0) }, 0.0);
+    assert!(centred.x0 < -20.0 && centred.x1 > 20.0 && (centred.x0 + centred.x1).abs() < 1.0, "centred text: the box is centred on the origin: {centred:?}");
+    let right = background_rect(TextDoc { justify: Justify::Right, ..doc("Hello", 40.0) }, 0.0);
+    assert!(right.x1 < 1.0 && right.x0 < -40.0, "right-aligned text: the box is left of the origin: {right:?}");
+    assert!((centred.width() - right.width()).abs() < 1e-3, "{centred:?} {right:?}");
+    for justify in [Justify::Left, Justify::Center, Justify::Right] {
+        for direction in [Direction::Ltr, Direction::Rtl] {
+            let d = TextDoc { justify, direction, ..doc("Hello\nHi there you", 40.0) };
+            let (rects, inks) = (line_rects(d.clone()), line_inks(&d));
+            assert_eq!((rects.len(), inks.len()), (2, 2), "{justify:?} {direction:?}");
+            for (r, ink) in rects.iter().zip(&inks) {
+                // The box holds its line's letters, and hugs them: no wider than the ink and a
+                // side bearing on each side (plain Latin in the bundled font).
+                assert!(r.x0 <= ink.x0 + 0.5 && r.x1 >= ink.x1 - 0.5 && r.y0 < ink.y0 && r.y1 > ink.y1, "{justify:?} {direction:?}: {ink:?} in {r:?}");
+                assert!(r.width() < ink.width() + 12.0, "{justify:?} {direction:?}: {ink:?} in {r:?}");
+            }
+        }
+    }
+}
+
+/// Rule 8: paragraph text: the boxes hug the wrapped lines, not the paragraph frame, and follow
+/// the frame's width and the line spacing.
+#[test]
+fn text_background_paragraph_text_rewraps() {
+    let para = |width: f64, leading: Option<f64>| TextDoc {
+        box_size: Some([width, 600.0]),
+        box_pos: [-50.0, -40.0],
+        leading,
+        ..doc("one two three four five six", 30.0)
+    };
+    let block = |r: &[kurbo::Rect]| r.iter().copied().reduce(|a, b| a.union(b)).unwrap();
+    let (wide, narrow) = (line_rects(para(320.0, None)), line_rects(para(130.0, None)));
+    assert!(wide.len() >= 2 && narrow.len() > wide.len(), "a narrower frame wraps into more lines: {} → {}", wide.len(), narrow.len());
+    assert!(block(&narrow).height() > block(&wide).height() + 20.0);
+    for (width, rects) in [(320.0, &wide), (130.0, &narrow)] {
+        for r in rects {
+            assert!(r.x0 >= -50.0 - 0.5 && r.x1 <= -50.0 + width + 0.5, "inside the frame's width {width}: {r:?}");
+        }
+        assert!(rects.iter().any(|r| r.width() < width - 20.0), "a box is as wide as its line, not as the frame: {rects:?}");
+        // The first box starts at the frame's top, give or take the part of the font's ascent
+        // that reaches above the first line (the layout places that line by its letters).
+        assert!((block(rects).y0 + 40.0).abs() < 30.0 * 0.5, "{rects:?}");
+        // Each box holds its line's letters.
+        for (r, ink) in rects.iter().zip(&line_inks(&para(width, None))) {
+            assert!(r.x0 <= ink.x0 + 0.5 && r.x1 >= ink.x1 - 0.5 && r.y0 < ink.y0 && r.y1 > ink.y1, "{ink:?} in {r:?}");
+        }
+    }
+    let spaced = line_rects(para(320.0, Some(90.0)));
+    assert!(spaced.len() == wide.len() && block(&spaced).height() > block(&wide).height() + 20.0, "more line spacing: a taller block");
+}
+
+/// Rule 6: Roundness rounds the corners and stops at half of the box's short side.
+#[test]
+fn text_background_radius_is_limited() {
+    let picture = |radius: f64| {
+        let (p, cid, _, mut boxed) = plain_and_boxed(TextDoc { fill: [1.0; 4], ..doc("Hello", 40.0) }, [10.0, 10.0]);
+        set(&mut boxed, "text/background/color", Value::Color([1.0, 0.0, 0.0, 1.0]));
+        set(&mut boxed, "text/background/opacity", Value::Scalar(100.0));
+        set(&mut boxed, "text/background/radius", Value::Scalar(radius));
+        let c = ctx(&p, cid, 0.0);
+        (drawn(background(&c, &boxed)), render(&c, &boxed, 1.0))
+    };
+    let (square, sharp) = picture(0.0);
+    let (pill, round) = picture(900.0);
+    let short = square.rects[0].height().min(square.rects[0].width());
+    assert!(square.radius == 0.0 && pill.radius > 10.0 && pill.radius <= short / 2.0 + 1e-9, "{} of a short side {short}", pill.radius);
+    let (bs, br) = (alpha_bbox(&sharp.img).unwrap(), alpha_bbox(&round.img).unwrap());
+    assert!(bs.iter().zip(&br).all(|(s, r)| (s - r).abs() <= 1), "the rounded box keeps the box's bounds: {bs:?} {br:?}");
+    let mid = (bs[1] + bs[3]) / 2;
+    assert!(sharp.img.get(bs[0] + 1, bs[1] + 1)[3] > 0.99, "radius 0: the corner is filled");
+    assert!(round.img.get(bs[0] + 1, bs[1] + 1)[3] < 0.01 && round.img.get(bs[2] - 1, bs[3] - 1)[3] < 0.01, "a large radius: the corners are empty");
+    assert!(round.img.get(bs[0] + 2, mid)[3] > 0.9 && round.img.get((bs[0] + bs[2]) / 2, bs[1] + 2)[3] > 0.99, "and the box's middle reaches its sides");
+}
+
+/// Rule 17: values a key, an expression or a project file can hold are limited when the box is
+/// drawn: nothing crashes and no huge buffer is asked for.
+#[test]
+fn text_background_bad_values_are_limited() {
+    let base = background_rect(doc("Hi", 40.0), 0.0);
+    let state = |values: &[(&str, Value)]| {
+        let (p, cid, _, mut boxed) = plain_and_boxed(doc("Hi", 40.0), [0.0, 0.0]);
+        for (m, v) in values {
+            set(&mut boxed, &format!("text/background/{m}"), v.clone());
+        }
+        let c = ctx(&p, cid, 0.0);
+        let buf = render(&c, &boxed, 1.0);
+        (background(&c, &boxed), buf.img.width, buf.img.height)
+    };
+    let (big, w, h) = state(&[
+        ("paddingX", Value::Scalar(1e300)),
+        ("paddingY", Value::Scalar(-5.0)),
+        ("radius", Value::Scalar(-1.0)),
+        ("opacity", Value::Scalar(1e9)),
+        ("fit", Value::Enum(99)),
+        ("color", Value::Color([9.0, -3.0, 0.25, 5.0])),
+    ]);
+    let big = drawn(big);
+    assert_eq!(big.rects.len(), 1, "an unknown Fit To is Whole Text");
+    let r = big.rects[0];
+    let grown = [base.x0 - r.x0, r.x1 - base.x1];
+    assert!(grown.iter().all(|g| *g > 500.0 && *g <= 1000.0 + 1e-9), "Padding X stops at its limit: {grown:?}");
+    assert!((r.y0 - base.y0).abs() < 1e-9 && (r.y1 - base.y1).abs() < 1e-9, "a negative Padding Y is 0: {base:?} {r:?}");
+    assert_eq!(big.radius, 0.0);
+    assert_eq!(big.color, [1.0, 0.0, 0.25, 1.0], "colour parts and Opacity stay within their range");
+    assert!(w < 2200 && h < 200, "the buffer holds the limited box only: {w} × {h}");
+    // Numbers that are not finite count as 0.
+    let (nan, ..) = state(&[("paddingX", Value::Scalar(f64::NAN)), ("paddingY", Value::Scalar(f64::INFINITY)), ("radius", Value::Scalar(f64::NAN))]);
+    let nan = drawn(nan);
+    assert_eq!((nan.rects.as_slice(), nan.radius), ([base].as_slice(), 0.0));
+    let (unseen, w, h) = state(&[("opacity", Value::Scalar(f64::NAN)), ("color", Value::Color([f64::NAN; 4]))]);
+    let unseen = drawn(unseen);
+    assert!(unseen.color.iter().all(|c| *c == 0.0), "{:?}", unseen.color);
+    let (_, plain_w, plain_h) = state(&[("enabled", Value::Bool(false))]);
+    assert_eq!((w, h), (plain_w, plain_h), "a box that can't be seen asks for no larger buffer");
+}
+
+/// Rule 17: a big box on a scaled-up layer lowers the layer's raster scale as big text does (the
+/// buffer stays within the renderer's limit).
+#[test]
+fn text_background_big_box_lowers_the_raster_scale() {
+    use crate::{NoFootage, RenderOpts, Renderer};
+    let scale_of = |boxed: bool| {
+        let (mut p, cid, plain, with_box) = plain_and_boxed(doc("Hi", 40.0), [1000.0, 1000.0]);
+        let mut l = if boxed { with_box } else { plain };
+        set(&mut l, "transform/scale", Value::Vec3([1600.0, 1600.0, 100.0]));
+        p.comp_mut(cid).unwrap().layers.push(l);
+        let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        let c = p.comp(cid).unwrap();
+        let ctx = EvalCtx::new(&p, cid, c, Tick::ZERO);
+        let k = r.raster_scale(&ctx, &c.layers[0]);
+        let area = crate::frames::paint_bounds(&ctx, &c.layers[0]).map(|b| (b[2] - b[0]) * (b[3] - b[1]) * k * k).unwrap();
+        (k, area)
+    };
+    let ((plain_k, _), (boxed_k, boxed_area)) = (scale_of(false), scale_of(true));
+    assert!(plain_k > 8.0, "small text at 1600 % is drawn large: {plain_k}");
+    assert!(boxed_k < plain_k / 2.0, "the box is counted: {boxed_k} against {plain_k}");
+    assert!(boxed_area <= 16.5e6, "and its buffer stays within the limit: {boxed_area} pixels");
+}
+
+/// A Character Value animator that puts a space in for every character leaves no glyph; the
+/// Background, measured from the text, is still drawn, as when an Opacity animator hides every
+/// letter.
+#[test]
+fn text_background_stays_when_every_character_becomes_a_space() {
+    let (mut p, cid, _, mut boxed) = plain_and_boxed(doc("Hi", 60.0), [10.0, 6.0]);
+    animator(&mut p, &mut boxed, &["characterValue"], &["range"]);
+    set(&mut boxed, "text/animators/#1/properties/characterValue", Value::Scalar(f64::from(u32::from(' '))));
+    let c = ctx(&p, cid, 0.0);
+    assert!(glyph_paths(&c, &boxed).iter().all(|(g, _)| g.elements().is_empty()), "no letter is drawn");
+    let r = drawn(background(&c, &boxed)).rects[0];
+    let b = render(&c, &boxed, 1.0);
+    let ink = alpha_bbox(&b.img).expect("the box is drawn");
+    let (w, h) = ((ink[2] - ink[0] + 1) as f64, (ink[3] - ink[1] + 1) as f64);
+    assert!((w - r.width()).abs() <= 2.0 && (h - r.height()).abs() <= 2.0, "the whole box: {w} × {h} for {r:?}");
+}
+
+/// Source Text's Vertical Scale stretches the letters up from the baseline: the box grows with
+/// them and still holds their outlines.
+#[test]
+fn text_background_holds_vertically_scaled_letters() {
+    let base = background_rect(doc("Hi", 40.0), 0.0);
+    let tall_doc = TextDoc { v_scale: 300.0, ..doc("Hi", 40.0) };
+    let tall = background_rect(tall_doc.clone(), 0.0);
+    assert!((tall.height() - 3.0 * base.height()).abs() < 1e-3 && (tall.width() - base.width()).abs() < 1e-6, "{base:?} {tall:?}");
+    let (p, cid, plain, _) = plain_and_boxed(tall_doc, [0.0, 0.0]);
+    let ink = bounds_of(&glyph_paths(&ctx(&p, cid, 0.0), &plain));
+    assert!(tall.y0 < ink.y0 && tall.y1 > ink.y1, "{ink:?} in {tall:?}");
 }

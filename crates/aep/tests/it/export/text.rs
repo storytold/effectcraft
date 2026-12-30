@@ -672,3 +672,25 @@ fn non_ascii_font_names_keep_their_own_font_entries() {
     let (_, doc) = docs.first().expect("document");
     assert!(doc.fonts.iter().any(|f| f == "\u{4e80}") && doc.fonts.iter().any(|f| f == "\u{4e81}"), "{:?}", doc.fonts);
 }
+
+/// A text layer's Background (the box behind its text) has no place in the written file: a
+/// Background that shows is reported as a loss, one that is off or missing is not.
+#[test]
+fn text_background_is_reported_when_it_is_not_written() {
+    let (mut p, c) = text_project(vec![TextDoc::plain("Caption")]);
+    assert!(export_all(&p).report.is_lossless());
+    let mut next = p.next_id;
+    let group = effectcraft_project::build::text_background(&mut effectcraft_project::build::Ids(&mut next));
+    p.next_id = next;
+    with_layer(&mut p, c, 0, |l| {
+        let text = l.props.sub_mut("text").unwrap();
+        let at = text.children.iter().position(|n| n.match_id() == "animators").unwrap_or(text.children.len());
+        text.children.insert(at, group.into());
+    });
+    let r = export_all(&p);
+    assert_eq!(r.report.count(LossCategory::TextLayers), 1, "{:?}", r.report.losses);
+    assert!(format!("{:?}", r.report.losses).contains("Background"), "{:?}", r.report.losses);
+    assert_eq!(r.report.exported.text_layers, 1, "the text itself is written");
+    with_layer(&mut p, c, 0, |l| l.props.prop_mut("text/background/enabled").unwrap().value = Value::Bool(false));
+    assert!(export_all(&p).report.is_lossless(), "a Background that is off is not a loss");
+}

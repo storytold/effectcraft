@@ -266,6 +266,10 @@ pub struct Line {
     pub width: f32,
     pub ascent: f32,
     pub descent: f32,
+    /// How far the line's shown characters reach above and below its baseline, at their Vertical
+    /// Scale and baseline shift (superscript / subscript offset included). The font's height, not
+    /// the outlines'. None for a line that shows no character.
+    pub content: Option<[f64; 2]>,
     pub glyphs: Range<usize>,
     /// Caret stops `(byte offset, x)` for every character boundary in the line, by byte offset.
     pub carets: Vec<(usize, f32)>,
@@ -661,6 +665,8 @@ struct ParaLine {
     hang: (f32, f32),
     ascent: f32,
     descent: f32,
+    /// See [`Line::content`].
+    content_reach: Option<[f64; 2]>,
     /// Where a box's first line puts its baseline below the box top ([`first_ascent`] of the
     /// line's styles at their nominal size; the font ascent where a face has no `d`).
     first: f32,
@@ -1092,6 +1098,7 @@ impl<'a> Para<'a> {
         let placed = self.place_glyphs(&visual, space_extra, ce, tail.map(|(cluster, _)| cluster), self.base_rtl);
         let (carets, cells) = self.carets(&r, &placed.extents, placed.pen);
         let (asc, desc, adv, first) = self.line_metrics(&r, &placed.glyphs);
+        let content_reach = self.content_reach(&placed.glyphs);
         let content_w = if space_extra > 0.0 { avail.map_or(content, |a| a + hang.0 + hang.1) } else { content };
         ParaLine {
             range: self.base + r.start..self.base + r.end,
@@ -1102,6 +1109,7 @@ impl<'a> Para<'a> {
             hang,
             ascent: asc,
             descent: desc,
+            content_reach,
             first,
             advance: adv,
             align,
@@ -1325,6 +1333,50 @@ impl<'a> Para<'a> {
         }
         (asc, desc, adv, first)
     }
+
+    /// [`Line::content`] of the line's `glyphs`. A character on the baseline reaches the line's
+    /// font height times the largest Vertical Scale among them. A raised or lowered one reaches its
+    /// own font's height times its own scale, moved by its rise: its place is not scaled, only its
+    /// outline is. (A font's own superscript / subscript glyph is raised within its outline, so
+    /// that part of the rise is scaled with it.)
+    fn content_reach(&self, glyphs: &[Glyph]) -> Option<[f64; 2]> {
+        // The font of a glyph, with its fallback face where it has one.
+        let font = |g: &Glyph| {
+            let mut m = style_metrics(self.primaries, self.runs, g.run);
+            if g.face != self.primaries[g.run].face {
+                let f = fonts::face(g.face).metrics(g.size);
+                m.ascent = m.ascent.max(f.ascent);
+                m.descent = m.descent.max(f.descent);
+            }
+            [f64::from(m.ascent), f64::from(m.descent)]
+        };
+        let larger = |a: Option<[f64; 2]>, b: [f64; 2]| Some(a.map_or(b, |a| [a[0].max(b[0]), a[1].max(b[1])]));
+        // The line's font height without any rise: every glyph's face, spaces included.
+        let mut height = [0.0f64; 2];
+        let mut level: Option<f64> = None;
+        let mut moved: Option<[f64; 2]> = None;
+        for g in glyphs {
+            let [ascent, descent] = font(g);
+            height = [height[0].max(ascent), height[1].max(descent)];
+            if self.text[g.cluster - self.base..].chars().next().is_none_or(char::is_whitespace) {
+                continue;
+            }
+            let st = &self.runs[g.run].1;
+            let vs = f64::from(g.v_scale);
+            if st.script == Script::Normal && st.baseline_shift == 0.0 {
+                level = Some(level.map_or(vs, |a| a.max(vs)));
+            } else {
+                // Only a font's own superscript / subscript glyph is drawn at the full size.
+                let placed = if st.script != Script::Normal && g.size == st.size { st.baseline_shift } else { st.rise() };
+                let (placed, inside) = (f64::from(placed), f64::from(st.rise() - placed));
+                moved = larger(moved, [(ascent + inside) * vs + placed, (descent - inside) * vs - placed]);
+            }
+        }
+        match level {
+            Some(vs) => larger(moved, [height[0] * vs, height[1] * vs]),
+            None => moved,
+        }
+    }
 }
 
 /// Each char with its shaped form, face, direction and run.
@@ -1401,6 +1453,7 @@ fn paragraph(text: &str, base: usize, runs: Runs, primaries: &[Resolved], variat
             hang: (0.0, 0.0),
             ascent: pm.ascent,
             descent: pm.descent,
+            content_reach: None,
             advance: runs[si].1.line_advance(),
             first: style_first(primaries, runs, si),
             align: align_for(para, rtl, width, true),
@@ -1510,6 +1563,7 @@ pub fn layout_rich_uncached(text: &str, runs: &[(Range<usize>, TextStyle)], para
             width: pl.content,
             ascent: pl.ascent,
             descent: pl.descent,
+            content: pl.content_reach,
             glyphs: g0..lay.glyphs.len(),
             carets: pl.carets.into_iter().map(|(b, cx)| (b, cx + shift)).collect(),
             cells: pl.cells.into_iter().map(|(b, lo, hi)| (b, lo + shift, hi + shift)).collect(),

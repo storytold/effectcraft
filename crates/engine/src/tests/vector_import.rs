@@ -467,3 +467,19 @@ fn a_vector_thumbnail_one_pixel_over_is_not_halved() {
     assert_eq!((w, h), (63, 63));
     assert_eq!(px.len(), 63 * 63 * 4);
 }
+
+/// Create Shapes from Text keeps the text's Background, as a bottom group that draws the box.
+#[test]
+fn create_shapes_from_text_keeps_the_background() {
+    let (mut s, lid) = text_session();
+    let cid = s.active_comp_id().unwrap();
+    s.execute("layer.setTextBackground", json!({"layer": lid})).unwrap();
+    let text_img = s.render(cid, s.time(), RenderOpts::default());
+    s.execute("layer.select", json!({"layers": [lid]})).unwrap();
+    s.execute_checked("layer.create", json!({"op": "shapesFromText"})).unwrap();
+    let c = s.active_comp().unwrap();
+    let groups: Vec<String> = c.layers[0].props.sub("contents").unwrap().groups().map(|g| g.name.clone()).collect();
+    assert_eq!(groups.last().map(String::as_str), Some("Background"), "{groups:?}");
+    let (d, mass) = alpha_diff(&text_img, &s.render(cid, s.time(), RenderOpts::default()));
+    assert!(mass > 500.0 && d < 0.01, "mean alpha difference {d}");
+}

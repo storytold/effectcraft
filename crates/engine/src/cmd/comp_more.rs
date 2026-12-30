@@ -50,10 +50,15 @@ fn crop_to_layers(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
     let t = s.time();
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
-    let ctx = effectcraft_render::EvalCtx::new(&s.project, cid, comp, t);
+    let ctx = effectcraft_render::EvalCtx {
+        footage: Some(s.footage.as_ref()),
+        expr: s.expr.as_deref(),
+        ..effectcraft_render::EvalCtx::new(&s.project, cid, comp, t)
+    };
     let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
     for l in comp.layers.iter().filter(|l| ids.contains(&l.id)) {
-        let Some([x0, y0, x1, y1]) = effectcraft_render::content_bounds(&ctx, l) else { continue };
+        // What the layer paints: its content, and a text layer's Background box around it.
+        let Some([x0, y0, x1, y1]) = effectcraft_render::paint_bounds(&ctx, l) else { continue };
         let (m, _) = ctx.layer_to_comp(l);
         for (px, py) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
             let v = m.0;
