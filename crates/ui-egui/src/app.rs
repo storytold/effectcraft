@@ -158,6 +158,7 @@ impl EffectcraftApp {
             template_list: None,
             updates_rt: updates_ui::Runtime::default(),
             framework_dialogs: craft_ui::dialog::DialogHost::new(),
+            dock_theme: None,
             framework_host: crate::framework::host(),
         }
         .with_ui_commands()
