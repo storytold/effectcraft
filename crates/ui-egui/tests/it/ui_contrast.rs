@@ -38,7 +38,7 @@ fn pairs(t: &Tokens) -> Vec<(&'static str, Color32, Color32, f64)> {
         ("tab text on header", t.tab_text, t.header_bg, 4.5),
         ("hot text on panel", t.hot_text, t.panel_bg, 4.5),
         ("white on accent (primary button)", Color32::WHITE, t.accent, 4.5),
-        ("danger text on panel", t.danger, t.panel_bg, 4.5),
+        ("danger text on panel", t.danger_text, t.panel_bg, 4.5),
         ("warning text on panel", t.warning, t.panel_bg, 4.5),
         ("accent (focus ring) on panel", t.accent, t.panel_bg, 3.0),
         ("focus colour on panel", t.focus, t.panel_bg, 3.0),
@@ -68,7 +68,7 @@ const KNOWN_BELOW: &[(&str, &str, f64)] = &[
 #[test]
 fn print_and_hold_the_theme_contrast() {
     let mut failures = vec![];
-    for kind in [ThemeKind::Dark, ThemeKind::Darker, ThemeKind::Light] {
+    for kind in [ThemeKind::Dark, ThemeKind::Darker, ThemeKind::Light, ThemeKind::Charcoal] {
         let t = Tokens::for_kind(kind);
         for (name, fg, bg, min) in pairs(&t) {
             let r = ratio(fg, bg);

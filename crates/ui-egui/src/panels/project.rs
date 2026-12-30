@@ -1599,7 +1599,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         }
         // The row with keyboard focus (Tab, or the arrow keys after it) shows a focus ring.
         if ctx.memory(|m| m.has_focus(row_id(*id))) {
-            lp.rect_stroke(r.shrink(0.5), 0.0, Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+            lp.rect_stroke(r.shrink(0.5), 0.0, Stroke::new(1.0, t.focus), egui::StrokeKind::Inside);
         }
         // Part of the row: not a second Tab stop.
         let nresp = ui.interact(name_clip, egui::Id::unique(("pname", id.0)), Sense::CLICK | Sense::DRAG);

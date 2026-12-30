@@ -33,6 +33,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     uic!("view.theme.toggle", "Next Appearance Mode", [], None),
     uic!("view.theme.dark", "Theme: Dark", [], None),
     uic!("view.theme.darker", "Theme: Darker", [], None),
+    uic!("view.theme.charcoal", "Theme: Charcoal", [], None),
     uic!("view.theme.light", "Theme: Light", [], None),
     uic!("timeline.zoomIn", "Zoom In Time", [], Some("=")),
     uic!("timeline.zoomOut", "Zoom Out Time", [], Some("-")),

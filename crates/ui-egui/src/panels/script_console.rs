@@ -91,9 +91,9 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let start = log.len().saturating_sub(visible);
     for (i, l) in log[start..].iter().enumerate() {
         let color = match l.kind.as_str() {
-            "error" => t.danger,
+            "error" => t.danger_text,
             "input" => t.text_faint,
-            "result" => t.accent,
+            "result" => t.accent_text,
             _ => t.text,
         };
         p.text(pos2(out_rect.min.x + 8.0, out_rect.min.y + 4.0 + i as f32 * line_h), Align2::LEFT_TOP, &l.text, Tokens::mono(11.5), color);

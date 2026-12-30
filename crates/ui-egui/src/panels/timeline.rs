@@ -4415,6 +4415,9 @@ fn layer_bar_paint(g: &Rw, rc: &RowCtx<'_>) -> (Rect, Color32) {
     let lc = t.label(layer.label);
     let fill = bar_color(lc, is_sel);
     gp.rect_filled(bar, 0.0, fill);
+    if t.layer_bar_edge.a() > 0 {
+        gp.rect_stroke(bar, 0.0, Stroke::new(1.0, t.layer_bar_edge), StrokeKind::Inside);
+    }
     if is_sel {
         gp.rect_stroke(bar, 0.0, Stroke::new(1.0, Color32::from_white_alpha(90)), StrokeKind::Inside);
     }
@@ -4797,7 +4800,7 @@ fn group_popups(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &Ro
     text_anim_popups(app, ui, &lp, layer, *uid, pos2(cw.value_x, cy), &mut *actions);
     shape_add_popup(app, ui, &lp, layer, *uid, pos2(cw.value_x, cy), &mut *actions);
     if *uid == GEOM_BIT | layer.id.0 {
-        let lr = lp.text(pos2(cw.value_x + 6.0, cy), Align2::LEFT_CENTER, crate::i18n::tr("Change Renderer…"), Tokens::ui(11.5), t.accent);
+        let lr = lp.text(pos2(cw.value_x + 6.0, cy), Align2::LEFT_CENTER, crate::i18n::tr("Change Renderer…"), Tokens::ui(11.5), t.accent_text);
         let resp = ui
             .interact(lr, egui::Id::unique(("tl-change-renderer", layer.id.0)), Sense::click())
             .on_hover_text(crate::i18n::tr("Composition Settings ▸ 3D Renderer"));
@@ -7379,7 +7382,8 @@ fn vector_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>
         let lr = Rect::from_center_size(pos2(x + 7.0, at.y), vec2(14.0, 14.0));
         let label = if levels { "Link Channels" } else { "Constrain Proportions" };
         let resp = ui.interact(lr, egui::Id::unique(("tl-link", uid)), Sense::click()).on_hover_text(crate::i18n::tr(label));
-        icons::paint(p, lr, Icon::Link, if linked { t.accent } else { t.text_faint });
+        // The text accent: the fill accent can be too dark for a mark on a selected row (Charcoal).
+        icons::paint(p, lr, Icon::Link, if linked { t.accent_text } else { t.text_faint });
         app.auto.add(&format!("timeline.prop.{uid}.link"), lr, label);
         if resp.clicked() {
             app.ui.timeline.toggle_link(uid, !size);

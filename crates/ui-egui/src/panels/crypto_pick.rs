@@ -561,7 +561,7 @@ fn draw_status_chip(app: &mut EffectcraftApp, ctx: &egui::Context, painter: &egu
     // as many lines as it needs (at least three, more in a narrow viewer), so its hint shows.
     let max = (map.area.width() - 44.0).clamp(40.0, 480.0);
     let rows = ((map.area.height() - 28.0) / 14.0).max(3.0) as usize;
-    let colour = if err { app.tokens.danger } else { app.tokens.text };
+    let colour = if err { app.tokens.danger_text } else { app.tokens.text };
     let mut job = egui::text::LayoutJob::simple_singleline(text.clone(), Tokens::ui(11.5), colour);
     job.wrap = egui::text::TextWrapping { max_width: max, max_rows: if err { rows } else { 1 }, break_anywhere: !err, overflow_character: Some('…') };
     let galley = painter.layout_job(job);
