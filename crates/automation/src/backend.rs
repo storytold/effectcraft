@@ -168,13 +168,13 @@ impl Backend {
             let gate = std::sync::Arc::new(ConfinedServices::new(s.services.clone(), confinement.clone()));
             s.footage = std::sync::Arc::new(ConfinedFootage::new(s.footage.clone(), confinement.clone()));
             s.services = gate.clone();
-            // Use the same pinned directory and regular-file checks as picture recovery.
-            // Never reopen the parameter path after the grant has been checked.
+            // Open through the pinned directory where the grant has one, as picture recovery does,
+            // and by the resolved path under a grant that could not be pinned (a root that is a
+            // file). Never reopen the parameter path after the grant has been checked.
             effectcraft_engine::effects::set_read_gate(Some(std::sync::Arc::new(move |path: &str| {
                 #[cfg(any(unix, windows))]
                 {
-                    use effectcraft_engine::Services as _;
-                    gate.open_picture_file(path)
+                    gate.open_effect_file(path)
                 }
                 #[cfg(not(any(unix, windows)))]
                 {
