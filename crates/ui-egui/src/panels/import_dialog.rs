@@ -529,7 +529,14 @@ fn preview_pane(ui: &mut egui::Ui, t: &Tokens, preview: Option<&Preview>) {
     match &p.thumb {
         Some((tex, [tw, th])) => {
             let scale = (w / (*tw).max(1) as f32).min(w / (*th).max(1) as f32);
-            ui.image((tex.id(), vec2(*tw as f32 * scale, *th as f32 * scale)));
+            use craft_ui::{contract::Show as _, display::Picture, list::ThumbAspect};
+            let size = vec2(*tw as f32 * scale, *th as f32 * scale);
+            let (_, rect) = ui.allocate_space(size);
+            // Reuse the media browser's decoded texture, including its alpha channel.
+            Picture::painter(p.name.clone(), ThumbAspect::from_ratio(size.x / size.y), |cx, rect| {
+                cx.picture(tex.id(), rect, Rect::from_min_max(egui::Pos2::ZERO, pos2(1.0, 1.0)), 0.0);
+            })
+            .show_at(ui, rect);
         }
         None => {
             let (r, _) = ui.allocate_exact_size(vec2(w, w * 0.6), Sense::hover());
@@ -828,6 +835,32 @@ fn folder_params(d: &Draft) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A preview uses the browser's cached texture at its original aspect, including portrait clips.
+    #[test]
+    fn preview_fits_the_cached_thumbnail_without_stretching() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let t = Tokens::for_kind(Default::default());
+        let tex = ctx.load_texture("preview", egui::ColorImage::from_rgba_unmultiplied([1, 1], &[255, 128, 0, 192]), egui::TextureOptions::LINEAR);
+        for (size, fit) in [([96, 48], vec2(180., 90.)), ([32, 96], vec2(60., 180.))] {
+            let preview = Preview { thumb: Some((tex.clone(), size)), name: "Card.png".into(), lines: vec![] };
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(180.);
+                preview_pane(ui, &t, Some(&preview));
+            });
+            out.textures_delta.clear();
+            let rect = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Mesh(m) if m.texture_id == tex.id() => Some(m.calc_bounds()),
+                    _ => None,
+                })
+                .expect("the cached texture was drawn");
+            assert_eq!(rect.size(), fit);
+        }
+    }
 
     /// File ▸ Import ▸ File… opens the browser where the host has one, not the system dialog;
     /// with Collapse Sequences a run is one row, and picking it ticks the Sequence option, whose

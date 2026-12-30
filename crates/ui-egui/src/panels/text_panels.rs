@@ -813,12 +813,14 @@ pub(super) fn font_picker(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui:
     // The font field itself becomes editable. The popup contains only results.
     let arrow = Rect::from_min_max(pos2(rect.max.x - 22.0, rect.min.y), rect.max);
     let edit_rect = Rect::from_min_max(rect.min, pos2(arrow.min.x, rect.max.y));
-    let search = ui.put(edit_rect, egui::TextEdit::singleline(&mut state.query).id(search_id).hint_text(current).font(Tokens::ui(12.0)));
+    let escape = escape || crate::framework::field_escape(ui.ctx());
+    let edit = crate::controls::Input::new(&mut state.query).hint_text(current).up_down_reports().at(ui, search_id, edit_rect, fresh);
+    let search = edit.response;
+    let up = up || edit.up_down == Some(true);
+    let down = down || edit.up_down == Some(false);
+    let enter = enter || edit.submitted;
+    let escape = escape || edit.escaped;
     app.auto.add(&format!("{auto}.search"), search.rect, "Search fonts");
-    if fresh {
-        search.request_focus();
-    }
-    ui.memory_mut(|m| m.set_focus_lock_filter(search_id, egui::EventFilter { vertical_arrows: true, escape: true, ..Default::default() }));
     if widgets::icon_button(ui, arrow, crate::icons::Icon::ChevronDown, false, &t, id.with("arrow"))
         .on_hover_text(crate::i18n::tr("Close font search"))
         .clicked()
@@ -827,7 +829,7 @@ pub(super) fn font_picker(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui:
             d.insert_temp(id.with("open"), false);
             d.remove::<FontSearch>(state_id);
         });
-        ui.memory_mut(|m| m.surrender_focus(search_id));
+        crate::controls::release_input(ui.ctx(), search_id);
         return None;
     }
     app.auto.add(&format!("{auto}.toggle"), arrow, "Close font list");
@@ -858,7 +860,7 @@ pub(super) fn font_picker(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui:
         // The native checkbox can take focus on release after changing on press.
         // Typing goes on into the search field after either event.
         if toggled || row.clicked() {
-            ui.memory_mut(|m| m.request_focus(search_id));
+            craft_ui::runtime::focus::request(ui.ctx(), craft_ui::runtime::focus::FocusTarget::Id(search_id));
         }
         let query = state.query.trim().to_lowercase();
         let mut seen = std::collections::HashSet::new();
@@ -963,7 +965,7 @@ pub(super) fn font_picker(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui:
             d.insert_temp(id.with("open"), false);
             d.remove::<FontSearch>(state_id);
         });
-        ui.memory_mut(|m| m.surrender_focus(search_id));
+        crate::controls::release_input(ui.ctx(), search_id);
     } else {
         ui.data_mut(|d| d.insert_temp(state_id, state));
     }

@@ -88,6 +88,21 @@ pub(crate) fn track_typing(response: &Response) {
     }
 }
 
+fn typing_number(ctx: &Context) -> bool {
+    ctx.data(|d| d.get_temp::<Id>(typing_id())).is_some_and(|stop| ctx.memory(|m| m.has_focus(stop)))
+}
+
+/// A typed edit has to register its text stop on each pass. An unrelated
+/// focused menu or text field need not redraw the numeric editors.
+pub(crate) fn number_edit_pass(ctx: &Context) -> Option<u64> {
+    typing_number(ctx).then(|| ctx.cumulative_pass_nr())
+}
+
+/// A numeric draft may stay open while a different value is scrubbed.
+pub(crate) fn editing_another_number(ctx: &Context, id: Id) -> bool {
+    !craft_ui::runtime::focus::is_focused(ctx, id) && typing_number(ctx)
+}
+
 /// The Craft control and the focusable part that edits its text have separate IDs.
 /// Keep the actual text stop so a temporarily hidden panel still ends its gesture.
 pub(crate) fn track_number(response: &Response, ended: bool) {

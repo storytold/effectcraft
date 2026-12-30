@@ -78,6 +78,44 @@ fn solid_layer(h: &Harness<'_, EffectcraftApp>) -> u64 {
     h.state().session.active_comp().unwrap().layers[0].id.0
 }
 
+/// Solid Settings uses the app's compact theme. Its last radio row must fit inside
+/// the picker: clipping there used to hide the lower half of Blue beneath the hex row.
+#[test]
+fn solid_settings_blue_channel_is_visible_and_editable_to_its_lower_edge() {
+    use egui::accesskit::Role;
+    let mut h = harness(|_| {});
+    open(&mut h, "layer.newSolid", json!({}));
+    click(&mut h, "dialog.solid.color");
+    let blue = h.get_all_by_role_and_label(Role::SpinButton, "B:").nth(1).unwrap().rect();
+    let hex = h.get_by_role_and_label(Role::TextInput, "#").rect();
+    assert!(blue.bottom() < hex.top(), "{blue:?} overlaps {hex:?}");
+    let pos = pos2(blue.center().x, blue.bottom() - 2.);
+    h.event(Event::PointerMoved(pos));
+    h.step();
+    for pressed in [true, false] {
+        h.event(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.step();
+    }
+    h.run_steps(2);
+    for pressed in [true, false] {
+        h.event(Event::Key { key: Key::A, physical_key: None, pressed, repeat: false, modifiers: Modifiers::COMMAND });
+    }
+    h.step();
+    h.event(Event::Text("256/2".into()));
+    h.step();
+    for pressed in [true, false] {
+        h.event(Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE });
+    }
+    h.run_steps(2);
+    // Enter also confirms Solid Settings. Check the actual created layer.
+    assert_eq!(h.state().dialog, None);
+    let session = &h.state().session;
+    let layer = &session.active_comp().unwrap().layers[0];
+    let effectcraft_engine::project::LayerSource::Solid { item } = layer.source else { panic!("not a solid") };
+    let ItemKind::Solid(solid) = &session.project.item(item).unwrap().kind else { panic!("not a solid item") };
+    assert!((solid.color[2] - 128. / 255.).abs() < 1e-4, "expected half blue: {:?}", solid.color);
+}
+
 #[test]
 fn solid_settings_previews_live_and_cancel_and_escape_take_it_back() {
     let mut h = harness(solid_setup);

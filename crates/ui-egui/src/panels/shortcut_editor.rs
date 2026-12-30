@@ -214,13 +214,15 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     let mut run: Vec<(String, Value)> = vec![];
     let mut close = false;
     // Record keys while the shortcut field listens.
-    if st.recording {
-        let got = ctx.input(|i| {
-            i.events.iter().find_map(|e| match e {
-                egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
-                _ => None,
-            })
-        });
+    let recording = st.recording;
+    if recording {
+        // A focused Craft text stop can already have taken the key out of egui's event list.
+        let press = |event: &egui::Event| match event {
+            egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
+            _ => None,
+        };
+        let got =
+            craft_ui::runtime::keys::pass_events(ctx).iter().find_map(|(_, event)| press(event)).or_else(|| ctx.input(|i| i.events.iter().find_map(press)));
         // The shortcut field must not also type the key it just recorded (Alt+R came out as `rAlt+R`).
         ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Text(_) | egui::Event::Key { .. })));
         if let Some((k, m)) = got {
@@ -540,12 +542,16 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     let hint = if st.recording { "Press keys…" } else { "Click, then press keys" };
-                    let r = ui.add(egui::TextEdit::singleline(&mut st.pending).hint_text(hint).desired_width(170.0));
-                    app.auto.add("shortcuts.record", r.rect, "Shortcut");
-                    if r.gained_focus() || (r.clicked() && !st.recording) {
+                    // Keep the shortcut editable after recording. During capture, even text
+                    // already routed to this stop (e.g. the 'r' from Alt+R) must stay out.
+                    let edit = crate::controls::Input::new(&mut st.pending).read_only(recording).hint_text(tr(hint)).desired_width(170.0).render(ui, false);
+                    app.auto.add("shortcuts.record", edit.response.rect, "Shortcut");
+                    // The text part, rather than the component, handles a click on an
+                    // already focused field. Allow another recording without tabbing away.
+                    let clicked = edit.response.clicked() || (ui.rect_contains_pointer(edit.response.rect) && ui.input(|i| i.pointer.primary_clicked()));
+                    if edit.focused && (clicked || ui.memory(|m| m.focused().is_some_and(|id| !m.had_focus_last_frame(id)))) {
                         st.recording = true;
-                    }
-                    if r.lost_focus() {
+                    } else if edit.finished {
                         st.recording = false;
                     }
                     let norm = normalize(&st.pending);
@@ -762,6 +768,7 @@ mod tests {
     fn recording_a_shortcut_does_not_also_type_the_key_into_the_field() {
         let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
         open(&mut app);
         app.dialog_state.shortcuts.selected = app.session.shortcuts().bindables.first().map(|b| b.key.clone());
@@ -780,5 +787,9 @@ mod tests {
         frame(&mut app, &ctx, vec![key, egui::Event::Text("r".into())]);
         frame(&mut app, &ctx, vec![]);
         assert_eq!(app.dialog_state.shortcuts.pending, "Alt+R");
+        assert!(!app.dialog_state.shortcuts.recording, "the recorded key must not start another recording");
+        frame(&mut app, &ctx, vec![click(true)]);
+        frame(&mut app, &ctx, vec![click(false)]);
+        assert!(app.dialog_state.shortcuts.recording, "the field can record another shortcut without losing focus first");
     }
 }

@@ -469,51 +469,11 @@ fn color_picker(ui: &mut Ui, id: egui::Id, c: &mut [f32; 3], original: [f32; 3])
             ui.add_space(4.0);
             // The number editors have their own focus and gesture state. Give the
             // channel group its six rows up front so it runs them only once.
-            let row_height = ui.spacing().interact_size.y.max(20.0);
-            let channels = Rect::from_min_size(ui.next_widget_position(), vec2(98., 6. * row_height + 5. * ui.spacing().item_spacing.y + 4.));
-            let mut clicked = None;
-            RadioGroup::new(tr("Channel"), Bind::bound(&mut chan)).show_at_taking_room(ui, channels, |ui, _| {
-                if craft_ui::runtime::measure::active(ui.ctx()) {
-                    ui.allocate_space(channels.size());
-                    return;
-                }
-                let mut field = |ui: &mut Ui, ch: Chan, name: &str, scale: f32, suffix: &str| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        let radio = crate::controls::radio(ui, Radio::new(ch).label(format!("{name}:")).size(craft_theme::ControlSize::Sm));
-                        if channel_clicked(ui, &radio) {
-                            clicked = Some(ch);
-                        }
-                        // Line the fields up whatever each label's width.
-                        ui.add_space((40.0 - radio.rect.width()).max(0.0));
-
-                        // Rounded as the hex code rounds, and 360° shows as 0°.
-                        let mut v = (pick.get(ch) * scale).round();
-                        if ch == Chan::H && v >= 360.0 {
-                            v = 0.0;
-                        }
-                        let drag = egui::DragValue::new(&mut v)
-                            .range(0.0..=scale)
-                            .fixed_decimals(0)
-                            .suffix(suffix)
-                            .speed(scale / 255.0)
-                            .custom_parser(|text| crate::num_math::calc(text, None));
-                        if ui.add_sized(vec2(56.0, 18.0), drag).labelled_by(radio.id).changed() {
-                            pick = pick.set(ch, v.round() / scale);
-                        }
-                    });
-                };
-                field(ui, Chan::H, "H", 360.0, "°");
-                field(ui, Chan::S, "S", 100.0, "%");
-                field(ui, Chan::V, "B", 100.0, "%");
-                ui.add_space(4.0);
-                field(ui, Chan::R, "R", 255.0, "");
-                field(ui, Chan::G, "G", 255.0, "");
-                field(ui, Chan::B, "B", 255.0, "");
-            });
-            if let Some(channel) = clicked {
-                chan = channel;
-            }
+            // The group keeps a 24-point radio hit target even in the compact
+            // dialog. The last row must be fully inside the group's clip rect.
+            let row_height = ui.spacing().interact_size.y.max(24.0);
+            let size = vec2(98., 6. * row_height + 5. * ui.spacing().item_spacing.y + 4.);
+            channel_fields(ui, id, size, &mut pick, &mut chan);
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -535,6 +495,76 @@ fn color_picker(ui: &mut Ui, id: egui::Id, c: &mut [f32; 3], original: [f32; 3])
     }
     ui.data_mut(|d| d.insert_temp(state_id, (pick.hsv, pick.rgb)));
     out
+}
+
+/// The six radios and their fields share one focus group. Replay them together
+/// when the color is idle, and hand back only actual edits.
+fn channel_fields(ui: &mut Ui, id: egui::Id, size: egui::Vec2, pick: &mut Pick, chan: &mut Chan) {
+    use craft_ui::contract::{MemoView, Outbox};
+    let active = CHANS.iter().position(|(c, _)| c == chan).unwrap_or_default();
+    let typing = crate::pointer_wrap::number_edit_pass(ui.ctx());
+    let mut changes = Vec::new();
+    let props = ((pick.hsv, pick.rgb), active, size, typing, Outbox::new(&mut changes));
+    ui.scope(|ui| {
+        let _ = MemoView::new(id.with("channels"), props, |((hsv, rgb), active, size, _, edits), ui| {
+            let mut pick = Pick { hsv: *hsv, rgb: *rgb };
+            let mut chan = CHANS[*active].0;
+            let before = (pick, chan);
+            let channels = Rect::from_min_size(ui.next_widget_position(), *size);
+            let mut clicked = None;
+            RadioGroup::new(tr("Channel"), Bind::bound(&mut chan)).show_at_taking_room(ui, channels, |ui, _| {
+                if craft_ui::runtime::measure::active(ui.ctx()) {
+                    ui.allocate_space(channels.size());
+                    return;
+                }
+                // The group's own row spacing can differ from the surrounding panel's.
+                // Keep the last channel above the hex field.
+                ui.spacing_mut().item_spacing.y = 4.0;
+                let mut field = |ui: &mut Ui, ch: Chan, name: &str, scale: f32, suffix: &str| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        let label = format!("{name}:");
+                        let radio = crate::controls::radio(ui, Radio::new(ch).label(label.clone()).size(craft_theme::ControlSize::Sm));
+                        if channel_clicked(ui, &radio) {
+                            clicked = Some(ch);
+                        }
+                        // Line the fields up whatever each label's width.
+                        ui.add_space((40.0 - radio.rect.width()).max(0.0));
+
+                        // Rounded as the hex code rounds, and 360° shows as 0°.
+                        let mut v = (pick.get(ch) * scale).round();
+                        if ch == Chan::H && v >= 360.0 {
+                            v = 0.0;
+                        }
+                        let number =
+                            crate::controls::Number::new(&mut v).color_channel().name(&label).step(scale / 255.0).precision(0).range(0.0..=scale).unit(suffix);
+                        if ui.add_sized(vec2(56., 18.), number).changed() {
+                            pick = pick.set(ch, v.round() / scale);
+                        }
+                    });
+                };
+                field(ui, Chan::H, "H", 360.0, "°");
+                field(ui, Chan::S, "S", 100.0, "%");
+                field(ui, Chan::V, "B", 100.0, "%");
+                ui.add_space(4.0);
+                field(ui, Chan::R, "R", 255.0, "");
+                field(ui, Chan::G, "G", 255.0, "");
+                field(ui, Chan::B, "B", 255.0, "");
+            });
+            if let Some(channel) = clicked {
+                chan = channel;
+            }
+            if (pick, chan) != before {
+                edits.send((pick, chan));
+            }
+        })
+        .shown_out_of_view()
+        .show(ui);
+    });
+    if let Some((next, selected)) = changes.pop() {
+        *pick = next;
+        *chan = selected;
+    }
 }
 
 /// The channels in the order of their buttons.

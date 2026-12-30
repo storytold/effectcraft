@@ -49,14 +49,21 @@ pub struct Number<'a, T> {
     signed: bool,
     name: &'a str,
     spaced: bool,
+    color_channel: bool,
 }
 impl<'a, T: Scalar> Number<'a, T> {
     pub fn new(value: &'a mut T) -> Self {
-        Self { value, step: 1., range: None, unit: "", places: None, commit: false, signed: false, name: "", spaced: false }
+        Self { value, step: 1., range: None, unit: "", places: None, commit: false, signed: false, name: "", spaced: false, color_channel: false }
     }
     /// The field's accessible name. A field without one is named by its unit.
     pub fn name(mut self, name: &'a str) -> Self {
         self.name = name;
+        self
+    }
+    /// A picker channel keeps another channel's draft open during a scrub
+    /// and returns focus to the panel on Enter or Escape.
+    pub fn color_channel(mut self) -> Self {
+        self.color_channel = true;
         self
     }
     pub fn step(mut self, step: impl Into<f64>) -> Self {
@@ -133,13 +140,36 @@ impl<'a, T: Scalar> Number<'a, T> {
         }
         let (id, rect) = ui.allocate_space(size);
         let field = field.id(id);
-        let edit = match spaced.as_mut() {
-            Some(child) => craft_ui::runtime::env::with_env(child, signs, |ui| field.show_at(ui, rect)).edit,
-            None => field.show_at(ui, rect).edit,
+        // A second field can be scrubbed while the first is still being typed in (#4894).
+        // Its readout keeps the first draft focused until a click actually opens this field.
+        let keep_draft = self.color_channel && crate::pointer_wrap::editing_another_number(ui.ctx(), id);
+        let edit = if keep_draft {
+            craft_ui::runtime::env::with_values(
+                ui,
+                |v| {
+                    v.set(craft_ui::contract::PressKeepsFocus::new(true));
+                },
+                |ui| field.face(craft_ui::text::NumberFace::Readout).show_at(ui, rect),
+            )
+            .edit
+        } else {
+            match spaced.as_mut() {
+                Some(child) => craft_ui::runtime::env::with_env(child, signs, |ui| field.show_at(ui, rect)).edit,
+                None => field.show_at(ui, rect).edit,
+            }
         };
+        if keep_draft && edit.response.clicked() {
+            use craft_ui::runtime::focus;
+            focus::request(ui.ctx(), focus::FocusTarget::Id(id));
+        }
         if initial && super::first_pass(ui, id) {
             use craft_ui::runtime::focus;
             focus::request(ui.ctx(), focus::FocusTarget::Id(id));
+        }
+        // These short-lived editors hand the keyboard back to the panel on
+        // Enter and Escape. Do not release another field focused by a click.
+        if self.color_channel && (edit.submitted || edit.escaped) {
+            super::release_input(ui.ctx(), id);
         }
         let mut response = edit.response;
         if response.dragged() {

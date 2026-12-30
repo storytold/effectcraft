@@ -786,6 +786,7 @@ pub struct Editor {
     pub finished: bool,
     pub focused: bool,
     pub tab: Option<bool>,
+    pub up_down: Option<bool>,
 }
 
 pub struct Input<'a> {
@@ -817,6 +818,10 @@ impl<'a> Input<'a> {
     }
     pub fn inline(mut self) -> Self {
         self.field = self.field.look(craft_ui::text::FieldLook::Inline);
+        self
+    }
+    pub fn up_down_reports(mut self) -> Self {
+        self.field = self.field.up_down_reports();
         self
     }
     pub fn mono(mut self) -> Self {
@@ -863,20 +868,35 @@ impl<'a> Input<'a> {
         if edit.events.landed().is_some() {
             response.mark_changed();
         }
-        if edit.submitted && focus::is_focused(ui.ctx(), id) {
-            ui.memory_mut(|m| {
-                if let Some(part) = m.focused() {
-                    m.surrender_focus(part)
-                }
-            });
+        if edit.submitted {
+            release_input(ui.ctx(), id);
         }
         let finished = edit.submitted || edit.escaped || edit.text_lost_focus || edit.left_by_tab.is_some();
-        Editor { response, submitted: edit.submitted, escaped: edit.escaped, finished, focused: focus::is_focused(ui.ctx(), id), tab: edit.left_by_tab }
+        Editor {
+            response,
+            submitted: edit.submitted,
+            escaped: edit.escaped,
+            finished,
+            focused: focus::is_focused(ui.ctx(), id),
+            tab: edit.left_by_tab,
+            up_down: edit.up_down,
+        }
     }
 }
 impl Widget for Input<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         self.render(ui, false).response
+    }
+}
+
+/// Release only this editor's text stop. A click may have focused another field already.
+pub fn release_input(ctx: &egui::Context, id: egui::Id) {
+    if craft_ui::runtime::focus::is_focused(ctx, id) {
+        ctx.memory_mut(|m| {
+            if let Some(part) = m.focused() {
+                m.surrender_focus(part)
+            }
+        });
     }
 }
 
