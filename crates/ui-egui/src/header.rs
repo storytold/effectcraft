@@ -437,13 +437,14 @@ fn workspace_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter
     let current = app.ui.workspace.clone();
     crate::widgets::context_menu(&mresp, |ui| ws_menu(app, ui, &current));
     if mresp.clicked() {
-        widgets::open_popup(ui, egui::Id::unique("ws-pop"));
+        widgets::toggle_popup(ui, egui::Id::unique("ws-pop"));
     }
     let names: Vec<String> = crate::dock::WORKSPACES.iter().map(|s| crate::i18n::command_label("window.workspace", s).to_string()).collect();
-    if let Some(i) = widgets::popup_menu(
+    if let Some(i) = widgets::popup_menu_toggled_by(
         ui,
         egui::Id::unique("ws-pop"),
         more.left_bottom() - vec2(140.0, 0.0),
+        more,
         &names,
         crate::dock::WORKSPACES.iter().position(|w| *w == app.ui.workspace),
     ) {
