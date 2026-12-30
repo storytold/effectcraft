@@ -203,6 +203,20 @@ fn a_copied_picture_becomes_a_png_beside_the_project_and_a_layer() {
     paste(&mut app);
     assert_eq!((app.session.project.items.len(), app.session.active_comp().unwrap().layers.len()), (items + 1, 2));
 
+    // An SVG offered with the picture comes in as that SVG, not as its bitmap.
+    const SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10"/></svg>"#;
+    app.hooks.clipboard_svg = Some(Box::new(|_, _| {
+        let (send, receive) = std::sync::mpsc::channel();
+        send.send(ClipboardSvgOffer { svg: Some(SVG.into()), ..Default::default() }).unwrap();
+        Some(receive)
+    }));
+    app.forwarded.clips.push(egui::Event::PasteImage(picture.clone()));
+    ctx.run_ui(Default::default(), |ui| handle_shortcuts(&mut app, ui.ctx())).textures_delta.clear();
+    clipboard::poll(&mut app, &ctx);
+    assert_eq!((app.session.project.items.len(), app.session.active_comp().unwrap().layers.len()), (items + 2, 2), "{}", app.ui.status);
+    assert_eq!(std::fs::read_to_string(dir.path().join("Pasted/pasted_001.svg")).unwrap(), SVG);
+    assert!(!dir.path().join("Pasted/pasted_004.png").exists());
+
     // Without a composition it becomes one, whichever panel has focus.
     for panel in [PanelKind::Project, PanelKind::Timeline] {
         app.session.execute("file.newProject", json!({})).unwrap();

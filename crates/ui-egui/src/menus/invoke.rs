@@ -326,6 +326,8 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
     // project selection the user is not looking at and silently swallow the edit's own end.
     if no_params(&params) && app.ui.focused == PanelKind::Project && app.session.state.text_edit.is_none() {
         match id {
+            // The one thing this panel takes from the clipboard (#5646).
+            "edit.paste" if super::clipboard::image_offered(ctx) => return super::clipboard::paste(app, ctx),
             "edit.duplicate" => return run_engine(app, ctx, "project.duplicate", json!({})),
             "edit.selectAll" => {
                 let items: Vec<u64> = crate::panels::project::visible_rows(app)

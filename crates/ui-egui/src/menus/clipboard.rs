@@ -13,6 +13,11 @@ pub(super) fn offer_id() -> egui::Id {
     egui::Id::unique("system-paste")
 }
 
+/// Whether the paste being run brought a picture.
+pub(super) fn image_offered(ctx: &egui::Context) -> bool {
+    matches!(ctx.data(|data| data.get_temp::<Option<PasteOffer>>(offer_id())).flatten(), Some(PasteOffer::Image(_)))
+}
+
 pub(crate) struct PendingSvgPaste {
     answer: Receiver<ClipboardSvgOffer>,
     offer: Option<PasteOffer>,
@@ -23,6 +28,8 @@ pub(crate) struct PendingSvgPaste {
     time: Tick,
     selection: CompSelection,
     copies: u64,
+    /// A picture pasted with the Project panel focused; that panel takes nothing else.
+    into_project: bool,
 }
 
 pub(super) const PASTE_PENDING: &str = "A clipboard paste is already in progress";
@@ -40,7 +47,7 @@ impl PendingSvgPaste {
             && self.selection.vertices == state.selected_vertices
             && self.copies == app.session.copies
             && state.text_edit.is_none()
-            && app.ui.focused != PanelKind::Project
+            && (app.ui.focused == PanelKind::Project) == self.into_project
             && app.dialog.is_none()
             && !crate::panels::scriptui_view::modal_window_open(app)
             && crate::control::check_script_render(app, "edit.paste").is_ok()
@@ -94,6 +101,7 @@ pub(super) fn paste(app: &mut EffectcraftApp, ctx: &egui::Context) -> Result<Val
         let time = app.session.time();
         app.pending_svg_paste = Some(PendingSvgPaste {
             answer,
+            into_project: app.ui.focused == PanelKind::Project && matches!(offer, Some(PasteOffer::Image(_))),
             offer,
             epoch: app.session.script_ui.project_epoch,
             revision: app.session.revision,
@@ -134,28 +142,43 @@ pub(crate) fn poll(app: &mut EffectcraftApp, ctx: &egui::Context) {
     }
 }
 
-/// Whether the shortcut `id` goes on to Edit ▸ Paste with a copied picture. The Project panel has
-/// no clipboard of its own, so there the picture is pasted here (#5646).
-pub(super) fn takes_image(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, image: &egui::ColorImage) -> bool {
-    if id != "edit.paste" {
-        return false;
+/// Write `data` as `pasted_001.<extension>` in `folder`, or under the next free number. The name is
+/// taken and the file created in one step, so another window pasting there can't replace it.
+fn store_pasted(folder: &std::path::Path, extension: &str, data: &[u8]) -> std::io::Result<String> {
+    use std::io::Write as _;
+    std::fs::create_dir_all(folder)?;
+    let mut n = 1u32;
+    loop {
+        let path = folder.join(format!("pasted_{n:03}.{extension}"));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                return match file.write_all(data) {
+                    Ok(()) => Ok(path.to_string_lossy().into_owned()),
+                    Err(error) => {
+                        drop(file);
+                        let _ = std::fs::remove_file(&path);
+                        Err(error)
+                    }
+                };
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(error) => return Err(error),
+        }
     }
-    if app.ui.focused != PanelKind::Project {
-        return app.hooks.clipboard_svg.is_some();
-    }
-    if app.session.command_gate.is_none()
-        && let Err(error) = paste_image(app, ctx, image, None)
-    {
-        app.push_error_toast(crate::ErrorToast::new([error.as_str()], None));
-    }
-    false
 }
 
-/// Paste a copied picture (#5646): save it as `Pasted/pasted_001.png` beside the project, so the
+/// Paste a copied picture (#5646), or the SVG `markup` offered with it: save it as
+/// `Pasted/pasted_001.png` (`.svg`) beside the project, so the
 /// project still finds it later, then import that file as a layer at the time of the paste. With
 /// no composition open it becomes a new one; with the Project panel focused it only imports. An
 /// unsaved project has no folder yet: its Save dialog opens first.
-fn paste_image(app: &mut EffectcraftApp, ctx: &egui::Context, image: &egui::ColorImage, requested_time: Option<Tick>) -> Result<Value, String> {
+fn paste_image(
+    app: &mut EffectcraftApp,
+    ctx: &egui::Context,
+    image: &egui::ColorImage,
+    markup: Option<&str>,
+    requested_time: Option<Tick>,
+) -> Result<Value, String> {
     use crate::i18n::{tr, tr_args};
     if app.session.path.is_none() {
         super::invoke(app, ctx, "file.save", json!({}))?;
@@ -165,19 +188,16 @@ fn paste_image(app: &mut EffectcraftApp, ctx: &egui::Context, image: &egui::Colo
         return Err(tr("Save the project, then paste the image again: it is saved in a folder next to the project").into());
     };
     let failed = |error: String| tr_args("The pasted image could not be saved: {}", &[&error]);
-    let [width, height] = image.size;
-    let rgba: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_srgba_unmultiplied()).collect();
-    let png = crate::control::compressed_png(&rgba, width as u32, height as u32).map_err(failed)?;
-    let services = app.session.services.clone();
-    let mut n = 1u32;
-    let path = loop {
-        let path = folder.join(format!("pasted_{n:03}.png")).to_string_lossy().into_owned();
-        if !services.exists(&path) {
-            break path;
+    let stored = match markup {
+        Some(svg) => store_pasted(&folder, "svg", svg.as_bytes()),
+        None => {
+            let [width, height] = image.size;
+            let rgba: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_srgba_unmultiplied()).collect();
+            let png = crate::control::compressed_png(&rgba, width as u32, height as u32).map_err(failed)?;
+            store_pasted(&folder, "png", &png)
         }
-        n += 1;
     };
-    services.store_file(&path, &png).map_err(|e| failed(format!("{path}: {e}")))?;
+    let path = stored.map_err(|e| failed(format!("{}: {e}", folder.display())))?;
     let time = requested_time.unwrap_or_else(|| app.session.time());
     let new_comp = app.session.active_comp_id().is_none();
     let add_to_comp = !new_comp && app.ui.focused != PanelKind::Project;
@@ -200,6 +220,11 @@ fn paste_sources(
         Some(PasteOffer::Image(image)) => (None, Some(image)),
         None => (None, None),
     };
+    // A shape layer needs a composition to go into. The Project panel, and a project with no
+    // composition open, take the SVG as a file, as they take the bitmap.
+    let as_file = bitmap.is_some() && (app.ui.focused == PanelKind::Project || app.session.active_comp_id().is_none());
+    let markup = native.svg.as_ref().or(native.text.as_ref().filter(|text| effectcraft_engine::vector::is_svg_text(text))).filter(|_| as_file).cloned();
+    let (native_svg, native_text) = if as_file { (None, None) } else { (native.svg, native.text) };
     let mut last_error = native.error;
     let mut try_svg = |app: &mut EffectcraftApp, text: Option<String>, advertised_svg: bool| {
         let svg = text.filter(|text| advertised_svg || effectcraft_engine::vector::is_svg_text(text))?;
@@ -213,7 +238,7 @@ fn paste_sources(
             }
         }
     };
-    let pasted = try_svg(app, native.svg, true).or_else(|| try_svg(app, offered_text, false)).or_else(|| try_svg(app, native.text, false));
+    let pasted = try_svg(app, native_svg, true).or_else(|| try_svg(app, offered_text, false)).or_else(|| try_svg(app, native_text, false));
     if let Some(result) = pasted {
         return Ok(result);
     }
@@ -225,7 +250,8 @@ fn paste_sources(
         return match last_error {
             Some(error) => Err(error),
             None if app.session.command_gate.is_some() => Ok(Value::Null),
-            None => paste_image(app, ctx, &image, requested_time).inspect_err(|error| app.push_error_toast(crate::ErrorToast::new([error.as_str()], None))),
+            None => paste_image(app, ctx, &image, markup.as_deref(), requested_time)
+                .inspect_err(|error| app.push_error_toast(crate::ErrorToast::new([error.as_str()], None))),
         };
     }
     let preview_time = app.session.time();

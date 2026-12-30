@@ -685,9 +685,7 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
                 ctx.input_mut(|i| i.consume_key(mods, key));
                 continue;
             }
-            if let Some(PasteOffer::Image(image)) = &paste_offer
-                && !super::clipboard::takes_image(app, ctx, &id, image)
-            {
+            if matches!(paste_offer, Some(PasteOffer::Image(_))) && (id != "edit.paste" || app.hooks.clipboard_svg.is_none()) {
                 continue;
             }
             if id == "edit.paste"
