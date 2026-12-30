@@ -8,10 +8,10 @@
 //! extend the selection and open / close folders; rows and buttons carry AccessKit names and
 //! states for screen readers). Edits are engine commands, so they are undoable.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use effectcraft_engine::color::Label;
-use effectcraft_engine::project::{Item, ItemId, ItemKind};
+use effectcraft_engine::project::{Item, ItemId, ItemKind, Project};
 use egui::{Align2, Color32, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::json;
 
@@ -353,7 +353,7 @@ fn keyboard_nav(app: &mut EffectcraftApp, ctx: &egui::Context) -> Option<ItemId>
     for (key, m) in keys {
         let (plain, shift) = (!m.any(), m.shift_only());
         // Folders opened or closed by an earlier key in this frame change the rows.
-        let rows = visible_rows(app);
+        let rows = listed_rows(app, ctx);
         let pos = |id: ItemId| rows.iter().position(|(r, _)| *r == id);
         let sel = &app.session.state.project_selection;
         let cursor = ctx.data(|d| d.get_temp::<ItemId>(cursor_id())).filter(|c| sel.contains(c)).or_else(|| sel.last().copied());
@@ -413,6 +413,51 @@ fn keyboard_nav(app: &mut EffectcraftApp, ctx: &egui::Context) -> Option<ItemId>
         });
     }
     moved
+}
+
+/// The rows listed last, and what they were listed by. The weak reference tells the project from
+/// an edited one without keeping it.
+struct Listing {
+    project: Weak<Project>,
+    search: String,
+    status: crate::state::ProjectStatus,
+    open_folders: std::collections::BTreeSet<u64>,
+    sort: String,
+    desc: bool,
+    /// The pass they were listed in, when sorted by size: only the files know that.
+    pass: Option<u64>,
+    rows: Arc<Vec<(ItemId, usize)>>,
+}
+
+/// [`visible_rows`], listed again only when the project or the way it is listed has changed.
+fn listed_rows(app: &EffectcraftApp, ctx: &egui::Context) -> Arc<Vec<(ItemId, usize)>> {
+    let id = egui::Id::unique("project-listing");
+    let project = Arc::downgrade(&app.session.project);
+    let pass = (app.ui.project_sort == "size").then(|| ctx.cumulative_pass_nr());
+    if let Some(last) = ctx.data(|d| d.get_temp::<Arc<Listing>>(id))
+        && last.project.ptr_eq(&project)
+        && last.search == app.ui.project_search
+        && last.status == app.ui.project_status
+        && last.open_folders == app.ui.project_open_folders
+        && last.sort == app.ui.project_sort
+        && last.desc == app.ui.project_sort_desc
+        && last.pass == pass
+    {
+        return last.rows.clone();
+    }
+    let rows = Arc::new(visible_rows(app));
+    let listing = Listing {
+        project,
+        search: app.ui.project_search.clone(),
+        status: app.ui.project_status,
+        open_folders: app.ui.project_open_folders.clone(),
+        sort: app.ui.project_sort.clone(),
+        desc: app.ui.project_sort_desc,
+        pass,
+        rows: rows.clone(),
+    };
+    ctx.data_mut(|d| d.insert_temp(id, Arc::new(listing)));
+    rows
 }
 
 /// Match names and dependency status, retain folder ancestors, and expand them while filtering.
@@ -634,7 +679,7 @@ fn name_fit(app: &EffectcraftApp, p: &egui::Painter, rows: &[(ItemId, usize)]) -
 /// [`name_fit`] of the listed rows: only an automatic width (or an invalid saved one) measures the
 /// names.
 fn auto_name_fit(app: &EffectcraftApp, p: &egui::Painter) -> f32 {
-    if app.ui.project_name_w.is_some_and(f32::is_finite) { 0.0 } else { name_fit(app, p, &visible_rows(app)) }
+    if app.ui.project_name_w.is_some_and(f32::is_finite) { 0.0 } else { name_fit(app, p, &listed_rows(app, p.ctx())) }
 }
 
 /// The part of the panel the optional columns keep next to a widest Name column (points): room
@@ -1494,7 +1539,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let wheel_area = Rect::from_min_max(list.min, pos2(rect.max.x, list.max.y));
     hscroll_wheel(app, ui, wheel_area, overflow);
     let moved = keyboard_nav(app, &ctx);
-    let rows = visible_rows(app);
+    let rows = listed_rows(app, &ctx);
     enter_renames(app, &ctx);
     let editing: Option<Editing> = ctx.data(|d| d.get_temp(edit_id()));
     let dragging = egui::DragAndDrop::payload::<DragPayload>(&ctx).and_then(|p| match *p {
@@ -2032,6 +2077,25 @@ mod tests {
         assert_eq!(rows.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(), ["Folder", "Large", "Missing", "Zero", "Small"]);
     }
 
+    /// The project stays as it is when a file on disk changes.
+    #[test]
+    fn rows_sorted_by_size_follow_the_files_from_pass_to_pass() {
+        let files = SizeFiles::new();
+        let mut s = effectcraft_engine::Session::default();
+        for name in ["A", "B"] {
+            files.add(Arc::make_mut(&mut s.project), name, Some(10));
+        }
+        let mut app = EffectcraftApp::new(s);
+        app.ui.project_sort = "size".into();
+        let ctx = egui::Context::default();
+        let mut first = vec![];
+        for (grown, bytes) in [("B", 20), ("A", 30)] {
+            std::fs::OpenOptions::new().write(true).open(files.0.join(grown)).unwrap().set_len(bytes).unwrap();
+            ctx.run_ui(Default::default(), |_| first.push(app.session.project.item(listed_rows(&app, &ctx)[0].0).unwrap().name.clone())).textures_delta.clear();
+        }
+        assert_eq!(first, ["A", "B"]);
+    }
+
     #[test]
     fn size_sort_accepts_empty_and_singleton_lists() {
         let mut project = Project::default();
@@ -2151,5 +2215,33 @@ mod availability_filter_tests {
         let mut app = EffectcraftApp::new(s);
         app.ui.project_status = ProjectStatus::Missing;
         assert_eq!(visible_rows(&app), vec![(id, 0)]);
+    }
+
+    #[test]
+    fn the_rows_are_listed_again_only_after_a_change_to_what_they_show() {
+        let mut s = effectcraft_engine::Session::default();
+        let p = Arc::make_mut(&mut s.project);
+        let shots = p.add_item("Shots", Label::None, None, ItemKind::Folder);
+        p.add_item("Plate", Label::None, Some(shots), ItemKind::Footage(Footage { path: "/gone.png".into(), missing: true, ..Default::default() }));
+        p.add_item("Tests", Label::None, None, ItemKind::Footage(Footage::default()));
+        let mut app = EffectcraftApp::new(s);
+        let ctx = egui::Context::default();
+        let changes: [(&str, fn(&mut EffectcraftApp)); 6] = [
+            ("an edit", |app| Arc::make_mut(&mut app.session.project).items.values_mut().next().unwrap().name = "Z".into()),
+            ("an open folder", |app| app.ui.project_open_folders = app.session.project.items.keys().map(|id| id.0).collect()),
+            ("the other direction", |app| app.ui.project_sort_desc = true),
+            ("another column", |app| app.ui.project_sort = "type".into()),
+            ("a status", |app| app.ui.project_status = ProjectStatus::Available),
+            ("a search", |app| app.ui.project_search = "z".into()),
+        ];
+        let mut rows = listed_rows(&app, &ctx);
+        for (what, change) in changes {
+            assert!(Arc::ptr_eq(&rows, &listed_rows(&app, &ctx)), "listed again before {what}");
+            change(&mut app);
+            let changed = listed_rows(&app, &ctx);
+            assert_ne!(changed, rows, "{what}");
+            assert_eq!(*changed, visible_rows(&app), "{what}");
+            rows = changed;
+        }
     }
 }
