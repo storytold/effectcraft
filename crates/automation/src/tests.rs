@@ -1669,6 +1669,7 @@ fn automation_roots_refuse_running_script_code() {
         ("scriptui.click", json!({"window": 1, "widget": 2})),
         ("scriptui.set", json!({"window": 1, "widget": 2, "value": 1})),
         ("scriptui.mouse", json!({"window": 1, "widget": 2, "type": "click"})),
+        ("scriptui.deactivate", json!({"window": 1})),
         ("scriptui.close", json!({"window": 1})),
         ("scriptui.fileDialog", json!({"host": 1, "paths": null})),
     ] {
