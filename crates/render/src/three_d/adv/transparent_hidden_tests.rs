@@ -86,3 +86,12 @@ fn a_shadows_only_card_never_hides_the_ones_behind() {
     assert_eq!(with.transparent_shaded, 2 * PIXELS, "its alpha comes from the shadow, not from its own pixels");
     assert_eq!(px(&with, 20, 15), RED, "with no light to cast a shadow, it adds nothing over the red card");
 }
+
+#[test]
+fn a_card_above_alpha_one_does_not_hide_the_ones_behind() {
+    // Alpha is not clamped: over `c + d * (1 - alpha)` the card behind still counts, with a negative weight.
+    let bright = [0.0, 0.0, 1.0, 1.25];
+    let t = raster::render(&cards(&[card(FULL, 500.0, RED), card(FULL, 100.0, bright)]));
+    assert_eq!(px(&t, 20, 15), [-0.25, 0.0, 1.25, 1.0]);
+    assert_eq!(t.transparent_shaded, 2 * PIXELS, "nothing is skipped");
+}

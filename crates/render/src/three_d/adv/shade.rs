@@ -483,10 +483,11 @@ fn surface<'a>(s: &'a Scene, f: &Frag) -> Option<(&'a Material, [f32; 4], f32)> 
     Some((m, base, if m.alpha_mode == 0 { m.opacity } else { alpha }))
 }
 
-/// Whether [`shade`] draws the fragment with alpha 1, so that over `c + d * (1 - alpha)` it replaces whatever is under
-/// it, whatever the lights do. A "Shadows only" layer never does: its alpha comes from the shadow.
+/// Whether [`shade`] draws the fragment with alpha exactly 1, so that over `c + d * (1 - alpha)` it replaces whatever is
+/// under it, whatever the lights do. The alpha is not clamped: above 1 (bright footage), `1 - alpha` is negative and what
+/// is under still counts. A "Shadows only" layer never hides anything: its alpha comes from the shadow.
 pub(crate) fn hides_below(s: &Scene, f: &Frag) -> bool {
-    surface(s, f).is_some_and(|(m, _, alpha)| !m.shadows_only && alpha >= 1.0)
+    surface(s, f).is_some_and(|(m, _, alpha)| !m.shadows_only && alpha == 1.0)
 }
 
 /// Shade a fragment: premultiplied linear RGBA, or `None` when discarded (alpha test, back
