@@ -977,9 +977,31 @@ impl<'a> Para<'a> {
         if !self.para.hanging || self.width.is_none() || r.start >= ce {
             return (0.0, 0.0);
         }
-        let open = self.text[r.start..ce].chars().next().filter(|c| is_hanging_open(*c)).map_or(0.0, |_| self.char_adv[r.start]);
-        let close = self.text[r.start..ce].char_indices().next_back().filter(|(_, c)| is_hanging_close(*c)).map_or(0.0, |(b, _)| self.char_adv[r.start + b]);
-        if self.base_rtl { (close, open) } else { (open, close) }
+        let content = &self.text[r.start..ce];
+        let open = content.chars().next().filter(|c| is_hanging_open(*c)).map_or(0.0, |_| self.char_adv[r.start]);
+        let last_entry = content.char_indices().next_back();
+        let close = last_entry.filter(|(_, c)| is_hanging_close(*c)).map_or(0.0, |(b, _)| self.char_adv[r.start + b]);
+        if !self.base_rtl || (open == 0.0 && close == 0.0) {
+            return (open, close);
+        }
+        let Some(last_b) = last_entry.map(|(b, _)| r.start + b) else { return (0.0, 0.0) };
+        let visual = self.visual_line(&(r.start..ce));
+        let edge_byte = |run: &Range<usize>, want_start: bool| -> Option<usize> {
+            let rtl = visual.rtl(run);
+            if want_start != rtl { Some(run.start) } else { self.text[run.clone()].char_indices().next_back().map(|(b, _)| run.start + b) }
+        };
+        let left_b = visual.runs.first().and_then(|run| edge_byte(run, true));
+        let right_b = visual.runs.last().and_then(|run| edge_byte(run, false));
+        let pick = |b: Option<usize>| -> f32 {
+            if b == Some(r.start) && open > 0.0 {
+                open
+            } else if b == Some(last_b) && close > 0.0 {
+                close
+            } else {
+                0.0
+            }
+        };
+        (pick(left_b), pick(right_b))
     }
 
     fn fits_w(&self, r: &Range<usize>) -> f32 {

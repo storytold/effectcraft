@@ -422,8 +422,16 @@ fn rtl_hanging_punctuation_overhangs_the_visual_edges() {
     }
     // Opening guillemet on an RTL line sits at the visual right edge and overhangs right.
     let quoted = "«مرحبا»";
-    let rq = layout_rich_uncached(quoted, &[(0..quoted.len(), s)], &[rp]);
+    let rq = layout_rich_uncached(quoted, &[(0..quoted.len(), s.clone())], std::slice::from_ref(&rp));
     assert!(rq.lines[0].x + rq.lines[0].width > 401.0, "RTL opening '«' should hang right: {}", rq.lines[0].x + rq.lines[0].width);
+    // An LTR-only wrapped line inside an RTL paragraph keeps its comma overhang on the comma's
+    // actual visual edge (never pushing the first Latin letter past the left margin).
+    let ltr_in_rtl = "abc, def";
+    let wrap_w = measure("abc, ", &s) + 10.0;
+    let wp = ParagraphStyle { width: Some(wrap_w), hanging: true, align: Align::Left, rtl: Some(true), ..Default::default() };
+    let wl = layout_rich_uncached(ltr_in_rtl, &[(0..ltr_in_rtl.len(), s)], std::slice::from_ref(&wp));
+    let first_a = wl.glyphs[wl.lines[0].glyphs.clone()].iter().find(|g| g.cluster == 0).unwrap();
+    assert!(first_a.x >= -0.5, "LTR-only line in RTL paragraph must not push 'a' past left margin: {}", first_a.x);
 }
 
 #[test]
