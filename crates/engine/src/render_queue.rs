@@ -193,7 +193,7 @@ pub struct JobState {
     pub pause_requested: bool,
     #[serde(default)]
     pub paused: bool,
-    /// The GPU and the CPU are being timed on the first frames: none is done yet.
+    /// The GPU and the CPU are being timed on the first frames to render: none of them is done yet.
     #[serde(default)]
     pub measuring: bool,
     /// When the times below were taken.
@@ -842,6 +842,11 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
     s.comp_name = None;
     s.output = None;
     s.elapsed = active_seconds(&t0, run_paused);
+    // A finished job's times stand still: add what ran since the last report, which readers of
+    // the running job already counted.
+    let since = s.since_report();
+    s.item_elapsed += since;
+    s.output_elapsed += since;
     s.finished = true;
 }
 

@@ -538,12 +538,19 @@ fn a_job_that_is_measuring_says_so_and_its_clock_runs() {
     assert!(list["progress"]["elapsed"].as_f64() > first["elapsed"].as_f64(), "{list}");
     s.execute("renderQueue.stop", json!({})).unwrap();
     assert_eq!(s.execute("renderQueue.progress", json!({})).unwrap()["stage"], "Stopping");
+    let shared = s.render_job.as_ref().unwrap().shared.clone();
     advance.send(()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     while s.is_rendering() {
         assert!(Instant::now() < deadline);
+        s.poll_render();
         std::thread::yield_now();
     }
+    // The finished job's clocks don't fall back to its last report.
+    let end = shared.state.lock().unwrap();
+    assert!(end.finished);
+    assert!(end.item_elapsed >= list["progress"]["item_elapsed"].as_f64().unwrap());
+    assert!(end.output_elapsed >= list["progress"]["output_elapsed"].as_f64().unwrap());
 }
 
 /// Holds the output module whose path ends in `.gif` until the test lets it go, then reports

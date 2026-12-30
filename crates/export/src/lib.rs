@@ -133,8 +133,8 @@ pub struct JobOptions<'a> {
     /// while an export is replacing existing files. HEVC also checks it between
     /// progress callbacks, while it re-encodes a reused group's frames.
     pub stop: Option<&'a std::sync::atomic::AtomicBool>,
-    /// On while the job times the GPU's compositor against the CPU's on its first frames, when
-    /// no frame is reported done yet.
+    /// On while the job times the GPU's compositor against the CPU's on the first frames it
+    /// renders. Only frames skipped because their files exist can be reported done by then.
     pub measuring: Option<&'a std::sync::atomic::AtomicBool>,
     /// The render log written next to the output.
     pub log: RenderLog,
