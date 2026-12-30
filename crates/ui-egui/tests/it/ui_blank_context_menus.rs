@@ -201,7 +201,24 @@ fn timeline_parametric_shape_path_menu_converts_to_bezier() {
     let p = rect(&h, &format!("timeline.group.{bezier}.name")).center();
     right_click(&mut h, p);
     assert!(h.query_by_label("Convert To Bezier Path").is_none(), "a bezier path has no Convert To Bezier Path");
+    assert!(h.query_by_label("Ungroup Shapes").is_none(), "a path is not a group");
     egui::Popup::close_all(&h.ctx);
+    // #2202: a shape group can still be ungrouped when there is no parametric path to convert.
+    h.run_steps(3);
+    let p = rect(&h, &format!("timeline.group.{group}.name")).center();
+    right_click(&mut h, p);
+    assert!(h.query_by_label("Convert To Bezier Path").is_none());
+    let p = rect(&h, &format!("timeline.group.{group}.menu.ungroupShapes")).center();
+    for pressed in [true, false] {
+        h.input_mut().events.push(Event::PointerMoved(p));
+        h.input_mut().events.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.step();
+    }
+    h.run_steps(3);
+    assert!(find(&h, &["group"]).is_none());
+    assert_eq!(find(&h, &["path"]), Some(bezier));
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(find(&h, &["group"]), Some(group));
     // The shape group's row converts the rectangle inside it.
     h.state_mut().session.execute("edit.undo", json!({})).unwrap();
     assert_eq!(find(&h, &["rect"]), Some(path), "undo restores the rectangle");
@@ -209,8 +226,8 @@ fn timeline_parametric_shape_path_menu_converts_to_bezier() {
     choose(&mut h, group);
     assert!(find(&h, &["rect"]).is_none(), "the group's rectangle is converted");
     assert!(find(&h, &["path"]).is_some());
-    // A keyframed rectangle would lose its animation: the group leaves it out (and so has nothing
-    // to offer), while the path's own row still converts it, as After Effects does.
+    // A keyframed rectangle would lose its animation: the group leaves it out,
+    // while the path's own row still converts it, as After Effects does.
     h.state_mut().session.execute("edit.undo", json!({})).unwrap();
     let size = contents(&h).find_group(path).unwrap().get("size").unwrap().uid;
     h.state_mut().session.execute("prop.addKey", json!({"layer": layer, "path": format!("@{size}"), "time": 0.0, "value": [120, 80]})).unwrap();
