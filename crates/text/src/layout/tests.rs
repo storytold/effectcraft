@@ -401,6 +401,32 @@ fn hanging_punctuation_overhangs_the_box() {
 }
 
 #[test]
+fn rtl_hanging_punctuation_overhangs_the_visual_edges() {
+    let s = st(40.0);
+    // Closing punctuation on an RTL line sits at the visual left edge: right-aligned text stays
+    // flush at the right margin instead of being pushed past it.
+    let text = "مرحبا!";
+    let rp = ParagraphStyle { width: Some(400.0), hanging: true, align: Align::Right, rtl: Some(true), ..Default::default() };
+    let r = layout_rich_uncached(text, &[(0..text.len(), s.clone())], std::slice::from_ref(&rp));
+    assert!(
+        (r.lines[0].x + r.lines[0].width - 400.0).abs() < 0.5,
+        "closing '!' must not push RTL line past right margin: x={}, w={}",
+        r.lines[0].x,
+        r.lines[0].width
+    );
+    // Left-aligned RTL closing punctuation (including Arabic ، and ؟) hangs past the left edge.
+    let lp = ParagraphStyle { width: Some(400.0), hanging: true, align: Align::Left, rtl: Some(true), ..Default::default() };
+    for sample in ["مرحبا!", "مرحبا؟", "مرحبا،"] {
+        let l = layout_rich_uncached(sample, &[(0..sample.len(), s.clone())], std::slice::from_ref(&lp));
+        assert!(l.lines[0].x < -1.0, "RTL closing punctuation in {sample:?} should hang left: {}", l.lines[0].x);
+    }
+    // Opening guillemet on an RTL line sits at the visual right edge and overhangs right.
+    let quoted = "«مرحبا»";
+    let rq = layout_rich_uncached(quoted, &[(0..quoted.len(), s)], &[rp]);
+    assert!(rq.lines[0].x + rq.lines[0].width > 401.0, "RTL opening '«' should hang right: {}", rq.lines[0].x + rq.lines[0].width);
+}
+
+#[test]
 fn oversized_layout_requests_are_bounded_without_caching() {
     let text = "a".repeat(MAX_LAYOUT_BYTES + 1);
     let layout = layout(&text, &TextStyle::default(), &ParagraphStyle::default());

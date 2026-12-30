@@ -673,7 +673,28 @@ struct ParaLine {
 }
 
 fn is_hanging_close(c: char) -> bool {
-    matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '-' | '\u{2013}' | '\u{2014}' | '\'' | '"' | '\u{2019}' | '\u{201d}' | ')' | '\u{2026}')
+    matches!(
+        c,
+        '.' | ','
+            | ';'
+            | ':'
+            | '!'
+            | '?'
+            | '-'
+            | '\u{2013}'
+            | '\u{2014}'
+            | '\''
+            | '"'
+            | '\u{2019}'
+            | '\u{201d}'
+            | ')'
+            | '\u{00bb}'
+            | '\u{2026}'
+            | '\u{060c}'
+            | '\u{061b}'
+            | '\u{061f}'
+            | '\u{06d4}'
+    )
 }
 fn is_hanging_open(c: char) -> bool {
     matches!(c, '"' | '\'' | '\u{2018}' | '\u{201c}' | '(' | '\u{ab}')
@@ -956,9 +977,9 @@ impl<'a> Para<'a> {
         if !self.para.hanging || self.width.is_none() || r.start >= ce {
             return (0.0, 0.0);
         }
-        let first = self.text[r.start..ce].chars().next().filter(|c| is_hanging_open(*c)).map_or(0.0, |_| self.char_adv[r.start]);
-        let last = self.text[r.start..ce].char_indices().next_back().filter(|(_, c)| is_hanging_close(*c)).map_or(0.0, |(b, _)| self.char_adv[r.start + b]);
-        (first, last)
+        let open = self.text[r.start..ce].chars().next().filter(|c| is_hanging_open(*c)).map_or(0.0, |_| self.char_adv[r.start]);
+        let close = self.text[r.start..ce].char_indices().next_back().filter(|(_, c)| is_hanging_close(*c)).map_or(0.0, |(b, _)| self.char_adv[r.start + b]);
+        if self.base_rtl { (close, open) } else { (open, close) }
     }
 
     fn fits_w(&self, r: &Range<usize>) -> f32 {
