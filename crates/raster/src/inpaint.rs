@@ -1478,17 +1478,16 @@ pub fn fill_sequence_with(
             }
             // No spatial synthesis can start without at least one known pixel.
             // For a fully masked frame, seed from the nearest complete reference
-            // without extending the per-pixel flow search.
+            // without extending the per-pixel flow search. Without a reference the
+            // frame goes to synthesis as it is, as before.
             if left.iter().all(|&missing| missing) {
                 let at = reference_ids.partition_point(|&i| i < t);
                 let previous = at.checked_sub(1).and_then(|i| reference_ids.get(i));
                 let nearest = previous.into_iter().chain(reference_ids.get(at)).min_by_key(|&&i| i.abs_diff(t));
-                let Some(reference) = nearest.and_then(|&i| ref_images[i].as_ref()) else {
-                    store.record_error(format!("frame {t} is fully masked and has no reference for synthesis"));
-                    return HoleMask::default();
-                };
-                img.clone_from(reference);
-                left.fill(false);
+                if let Some(reference) = nearest.and_then(|&i| ref_images[i].as_ref()) {
+                    img.clone_from(reference);
+                    left.fill(false);
+                }
             }
             if let Err(e) = store.put(t, img) {
                 store.record_error(e);
@@ -1660,6 +1659,15 @@ mod tests {
         };
         let out = fill_sequence(&input, &FillOpts::default(), &mut |_, _| true).expect("reference");
         assert_eq!(out[0].data, reference.data);
+    }
+
+    #[test]
+    fn a_fully_masked_sequence_without_references_keeps_its_frame_size() {
+        let n = 3;
+        let input = FillInput { frames: Frames::Memory(vec![Image::new(4, 4); n]), holes: vec![HoleMask::from_vec(&[true; 16]); n], references: vec![] };
+        let out = fill_sequence(&input, &FillOpts::default(), &mut |_, _| true).expect("the fill finishes");
+        assert_eq!(out.len(), n);
+        assert!(out.iter().all(|img| (img.width, img.height) == (4, 4)));
     }
 
     /// A textured background (periodic stripes + blocky noise), shifted by `dx`.
