@@ -694,8 +694,8 @@ fn form_layer<'a>(
     selected: Option<&'a effectcraft_engine::project::Layer>,
     p: &Value,
 ) -> Option<&'a effectcraft_engine::project::Layer> {
-    match p.get("layer").and_then(Value::as_u64) {
-        Some(l) => comp?.layer(effectcraft_engine::project::LayerId(l)),
+    match p.get("layer") {
+        Some(id) => comp?.layer(effectcraft_engine::project::LayerId(id.as_u64()?)),
         None => selected,
     }
 }
@@ -703,8 +703,8 @@ fn form_layer<'a>(
 /// The property a dialog edits: `prop` (uid) or, like the engine commands, a `path` such as
 /// `transform/opacity`.
 fn form_prop<'a>(layer: &'a effectcraft_engine::project::Layer, p: &Value) -> Option<&'a effectcraft_engine::project::Property> {
-    match p.get("prop").and_then(Value::as_u64) {
-        Some(uid) => layer.props.find(uid),
+    match p.get("prop") {
+        Some(id) => layer.props.find(id.as_u64()?),
         None => layer.props.prop(p.get("path").and_then(Value::as_str)?),
     }
 }
@@ -2174,5 +2174,26 @@ mod tests {
         assert!(matches!(&app.dialog_state.form.fields[0].kind, FieldKind::Number { value, .. } if (value - 40.0).abs() < 1e-6));
         assert!(open_form(&mut app, "prop.set", &json!({"path": "transform/opacity"})));
         assert!(!open_form(&mut app, "prop.set", &json!({"path": "transform/nonexistent"})), "an unknown path opens nothing");
+    }
+
+    #[test]
+    fn value_dialogs_do_not_fall_back_from_invalid_explicit_ids() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.session.execute("comp.new", json!({"name": "Comp", "width": 640, "height": 360, "frameRate": 24, "duration": 2})).unwrap();
+        app.session.execute("layer.newSolid", json!({"color": "#406080"})).unwrap();
+        let path = "transform/opacity";
+        app.session.execute("prop.addKey", json!({"path": path, "time": 0.0, "value": 40})).unwrap();
+        let layer = app.session.state.selected_layers[0];
+        let prop = app.session.active_comp().unwrap().layer(layer).unwrap().props.prop(path).unwrap().uid;
+        for command in ["prop.set", "keys.set"] {
+            for invalid in [Value::Null, json!("1"), json!(-1), json!(1.5), json!(u64::MAX)] {
+                for key in ["layer", "prop"] {
+                    let mut params = json!({"path": path, "time": 0.0});
+                    params[key] = invalid.clone();
+                    assert!(!open_form(&mut app, command, &params), "{command} accepted {params}");
+                }
+            }
+            assert!(open_form(&mut app, command, &json!({"layer": layer.0, "prop": prop, "time": 0.0})));
+        }
     }
 }
