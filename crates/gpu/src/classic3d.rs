@@ -16,7 +16,8 @@ use crate::ops::mode_id;
 /// Fragments kept per pixel (`MAX_FRAGS` in the shader). Runs that could stack more planes on
 /// one pixel render on the CPU.
 const MAX_FRAGS: usize = 32;
-/// The most planes one run draws on the GPU (the check of their overlaps compares each pair).
+/// The most planes one run gives the GPU, drawn or shadow-only: each takes atlas room and a step
+/// of the kernel's per-pixel loop, and the overlap check compares each pair of drawn ones.
 const MAX_PLANES: usize = 4096;
 
 /// Little-endian words for the shader's storage structs.
