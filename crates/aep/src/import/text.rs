@@ -285,6 +285,7 @@ fn para_style(p: &ParagraphRun, what: &str, col: &mut Collector) -> ParaStyle {
         // A new After Effects text uses the single-line composer (`/29` false, 557, 559).
         composer: if p.every_line_composer { Composer::EveryLine } else { Composer::SingleLine },
         hanging_punctuation: p.hanging_roman,
+        kashida: effectcraft_keyframe::Kashida::None,
     }
 }
 

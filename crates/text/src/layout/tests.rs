@@ -516,6 +516,48 @@ fn justify_all_balances_the_lines_with_the_every_line_composer() {
     assert!(hi - lo <= 1, "Justify All balances the lines: {wa:?} (left-justified: {wl:?})");
 }
 
+#[test]
+fn arabic_kashida_justification_elongates_words_and_preserves_carets() {
+    let s = st(40.0);
+    let text = "السلام عليكم ورحمة الله وبركاته في عالم التصميم العربي الحديث";
+    let make = |kashida: Kashida| {
+        let p = ParagraphStyle { width: Some(520.0), align: Align::Justify, justify_last: Align::Right, rtl: Some(true), kashida, ..Default::default() };
+        layout_rich_uncached(text, &[(0..text.len(), s.clone())], std::slice::from_ref(&p))
+    };
+    let none = make(Kashida::None);
+    let short = make(Kashida::Short);
+    let long = make(Kashida::Long);
+    assert!(none.lines.len() >= 2, "expected wrapped multi-line Arabic paragraph");
+    // Kashida inserts tatweel glyphs on justified lines while matching the target box width.
+    assert!(short.glyphs.len() > none.glyphs.len(), "Kashida::Short should insert tatweel glyphs: {} vs {}", short.glyphs.len(), none.glyphs.len());
+    assert!(long.glyphs.len() >= short.glyphs.len(), "Kashida::Long should insert at least as many tatweels as Short");
+    assert!((long.lines[0].width - 520.0).abs() < 1.0, "justified line with kashida fills box width: {}", long.lines[0].width);
+    // Single-word justified line ("السلام") elongates with Kashida::Long whereas Kashida::None cannot.
+    let single = "السلام";
+    let single_p = |kashida: Kashida| ParagraphStyle {
+        width: Some(300.0),
+        align: Align::Justify,
+        justify_last: Align::Justify,
+        rtl: Some(true),
+        kashida,
+        ..Default::default()
+    };
+    let s_none = layout_rich_uncached(single, &[(0..single.len(), s.clone())], std::slice::from_ref(&single_p(Kashida::None)));
+    let s_long = layout_rich_uncached(single, &[(0..single.len(), s.clone())], std::slice::from_ref(&single_p(Kashida::Long)));
+    assert!(s_long.lines[0].width > s_none.lines[0].width + 20.0, "single Arabic word elongates with Kashida::Long");
+    // "الله" must not receive kashida elongation.
+    let allah = "الله";
+    let a_none = layout_rich_uncached(allah, &[(0..allah.len(), s.clone())], std::slice::from_ref(&single_p(Kashida::None)));
+    let a_long = layout_rich_uncached(allah, &[(0..allah.len(), s)], std::slice::from_ref(&single_p(Kashida::Long)));
+    assert_eq!(a_long.glyphs.len(), a_none.glyphs.len(), "الله must not be stretched with kashida");
+    // Carets and selection rectangles remain valid across elongated lines.
+    for (b, _) in text.char_indices() {
+        let (cx, _, _) = long.caret(b);
+        assert!(cx.is_finite());
+    }
+    assert!(!long.selection_rects(0, text.len()).is_empty());
+}
+
 /// After Effects 2026 (EXPORTER read-back t7): right-to-left point text with any justified
 /// code (justify last left / centre / right, justify all) sits flush right at its anchor, as
 /// right-aligned text does.
