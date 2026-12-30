@@ -113,6 +113,12 @@ No effect algorithms or formats are changed.
 cursor. **Cursor Stroke Width** names that cursor's independent outline width. Both use the app's
 existing descriptive text-paint terms and introduce no vendor prefix or coined feature name.
 
+## Limiting an effect to masks
+
+**Compositing Options** and **Mask Reference** (2026-12-23) name an effect's group of settings for
+where it shows and an entry that points to one of the layer's masks. Both are ordinary descriptive
+words. No trademark search has been done for them.
+
 ## Menu labels
 
 | Command ID | Previous label | Current label |

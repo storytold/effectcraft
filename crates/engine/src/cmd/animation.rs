@@ -274,6 +274,8 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(fx) = l.props.sub_mut("effects") {
                 for g in &effects {
                     let mut g = g.clone();
+                    // (a preset holds no masks: its references would name masks by chance)
+                    effectcraft_project::effect_masks::forget(&mut g);
                     // Effects saved by an earlier version get the upgrade a project gets on open.
                     let spec = match &g.kind {
                         GroupKind::Effect { effect } => effectcraft_effects::find(effect),

@@ -38,6 +38,7 @@ mod ui_dolby_vision;
 mod ui_drag_drop;
 mod ui_effect_controls;
 mod ui_effect_drop_highlight;
+mod ui_effect_masks;
 mod ui_effect_names;
 mod ui_effects_presets_keyboard;
 mod ui_env_light_gpu;

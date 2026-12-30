@@ -31,6 +31,7 @@ mod adv3d;
 mod command_budget;
 mod deferred;
 mod deferred_jobs;
+mod effect_masks;
 mod footage_share;
 mod fx_color;
 mod fx_depth;

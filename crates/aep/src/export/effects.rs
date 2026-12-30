@@ -330,6 +330,9 @@ pub(crate) fn plan_effects(layer: &Layer, size: (u32, u32), cp: &CompPlan, comp_
             col.lose(LossCategory::Effects, format!("{here}: not an effect group"));
             continue;
         };
+        if effectcraft_project::effect_masks::references(g).next().is_some() {
+            col.lose(LossCategory::Effects, format!("{here}: its mask references are not written (a mask that is written cuts the layer instead)"));
+        }
         let (Some(spec), Some(pdefs)) = (by_effect(effect), by_effect(effect).and_then(|s| defs().get(s.match_name))) else {
             col.lose(LossCategory::Effects, format!("{comp_name}: '{}' has the effect '{}' ({effect})", layer.name, g.name));
             continue;

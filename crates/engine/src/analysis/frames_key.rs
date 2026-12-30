@@ -25,7 +25,7 @@ use effectcraft_keyframe::{Ease, FeatherPoint, Gradient, Interp, Keyframe, Shape
 use effectcraft_project::{
     AlphaMode, CineonSettings, CineonUnits, Comp, Expression, FeatherFalloff, FieldOrder, Footage, FootageKind, GroupKind, ItemId, ItemKind, Layer, LayerId,
     LayerSource, LightKind, Marker, MaskMode, MaskMotionBlur, Node, PrimitiveKind, Project, PropGroup, Property, Solid, SourceLayer, Switches, TrackMatte, Uid,
-    essential, styles::GlobalLight,
+    effect_masks, essential, styles::GlobalLight,
 };
 use effectcraft_render::FloatCurve;
 use effectcraft_render::color::Pipe;
@@ -677,6 +677,10 @@ impl Text {
         if let Some(m) = layer.masks() {
             self.word("masks");
             self.group(m, 0);
+            // (those that belong to effects don't cut the layer)
+            for released in effect_masks::released(layer) {
+                self.field("released", m.groups().position(|g| g.uid == released).unwrap_or_default());
+            }
         }
         if let Some(fx) = layer.effects() {
             self.word("effects");

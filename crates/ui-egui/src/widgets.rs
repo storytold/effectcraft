@@ -1194,6 +1194,14 @@ pub fn popup_menu(ui: &mut Ui, id: egui::Id, pos: egui::Pos2, options: &[String]
     })
 }
 
+/// The entries of a mask menu ([`popup_menu`]): None, then the layer's masks in order.
+pub fn mask_options(layer: &effectcraft_engine::project::Layer) -> Vec<String> {
+    // (a mask named "-" would be a separator)
+    let name = |n: &str| if n == "-" { "- ".to_string() } else { n.to_string() };
+    let masks = layer.masks().into_iter().flat_map(|m| m.groups().map(|g| name(&g.name)));
+    std::iter::once(crate::i18n::tr("None").to_string()).chain(masks).collect()
+}
+
 /// The drop-down for a layer-valued property (`ParamUi::Layer`): the current layer shown as
 /// "N. name" (or "None"), and a popup of "None" plus every layer of the comp. Effect Controls
 /// and the Timeline share it so a layer reference (an Environment light's Source, a Displacement

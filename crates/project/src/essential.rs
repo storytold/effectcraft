@@ -131,9 +131,10 @@ impl ControlType {
 }
 
 /// The control a property is shown as, `None` when Essential Graphics can't expose it (paths,
-/// gradients, layer pickers, hidden data).
+/// gradients, layer pickers, hidden data, the mask references of effects).
 pub fn control_type(p: &Property) -> Option<ControlType> {
-    if matches!(p.ui, ParamUi::Hidden) {
+    // (which mask an effect uses belongs to the layer, not to an instance of its composition)
+    if matches!(p.ui, ParamUi::Hidden) || p.match_id == crate::effect_masks::REFERENCE {
         return None;
     }
     Some(match (&p.value, &p.ui) {

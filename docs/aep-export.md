@@ -305,7 +305,7 @@ from experiments against After Effects itself. No source code or format document
 
 ## Not done yet
 
-Not written: effects outside the table (plug-ins, Lumetri, ...), keys on popups / checkboxes / angles / integer sliders, colour key ease,
+Not written: effects outside the table (plug-ins, Lumetri, ...), an effect's mask references, keys on popups / checkboxes / angles / integer sliders, colour key ease,
 Source Text keys, wiggly / expression selectors, shape items outside trim / round / merge / offset / repeater / polystar / gradients, gradient colour stops, parallel and ambient lights, bezier ease speeds on stretched layers,
 edited layer style gradients and Knockout, 3D rotations and material options, footage of other types (avi, mp3, pdf, ...),
 proxies and footage interpretation other than a conformed rate, the Advanced 3D renderer, working spaces other than None, sRGB and Rec.709 Gamma 2.4, 3D model layers (glb), the render queue.

@@ -58,6 +58,8 @@ impl Session {
         let mut p = (*self.project).clone();
         let mut st = self.state.clone();
         f(&mut p, &mut st)?;
+        // Effects keep their mask references when masks move or go.
+        effectcraft_project::effect_masks::sync(&before, &mut p);
         // Layer styles: one Global Light per comp, whichever layer edited it.
         effectcraft_project::styles::sync_global_light(&before, &mut p);
         // Essential Properties of precomp layers follow their comps' Essential Graphics.
