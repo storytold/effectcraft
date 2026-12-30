@@ -39,6 +39,7 @@ mod grain_shared;
 mod keying;
 mod keying2;
 pub mod keylight;
+pub mod layer_channel;
 mod matte;
 #[cfg(test)]
 mod tests_4368;
@@ -373,13 +374,18 @@ impl Buf {
     /// Grow by `pad` transparent pixels on every side, within [`pad_within_budget`] and as
     /// clamped by [`Image::effective_pad`].
     pub fn pad(&mut self, pad: u32) {
+        if let Some(p) = self.padded(pad) {
+            *self = p;
+        }
+    }
+    /// A copy grown as [`Buf::pad`] grows it; `None` when that adds nothing (the buffer stays
+    /// as it is), so a caller that keeps the original needs no copy of its own.
+    pub fn padded(&self, pad: u32) -> Option<Buf> {
         let eff = self.img.effective_pad(pad_within_budget(self.img.width, self.img.height, pad));
         if eff == 0 {
-            return;
+            return None;
         }
-        self.img = self.img.padded(eff);
-        self.offset[0] += eff as f64;
-        self.offset[1] += eff as f64;
+        Some(Buf { img: self.img.padded(eff), offset: [self.offset[0] + eff as f64, self.offset[1] + eff as f64], scale: self.scale })
     }
 }
 
@@ -594,11 +600,59 @@ pub struct MaskShape {
     pub inverted: bool,
 }
 
+/// A layer mask as a path, for effects that take the shape itself (external effect helpers):
+/// Bezier vertices with tangents relative to their vertex, and the mask's settings. Points are in
+/// the coordinates the producer says (effect space for [`EffectHost::mask_paths`], buffer pixels
+/// for [`plugin::PluginHost::masks`]).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MaskPath {
+    pub name: String,
+    pub closed: bool,
+    /// `none`, `add`, `subtract`, `intersect`, `lighten`, `darken` or `difference`.
+    pub mode: String,
+    pub inverted: bool,
+    /// 0–1.
+    pub opacity: f64,
+    /// Horizontal and vertical feather.
+    pub feather: [f64; 2],
+    pub expansion: f64,
+    pub vertices: Vec<[f64; 2]>,
+    /// In tangents, relative to their vertex.
+    #[serde(rename = "in")]
+    pub in_tangents: Vec<[f64; 2]>,
+    /// Out tangents, relative to their vertex.
+    #[serde(rename = "out")]
+    pub out_tangents: Vec<[f64; 2]>,
+}
+
+impl MaskPath {
+    /// The path with every point moved by `d` (tangents are relative and stay).
+    pub fn shifted(mut self, d: [f64; 2]) -> MaskPath {
+        for v in &mut self.vertices {
+            *v = [v[0] + d[0], v[1] + d[1]];
+        }
+        self
+    }
+}
+
 /// Pixels of another layer referenced by a layer parameter: its buffer (layer space, see
 /// [`Buf`]) and its source size in layer pixels.
 #[derive(Clone, Debug, Default)]
 pub struct LayerPixels {
     pub buf: Buf,
+    pub size: [f64; 2],
+}
+
+/// One OpenEXR layer (`group`) of the footage another layer shows
+/// ([`EffectHost::layer_channel_at`]): the planes it is read from, not a copy of them, placed
+/// like a [`LayerPixels`] buffer (`offset` and `scale` as [`Buf`]'s, `size` as
+/// [`LayerPixels::size`]). [`AuxChannels::layer_planes`] reads them.
+#[derive(Clone, Debug)]
+pub struct LayerChannel {
+    pub aux: std::sync::Arc<AuxChannels>,
+    pub group: String,
+    pub offset: [f64; 2],
+    pub scale: f64,
     pub size: [f64; 2],
 }
 
@@ -701,6 +755,32 @@ pub trait EffectHost: Sync {
     /// A particle simulation backend (GPU particles; see [`psim`]). `None` = simulate on the
     /// CPU.
     fn particles(&self) -> Option<&dyn psim::ParticleSim> {
+        None
+    }
+    /// The effect's own layer's enabled masks at the current time as paths, in effect space
+    /// (the coordinates of [`EffectEnv::masks`]). Empty when unknown.
+    fn mask_paths(&self) -> Vec<MaskPath> {
+        vec![]
+    }
+    /// Layer `id`'s enabled masks at comp time `comp_time` (seconds) in its own effect space,
+    /// with that layer's effect size ([`LayerPixels::size`]); a text layer adds its glyph
+    /// outlines as closed paths. `None` when unavailable.
+    fn layer_mask_paths(&self, _id: u64, _comp_time: f64) -> Option<(Vec<MaskPath>, [f64; 2])> {
+        None
+    }
+    /// OpenEXR layer `group` of the footage that layer `id` shows at comp time `comp_time`
+    /// (seconds), as [`AuxChannels::layer_image`] maps it, in that layer's effect space like
+    /// [`EffectHost::layer_at`]: the source frame the layer's own picture shows then (its start,
+    /// in point, stretch, Time Remap and footage interpretation), without its masks and effects,
+    /// values as stored. `None` when the layer is not footage, its footage has no such layer, or
+    /// there is no frame. The planes are handed over as they are, so a reader samples only what
+    /// it needs. See [`crate::layer_channel`].
+    fn layer_channel_at(&self, _id: u64, _comp_time: f64, _group: &str) -> Option<LayerChannel> {
+        None
+    }
+    /// The id of the layer the effect is applied to (a channel parameter whose layer parameter
+    /// has no layer reads that layer's footage, [`crate::layer_channel`]). `None` when unknown.
+    fn own_layer(&self) -> Option<u64> {
         None
     }
 }

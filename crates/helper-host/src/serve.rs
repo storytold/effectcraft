@@ -13,10 +13,13 @@ use std::io::{BufRead, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use effectcraft_effects::plugin::{EffectPlugin, PluginFrame, PluginHost, PluginImage, PluginParams};
+use effectcraft_effects::plugin::{ButtonAnswer, ButtonPress, EffectPlugin, ParamChange, PluginFrame, PluginHost, PluginImage, PluginParams};
 
 use crate::frames::Exchange;
-use crate::protocol::{ImageRef, MAX_LINE, PROTOCOL_VERSION, RemoteEffect, RenderRequest, Reply, Request, reply_line};
+use crate::protocol::{
+    FEATURE_LAYER_CHANNEL, FEATURE_MASKS, FEATURE_PARAM_CHANGED, ImageRef, MAX_LINE, PROTOCOL_VERSION, RemoteEffect, RenderRequest, Reply, Request, reply_line,
+};
+use effectcraft_effects::MaskPath;
 
 /// How deep nested renders may go.
 const MAX_DEPTH: u32 = 16;
@@ -33,6 +36,12 @@ pub trait Provider {
     fn loads(&self) -> Vec<String> {
         vec![]
     }
+    /// How many processes of this helper EffectCraft may run at once (default 1: one process,
+    /// one render at a time). Each process serves its own conversation and builds its own copy of
+    /// every effect instance, so state is held once per process.
+    fn max_processes(&self) -> u32 {
+        1
+    }
     /// The effects available at start-up, and errors worth reporting.
     fn effects(&mut self) -> (Vec<Arc<dyn EffectPlugin>>, Vec<String>);
     /// Load effects from a file or folder the user picked.
@@ -43,8 +52,25 @@ pub trait Provider {
     fn wants_padding(&self, _effect: &dyn EffectPlugin) -> bool {
         true
     }
+    /// Whether every `render` / `padding` of `effect` should carry its layer's masks
+    /// ([`PluginHost::masks`] during the render; [`PluginHost::layer_masks`] works either way).
+    fn wants_masks(&self, _effect: &dyn EffectPlugin) -> bool {
+        false
+    }
     /// The effect instance is gone.
     fn destroy(&mut self, _instance: u64) {}
+    /// What EffectCraft announced in its `hello` (`features`, such as `button`), before
+    /// [`Provider::effects`] is asked: a helper offers parameters of an extension (a `button`)
+    /// only when EffectCraft understands it, since an unknown parameter type fails the effect's
+    /// whole manifest there. Empty for an EffectCraft from before the extensions.
+    fn hello(&mut self, _host_features: &[String]) {}
+    /// The protocol extensions announced in `hello` (`features`). The default is everything
+    /// [`serve`] implements: `param_changed` goes to [`EffectPlugin::param_changed`] for the
+    /// parameters in [`EffectPlugin::notify_params`]; `masks` passes masks to effects that want them
+    /// ([`Provider::wants_masks`]) and answers [`PluginHost::layer_masks`].
+    fn features(&self) -> Vec<String> {
+        vec![FEATURE_PARAM_CHANGED.into(), FEATURE_MASKS.into()]
+    }
 }
 
 /// Serve requests on stdin / stdout until EffectCraft says `shutdown` or closes the pipe.
@@ -56,7 +82,16 @@ pub fn serve(provider: &mut dyn Provider) -> Result<(), String> {
 
 /// [`serve`] on any reader / writer.
 pub fn serve_io(provider: &mut dyn Provider, input: impl BufRead, output: impl Write) -> Result<(), String> {
-    let mut s = Server { provider, input: Box::new(input), output: Box::new(output), exchange: None, effects: HashMap::new(), depth: 0 };
+    let mut s = Server {
+        provider,
+        input: Box::new(input),
+        output: Box::new(output),
+        exchange: None,
+        effects: HashMap::new(),
+        depth: 0,
+        host_features: vec![],
+        scratch: vec![],
+    };
     loop {
         let Some(req) = s.next_request()? else { return Ok(()) };
         if matches!(req, Request::Shutdown) {
@@ -73,7 +108,18 @@ struct Server<'p> {
     exchange: Option<Exchange>,
     effects: HashMap<String, Arc<dyn EffectPlugin>>,
     depth: u32,
+    /// What EffectCraft announced in its `hello`: callbacks of extensions it doesn't list are
+    /// not asked (an older EffectCraft would take them for a broken reply).
+    host_features: Vec<String>,
+    /// The pixels of the last render, kept for the next so a frame isn't a new allocation each
+    /// time (a nested render, while this is in use, makes its own). Not kept past
+    /// [`MAX_KEPT_PIXELS`].
+    scratch: Vec<[f32; 4]>,
 }
+
+/// The largest frame buffer (in pixels) a helper keeps between renders: a padded UHD frame
+/// fits; a larger one is freed after its render.
+const MAX_KEPT_PIXELS: usize = 16 << 20;
 
 impl Server<'_> {
     /// The next request; `None` when the pipe closed.
@@ -104,7 +150,14 @@ impl Server<'_> {
         let mut effects = vec![];
         for e in list {
             let manifest = e.manifest().clone();
-            effects.push(RemoteEffect { padding: self.provider.wants_padding(e.as_ref()), manifest: manifest.clone() });
+            let mut remote = RemoteEffect::new(manifest.clone(), self.provider.wants_padding(e.as_ref()));
+            if !e.notify_params().is_empty() {
+                remote.notify_params = Some(serde_json::json!(e.notify_params()));
+            }
+            if self.provider.wants_masks(e.as_ref()) {
+                remote.masks = Some(serde_json::Value::Bool(true));
+            }
+            effects.push(remote);
             self.effects.insert(manifest.id, e);
         }
         self.send(&Reply::Effects { effects, errors })
@@ -113,7 +166,7 @@ impl Server<'_> {
     /// Answer one request (anything but `shutdown`).
     fn handle(&mut self, req: Request) -> Result<(), String> {
         match req {
-            Request::Hello { version, frames } => {
+            Request::Hello { version, frames, features } => {
                 if version != PROTOCOL_VERSION {
                     return self.send(&Reply::Error { message: format!("this helper speaks protocol {PROTOCOL_VERSION}, not {version}") });
                 }
@@ -121,8 +174,12 @@ impl Server<'_> {
                     Ok(x) => self.exchange = Some(x),
                     Err(e) => return self.send(&Reply::Error { message: format!("can't open the frame exchange file: {e}") }),
                 }
+                self.provider.hello(&features);
+                self.host_features = features;
                 let (name, helper_version, loads) = (self.provider.name(), self.provider.version(), self.provider.loads());
-                self.send(&Reply::Hello { version: PROTOCOL_VERSION, name, helper_version, loads })
+                let max_processes = Some(self.provider.max_processes()).filter(|n| *n > 1).map(serde_json::Value::from);
+                let features = Some(self.provider.features()).filter(|f| !f.is_empty()).map(|f| serde_json::json!(f));
+                self.send(&Reply::Hello { version: PROTOCOL_VERSION, name, helper_version, loads, max_processes, features })
             }
             Request::Describe => {
                 let (list, errors) = self.provider.effects();
@@ -132,24 +189,56 @@ impl Server<'_> {
                 Ok((list, errors)) => self.describe(list, errors),
                 Err(message) => self.send(&Reply::Error { message }),
             },
-            Request::Padding { effect, instance, time, scale, layer_size, flat, texts } => {
+            Request::Padding { effect, instance, time, scale, layer_size, flat, texts, masks } => {
                 let Some(e) = self.effects.get(&effect).cloned() else {
                     return self.send(&Reply::Error { message: format!("unknown effect `{effect}`") });
                 };
                 let params = PluginParams { manifest: e.manifest(), flat: &flat, texts: &texts };
-                let pixels = e.padding(&params, time, scale, layer_size, instance);
+                let host = PaddingHost { masks: masks.unwrap_or_default(), time };
+                let pixels = e.padding_v2(&params, time, scale, layer_size, instance, &host);
                 self.send(&Reply::Padding { pixels })
             }
             Request::Render(r) => match self.render(&r) {
                 Ok(()) => self.send(&Reply::Done),
                 Err(message) => self.send(&Reply::Error { message }),
             },
+            Request::ParamChanged { effect, instance, param, time, layer_size, values, texts } => {
+                let Some(e) = self.effects.get(&effect).cloned() else {
+                    return self.send(&Reply::Error { message: format!("unknown effect `{effect}`") });
+                };
+                let change = ParamChange { param, instance_key: instance, time, layer_size, values, texts, budget: None };
+                match e.param_changed(&change) {
+                    Ok(v) => self.send(&Reply::SetParams {
+                        values: Some(serde_json::Value::Object(v.into_iter().collect())),
+                        ui: None,
+                        message: None,
+                        sections: None,
+                    }),
+                    Err(message) => self.send(&Reply::Error { message }),
+                }
+            }
+            Request::Button { effect, instance, param, time, layer_size, flat, texts, frame_rate } => {
+                let Some(e) = self.effects.get(&effect).cloned() else {
+                    return self.send(&Reply::Error { message: format!("unknown effect `{effect}`") });
+                };
+                let press = ButtonPress { param, instance_key: instance, time, layer_size, flat, texts, frame_rate };
+                match e.button(&press) {
+                    Ok(ButtonAnswer::SetParams { values, message, sections }) => {
+                        let sections = (!sections.is_null()).then_some(sections);
+                        self.send(&Reply::SetParams { values: Some(values), ui: None, message, sections })
+                    }
+                    Ok(ButtonAnswer::Done) => self.send(&Reply::Done),
+                    Err(message) => self.send(&Reply::Error { message }),
+                }
+            }
             Request::Destroy { instance } => {
                 self.provider.destroy(instance);
                 Ok(())
             }
             Request::Ping => self.send(&Reply::Pong),
-            Request::Image { .. } | Request::Params { .. } => self.send(&Reply::Error { message: "no callback is waiting for an answer".into() }),
+            Request::Image { .. } | Request::Params { .. } | Request::Masks { .. } => {
+                self.send(&Reply::Error { message: "no callback is waiting for an answer".into() })
+            }
             Request::Shutdown => Ok(()),
         }
     }
@@ -160,7 +249,8 @@ impl Server<'_> {
             return Err("renders nested too deeply".into());
         }
         let exchange = self.exchange.as_mut().ok_or("no frame exchange file (hello first)")?;
-        let mut pixels = exchange.read(&r.frame)?;
+        let mut pixels = std::mem::take(&mut self.scratch);
+        exchange.read_to_vec(&r.frame, &mut pixels)?;
         let params = PluginParams { manifest: e.manifest(), flat: &r.flat, texts: &r.texts };
         let mut frame = PluginFrame {
             width: r.frame.width,
@@ -176,9 +266,15 @@ impl Server<'_> {
             e.render_v2(&mut frame, &params, r.time, &host)
         };
         self.depth = self.depth.saturating_sub(1);
-        result?;
-        let exchange = self.exchange.as_mut().ok_or("no frame exchange file")?;
-        exchange.write(&r.frame, &pixels)
+        let written = match result {
+            Ok(()) => self.exchange.as_mut().ok_or_else(|| "no frame exchange file".to_string()).and_then(|x| x.write(&r.frame, &pixels)),
+            Err(e) => Err(e),
+        };
+        // Kept for the next render unless a nested one kept its own meanwhile or it is too large.
+        if pixels.capacity() <= MAX_KEPT_PIXELS && pixels.capacity() > self.scratch.capacity() {
+            self.scratch = pixels;
+        }
+        written
     }
 
     /// Ask EffectCraft something during a render and wait for the answer, serving nested
@@ -188,7 +284,7 @@ impl Server<'_> {
         loop {
             let req = self.next_request()?.ok_or("EffectCraft closed the pipe")?;
             match req {
-                Request::Image { .. } | Request::Params { .. } => return Ok(req),
+                Request::Image { .. } | Request::Params { .. } | Request::Masks { .. } => return Ok(req),
                 Request::Shutdown => return Err("EffectCraft asked the helper to shut down".into()),
                 other => self.handle(other)?,
             }
@@ -219,6 +315,13 @@ impl PluginHost for Callbacks<'_, '_> {
     fn layer_input(&self, param_id: &str, layer_time: f64) -> Option<PluginImage> {
         self.server.try_borrow_mut().ok()?.image(&Reply::LayerInput { param: param_id.to_string(), time: layer_time })
     }
+    fn layer_channel(&self, param_id: &str, layer_time: f64) -> Option<PluginImage> {
+        let mut server = self.server.try_borrow_mut().ok()?;
+        if !server.host_features.iter().any(|f| f == FEATURE_LAYER_CHANNEL) {
+            return None;
+        }
+        server.image(&Reply::LayerChannel { param: param_id.to_string(), time: layer_time })
+    }
     fn params_at(&self, layer_time: f64) -> Option<(Vec<f64>, Vec<String>)> {
         match self.server.try_borrow_mut().ok()?.ask(&Reply::ParamsAt { time: layer_time }) {
             Ok(Request::Params { values }) => values,
@@ -240,5 +343,41 @@ impl PluginHost for Callbacks<'_, '_> {
     }
     fn frame_range(&self) -> Option<(f64, f64)> {
         self.req.frame_range
+    }
+    fn masks(&self) -> Vec<MaskPath> {
+        self.req.masks.clone().unwrap_or_default()
+    }
+    fn layer_masks(&self, param_id: &str, layer_time: f64) -> Option<Vec<MaskPath>> {
+        match self.server.try_borrow_mut().ok()?.ask(&Reply::LayerMasks { param: param_id.to_string(), time: layer_time }) {
+            Ok(Request::Masks { masks }) => masks,
+            _ => None,
+        }
+    }
+}
+
+/// The [`PluginHost`] of a padding request: its masks, nothing else.
+struct PaddingHost {
+    masks: Vec<MaskPath>,
+    time: f64,
+}
+
+impl PluginHost for PaddingHost {
+    fn input_at(&self, _: f64) -> Option<PluginImage> {
+        None
+    }
+    fn layer_input(&self, _: &str, _: f64) -> Option<PluginImage> {
+        None
+    }
+    fn params_at(&self, _: f64) -> Option<(Vec<f64>, Vec<String>)> {
+        None
+    }
+    fn frame_rate(&self) -> f64 {
+        30.0
+    }
+    fn time(&self) -> f64 {
+        self.time
+    }
+    fn masks(&self) -> Vec<MaskPath> {
+        self.masks.clone()
     }
 }

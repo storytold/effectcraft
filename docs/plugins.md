@@ -351,8 +351,30 @@ including hidden parameters. API 1 manifests can declare up to 256.
   opaque plug-in data). `text` / `hidden` take no slot in `flat`; their strings are in
   `PluginParams::texts`, one per such parameter in declaration order, read with
   `PluginParams::text(id)`. `slider` gains `"integer": true` (shown with 0 decimals) and every
-  parameter an optional `"group"` path (`"Advanced/Edges"`; informational). WebAssembly modules
-  can't use `point3`, `layer`, `text` or `hidden`.
+  parameter an optional `"group"` path (`"Advanced/Edges"`): Effect Controls draws consecutive
+  parameters (buttons included) with the same path under a twirl-down section per path segment,
+  nested, in manifest order, open by default; the twirl state is kept per effect instance. This is
+  only how they are drawn: property ids and paths, `flat` and `texts` don't change, and the
+  timeline shows the parameters as before. A `text` parameter may add `"browse": "file"` or
+  `"folder"`, which puts a "…" button after its field that fills it from the system's file or
+  folder dialog (one undo step, as typing it in is; one file), and for files `"filters":
+  [{"name": "OpenEXR", "extensions": ["exr", "cxr"]}]` (at most 16 filters of at most 32
+  extensions; the dialog offers their extensions together). The web build shows no such button
+  (its picker imports files): type the path there. Both are read leniently: anything else means no
+  button or no filter, never a refused manifest, and hosts that don't know them ignore them
+  (unknown manifest keys are ignored). `effect.plugins.list` reports them (`browse`, `groups`).
+  `button`
+  (`{"id": "load", "name": "Load Values", "type": "button"}`) is a push button: it has no value,
+  takes no slot in `flat` or `texts`, is no property of the effect (not animatable) and shows in
+  Effect Controls in its place; pressing it calls `EffectPlugin::button` (below). `channel`
+  (`{"id": "albedo", "name": "Albedo", "type": "channel", "layer": "<layer param id>", "default":
+  "diffuse"}`) holds the name of a channel group (OpenEXR layer) of the footage chosen in the
+  named `layer` parameter (the footage of the layer the effect is applied to while that
+  parameter has no layer chosen; `layer` is still required): a string in `texts` (no `flat`
+  slot), not animatable, shown as a popup of that footage's groups; read with
+  `PluginHost::layer_channel` (below). WebAssembly modules
+  can't use `point3`, `layer`, `text`, `hidden`, `button` or `channel` (a manifest with one is
+  refused).
 * **`PluginFrame`** also carries `origin` (buffer pixels of layer pixel (0, 0); padding shifts it)
   and `layer_size` (layer pixels).
 * **`EffectPlugin::padding(params, time, scale, layer_size, instance_key) -> u32`** asks for that
@@ -369,6 +391,45 @@ including hidden parameters. API 1 manifests can declare up to 256.
   frames pool their native instances by it) and `frame_range()` (the layer's source time range in
   layer-time seconds, `None` when it has none). Images are `PluginImage { width, height, pixels, origin, scale }`.
   It may run on several threads at once.
+* **`EffectPlugin::notify_params()`** (default none) lists parameters whose changes by the user
+  the plug-in wants to hear about; **`EffectPlugin::param_changed(change)`** then gets a
+  `ParamChange { param, instance_key, time, layer_size, values, texts }` (`values` keyed by id in
+  property units, see `plugin::param_values`) and returns other parameter values to set, as
+  `(id, JSON value)` pairs. EffectCraft applies them with the user's edit in one undo step (a
+  keyframe at the edit's time when the property is animated), checks every value against the
+  manifest and ignores what doesn't fit; a change it applies is not reported again. It is called
+  only for edits (never while rendering or evaluating expressions) and the edit waits for it, so it
+  must be quick: `change.budget` is what is left of the command's wait
+  (`plugin::param_change_timeout`, 2 s by default, for all the answers of one command). Text and
+  hidden values take at most 16 MB per answer (`plugin::MAX_ANSWER_TEXT`). This is how [external effect helpers](external-helpers.md#parameter-changes)
+  receive `param_changed`; WebAssembly modules can't use it.
+* **`EffectPlugin::button(press)`** (default: an error) answers a press of a `button`
+  parameter (Effect Controls, or `effect.pluginButton {layer, effect, param}`). `ButtonPress {
+  param, instance_key, time, layer_size, flat, texts, frame_rate }` carries the values a render
+  at the current layer time gets (points in layer pixels). It returns `ButtonAnswer::SetParams {
+  values, message, sections }` (a JSON object of id → value in the units of `param_changed`;
+  `sections` an object of group path → expanded for Effect Controls' parameter sections, or
+  `null`) or
+  `ButtonAnswer::Done`. EffectCraft checks the whole answer (`plugin::strict_values`): one unknown
+  id, button id or value that doesn't fit and nothing is set; otherwise everything is set at the
+  current time as one undo step (keyframes on animated parameters), without reporting it back
+  through `param_changed`. `message` and errors are shown to the user. This is how
+  [external effect helpers](external-helpers.md#buttons) receive `button`.
+* **`PluginHost::layer_channel(param_id, layer_time)`** (default `None`) gives a channel
+  parameter's group of the source frame its layer shows at that layer time (that layer's
+  timing and footage interpretation applied, none of its effects or masks), channels mapped into
+  RGBA by name as EXtractoR shows them (R/X/U → red, G/Y/V → green, B/Z → blue, A → alpha; one
+  channel into red, green and blue; unnamed channels by count; alpha 1 without one), raw values, resampled into the frame's grid like `layer_input` (box filtered when
+  coarser). See [Footage channels](external-helpers.md#footage-channels).
+* **`PluginHost::masks()`** (default none) gives the layer's enabled masks at the render time as
+  `MaskPath { name, closed, mode, inverted, opacity, feather, expansion, vertices, in_tangents,
+  out_tangents }`, in buffer pixels of the frame (mapped like point parameters; tangents, feather
+  and expansion scaled), and **`PluginHost::layer_masks(param_id, layer_time)`** those of a layer
+  parameter's layer, placed where `layer_input` puts its pixels (a text layer adds its glyph
+  outlines). **`EffectPlugin::padding_v2(…, host)`** (default: calls `padding`) is `padding` with
+  a host whose `masks()` are in the buffer before padding. These are additions with defaults, for
+  Rust plug-ins and [external effect helpers](external-helpers.md#masks); the WebAssembly ABI does
+  not offer them.
 
 ### Compatibility
 

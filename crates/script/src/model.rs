@@ -368,6 +368,15 @@ fn node_json(c: &Comp, l: &Layer, uid: u64) -> R {
                 GroupKind::Effect { effect } => Some(effect.clone()),
                 _ => None,
             });
+            // A plug-in effect's buttons (no properties: pressed with `effect.pluginButton`).
+            if let GroupKind::Effect { effect } = &g.kind
+                && let Some(pl) = effectcraft_engine::effects::plugin::plugin(effect)
+            {
+                let buttons: Vec<J> = pl.manifest().params.iter().filter(|q| q.kind.is_button()).map(|q| json!({"id": q.id, "name": q.name})).collect();
+                if !buttons.is_empty() {
+                    o["buttons"] = json!(buttons);
+                }
+            }
             if let GroupKind::Mask { mode, inverted, color, locked, .. } = &g.kind {
                 o["maskMode"] = json!(mode.label());
                 o["inverted"] = json!(inverted);
@@ -405,6 +414,28 @@ fn node_json(c: &Comp, l: &Layer, uid: u64) -> R {
                 ParamUi::Pixels | ParamUi::Point | ParamUi::Point3 => "pixels",
                 _ => "",
             });
+            // A plug-in's channel parameter: the name of a channel group of the footage of the
+            // layer in its layer parameter.
+            if let GroupKind::Effect { effect } = &parent_group.kind
+                && let Some(pl) = effectcraft_engine::effects::plugin::plugin(effect)
+                && let Some(effectcraft_engine::effects::plugin::PluginParamKind::Channel { layer, default }) =
+                    pl.manifest().params.iter().find(|q| q.id == p.match_id).map(|q| &q.kind)
+            {
+                o["pluginKind"] = json!("channel");
+                o["channel"] = json!({"layer": layer, "default": default});
+            }
+            // A plug-in's text parameter with a browse button (`browse`, `filters` in its manifest).
+            if let GroupKind::Effect { effect } = &parent_group.kind
+                && let Some(pl) = effectcraft_engine::effects::plugin::plugin(effect)
+                && let Some(q) = pl.manifest().params.iter().find(|q| q.id == p.match_id)
+                && let Some(b) = q.kind.browse()
+            {
+                o["browse"] = json!(match b {
+                    effectcraft_engine::effects::plugin::Browse::File => "file",
+                    effectcraft_engine::effects::plugin::Browse::Folder => "folder",
+                });
+                o["filters"] = json!(q.kind.file_filters().into_iter().map(|f| json!({"name": f.name, "extensions": f.extensions})).collect::<Vec<_>>());
+            }
             // Position with Separate Dimensions.
             o["separated"] = json!(node.match_id() == "position" && parent_group.match_id == "transform" && parent_group.get("positionX").is_some());
             o["separationFollower"] = json!(matches!(node.match_id(), "positionX" | "positionY" | "positionZ"));

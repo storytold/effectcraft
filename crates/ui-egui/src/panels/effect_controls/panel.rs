@@ -563,8 +563,13 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         app.ui.viewer.property_interacting = true;
         ctx.request_repaint();
     }
+    run_actions(app, &ctx, actions);
+}
+
+/// Run the panel's queued commands; a failure goes to the status line.
+fn run_actions(app: &mut EffectcraftApp, ctx: &egui::Context, actions: Actions) {
     for (id, params) in actions {
-        if let Err(e) = crate::menus::invoke(app, &ctx, &id, params) {
+        if let Err(e) = crate::menus::invoke(app, ctx, &id, params) {
             app.ui.status = e;
         }
     }

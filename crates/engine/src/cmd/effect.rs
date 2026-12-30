@@ -26,6 +26,29 @@ fn plugins_list(s: &mut Session, _: &Value) -> Result<Value> {
                 "source": p.map(|p| p.source()),
                 "error": plugin::plugin_error(spec.id),
                 "params": spec.params.iter().map(|p| p.id).collect::<Vec<_>>(),
+                // Button parameters: no properties, pressed with `effect.pluginButton`.
+                "buttons": m.as_ref().map(|m| m.params.iter().filter(|q| q.kind.is_button()).map(|q| json!({"id": q.id, "name": q.name})).collect::<Vec<_>>()),
+                // Text parameters with a browse button (`browse`: file / folder, `filters`).
+                "browse": m.as_ref().map(|m| m.params.iter().filter_map(|q| {
+                    let b = match q.kind.browse()? {
+                        plugin::Browse::File => "file",
+                        plugin::Browse::Folder => "folder",
+                    };
+                    let filters: Vec<Value> = q.kind.file_filters().into_iter().map(|f| json!({"name": f.name, "extensions": f.extensions})).collect();
+                    Some(json!({"id": q.id, "name": q.name, "browse": b, "filters": filters}))
+                }).collect::<Vec<_>>()),
+                // Parameter groups (shown as twirl-down sections; property ids don't change).
+                // (as Effect Controls reads them: segments trimmed, empty ones dropped)
+                "groups": m.as_ref().map(|m| m.params.iter().filter_map(|q| {
+                    let path: Vec<&str> = q.group.split('/').map(str::trim).filter(|s| !s.is_empty()).collect();
+                    (!path.is_empty()).then(|| json!({"id": q.id, "group": path.join("/")}))
+                }).collect::<Vec<_>>()),
+                // Channel parameters: the name of a channel group of the footage of the layer in
+                // their layer parameter.
+                "channels": m.as_ref().map(|m| m.params.iter().filter_map(|q| match &q.kind {
+                    plugin::PluginParamKind::Channel { layer, default } => Some(json!({"id": q.id, "name": q.name, "layer": layer, "default": default})),
+                    _ => None,
+                }).collect::<Vec<_>>()),
             })
         })
         .collect();
@@ -1247,6 +1270,85 @@ fn swap_tint_colors(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"effect": uid}))
 }
 
+/// `effect.pluginButton`: press button parameter `param` of a plug-in effect (an effect
+/// helper's manifest parameter of type `button`). The plug-in is asked with the parameters'
+/// values at the current time; the values it answers are checked all or nothing (an unknown id
+/// or a value of the wrong type sets none) and set at the current layer time as one undo step
+/// (a keyframe on an animated parameter). Setting them is not reported back to the plug-in
+/// (#3663: no second round). The plug-in's message is shown and returned; its error is the
+/// command's.
+fn plugin_button(s: &mut Session, p: &Value) -> Result<Value> {
+    use effectcraft_effects::plugin::{self, ButtonAnswer, ButtonPress};
+    let cmd = "effect.pluginButton";
+    let param = str_p(p, "param").ok_or_else(|| bad(cmd, "missing `param` (the button's parameter id)"))?.to_string();
+    let (cid, lid, uid) = find_fx(s, p, cmd)?;
+    let project = s.project.clone();
+    let comp = project.comp(cid).ok_or(EngineError::NoComp)?;
+    let layer = comp.layer(lid).ok_or(EngineError::NoComp)?;
+    let g = layer.props.find_group(uid).ok_or_else(|| bad(cmd, "no such effect"))?;
+    let GroupKind::Effect { effect } = &g.kind else { return Err(bad(cmd, "no such effect")) };
+    let pl = plugin::plugin(effect).ok_or_else(|| bad(cmd, format!("{} is not a plug-in effect: it has no buttons", g.name)))?;
+    let m = pl.manifest().clone();
+    let button = m.params.iter().find(|q| q.id == param && q.kind.is_button()).ok_or_else(|| bad(cmd, format!("{} has no button `{param}`", m.name)))?;
+    let label = button.name.clone();
+    let ct = s.time_of(cid);
+    let lt = layer.layer_time(ct);
+    // The values a render at this time gets (expressions included).
+    let ctx = effectcraft_render::EvalCtx {
+        project: &project,
+        comp_id: cid,
+        comp,
+        time: ct,
+        expr: s.expr.as_deref(),
+        footage: None,
+        property_overrides: &[],
+        media_overrides: &[],
+        reads: None,
+    };
+    let params = effectcraft_effects::flatten_params(g, &mut |pr| ctx.value(layer, pr));
+    let layer_size = effectcraft_render::effect_bounds(&project, comp, layer).0;
+    let press = ButtonPress {
+        param: param.clone(),
+        instance_key: plugin::instance_key_for(uid),
+        time: lt.seconds(),
+        layer_size,
+        flat: plugin::flatten_params(&m, &params, [0.0; 2], 1.0, layer_size),
+        texts: plugin::flatten_texts(&m, &params),
+        frame_rate: comp.frame_rate.as_f64(),
+    };
+    let (values, message, sections) = match pl.button(&press).map_err(EngineError::Other)? {
+        ButtonAnswer::SetParams { values, message, sections } => (values, message, sections),
+        ButtonAnswer::Done => (json!({}), None, Value::Null),
+    };
+    let refused = |e: String| EngineError::Other(format!("{}: the answer to {label} was not applied: {e}", m.name));
+    // Everything is checked before anything is set.
+    let layers: Vec<u64> = comp.layers.iter().map(|l| l.id.0).collect();
+    let mut set = vec![];
+    for (id, v) in plugin::strict_values(&m, &values).map_err(refused)? {
+        let pr = g.get(&id).ok_or_else(|| refused(format!("this instance of the effect has no parameter `{id}`")))?;
+        let nv = crate::session::param_notify::fitting_value(pr, lt, &v, &layers)
+            .ok_or_else(|| refused(format!("the value of `{id}` does not fit the parameter")))?;
+        set.push((id, nv));
+    }
+    let applied: Vec<String> = set.iter().map(|(id, _)| id.clone()).collect();
+    if !set.is_empty() {
+        s.edit_unreported(&label, |proj, _| {
+            let g = layer_mut(proj, cid, lid)?.props.find_group_mut(uid).ok_or_else(|| bad(cmd, "effect gone"))?;
+            for (id, nv) in set {
+                g.get_mut(&id).ok_or_else(|| bad(cmd, format!("parameter `{id}` gone")))?.set_value_at(lt, nv);
+            }
+            Ok(())
+        })?;
+    }
+    if let Some(msg) = message.as_ref().filter(|m| !m.trim().is_empty()) {
+        s.toast(msg.clone());
+    }
+    // Effect Controls' sections to twirl open or closed (interface state, no undo step): only
+    // with an answer that was applied, normalised as Effect Controls reads group paths.
+    let sections: serde_json::Map<String, Value> = plugin::section_states(&m, &sections).into_iter().map(|(k, v)| (k, json!(v))).collect();
+    Ok(json!({"effect": uid, "param": param, "applied": applied, "message": message, "sections": sections}))
+}
+
 fn last(s: &mut Session, p: &Value) -> Result<Value> {
     let id = s.state.last_effect.clone().ok_or_else(|| bad("effect.applyLast", "no effect applied yet"))?;
     let mut q = p.clone();
@@ -1344,6 +1446,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{layer?, effect?: index|uid|name, x, y (effect space), scale?, time?, probeOnly?: bool (don't build the probe)} → {name, hash, layer, selected} | {pending} | null — the Cryptomatte ID under the point",
             crypto_at
         ),
+        cmd!(
+            "effect.pluginButton",
+            "Press Effect Button",
+            [],
+            None,
+            "{layer?, effect?: index|uid|name, param: the button's parameter id} → {effect, param, applied: [ids], message, sections: {group path: expanded}} — presses a button of a plug-in effect (an effect helper's `button` parameter); the values the plug-in answers are set at the current time as one undo step, all or none",
+            has_layers,
+            plugin_button
+        ),
         cmd!("effect.applyLast", "Last Effect", ["Effect"], Some("Cmd+Alt+Shift+E"), "{layers?}", has_layers, last),
         cmd!("effect.removeAll", "Remove All", ["Effect"], Some("Cmd+Shift+E"), "{layers?}", has_layers, remove_all),
         cmd!("effect.remove", "Remove Effect", [], None, "{layer?, effect: index|uid|name}", has_layers, remove),
@@ -1378,7 +1489,7 @@ pub fn specs() -> Vec<CommandSpec> {
         crate::query!(
             "effect.plugins.list",
             "List Effect Plug-ins",
-            "{} → {api, wasm, helpers, plugins: [{id, name, category, version, author, source, params, error}]}",
+            "{} → {api, wasm, helpers, plugins: [{id, name, category, version, author, source, params, buttons: [{id, name}], channels: [{id, name, layer, default}], browse: [{id, name, browse: file|folder, filters: [{name, extensions}]}], groups: [{id, group}], error}]}",
             plugins_list
         ),
         cmd!(

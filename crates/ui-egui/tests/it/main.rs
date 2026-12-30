@@ -80,6 +80,7 @@ mod ui_panel_focus;
 mod ui_panel_windows;
 mod ui_panels;
 mod ui_parameter_spacing;
+mod ui_plugin_params;
 mod ui_popup_rows;
 mod ui_presets_folder;
 mod ui_preview_align;

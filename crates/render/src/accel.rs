@@ -252,15 +252,10 @@ impl<'a> Renderer<'a> {
     /// generated channels are all made anyway).
     pub fn layer_aux_with(&self, ctx: &EvalCtx, layer: &Layer, need: &effectcraft_raster::channels3d::AuxNeed) -> Option<Arc<effectcraft_raster::AuxChannels>> {
         match &layer.source {
-            LayerSource::Footage { item } => {
-                let item = ctx.media_item(layer, *item);
-                let ItemKind::Footage(f) = &self.project.item(item)?.kind else { return None };
-                // Only what the layer's effects read (#3271).
-                let a = self.read(|| self.footage.aux_for(item, f, ctx.source_time(layer), need))?;
-                // Aux pixels per layer pixel (the layer is the footage at its nominal size). The
-                // planes are only copied when that changes the scale.
-                let scale = a.width as f64 / f.width as f64;
-                if f.width > 0 && a.width > 0 && a.scale != scale {
+            LayerSource::Footage { .. } => {
+                let (a, scale) = self.footage_aux(ctx, layer, need)?;
+                // The planes are only copied when that changes the scale.
+                if a.scale != scale {
                     let mut a = (*a).clone();
                     a.scale = scale;
                     return Some(Arc::new(a));
@@ -278,6 +273,42 @@ impl<'a> Renderer<'a> {
             }
             _ => None,
         }
+    }
+
+    /// Footage layer `layer`'s auxiliary channels of what `need` reads at its source time, as the
+    /// footage source holds them, and their scale in aux pixels per layer pixel (the layer is the
+    /// footage at its nominal size), which [`Renderer::layer_aux_with`] writes into a copy.
+    fn footage_aux(&self, ctx: &EvalCtx, layer: &Layer, need: &effectcraft_raster::channels3d::AuxNeed) -> Option<(Arc<effectcraft_raster::AuxChannels>, f64)> {
+        let LayerSource::Footage { item } = &layer.source else { return None };
+        let item = ctx.media_item(layer, *item);
+        let ItemKind::Footage(f) = &self.project.item(item)?.kind else { return None };
+        // Only what the layer's effects read (#3271).
+        let a = self.read(|| self.footage.aux_for(item, f, ctx.source_time(layer), need))?;
+        let scale = if f.width > 0 && a.width > 0 { a.width as f64 / f.width as f64 } else { a.scale };
+        Some((a, scale))
+    }
+
+    /// OpenEXR layer `group` of footage layer `layer`'s source frame at the context time, as
+    /// [`effectcraft_raster::AuxChannels::layer_image`] maps it, in `layer`'s layer space (at
+    /// the channels' own resolution). The frame is the one the layer's own picture shows: the
+    /// source time is the layer's ([`EvalCtx::source_time`]: start, in point, stretch, Time
+    /// Remap) and the footage source picks the file as for the picture (frame rate, looping, a
+    /// missing sequence frame held). Only that group's channels are read. No masks or effects,
+    /// values as stored. `None` for other layers, footage without that group, or no frame.
+    pub fn layer_channel(&self, ctx: &EvalCtx, layer: &Layer, group: &str) -> Option<Buf> {
+        let (a, scale) = self.layer_channel_planes(ctx, layer, group)?;
+        let img = a.layer_image(group)?;
+        Some(Buf { img, offset: [0.0; 2], scale })
+    }
+
+    /// [`Renderer::layer_channel`] without making the picture: the channels holding group
+    /// `group` (read with [`effectcraft_raster::AuxChannels::layer_planes`]) and their scale in
+    /// aux pixels per layer pixel (offset 0 in layer space). Nothing is copied.
+    pub fn layer_channel_planes(&self, ctx: &EvalCtx, layer: &Layer, group: &str) -> Option<(Arc<effectcraft_raster::AuxChannels>, f64)> {
+        let need = effectcraft_raster::channels3d::AuxNeed::Lookups(vec![effectcraft_raster::channels3d::AuxLookup::Layer(group.to_string())]);
+        let (a, scale) = self.footage_aux(ctx, layer, &need)?;
+        a.layer_planes(group)?;
+        Some((a, scale))
     }
 
     /// What the enabled effects of `layer` read of its auxiliary channels at the context time

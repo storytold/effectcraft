@@ -139,7 +139,11 @@ impl WasmPlugin {
         let manifest: PluginManifest = serde_json::from_slice(&text).map_err(|e| format!("bad manifest JSON: {e}"))?;
         manifest.validate()?;
         if let Some(p) = manifest.params.iter().find(|p| p.kind.needs_v2()) {
-            return Err(format!("parameter `{}`: WebAssembly plug-ins use plug-in API 1 parameter types (no point3, layer, text or hidden)", p.id));
+            return Err(format!(
+                "parameter `{}` ({}): WebAssembly plug-ins use plug-in API 1 parameter types (no point3, layer, text, hidden, button or channel: a WebAssembly plug-in can't answer a button or read footage channels)",
+                p.id,
+                p.kind.type_name()
+            ));
         }
         let inst = pending.finish(abi)?;
         Ok(WasmPlugin { manifest, source: source.to_string(), abi, engine, module, pool: Mutex::new(vec![inst]) })

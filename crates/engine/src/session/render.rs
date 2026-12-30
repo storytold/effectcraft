@@ -244,16 +244,28 @@ impl Session {
     /// every project change ([`Session::bump`]); the set is only sent when it changed, or after
     /// [`Session::replace_project`] cleared what was sent.
     pub(crate) fn refresh_aux_footage(&mut self) {
-        let paths = aux_footage(&self.project);
+        // Walked once for both lists: it visits every effect of every layer.
+        let reads = channel_read_files(&self.project);
+        let paths = aux_footage(&self.project, &reads);
         if self.aux_footage.as_ref() != Some(&paths) {
             self.footage.set_aux_footage(&paths);
             self.aux_footage = Some(paths);
         }
-        let needs = aux_needs(&self.project);
+        let needs = aux_needs(&self.project, reads);
         if self.aux_needs.as_ref() != Some(&needs) {
             self.footage.set_aux_needs(&needs);
             self.aux_needs = Some(needs);
         }
+    }
+
+    /// The OpenEXR layers (channel groups: `VisibleDiffuse`, `OptixNormals`, ...) of layer
+    /// `lid`'s footage in the active comp, in channel order, for a channel parameter's popup:
+    /// the layers [`Session::layer_channels`] lists (from the file's headers), without the
+    /// unnamed layer (the file's own picture channels). Empty for layers that aren't multi-layer
+    /// OpenEXR footage.
+    pub fn layer_channel_groups(&self, lid: effectcraft_project::LayerId) -> Vec<String> {
+        let Some(aux) = self.layer_channels(lid) else { return vec![] };
+        aux.layers().into_iter().filter(|l| !l.is_empty()).map(str::to_string).collect()
     }
 }
 
@@ -261,7 +273,7 @@ impl Session {
 /// [`effectcraft_project::Footage::path`], sorted: the union of what each enabled effect reading
 /// them declares ([`effectcraft_effects::aux_needs`]) with its parameters' values (channel
 /// selection is static, as in After Effects). Several layers of one file add up.
-pub(crate) fn aux_needs(project: &effectcraft_project::Project) -> Vec<(String, effectcraft_raster::channels3d::AuxNeed)> {
+pub(crate) fn aux_needs(project: &effectcraft_project::Project, reads: Vec<(String, String)>) -> Vec<(String, effectcraft_raster::channels3d::AuxNeed)> {
     use effectcraft_project::{GroupKind, ItemKind, LayerSource};
     use effectcraft_raster::channels3d::AuxNeed;
     let mut out: std::collections::BTreeMap<String, AuxNeed> = std::collections::BTreeMap::new();
@@ -292,14 +304,58 @@ pub(crate) fn aux_needs(project: &effectcraft_project::Project) -> Vec<(String, 
             out.insert(f.path.clone(), merged);
         }
     }
+    // Groups read through another layer (a plug-in effect's channel parameters).
+    for (path, group) in reads {
+        let need = AuxNeed::Lookups(vec![effectcraft_raster::channels3d::AuxLookup::Layer(group)]);
+        let merged = match out.remove(&path) {
+            Some(e) => e.union(need),
+            None => need,
+        };
+        out.insert(path, merged);
+    }
     out.into_iter().collect()
+}
+
+/// The OpenEXR layers enabled effects read of other layers' footage through their channel
+/// parameters ([`effectcraft_effects::layer_channel::channel_reads`]), as (the chosen layer's
+/// [`effectcraft_project::Footage::path`], layer name), once each. The chosen layer is looked up
+/// in the effect's comp. Channel names are read at their static values, as the 3D Channel
+/// effects' are.
+pub(crate) fn channel_read_files(project: &effectcraft_project::Project) -> Vec<(String, String)> {
+    use effectcraft_project::{GroupKind, ItemKind, LayerId, LayerSource};
+    let mut out: Vec<(String, String)> = vec![];
+    // No registered effect has channel parameters (the usual case): nothing to walk.
+    if !effectcraft_effects::layer_channel::any_declared() {
+        return out;
+    }
+    for (_, c) in project.comps() {
+        for l in c.layers.iter().filter(|l| l.switches.effects) {
+            for g in l.effects().into_iter().flat_map(|fx| fx.groups()).filter(|g| g.enabled) {
+                let GroupKind::Effect { effect } = &g.kind else { continue };
+                if !effectcraft_effects::layer_channel::declares_channels(effect) {
+                    continue;
+                }
+                let params = effectcraft_effects::flatten_params(g, &mut |p| p.value.clone());
+                for (lid, group) in effectcraft_effects::layer_channel::channel_reads(effect, &params, Some(l.id.0)) {
+                    let Some(other) = c.layer(LayerId(lid)) else { continue };
+                    let LayerSource::Footage { item } = &other.source else { continue };
+                    let Some(ItemKind::Footage(f)) = project.item(*item).map(|i| &i.kind) else { continue };
+                    if f.path.is_empty() || out.iter().any(|(p, gr)| *p == f.path && *gr == group) {
+                        continue;
+                    }
+                    out.push((f.path.clone(), group));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The files (each footage item's [`effectcraft_project::Footage::path`], sorted, once each) of
 /// the footage layers that have an enabled effect reading their channels
 /// ([`effectcraft_effects::reads_aux`]), with the layer's Effects switch on. Several items can
 /// use one file: it stays in while any of them is read.
-pub(crate) fn aux_footage(project: &effectcraft_project::Project) -> Vec<String> {
+pub(crate) fn aux_footage(project: &effectcraft_project::Project, reads: &[(String, String)]) -> Vec<String> {
     use effectcraft_project::{GroupKind, ItemKind, LayerSource};
     let mut paths: Vec<String> = project
         .comps()
@@ -317,6 +373,7 @@ pub(crate) fn aux_footage(project: &effectcraft_project::Project) -> Vec<String>
             _ => None,
         })
         .collect();
+    paths.extend(reads.iter().map(|(p, _)| p.clone()));
     paths.sort_unstable();
     paths.dedup();
     paths
