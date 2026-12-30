@@ -576,6 +576,9 @@ impl Confinement {
             if let Some(p) = params.get(*key).filter(|v| !v.is_null()) {
                 let p = p.as_str().ok_or_else(|| Error::BadArgs(format!("`{id}`: `{key}` must be a path")))?;
                 self.check(p, Access::Write)?;
+                // The engine strips trailing separators before it writes, so the path it will use
+                // is checked too: on Unix `<root>/..\` has no `..` component until then.
+                self.check(p.trim_end_matches(['/', '\\']), Access::Write)?;
             }
         }
         // Any other absolute path the command is given.
@@ -1621,6 +1624,11 @@ mod tests {
         let create = |project: String| serde_json::json!({"path": p(&read, "t.ectemplate"), "projectPath": project, "footageDir": p(&write, "media")});
         assert!(c.check_command("templates.create", &create(p(&read, "new.ecproj"))).is_err(), "templates.create writes projectPath");
         assert!(c.check_command("templates.create", &create(p(&write, "new.ecproj"))).is_ok());
+        // The engine strips trailing separators from `footageDir` before writing: `<root>/..\`
+        // is `<root>/..` by then, so it is refused here.
+        let mut escaped = create(p(&write, "new.ecproj"));
+        escaped["footageDir"] = serde_json::json!(format!("{}/..\\", write.display()));
+        assert!(c.check_command("templates.create", &escaped).is_err(), "a trailing backslash does not escape the write root");
         assert!(c.check_command("file.createProxy", &serde_json::json!({"output": "[compName]_proxy"})).is_ok(), "a template name");
         assert!(c.check_command("file.createProxy", &serde_json::json!({"output": p(&outside, "proxy.mov")})).is_err());
         let _ = std::fs::remove_dir_all(&base);

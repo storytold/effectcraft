@@ -1006,9 +1006,9 @@ fn a_confined_session_keeps_its_checkpoints_inside_its_write_root() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A confined session with no auto-save folder of its own writes no auto-save: not for
-/// `file.autoSave`, and not when a render starts (the folder beside the project, or the settings
-/// folder, is outside the write roots).
+/// A confined session with no auto-save folder of its own writes no auto-save: `file.autoSave`
+/// is refused by the confinement, and the session itself refuses `autosave_now` (the folder
+/// beside the project, or the settings folder, is outside the write roots).
 #[test]
 fn a_confined_session_without_an_autosave_folder_writes_no_autosave() {
     let dir = autosave_test_dir("confined-no-autosave");
@@ -1019,7 +1019,7 @@ fn a_confined_session_without_an_autosave_folder_writes_no_autosave() {
     let session = Session { path: Some(project_dir.join("a.ecproj").to_string_lossy().into_owned()), ..Session::default() };
     let mut backend = Backend::headless(session);
     backend.confine(crate::confine::Confinement::new(&[], std::slice::from_ref(&write_root)).unwrap());
-    // `file.autoSave` is refused by the confinement itself; a render start reaches the session.
+    // `file.autoSave` is refused by the confinement itself; the session refuses on its own too.
     let mut s = McpServer::new(backend);
     let e = error_text(&mut s, "execute_command", json!({"command":"file.autoSave"}));
     assert!(e.contains("not available while file access is confined"), "{e}");
@@ -1030,6 +1030,36 @@ fn a_confined_session_without_an_autosave_folder_writes_no_autosave() {
     assert!(std::fs::read_dir(&project_dir).unwrap().next().is_none(), "nothing is written beside the project");
     session.autosave_folder_override = Some(write_root.join("auto"));
     assert!(session.autosave_allowed(), "a folder the host gave it inside the roots is allowed");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Save When Starting Render Queue on a confined session with no auto-save folder: the render
+/// runs, nothing is written beside the project, and the result says the save was skipped.
+#[test]
+fn a_confined_render_start_reports_its_skipped_autosave() {
+    let dir = autosave_test_dir("confined-render-start");
+    let (write_root, project_dir) = (dir.join("write-root"), dir.join("project"));
+    for d in [&write_root, &project_dir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let mut session = Session {
+        path: Some(project_dir.join("a.ecproj").to_string_lossy().into_owned()),
+        exporter: Some(std::sync::Arc::new(SlowExporter { steps: 2, gate: None })),
+        ..Session::default()
+    };
+    session.prefs.auto_save.enabled = true;
+    session.prefs.auto_save.save_on_render_start = true;
+    let mut backend = Backend::headless(session);
+    backend.confine(crate::confine::Confinement::new(&[], std::slice::from_ref(&write_root)).unwrap());
+    let mut s = McpServer::new(backend);
+    call_json(&mut s, "execute_command", json!({"command": "comp.new", "params": {"name": "A", "width": 16, "height": 16}}));
+    let output = write_root.join("a.mp4");
+    call_json(&mut s, "execute_command", json!({"command": "renderQueue.add", "params": {"output": output.to_string_lossy()}}));
+    let result = call_json(&mut s, "execute_command", json!({"command": "renderQueue.render"}));
+    assert!(output.is_file(), "{result}");
+    let warning = result["warnings"][0].as_str().unwrap_or_default();
+    assert!(warning.contains("auto-save is off"), "{result}");
+    assert!(std::fs::read_dir(&project_dir).unwrap().next().is_none(), "nothing is written beside the project");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
