@@ -853,6 +853,38 @@ fn track_matte_menu() {
 }
 
 #[test]
+fn track_matte_partial_ops_preserve_other_attribute() {
+    let mut s = comp_640x360();
+    let m = solid(&mut s, "#ffffff");
+    let a = solid(&mut s, "#ff0000");
+    let b = solid(&mut s, "#00ff00");
+    s.execute("layer.setTrackMatte", json!({"layer": a, "matte": m, "kind": "alpha"})).unwrap();
+    s.execute("layer.setTrackMatte", json!({"layer": b, "matte": m, "kind": "lumaInverted"})).unwrap();
+
+    s.execute("layer.trackMatte", json!({"layers": [a, b], "op": "setLuma"})).unwrap();
+    assert_eq!(layer(&s, a).track_matte.unwrap().kind, MatteKind::Luma);
+    assert_eq!(layer(&s, b).track_matte.unwrap().kind, MatteKind::LumaInverted);
+
+    s.execute("layer.trackMatte", json!({"layers": [a, b], "op": "invert"})).unwrap();
+    assert_eq!(layer(&s, a).track_matte.unwrap().kind, MatteKind::LumaInverted);
+    assert_eq!(layer(&s, b).track_matte.unwrap().kind, MatteKind::LumaInverted);
+
+    s.execute("layer.trackMatte", json!({"layers": [a, b], "op": "setAlpha"})).unwrap();
+    assert_eq!(layer(&s, a).track_matte.unwrap().kind, MatteKind::AlphaInverted);
+    assert_eq!(layer(&s, b).track_matte.unwrap().kind, MatteKind::AlphaInverted);
+
+    s.execute("layer.trackMatte", json!({"layers": [a], "op": "uninvert"})).unwrap();
+    assert_eq!(layer(&s, a).track_matte.unwrap().kind, MatteKind::Alpha);
+    s.execute("layer.trackMatte", json!({"layers": [a, b], "op": "invert"})).unwrap();
+    assert_eq!(layer(&s, a).track_matte.unwrap().kind, MatteKind::AlphaInverted);
+    assert_eq!(layer(&s, b).track_matte.unwrap().kind, MatteKind::AlphaInverted);
+
+    s.execute("layer.trackMatte", json!({"layers": [a, b], "op": "uninvert"})).unwrap();
+    assert_eq!(layer(&s, a).track_matte.unwrap().kind, MatteKind::Alpha);
+    assert_eq!(layer(&s, b).track_matte.unwrap().kind, MatteKind::Alpha);
+}
+
+#[test]
 fn keyframe_clipboard_paste_and_paste_reversed() {
     let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");

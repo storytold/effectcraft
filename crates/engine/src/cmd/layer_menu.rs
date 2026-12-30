@@ -1092,13 +1092,19 @@ fn track_matte_op(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
     let ids = super::unlocked(s, cid, ids, "layer.trackMatte")?;
     let op = str_p(p, "op").ok_or_else(|| bad("layer.trackMatte", "missing `op`"))?.to_string();
-    let kind = match op.as_str() {
-        "alpha" => Some(MatteKind::Alpha),
-        "alphaInverted" => Some(MatteKind::AlphaInverted),
-        "luma" => Some(MatteKind::Luma),
-        "lumaInverted" => Some(MatteKind::LumaInverted),
-        "none" | "above" | "below" => None,
-        o => return Err(bad("layer.trackMatte", format!("op: none|alpha|alphaInverted|luma|lumaInverted|above|below, not `{o}`"))),
+    let (kind, partial) = match op.as_str() {
+        "alpha" => (Some(MatteKind::Alpha), false),
+        "alphaInverted" => (Some(MatteKind::AlphaInverted), false),
+        "luma" => (Some(MatteKind::Luma), false),
+        "lumaInverted" => (Some(MatteKind::LumaInverted), false),
+        "setAlpha" | "setLuma" | "invert" | "uninvert" => (None, true),
+        "none" | "above" | "below" => (None, false),
+        o => {
+            return Err(bad(
+                "layer.trackMatte",
+                format!("op: none|alpha|alphaInverted|luma|lumaInverted|setAlpha|setLuma|invert|uninvert|above|below, not `{o}`"),
+            ));
+        }
     };
     s.edit("Track Matte", None, |proj, _| {
         let c = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
@@ -1108,6 +1114,21 @@ fn track_matte_op(s: &mut Session, p: &Value) -> Result<Value> {
             let i = order.iter().position(|x| x == lid).unwrap_or(0);
             let l = c.layer_mut(*lid).ok_or(EngineError::NoComp)?;
             let cur_kind = l.track_matte.map(|m| m.kind).unwrap_or_default();
+            let next_kind = if partial {
+                match (op.as_str(), cur_kind) {
+                    ("setAlpha", MatteKind::Luma) => MatteKind::Alpha,
+                    ("setAlpha", MatteKind::LumaInverted) => MatteKind::AlphaInverted,
+                    ("setLuma", MatteKind::Alpha) => MatteKind::Luma,
+                    ("setLuma", MatteKind::AlphaInverted) => MatteKind::LumaInverted,
+                    ("invert", MatteKind::Alpha) => MatteKind::AlphaInverted,
+                    ("invert", MatteKind::Luma) => MatteKind::LumaInverted,
+                    ("uninvert", MatteKind::AlphaInverted) => MatteKind::Alpha,
+                    ("uninvert", MatteKind::LumaInverted) => MatteKind::Luma,
+                    _ => cur_kind,
+                }
+            } else {
+                kind.unwrap_or_default()
+            };
             l.track_matte = match op.as_str() {
                 "none" => None,
                 "above" | "below" => {
@@ -1118,8 +1139,8 @@ fn track_matte_op(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                 }
                 _ => match (l.track_matte, i.checked_sub(1).and_then(|j| order.get(j))) {
-                    (Some(m), _) => Some(TrackMatte { layer: m.layer, kind: kind.unwrap_or_default() }),
-                    (None, Some(above)) => Some(TrackMatte { layer: *above, kind: kind.unwrap_or_default() }),
+                    (Some(m), _) => Some(TrackMatte { layer: m.layer, kind: next_kind }),
+                    (None, Some(above)) => Some(TrackMatte { layer: *above, kind: next_kind }),
                     (None, None) => return Err(bad("layer.trackMatte", "the top layer has no layer above to use as a matte")),
                 },
             };
@@ -1422,7 +1443,15 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("layer.addMarker", "Add Marker", ["Layer", "Markers"], None, "{layers?, time?, comment?}", has_comp, add_marker),
         cmd!("layer.markersLock", "Lock Markers", ["Layer", "Markers"], None, "{layers?, value?}", has_layers, markers_lock),
         cmd!("layer.deleteAllMarkers", "Delete All Markers", ["Layer", "Markers"], None, "{layers?}", has_markers, delete_all_markers),
-        cmd!("layer.trackMatte", "Track Matte", [], None, "{layers?, op: none|alpha|alphaInverted|luma|lumaInverted|above|below}", has_layers, track_matte_op),
+        cmd!(
+            "layer.trackMatte",
+            "Track Matte",
+            [],
+            None,
+            "{layers?, op: none|alpha|alphaInverted|luma|lumaInverted|setAlpha|setLuma|invert|uninvert|above|below}",
+            has_layers,
+            track_matte_op
+        ),
         cmd!("layer.openSource", "Open Layer Source", ["Layer"], None, "{layer?}", has_source_item, open_source),
         cmd!("layer.revealInFinder", "Reveal in Finder", ["Layer"], None, "{layer?}", has_footage_layer, reveal_in_finder),
         cmd!("layer.revealSource", "Reveal Layer Source in Project", ["Layer", "Reveal"], None, "{layers?}", has_source_item, reveal_source),
