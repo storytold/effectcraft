@@ -485,11 +485,17 @@ impl<'a> Input<'a> {
         let (id, rect) = ui.allocate_space(egui::vec2(width, ui.spacing().interact_size.y));
         let first = name && ui.is_visible() && !craft_ui::runtime::measure::active(ui.ctx()) && {
             let key = id.with("last-drawn");
-            let pass = ui.ctx().cumulative_pass_nr();
+            let frame = ui.ctx().cumulative_frame_nr();
             ui.data_mut(|d| {
-                let previous = d.get_temp::<u64>(key);
-                d.insert_temp(key, pass);
-                previous.is_none_or(|p| p.saturating_add(1) < pass)
+                let previous = d.get_temp::<(u64, bool)>(key);
+                if let Some((last, was_first)) = previous
+                    && last == frame
+                {
+                    return was_first;
+                }
+                let first = previous.is_none_or(|(last, _)| last.saturating_add(1) < frame);
+                d.insert_temp(key, (frame, first));
+                first
             })
         };
         let edit = self.field.select_all(first).id(id).show_at(ui, rect);

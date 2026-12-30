@@ -443,3 +443,19 @@ fn live_layer_style_number_scrubs_diagonally_in_one_undo_step() {
     h.state_mut().session.execute("edit.undo", json!({})).unwrap();
     assert_eq!(angle(&h), after_first, "one undo reverses the entire vertical scrub");
 }
+
+/// Typing a wider value into another field (triggering a two-pass layout frame) must not make the
+/// dialog's initial-focus Name field steal focus back.
+#[test]
+fn resizing_width_field_does_not_steal_focus_back_to_comp_name() {
+    let mut h = harness();
+    open_settings(&mut h);
+    let original_name = h.state().dialog_state().comp.name.clone();
+    click(&mut h, "dialog.comp.width");
+    let focused_width = h.ctx.memory(|m| m.focused()).expect("width field focused");
+    // Typing a wider expression triggers a resize/discard pass inside the dialog grid.
+    h.input_mut().events.push(Event::Text("1920+128".into()));
+    h.run_steps(2);
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(focused_width), "focus stays in Width across a two-pass resize frame");
+    assert_eq!(h.state().dialog_state().comp.name, original_name, "Comp Name was not overwritten");
+}
