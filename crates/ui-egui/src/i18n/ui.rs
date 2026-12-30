@@ -7207,6 +7207,18 @@ const POLISH: &[(&str, &str)] = &[
     ("Outline scroll bar", "Pasek przewijania konspektu"),
     ("Time scroll bar", "Pasek przewijania czasu"),
     ("Layers scroll bar", "Pasek przewijania warstw"),
+    // AI-assisted clean-room Polish additions; native-language review pending.
+    ("Effect not installed", "Efekt nie jest zainstalowany"),
+    (
+        "Clipboard paste canceled because the editing context changed",
+        "Anulowano wklejanie ze schowka, ponieważ zmienił się kontekst edycji",
+    ),
+    (
+        "Clipboard paste canceled because the system clipboard changed",
+        "Anulowano wklejanie, ponieważ zmieniła się zawartość schowka systemowego",
+    ),
+    ("Rescan Fonts", "Przeskanuj czcionki ponownie"),
+    ("Building waveform…", "Tworzenie przebiegu fali…"),
 ];
 
 /// Czech (cs): original translations covering every row in the Chinese panel catalogs.
@@ -11034,6 +11046,7 @@ mod tests {
         ("i18n.rs", include_str!("../i18n.rs")),
         ("menus/bar.rs", include_str!("../menus/bar.rs")),
         ("menus/commands.rs", include_str!("../menus/commands.rs")),
+        ("menus/clipboard.rs", include_str!("../menus/clipboard.rs")),
         ("menus/entries.rs", include_str!("../menus/entries.rs")),
         ("menus/frontend.rs", include_str!("../menus/frontend.rs")),
         ("menus/invoke.rs", include_str!("../menus/invoke.rs")),
