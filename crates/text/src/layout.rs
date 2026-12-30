@@ -570,7 +570,154 @@ fn shape_item(chars: &[(usize, char, char)], rtl: bool, face: FaceId, size: f32,
         .collect()
 }
 
-/// Tsume, tracking, manual and optical kerning on one shaped item (logical order).
+/// Unicode Joining_Type classes for cursive scripts (Arabic, Syriac, N'Ko, Mandaic).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JoiningType {
+    Dual,
+    Right,
+    JoinCausing,
+    Transparent,
+    NonJoining,
+}
+
+impl JoiningType {
+    fn joins_left(self) -> bool {
+        matches!(self, JoiningType::Dual | JoiningType::JoinCausing)
+    }
+
+    fn joins_right(self) -> bool {
+        matches!(self, JoiningType::Dual | JoiningType::Right | JoiningType::JoinCausing)
+    }
+}
+
+fn cursive_joining_type(c: char) -> JoiningType {
+    match c as u32 {
+        // ZWJ, Arabic Tatweel (kashida), N'Ko Lajanyalan, Arabic Extended-B Tatweel.
+        0x200D | 0x0640 | 0x07FA | 0x0883..=0x0885 => JoiningType::JoinCausing,
+        // ZWNJ explicitly breaks cursive joining.
+        0x200C => JoiningType::NonJoining,
+        // Transparent combining marks (Arabic tashkeel/harakat, Quranic marks, Syriac/N'Ko/Mandaic marks).
+        0x0300..=0x036F
+        | 0x0610..=0x061A
+        | 0x061C
+        | 0x064B..=0x065F
+        | 0x0670
+        | 0x06D6..=0x06DC
+        | 0x06DF..=0x06E4
+        | 0x06E7..=0x06E8
+        | 0x06EA..=0x06ED
+        | 0x0711
+        | 0x0730..=0x074A
+        | 0x07EB..=0x07F3
+        | 0x07FD
+        | 0x0816..=0x0819
+        | 0x081B..=0x0823
+        | 0x0825..=0x0827
+        | 0x0829..=0x082D
+        | 0x0859..=0x085B
+        | 0x0897..=0x089F
+        | 0x08CA..=0x08E1
+        | 0x08E3..=0x08FF
+        | 0xFE00..=0xFE0F => JoiningType::Transparent,
+        // Right-joining letters (connect to the preceding letter on the right, not the next).
+        0x0622..=0x0625
+        | 0x0627
+        | 0x0629
+        | 0x062F..=0x0632
+        | 0x0648
+        | 0x0671..=0x0673
+        | 0x0675..=0x0677
+        | 0x0688..=0x0699
+        | 0x06C0
+        | 0x06C3..=0x06CB
+        | 0x06CD
+        | 0x06CF
+        | 0x06D2..=0x06D3
+        | 0x06D5
+        | 0x06EE..=0x06EF
+        | 0x0710
+        | 0x0715..=0x0719
+        | 0x071E
+        | 0x0728
+        | 0x072A
+        | 0x072C
+        | 0x072F
+        | 0x074D
+        | 0x0759..=0x075B
+        | 0x076B..=0x076C
+        | 0x0771
+        | 0x0773..=0x0774
+        | 0x0778..=0x0779
+        | 0x0840
+        | 0x0846..=0x0847
+        | 0x0849
+        | 0x0854
+        | 0x0870..=0x0882
+        | 0x088E
+        | 0x08AA..=0x08AC
+        | 0x08AE
+        | 0x08B1..=0x08B2
+        | 0x08B9 => JoiningType::Right,
+        // Dual-joining letters (connect on both sides).
+        0x0620
+        | 0x0626
+        | 0x0628
+        | 0x062A..=0x062E
+        | 0x0633..=0x063F
+        | 0x0641..=0x0647
+        | 0x0649..=0x064A
+        | 0x066E..=0x066F
+        | 0x0678..=0x0687
+        | 0x069A..=0x06BF
+        | 0x06C1..=0x06C2
+        | 0x06CC
+        | 0x06CE
+        | 0x06D0..=0x06D1
+        | 0x06FA..=0x06FC
+        | 0x06FF
+        | 0x0712..=0x0714
+        | 0x071A..=0x071D
+        | 0x071F..=0x0727
+        | 0x0729
+        | 0x072B
+        | 0x072D..=0x072E
+        | 0x074E..=0x074F
+        | 0x0750..=0x0758
+        | 0x075C..=0x076A
+        | 0x076D..=0x0770
+        | 0x0772
+        | 0x0775..=0x0777
+        | 0x077A..=0x077F
+        | 0x07CA..=0x07EA
+        | 0x0841..=0x0845
+        | 0x0848
+        | 0x084A..=0x0853
+        | 0x0855
+        | 0x0886
+        | 0x0889..=0x088D
+        | 0x08A0..=0x08A9
+        | 0x08AF..=0x08B0
+        | 0x08B3..=0x08B8
+        | 0x08BA..=0x08C8 => JoiningType::Dual,
+        _ => JoiningType::NonJoining,
+    }
+}
+
+/// Whether two adjacent clusters in `text` are cursively joined across their logical boundary
+/// (skipping transparent combining marks such as Arabic harakat/tashkeel).
+fn are_cursively_joined(text: &str, c1: usize, c2: usize) -> bool {
+    if c1 == c2 || c1 >= text.len() || c2 >= text.len() {
+        return false;
+    }
+    let (lo, hi) = if c1 < c2 { (c1, c2) } else { (c2, c1) };
+    let Some(before) = text.get(lo..hi) else { return false };
+    let Some(after) = text.get(hi..) else { return false };
+    let prev = before.chars().rev().map(cursive_joining_type).find(|&jt| jt != JoiningType::Transparent);
+    let next = after.chars().map(cursive_joining_type).find(|&jt| jt != JoiningType::Transparent);
+    prev.is_some_and(JoiningType::joins_left) && next.is_some_and(JoiningType::joins_right)
+}
+
+/// Tsume, tracking, manual and optical kerning on one shaped item.
 fn space_item(glyphs: &mut [ShapedGlyph], style: &TextStyle, text: &str, para_start: bool) {
     let side = |g: &ShapedGlyph| -> Option<(f32, f32)> {
         let (x0, x1) = ink_x(g.face, g.id)?;
@@ -591,16 +738,22 @@ fn space_item(glyphs: &mut [ShapedGlyph], style: &TextStyle, text: &str, para_st
         }
     }
     if style.optical && glyphs.len() > 1 {
-        // Pull every pair's ink gap halfway toward the item's median gap.
+        // Pull every non-cursively-joined pair's ink gap halfway toward the item's median gap.
         let sides: Vec<Option<(f32, f32)>> = glyphs.iter().map(|g| if is_space(g) { None } else { side(g) }).collect();
-        let gaps: Vec<Option<f32>> = (1..glyphs.len()).map(|i| Some(sides[i - 1]?.1 + sides[i]?.0)).collect();
+        let gaps: Vec<Option<f32>> = (1..glyphs.len())
+            .map(|i| {
+                if glyphs[i].cluster == glyphs[i - 1].cluster || are_cursively_joined(text, glyphs[i - 1].cluster, glyphs[i].cluster) {
+                    None
+                } else {
+                    Some(sides[i - 1]?.1 + sides[i]?.0)
+                }
+            })
+            .collect();
         let mut sorted: Vec<f32> = gaps.iter().flatten().copied().collect();
         sorted.sort_by(f32::total_cmp);
         if let Some(&median) = sorted.get(sorted.len() / 2) {
             for (i, gap) in gaps.iter().enumerate() {
-                if let Some(gap) = gap
-                    && glyphs[i + 1].cluster != glyphs[i].cluster
-                {
+                if let Some(gap) = gap {
                     glyphs[i + 1].pre += (median - gap) * 0.5;
                 }
             }
@@ -618,7 +771,8 @@ fn space_item(glyphs: &mut [ShapedGlyph], style: &TextStyle, text: &str, para_st
     let tracking = style.tracking_step();
     for k in 0..glyphs.len() {
         if k + 1 == glyphs.len() || glyphs[k + 1].cluster != glyphs[k].cluster {
-            glyphs[k].tracking = Some(tracking);
+            let joined = k + 1 < glyphs.len() && are_cursively_joined(text, glyphs[k].cluster, glyphs[k + 1].cluster);
+            glyphs[k].tracking = Some(if joined { 0.0 } else { tracking });
         }
     }
 }

@@ -85,6 +85,43 @@ fn tracking_adds_a_thousandth_em_between_clusters() {
 }
 
 #[test]
+fn arabic_cursive_joins_stay_intact_under_tracking_and_optical_kerning() {
+    let base = st(100.0);
+    let spaced = TextStyle { tracking: 200.0, ..base.clone() };
+    let optical = TextStyle { optical: true, ..base.clone() };
+    let p = ParagraphStyle { rtl: Some(true), ..Default::default() };
+
+    // Every pair in "سمسم" is dual-joining Arabic: tracking and optical kerning must not split it.
+    let plain_w = measure("سمسم", &base);
+    let tracked_w = measure("سمسم", &spaced);
+    assert!((tracked_w - plain_w).abs() < 0.01, "fully joined Arabic word must not widen under tracking: plain={plain_w}, tracked={tracked_w}");
+    let plain_lay = layout_uncached("سمسم", &base, &p);
+    let opt_lay = layout_uncached("سمسم", &optical, &p);
+    assert_eq!(plain_lay.glyphs.len(), opt_lay.glyphs.len());
+    for (a, b) in plain_lay.glyphs.iter().zip(&opt_lay.glyphs) {
+        assert!((a.x - b.x).abs() < 0.01, "optical kerning must not shift joined Arabic glyphs: {} vs {}", a.x, b.x);
+    }
+
+    // "مرحبا": مـر (joined), ر|ح (non-joining break), حـبـا (joined) -> exactly 1 tracking step (20 px).
+    let marhaba_plain = measure("مرحبا", &base);
+    let marhaba_tracked = measure("مرحبا", &spaced);
+    assert!(
+        (marhaba_tracked - marhaba_plain - 20.0).abs() < 0.5,
+        "expected exactly 1 tracking step at the non-joining ر|ح boundary: plain={marhaba_plain}, tracked={marhaba_tracked}"
+    );
+
+    // Combining marks (tashkeel) are transparent to cursive joining: "مَرْ" stays joined.
+    let harakat_plain = measure("مَرْ", &base);
+    let harakat_tracked = measure("مَرْ", &spaced);
+    assert!((harakat_tracked - harakat_plain).abs() < 0.01, "tashkeel must remain transparent to cursive join: {harakat_plain} vs {harakat_tracked}");
+
+    // ZWNJ explicitly breaks cursive joining, so tracking applies across it.
+    let zwnj_plain = measure("ب\u{200C}س", &base);
+    let zwnj_tracked = measure("ب\u{200C}س", &spaced);
+    assert!(zwnj_tracked > zwnj_plain + 15.0, "ZWNJ breaks join so tracking applies: {zwnj_plain} vs {zwnj_tracked}");
+}
+
+#[test]
 fn tracking_keeps_the_rightmost_glyph_at_the_alignment_anchor() {
     let base = st(100.0);
     let spaced = TextStyle { tracking: 100.0, ..base.clone() };
