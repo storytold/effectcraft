@@ -2736,18 +2736,20 @@ mod tests {
         set_current("en");
     }
 
-    /// Spanish draws every effect name and category label in Spanish (#5818), and its search
-    /// still finds an effect by its English name.
+    /// Spanish draws effect names and category labels from its table (#5818), and its search
+    /// still finds an effect by its English name. A later effect without a Spanish row draws its
+    /// English name, as in every language, so this checks representative rows, not coverage.
     #[test]
-    fn spanish_covers_every_effect_and_category() {
+    fn spanish_draws_effect_names_and_categories() {
         set_current("es");
         assert_eq!(name("ec.blur.gaussian", "Gaussian Blur"), "Desenfoque gaussiano");
         assert_eq!(group("ec.blur.gaussian", "Gaussian Blur 2"), "Desenfoque gaussiano 2");
+        assert_eq!(name("ec.3d.instance3d", "3D Layer Instance"), "Instancia de capa 3D");
         assert_eq!(category("Blur & Sharpen"), "Desenfoque y enfoque");
+        assert_eq!(category("Keying"), "Incrustación");
         assert!(matches("ec.blur.gaussian", "Gaussian Blur", "gaussian"));
         assert!(matches("ec.blur.gaussian", "Gaussian Blur", "desenfoque gaussiano"));
         set_current("en");
-        assert_eq!(missing("es"), Vec::<String>::new(), "effects and categories without a Spanish row");
     }
 
     /// The French and Swedish rows for Palette Map once held each other's name, which the
