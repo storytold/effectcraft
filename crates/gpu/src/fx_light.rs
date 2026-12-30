@@ -108,7 +108,7 @@ fn light_wipe(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let (s, co) = pr.f("direction").to_radians().sin_cos();
     let reverse = pr.b("reverse");
     let maxd = effectcraft_effects::light_wipe_reach(ctx, shape, (s, co), b.scale);
-    let edge = if reverse { (1.0 - done) * maxd } else { done * maxd };
+    let edge = effectcraft_effects::light_wipe_edge(done, reverse, maxd);
     let ramp = (done * 20.0).min(1.0) as f32 * ((1.0 - done) * 20.0).min(1.0) as f32;
     let mut p = Params::default();
     p.u[0] = [shape, pr.b("colorFromSource") as u32, reverse as u32, 0];

@@ -201,6 +201,8 @@ pub(crate) fn card_wipe_plan(ctx: &EffectCtx, b: &Buf) -> Option<PiecePlan> {
     .any(|id| f(id) != 0.0);
     if done <= 0.0
         && !jitter_on
+        // Cards scaled down leave gaps even before they flip.
+        && pr.get("cardScale").is_none_or(|v| v.as_f64() == 1.0)
         && pr.e("cameraSystem") == 0
         && f("cameraPosition/xRotation") == 0.0
         && f("cameraPosition/yRotation") == 0.0
@@ -472,10 +474,25 @@ fn scale_wipe(ctx: &EffectCtx, mut b: Buf) -> Buf {
 
 /// How far Light Wipe opens at Completion 100, and how it measures the distance from its centre:
 /// Doors part up and down at Direction 0 and go to the layer's end; Round and Square open to its
-/// corner. Shared with the GPU kernel.
+/// corner, the farthest one from the centre wherever it is. Shared with the GPU kernel.
 pub fn light_wipe_reach(ctx: &EffectCtx, shape: u32, (s, co): (f64, f64), scale: f64) -> f64 {
     let [w, h] = ctx.layer_size;
-    (if shape == 0 { (w * s).abs() + (h * co).abs() } else { w.hypot(h) }) * 0.5 * scale
+    let c = ctx.params.get("center").map_or([w * 0.5, h * 0.5], Value::as_vec2);
+    let far = [[0.0, 0.0], [w, 0.0], [0.0, h], [w, h]].into_iter().map(|p| {
+        let (dx, dy) = (p[0] - c[0], p[1] - c[1]);
+        if shape == 0 { (-dx * s + dy * co).abs() } else { dx.hypot(dy) }
+    });
+    far.fold(0.0, f64::max) * scale
+}
+
+/// CC Light Wipe's edge at `done`: at Completion 100 (not reversed) far past everything, so the
+/// pixel and a half over which the edge lets the picture go is gone too. Shared with the GPU kernel.
+pub fn light_wipe_edge(done: f64, reverse: bool, reach: f64) -> f64 {
+    match (reverse, done >= 1.0) {
+        (true, _) => (1.0 - done) * reach,
+        (false, true) => 1e30,
+        (false, false) => done * reach,
+    }
 }
 
 fn light_wipe(ctx: &EffectCtx, mut b: Buf) -> Buf {
@@ -500,7 +517,7 @@ fn light_wipe(ctx: &EffectCtx, mut b: Buf) -> Buf {
         }
     };
     let maxd = light_wipe_reach(ctx, shape, (s, co), b.scale);
-    let edge = if reverse { (1.0 - done) * maxd } else { done * maxd };
+    let edge = light_wipe_edge(done, reverse, maxd);
     let ramp = (done * 20.0).min(1.0) as f32 * ((1.0 - done) * 20.0).min(1.0) as f32;
     let src = if from_source { b.img.clone() } else { effectcraft_raster::Image::new(0, 0) };
     b.img.rows_mut().for_each(|(y, row)| {
@@ -976,6 +993,27 @@ mod tests {
     }
 
     /// Color from Source throws the light of the opening's edge outwards over the layer.
+    /// CC Light Wipe clears the whole layer at Completion 100 even with its centre in a corner.
+    #[test]
+    fn light_wipe_reaches_the_far_corner_from_any_centre() {
+        let img = Image::filled(80, 40, [1.0, 1.0, 1.0, 1.0]);
+        for shape in 0..3 {
+            let out = run("ec.transition.cclightwipe", &img, &[("completion", num(100.0)), ("shape", Value::Enum(shape)), ("center", Value::Vec2([4.0, 4.0]))]);
+            assert!(out.get(78, 38)[3] < 0.05, "shape {shape}: {:?}", out.get(78, 38));
+        }
+        // Centred Doors leave no edge row behind.
+        let out = run("ec.transition.cclightwipe", &img, &[("completion", num(100.0)), ("shape", Value::Enum(0))]);
+        assert!(out.data.iter().all(|p| p[3] < 1e-6), "{:?}", out.get(40, 0));
+    }
+
+    /// Card Scale shows before any card flips: at 0 % the cards already have gaps between them.
+    #[test]
+    fn card_wipe_scale_shows_at_zero_completion() {
+        let img = Image::filled(80, 40, [1.0, 0.0, 0.0, 1.0]);
+        let out = run_t(&img, &[("completion", num(0.0)), ("rows", num(1.0)), ("columns", num(4.0)), ("cardScale", num(0.5))], 0.0, None);
+        assert!(out.get(0, 20)[3] < 0.01 && out.get(10, 20)[3] > 0.99, "{:?} {:?}", out.get(0, 20), out.get(10, 20));
+    }
+
     #[test]
     fn light_wipe_from_source_adds_the_edge_colours() {
         let mut img = Image::filled(100, 60, [0.1, 0.1, 0.1, 1.0]);

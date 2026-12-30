@@ -121,7 +121,7 @@ pub use generate3::{
 pub use keying::primary as key_primary;
 pub use noise::{GrainLook, MEDIAN_MAX_RADIUS};
 pub use textfx::{BoltPlan, TextLook, TextPass, bolt_plan, glyph_strokes, text_passes};
-pub use transition::{GridWipe, SCALE_WIPE_RING, light_wipe_reach, max_corner_dist, place_layer};
+pub use transition::{GridWipe, SCALE_WIPE_RING, light_wipe_edge, light_wipe_reach, max_corner_dist, place_layer};
 pub use transition2::{LineSweep, twister_half, twister_middle};
 pub use vr::eyes as vr_eyes;
 // effectcraft-gpu fx_noise.

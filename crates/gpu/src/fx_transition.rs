@@ -318,7 +318,10 @@ fn line_sweep(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let mut p = Params::default();
     p.f[0] = f4([g.along.0, g.along.1, g.down.0, g.down.1]);
     p.f[1] = f4([g.end, g.thick, g.lines, g.lag]);
-    p.f[2] = f4([g.front, 0.0, 0.0, 0.0]);
+    // At Completion 100 every line has passed: far beyond the layer, so no rounding of a large
+    // front to f32 can keep a pixel the CPU clears.
+    let front = if completion(ctx) >= 1.0 { f64::from(f32::MAX) } else { g.front };
+    p.f[2] = f4([front, 0.0, 0.0, 0.0]);
     run(e, "ftr_line_sweep", &p, b, None, None)
 }
 

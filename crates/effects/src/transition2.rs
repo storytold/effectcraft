@@ -122,7 +122,8 @@ fn image_wipe(ctx: &EffectCtx, mut b: Buf) -> Buf {
 // Serrated Wipe
 
 fn jaws(ctx: &EffectCtx, mut b: Buf) -> Buf {
-    let c = completion(ctx) as f64;
+    // Completion as the GPU kernel reads it (not through f32 first).
+    let c = (ctx.params.f("completion") / 100.0).clamp(0.0, 1.0);
     if c <= 0.0 {
         return b;
     }
@@ -140,18 +141,20 @@ fn jaws(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let (bw, bh) = (b.img.width as f64, b.img.height as f64);
     let vmax = [(0.0, 0.0), (bw, 0.0), (0.0, bh), (bw, bh)].iter().map(|&(x, y)| (-(x - cx) * sn + (y - cy) * cs).abs()).fold(0.0, f64::max);
     let d = c * (vmax + amp + 1.0);
+    // The cut is a hard edge, so it is decided in f32 from the same rounded values as the GPU
+    // kernel (ftr_jaws), step for step: both then cut the same pixels.
+    let (cx, cy, sn, cs) = (cx as f32, cy as f32, sn as f32, cs as f32);
+    let (width, amp, d) = (width as f32, amp as f32, d as f32);
     // The teeth are cut at the pixels' corners.
-    let half = 0.5 * s;
+    let half = (0.5 * s) as f32;
     // Tooth profile in [-amp, amp] along the cut.
-    let profile = move |u: f64| -> f64 {
-        let ph = (u / width).rem_euclid(1.0);
+    let profile = move |u: f32| -> f32 {
+        let q = u / width;
+        let ph = q - q.floor();
         match shape {
             0 => amp * (1.0 - 4.0 * (ph - 0.5).abs()),
-            1 => {
-                // RoboJaw: square teeth with sloped flanks, a sixth of the period each.
-                let t = (1.0 - 4.0 * (ph - 0.5).abs()) * 3.0;
-                amp * t.clamp(-1.0, 1.0)
-            }
+            // RoboJaw: square teeth with sloped flanks, a sixth of the period each.
+            1 => amp * ((1.0 - 4.0 * (ph - 0.5).abs()) * 3.0).clamp(-1.0, 1.0),
             2 => {
                 if ph > 0.0 && ph <= 0.5 {
                     amp
@@ -159,12 +162,12 @@ fn jaws(ctx: &EffectCtx, mut b: Buf) -> Buf {
                     -amp
                 }
             }
-            _ => amp * (ph * std::f64::consts::TAU).cos(),
+            _ => amp * (ph * std::f32::consts::TAU).cos(),
         }
     };
     b.img.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
-            let (dx, dy) = (x as f64 + 0.5 - half - cx, y as f64 + 0.5 - half - cy);
+            let (dx, dy) = (x as f32 + 0.5 - half - cx, y as f32 + 0.5 - half - cy);
             // u along the cut, v across it.
             let (u, v) = (dx * cs + dy * sn, -dx * sn + dy * cs);
             // The picture stays where it is; the jaws only cut it.
