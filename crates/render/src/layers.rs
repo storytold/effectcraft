@@ -76,6 +76,40 @@ mod kept_samples_tests {
         kept.push(buf(5, 5));
         assert!(kept.bufs.is_empty());
     }
+
+    /// A shutter past the budget draws each sample again, and the picture is the one the kept
+    /// samples give: same placement, same pixels.
+    #[test]
+    fn redrawn_samples_give_the_kept_samples_picture() {
+        use effectcraft_color::Label;
+        use effectcraft_keyframe::{Keyframe, Value};
+        use effectcraft_project::build::{self, Ids};
+        use effectcraft_project::{ItemKind, Project};
+        use effectcraft_time::FrameRate;
+        let mut p = Project::default();
+        let mut comp = Comp::new(200, 100, FrameRate::FPS_30, Tick::from_seconds_f64(1.0));
+        comp.enable_motion_blur = true;
+        comp.shutter_angle = 360.0;
+        let mut layer = build::layer(&mut p, &comp, "Shape", LayerSource::Shape, (200, 100), None);
+        layer.switches.motion_blur = true;
+        let mut ids = Ids(&mut p.next_id);
+        let mut rect = build::shape_rect(&mut ids, [60.0, 40.0], [0.0, 0.0], 0.0);
+        rect.prop_mut("position").unwrap().keys =
+            vec![Keyframe::new(Tick::ZERO, Value::Vec2([-40.0, 0.0])), Keyframe::new(FrameRate::FPS_30.tick_of(2), Value::Vec2([40.0, 0.0]))];
+        let fill = build::shape_fill(&mut ids, [1.0; 4]);
+        let group = build::shape_group(&mut ids, "Rectangle", vec![rect, fill]);
+        layer.props.sub_mut("contents").unwrap().children.push(group.into());
+        let cid = p.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        p.comp_mut(cid).unwrap().layers.push(layer);
+        let r = Renderer::new(&p, &crate::NoFootage, crate::RenderOpts { motion_blur: true, ..Default::default() });
+        let ctx = r.eval_ctx(cid, FrameRate::FPS_30.tick_of(1)).unwrap();
+        let layer = &ctx.comp.layers[0];
+        let times = r.content_times(&ctx, layer).expect("the content moves within the shutter");
+        let kept = r.blurred_source_within(&ctx, layer, &times, u64::MAX).unwrap();
+        let redrawn = r.blurred_source_within(&ctx, layer, &times, 0).unwrap();
+        assert_eq!((redrawn.offset, redrawn.scale), (kept.offset, kept.scale));
+        assert_eq!(redrawn.img, kept.img);
+    }
 }
 
 /// Source raster geometry, kept separate from its pixels so cache lookup does not draw it.
@@ -460,10 +494,15 @@ impl<'a> Renderer<'a> {
     /// their bounds. Content that also changes its raster scale within the shutter, or would need
     /// an outsized buffer, is drawn once.
     pub(crate) fn blurred_source(&self, ctx: &EvalCtx, layer: &Layer, times: &[Tick]) -> Option<Buf> {
+        self.blurred_source_within(ctx, layer, times, MAX_KEPT_SAMPLE_PIXELS)
+    }
+
+    /// [`Renderer::blurred_source`] with at most `limit` pixels of samples kept at once.
+    fn blurred_source_within(&self, ctx: &EvalCtx, layer: &Layer, times: &[Tick], limit: u64) -> Option<Buf> {
         // Every sample's pixels are kept for the average only up to a budget; past it a sample
         // is measured and dropped, and drawn again when it is added, so the samples never sit in
         // memory together (64 samples of a large layer would, even when their union is allowed).
-        let mut kept = KeptSamples::new(MAX_KEPT_SAMPLE_PIXELS);
+        let mut kept = KeptSamples::new(limit);
         let mut shape: Vec<SampleShape> = vec![];
         for t in times {
             let Some(b) = self.source(&ctx.at(*t), layer) else { continue };
