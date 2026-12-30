@@ -298,7 +298,7 @@ fn check_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, cel
 fn dropdown_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, r: Rect, key: &str, text: &str, items: &[String], current: Option<usize>) -> Option<usize> {
     let t = app.tokens;
     let pid = egui::Id::unique(("pv-pop", key));
-    if widgets::dropdown(ui, r, text, &t, pid.with("btn")).clicked() {
+    if widgets::dropdown(ui, r, text, &t, pid.with("btn"), pid).clicked() {
         let open: bool = ui.data(|d| d.get_temp(pid.with("open")).unwrap_or(false));
         ui.data_mut(|d| d.insert_temp(pid.with("open"), !open));
     }

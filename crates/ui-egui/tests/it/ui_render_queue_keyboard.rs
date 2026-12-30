@@ -129,6 +129,34 @@ fn tab_reaches_every_control_of_a_row() {
     }
 }
 
+/// #5278: a drop-down says it is expanded while its list is open, and only then: the Render
+/// Queue's, which are named, and two that are only a `widgets::dropdown`: the Tracker's, and the
+/// viewer's, whose list has an id of its own.
+#[test]
+fn drop_downs_say_whether_their_list_is_open() {
+    let mut h = harness();
+    click(&mut h, "renderQueue.item.1.twirl");
+    for label in ["Log", "Output To", "Render Settings", "Output Module"] {
+        let state = |h: &Harness<'_, EffectcraftApp>| h.get_by_role_and_label(Role::ComboBox, label).accesskit_node().data().is_expanded();
+        assert_eq!(state(&h), Some(false), "{label}, closed");
+        h.get_by_role_and_label(Role::ComboBox, label).focus();
+        h.run_steps(3);
+        key(&mut h, Key::Enter, Modifiers::NONE);
+        assert_eq!(state(&h), Some(true), "{label}, open");
+        key(&mut h, Key::Escape, Modifiers::NONE);
+        assert_eq!(state(&h), Some(false), "{label}, closed with Escape");
+    }
+    h.state_mut().show_panel(PanelKind::Tracker);
+    h.run_steps(4);
+    let open = |h: &Harness<'_, EffectcraftApp>| h.get_all_by_role(Role::ComboBox).filter(|n| n.accesskit_node().data().is_expanded() == Some(true)).count();
+    for control in ["tracker.motionSource", "viewer.resolution"] {
+        assert_eq!(open(&h), 0, "{control}, closed");
+        click(&mut h, control);
+        assert_eq!(open(&h), 1, "{control}, open");
+        key(&mut h, Key::Escape, Modifiers::NONE);
+    }
+}
+
 #[test]
 fn a_drop_down_opens_from_the_keyboard_and_gives_the_focus_back() {
     let mut h = harness();

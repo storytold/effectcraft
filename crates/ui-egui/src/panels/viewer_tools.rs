@@ -726,7 +726,14 @@ fn view3d_dropdown(app: &mut EffectcraftApp, ui: &mut egui::Ui, x: f32, cy: f32,
     let cid = app.session.active_comp_id();
     let views = cid.and_then(|c| app.session.state.views3d.get(&c)).cloned().unwrap_or_default();
     let r = Rect::from_min_size(pos2(x, cy - 10.0), vec2(118.0, 20.0));
-    let response = widgets::dropdown(ui, r, &crate::panels::viewer::pane_view_label(&views, comp, views.active()), &t, egui::Id::unique("vw-cam"));
+    let response = widgets::dropdown(
+        ui,
+        r,
+        &crate::panels::viewer::pane_view_label(&views, comp, views.active()),
+        &t,
+        egui::Id::unique("vw-cam"),
+        egui::Id::unique("vw-cam-pop"),
+    );
     if response.clicked() {
         toggle_popup(ui, "vw-cam-pop");
     }
@@ -767,7 +774,7 @@ pub(crate) fn magnification_menu(
     let t = app.tokens;
     let ppp = ui.ctx().pixels_per_point();
     let pop = format!("{id}-pop");
-    let response = widgets::dropdown(ui, r, &magnification_label(zoom * ppp * 100.0), &t, egui::Id::unique(id))
+    let response = widgets::dropdown(ui, r, &magnification_label(zoom * ppp * 100.0), &t, egui::Id::unique(id), egui::Id::unique(&pop))
         .on_hover_text(crate::i18n::tr("Magnification ratio popup"));
     if response.clicked() {
         toggle_popup(ui, &pop);
@@ -932,7 +939,7 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
     let r = Rect::from_min_size(pos2(x, cy - 10.0), vec2(84.0, 20.0));
     let scale = app.viewer_scale(zoom, ppp);
     let res = app.viewer_res();
-    let response = widgets::dropdown(ui, r, &resolution_label(res, scale), &t, egui::Id::unique("vw-res"))
+    let response = widgets::dropdown(ui, r, &resolution_label(res, scale), &t, egui::Id::unique("vw-res"), egui::Id::unique("vw-res-pop"))
         .on_hover_text(crate::i18n::tr("Resolution/Down Sample Factor Popup"));
     if response.clicked() {
         toggle_popup(ui, "vw-res-pop");
@@ -1060,7 +1067,7 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
         let renderers = [(Renderer::Classic3D, "Classic 3D", "classic3D"), (Renderer::Advanced3D, "Advanced 3D", "advanced3D")];
         let current = renderers.iter().find(|(r, ..)| *r == comp.renderer).map_or("Classic 3D", |(_, label, _)| *label);
         let r = Rect::from_min_size(pos2(x, cy - 10.0), vec2(96.0, 20.0));
-        let renderer_resp = widgets::dropdown(ui, r, crate::i18n::tr(current), &t, egui::Id::unique("vw-3d"));
+        let renderer_resp = widgets::dropdown(ui, r, crate::i18n::tr(current), &t, egui::Id::unique("vw-3d"), egui::Id::unique("vw-3d-pop"));
         if renderer_resp.clicked() {
             toggle_popup(ui, "vw-3d-pop");
         }

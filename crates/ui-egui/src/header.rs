@@ -744,7 +744,7 @@ fn paint_options_popup(app: &mut EffectcraftApp, ui: &mut egui::Ui, shape_layers
             p.text(row(33.0) + vec2(134.0, 0.0), Align2::LEFT_CENTER, tp.kind.label(), Tokens::ui(11.5), t.text_dim);
             p.text(row(66.0), Align2::LEFT_CENTER, tr("Blend Mode:"), Tokens::ui(12.0), t.text_dim);
             blend_rect = Rect::from_min_size(row(56.0) + vec2(84.0, 0.0), vec2(150.0, 20.0));
-            if widgets::dropdown(ui, blend_rect, tp.blend.label(), &t, id.with("blend-dd")).clicked() {
+            if widgets::dropdown(ui, blend_rect, tp.blend.label(), &t, id.with("blend-dd"), blend_pop).clicked() {
                 widgets::open_popup(ui, blend_pop);
             }
             app.auto.add(&format!("header.{key}Options.blend"), blend_rect, "Blend Mode");

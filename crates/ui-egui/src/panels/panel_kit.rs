@@ -11,7 +11,7 @@ pub fn dropdown(app: &mut EffectcraftApp, ui: &mut egui::Ui, r: Rect, auto: &str
     let t = app.tokens;
     let id = egui::Id::unique(("kit-dd", auto));
     let text = options.get(cur).copied().unwrap_or("");
-    if widgets::dropdown(ui, r, text, &t, id).clicked() {
+    if widgets::dropdown(ui, r, text, &t, id, id).clicked() {
         widgets::open_popup(ui, id);
     }
     app.auto.add(auto, r, text);
