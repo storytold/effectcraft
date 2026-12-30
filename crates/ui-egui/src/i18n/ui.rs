@@ -11253,6 +11253,35 @@ mod tests {
 
     /// Every language code reaches its own catalog: a wrong or missing arm in `catalog` falls
     /// back to English unnoticed.
+    #[test]
+    fn every_language_reads_its_own_rows() {
+        for (code, rows) in ROWS {
+            set_current(code);
+            assert_eq!(tr(rows[0].0), rows[0].1, "{code}");
+        }
+        set_current("en");
+    }
+
+    #[test]
+    fn french_rows_keep_a_nbsp_before_high_punctuation() {
+        for (en, fr) in FRENCH {
+            assert!(!fr.contains(" :") && !fr.contains(" ;") && !fr.contains(" ?") && !fr.contains(" !"), "{en:?}: plain space before a high punctuation mark");
+        }
+    }
+
+    /// Values fill the placeholders in order, and a missing value is dropped instead of panicking.
+    #[test]
+    fn tr_args_fills_values_in_order() {
+        set_current("zh-hans");
+        let template = row(SIMPLIFIED_CHINESE, "Proxy Use: {}");
+        assert_eq!(tr_args("Proxy Use: {}", &[&"Best"]), template.replacen("{}", "Best", 1));
+        assert_eq!(tr_args("Proxy Use: {}", &[]), template.replacen("{}", "", 1));
+        set_current("en");
+        assert_eq!(tr_args("Step {} of {}: {}", &[&1, &3, &"Colour"]), "Step 1 of 3: Colour");
+        assert_eq!(tr_args("Proxy Use: {}", &[&"Best"]), "Proxy Use: Best");
+        assert_eq!(tr_args("Proxy Use: {}", &[]), "Proxy Use: ");
+    }
+
     /// The text these panels drew with `format!` or a bare literal now asks the catalog (#5818),
     /// so it shows in Spanish (and in any language that gets a row) instead of always in English.
     #[test]
@@ -11281,35 +11310,6 @@ mod tests {
         assert_eq!(tr_args("Proxy: {} (off)", &[&"a.mov"]), "Proxy: a.mov (desactivado)");
         set_current("en");
         assert_eq!(tr_args("{} keyframes selected", &[&3]), "3 keyframes selected");
-    }
-
-    #[test]
-    fn every_language_reads_its_own_rows() {
-        for (code, rows) in ROWS {
-            set_current(code);
-            assert_eq!(tr(rows[0].0), rows[0].1, "{code}");
-        }
-        set_current("en");
-    }
-
-    #[test]
-    fn french_rows_keep_a_nbsp_before_high_punctuation() {
-        for (en, fr) in FRENCH {
-            assert!(!fr.contains(" :") && !fr.contains(" ;") && !fr.contains(" ?") && !fr.contains(" !"), "{en:?}: plain space before a high punctuation mark");
-        }
-    }
-
-    /// Values fill the placeholders in order, and a missing value is dropped instead of panicking.
-    #[test]
-    fn tr_args_fills_values_in_order() {
-        set_current("zh-hans");
-        let template = row(SIMPLIFIED_CHINESE, "Proxy Use: {}");
-        assert_eq!(tr_args("Proxy Use: {}", &[&"Best"]), template.replacen("{}", "Best", 1));
-        assert_eq!(tr_args("Proxy Use: {}", &[]), template.replacen("{}", "", 1));
-        set_current("en");
-        assert_eq!(tr_args("Step {} of {}: {}", &[&1, &3, &"Colour"]), "Step 1 of 3: Colour");
-        assert_eq!(tr_args("Proxy Use: {}", &[&"Best"]), "Proxy Use: Best");
-        assert_eq!(tr_args("Proxy Use: {}", &[]), "Proxy Use: ");
     }
 
     /// Every row is asked for by a converted panel: a leftover row is stale, because the panel's
