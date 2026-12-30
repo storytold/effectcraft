@@ -177,7 +177,7 @@ pub fn show_delete(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     };
     let mut answer: Option<bool> = None;
     super::dialogs::modal(ctx, "Delete Template", vec2(460.0, 150.0), t, |ui| {
-        ui.label(egui::RichText::new(format!("Delete the template “{name}”?")).color(t.tab_text_active));
+        ui.label(egui::RichText::new(crate::i18n::tr_args("Delete the template “{}”?", &[&name])).color(t.tab_text_active));
         ui.add_space(4.0);
         ui.label(egui::RichText::new(crate::i18n::tr("You can't undo this.")).color(t.text_dim).size(11.0));
         ui.add_space(18.0);

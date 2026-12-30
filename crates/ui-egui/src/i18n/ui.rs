@@ -119,17 +119,20 @@ pub(super) fn translated_rows(language: &str) -> usize {
     catalog(language).map_or(0, Index::len)
 }
 
-/// The string literals `src` passes to `tr(` and `tr_args(`.
+/// The string literals `src` passes to `tr(` and `tr_args(`, also when rustfmt wraps a long call
+/// and the literal starts on the next line.
 #[cfg(test)]
 fn tr_literals(src: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for call in ["tr(\"", "tr_args(\""] {
+    for call in ["tr(", "tr_args("] {
         for (at, _) in src.match_indices(call) {
             // `str("` or `attr("` is another call.
             if src[..at].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_') {
                 continue;
             }
-            out.extend(string_literal(&src[at + call.len()..]));
+            if let Some(rest) = src[at + call.len()..].trim_start().strip_prefix('"') {
+                out.extend(string_literal(rest));
+            }
         }
     }
     out
@@ -7786,6 +7789,33 @@ const CZECH: &[(&str, &str)] = &[
 /// order. Terms follow the Spanish menu catalog (composición, material de archivo, cola de procesamiento,
 /// ajuste preestablecido, método abreviado). Written from the English source.
 const SPANISH: &[(&str, &str)] = &[
+    // Text the panels drew without asking the catalog (#5818).
+    ("Rendering script", "Procesando el script"),
+    (
+        "The script will continue when rendering finishes. Editing is paused to preserve its undo group.",
+        "El script continuará cuando termine el procesamiento. La edición está en pausa para conservar su grupo de deshacer.",
+    ),
+    ("{} / {} frames", "{} / {} fotogramas"),
+    ("Stop Render", "Detener el procesamiento"),
+    ("Revert", "Revertir"),
+    ("Push", "Enviar"),
+    ("+ Parameter", "+ Parámetro"),
+    (
+        "Width: {}% of comp\nHeight: {}% of comp\nFrame Aspect Ratio: {}",
+        "Anchura: {} % de la composición\nAltura: {} % de la composición\nProporción de aspecto del fotograma: {}",
+    ),
+    ("1 keyframe selected", "1 fotograma clave seleccionado"),
+    ("{} keyframes selected", "{} fotogramas clave seleccionados"),
+    (
+        "Use this option to create a new intermediate composition with only \"{}\" in it. The new composition will become the source to the current layer.",
+        "Usa esta opción para crear una composición intermedia nueva que solo contenga «{}». La composición nueva pasará a ser el origen de la capa actual.",
+    ),
+    ("Proxy: {} (in use)", "Proxy: {} (en uso)"),
+    ("Proxy: {} (off)", "Proxy: {} (desactivado)"),
+    ("{} of {} commands", "{} de {} comandos"),
+    ("Delete the preset “{}”?", "¿Eliminar el ajuste preestablecido «{}»?"),
+    ("Delete the template “{}”?", "¿Eliminar la plantilla «{}»?"),
+    // The rows below came first.
     ("Views:", "Vistas:"),
     ("Click to sample color", "Haz clic para tomar una muestra de color"),
     ("Copy Source Path", "Copiar ruta de origen"),
@@ -11026,6 +11056,7 @@ mod tests {
     /// The interface text that has moved into this catalog. Add a panel here when you convert it;
     /// `every_row_is_used_by_a_converted_panel` then looks for its rows' English sources in it.
     pub(super) const CONVERTED: &[(&str, &str)] = &[
+        ("app/frame.rs", include_str!("../app/frame.rs")),
         ("color_picker.rs", include_str!("../color_picker.rs")),
         ("credits.rs", include_str!("../credits.rs")),
         ("dock.rs", include_str!("../dock.rs")),
@@ -11222,6 +11253,36 @@ mod tests {
 
     /// Every language code reaches its own catalog: a wrong or missing arm in `catalog` falls
     /// back to English unnoticed.
+    /// The text these panels drew with `format!` or a bare literal now asks the catalog (#5818),
+    /// so it shows in Spanish (and in any language that gets a row) instead of always in English.
+    #[test]
+    fn formerly_bare_panel_text_asks_the_catalog() {
+        let asked: std::collections::HashSet<String> = CONVERTED.iter().flat_map(|(_, src)| tr_literals(src)).collect();
+        for en in [
+            "Rendering script",
+            "Stop Render",
+            "{} / {} frames",
+            "Revert",
+            "Push",
+            "+ Parameter",
+            "Width: {}% of comp\nHeight: {}% of comp\nFrame Aspect Ratio: {}",
+            "1 keyframe selected",
+            "{} keyframes selected",
+            "{} of {} commands",
+            "Delete the preset “{}”?",
+            "Delete the template “{}”?",
+        ] {
+            assert!(asked.contains(en), "{en:?} is not asked of the catalog");
+        }
+        set_current("es");
+        assert_eq!(tr_args("{} keyframes selected", &[&3]), "3 fotogramas clave seleccionados");
+        assert_eq!(tr("Stop Render"), "Detener el procesamiento");
+        // The proxy tooltip picks its source with an `if` inside `tr_args`, which the literal scan does not see.
+        assert_eq!(tr_args("Proxy: {} (off)", &[&"a.mov"]), "Proxy: a.mov (desactivado)");
+        set_current("en");
+        assert_eq!(tr_args("{} keyframes selected", &[&3]), "3 keyframes selected");
+    }
+
     #[test]
     fn every_language_reads_its_own_rows() {
         for (code, rows) in ROWS {

@@ -1386,11 +1386,9 @@ fn proxy_indicator(
         } else {
             lp.rect_stroke(pr, 1.0, Stroke::new(1.0, t.text), egui::StrokeKind::Inside);
         }
-        let presp = ui.interact(pr.expand(2.0).intersect(list), egui::Id::unique(("pproxy", it.id.0)), Sense::click()).on_hover_text(format!(
-            "Proxy: {} ({})",
-            px.footage.path,
-            if px.enabled { "in use" } else { "off" }
-        ));
+        let presp = ui
+            .interact(pr.expand(2.0).intersect(list), egui::Id::unique(("pproxy", it.id.0)), Sense::click())
+            .on_hover_text(crate::i18n::tr_args(if px.enabled { "Proxy: {} (in use)" } else { "Proxy: {} (off)" }, &[&px.footage.path]));
         app.auto.add(&format!("project.item.{}.proxy", it.id.0), pr, if px.enabled { "Proxy in use" } else { "Proxy off" });
         presp.widget_info(|| {
             let name = crate::i18n::tr_args(if px.enabled { "Proxy of {}: in use" } else { "Proxy of {}: off" }, &[&it.name]);

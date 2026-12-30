@@ -555,12 +555,12 @@ fn instance(app: &mut EffectcraftApp, ui: &mut egui::Ui, actions: &mut Actions, 
                 }
             }
             if is_over {
-                let r = ui.small_button("Revert");
+                let r = ui.small_button(tr("Revert"));
                 app.auto.add(&format!("essential.instance.{}.revert", c.id), r.rect, "Revert");
                 if r.clicked() {
                     actions.push(("essential.revert".into(), json!({"layer": layer.id.0, "control": c.id})));
                 }
-                let r = ui.small_button("Push");
+                let r = ui.small_button(tr("Push"));
                 app.auto.add(&format!("essential.instance.{}.push", c.id), r.rect, "Push to Comp");
                 if r.clicked() {
                     actions.push(("essential.pushToComp".into(), json!({"layer": layer.id.0, "control": c.id})));
