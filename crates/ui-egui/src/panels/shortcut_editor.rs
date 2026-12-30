@@ -108,6 +108,12 @@ pub fn combo_text(m: egui::Modifiers, k: egui::Key) -> Option<String> {
     normalize(&s)
 }
 
+/// Shift, Ctrl, Alt or Super (left or right), which the windowing layer also reports as keys.
+fn is_modifier_key(k: egui::Key) -> bool {
+    use egui::Key::*;
+    matches!(k, ShiftLeft | ShiftRight | ControlLeft | ControlRight | AltLeft | AltRight | SuperLeft | SuperRight)
+}
+
 /// Split normalized shortcut text into (ctrl, cmd, alt, shift) and the key.
 fn split(sc: &str) -> ([bool; 4], String) {
     let (head, key) = match sc.strip_suffix("++") {
@@ -216,7 +222,8 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     if st.recording {
         let got = ctx.input(|i| {
             i.events.iter().find_map(|e| match e {
-                egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
+                // A modifier pressed on its own arrives as a key too: keep listening for the key it modifies.
+                egui::Event::Key { key, pressed: true, modifiers, .. } if !is_modifier_key(*key) => Some((*key, *modifiers)),
                 _ => None,
             })
         });
@@ -773,7 +780,17 @@ mod tests {
         frame(&mut app, &ctx, vec![click(false)]);
         frame(&mut app, &ctx, vec![]);
         assert!(app.dialog_state.shortcuts.recording);
-        // Alt+R arrives as the key and as the typed text `r`.
+        // Alt arrives first as a key of its own, and the field keeps listening.
+        let alt = egui::Event::Key {
+            key: egui::Key::AltLeft,
+            physical_key: Some(egui::Key::AltLeft),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut app, &ctx, vec![alt, egui::Event::ModifiersChanged(egui::Modifiers::ALT)]);
+        assert!(app.dialog_state.shortcuts.recording, "Alt alone is not the shortcut");
+        // Then Alt+R arrives as the key and as the typed text `r`.
         let key = egui::Event::Key { key: egui::Key::R, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::ALT };
         frame(&mut app, &ctx, vec![key, egui::Event::Text("r".into())]);
         frame(&mut app, &ctx, vec![]);
