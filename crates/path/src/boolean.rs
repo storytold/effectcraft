@@ -95,6 +95,9 @@ impl WindingNumber for Multi {
         let w = self.get(tag);
         Multi(if w == 0 { Vec::new() } else { vec![(tag, w)] })
     }
+    fn storage_units(&self) -> usize {
+        self.0.len().max(1)
+    }
 }
 
 /// Close every subpath with at least two points; drop single points and non-finite input.
@@ -250,6 +253,31 @@ fn vertically_disjoint_contours_do_not_exhaust_the_crossing_limit() {
     assert!(!crossings_bounded(std::iter::repeat_n(&paths[0], 6000)));
 }
 
+/// The most work the sweep may do (segment comparisons, position checks, searches of the sweep
+/// line and visits of horizontal segments; a release build makes about 17 million a second)
+/// before the input counts as too tangled. The box scan bounds candidate pairs, not actual
+/// crossings: thousands of long segments in general position pass it while crossing each other
+/// tens of millions of times.
+const MAX_SWEEP_WORK: u64 = 100_000_000;
+
+/// The most output the sweep may hold, in units: each output segment takes one unit plus one for
+/// each entry of its two winding numbers (at least one each), so 2,000,000 segments with
+/// single-entry windings fill it.
+const MAX_TOPOLOGY_UNITS: usize = 6_000_000;
+
+/// The sweep of `paths`, stopped with a warning once it passes [`MAX_SWEEP_WORK`] or its output
+/// passes [`MAX_TOPOLOGY_UNITS`]. Malformed input is refused silently, as before.
+fn sweep<'a, W: WindingNumber>(paths: impl IntoIterator<Item = (&'a BezPath, W::Tag)>, eps: f64, refused: &str) -> Option<Topology<W>> {
+    match Topology::<W>::from_paths_with_limits(paths, eps, MAX_SWEEP_WORK, MAX_TOPOLOGY_UNITS) {
+        Ok(top) => Some(top),
+        Err(linesweeper::Error::WorkLimitExceeded) => {
+            log::warn!("path boolean: {refused}");
+            None
+        }
+        Err(_) => None,
+    }
+}
+
 /// An arrangement (planar subdivision) of N filled paths.
 pub(crate) struct Arrangement {
     top: Topology<Multi>,
@@ -268,7 +296,8 @@ impl Arrangement {
             return None;
         }
         let eps = eps_for(&closed);
-        let top = Topology::<Multi>::from_paths(closed.iter().enumerate().map(|(i, p)| (p, i)), eps).ok()?;
+        let tagged = closed.iter().enumerate().map(|(i, p)| (p, i));
+        let top: Topology<Multi> = sweep(tagged, eps, "the paths cross each other in too many places; not combined")?;
         let tidy = Tidy::keeping(DEFAULT_PRECISION, &closed);
         Some(Self { top, rules: paths.iter().map(|p| p.1).collect(), tidy })
     }
@@ -292,7 +321,7 @@ pub(crate) fn normalize_contours(p: &BezPath, rule: FillRule) -> Option<Contours
         log::warn!("path boolean: the path crosses itself in too many places; not normalized");
         return None;
     }
-    let top = Topology::<i32>::from_path(&bp, eps_for([&bp])).ok()?;
+    let top: Topology<i32> = sweep([(&bp, ())], eps_for([&bp]), "the path crosses itself in too many places; not normalized")?;
     Some(top.contours(|w| inside(rule, *w)))
 }
 
@@ -520,6 +549,22 @@ mod tests {
         square.line_to((0.0, 10.0));
         square.close_path();
         assert!(crossings_bounded([&square]));
+    }
+
+    #[test]
+    fn crossings_past_the_sweep_budget_are_refused() {
+        // 200 squares, each one unit down and right of the one before: 800 segments pass the box
+        // scan with room to spare, but the windings of the output segments hold an entry for every
+        // square that covers them, which passes MAX_TOPOLOGY_UNITS. The sweep's own limit refuses it.
+        let k = 200;
+        let squares: Vec<(BezPath, FillRule)> = (0..k)
+            .map(|i| {
+                let i = f64::from(i);
+                (kurbo::Rect::new(i, i, f64::from(k) + i, f64::from(k) + i).to_path(0.1), FillRule::NonZero)
+            })
+            .collect();
+        assert!(crossings_bounded(squares.iter().map(|(p, _)| p)));
+        assert!(Arrangement::new(&squares).is_none());
     }
 
     #[test]
