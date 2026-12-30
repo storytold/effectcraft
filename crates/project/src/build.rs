@@ -460,12 +460,17 @@ pub fn shape_stroke(ids: &mut Ids, color: [f64; 4], width: f64) -> PropGroup {
         .with(stroke_wave(ids))
 }
 
+/// Taper Start/End Length: a number that cannot go below 0 (a negative length does nothing).
+fn taper_length_ui() -> ParamUi {
+    slider(0.0, 1e6, 0.0, 300.0, 1)
+}
+
 /// Stroke ▸ Taper (After Effects 17.1+): width ramps at the start and end of each path.
 pub fn stroke_taper(ids: &mut Ids) -> PropGroup {
     ids.group("taper", "Taper")
         .with(ids.prop("units", "Length Units", Value::Enum(0)).with_ui(popup(&["Pixels", "Percent"])))
-        .with(ids.prop("startLength", "Start Length", Value::Scalar(0.0)).with_ui(ParamUi::Pixels))
-        .with(ids.prop("endLength", "End Length", Value::Scalar(0.0)).with_ui(ParamUi::Pixels))
+        .with(ids.prop("startLength", "Start Length", Value::Scalar(0.0)).with_ui(taper_length_ui()))
+        .with(ids.prop("endLength", "End Length", Value::Scalar(0.0)).with_ui(taper_length_ui()))
         .with(ids.prop("startWidth", "Start Width", Value::Scalar(100.0)).with_ui(slider(0.0, 100.0, 0.0, 100.0, 1)))
         .with(ids.prop("endWidth", "End Width", Value::Scalar(100.0)).with_ui(slider(0.0, 100.0, 0.0, 100.0, 1)))
         .with(ids.prop("startEase", "Start Ease", Value::Scalar(0.0)).with_ui(slider(0.0, 100.0, 0.0, 100.0, 1)))
@@ -651,9 +656,11 @@ fn wiggle_spatial_phase(ids: &mut Ids) -> Property {
     ids.prop("spatialPhase", "Spatial Phase", Value::Scalar(0.0)).with_ui(ParamUi::Angle)
 }
 
-/// Recover shape creation defaults and add missing Wiggle Paths and Merge Paths properties
-/// throughout the Contents tree. Older merges keep their group paint. The work list
-/// visits nested groups without recursion. Returns whether anything changed.
+/// Recover shape creation defaults, add missing Wiggle Paths and Merge Paths properties, and give a
+/// stroke Taper's Start/End Length (saved with the unbounded Pixels editor) the nonnegative one,
+/// keeping each property's value, keys and expression. Covers `contents` and its nested groups.
+/// Older merges keep their group paint. The work list visits nested groups without recursion.
+/// Returns whether anything changed.
 pub fn upgrade_shape_contents(ids: &mut Ids, contents: &mut PropGroup) -> bool {
     let mut changed = false;
     let mut todo = vec![contents];
@@ -673,6 +680,15 @@ pub fn upgrade_shape_contents(ids: &mut Ids, contents: &mut PropGroup) -> bool {
                 let at = g.children.iter().position(|c| c.match_id() == "phase").map_or(g.children.len(), |i| i + 1);
                 g.children.insert(at, wiggle_spatial_phase(ids).into());
                 changed = true;
+            }
+            if g.match_id == "taper" {
+                for c in &mut g.children {
+                    let Node::Prop(p) = c else { continue };
+                    if matches!(p.match_id.as_str(), "startLength" | "endLength") && p.ui == ParamUi::Pixels {
+                        p.ui = taper_length_ui();
+                        changed = true;
+                    }
+                }
             }
             if g.match_id == "merge" {
                 let keep_paint = g.get(MERGE_KEEP_GROUP_PAINT).map(|p| p.value.as_bool());

@@ -154,11 +154,14 @@ pub fn hot_number_step_at(
         // The field that holds the keyboard while typed: a hidden one ends its typed value (#4894).
         crate::pointer_wrap::track_typing(&r);
         let tab = r.has_focus().then(|| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab).then_some(i.modifiers.shift))).flatten();
+        let touched_id = editing_id.with("touched");
+        let touched = r.changed() || ui.data(|d| d.get_temp::<bool>(touched_id)).unwrap_or(false);
         let (mut out, mut step) = (None, None);
         if r.lost_focus() || tab.is_some() {
             // Typed arithmetic reads too (`960/2`), a leading `*`, `/` or `+` applied to the value
             // shown (#3195).
-            if !follows_other_value(ui)
+            if touched
+                && !follows_other_value(ui)
                 && !ui.input(|i| i.key_pressed(egui::Key::Escape))
                 && let Some(typed) = crate::num_math::read(buf.trim().trim_end_matches(suffix), true)
             {
@@ -171,7 +174,10 @@ pub fn hot_number_step_at(
             if out.is_some() {
                 crate::pointer_wrap::end_typed_gesture(ui.ctx());
             }
-            ui.data_mut(|d| d.remove::<String>(editing_id));
+            ui.data_mut(|d| {
+                d.remove::<String>(editing_id);
+                d.remove::<bool>(touched_id);
+            });
             if let Some(back) = tab {
                 r.surrender_focus();
                 let (key, pass) = (tab_order_id(ui), ui.ctx().cumulative_pass_nr());
@@ -179,7 +185,10 @@ pub fn hot_number_step_at(
             }
         } else {
             keep_focus(ui.ctx(), &r, &buf);
-            ui.data_mut(|d| d.insert_temp(editing_id, buf));
+            ui.data_mut(|d| {
+                d.insert_temp(editing_id, buf);
+                d.insert_temp(touched_id, touched);
+            });
         }
         return (er, out, out.is_some(), step);
     }
@@ -1969,6 +1978,7 @@ mod tests {
             let id = egui::Id::unique("angle");
             let editing = id.with("editing");
             ctx.data_mut(|d| d.insert_temp(editing, "77".to_string()));
+            ctx.data_mut(|d| d.insert_temp(editing.with("touched"), true));
             let frame = |enabled: bool, follows: bool, events: Vec<egui::Event>| {
                 let mut typed = None;
                 let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {

@@ -127,6 +127,9 @@ pub struct Form {
     pub command: String,
     pub base: Value,
     pub fields: Vec<Field>,
+    /// The parameters as the form opened (set by [`form`]); OK on an Edit Value form that still
+    /// equals them writes nothing, so a migrated out-of-range value is not clamped or keyed.
+    pub opened: Value,
     pub preview: Option<FormPreview>,
     pub check: Option<FormCheck>,
     pub error: Option<String>,
@@ -221,7 +224,9 @@ impl Form {
 
 /// Open a form dialog.
 pub fn form(app: &mut EffectcraftApp, title: &str, command: &str, base: Value, fields: Vec<Field>) {
-    app.dialog_state.form = Form { title: title.into(), command: command.into(), base, fields, preview: None, check: None, error: None };
+    let mut f = Form { title: title.into(), command: command.into(), base, fields, ..Default::default() };
+    f.opened = f.params();
+    app.dialog_state.form = f;
     app.dialog = Some(Dialog::Form);
 }
 
@@ -1295,6 +1300,9 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     app.dialog_state.form = f.clone();
     if valid && (ok || enter) {
         app.dialog = None;
+        if matches!(f.command.as_str(), "prop.set" | "keys.set") && params == f.opened {
+            return;
+        }
         match app.session.execute(&f.command, params) {
             Ok(r) => {
                 app.report_import_errors(&f.command, &r);
@@ -1443,9 +1451,7 @@ mod tests {
                 Field::num("value[1]", "Y", 20.0),
                 Field::choice("mode", "M", &[("A", json!("a")), ("B", json!("b"))], 1),
             ],
-            preview: None,
-            check: None,
-            error: None,
+            ..Default::default()
         };
         assert_eq!(f.params(), json!({"prop": "position", "value": [10.0, 20.0], "mode": "b"}));
     }
@@ -1466,9 +1472,7 @@ mod tests {
                 command: "file.import".into(),
                 base: json!({"paths": [path, path], "importAs": import_as, "background": background}),
                 fields: vec![],
-                preview: None,
-                check: None,
-                error: None,
+                ..Default::default()
             };
             app.dialog = Some(Dialog::Form);
             let raw = egui::RawInput {
@@ -1498,9 +1502,7 @@ mod tests {
             command: "layer.setTransform".into(),
             base: json!({"prop": "position"}),
             fields: vec![Field::num("value[0]", "X", 960.0), Field::num("value[1]", "Y", 540.0)],
-            preview: None,
-            check: None,
-            error: None,
+            ..Default::default()
         };
         app.dialog = Some(Dialog::Form);
         let frame = |app: &mut EffectcraftApp, events: Vec<egui::Event>| {
@@ -1531,9 +1533,8 @@ mod tests {
             command: "layer.mask.shape".into(),
             base: json!({"comp": comp, "layer": layer, "mask": mask, "bounds": bounds}),
             fields: vec![],
-            preview: None,
             check: Some(effectcraft_engine::commands::mask_shape_check),
-            error: None,
+            ..Default::default()
         };
         app.dialog = Some(Dialog::Form);
     }
