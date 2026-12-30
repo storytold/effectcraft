@@ -1624,6 +1624,9 @@ mod tests {
         // Settings that name a folder or file are checked even when relative.
         assert!(!ok("prefs.set", serde_json::json!({"key": "project.templatePath", "value": "../x"})));
         assert!(!ok("prefs.set", serde_json::json!({"values": {"disk.diskCacheFolder": "cache"}})));
+        // A whole page given as an object is checked member by member.
+        assert!(!ok("prefs.set", serde_json::json!({"key": "disk", "value": {"diskCacheFolder": "cache"}})));
+        assert!(ok("prefs.set", serde_json::json!({"key": "disk", "value": {"diskCacheFolder": p(&write, "cache")}})));
         assert!(ok("prefs.set", serde_json::json!({"key": "project.templatePath", "value": p(&write, "t")})));
         // Models are the host's, not a grant's.
         for id in ["face.model.download", "face.model.remove", "roto.model.download", "roto.model.remove"] {
