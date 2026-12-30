@@ -4,8 +4,7 @@
 
 use std::collections::HashSet;
 
-use effectcraft_project::styles;
-use effectcraft_project::{ItemId, Layer, LayerId, LayerSource, Node, PropGroup, Uid};
+use effectcraft_project::{ItemId, Layer, LayerId, LayerSource, Node, PropGroup, Uid, build, styles, tracking};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, b_p, bad, has_layers, layer_mut, layer_p, layers_p, str_p, uint_fit, uint_p};
@@ -81,15 +80,25 @@ enum Deletion {
     Node,
     Style,
     Items,
+    SurfaceProp,
+}
+
+fn is_shape_surface(g: &PropGroup, parent: Option<&PropGroup>) -> bool {
+    parent.is_some_and(|p| p.match_id == "contents") && build::SHAPE_SURFACES.iter().any(|(m, _)| *m == g.match_id)
 }
 
 impl Deletion {
     fn of(layer: &Layer, uid: Uid) -> Option<Deletion> {
         let chain = layer.props.node_chain(uid)?;
-        let group = chain.last()?.as_group()?;
+        let node = *chain.last()?;
         let parent = chain.iter().rev().nth(1).and_then(|n| n.as_group());
+        let grandparent = chain.iter().rev().nth(2).and_then(|n| n.as_group());
+        if matches!(node, Node::Prop(_)) {
+            return parent.is_some_and(|p| is_shape_surface(p, grandparent)).then_some(Deletion::SurfaceProp);
+        }
+        let group = node.as_group()?;
         let parent_id = parent.map(|p| p.match_id.as_str());
-        if is_instance(group) {
+        if is_instance(group) || is_shape_surface(group, parent) || (group.match_id == tracking::MOTION_TRACKERS && parent.is_none()) {
             return Some(Deletion::Node);
         }
         let whole_styles = group.match_id == styles::GROUP && parent.is_none();
@@ -110,6 +119,21 @@ impl Deletion {
             Deletion::Node => {
                 if let Some(parent) = layer.props.parent_of_mut(uid) {
                     parent.children.retain(|n| n.uid() != uid);
+                }
+                if layer.props.sub(tracking::MOTION_TRACKERS).is_some_and(|mt| mt.children.is_empty()) {
+                    layer.props.children.retain(|c| c.match_id() != tracking::MOTION_TRACKERS);
+                }
+            }
+            Deletion::SurfaceProp => {
+                let surface_uid = layer.props.parent_of(uid).map(|g| g.uid);
+                if let Some(surface) = layer.props.parent_of_mut(uid) {
+                    surface.children.retain(|n| n.uid() != uid);
+                }
+                if let Some(suid) = surface_uid
+                    && layer.props.find_group(suid).is_some_and(|g| g.children.is_empty())
+                    && let Some(contents) = layer.props.parent_of_mut(suid)
+                {
+                    contents.children.retain(|n| n.uid() != suid);
                 }
             }
             Deletion::Style => super::styles::remove_style(layer, uid)?,
@@ -193,6 +217,11 @@ fn delete_rows(s: &mut Session, cid: ItemId, label: &str, rows: &[(LayerId, Uid,
         st.selected_props.retain(|(l, u)| live(*l, *u));
         st.selected_keys.retain(|k| live(k.layer, k.prop));
         st.selected_vertices.retain(|v| live(v.layer, v.mask));
+        if let Some((tl, tu)) = st.current_track
+            && !live(tl, tu)
+        {
+            st.current_track = None;
+        }
         Ok(())
     })
 }

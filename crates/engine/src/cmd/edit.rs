@@ -218,9 +218,10 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
 /// preceding character/word), then handles selected Time Remap (turning remapping off), keyframes, loose mask
 /// vertices, puppet pins and selected property rows, and finally the selected (or given) unlocked
 /// layers. Without `layers` or `layer`, a selected property row never deletes its layer: each row removes
-/// what it stands for (an effect, mask, shape item, animator, selector, tracker or layer style;
-/// the Masks, Effects, Contents and Animators rows empty their lists; the Layer Styles row removes
-/// every style), all in one undo step, and when no selected row can be deleted the command fails
+/// what it stands for (an effect, mask, shape item, shape surface item or property, animator,
+/// selector, tracker, Motion Trackers or layer style; the Masks, Effects, Contents and Animators
+/// rows empty their lists; the Layer Styles row removes every style), all in one undo step, and
+/// when no selected row can be deleted the command fails
 /// and changes nothing. The layer path returns the number of layers removed and the property-row
 /// path the number of distinct rows it acted on; text, Time Remap, keyframe, loose-vertex and
 /// puppet-pin paths return their delegated command's result.
