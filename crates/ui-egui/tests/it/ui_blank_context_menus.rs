@@ -375,3 +375,39 @@ fn timeline_cell_menu_dismisses_on_escape() {
     h.run_steps(3);
     assert_eq!(h.query_all_by_label_contains("Null").count(), closed, "Escape closed the cell menu");
 }
+
+#[test]
+fn timeline_parent_choices_keep_the_full_hit_area_at_each_scale() {
+    use effectcraft_engine::project::LayerId;
+
+    let click = |h: &mut Harness<'_, EffectcraftApp>, pos: Pos2| {
+        h.input_mut().events.push(Event::PointerMoved(pos));
+        for pressed in [true, false] {
+            h.input_mut().events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            h.step();
+        }
+        h.run_steps(3);
+    };
+    for (width, scale) in [(1600.0, 100), (900.0, 100), (900.0, 130), (900.0, 80)] {
+        let mut h = harness();
+        h.state_mut().session.prefs.appearance.ui_scale = scale;
+        h.run_steps(3);
+        assert!((h.ctx.zoom_factor() - scale as f32 / 100.0).abs() < 0.01);
+        h.set_size(vec2(width, 1000.0));
+        let child = h.state_mut().session.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
+        let parent = h.state_mut().session.execute("layer.newNull", json!({"name": "Null B"})).unwrap()["layer"].as_u64().unwrap();
+        h.run_steps(3);
+        // In a narrow workspace scroll the outline to its rightmost column first.
+        h.state_mut().ui.timeline.outline_scroll = f32::MAX;
+        h.run_steps(3);
+        let cell = rect(&h, &format!("timeline.layer.{child}.parent")).center();
+        click(&mut h, cell);
+        snapshot(&mut h, &format!("parent-choices-{width}-{scale}"));
+        let row = h.get_by_label("1. Null B").rect();
+        assert!((row.width() - 160.0).abs() <= 0.5, "a short Parent list is 160 pt wide at {scale}%, got {row:?}");
+        assert!(h.ctx.content_rect().contains_rect(row), "the whole choice stays visible at {width} pt, {scale}%");
+        click(&mut h, row.right_center() - vec2(4.0, 0.0));
+        let comp = h.state().session.active_comp().unwrap();
+        assert_eq!(comp.layer(LayerId(child)).unwrap().parent, Some(LayerId(parent)), "the trailing part of the row selects the parent");
+    }
+}

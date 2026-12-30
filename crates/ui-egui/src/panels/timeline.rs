@@ -8,7 +8,7 @@
 
 use crate::controls::EditorUi as _;
 use craft_keymap::mnemonic::literal;
-use craft_ui::contract::{Props as _, Show as _, ShowContainer as _, Trigger};
+use craft_ui::contract::{LeastWidth, Props as _, Show as _, ShowContainer as _, Trigger};
 use craft_ui::menu::{Menu, MenuItem};
 use effectcraft_engine::KeyRef;
 use effectcraft_engine::color::BlendMode;
@@ -4287,7 +4287,9 @@ fn cell_menu(ui: &mut egui::Ui, opener: &egui::Response, title: &str, mut rows: 
             ui,
             |env| env.motion = Some(craft_behavior::MotionMode::Off),
             |ui| {
-                Menu::new(literal(title)).id(opener.id.with("choices")).opened_by(opener, Trigger::Click).show(ui, |ui, cx| {
+                // Value lists share the 160 pt minimum of widgets::popup_menu. Command menus size to their labels.
+                let menu = Menu::new(literal(title)).id(opener.id.with("choices")).least_width(LeastWidth::Points(160));
+                menu.opened_by(opener, Trigger::Click).show(ui, |ui, cx| {
                     // As in track_menu: Escape dismisses a pointer-opened cell menu (the dropdown keeps the focus).
                     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         cx.request_close();
