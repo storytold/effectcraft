@@ -4032,6 +4032,7 @@ mod frame_files {
 /// memory, their own budget) are left alone, even when they are the least recently shown.
 #[test]
 fn the_accountant_trims_only_frames_in_ram() {
+    let _device = crate::gpu_test::lock();
     let Some(gpu) = crate::gpu_test::require_gpu("the_accountant_trims_only_frames_in_ram", Gpu::try_headless()) else { return };
     let texture = gpu.device().create_texture(&eframe::wgpu::TextureDescriptor {
         label: None,
@@ -4172,6 +4173,7 @@ fn gpu_renders_in_flight_stay_within_the_cap() {
 #[test]
 fn gpu_worker_routes_admit_display_readback_and_auto_effects() {
     use effectcraft_engine::render::{Accelerator, Backend};
+    let _device = crate::gpu_test::lock();
     let Some(gpu) = crate::gpu_test::require_gpu("gpu_worker_routes_admit_display_readback_and_auto_effects", Gpu::try_headless()) else { return };
     let (frames, mut src, key, _, _, _) = disk_fixture(&[]);
     let mut session = effectcraft_engine::Session::default();
@@ -4780,6 +4782,7 @@ fn only_positions_that_show_a_side_pane_wait_for_frames() {
 #[test]
 fn a_side_panes_frame_goes_to_the_frame_workers_not_the_local_gpu() {
     use effectcraft_engine::render::Backend;
+    let _device = crate::gpu_test::lock();
     let Some(gpu) = Gpu::headless() else {
         eprintln!("side-pane remote route test skipped: no adapter");
         return;

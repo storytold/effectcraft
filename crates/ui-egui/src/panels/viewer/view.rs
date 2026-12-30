@@ -524,6 +524,7 @@ mod pane_tests {
     #[test]
     fn a_pane_gives_its_gpu_texture_back_when_its_frames_move_to_the_cpu() {
         use eframe::wgpu;
+        let _device = crate::gpu_test::lock();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         if pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all())).is_empty() {
             eprintln!("no wgpu adapter: skipping");
