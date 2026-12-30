@@ -118,9 +118,9 @@ fn control(ui: &mut egui::Ui, p: &Property, v: &KV) -> (egui::Response, Option<V
                     crate::pointer_wrap::track_typing(&r);
                     r
                 }
-                ParamUi::Percent => ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut y).speed(0.5).suffix("%"))),
-                ParamUi::Angle => ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut y).speed(0.5).suffix("°"))),
-                ParamUi::Pixels => ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut y).speed(0.25).suffix(" px"))),
+                ParamUi::Percent => ui.add(crate::widgets::drag_value_unit(egui::DragValue::new(&mut y).speed(0.5), "%")),
+                ParamUi::Angle => ui.add(crate::widgets::drag_value_unit(egui::DragValue::new(&mut y).speed(0.5), "°")),
+                ParamUi::Pixels => ui.add(crate::widgets::drag_value_unit(egui::DragValue::new(&mut y).speed(0.25), " px")),
                 _ => ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut y).speed(0.1))),
             };
             let changed = r.changed() && y != *x;

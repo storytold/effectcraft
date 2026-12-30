@@ -1247,3 +1247,48 @@ fn a_typed_value_whose_field_is_hidden_while_open_is_its_own_undo_step() {
     assert_eq!(value_of(&h, layer, "transform/rotation")[0], 40.0, "{field}");
     assert_eq!(undo_steps(&h), before + 2, "{field}: the value typed before the field was hidden is its own step");
 }
+
+/// "50%" in the first Scale field is taken, in the Timeline and in Essential Graphics, though the
+/// % is written only after the last value. The text arrives in one piece, as a paste or
+/// `ui.type`; typed key by key, the Essential Graphics field already had the 50 before the %.
+#[test]
+fn a_percent_typed_into_the_first_scale_field_is_read() {
+    let UndoFixture { mut h, layer, .. } = undo_fixture();
+    let scale = props(&h, layer).prop("transform/scale").unwrap().uid;
+    hooked_type_over(&mut h, &format!("timeline.prop.{scale}.value.0"), "50%");
+    hooked_key(&mut h, Key::Enter);
+    assert_eq!(value_of(&h, layer, "transform/scale")[0], 50.0, "the Timeline");
+
+    let control =
+        h.state_mut().session.execute("essential.addProperty", json!({"layer": layer, "path": "transform/scale"})).unwrap()["controls"][0].as_u64().unwrap();
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "window.panel", json!({"panel": "essentialGraphics"})).unwrap();
+    hooked_passes(&mut h, 3);
+    hooked_type_over(&mut h, &format!("essential.control.{control}.value.0"), "40%");
+    hooked_key(&mut h, Key::Enter);
+    assert_eq!(value_of(&h, layer, "transform/scale")[0], 40.0, "Essential Graphics");
+}
+
+/// The VR editor's Pan reads a degree sign in text that arrives in one piece (a paste, `ui.type`).
+#[test]
+fn the_vr_pan_reads_a_typed_degree_sign() {
+    let (mut h, _) = harness();
+    h.state_mut().session.execute("comp.vr.createEnvironment", json!({"size": 64})).unwrap();
+    h.state_mut().show_panel(effectcraft_ui_egui::dock::PanelKind::VrCompEditor);
+    hooked_passes(&mut h, 5);
+    // The number is at the right end of the slider.
+    let e = h.state().auto.find("vrEditor.pan").expect("the Pan slider").rect;
+    let at = pos2(e[0] + e[2] - 10.0, e[1] + e[3] / 2.0);
+    hooked_pass(&mut h, vec![Event::PointerMoved(at)]);
+    hooked_press(&mut h, at, true);
+    hooked_press(&mut h, at, false);
+    hooked_passes(&mut h, 3);
+    assert!(h.ctx.egui_wants_keyboard_input(), "the Pan number takes the keyboard");
+    let select_all = |pressed| Event::Key { key: Key::A, physical_key: None, pressed, repeat: false, modifiers: Modifiers::COMMAND };
+    hooked_pass(&mut h, vec![select_all(true), select_all(false), Event::Text("30°".into())]);
+    hooked_key(&mut h, Key::Enter);
+    hooked_passes(&mut h, 3);
+    let envs = h.state_mut().session.execute("comp.vr.environments", json!({})).unwrap();
+    let pan = envs[0]["view"][1].as_f64().unwrap();
+    assert!((pan - 30.0).abs() < 1e-6, "{envs}");
+}

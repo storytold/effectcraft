@@ -85,6 +85,16 @@ pub fn read(text: &str, steps: bool) -> Option<Typed> {
     parse(&s).map(Typed::Value)
 }
 
+/// `text` without the unit a field writes after its number, when the user typed that unit by hand: with or without
+/// the space before it and in either case ("-3 dB", "-3dB", "-3 db"). Another unit stays, so the text is no value.
+pub fn without_unit<'a>(text: &'a str, unit: &str) -> &'a str {
+    let (text, unit) = (text.trim(), unit.trim());
+    // the last characters of the text, as many as the unit has
+    let Some(at) = unit.chars().count().checked_sub(1).and_then(|last| text.char_indices().rev().nth(last)).map(|(at, _)| at) else { return text };
+    let (number, tail) = text.split_at(at);
+    if tail.chars().flat_map(char::to_lowercase).eq(unit.chars().flat_map(char::to_lowercase)) { number.trim_end() } else { text }
+}
+
 /// The value typed `text` stands for: [`read`], with a step applied to `current` (the value the
 /// field showed; without it a leading `*` or `/` is no value and `+` only a sign).
 pub fn calc(text: &str, current: Option<f64>) -> Option<f64> {
@@ -398,5 +408,125 @@ mod tests {
         frame(vec![Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }], &mut value);
         frame(vec![], &mut value);
         assert_eq!(value, 480.0);
+    }
+
+    /// A unit typed by hand after the number is the field's own unit, with or without the space and in either
+    /// case; another unit, or the unit alone, is not taken off.
+    #[test]
+    fn a_unit_typed_by_hand_is_taken_off() {
+        for (text, unit, want) in [
+            ("-3 dB", " dB", "-3"),
+            ("-3dB", " dB", "-3"),
+            ("-3 db", " dB", "-3"),
+            (" 50 % ", "%", "50"),
+            ("50%", " %", "50"),
+            ("90°", "°", "90"),
+            ("12 pixels", " pixels", "12"),
+            ("960/2 px", " px", "960/2"),
+            ("50", " px", "50"),
+            ("50%", " px", "50%"),
+            ("50 px", "", "50 px"),
+            ("px", " px", ""),
+        ] {
+            assert_eq!(super::without_unit(text, unit).trim(), want, "{text:?} in a field of {unit:?}");
+        }
+    }
+
+    /// One pass per event list over a 400 x 300 screen that shows `field`.
+    fn passes(mut field: impl FnMut(&mut egui::Ui), events: Vec<Vec<egui::Event>>) {
+        use egui::{Context, Pos2, RawInput, Rect, vec2};
+        let ctx = Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut time = 0.0;
+        for events in events {
+            time += 0.02;
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))),
+                time: Some(time),
+                events,
+                focused: true,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, &mut field);
+            out.textures_delta.clear();
+        }
+    }
+
+    /// A click at `p`, `text` typed, Enter.
+    fn click_type_enter(p: egui::Pos2, text: &str) -> Vec<Vec<egui::Event>> {
+        use egui::{Event, Key, Modifiers, PointerButton};
+        let button = |pressed| Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        vec![
+            vec![],
+            vec![Event::PointerMoved(p), button(true)],
+            vec![button(false)],
+            vec![],
+            vec![Event::Text(text.into())],
+            vec![Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }],
+            vec![],
+        ]
+    }
+
+    /// A dialog's number field reads its own unit in text that arrives at once (a paste, automation's `ui.type`):
+    /// "200 px", "200px". It used to keep its value. A unit that is not the field's is still no value.
+    #[test]
+    fn a_drag_value_reads_its_unit_typed_by_hand() {
+        use egui::{Rect, pos2, vec2};
+        for (typed, want) in [("200 px", 200.0), ("200px", 200.0), ("200 PX", 200.0), ("960/2 px", 480.0), ("200", 200.0), ("200 %", 10.0)] {
+            let mut value = 10.0_f64;
+            let field = Rect::from_min_size(pos2(100.0, 100.0), vec2(80.0, 20.0));
+            passes(
+                |ui| {
+                    ui.put(field, crate::widgets::drag_value_unit(egui::DragValue::new(&mut value).speed(1.0), " px"));
+                },
+                click_type_enter(field.center(), typed),
+            );
+            assert_eq!(value, want, "{typed:?} typed into a field of px");
+        }
+    }
+
+    /// A number corrected after the unit was typed is read too: "200 px" key by key, then its 2 replaced by 3.
+    /// The field used to stay at 200, the last text it could read.
+    #[test]
+    fn a_drag_value_reads_a_number_corrected_after_its_unit() {
+        use egui::{Event, Key, Modifiers, Rect, pos2, vec2};
+        let mut value = 10.0_f64;
+        let field = Rect::from_min_size(pos2(100.0, 100.0), vec2(80.0, 20.0));
+        let key = |key| vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }];
+        // The click that opens the field and the Enter that leaves it, with the typing between them.
+        let mut events = click_type_enter(field.center(), "2");
+        let leave = events.split_off(5);
+        events.extend(["0", "0", " ", "p", "x"].map(|c| vec![Event::Text(c.into())]));
+        events.extend([key(Key::Home), key(Key::Delete), vec![Event::Text("3".into())]]);
+        events.extend(leave);
+        passes(
+            |ui| {
+                ui.put(field, crate::widgets::drag_value_unit(egui::DragValue::new(&mut value).speed(1.0), " px"));
+            },
+            events,
+        );
+        assert_eq!(value, 300.0);
+    }
+
+    /// Hot text reads its unit typed without the space or in another case ("-3dB" in a field that writes "-3.0 dB");
+    /// it used to keep its value.
+    #[test]
+    fn hot_text_reads_its_unit_typed_by_hand() {
+        use egui::pos2;
+        let tokens = crate::theme::Tokens::for_kind(Default::default());
+        for (typed, want) in [("-3 dB", -3.0), ("-3dB", -3.0), ("-3 db", -3.0), ("-6+2 dB", -4.0), ("-3", -3.0), ("-3 px", -6.0)] {
+            let mut value = -6.0_f64;
+            let spec = crate::widgets::HotSpec { speed: 0.1, range: (-96.0, 24.0), decimals: 1, suffix: " dB" };
+            passes(
+                |ui| {
+                    let (_, typed, _) = crate::widgets::hot_number_at(ui, pos2(100.0, 100.0), egui::Id::unique("level"), value, &spec, &tokens);
+                    if let Some(typed) = typed {
+                        value = typed;
+                    }
+                },
+                click_type_enter(pos2(110.0, 108.0), typed),
+            );
+            assert_eq!(value, want, "{typed:?} typed into hot text of dB");
+        }
     }
 }
