@@ -30,12 +30,16 @@ fn remap_hq(src: &Image, repeat: bool, high: bool, f: impl Fn(f64, f64) -> (f64,
     if high { crate::util::remap_q(src, repeat, true, |x, y| Some(f(x, y))) } else { remap(src, repeat, f) }
 }
 
-/// How Twirl and Ripple fade towards their radius, at `t` (distance / radius) in 0..=1: a bell
-/// cut and stretched so it ends at 0 at the radius. Fitted on After Effects 2026 frames of a
-/// position ramp (Twirl at Radius 5 to 100, Ripple at Wave Height 100).
+/// How Twirl and Ripple fade towards their radius, at `t` (distance / radius): a bell cut and
+/// stretched. Fitted on After Effects 2026 frames of a position ramp (Twirl at Radius 5 to 100,
+/// Ripple at Wave Height 100). It reaches 0 a little past the radius, at [`BELL_END`]; making it
+/// end exactly at the radius moved Twirl away from those frames (0.4 to 1.5 levels).
 pub fn bell_fall(t: f64) -> f64 {
     (((-2.35 * t * t).exp() - 0.0915) / 0.9085).max(0.0)
 }
+
+/// Where [`bell_fall`] reaches 0, in radii: the effects reach that far, so nothing jumps.
+pub const BELL_END: f64 = 1.008_773_493_058_85;
 
 fn twirl(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let ang = ctx.params.f("angle").to_radians();
@@ -45,7 +49,7 @@ fn twirl(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let at = |x: f64, y: f64| {
         let (dx, dy) = (x - c.0, y - c.1);
         let d = (dx * dx + dy * dy).sqrt();
-        if d >= r {
+        if d >= r * BELL_END {
             return (x, y);
         }
         let a = -ang * bell_fall(d / r);
@@ -56,7 +60,7 @@ fn twirl(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let src = b.img.clone();
     map_xy(&mut b.img, |x, y, px| {
         let (x, y) = (x as f64 + 0.5, y as f64 + 0.5);
-        if (x - c.0).hypot(y - c.1) >= r + 1.0 {
+        if (x - c.0).hypot(y - c.1) >= r * BELL_END + 1.0 {
             return px;
         }
         let apart = |dx: f64, dy: f64| {
@@ -243,7 +247,7 @@ fn ripple(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b.img = remap(&b.img, false, |x, y| {
         let (dx, dy) = (x - c.0, y - c.1);
         let d = (dx * dx + dy * dy).sqrt();
-        if d >= r || d == 0.0 {
+        if d >= r * BELL_END || d == 0.0 {
             return (x, y);
         }
         let u = d / r;
@@ -714,6 +718,14 @@ mod tests {
         (0..4).any(|i| (a[i] - b[i]).abs() > 1e-4)
     }
     type Px4 = [f32; 4];
+
+    /// Twirl and Ripple fade to nothing where they stop, so no ring jumps there.
+    #[test]
+    fn bell_fall_ends_where_the_effects_stop() {
+        assert!((bell_fall(0.0) - 1.0).abs() < 1e-12);
+        assert!(bell_fall(BELL_END) < 1e-12 && bell_fall(BELL_END - 1e-4) > 0.0);
+        assert!((0..100).all(|i| bell_fall(i as f64 / 100.0) >= bell_fall((i + 1) as f64 / 100.0)));
+    }
 
     #[test]
     fn twirl_radius_is_a_percentage_of_the_larger_dimension() {

@@ -93,7 +93,8 @@ fn flo_motion(ctx: &EffectCtx, mut b: Buf) -> Buf {
                     let window = crate::util::area_window(px, py, 1.0, at);
                     let (lx, ly) = map((px - off[0]) / scale, (py - off[1]) / scale);
                     let (lx, ly) = if tile { (fold(lx, lw), fold(ly, lh)) } else { (lx, ly) };
-                    let q = crate::util::area_sample(&src, false, (lx * scale + off[0], ly * scale + off[1]), window);
+                    // Nothing shows between two mirrored pictures: the footprint reads the edge pixels on.
+                    let q = crate::util::area_sample(&src, tile, (lx * scale + off[0], ly * scale + off[1]), window);
                     for c in 0..4 {
                         acc[c] += q[c];
                     }
@@ -877,6 +878,23 @@ mod tests {
             let v = if x % 8 == 0 || y % 8 == 0 { 1.0 } else { 0.2 };
             [v, v * 0.5, x as f32 / w as f32, 1.0]
         })
+    }
+
+    /// Tile Edges leaves no seams: a footprint that crosses the layer's edge reads its edge pixels.
+    #[test]
+    fn flo_motion_tile_edges_leave_no_seams() {
+        let img = crate::util::gen_image(64, 64, |x, _| [x as f32 / 64.0, 0.5, 0.2, 1.0]);
+        let set = [
+            ("knot1", Value::Vec2([32.0, 32.0])),
+            ("amount1", num(100.0)),
+            ("amount2", num(0.0)),
+            ("falloff", num(1.0)),
+            ("antialiasing", Value::Enum(0)),
+            ("tileEdges", Value::Bool(true)),
+        ];
+        let out = run_fx("ec.distort.ccflomotion", &set, img, 0.0, EffectEnv::default());
+        let worst = out.img.data.iter().map(|p| p[3]).fold(1.0f32, f32::min);
+        assert!(worst > 0.999, "{worst} at (45, 28): {:?}", out.img.get(45, 28));
     }
 
     #[test]

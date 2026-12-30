@@ -446,6 +446,16 @@ fn slant_shears_from_floor() {
     assert!((o.img.get(pad + 15, pad)[0] - im.get(5, 0)[0]).abs() < 0.08);
 }
 
+/// Set Color recolours the picture also when nothing slants (Slant 0, Height 100).
+#[test]
+fn slant_set_color_without_a_slant() {
+    let im = crate::util::gen_image(8, 8, |_, _| [1.0; 4]);
+    let red = Value::Color([1.0, 0.0, 0.0, 1.0]);
+    let o = run("ec.distort.ccslant", &[("setColor", Value::Bool(true)), ("color", red)], im, &[]);
+    let p = o.img.get(o.offset[0] as i64 + 4, o.offset[1] as i64 + 4);
+    assert!(p[0] > 0.99 && p[1] < 0.01 && p[3] > 0.99, "{p:?}");
+}
+
 #[test]
 fn reshape_moves_source_to_destination() {
     // A bright square at the source mask; reshape to a shifted destination mask.

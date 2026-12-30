@@ -590,7 +590,7 @@ fn fxs_flomotion(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (P.u[0].y != 0u) {
                 q = vec2<f32>(fxs_flo_fold(q.x, lw), fxs_flo_fold(q.y, lh));
             }
-            acc += area_sample(src, q * scale + off, area_window(across, down, 1.0));
+            acc += area_sample_edge(src, q * scale + off, area_window(across, down, 1.0), P.u[0].y != 0u);
         }
     }
     textureStore(out, p, acc / f32(ss * ss));

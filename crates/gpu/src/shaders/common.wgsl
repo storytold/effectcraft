@@ -786,6 +786,11 @@ fn area_window(h: vec2<f32>, v: vec2<f32>, grow: f32) -> vec2<f32> {
 
 // util::area_sample: the mean of `t` over a window of `size` pixels around `at` (transparent outside).
 fn area_sample(t: texture_2d<f32>, at: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
+    return area_sample_edge(t, at, size, false);
+}
+
+// The same, with the picture's edge pixels going on outside when `clamped`.
+fn area_sample_edge(t: texture_2d<f32>, at: vec2<f32>, size: vec2<f32>, clamped: bool) -> vec4<f32> {
     let half = 0.5 * clamp(size, vec2<f32>(1e-3), vec2<f32>(32.0));
     let lo = at - half;
     let hi = at + half;
@@ -793,11 +798,18 @@ fn area_sample(t: texture_2d<f32>, at: vec2<f32>, size: vec2<f32>) -> vec4<f32> 
     let last = vec2<i32>(ceil(hi));
     var acc = vec4<f32>(0.0);
     var sum = 0.0;
+    // Weights as shares of the footprint, so the sum stays within the values (no overflow on huge
+    // HDR values whose mean is finite).
+    let area = (hi.x - lo.x) * (hi.y - lo.y);
     for (var j = first.y; j < last.y; j++) {
-        let ky = min(hi.y, f32(j) + 1.0) - max(lo.y, f32(j));
+        let ky = (min(hi.y, f32(j) + 1.0) - max(lo.y, f32(j))) / area;
         for (var i = first.x; i < last.x; i++) {
             let k = ky * (min(hi.x, f32(i) + 1.0) - max(lo.x, f32(i)));
-            acc += tex_get(t, i, j) * k;
+            if (clamped) {
+                acc += tex_get_clamped(t, i, j) * k;
+            } else {
+                acc += tex_get(t, i, j) * k;
+            }
             sum += k;
         }
     }

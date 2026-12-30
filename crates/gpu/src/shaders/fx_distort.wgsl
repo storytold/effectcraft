@@ -15,6 +15,9 @@ fn dst_inside(p: vec2<i32>) -> bool {
 }
 
 // distort::bell_fall.
+// Where it reaches 0, in radii (distort::BELL_END): Twirl and Ripple reach that far.
+const DST_BELL_END: f32 = 1.0087735;
+
 fn dst_bell_fall(t: f32) -> f32 {
     return max((exp(-2.35 * t * t) - 0.0915) / 0.9085, 0.0);
 }
@@ -23,7 +26,7 @@ fn dst_twirl_at(q: vec2<f32>) -> vec2<f32> {
     let c = P.f[0].xy;
     let d = q - c;
     let l = length(d);
-    if (l >= P.f[0].z) {
+    if (l >= P.f[0].z * DST_BELL_END) {
         return q;
     }
     let a = -P.f[0].w * dst_bell_fall(l / P.f[0].z);
@@ -37,7 +40,7 @@ fn dst_twirl(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let q = dst_centre(p);
-    if (distance(q, P.f[0].xy) >= P.f[0].z + 1.0) {
+    if (distance(q, P.f[0].xy) >= P.f[0].z * DST_BELL_END + 1.0) {
         textureStore(out, p, textureLoad(src, p, 0));
         return;
     }
@@ -201,7 +204,7 @@ fn dst_ripple(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dy = q.y - c.y;
     let d = sqrt(dx * dx + dy * dy);
     var s = q;
-    if (d < r && d != 0.0) {
+    if (d < r * DST_BELL_END && d != 0.0) {
         let u = d / r;
         let o = cos(d / P.f[0].w * DST_TAU + P.f[1].y) * P.f[1].x;
         if (P.u[0].x != 0u) {

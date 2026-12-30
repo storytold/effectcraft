@@ -405,7 +405,8 @@ pub fn slant_shape(k: f64, height: f64, stretch: bool) -> (f64, f64, f64) {
 fn cc_slant(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let k = ctx.params.f("slant") / 100.0;
     let height = ctx.params.f("height") / 100.0;
-    if k == 0.0 && (height - 1.0).abs() < 1e-12 {
+    // Nothing moves, but Set Color still turns the picture into its colour.
+    if k == 0.0 && (height - 1.0).abs() < 1e-12 && !ctx.params.b("setColor") {
         return b;
     }
     let (height, hinv, shear) = slant_shape(k, height, ctx.params.b("stretching"));

@@ -479,8 +479,11 @@ pub fn area_sample(img: &Image, clamp: bool, at: (f64, f64), size: (f64, f64)) -
     let (hw, hh) = (size.0.clamp(1e-3, 32.0) * 0.5, size.1.clamp(1e-3, 32.0) * 0.5);
     let (x0, x1, y0, y1) = (at.0 - hw, at.0 + hw, at.1 - hh, at.1 + hh);
     let (mut acc, mut sum) = ([0.0f32; 4], 0.0f32);
+    // Weights as shares of the footprint, so the sum stays within the values (no overflow on huge
+    // HDR values whose mean is finite).
+    let area = (x1 - x0) * (y1 - y0);
     for j in y0.floor() as i64..y1.ceil() as i64 {
-        let ky = y1.min(j as f64 + 1.0) - y0.max(j as f64);
+        let ky = (y1.min(j as f64 + 1.0) - y0.max(j as f64)) / area;
         for i in x0.floor() as i64..x1.ceil() as i64 {
             let k = (ky * (x1.min(i as f64 + 1.0) - x0.max(i as f64))) as f32;
             let p = if clamp { img.get_clamped(i, j) } else { img.get(i, j) };
@@ -1096,6 +1099,14 @@ pub(crate) fn s<'a>(params: &'a Params, id: &str) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wide footprint over huge HDR values gives their mean, not infinity.
+    #[test]
+    fn area_sample_keeps_huge_values_finite() {
+        let img = Image::filled(8, 8, [1e38, 1e38, 1e38, 1.0]);
+        let p = area_sample(&img, true, (4.0, 4.0), (3.0, 3.0));
+        assert!(p.iter().all(|v| v.is_finite()) && (p[0] / 1e38 - 1.0).abs() < 1e-5, "{p:?}");
+    }
 
     #[test]
     fn sim_cache_is_seek_consistent() {
