@@ -167,12 +167,12 @@ impl ClipBudget {
         Self { left, warned: false }
     }
 
-    /// Spend the elements of `clips`; false (once out) when there is not enough left.
+    /// An empty path still needs a clip group. Charge at least one element for each path.
     fn take(&mut self, clips: &[BezPath]) -> bool {
         if self.warned {
             return false;
         }
-        let need = clips.iter().fold(0usize, |n, c| n.saturating_add(c.elements().len()));
+        let need = clips.iter().fold(0usize, |n, c| n.saturating_add(c.elements().len().max(1)));
         if need <= self.left {
             self.left -= need;
             return true;
@@ -788,6 +788,19 @@ mod tests {
             opacity: 1.0,
         })
     }
+
+    #[test]
+    fn an_empty_clip_spends_one_unit_per_shape() {
+        let mut root = Group::new("root");
+        root.clip.push((BezPath::new(), effectcraft_svg::FillRule::NonZero));
+        root.children = vec![shape("a"), shape("b")];
+        let doc = Doc { width: 10.0, height: 10.0, root, skipped: vec![] };
+        let mut next_id = 1;
+        let items = svg_contents_with_budget(&mut Ids(&mut next_id), &doc, &mut ClipBudget::new(1));
+        let clips: Vec<_> = items.iter().map(|g| g.sub("contents").unwrap().groups().filter(|child| child.name == "Clip Path 1").count()).collect();
+        assert_eq!(clips, [1, 0]);
+    }
+
     fn image() -> Node {
         Node::Image(Image { name: "i".into(), transform: Affine::IDENTITY, width: 1, height: 1, rgba: std::sync::Arc::new(vec![0; 4]), opacity: 1.0 })
     }
