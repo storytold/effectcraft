@@ -172,6 +172,8 @@ pub enum Dialog {
     GradientEditor,
     /// Delete a user template from Home? (`panels::templates`).
     DeleteTemplate,
+    /// Save Current View as Preset: the preset's name (`panels::view_presets`).
+    SavePreset,
     /// File ▸ Import ▸ File… / Multiple Files…: the import file browser (`panels::import_dialog`).
     ImportFile,
 }

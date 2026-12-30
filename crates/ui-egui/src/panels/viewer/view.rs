@@ -33,9 +33,12 @@ pub(super) fn aux_views(
     // The active pane draws no view selector: one left open would be open again when the pane
     // is a side pane again.
     close_selector(&ctx, active);
-    let label_of = |v: View3D| if comp.has_3d() { super::view3d_label(v) } else { crate::i18n::tr("Active Camera") };
+    let label_of = |app: &EffectcraftApp, v: View3D| {
+        if comp.has_3d() { crate::panels::view_presets::view_name(app, Some(cid), v) } else { crate::i18n::tr("Active Camera").to_string() }
+    };
     for (pos, r) in &panes {
-        app.auto.add(&format!("viewer.pane.{pos}"), *r, label_of(views.view_at(*pos)));
+        let label = label_of(app, views.view_at(*pos));
+        app.auto.add(&format!("viewer.pane.{pos}"), *r, &label);
     }
     if panes.len() < 2 {
         multiview::publish(&ctx, cid, active, vec![(active, main)], vec![]);
@@ -142,10 +145,10 @@ pub(super) fn aux_views(
             }
         }
         if comp.has_3d() {
-            draw_rigs(app, &pp, &map, &ectx, &selected, cam, through.map(|l| l.id), Some(v.id()), None);
+            draw_rigs(app, &pp, &map, &ectx, &selected, cam, through.map(|l| l.id), Some(v.id().as_ref()), None);
             multiview::draw_selection(app, &pp, &map, &ectx, pos, (!through_active || picked_camera.is_some()).then_some(cam));
         }
-        let label = if comp.has_3d() { super::pane_view_label(&views, comp, pos) } else { crate::i18n::tr("Active Camera").to_string() };
+        let label = if comp.has_3d() { super::pane_view_label(app, Some(cid), &views, comp, pos) } else { crate::i18n::tr("Active Camera").to_string() };
         p.text(r.left_bottom() + vec2(8.0, -8.0), Align2::LEFT_BOTTOM, &label, Tokens::ui(11.0), Color32::from_white_alpha(200));
         app.auto.add(&format!("viewer.view.{}", v.id()), r, &label);
         // In a comp with 3D layers the pane takes a press, which `multiview::pre_activate` then
@@ -367,7 +370,8 @@ fn pane_selector(
     let r = selector_rect(area);
     let pane = pos + 1;
     let pid = selector_id(pos);
-    let response = widgets::dropdown(ui, r, &super::pane_view_label(views, comp, pos), &t, pid);
+    let shown = super::pane_view_label(app, app.session.active_comp_id(), views, comp, pos);
+    let response = widgets::dropdown(ui, r, &shown, &t, pid);
     if response.clicked() {
         let open = widgets::popup_is_open(ui, pid);
         ui.data_mut(|d| d.insert_temp(pid.with("open"), !open));
@@ -451,7 +455,7 @@ pub(super) fn locked_pane(app: &mut EffectcraftApp, ui: &mut egui::Ui, full: Rec
     // A camera is named by its layer, as written (not translated).
     let view_label = match camera {
         Some(l) => l.name.clone(),
-        None if comp.has_3d() => super::view3d_label(lv.view).to_string(),
+        None if comp.has_3d() => crate::panels::view_presets::view_name(app, Some(lv.comp), lv.view),
         None => crate::i18n::tr("Active Camera").to_string(),
     };
     let label = crate::i18n::tr_args("Locked: {} — {}", &[&name, &view_label]);
