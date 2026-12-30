@@ -1421,3 +1421,102 @@ fn source_name_uses_the_frozen_display_context_during_playback() {
     assert_eq!(names, ["Evaluation 1"; 3]);
     assert_eq!(host.0.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
+
+#[test]
+fn group_summary_keys_aggregate_nested_props_and_respect_range() {
+    use effectcraft_engine::keyframe::Keyframe;
+    use effectcraft_engine::time::Tick;
+
+    let mut s = effectcraft_engine::Session::default();
+    s.execute("comp.new", json!({"name": "T", "width": 64, "height": 64, "duration": 5})).unwrap();
+    let lid = LayerId(s.execute("layer.newNull", json!({"name": "L"})).unwrap()["layer"].as_u64().unwrap());
+    let cid = s.active_comp_id().unwrap();
+    let comp = Arc::make_mut(&mut s.project).comp_mut(cid).unwrap();
+    let layer = comp.layer_mut(lid).unwrap();
+    let t1 = Tick::from_seconds_f64(1.0);
+    let t2 = Tick::from_seconds_f64(2.0);
+    let t3 = Tick::from_seconds_f64(3.0);
+
+    let mut root_group = PropGroup::new(100, "effects", "Effects");
+    let mut nested = PropGroup::new(101, "sub", "Sub");
+    let mut p1 = Property::new(201, "a", "A", Value::Scalar(0.0));
+    let mut k1 = Keyframe::new(t1, Value::Scalar(1.0));
+    k1.muted = true;
+    p1.keys.push(k1);
+    let mut p2 = Property::new(202, "b", "B", Value::Scalar(0.0));
+    let mut k2a = Keyframe::new(t1, Value::Scalar(2.0));
+    k2a.muted = true;
+    p2.keys.push(k2a);
+    p2.keys.push(Keyframe::new(t2, Value::Scalar(3.0)));
+    p2.keys.push(Keyframe::new(t3, Value::Scalar(4.0)));
+    let mut p3 = Property::new(203, "c", "C", Value::Scalar(0.0));
+    let mut k3 = Keyframe::new(t2, Value::Scalar(5.0));
+    k3.muted = true;
+    p3.keys.push(k3);
+
+    nested.children.push(p2.into());
+    root_group.children.push(p1.into());
+    root_group.children.push(nested.into());
+    root_group.children.push(p3.into());
+    layer.props.children.push(root_group.into());
+
+    let layer = comp.layer(lid).unwrap();
+    let group = layer.props.find_group(100).unwrap();
+
+    let all = collect_group_summary_keys_in_range(layer, group, None);
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0].time, t1);
+    assert_eq!(all[0].props, vec![201, 202]);
+    assert!(all[0].all_muted, "every key at t1 is muted");
+    assert_eq!(all[1].time, t2);
+    assert_eq!(all[1].props, vec![202, 203]);
+    assert!(!all[1].all_muted, "mixed muted/unmuted keys at t2 are not all muted");
+    assert_eq!(all[2].time, t3);
+    assert_eq!(all[2].props, vec![202]);
+    assert!(!all[2].all_muted);
+
+    let tm = TMap { x0: 100.0, start: 0.0, pps: 100.0 };
+    let ranged = collect_group_summary_keys_in_range(layer, group, Some((&tm, tm.x(0.5), tm.x(2.5))));
+    assert_eq!(ranged.iter().map(|sk| sk.time).collect::<Vec<_>>(), vec![t1, t2]);
+}
+
+#[test]
+fn collapsed_group_row_participates_in_marquee_and_snapping() {
+    use effectcraft_engine::keyframe::Keyframe;
+    use effectcraft_engine::time::Tick;
+
+    let mut s = effectcraft_engine::Session::default();
+    s.execute("comp.new", json!({"name": "T", "width": 64, "height": 64, "duration": 5})).unwrap();
+    let lid = LayerId(s.execute("layer.newNull", json!({"name": "L"})).unwrap()["layer"].as_u64().unwrap());
+    let cid = s.active_comp_id().unwrap();
+    let comp = Arc::make_mut(&mut s.project).comp_mut(cid).unwrap();
+    let layer = comp.layer_mut(lid).unwrap();
+    let t1 = Tick::from_seconds_f64(1.0);
+    let mut group = PropGroup::new(100, "effect", "Blur");
+    let mut p1 = Property::new(201, "a", "A", Value::Scalar(0.0));
+    p1.keys.push(Keyframe::new(t1, Value::Scalar(1.0)));
+    let mut p2 = Property::new(202, "b", "B", Value::Scalar(0.0));
+    p2.keys.push(Keyframe::new(t1, Value::Scalar(2.0)));
+    group.children.push(p1.into());
+    group.children.push(p2.into());
+    layer.props.children.push(group.into());
+
+    let tm = TMap { x0: 100.0, start: 0.0, pps: 100.0 };
+    let rh = 20.0;
+    let collapsed =
+        vec![Row { layer: lid, depth: 1, kind: RowKind::Group { uid: 100, name: "Blur".into(), open: false, has_children: true, fx: Some(true), eye: None } }];
+    let expanded =
+        vec![Row { layer: lid, depth: 1, kind: RowKind::Group { uid: 100, name: "Blur".into(), open: true, has_children: true, fx: Some(true), eye: None } }];
+    let box_rect = Rect::from_center_size(pos2(tm.x(1.0), rh / 2.0), vec2(10.0, 10.0));
+
+    let hit_collapsed = keys_in_box(comp, &collapsed, &tm, 0.0, rh, box_rect);
+    assert_eq!(hit_collapsed.len(), 2);
+    assert!(hit_collapsed.contains(&effectcraft_engine::KeyRef { layer: lid, prop: 201, time: t1 }));
+    assert!(hit_collapsed.contains(&effectcraft_engine::KeyRef { layer: lid, prop: 202, time: t1 }));
+
+    let hit_expanded = keys_in_box(comp, &expanded, &tm, 0.0, rh, box_rect);
+    assert!(hit_expanded.is_empty(), "open group row must not duplicate keys shown on child rows");
+
+    let snaps_collapsed = snap_targets(comp, &collapsed, &[], false);
+    assert!(snaps_collapsed.iter().any(|&t| (t - 1.0).abs() < 1e-6));
+}
