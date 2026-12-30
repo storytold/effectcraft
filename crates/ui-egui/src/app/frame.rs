@@ -231,7 +231,13 @@ impl EffectcraftApp {
                         self.toast = Some((message, self.now));
                     }
                 }
-                effectcraft_engine::Event::OpenUrl(url) => ctx.open_url(egui::OpenUrl::new_tab(url)),
+                effectcraft_engine::Event::OpenUrl(url) => {
+                    if let Err(err) = crate::open_local::open(ctx, url) {
+                        log::warn!("{err}");
+                        self.ui.status = err.clone();
+                        self.push_error_toast(crate::ErrorToast::new([err.as_str()], Some(&err)));
+                    }
+                }
                 // Frames are keyed by content: an edit keeps those of comps it doesn't touch.
                 effectcraft_engine::Event::ProjectChanged { .. } => {}
                 effectcraft_engine::Event::Frontend { command, params } => {
@@ -1413,5 +1419,25 @@ mod tests {
         let saved = std::fs::read_to_string(&recovery).expect("the local work has a recovery copy");
         assert!(saved.contains("local edit"), "the recovery copy holds the unsaved local work");
         assert!(!saved.contains("external edit"), "the recovery copy is the local session, not the disk file");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn open_url_does_not_send_file_urls_to_the_web_browser() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        let ctx = egui::Context::default();
+        app.session.events.push(effectcraft_engine::Event::OpenUrl("file://invalid.example/share/clip.mov".into()));
+        app.session.events.push(effectcraft_engine::Event::OpenUrl("https://getartcraft.com/".into()));
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.handle_events(ui.ctx()));
+        output.textures_delta.clear();
+        let open_urls: Vec<&str> = output
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|cmd| if let egui::OutputCommand::OpenUrl(open) = cmd { Some(open.url.as_str()) } else { None })
+            .collect();
+        assert!(!open_urls.iter().any(|u| u.starts_with("file://")), "file:// URLs must not be sent to the web browser: {open_urls:?}");
+        assert!(open_urls.contains(&"https://getartcraft.com/"), "web URLs must still open in the browser: {open_urls:?}");
+        assert!(app.ui.status.contains("Could not open"), "expected status error for invalid file URL, got: {}", app.ui.status);
     }
 }

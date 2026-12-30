@@ -3616,6 +3616,7 @@ dependencies = [
  "craft-host",
  "craft-keymap",
  "craft-mime",
+ "craft-platform",
  "craft-preview-policy",
  "craft-theme",
  "craft-time",

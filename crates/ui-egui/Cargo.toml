@@ -43,6 +43,8 @@ half = { workspace = true }
 bytemuck = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Open local `file://` paths with the OS default file manager / application (`open_local`).
+craft-platform = { workspace = true, default-features = false }
 # Floating panels open in OS windows of their own on desktop; the web keeps them in the page.
 craft-ui = { workspace = true }
 craft-update = { workspace = true }
