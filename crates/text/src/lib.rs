@@ -127,6 +127,8 @@ pub struct CharGlyph {
     pub outline_xf: Affine,
     /// The character's variable font axis values (its style's Variable Font Axes).
     pub variations: Vec<(String, f32)>,
+    /// Synthetic glyph inserted by layout (such as a kashida tatweel).
+    pub inserted: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -385,6 +387,7 @@ pub fn layout_doc(doc: &TextDoc) -> TextLayout {
                 gid: g.id,
                 outline_xf,
                 variations: variable::coords(g.variations).to_vec(),
+                inserted: g.inserted,
             });
         }
     }

@@ -518,6 +518,22 @@ fn justify_all_balances_the_lines_with_the_every_line_composer() {
 
 #[test]
 fn arabic_kashida_justification_elongates_words_and_preserves_carets() {
+    // Allah forms (including conjunction prefixes و / ف) are protected without matching words like خلله.
+    for w in ["الله", "لله", "بالله", "والله", "فالله", "وبالله", "ولله", "فبالله"] {
+        assert!(crate::kashida::is_allah_word(w), "{w} must be protected");
+    }
+    assert!(!crate::kashida::is_allah_word("خلله"));
+    assert!(!crate::kashida::is_allah_word("ظلله"));
+
+    // Skip font-dependent layout checks on machines without an installed Arabic face covering U+0640.
+    fonts::scan_system();
+    let inter = fonts::resolve("Inter", "Regular").face;
+    let fallback = fonts::fallback_for('\u{0640}', inter);
+    if !fonts::face(fallback).has_char('\u{0640}') || tatweel_metrics(fallback, 40.0, 1.0).is_none() {
+        eprintln!("no installed font covers U+0640; skipping kashida layout assertions");
+        return;
+    }
+
     let s = st(40.0);
     let text = "السلام عليكم ورحمة الله وبركاته في عالم التصميم العربي الحديث";
     let make = |kashida: Kashida| {
@@ -531,6 +547,7 @@ fn arabic_kashida_justification_elongates_words_and_preserves_carets() {
     // Kashida inserts tatweel glyphs on justified lines while matching the target box width.
     assert!(short.glyphs.len() > none.glyphs.len(), "Kashida::Short should insert tatweel glyphs: {} vs {}", short.glyphs.len(), none.glyphs.len());
     assert!(long.glyphs.len() >= short.glyphs.len(), "Kashida::Long should insert at least as many tatweels as Short");
+    assert!(long.glyphs.iter().any(|g| g.inserted), "inserted kashida glyphs must carry the inserted flag");
     assert!((long.lines[0].width - 520.0).abs() < 1.0, "justified line with kashida fills box width: {}", long.lines[0].width);
     // Single-word justified line ("السلام") elongates with Kashida::Long whereas Kashida::None cannot.
     let single = "السلام";
@@ -545,11 +562,12 @@ fn arabic_kashida_justification_elongates_words_and_preserves_carets() {
     let s_none = layout_rich_uncached(single, &[(0..single.len(), s.clone())], std::slice::from_ref(&single_p(Kashida::None)));
     let s_long = layout_rich_uncached(single, &[(0..single.len(), s.clone())], std::slice::from_ref(&single_p(Kashida::Long)));
     assert!(s_long.lines[0].width > s_none.lines[0].width + 20.0, "single Arabic word elongates with Kashida::Long");
-    // "الله" must not receive kashida elongation.
-    let allah = "الله";
-    let a_none = layout_rich_uncached(allah, &[(0..allah.len(), s.clone())], std::slice::from_ref(&single_p(Kashida::None)));
-    let a_long = layout_rich_uncached(allah, &[(0..allah.len(), s)], std::slice::from_ref(&single_p(Kashida::Long)));
-    assert_eq!(a_long.glyphs.len(), a_none.glyphs.len(), "الله must not be stretched with kashida");
+    // "الله" and "وبالله" must not receive kashida elongation.
+    for protected in ["الله", "وبالله"] {
+        let a_none = layout_rich_uncached(protected, &[(0..protected.len(), s.clone())], std::slice::from_ref(&single_p(Kashida::None)));
+        let a_long = layout_rich_uncached(protected, &[(0..protected.len(), s.clone())], std::slice::from_ref(&single_p(Kashida::Long)));
+        assert_eq!(a_long.glyphs.len(), a_none.glyphs.len(), "{protected} must not be stretched with kashida");
+    }
     // Carets and selection rectangles remain valid across elongated lines.
     for (b, _) in text.char_indices() {
         let (cx, _, _) = long.caret(b);

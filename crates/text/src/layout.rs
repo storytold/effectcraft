@@ -257,6 +257,9 @@ pub struct Glyph {
     /// The space the layout puts before the glyph (kerning): the glyph before it has its
     /// advance taken to this glyph's origin, so the advance includes this space.
     pub space_before: f32,
+    /// Synthetic glyph inserted by layout (such as a kashida tatweel) rather than shaped directly
+    /// from the source text; renderers skip character substitution and extra animator tracking on it.
+    pub inserted: bool,
 }
 
 /// One laid-out line.
@@ -1213,9 +1216,9 @@ impl<'a> Para<'a> {
     ) {
         let st = &self.runs[template.run].1;
         let x0 = *pen;
-        let count = (ins.width / (ins.tatweel_adv * 0.85)).ceil().max(1.0) as usize;
+        let count = (ins.width / ins.tatweel_adv).ceil().max(1.0) as usize;
         let step = ins.width / count as f32;
-        let h_scale = if count == 1 && ins.width < ins.tatweel_adv { st.h_scale * (ins.width / ins.tatweel_adv) } else { st.h_scale };
+        let h_scale = st.h_scale * (step / ins.tatweel_adv);
         for _ in 0..count {
             glyphs.push(Glyph {
                 face: template.face,
@@ -1231,6 +1234,7 @@ impl<'a> Para<'a> {
                 run: template.run,
                 variations: self.variation_ids[template.run],
                 space_before: 0.0,
+                inserted: true,
             });
             *pen += step;
         }
@@ -1290,6 +1294,7 @@ impl<'a> Para<'a> {
                         run: g.run,
                         variations: self.variation_ids[g.run],
                         space_before: g.pre,
+                        inserted: false,
                     });
                     let tracking = if visual_tail == Some(g.cluster) { 0.0 } else { g.tracking.unwrap_or_default() };
                     pen += g.adv + tracking;

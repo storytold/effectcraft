@@ -101,9 +101,10 @@ fn is_arabic_word_char(c: char) -> bool {
     is_arabic_dual_joining(c) || is_arabic_right_joining(c) || is_transparent_mark(c) || c == '\u{0640}' || c == '\u{0621}'
 }
 
-fn is_allah_word(word: &str) -> bool {
+pub(crate) fn is_allah_word(word: &str) -> bool {
     let base: String = word.chars().filter(|&c| !is_transparent_mark(c) && c != '\u{0640}').collect();
-    matches!(base.as_str(), "الله" | "لله" | "بالله" | "والله" | "تالله" | "فالله")
+    let trimmed = base.strip_prefix('و').or_else(|| base.strip_prefix('ف')).unwrap_or(&base);
+    matches!(trimmed, "الله" | "لله" | "بالله" | "تالله" | "كالله")
 }
 
 /// Word span `(start, end)` around byte index `at` in `text`.
