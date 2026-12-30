@@ -1349,6 +1349,16 @@ fn overlapping_glyph_strokes_and_translucent_fills_join_without_internal_seams()
     let mult_b = PlacedGlyph { stroke_width: 0.0, ..stroked(12.0, 24.0, [0.0; 4], half_white, true) };
     let mult = draw(vec![mult_a, mult_b], 1, BlendMode::Multiply).get(14, 14);
     assert!(mult[3] > 0.7, "Multiply still composites characters separately: {mult:?}");
+    // Over-100% opacities (clamped to 1.0 in raster_pass) still share a run without a seam.
+    let mut hi_a = PlacedGlyph { stroke_width: 0.0, ..stroked(4.0, 10.5, [0.0; 4], white, true) };
+    let mut hi_b = PlacedGlyph { stroke_width: 0.0, ..stroked(10.5, 17.0, [0.0; 4], white, true) };
+    hi_a.xf.opacity = 150.0;
+    hi_b.xf.opacity = 200.0;
+    let hi_seam = draw(vec![hi_a, hi_b], 1, BlendMode::Normal).get(10, 14);
+    assert!(hi_seam[3] > 0.999, "clamped full-opacity glyphs share a run: {hi_seam:?}");
+    // Thin contours below boolean sliver precision are preserved when stroking an overlapping run.
+    let thin = draw(vec![stroked(10.0, 10.005, white, [0.0; 4], false), stroked(10.0, 10.005, white, [0.0; 4], false)], 0, BlendMode::Normal);
+    assert!(thin.get(10, 14)[3] > 0.95, "thin stroked contour must not be dropped by boolean cleanup");
 }
 
 /// #1676: Faux Bold, and the synthetic bold of a style the family has no face for, are drawn.

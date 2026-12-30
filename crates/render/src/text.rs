@@ -1301,9 +1301,14 @@ fn batchable_pass(g: &PlacedGlyph, stroke: bool) -> bool {
     g.xf.blur == [0.0; 2] && if stroke { g.scale_is_even() } else { g.bold_is_even() }
 }
 
+/// Rendered opacity factor matching [`raster_pass`].
+fn clamped_opacity(g: &PlacedGlyph) -> f32 {
+    (g.xf.opacity / 100.0).clamp(0.0, 1.0) as f32
+}
+
 /// Whether two consecutive batchable passes paint with the same style in layer space.
 fn same_run_style(q: &PlacedGlyph, g: &PlacedGlyph, stroke: bool) -> bool {
-    if !batchable_pass(q, stroke) || (q.xf.opacity - g.xf.opacity).abs() >= 1e-6 || (q.bold_in_layer() - g.bold_in_layer()).abs() >= 1e-6 {
+    if !batchable_pass(q, stroke) || (clamped_opacity(q) - clamped_opacity(g)).abs() >= 1e-6 || (q.bold_in_layer() - g.bold_in_layer()).abs() >= 1e-6 {
         return false;
     }
     if stroke { q.stroke == g.stroke && q.join == g.join && (q.stroke_width_in_layer() - g.stroke_width_in_layer()).abs() < 1e-6 } else { q.fill == g.fill }
@@ -1343,6 +1348,30 @@ fn find_root(parent: &mut [usize], mut x: usize) -> usize {
         x = parent[x];
     }
     x
+}
+
+/// Whether any subpath of `p` is thin enough that boolean sliver cleanup (`DEFAULT_PRECISION`)
+/// could discard it if merged.
+fn has_thin_subpath(p: &BezPath) -> bool {
+    let min_width = effectcraft_path::boolean::DEFAULT_PRECISION * 2.0;
+    let is_thin = |sub: &BezPath| -> bool {
+        if sub.elements().is_empty() {
+            return false;
+        }
+        let per = kurbo::Shape::perimeter(sub, 1e-6);
+        per <= 0.0 || 2.0 * kurbo::Shape::area(sub).abs() / per < min_width
+    };
+    let mut sub = BezPath::new();
+    for el in p.elements() {
+        if matches!(el, effectcraft_path::PathEl::MoveTo(_)) && !sub.elements().is_empty() {
+            if is_thin(&sub) {
+                return true;
+            }
+            sub = BezPath::new();
+        }
+        sub.push(*el);
+    }
+    is_thin(&sub)
 }
 
 /// Union connected components of overlapping/touching glyph outlines so stroking a connected run
@@ -1388,6 +1417,10 @@ fn merge_overlapping_outlines(paths: Vec<BezPath>) -> Vec<BezPath> {
             continue;
         }
         let comp: Vec<BezPath> = group.iter().map(|&i| paths[i].clone()).collect();
+        if comp.iter().any(has_thin_subpath) {
+            out.extend(comp);
+            continue;
+        }
         let merged = effectcraft_path::ops::merge(&comp, effectcraft_path::ops::MergeMode::Add);
         if merged.elements().is_empty() {
             out.extend(comp);
