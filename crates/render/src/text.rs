@@ -982,6 +982,7 @@ fn geom_and_placement(ctx: &EvalCtx, layer: &Layer, outlines: Outlines) -> Optio
     // visible pivot sits on Last Margin, as on an open path.
     let forced_loop = path_fit.is_some_and(|fit| fit.spans_loop());
     let gaps = loop_gaps(&lay, forced_loop);
+    let doc_chars: Vec<char> = doc.text.chars().collect();
     let mut shift = vec![0.0f64; n];
     for span in line_spans(&lay.glyphs) {
         let (li_start, li_end) = (span.start, span.end);
@@ -993,10 +994,20 @@ fn geom_and_placement(ctx: &EvalCtx, layer: &Layer, outlines: Outlines) -> Optio
             let x = &xfs[gi];
             // An animator's Tracking Amount is in pixels, whatever the font size (After Effects
             // 2026: Amount 30 adds 30 px between selected characters at 80 px and at 40 px), unlike
-            // the Character panel's tracking in 1/1000 em.
-            pen += x.track_before;
+            // the Character panel's tracking in 1/1000 em. Never split same-cluster glyphs or
+            // cursively joined letters (such as Arabic).
+            let joined_prev =
+                gi > li_start && effectcraft_text::cursive::are_chars_joined(&doc_chars, lay.glyphs[gi - 1].char_index, lay.glyphs[gi].char_index);
+            let joined_next =
+                gi + 1 < li_end && effectcraft_text::cursive::are_chars_joined(&doc_chars, lay.glyphs[gi].char_index, lay.glyphs[gi + 1].char_index);
+            if !joined_prev {
+                pen += x.track_before;
+            }
             shift[gi] = pen;
-            pen += x.track_after + vadv[gi] + gaps.closing[gi];
+            if !joined_next {
+                pen += x.track_after;
+            }
+            pen += vadv[gi] + gaps.closing[gi];
             if x.line_anchor_k > la_k {
                 la = x.line_anchor;
                 la_k = x.line_anchor_k;
