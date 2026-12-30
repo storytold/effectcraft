@@ -37,7 +37,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::render_queue::PlannedOutput;
-use effectcraft_project::render_queue::{RenderQueueItem, log_path, numbered_template, sequence_frame, sequence_parts, sequence_path};
+use effectcraft_project::output_version::VERSION_TOKEN;
+use effectcraft_project::render_queue::{RenderQueueItem, RenderStatus, log_path, numbered_template, sequence_frame, sequence_parts, sequence_path};
 use effectcraft_project::{Footage, ItemKind};
 use serde_json::{Value, json};
 
@@ -617,7 +618,7 @@ struct Clash<'a> {
 /// The outputs of a job in the order they render, to find the one that writes what an earlier
 /// one does.
 #[derive(Default)]
-struct Writes {
+pub(crate) struct Writes {
     all: Vec<Write>,
     has_sequences: bool,
     path_bytes: usize,
@@ -1052,6 +1053,25 @@ impl Session {
         Ok(paths)
     }
 
+    /// Add the destinations of `outputs` to `chosen`, for [`Session::is_chosen`].
+    pub(crate) fn choose<'a>(&self, chosen: &mut Writes, outputs: impl IntoIterator<Item = &'a PlannedOutput>) {
+        for PlannedOutput { item: m, path, .. } in outputs {
+            // Past the limits on path names nothing more is added: the render is then refused
+            // by [`Session::duplicate_outputs`], which has the same limits.
+            let Ok(paths) = self.write_paths(m, path) else { continue };
+            for path in paths {
+                if chosen.push(self.write_of(m, &path)).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Whether `path`, as an output of `m`, would write what an output in `chosen` writes.
+    pub(crate) fn is_chosen(&self, chosen: &Writes, m: &RenderQueueItem, path: &str) -> bool {
+        self.write_paths(m, path).is_ok_and(|paths| paths.iter().any(|path| chosen.clash(&self.write_of(m, path)).is_some()))
+    }
+
     /// What `path`, an output of `m`, writes.
     fn write_of(&self, m: &RenderQueueItem, path: &str) -> Write {
         let target = if m.output.format.is_sequence() {
@@ -1148,11 +1168,15 @@ impl Session {
     }
 
     /// What the items of the queue write (by name: a new item is not compared with what is on
-    /// disk).
+    /// disk). A rendered output on the automatic Version Number holds no name: its next render
+    /// takes a new number.
     fn queue_writes(&self) -> Result<Writes, String> {
         let mut writes = Writes::default();
         for outputs in self.project.render_queue.iter().filter_map(|it| self.outputs_of(it, None).ok()) {
             for PlannedOutput { item: m, path, .. } in &outputs {
+                if m.status == RenderStatus::Done && !m.render && m.output.output.contains(VERSION_TOKEN) {
+                    continue;
+                }
                 for path in self.write_paths(m, path)? {
                     writes.push(self.write_of(m, &path))?;
                 }

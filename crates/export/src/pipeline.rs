@@ -485,7 +485,7 @@ impl<'a> Cx<'a> {
             free: Default::default(),
             frame_times,
             overflowed: Mutex::new(vec![]),
-            written: Mutex::default(),
+            written: Mutex::new(out::Written::new(job.options.new_file)),
             pending: out::Pending::new(job.options.strict_sink_budget),
             phases: Phases::default(),
         };
@@ -1364,6 +1364,10 @@ impl<'a> Cx<'a> {
                 Err(_) if result.is_err() => Ok(None),
                 Err(e) => Err(crate::io(format!("cannot write render log {path}: {e}"))),
             };
+        }
+        // The log beside a file another render wrote first is that render's.
+        if self.sink.is_none() && self.written().refused_new_file() {
+            return Ok(None);
         }
         // A diagnostic log is independent of the render, even on failure.
         #[cfg(unix)]

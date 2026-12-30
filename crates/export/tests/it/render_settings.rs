@@ -857,6 +857,97 @@ fn cancelled_export_removes_only_files_it_opened() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A job whose file must be new (`JobOptions::new_file`, Version Number) fails instead of
+/// replacing a file that is there when it opens it, also in a storage overflow folder: the file
+/// another render wrote in the meantime keeps its bytes, and the failed job does not remove it.
+/// That render's log stays too.
+#[test]
+fn a_file_that_must_be_new_is_not_replaced() {
+    let guard = tempfile::tempdir().unwrap();
+    let dir = guard.path().to_path_buf();
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    struct Overflow;
+    impl StorageQuota for Overflow {
+        fn has_room(&self, path: &str, _: u64) -> bool {
+            path.contains("overflow")
+        }
+    }
+    // (a strict job, as an automation render without missing footage, has its own way to open
+    // and to replace files)
+    for (overflow, strict) in [(false, false), (true, false), (false, true), (true, true)] {
+        let output_dir = if overflow { dir.join("overflow") } else { dir.clone() };
+        std::fs::create_dir_all(&output_dir).unwrap();
+        std::fs::write(output_dir.join("clip_r1.mp4"), b"another render").unwrap();
+        let settings = RenderSettings { storage_overflow: overflow, ..custom(0.0, 0.2) };
+        let om = OutputModule::for_format(OutputFormat::H264);
+        let path = dir.join("clip_r1.mp4");
+        let log = effectcraft_project::render_queue::log_path(path.to_str().unwrap());
+        std::fs::write(&log, b"another render's log").unwrap();
+        let job = |new_file: bool| Job {
+            project: &p,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp: cid,
+            settings: &settings,
+            output: &om,
+            path: path.to_str().unwrap(),
+            sink: None,
+            nested_switches: true,
+            options: JobOptions {
+                storage: Some(&Overflow),
+                overflow: vec![output_dir.to_string_lossy().into_owned()],
+                new_file,
+                strict_footage: strict,
+                ..Default::default()
+            },
+        };
+        let result = export(&job(true), &mut |_| true);
+        assert!(result.is_err(), "overflow {overflow}, strict {strict}: {result:?}");
+        assert_eq!(std::fs::read(&log).unwrap(), b"another render's log", "overflow {overflow}, strict {strict}");
+        assert_eq!(std::fs::read(output_dir.join("clip_r1.mp4")).unwrap(), b"another render", "overflow {overflow}, strict {strict}");
+        // an ordinary job still replaces it
+        export(&job(false), &mut |_| true).unwrap();
+        assert_ne!(std::fs::read(output_dir.join("clip_r1.mp4")).unwrap(), b"another render", "overflow {overflow}, strict {strict}");
+    }
+}
+
+/// The other render's file can also appear after a `new_file` job has opened its own, while it
+/// encodes: the job then fails when it publishes, and that file and its log stay.
+#[test]
+fn a_file_that_appears_during_a_new_file_job_is_not_replaced() {
+    let guard = tempfile::tempdir().unwrap();
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    let settings = custom(0.0, 0.2);
+    // (WebM opens its file before the first frame)
+    let om = OutputModule::for_format(OutputFormat::WebM);
+    let path = guard.path().join("clip_r1.webm");
+    let log = effectcraft_project::render_queue::log_path(path.to_str().unwrap());
+    let job = Job {
+        project: &p,
+        footage: &NoFootage,
+        expr: None,
+        accel: None,
+        comp: cid,
+        settings: &settings,
+        output: &om,
+        path: path.to_str().unwrap(),
+        sink: None,
+        nested_switches: true,
+        options: JobOptions { new_file: true, ..Default::default() },
+    };
+    let result = export(&job, &mut |progress| {
+        if progress.done > 0 && !path.exists() {
+            std::fs::write(&path, b"a later render").unwrap();
+            std::fs::write(&log, b"a later render's log").unwrap();
+        }
+        true
+    });
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"a later render");
+    assert_eq!(std::fs::read(&log).unwrap(), b"a later render's log");
+}
+
 /// #4142: an export that fails or panics part way leaves none of the files it opened, as a
 /// cancelled one already did, and keeps the files it did not open.
 #[test]

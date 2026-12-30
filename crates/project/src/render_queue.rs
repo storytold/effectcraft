@@ -6,7 +6,9 @@
 //! `[compName]`, `[projectName]`, `[fileExtension]`, `[width]`, `[height]`, `[frameRate]`,
 //! `[startFrame]`, `[endFrame]`, `[outputModuleName]` and, for image sequences, a run of `#`
 //! (`[#####]`) that becomes the zero-padded frame number. A relative result is resolved against the
-//! project's folder (or the working directory for unsaved projects).
+//! project's folder (or the working directory for unsaved projects). `[versionNumber]` is the
+//! automatic version number of [`crate::output_version`]; the engine fills it in when it resolves
+//! the path.
 
 use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
 use serde::{Deserialize, Serialize};
@@ -1519,6 +1521,10 @@ impl OutputModule {
         if !self.supports_alpha() && self.channels == Channels::Rgba {
             self.channels = Channels::Rgb;
         }
+        // An image sequence numbers its own files: the automatic version number goes.
+        if format.is_sequence() && self.output.contains(crate::output_version::VERSION_TOKEN) {
+            self.output = crate::output_version::set_version(&self.output, crate::output_version::Version::Off);
+        }
         if self.output.contains("[fileExtension]") {
             if format.is_sequence() && !self.output.contains('#') {
                 self.output = self.output.replace(".[fileExtension]", "_[#####].[fileExtension]");
@@ -2054,7 +2060,8 @@ pub fn sequence_frame(path: &str, candidate: &str) -> Option<i64> {
 
 /// `template` with `_n` added to the name: before the frame-number run of a sequence, else before
 /// the extension (`[compName].[fileExtension]` → `[compName]_1.[fileExtension]`,
-/// `[compName]_[#####].[fileExtension]` → `[compName]_1_[#####].[fileExtension]`).
+/// `[compName]_[#####].[fileExtension]` → `[compName]_1_[#####].[fileExtension]`), or before the
+/// automatic version ending (`[compName]_r[versionNumber]` → `[compName]_1_r[versionNumber]`).
 pub fn numbered_template(template: &str, n: u32) -> String {
     let at = match template.find('#') {
         Some(hash) => {
@@ -2064,7 +2071,10 @@ pub fn numbered_template(template: &str, n: u32) -> String {
         }
         None => {
             let name = template.rfind(['/', '\\']).map_or(0, |i| i + 1);
-            template[name..].rfind('.').map_or(template.len(), |i| name + i)
+            let stem = template[name..].rfind('.').map_or(template.len(), |i| name + i);
+            // Before a version ending that holds the token (`_r[versionNumber]`): the name must
+            // still end in it.
+            crate::output_version::automatic_ending_at(&template[name..stem]).map_or(stem, |at| name + at)
         }
     };
     format!("{}_{n}{}", &template[..at], &template[at..])

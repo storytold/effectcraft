@@ -118,6 +118,8 @@ receive `resultType: complete` and list/read cache hints; document reads are nev
 Two outputs of one job that write the same file (two items with one Output To, a duplicated item,
 output modules or segments that meet) refuse the whole `renderQueue.render` before anything is
 written: the reply is `isError: true`, naming both items, and the queue is left as it was.
+Items on the automatic Version Number (`versionNumber: true`), duplicated ones included, take
+different numbers instead; `renderQueue.preflight` lists the numbered paths the render writes.
 Sequences clash only on the frames both write. Skip Existing Files leaves earlier frames alone
 only when the exporter can check the final destination; browser/memory sinks and storage-overflow
 renders still report collisions. Preflight checks every configured overflow destination, since free

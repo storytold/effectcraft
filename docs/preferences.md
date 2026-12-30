@@ -221,6 +221,14 @@ Commands (CLI, MCP, control channel):
   PNG and TIFF default to 8 bits. Set `stillBitDepth` to `16` in `renderQueue.add`,
   `renderQueue.setOutputModule` or `render.addOutputModule` for 16-bit integer samples.
   Use a 16 or 32 bpc render to retain fine gradients.
+- `export.versionNumber` (off by default): a composition added to the Render Queue without a
+  name of its own gets a name that ends in `_r[versionNumber]`, so each render writes the next free version (`Comp 1_r1.mp4`,
+  `Comp 1_r2.mp4`) and never lands on a file that is there. Not for image sequences, not for a name
+  a command gives, and not for Pre-render, Create Proxy and Save Frame As, which keep their own
+  names. `renderQueue.setOutput {versionNumber: true|false|n}` switches it
+  for one item, or for several with `items` (image sequences among them are passed over). An item
+  on the automatic number fails with the reason while `export.appendBitsToName` or segmenting
+  would change its name
 - `audio.previewSampleRate`: the rate previews are mixed at (and the device is opened at, when
   it supports it)
 - `disk.diskCacheEnabled`, `disk.diskCacheMaxGb`, `disk.diskCacheFolder`: the persistent disk

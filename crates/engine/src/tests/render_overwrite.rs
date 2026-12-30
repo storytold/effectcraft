@@ -590,7 +590,7 @@ fn span(pattern: &str, start: f64, end: f64) -> Value {
     json!({"format": "png", "output": pattern, "timeSpan": "custom", "start": start, "end": end})
 }
 
-fn with_overflow(f: &mut Fixture) {
+pub(crate) fn with_overflow(f: &mut Fixture) {
     struct Room;
     impl effectcraft_project::render_queue::StorageQuota for Room {
         fn has_room(&self, _: &str, _: u64) -> bool {
