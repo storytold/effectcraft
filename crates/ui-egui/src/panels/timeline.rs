@@ -7473,13 +7473,14 @@ fn color_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>,
 
 /// A checkbox.
 fn bool_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>, actions: &mut Vec<(String, serde_json::Value)>, value: &Value) {
-    let Value::Bool(b) = value else { return };
+    let Value::Bool(shown) = *value else { return };
+    let edited = ve.edited(value) == Value::Bool(true);
     let (prop, at, uid) = (ve.prop, ve.at, ve.uid);
     let t = app.tokens;
     let x = at.x;
     let r = Rect::from_min_size(pos2(x, at.y - 8.0), vec2(16.0, 16.0));
-    if widgets::checkbox(ui, r, *b, &t, egui::Id::unique(("cb", uid))).changed() {
-        ve.set_step(actions, json!(ve.edited(value) != Value::Bool(true)));
+    if widgets::checkbox(ui, r, widgets::CheckValue { shown, edited }, &t, egui::Id::unique(("cb", uid))).changed() {
+        ve.set_step(actions, json!(!edited));
     }
     app.auto.add(&format!("timeline.prop.{uid}.value"), r, &prop.name);
 }

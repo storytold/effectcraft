@@ -77,6 +77,19 @@ impl From<f64> for HotValue {
     }
 }
 
+/// As [`HotValue`], for a checkbox: what it shows, and what a click or a drag switches.
+#[derive(Clone, Copy)]
+pub struct CheckValue {
+    pub shown: bool,
+    pub edited: bool,
+}
+
+impl From<bool> for CheckValue {
+    fn from(on: bool) -> Self {
+        Self { shown: on, edited: on }
+    }
+}
+
 /// The value edits of `prop` start from: the one under its expression at comp time `time`, or
 /// the value `shown` when no expression drives it. It has as many components as `shown`.
 pub fn value_under_expression(layer: &Layer, prop: &Property, time: Tick, shown: &Value) -> Value {
@@ -742,11 +755,11 @@ pub fn labelled_checkbox(ui: &mut Ui, value: &mut bool, text: impl Into<egui::Wi
     ui.add(DragCheckbox::new(value, text))
 }
 
-/// Checkbox in the AE look (small square). `changed()` requests a toggle, including
+/// Checkbox in the AE look (small square). `changed()` requests a toggle of the value edited, including
 /// keyboard activation and entry during a drag begun on another checkbox. A checkbox with a
 /// label beside it uses [`checkbox_labelled`], so the label toggles it too.
-pub fn checkbox(ui: &mut Ui, rect: Rect, on: bool, t: &Tokens, id: egui::Id) -> Response {
-    checkbox_hit(ui, rect, rect, on, t, id)
+pub fn checkbox(ui: &mut Ui, rect: Rect, on: impl Into<CheckValue>, t: &Tokens, id: egui::Id) -> Response {
+    checkbox_hit(ui, rect, rect, on.into(), t, id)
 }
 
 /// A [`checkbox`] in `rect` whose label, painted at `label` (the rectangle `Painter::text`
@@ -754,17 +767,17 @@ pub fn checkbox(ui: &mut Ui, rect: Rect, on: bool, t: &Tokens, id: egui::Id) -> 
 /// area runs from the box to the end of the label text, not past it; the label is not
 /// highlighted on hover. A drag across several checkboxes also takes in the ones whose label
 /// it crosses. The response's rectangle is that hit area.
-pub fn checkbox_labelled(ui: &mut Ui, rect: Rect, label: Rect, on: bool, t: &Tokens, id: egui::Id) -> Response {
+pub fn checkbox_labelled(ui: &mut Ui, rect: Rect, label: Rect, on: impl Into<CheckValue>, t: &Tokens, id: egui::Id) -> Response {
     checkbox_labelled_within(ui, rect, label, f32::INFINITY, on, t, id)
 }
 
 /// A [`checkbox_labelled`] whose hit area stops at `right`, the x where the next widget in the
 /// row begins. A translation wider than the English label then cannot reach over that widget and
 /// take its clicks; paint the label with [`label_painter`] so it does not draw over it either.
-pub fn checkbox_labelled_within(ui: &mut Ui, rect: Rect, label: Rect, right: f32, on: bool, t: &Tokens, id: egui::Id) -> Response {
+pub fn checkbox_labelled_within(ui: &mut Ui, rect: Rect, label: Rect, right: f32, on: impl Into<CheckValue>, t: &Tokens, id: egui::Id) -> Response {
     let mut hit = if label.is_positive() { rect.union(label) } else { rect };
     hit.max.x = hit.max.x.min(right).max(rect.max.x);
-    checkbox_hit(ui, rect, hit, on, t, id)
+    checkbox_hit(ui, rect, hit, on.into(), t, id)
 }
 
 /// Where the label of the `index`th checkbox in a row of columns ends, so that it stays out of
@@ -790,13 +803,13 @@ pub fn checkbox_semantics(resp: &Response, name: &str, on: bool) {
 }
 
 /// The box drawn in `rect`, sensing clicks and drags in `hit`.
-fn checkbox_hit(ui: &mut Ui, rect: Rect, hit: Rect, on: bool, t: &Tokens, id: egui::Id) -> Response {
+fn checkbox_hit(ui: &mut Ui, rect: Rect, hit: Rect, on: CheckValue, t: &Tokens, id: egui::Id) -> Response {
     let mut resp = ui.interact(hit, id, Sense::click());
-    let next = drag_toggle(ui, &resp, Some(on));
+    let next = drag_toggle(ui, &resp, Some(on.edited));
     if next.is_some() {
         resp.mark_changed();
     }
-    let on = next.unwrap_or(on);
+    let on = next.unwrap_or(on.shown);
     let b = Rect::from_center_size(rect.center(), vec2(12.0, 12.0));
     ui.painter().rect_filled(b, 2.0, if on { t.accent } else { t.field_bg });
     ui.painter().rect_stroke(b, 2.0, Stroke::new(1.0, if on { t.accent } else { t.field_border }), StrokeKind::Inside);

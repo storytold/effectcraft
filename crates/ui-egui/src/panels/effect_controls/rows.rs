@@ -423,16 +423,17 @@ fn value_color(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: 
 }
 
 fn value_toggle(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: &Value, actions: &mut Actions) {
-    let Value::Bool(b) = value else {
+    let Value::Bool(shown) = *value else {
         return;
     };
+    let edited = cx.edited(value) == Value::Bool(true);
     let PropCx { t, uid, cy, vx, p, prop, .. } = *cx;
     let cr = Rect::from_min_size(pos2(vx, cy - 8.0), vec2(16.0, 16.0));
     let label = p.text(pos2(cr.max.x + 6.0, cy), Align2::LEFT_CENTER, &prop.name, Tokens::ui(12.0), t.text_dim);
-    let resp = widgets::checkbox_labelled(ui, cr, label, *b, &t, egui::Id::unique(("ec-b", uid)));
-    widgets::checkbox_semantics(&resp, &prop.name, *b != resp.changed());
+    let resp = widgets::checkbox_labelled(ui, cr, label, widgets::CheckValue { shown, edited }, &t, egui::Id::unique(("ec-b", uid)));
+    widgets::checkbox_semantics(&resp, &prop.name, shown != resp.changed());
     if resp.changed() {
-        cx.set_step(actions, json!(cx.edited(value) != Value::Bool(true)));
+        cx.set_step(actions, json!(!edited));
     }
     app.auto.add(&format!("effectControls.prop.{uid}.value"), cr, &prop.name);
 }

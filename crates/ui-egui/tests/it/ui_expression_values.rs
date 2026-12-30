@@ -305,18 +305,30 @@ fn stored(h: &Harness<'_, EffectcraftApp>, ids: &Ids, c: Checked) -> Vec<f64> {
     h.state().session.active_comp().unwrap().layer(LayerId(ids.layer)).unwrap().props.find(c.uid).unwrap().value.components()
 }
 
+/// The number painted in `area`, without its unit.
+fn number_in(h: &Harness<'_, EffectcraftApp>, area: Rect) -> f64 {
+    let shown = texts(h, area);
+    let number = |s: &str| s.trim_matches(|c: char| !c.is_ascii_digit() && c != '-').parse().ok();
+    shown.iter().rev().find_map(|(s, _)| number(s)).unwrap_or_else(|| panic!("no number in {shown:?}"))
+}
+
 /// Press on `at`, move by `dx` in steps, release.
 fn drag_by(h: &mut Harness<'_, EffectcraftApp>, at: Pos2, dx: f32) {
+    drag(h, at, at + vec2(dx, 0.0));
+}
+
+/// Press on `at`, move to `to` in steps, release.
+fn drag(h: &mut Harness<'_, EffectcraftApp>, at: Pos2, to: Pos2) {
     let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
     for event in [Event::PointerMoved(at), button(at, true)] {
         h.input_mut().events.push(event);
         h.step();
     }
     for k in 1..=4 {
-        h.input_mut().events.push(Event::PointerMoved(at + vec2(dx * k as f32 / 4.0, 0.0)));
+        h.input_mut().events.push(Event::PointerMoved(at.lerp(to, k as f32 / 4.0)));
         h.step();
     }
-    h.input_mut().events.push(button(at + vec2(dx, 0.0), false));
+    h.input_mut().events.push(button(to, false));
     h.run_steps(3);
 }
 
@@ -364,11 +376,15 @@ fn editing_an_expression_driven_value_edits_the_value_under_the_expression() {
             // (The degrees end where the value does; Effect Controls' area holds the revolutions too.)
             let at = |h: &Harness<'_, EffectcraftApp>| rect_of(h, &field).right_center() - vec2(8.0, 0.0);
 
+            let readout = number_in(&h, rect_of(&h, &field));
+            assert!((readout - before[0]).abs() > 1.0, "{what}: the field shows the result, {readout}, over {before:?}");
             let field_at = at(&h);
             click(&mut h, field_at);
             assert!(h.ctx.egui_wants_keyboard_input(), "{what}: the field is open");
+            assert_eq!(number_in(&h, rect_of(&h, &field)), before[0], "{what}: the open field shows the value under the expression");
             press(&mut h, Key::Enter);
             assert_eq!(stored(&h, &ids, c), before, "{what}: opened and left");
+            assert_eq!(number_in(&h, rect_of(&h, &field)), readout, "{what}: the result is back");
 
             let from = at(&h);
             drag_by(&mut h, from, 20.0);
@@ -452,5 +468,38 @@ fn colours_and_checkboxes_edit_the_value_under_the_expression() {
         let hex = h.get_by_role_and_label(Role::TextInput, "#").value();
         assert_eq!(hex.map(|v| v.to_lowercase()).as_deref(), Some("336699"), "{panel}: the picker opens on the colour under the expression");
         press(&mut h, Key::Escape);
+    }
+}
+
+/// #5834: a drag across checkboxes gives each value under an expression the state the first one
+/// got, whatever the expressions show.
+#[test]
+fn a_drag_across_checkboxes_sets_the_values_under_the_expressions() {
+    let (mut h, ids) = setup_in(effectcraft_host::session());
+    let layer = ids.layer;
+    h.state_mut().session.execute("effect.removeAll", json!({"layers": [layer]})).unwrap();
+    let fills =
+        [(); 2].map(|()| h.state_mut().session.execute("effect.apply", json!({"layers": [layer], "effect": "Fill"})).unwrap()["effects"][0].as_u64().unwrap());
+    let invert = |h: &Harness<'_, EffectcraftApp>, fill: u64| {
+        let comp = h.state().session.active_comp().unwrap();
+        comp.layer(LayerId(layer)).unwrap().props.find_group(fill).unwrap().get("invert").unwrap().clone()
+    };
+    let [driven, plain] = fills.map(|fill| invert(&h, fill).uid);
+    let effects = h.state().session.active_comp().unwrap().layer(LayerId(layer)).unwrap().effects().unwrap().uid;
+    // Only the two effects are open, so that both checkboxes are in view.
+    h.state_mut().ui.timeline.open_groups = [effects, fills[0], fills[1]].into_iter().collect();
+    h.set_size(vec2(1600.0, 1600.0));
+    set_expression(&mut h, &ids, driven, &json!({"expression": "1"}));
+    for panel in [EFFECT_CONTROLS, TIMELINE] {
+        for (from, to) in [(driven, plain), (plain, driven)] {
+            for prop in [driven, plain] {
+                h.state_mut().session.execute("prop.set", json!({"layer": layer, "prop": prop, "value": false})).unwrap();
+            }
+            h.run_steps(3);
+            let at = |prop: u64| rect_of(&h, &format!("{panel}.{prop}.value")).center();
+            let (from, to) = (at(from), at(to));
+            drag(&mut h, from, to);
+            assert_eq!(fills.map(|fill| invert(&h, fill).value.as_bool()), [true, true], "{panel}: dragged from {from:?} to {to:?}");
+        }
     }
 }
