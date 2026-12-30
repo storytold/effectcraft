@@ -119,6 +119,12 @@ fn arabic_cursive_joins_stay_intact_under_tracking_and_optical_kerning() {
     let zwnj_plain = measure("ب\u{200C}س", &base);
     let zwnj_tracked = measure("ب\u{200C}س", &spaced);
     assert!(zwnj_tracked > zwnj_plain + 15.0, "ZWNJ breaks join so tracking applies: {zwnj_plain} vs {zwnj_tracked}");
+
+    // Mandaic and Syriac Supplement joining classes and U+070F transparent mark.
+    assert!(are_cursively_joined("\u{0841}\u{0856}", 0, 3));
+    assert!(are_cursively_joined("\u{0860}\u{0867}", 0, 3));
+    assert!(are_cursively_joined("\u{0712}\u{070F}\u{0710}", 0, 4));
+    assert!(!are_cursively_joined("\u{0860}\u{0861}", 0, 3));
 }
 
 #[test]

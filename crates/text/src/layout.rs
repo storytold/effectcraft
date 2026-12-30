@@ -606,6 +606,7 @@ fn cursive_joining_type(c: char) -> JoiningType {
         | 0x06DF..=0x06E4
         | 0x06E7..=0x06E8
         | 0x06EA..=0x06ED
+        | 0x070F
         | 0x0711
         | 0x0730..=0x074A
         | 0x07EB..=0x07F3
@@ -652,6 +653,9 @@ fn cursive_joining_type(c: char) -> JoiningType {
         | 0x0846..=0x0847
         | 0x0849
         | 0x0854
+        | 0x0856..=0x0858
+        | 0x0867
+        | 0x0869..=0x086A
         | 0x0870..=0x0882
         | 0x088E
         | 0x08AA..=0x08AC
@@ -693,6 +697,9 @@ fn cursive_joining_type(c: char) -> JoiningType {
         | 0x0848
         | 0x084A..=0x0853
         | 0x0855
+        | 0x0860
+        | 0x0862..=0x0865
+        | 0x0868
         | 0x0886
         | 0x0889..=0x088D
         | 0x08A0..=0x08A9
