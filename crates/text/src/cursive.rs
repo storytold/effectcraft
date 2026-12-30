@@ -53,7 +53,8 @@ pub fn joining_type(c: char) -> JoiningType {
         | 0x0897..=0x089F
         | 0x08CA..=0x08E1
         | 0x08E3..=0x08FF
-        | 0xFE00..=0xFE0F => JoiningType::Transparent,
+        | 0xFE00..=0xFE0F
+        | 0x10EFC..=0x10EFF => JoiningType::Transparent,
         // Right-joining letters (connect to the preceding letter, not the next).
         0x0622..=0x0625
         | 0x0627
@@ -139,7 +140,8 @@ pub fn joining_type(c: char) -> JoiningType {
         | 0x08A0..=0x08A9
         | 0x08AF..=0x08B0
         | 0x08B3..=0x08B8
-        | 0x08BA..=0x08C8 => JoiningType::Dual,
+        | 0x08BA..=0x08C8
+        | 0x10EC2..=0x10EC4 => JoiningType::Dual,
         _ => JoiningType::NonJoining,
     }
 }
@@ -157,4 +159,16 @@ pub fn are_chars_joined(chars: &[char], a: usize, b: usize) -> bool {
     let prev = chars[lo..hi].iter().rev().copied().map(joining_type).find(|&jt| jt != JoiningType::Transparent);
     let next = chars[hi..].iter().copied().map(joining_type).find(|&jt| jt != JoiningType::Transparent);
     prev.is_some_and(JoiningType::joins_left) && next.is_some_and(JoiningType::joins_right)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arabic_extended_c_joining_and_marks() {
+        assert!(are_chars_joined(&['ب', '\u{10EC3}'], 0, 1));
+        assert!(are_chars_joined(&['ب', '\u{10EFC}', 'ب'], 0, 2));
+        assert!(!are_chars_joined(&['ب', '\u{200C}', 'ب'], 0, 2));
+    }
 }

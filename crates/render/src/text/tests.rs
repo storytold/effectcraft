@@ -363,6 +363,21 @@ fn arabic_animator_tracking_preserves_cursive_joins() {
     // "مرحبا" has one non-joining boundary (ر|ح): Tracking Amount 40 adds exactly 40 px there.
     let marhaba_diff = width_diff("مرحبا", 40.0);
     assert!((marhaba_diff - 40.0).abs() < 1.0, "expected one 40 px gap at non-joining ر|ح boundary: {marhaba_diff}");
+    // Substituted characters (e.g. Arabic "بب" offset to Latin "AA" via Adjust Kerning) use the
+    // substituted text for joining, so Latin "AA" still receives tracking.
+    let sub_width = |tracking: f64| {
+        let (mut p, cid, comp) = setup(2000, 400);
+        let mut l = text_layer(&mut p, &comp, TextDoc { text: "بب".into(), size: 80.0, ..Default::default() });
+        animator(&mut p, &mut l, &["characterOffset", "tracking"], &["range"]);
+        set(&mut l, "text/animators/#1/properties/characterOffset", Value::Scalar(-1511.0));
+        set(&mut l, "text/animators/#1/properties/characterRange", Value::Enum(1));
+        set(&mut l, "text/animators/#1/properties/characterAlignment", Value::Enum(3));
+        set(&mut l, "text/animators/#1/properties/tracking", Value::Scalar(tracking));
+        p.comp_mut(cid).unwrap().layers.push(l);
+        bounds_of(&glyph_paths(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0])).width()
+    };
+    let sub_diff = sub_width(40.0) - sub_width(0.0);
+    assert!((sub_diff - 40.0).abs() < 1.0, "substituted Latin AA should receive 40 px tracking: {sub_diff}");
 }
 
 #[test]
