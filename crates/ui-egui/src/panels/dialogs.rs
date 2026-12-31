@@ -415,6 +415,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context) {
         Dialog::TrackApply => super::tracker::apply_dialog(app, ctx, &t),
         Dialog::RenderTemplates => super::rq_templates::show(app, ctx, &t),
         Dialog::UnsavedChanges => super::unsaved::show(app, ctx, &t),
+        Dialog::QuitRender => super::unsaved::show_quit_render(app, ctx, &t),
         Dialog::DeleteItems => super::delete_items::show(app, ctx, &t),
         Dialog::PurgeCaches => super::purge_confirm::show(app, ctx, &t),
         Dialog::AepLosses => super::aep_losses::show(app, ctx, &t),

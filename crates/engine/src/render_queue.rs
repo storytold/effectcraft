@@ -1395,6 +1395,25 @@ impl Session {
         }
     }
 
+    /// Stop the running render as Stop does, and wait up to `max` until it has cleaned up and
+    /// its items say so. `false`: it was still running then. (A browser cannot wait: there the
+    /// answer is whether it has ended already.)
+    pub fn stop_render_and_wait(&mut self, max: std::time::Duration) -> bool {
+        self.stop_render();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let started = web_time::Instant::now();
+            while self.is_rendering() && started.elapsed() < max {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = max;
+        let ended = !self.is_rendering();
+        self.poll_render();
+        ended
+    }
+
     /// Stop the running render (the current item becomes "User Stopped").
     pub fn stop_render(&mut self) -> bool {
         match &self.render_job {

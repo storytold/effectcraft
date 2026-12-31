@@ -532,6 +532,8 @@ build real projects through these interfaces; they are worked examples of everyt
   `file.newProject`, `file.closeProject`, `file.revert`…) and the window's close button show the
   Save / Don't Save / Cancel prompt (`ui_click` on `dialog.unsaved.save` / `dontSave` / `cancel`;
   `dialog.unsaved.revert` for Revert); the control channel's `app.quit {"force": true}` skips it.
+  While a render runs, a close first asks whether to stop it (`dialog.quitRender.keep` / `stop`);
+  `force` skips that too.
 * **Sleep**: on macOS the desktop app keeps the computer from idle sleep while the Render Queue
   renders, not while it is paused (the display may still sleep). `effectcraft-cli` holds nothing.
 
