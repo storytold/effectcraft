@@ -16,6 +16,8 @@ pub use super::comp_settings::CompDraft;
 
 #[derive(Clone, Debug, Default)]
 pub struct DialogState {
+    /// Output Module Settings (`panels::output_module_form`).
+    pub output_module: super::output_module_form::State,
     pub comp: CompDraft,
     /// The settings of the last composition made with New Composition (the next one starts
     /// from them, as in After Effects).
@@ -399,6 +401,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context) {
         Dialog::Shortcuts => super::shortcut_editor::show(app, ctx, &t),
         Dialog::Recovery => super::settings::recovery(app, ctx, &t),
         Dialog::Form => super::forms::show_form(app, ctx, &t),
+        Dialog::OutputModule => super::output_module_form::show(app, ctx, &t),
         Dialog::Info => super::forms::show_info(app, ctx, &t),
         Dialog::ViewOptions => super::forms::show_view_options(app, ctx, &t),
         Dialog::CameraSettings => super::dialogs_3d::camera(app, ctx, &t),

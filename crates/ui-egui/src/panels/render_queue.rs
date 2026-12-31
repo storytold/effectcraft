@@ -237,6 +237,7 @@ fn output_menu(it: &RenderQueueItem, available: &[OutputFormat], templates: &Ren
         }
     }
     v.push(("   Make Template…".into(), json!({"form": "makeOutputTemplate"})));
+    v.push(("   Edit Output Module…".into(), json!({"form": "outputModule"})));
     v.push(("-".into(), Value::Null));
     for f in OutputFormat::ALL {
         if available.contains(&f) {
@@ -1021,6 +1022,10 @@ fn row_select(app: &mut EffectcraftApp, ui: &egui::Ui, row_resp: &egui::Response
 
 fn open_forms(app: &mut EffectcraftApp, forms: Vec<(RenderQueueItem, String)>, picked: &[u64]) {
     for (it, f) in forms {
+        if f == "outputModule" {
+            crate::panels::output_module_form::open(app, it.id, picked);
+            continue;
+        }
         open_menu_form(app, &it, &f);
         let form = &mut app.dialog_state.form;
         if matches!(form.command.as_str(), "renderQueue.setRenderSettings" | "renderQueue.setOutputModule")

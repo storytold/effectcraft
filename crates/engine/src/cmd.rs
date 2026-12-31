@@ -176,6 +176,7 @@ pub(crate) use params::{
 };
 pub use params::{inexact_decimal_hint, match_path_of, whole_i64, whole_u64};
 pub use prop::key_comp_time;
+pub use render_queue::output_module_after;
 pub use schema::{accepted_params, check_params, params_schema};
 
 pub fn command_specs() -> &'static [CommandSpec] {

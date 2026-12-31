@@ -134,6 +134,8 @@ pub enum Dialog {
     Shortcuts,
     /// A generic parameter form for a command (`dialog_state.form`).
     Form,
+    /// An item's Output Module in one window (`panels::output_module_form`).
+    OutputModule,
     /// A message (`dialog_state.info`).
     Info,
     /// View ▸ View Options.
