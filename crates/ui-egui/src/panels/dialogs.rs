@@ -261,9 +261,28 @@ fn modal_offset(ctx: &egui::Context, id: egui::Id, size: egui::Vec2, start: egui
     let offset_id = id.with("offset");
     let room = ((ctx.content_rect().size() - size) * 0.5).max(vec2(0.0, 0.0));
     let mut offset = ctx.data(|d| d.get_temp::<egui::Vec2>(offset_id)).unwrap_or(room * start).clamp(-room, room);
-    if ctx.read_response(id.with("grip")).is_some_and(|grip| grip.dragged() || grip.drag_stopped()) {
-        // A last move and the release can arrive together, when drag_delta() is already zero.
-        let delta = ctx.input(|i| i.pointer.delta());
+    let Some(grip) = ctx.read_response(id.with("grip")) else { return offset };
+    let pointer_id = id.with("drag_pointer");
+    let delta = if grip.drag_stopped() {
+        // The release can share a frame with later motion or PointerGone (touch). Stop at
+        // the button event, even if the frame's final pointer is elsewhere or gone.
+        let last = ctx.data_mut(|d| d.remove_temp::<egui::Pos2>(pointer_id));
+        let release = ctx.input(|i| {
+            i.raw.events.iter().rev().find_map(|event| match event {
+                egui::Event::PointerButton { pos, pressed: false, .. } => Some(*pos),
+                _ => None,
+            })
+        });
+        last.zip(release).map(|(from, to)| to - from)
+    } else if grip.dragged() {
+        if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+            ctx.data_mut(|d| d.insert_temp(pointer_id, pos));
+        }
+        Some(grip.drag_delta())
+    } else {
+        None
+    };
+    if let Some(delta) = delta {
         // Store only the movement that fits, so reversing at an edge moves the dialog immediately.
         offset = (offset + delta).clamp(-room, room);
         ctx.data_mut(|d| d.insert_temp(offset_id, offset));

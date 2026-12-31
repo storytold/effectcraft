@@ -252,6 +252,12 @@ fn drag(h: &mut Harness<'_, EffectcraftApp>, from: Pos2, to: Pos2) {
 
 #[test]
 fn solid_title_follows_each_drag_sample() {
+    check_title_drag(None);
+    check_title_drag(Some(Event::PointerMoved(egui::pos2(20.0, 80.0))));
+    check_title_drag(Some(Event::PointerGone));
+}
+
+fn check_title_drag(after_release: Option<Event>) {
     let mut h = harness(solid_setup);
     let layer = solid_layer(&h);
     open(&mut h, "layer.settings", json!({"layer": layer}));
@@ -269,9 +275,12 @@ fn solid_title_follows_each_drag_sample() {
         assert!(drawn.distance(pointer) < 2.0, "title {drawn:?} lagged behind pointer {pointer:?}");
     }
     pointer += egui::vec2(-12.0, -8.0);
-    // Queue both events in the same frame. Harness::event would split them across frames.
+    // Queue the whole batch in the same frame. Harness::event would split them across frames.
     h.input_mut().events.push(Event::PointerMoved(pointer));
     h.input_mut().events.push(Event::PointerButton { pos: pointer, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    if let Some(event) = after_release {
+        h.input_mut().events.push(event);
+    }
     h.step();
     let at_release = h.get_by_label("Solid Settings").rect().center();
     assert!(at_release.distance(pointer) < 2.0, "title {at_release:?} missed the release at {pointer:?}");
