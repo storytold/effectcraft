@@ -269,7 +269,6 @@ fn modal_offset(ctx: &egui::Context, id: egui::Id, size: egui::Vec2, start: egui
         return offset;
     }
     let pointer_id = id.with("drag_pointer");
-    let last = ctx.data_mut(|d| d.remove_temp::<egui::Pos2>(pointer_id));
     let (release, origin, current) = ctx.input(|i| {
         let release = i.raw.events.iter().find_map(|event| match event {
             egui::Event::PointerButton { pos, pressed: false, .. } => Some(*pos),
@@ -277,6 +276,11 @@ fn modal_offset(ctx: &egui::Context, id: egui::Id, size: egui::Vec2, start: egui
         });
         (release, i.pointer.press_origin(), i.pointer.interact_pos())
     });
+    // A held pointer can leave the viewport for several passes. Preserve the last sample.
+    if dragging && current.is_none() {
+        return offset;
+    }
+    let last = ctx.data_mut(|d| d.remove_temp::<egui::Pos2>(pointer_id));
     // Stop at the release, before any further motion or PointerGone. If the same grip
     // was pressed again, only count movement since that press on the new drag.
     let started = ctx.drag_started_id() == Some(grip);

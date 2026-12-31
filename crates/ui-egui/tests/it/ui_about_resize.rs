@@ -62,9 +62,16 @@ fn title_drag_can_start_in_the_same_frame_as_a_release() {
     h.step();
     assert!(title(&h).distance(second) < 2.0);
 
+    h.event(Event::PointerGone);
+    h.run_steps(2);
+    let returned = second + vec2(28.0, 4.0);
+    h.event(Event::PointerMoved(returned));
+    h.step();
+    assert!(title(&h).distance(returned) < 2.0);
+
     // Finish this drag and grab the same title further right, all before the next paint.
-    let up = second - vec2(4.0, 0.0);
-    let down = second + vec2(40.0, 0.0);
+    let up = returned - vec2(4.0, 0.0);
+    let down = returned + vec2(40.0, 0.0);
     let movement = vec2(8.0, 12.0);
     h.input_mut().events.extend([button(up, false), button(down, true), Event::PointerMoved(down + movement)]);
     h.step();
