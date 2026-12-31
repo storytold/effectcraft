@@ -246,7 +246,8 @@ pub(crate) fn catch_encode<T>(encode: impl FnOnce() -> T) -> crate::Result<T> {
 pub(crate) struct Beside(Option<MoviePools>);
 
 struct MoviePools {
-    render: rayon::ThreadPool,
+    /// `None`: the frames render on the caller's threads.
+    render: Option<rayon::ThreadPool>,
     encode: rayon::ThreadPool,
 }
 
@@ -273,6 +274,16 @@ fn render_pool_builder(threads: usize) -> rayon::ThreadPoolBuilder {
     rayon::ThreadPoolBuilder::new().num_threads(threads).stack_size(RENDER_STACK).thread_name(|i| format!("export-render-{i}"))
 }
 
+/// The cores a movie export may use.
+fn movie_cores() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from).min(global_pool_threads())
+}
+
+/// The pool that encodes one batch while the next renders; `None` when it cannot start.
+fn encode_pool(threads: usize) -> Option<rayon::ThreadPool> {
+    rayon::ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("export-encode-{i}")).build().ok()
+}
+
 fn movie_threads(cores: usize) -> Option<(usize, usize)> {
     let encode = cores / 2;
     (encode > 0).then_some((cores - encode, encode))
@@ -281,28 +292,39 @@ fn movie_threads(cores: usize) -> Option<(usize, usize)> {
 impl Beside {
     pub const SERIAL: Self = Self(None);
 
-    fn new() -> Beside {
-        let cores = std::thread::available_parallelism().map_or(1, usize::from).min(global_pool_threads());
-        let pools = movie_threads(cores).and_then(|(render, encode)| {
+    /// The cores divided between rendering and an encoder that takes a thread count.
+    fn split() -> Beside {
+        let pools = movie_threads(movie_cores()).and_then(|(render, encode)| {
             let render = render_pool_builder(render).build().ok()?;
-            let encode = rayon::ThreadPoolBuilder::new().num_threads(encode).thread_name(|i| format!("export-encode-{i}")).build().ok()?;
-            Some(MoviePools { render, encode })
+            Some(MoviePools { render: Some(render), encode: encode_pool(encode)? })
         });
         Beside(pools)
     }
 
+    /// Every core for each stage: the encoder has no thread count to hold it to a share, and one that needs little
+    /// time would leave its share idle.
+    fn whole() -> Beside {
+        let cores = movie_cores();
+        // With one core the stages take turns, as in a split.
+        Beside(movie_threads(cores).and_then(|_| Some(MoviePools { render: None, encode: encode_pool(cores)? })))
+    }
+
+    /// The pool that renders overlapping batches; `None` where the caller's threads do.
     pub fn render_pool(&self) -> Option<&rayon::ThreadPool> {
-        self.0.as_ref().map(|p| &p.render)
+        self.0.as_ref()?.render.as_ref()
     }
 
+    /// The threads an encoder may take; `None` where the cores are not divided.
     pub fn encoder_threads(&self) -> Option<usize> {
-        self.0.as_ref().map(|p| p.encode.current_num_threads())
+        self.0.as_ref().filter(|p| p.render.is_some()).map(|p| p.encode.current_num_threads())
     }
 
-    /// The process's encode threads, started by the first movie export and shared by all.
-    pub fn shared() -> &'static Beside {
-        static SHARED: std::sync::OnceLock<Beside> = std::sync::OnceLock::new();
-        SHARED.get_or_init(Beside::new)
+    /// The process's threads for a movie in `format`, started by the first export that needs them and shared by all.
+    /// Only H.264's encoder takes a thread count.
+    pub fn shared(format: OutputFormat) -> &'static Beside {
+        static SPLIT: std::sync::OnceLock<Beside> = std::sync::OnceLock::new();
+        static WHOLE: std::sync::OnceLock<Beside> = std::sync::OnceLock::new();
+        if format == OutputFormat::H264 { SPLIT.get_or_init(Beside::split) } else { WHOLE.get_or_init(Beside::whole) }
     }
 }
 
@@ -2720,9 +2742,24 @@ mod tests {
     fn worker_budget_ignores_the_pool_the_first_export_runs_in() {
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         let narrow = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-        let beside = narrow.install(Beside::new);
+        let beside = narrow.install(Beside::split);
         let expected = movie_threads(cores.min(global_pool_threads())).map(|(_, encode)| encode);
         assert_eq!(beside.encoder_threads(), expected);
+    }
+
+    /// #5718: an encoder without a thread count of its own leaves rendering every core, and gets every core too.
+    #[test]
+    fn only_h264_divides_the_cores() {
+        let cores = movie_cores();
+        for format in [OutputFormat::H264, OutputFormat::Hevc, OutputFormat::Av1, OutputFormat::ProRes, OutputFormat::Uncompressed, OutputFormat::WebM] {
+            let beside = Beside::shared(format);
+            let encode = beside.0.as_ref().map(|pools| pools.encode.current_num_threads());
+            let split = format == OutputFormat::H264 && cores > 1;
+            assert_eq!((beside.render_pool().is_some(), beside.encoder_threads().is_some()), (split, split), "{format:?}");
+            if cores > 1 {
+                assert_eq!(encode.is_some_and(|threads| threads < cores), split, "{format:?}");
+            }
+        }
     }
 
     /// #4982: an export render thread has an 8 MiB stack. The frame below recurses through 768
@@ -2771,12 +2808,12 @@ mod tests {
         use effectcraft_render::passes::block_on;
         let want = block_on(cx.frames(comp, (0..6).collect(), |k, img| (k, img.width, img.height)));
         // On threads of their own, and taking turns (no threads): the same frames, in order.
-        for beside in [Beside::shared(), &Beside(None)] {
+        for beside in [Beside::shared(OutputFormat::H264), Beside::shared(OutputFormat::ProRes), &Beside(None)] {
             let (a, frames) = block_on(cx.frames_beside(beside, comp, (0..6).collect(), |k, img| (k, img.width, img.height), || 7)).unwrap();
             assert_eq!((a, &frames), (7, &want));
         }
         // A panicking encoder fails the export instead of taking the render thread down.
-        let r = block_on(cx.frames_beside(Beside::shared(), comp, vec![0], |k, _| k, || -> u32 { panic!("encoder bug") }));
+        let r = block_on(cx.frames_beside(Beside::shared(OutputFormat::H264), comp, vec![0], |k, _| k, || -> u32 { panic!("encoder bug") }));
         match r {
             Err(crate::ExportError::Encode(e)) => assert!(e.contains("encoder bug"), "{e}"),
             other => panic!("{:?}", other.map(|(a, f)| (a, f.len()))),
