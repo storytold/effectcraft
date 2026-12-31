@@ -16,6 +16,7 @@ pub struct NodeMotion<'m> {
 
 #[derive(Clone, Debug)]
 struct Step<'m> {
+    index: usize,
     node: &'m crate::Node,
     clip: Option<usize>,
     channels: Vec<&'m Channel>,
@@ -38,7 +39,7 @@ impl Channel {
 
 impl Model {
     /// Whether each node is part of the scene, with its parent.
-    fn reached(&self) -> Vec<Option<Option<usize>>> {
+    pub fn reached(&self) -> Vec<Option<Option<usize>>> {
         let mut out = vec![None; self.nodes.len()];
         let mut stack: Vec<(usize, Option<usize>)> = self.roots.iter().map(|&r| (r, None)).collect();
         while let Some((i, parent)) = stack.pop() {
@@ -47,6 +48,22 @@ impl Model {
             stack.extend(self.nodes[i].children.iter().map(|&c| (c, Some(i))));
         }
         out
+    }
+
+    /// The objects of the scene, in node order: the nodes that show a mesh, each with a name that
+    /// no other has.
+    pub fn objects(&self) -> Vec<(usize, String)> {
+        let mut used = std::collections::HashSet::new();
+        let reached = self.reached();
+        let shown = self.nodes.iter().enumerate().filter(|(i, n)| reached[*i].is_some() && n.mesh.is_some_and(|m| m < self.meshes.len()));
+        shown
+            .map(|(i, n)| {
+                let name = if n.name.trim().is_empty() { format!("Object {}", i + 1) } else { n.name.clone() };
+                let unique = (1..).map(|k| if k == 1 { name.clone() } else { format!("{name} {k}") }).find(|c| !used.contains(c)).unwrap_or(name);
+                used.insert(unique.clone());
+                (i, unique)
+            })
+            .collect()
     }
 
     /// The movement of each of `nodes` while a layer plays clip `playing` (`None`: the rest pose,
@@ -67,7 +84,7 @@ impl Model {
         let step = |i: usize| {
             let clip = playing.map(|p| if movers[i].contains(&p) { p } else { movers[i].first().copied().unwrap_or(p) });
             let channels = clip.map_or(vec![], |c| self.animations[c].channels.iter().filter(|ch| ch.node == i).collect());
-            Step { node: &self.nodes[i], clip: clip.filter(|c| movers[i].contains(c)), channels }
+            Step { index: i, node: &self.nodes[i], clip: clip.filter(|c| movers[i].contains(c)), channels }
         };
         nodes
             .into_iter()
@@ -85,7 +102,13 @@ impl Model {
     }
 }
 
-impl NodeMotion<'_> {
+impl<'m> NodeMotion<'m> {
+    /// The movement relative to `ancestor`, a node on the way to this one (`None`: as it is).
+    pub fn below(&self, ancestor: Option<usize>) -> NodeMotion<'m> {
+        let from = ancestor.and_then(|a| self.steps.iter().position(|s| s.index == a)).map_or(0, |i| i + 1);
+        NodeMotion { steps: self.steps[from..].to_vec() }
+    }
+
     /// The clips that move the node (none: it stays where it is).
     pub fn clips(&self) -> impl Iterator<Item = usize> + '_ {
         // A node given by a matrix takes no animation.

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use effectcraft_geom::{Vec3, vec3};
 use effectcraft_keyframe::Value as KV;
-use effectcraft_project::{Footage, FootageKind, GroupKind, ItemId, Layer, LayerId, LayerSource, LightKind, Project};
+use effectcraft_project::{Footage, FootageKind, GroupKind, ItemId, ItemKind, Layer, LayerId, LayerSource, LightKind, Project};
 use effectcraft_render::three_d::camera::{is_two_node, layer_frame};
 use effectcraft_render::{EvalCtx, FootageSource, RenderOpts};
 use effectcraft_time::{FrameRate, Tick};
@@ -527,6 +527,27 @@ fn environment_background_draws_the_sky_through_the_camera() {
 
 // ---------------------------------------------------------------- layers that follow a model's animation
 
+/// Writes `doc` and its buffer `bin` as the .glb file `name` in the temporary folder.
+fn write_glb(name: &str, doc: &Value, mut bin: Vec<u8>) -> std::path::PathBuf {
+    let mut text = doc.to_string().into_bytes();
+    text.resize(text.len().next_multiple_of(4), b' ');
+    bin.resize(bin.len().next_multiple_of(4), 0);
+    let mut glb = b"glTF".to_vec();
+    for v in [2, 12 + 8 + text.len() + 8 + bin.len(), text.len()] {
+        glb.extend((v as u32).to_le_bytes());
+    }
+    glb.extend(b"JSON");
+    glb.extend(&text);
+    glb.extend((bin.len() as u32).to_le_bytes());
+    glb.extend(b"BIN\0");
+    glb.extend(&bin);
+    let dir = std::env::temp_dir().join(format!("ec-rig3d-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, glb).unwrap();
+    path
+}
+
 /// A scene as Blender writes it: every object's movement in a clip of its own. The box slides
 /// (clip 1); the camera slides and tips over with a lamp on it (clip 2, 1 s); the rock stays.
 fn animated_scene(s: &mut Session, name: &str) -> u64 {
@@ -537,7 +558,7 @@ fn animated_scene(s: &mut Session, name: &str) -> u64 {
         &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.5, 0.75f32.sqrt()], // camera: rolls 60 degrees
     ]
     .concat();
-    let mut bin: Vec<u8> = floats.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let bin: Vec<u8> = floats.iter().flat_map(|v| v.to_le_bytes()).collect();
     let view = |at: usize, len: usize| json!({"buffer": 0, "byteOffset": at * 4, "byteLength": len * 4});
     let accessor =
         |view: usize, count: usize, kind: &str| json!({"bufferView": view, "componentType": 5126, "count": count, "type": kind, "min": [0], "max": [1]});
@@ -568,22 +589,7 @@ fn animated_scene(s: &mut Session, name: &str) -> u64 {
     for a in scene["accessors"].as_array_mut().unwrap().iter_mut().skip(1) {
         a.as_object_mut().unwrap().retain(|k, _| k != "min" && k != "max");
     }
-    let mut text = scene.to_string().into_bytes();
-    text.resize(text.len().next_multiple_of(4), b' ');
-    bin.resize(bin.len().next_multiple_of(4), 0);
-    let mut glb = b"glTF".to_vec();
-    for v in [2, 12 + 8 + text.len() + 8 + bin.len(), text.len()] {
-        glb.extend((v as u32).to_le_bytes());
-    }
-    glb.extend(b"JSON");
-    glb.extend(&text);
-    glb.extend((bin.len() as u32).to_le_bytes());
-    glb.extend(b"BIN\0");
-    glb.extend(&bin);
-    let dir = std::env::temp_dir().join(format!("ec-rig3d-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(name);
-    std::fs::write(&path, glb).unwrap();
+    let path = write_glb(name, &scene, bin);
     s.execute("layer.newModel", json!({"path": path.to_string_lossy()})).unwrap()["layer"].as_u64().unwrap()
 }
 
@@ -700,4 +706,168 @@ fn what_a_3d_file_leaves_out_is_said() {
     // And theirs name what no 3D file brings.
     assert!(said(&mut s, "camera.fromModel", json!({"layers": [model]})).contains("cameraOptions/zoom"));
     assert!(said(&mut s, "light.fromModel", json!({"layers": [model]})).contains("lightOptions"));
+}
+
+// ---------------------------------------------------------------- a layer per object
+
+/// Writes `nodes` (each showing the same triangle where it has `"mesh": 0`), with node `grows`
+/// growing from nothing to full size in 1 s, as `name` in the temporary folder.
+fn write_objects(name: &str, nodes: Value, roots: Value, grows: Option<usize>) -> std::path::PathBuf {
+    let floats: [f32; 17] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let bin: Vec<u8> = floats.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let clip =
+        |n: usize| json!({"name": "Grow", "samplers": [{"input": 1, "output": 2}], "channels": [{"sampler": 0, "target": {"node": n, "path": "scale"}}]});
+    let doc = json!({
+        "asset": {"version": "2.0"}, "scenes": [{"nodes": roots}], "nodes": nodes,
+        "cameras": [{"type": "perspective", "perspective": {"yfov": 0.7, "znear": 0.1}}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+        "buffers": [{"byteLength": bin.len()}],
+        "bufferViews": [{"buffer": 0, "byteLength": 36}, {"buffer": 0, "byteOffset": 36, "byteLength": 8}, {"buffer": 0, "byteOffset": 44, "byteLength": 24}],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},
+            {"bufferView": 1, "componentType": 5126, "count": 2, "type": "SCALAR", "min": [0], "max": [1]},
+            {"bufferView": 2, "componentType": 5126, "count": 2, "type": "VEC3"}
+        ],
+        "animations": grows.map(clip).into_iter().collect::<Vec<_>>()
+    });
+    write_glb(name, &doc, bin)
+}
+
+fn objects_scene(s: &mut Session, name: &str, nodes: Value, roots: Value, grows: Option<usize>) -> u64 {
+    let path = write_objects(name, nodes, roots, grows);
+    s.execute("layer.newModel", json!({"path": path.to_string_lossy()})).unwrap()["layer"].as_u64().unwrap()
+}
+
+fn separate(s: &mut Session, model: u64) -> Vec<Layer> {
+    let r = s.execute("layer.objectsFromModel", json!({"layers": [model]})).unwrap();
+    r["layers"].as_array().unwrap().iter().map(|v| layer_in(s, cid(s), v.as_u64().unwrap())).collect()
+}
+
+/// Where point `p` of a model's node, in its own space, is in the comp when its layer draws it.
+fn drawn_at(s: &Session, id: LayerId, p: Vec3) -> Vec3 {
+    let c = cid(s);
+    let comp = s.project.comp(c).unwrap();
+    let l = comp.layer(id).unwrap();
+    let unit = l.props.prop("geometryOptions/unitScale").unwrap().value.as_f64();
+    let ctx = EvalCtx::new(&s.project, c, comp, Tick::ZERO);
+    (ctx.world_matrix(l) * effectcraft_render::three_d::adv::scene::model_to_layer(unit)).apply(p)
+}
+
+#[test]
+fn a_models_objects_become_layers_that_stay_where_they_were() {
+    let mut s = session();
+    // A turned, stretched group; an object in it, mirrored; another hanging from that one.
+    let nodes = json!([
+        {"name": "Group", "translation": [1, 2, 3], "rotation": [0.5, 0.5, 0.5, 0.5], "scale": [2, 2, 2], "children": [1, 3]},
+        {"name": "Part", "mesh": 0, "translation": [0, 1, 0], "rotation": [0, 0.6, 0, 0.8], "scale": [-1, 2, 0.5], "children": [2]},
+        {"name": "Part", "mesh": 0, "translation": [0.5, 0, 0]},
+        {"name": "Empty"},
+        {"name": "Alone", "mesh": 0}
+    ]);
+    let model = objects_scene(&mut s, "objects-tree.glb", nodes, json!([0, 4]), None);
+    // The whole model is moved and turned: the objects go along.
+    s.execute("prop.set", json!({"layer": model, "path": "transform/position", "value": [100, 50, -30]})).unwrap();
+    s.execute("prop.set", json!({"layer": model, "path": "transform/rotationY", "value": 35})).unwrap();
+    let layers = separate(&mut s, model);
+    assert_eq!(layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Group", "Part", "Part 2", "Alone"], "an empty with nothing in it is left out");
+    assert_eq!(layers.iter().map(|l| l.parent.unwrap()).collect::<Vec<_>>(), [LayerId(model), layers[0].id, layers[1].id, LayerId(model)]);
+    let whole = layer_in(&s, cid(&s), model);
+    assert!(!whole.switches.video, "the model isn't drawn twice");
+    let LayerSource::Model { item } = whole.source else { panic!() };
+    let ItemKind::Footage(f) = s.project.item(item).unwrap().kind.clone() else { panic!() };
+    let file = s.footage.model(item, &f).unwrap();
+    let world = file.world_pose(&file.local_pose(None, 0.0));
+    for (node, layer) in [(1, 1), (2, 2), (4, 3)] {
+        for p in [vec3(0.0, 0.0, 0.0), vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0)] {
+            let (is, was) = (drawn_at(&s, layers[layer].id, p), drawn_at(&s, LayerId(model), world[node].apply(p)));
+            assert!((is - was).length() < 1e-3, "node {node}: {is:?} {was:?}");
+        }
+    }
+    // One undo step, and what shows one object can't be taken apart again.
+    let e = s.execute("layer.objectsFromModel", json!({"layers": [layers[1].id.0]})).unwrap_err().to_string();
+    assert!(e.contains("shows one object"), "{e}");
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(layer_in(&s, cid(&s), model).switches.video && s.project.comp(cid(&s)).unwrap().layers.len() == 1);
+}
+
+#[test]
+fn separated_objects_look_like_the_whole_model() {
+    let mut s = session();
+    let nodes = json!([
+        {"name": "Left", "mesh": 0, "translation": [-1.5, 0, 0]},
+        {"name": "Right", "mesh": 0, "translation": [0.5, 0, 0], "rotation": [0, 0, 0.6, 0.8]}
+    ]);
+    let model = objects_scene(&mut s, "objects-look.glb", nodes.clone(), json!([0, 1]), None);
+    let picture = |s: &mut Session| s.render(cid(s), Tick::ZERO, RenderOpts::default()).data.clone();
+    let whole = picture(&mut s);
+    assert!(whole.iter().any(|p| *p != whole[0]), "the model is in view");
+    let layers = separate(&mut s, model);
+    assert_eq!(picture(&mut s), whole);
+    // The file gains an object before the others: each layer still shows its own.
+    let more = json!([{"name": "New", "mesh": 0, "translation": [0, 9, 0]}, nodes[0], nodes[1]]);
+    write_objects("objects-look.glb", more, json!([0, 1, 2]), None);
+    let LayerSource::Model { item } = layers[0].source else { panic!() };
+    s.execute("file.reloadFootage", json!({"items": [item.0]})).unwrap();
+    assert_eq!(picture(&mut s), whole);
+}
+
+#[test]
+fn an_object_that_grows_from_nothing_keeps_its_direction() {
+    let mut s = session();
+    let nodes = json!([{"name": "Still", "mesh": 0}, {"name": "Pop", "mesh": 0, "rotation": [0, 0.6, 0, 0.8]}]);
+    let model = objects_scene(&mut s, "objects-pop.glb", nodes, json!([0, 1]), Some(1));
+    let layers = separate(&mut s, model);
+    let (still, pop) = (&layers[0].props, &layers[1].props);
+    assert!(!still.sub("transform").unwrap().any_animated());
+    let scale = pop.prop("transform/scale").unwrap();
+    assert_eq!(scale.value_at(Tick::ZERO).as_vec3(), [0.0; 3], "nothing to see at first");
+    assert!((scale.value_at(Tick::from_seconds_f64(0.5)).as_vec3()[0] - 50.0).abs() < 1e-3);
+    // Without a size there is no direction: it already faces the way it grows.
+    assert!(!pop.prop("transform/orientation").unwrap().is_animated() && v3(&layers[1], "transform/orientation") != [0.0; 3]);
+}
+
+#[test]
+fn objects_nested_deeper_than_layers_can_be_stay_where_they_were() {
+    let mut s = session();
+    let nodes: Vec<Value> = (0..60)
+        .map(|i| {
+            let children = if i < 59 { json!({"children": [i + 1]}) } else { json!({}) };
+            let mut n = json!({"name": format!("Link {i}"), "mesh": 0, "translation": [0.01, 0, 0]});
+            n.as_object_mut().unwrap().extend(children.as_object().unwrap().clone());
+            n
+        })
+        .collect();
+    let model = objects_scene(&mut s, "objects-deep.glb", json!(nodes), json!([0]), None);
+    // With the layers the model hangs from, that is more parents than a layer's place is worked out through.
+    let mut child = model;
+    for _ in 0..8 {
+        let null = s.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.setParent", json!({"layers": [child], "parent": null})).unwrap();
+        child = null;
+    }
+    s.execute("prop.set", json!({"layer": child, "path": "transform/position", "value": [500, 40]})).unwrap();
+    let layers = separate(&mut s, model);
+    let last = drawn_at(&s, layers.last().unwrap().id, Vec3::ZERO);
+    assert!((last - drawn_at(&s, LayerId(model), vec3(0.6, 0.0, 0.0))).length() < 1e-3, "{last:?}");
+}
+
+#[test]
+fn separating_a_scene_says_what_stays_behind() {
+    let mut s = session();
+    // A turned object in an unevenly scaled one leans; parenting does the same to its layer.
+    let nodes = json!([
+        {"name": "Wide", "mesh": 0, "scale": [3, 1, 1], "children": [1]},
+        {"name": "Leaning", "mesh": 0, "rotation": [0, 0, 0.38268343, 0.92387953], "scale": [1, 2, 1], "children": [2]},
+        {"name": "Tip", "mesh": 0}
+    ]);
+    let model = objects_scene(&mut s, "objects-plain.glb", nodes, json!([0]), None);
+    let plain = s.execute("layer.objectsFromModel", json!({"layers": [model]})).unwrap();
+    assert_eq!(plain["warnings"], json!([]));
+    let tip = LayerId(plain["layers"][2].as_u64().unwrap());
+    let q = std::f64::consts::FRAC_1_SQRT_2;
+    let was = drawn_at(&s, LayerId(model), vec3(-6.0 * q, 2.0 * q, 0.0));
+    assert!((drawn_at(&s, tip, vec3(0.0, 1.0, 0.0)) - was).length() < 1e-3);
+    let scene = objects_scene(&mut s, "objects-camera.glb", json!([{"mesh": 0}, {"camera": 0}]), json!([0, 1]), None);
+    let r = s.execute("layer.objectsFromModel", json!({"layers": [scene]})).unwrap();
+    assert!(r["warnings"].to_string().contains("camera.fromModel"), "{r}");
 }

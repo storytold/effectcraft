@@ -16,7 +16,7 @@ use super::{
 };
 
 /// The most positions one command keys, over all the layers it makes.
-const MAX_POSES: usize = 200_000;
+pub(super) const MAX_POSES: usize = 200_000;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Want {
@@ -33,21 +33,22 @@ enum Subject {
     Null(String),
 }
 
-/// Where a node is in the composition at `time` (comp time).
-struct Pose {
-    time: Tick,
-    eye: Vec3,
+/// Where a node is at `time` (comp time).
+pub(super) struct Pose {
+    pub time: Tick,
+    pub eye: Vec3,
     /// The way a camera or light at the node looks, and its picture's down.
     fwd: Vec3,
     down: Vec3,
     /// Size along the node's own axes; the first is negative for a mirrored node.
-    scale: Vec3,
+    pub scale: Vec3,
     /// The animation started over (or another clip took over) since the pose before.
     cut: bool,
 }
 
 impl Pose {
-    fn new(time: Tick, w: Mat4, cut: bool) -> Pose {
+    /// `w`: node space (Y up) → where the layer goes.
+    pub fn new(time: Tick, w: Mat4, cut: bool) -> Pose {
         let axis = |x, y, z| w.apply_vec(vec3(x, y, z));
         let (right, up, back) = (axis(1.0, 0.0, 0.0), axis(0.0, 1.0, 0.0), axis(0.0, 0.0, 1.0));
         let mirrored = right.cross(up).dot(back) < 0.0;
@@ -64,7 +65,7 @@ impl Pose {
         [self.eye, self.fwd, self.down, self.scale].iter().all(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite())
     }
     /// Orientation of a layer that faces the way the node looks.
-    fn orientation(&self) -> [f64; 3] {
+    pub fn orientation(&self) -> [f64; 3] {
         arr(camera::basis_rotation(self.fwd, self.down).orientation_angles())
     }
     /// Whether a camera aimed by its Point of Interest alone shows the same picture.
@@ -100,20 +101,96 @@ fn frames(comp: &Comp, layer: &Layer) -> std::ops::Range<i64> {
     up(from)..up(to)
 }
 
-/// Where `motion` puts its node in the composition at the context's time, and how often each of
-/// its clips has started over.
-fn place(ctx: &EvalCtx, layer: &Layer, m: &Model, motion: &NodeMotion) -> (Mat4, Vec<i64>) {
-    let clock = ModelClock::of(ctx, layer);
-    let of = |clip: usize| clock.time_in(m.animations.get(clip).map_or(0.0, |a| a.duration()));
-    let unit = layer.props.sub("geometryOptions").map_or(1.0, |g| ctx.f(layer, g, "unitScale", 1.0));
-    let world = ctx.world_matrix(layer) * model_to_layer(unit) * motion.world(&|c| of(c).0);
-    (world, motion.clips().map(|c| of(c).1).collect())
+/// A model layer's nodes over the frames it is shown on.
+pub(super) struct Played<'a> {
+    ctx: &'a EvalCtx<'a>,
+    layer: &'a Layer,
+    model: &'a Model,
+    comp: &'a Comp,
+    frames: std::ops::Range<i64>,
+    /// The layer plays other clips at other times.
+    switches: bool,
+    /// The nodes' movement, for each clip the layer plays.
+    motions: Vec<(Option<usize>, HashMap<usize, NodeMotion<'a>>)>,
+}
+
+impl<'a> Played<'a> {
+    /// `nodes`: each with the ancestor its movement is relative to (`None`: the scene).
+    pub fn new(
+        ctx: &'a EvalCtx<'a>,
+        comp: &'a Comp,
+        layer: &'a Layer,
+        model: &'a Model,
+        nodes: &HashMap<usize, Option<usize>>,
+        cmd: &str,
+    ) -> Result<Played<'a>> {
+        let frames = frames(comp, layer);
+        let playing = |t: Tick| ModelClock::of(&ctx.at(t), layer).clip;
+        let switches = layer.props.prop("geometryOptions/animation").is_some_and(|p| p.is_animated() || p.has_expression());
+        let mut clips = vec![playing(ctx.time)];
+        if switches && !nodes.is_empty() {
+            if frames.end.saturating_sub(frames.start) > MAX_POSES as i64 {
+                return Err(too_many(cmd));
+            }
+            clips.extend(frames.clone().map(|f| playing(comp.frame_rate.tick_of(f))));
+            clips.sort_unstable();
+            clips.dedup();
+        }
+        let motions = |clip| model.node_motion(nodes.keys().copied(), clip).into_iter().map(|(n, m)| (n, m.below(nodes[&n]))).collect();
+        Ok(Played { ctx, layer, model, comp, frames, switches, motions: clips.into_iter().map(|c| (c, motions(c))).collect() })
+    }
+
+    /// Whether the model's animation moves the node.
+    pub fn moves(&self, node: usize) -> bool {
+        self.motions.iter().filter_map(|(_, all)| all.get(&node)).any(|m| self.switches || m.clips().next().is_some())
+    }
+
+    /// Where `place` puts the node, given its matrix: on every frame when `every`, else at the
+    /// current time. `count` adds up the positions.
+    pub fn poses(&self, node: usize, every: bool, count: &mut usize, cmd: &str, place: impl Fn(&EvalCtx, Mat4) -> Mat4) -> Result<Vec<Pose>> {
+        let at = |t: Tick| {
+            let ctx = self.ctx.at(t);
+            let clock = ModelClock::of(&ctx, self.layer);
+            let of_node = || self.motions.iter().filter_map(|(c, all)| Some((*c, all.get(&node)?)));
+            let motion = of_node().find(|(c, _)| *c == clock.clip).or(of_node().next())?.1;
+            let of = |clip: usize| clock.time_in(self.model.animations.get(clip).map_or(0.0, |a| a.duration()));
+            let laps: Vec<i64> = motion.clips().map(|c| of(c).1).collect();
+            Some((place(&ctx, motion.world(&|c| of(c).0)), (clock.clip, laps)))
+        };
+        let mut poses = vec![];
+        if every && !self.frames.is_empty() {
+            *count = count.saturating_add(usize::try_from(self.frames.end - self.frames.start).unwrap_or(usize::MAX));
+            if *count > MAX_POSES {
+                return Err(too_many(cmd));
+            }
+            let mut before = None;
+            for t in self.frames.clone().map(|f| self.comp.frame_rate.tick_of(f)) {
+                let Some((w, now)) = at(t) else { continue };
+                let cut = before.as_ref().is_some_and(|b| *b != now);
+                before = Some(now);
+                poses.push(Pose::new(t, w, cut));
+            }
+        } else if let Some((w, _)) = at(self.ctx.time) {
+            poses.push(Pose::new(self.ctx.time, w, false));
+        }
+        poses.retain(Pose::finite);
+        // What has no size has no direction: it keeps the one it had, or the first it gets.
+        let flat = |p: &Pose| p.fwd.length() < 0.5 || p.down.length() < 0.5;
+        let mut last = poses.iter().find(|p| !flat(p)).map(|p| (p.fwd, p.down));
+        for p in &mut poses {
+            match last {
+                Some((fwd, down)) if flat(p) => (p.fwd, p.down) = (fwd, down),
+                _ => last = Some((p.fwd, p.down)),
+            }
+        }
+        Ok(poses)
+    }
 }
 
 /// Key `path` with `values`, or set it when they are all the same. Between two poses the value
 /// goes straight from one to the other; before a cut it holds. Keys inside a still stretch are
 /// left out.
-fn key(l: &mut Layer, path: &str, poses: &[Pose], value: impl Fn(&Pose) -> KV) {
+pub(super) fn key(l: &mut Layer, path: &str, poses: &[Pose], value: impl Fn(&Pose) -> KV) {
     let same = |a: &KV, b: &KV| a.components().iter().zip(b.components()).all(|(x, y)| (x - y).abs() < 1e-6);
     let values: Vec<KV> = poses.iter().map(value).collect();
     let Some(first) = values.first() else { return };
@@ -244,55 +321,18 @@ fn create(s: &mut Session, p: &Value, want: Want) -> Result<Value> {
         let LayerSource::Model { item } = l.source else { continue };
         let Some(ItemKind::Footage(f)) = s.project.item(item).map(|i| &i.kind) else { continue };
         let Some(m) = s.footage.model(item, f) else { return Err(bad(cmd, format!("can't read the model of `{}`", l.name))) };
-        let frames = frames(&comp, l);
-        // Whether to key on each frame is known only below; more frames than this never are.
-        let too_long = usize::try_from(frames.end - frames.start).is_ok_and(|n| n > MAX_POSES);
         let moving_layer = layer_moves(&comp, l);
         let subjects = subjects(&m, want);
-        // The clip playing on each frame: one, unless Animation is keyed to change.
-        let times: Vec<Tick> = if too_long { vec![] } else { frames.map(|f| comp.frame_rate.tick_of(f)).collect() };
-        let playing = |t: Tick| ModelClock::of(&ctx.at(t), l).clip;
-        let switches = l.props.prop("geometryOptions/animation").is_some_and(|p| p.is_animated() || p.has_expression());
-        if too_long && switches && !subjects.is_empty() {
-            return Err(too_many(cmd));
-        }
-        let mut clips = vec![playing(ctx.time)];
-        if switches {
-            clips.extend(times.iter().map(|t| playing(*t)));
-            clips.sort_unstable();
-            clips.dedup();
-        }
-        let motions: Vec<(Option<usize>, HashMap<usize, NodeMotion>)> =
-            clips.into_iter().map(|c| (c, m.node_motion(subjects.iter().map(|(n, _)| *n), c).into_iter().collect())).collect();
+        let played = Played::new(&ctx, &comp, l, &m, &subjects.iter().map(|(n, _)| (*n, None)).collect(), cmd)?;
         for (node, subject) in &subjects {
-            let of_node: Vec<(Option<usize>, &NodeMotion)> = motions.iter().filter_map(|(c, all)| Some((*c, all.get(node)?))).collect();
-            let at = |t: Tick| {
-                let clip = playing(t);
-                let motion = of_node.iter().find(|(c, _)| *c == clip).or(of_node.first())?.1;
-                let (w, laps) = place(&ctx.at(t), l, &m, motion);
-                Some((w, (clip, laps)))
-            };
-            let animated = switches || of_node.iter().any(|(_, motion)| motion.clips().next().is_some());
+            let animated = played.moves(*node);
             if want == Want::Nulls && !animated && !moving_layer && !still {
                 continue;
             }
-            let mut poses = vec![];
-            if (animated || moving_layer) && (too_long || !times.is_empty()) {
-                count = count.saturating_add(times.len());
-                if too_long || count > MAX_POSES {
-                    return Err(too_many(cmd));
-                }
-                let mut before = None;
-                for t in &times {
-                    let Some((w, now)) = at(*t) else { continue };
-                    let cut = before.as_ref().is_some_and(|b| *b != now);
-                    before = Some(now);
-                    poses.push(Pose::new(*t, w, cut));
-                }
-            } else if let Some((w, _)) = at(ctx.time) {
-                poses.push(Pose::new(ctx.time, w, false));
-            }
-            poses.retain(Pose::finite);
+            let poses = played.poses(*node, animated || moving_layer, &mut count, cmd, |ctx, m| {
+                let unit = l.props.sub("geometryOptions").map_or(1.0, |g| ctx.f(l, g, "unitScale", 1.0));
+                ctx.world_matrix(l) * model_to_layer(unit) * m
+            })?;
             if !poses.is_empty() {
                 found.push((subject.clone(), poses));
             }

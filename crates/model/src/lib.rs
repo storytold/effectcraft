@@ -643,6 +643,26 @@ impl Model {
 
     /// The meshes to draw at animation `clip` time `t`.
     pub fn instances(&self, clip: Option<usize>, t: f64) -> Vec<Instance<'_>> {
+        self.instances_at(None, clip, t)
+    }
+
+    /// The mesh of one object (a node of [`Model::objects`]) in its own space. A skinned one,
+    /// which its skeleton places, is in model space at animation `clip` time `t`.
+    pub fn object(&self, node: usize, clip: Option<usize>, t: f64) -> Vec<Instance<'_>> {
+        let Some(n) = self.nodes.get(node) else { return vec![] };
+        if self.is_skinned(node) {
+            return self.instances_at(Some(node), clip, t);
+        }
+        n.mesh.and_then(|m| self.meshes.get(m)).map(|mesh| Instance { mesh, world: Mat4::IDENTITY, joints: None }).into_iter().collect()
+    }
+
+    /// Whether a skeleton moves the node's mesh.
+    pub fn is_skinned(&self, node: usize) -> bool {
+        self.nodes.get(node).and_then(|n| n.skin).is_some_and(|s| s < self.skins.len())
+    }
+
+    /// The instances of every node, or of node `only`.
+    fn instances_at(&self, only: Option<usize>, clip: Option<usize>, t: f64) -> Vec<Instance<'_>> {
         let local = self.local_pose(clip, t);
         let world = self.world_pose(&local);
         let mut seen = vec![false; self.nodes.len()];
@@ -656,7 +676,7 @@ impl Model {
             }
             seen[i] = true;
             let n = &self.nodes[i];
-            if let Some(m) = n.mesh.and_then(|m| self.meshes.get(m)) {
+            if let Some(m) = n.mesh.filter(|_| only.is_none_or(|o| o == i)).and_then(|m| self.meshes.get(m)) {
                 let joints = n.skin.and_then(|si| self.skins.get(si).map(|s| (si, s))).map(|(si, s)| {
                     joints_of
                         .entry(si)

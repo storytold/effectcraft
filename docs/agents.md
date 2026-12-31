@@ -301,8 +301,8 @@ Things that tripped up a long agent-driven session (a multi-scene 3D piece built
 - **Save early in headless mode.** Without `--autosave` the headless server keeps the project in
   memory only, so a server restart loses unsaved work: start it with `mcp --autosave` (see above)
   or call `save_project {"path": …}` after each milestone.
-- **3D files.** Read `warnings` in the reply of `layer.newModel`, `camera.fromModel` and
-  `light.fromModel`: it lists what did not come across from the file and what to do about it. The
+- **3D files.** Read `warnings` in the reply of `layer.newModel`, `camera.fromModel`,
+  `light.fromModel` and `layer.objectsFromModel` (a layer for each object): it lists what did not come across from the file and what to do about it. The
   layer plays one animation at a time and shows neither the file's cameras nor its lights (the
   other two commands make layers of them), and changes of a camera's lens or of a light's
   brightness, colour or cone are never imported: ask for them, or key them on the new layers.

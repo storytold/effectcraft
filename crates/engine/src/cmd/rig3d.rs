@@ -18,6 +18,7 @@ use super::{CommandSpec, b_p, bad, comp_id, f_p, has_comp, resolve_layer, resolv
 use crate::{EngineError, Result, Session, cmd};
 
 mod from_model;
+mod objects;
 
 fn arr(v: Vec3) -> [f64; 3] {
     [v.x, v.y, v.z]
@@ -429,6 +430,9 @@ fn model_layers(s: &Session, p: &Value, comp: &Comp, cmd: &str) -> Result<Vec<La
     if ids.is_empty() || ids.iter().any(|id| !comp.layer(*id).is_some_and(|l| matches!(l.source, LayerSource::Model { .. }))) {
         return Err(bad(cmd, "select a 3D model layer"));
     }
+    if let Some(l) = ids.iter().filter_map(|id| comp.layer(*id)).find(|l| l.props.prop("geometryOptions/object").is_some_and(|p| p.value.as_enum() != 0)) {
+        return Err(bad(cmd, format!("`{}` shows one object of its model: select a layer that shows the whole model", l.name)));
+    }
     Ok(ids)
 }
 
@@ -517,6 +521,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{comp?, layers?: 3D model layers (default selected), still?: also the objects that do not move (default false)}",
             has_comp,
             from_model::nulls
+        ),
+        cmd!(
+            "layer.objectsFromModel",
+            "Create Layers from 3D Model Objects",
+            ["Layer", "Create"],
+            None,
+            "{comp?, layers?: 3D model layers (default selected)} → {layers, warnings: what could not be kept}: a layer for each object, named, placed, parented and keyed as in the file; the model layer stays as their parent, with its video off",
+            has_comp,
+            objects::create
         ),
         cmd!(
             "light.controlWithCamera",

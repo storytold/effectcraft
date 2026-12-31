@@ -901,3 +901,25 @@ fn a_node_moves_with_the_clips_of_the_nodes_above_it() {
     assert_eq!(x(None), 0.0, "the rest pose");
     assert!(m.node_motion([2], Some(0)).is_empty(), "outside the scene");
 }
+
+#[test]
+fn objects_are_the_nodes_with_a_mesh_each_under_its_own_name() {
+    let node = |name: &str, mesh, children| Node { name: name.into(), mesh, children, ..Node::default() };
+    let m = Model {
+        meshes: vec![Mesh::default()],
+        nodes: vec![
+            node("Cup", Some(0), vec![1, 2]),
+            node("Cup 2", Some(0), vec![]),
+            node("Cup", Some(0), vec![]),
+            node("", Some(0), vec![]),
+            node("Lost", Some(0), vec![]),
+            node("Empty", None, vec![]),
+        ],
+        roots: vec![0, 3, 5],
+        ..Model::default()
+    };
+    let objects = m.objects();
+    assert_eq!(objects.iter().map(|(n, _)| *n).collect::<Vec<_>>(), [0, 1, 2, 3], "only what is in the scene and shows something");
+    let names: std::collections::HashSet<_> = objects.iter().map(|(_, n)| n).collect();
+    assert!(names.len() == 4 && names.iter().all(|n| !n.is_empty()), "{objects:?}");
+}
