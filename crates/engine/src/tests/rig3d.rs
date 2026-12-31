@@ -553,6 +553,7 @@ fn animated_scene(s: &mut Session, name: &str) -> u64 {
         ],
         "cameras": [{"type": "perspective", "name": "Shot", "perspective": {"yfov": 0.6, "znear": 0.1}}],
         "extensions": {"KHR_lights_punctual": {"lights": [{"type": "spot", "name": "Lamp", "spot": {"outerConeAngle": 0.4}}]}},
+        "extensionsRequired": ["KHR_lights_punctual"],
         "buffers": [{"byteLength": bin.len()}],
         "bufferViews": [view(0, 2), view(2, 6), view(8, 6), view(14, 8)],
         "accessors": [accessor(0, 2, "SCALAR"), accessor(1, 2, "VEC3"), accessor(2, 2, "VEC3"), accessor(3, 2, "VEC4")],
@@ -665,4 +666,38 @@ fn nulls_follow_the_objects_that_move() {
     let still = rigged_model(&mut s);
     let e = s.execute("layer.nullsFromModel", json!({"layers": [still]})).unwrap_err().to_string();
     assert!(e.contains("nothing in the model moves"), "{e}");
+}
+
+#[test]
+fn nulls_follow_a_moved_layer_and_a_mirrored_object() {
+    let mut s = session();
+    let model = animated_scene(&mut s, "moved-layer.glb");
+    s.execute("prop.set", json!({"layer": model, "path": "transform/scale", "value": [-100, 100, 100]})).unwrap();
+    s.execute("prop.addKey", json!({"layer": model, "path": "transform/position", "time": 0, "value": [0, 0, 0]})).unwrap();
+    s.execute("prop.addKey", json!({"layer": model, "path": "transform/position", "time": 1, "value": [80, 0, 0]})).unwrap();
+    // The rock stays where it is in the file, but the layer moves, and the rock with it.
+    let r = s.execute("layer.nullsFromModel", json!({"layers": [model]})).unwrap();
+    let c = cid(&s);
+    let null = r["layers"].as_array().unwrap().iter().map(|v| layer_in(&s, c, v.as_u64().unwrap())).find(|l| l.name == "Rock").unwrap();
+    let at = |t: f64, p: Vec3| EvalCtx::new(&s.project, c, s.project.comp(c).unwrap(), Tick::from_seconds_f64(t)).world_matrix(&null).apply(p);
+    let o = Vec3::ZERO;
+    assert!((at(1.0, o) - at(0.0, o) - vec3(80.0, 0.0, 0.0)).length() < 0.01);
+    // A mirrored object's three axes turn the other way round, and the null's with them.
+    let axis = |v: Vec3| at(0.0, v) - at(0.0, o);
+    assert!(axis(vec3(1.0, 0.0, 0.0)).cross(axis(vec3(0.0, 1.0, 0.0))).dot(axis(vec3(0.0, 0.0, 1.0))) < 0.0);
+}
+
+#[test]
+fn what_a_3d_file_leaves_out_is_said() {
+    let mut s = session();
+    let model = animated_scene(&mut s, "left-out.glb");
+    let LayerSource::Model { item } = layer_in(&s, cid(&s), model).source else { panic!() };
+    let said = |s: &mut Session, cmd: &str, p: Value| s.execute(cmd, p).unwrap()["warnings"].to_string();
+    // The layer's reply names the commands that get the rest.
+    let new = said(&mut s, "layer.newModel", json!({"item": item.0}));
+    assert!(new.contains("camera.fromModel") && new.contains("light.fromModel") && new.contains("geometryOptions/animation"), "{new}");
+    assert!(!new.contains("KHR_lights_punctual"), "the lights are read: {new}");
+    // And theirs name what no 3D file brings.
+    assert!(said(&mut s, "camera.fromModel", json!({"layers": [model]})).contains("cameraOptions/zoom"));
+    assert!(said(&mut s, "light.fromModel", json!({"layers": [model]})).contains("lightOptions"));
 }

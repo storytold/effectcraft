@@ -22,15 +22,17 @@ struct Step<'m> {
 }
 
 impl Channel {
-    /// Whether the channel takes more than one value.
+    /// Whether the channel takes more than one value, beyond rounding: however small a move is,
+    /// what it hangs from can enlarge it.
     fn moves(&self) -> bool {
         let w = if self.path == ChannelPath::Rotation { 4 } else { 3 };
         let spline = self.interp == Interp::CubicSpline;
         let stride = if spline { 3 * w } else { w };
         let mut keys = self.values.chunks_exact(stride).take(self.times.len());
         let Some(first) = keys.next() else { return false };
-        keys.any(|k| k.iter().zip(first).any(|(a, b)| (a - b).abs() > 1e-6))
-            || spline && self.times.len() > 1 && first[..w].iter().chain(&first[2 * w..]).any(|v| v.abs() > 1e-6)
+        let size = |k: &[f32]| k.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        keys.any(|k| k.iter().zip(first).any(|(a, b)| (a - b).abs() > 1e-6 * size(k).max(size(first))))
+            || spline && self.times.len() > 1 && first[..w].iter().chain(&first[2 * w..]).any(|v| *v != 0.0)
     }
 }
 

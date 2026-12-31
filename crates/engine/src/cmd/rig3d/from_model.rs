@@ -40,7 +40,7 @@ struct Pose {
     /// The way a camera or light at the node looks, and its picture's down.
     fwd: Vec3,
     down: Vec3,
-    /// Size along the node's own axes.
+    /// Size along the node's own axes; the first is negative for a mirrored node.
     scale: Vec3,
     /// The animation started over (or another clip took over) since the pose before.
     cut: bool,
@@ -50,12 +50,13 @@ impl Pose {
     fn new(time: Tick, w: Mat4, cut: bool) -> Pose {
         let axis = |x, y, z| w.apply_vec(vec3(x, y, z));
         let (right, up, back) = (axis(1.0, 0.0, 0.0), axis(0.0, 1.0, 0.0), axis(0.0, 0.0, 1.0));
+        let mirrored = right.cross(up).dot(back) < 0.0;
         Pose {
             time,
             eye: w.apply(Vec3::ZERO),
             fwd: (back * -1.0).normalize(),
             down: (up * -1.0).normalize(),
-            scale: vec3(right.length(), up.length(), back.length()),
+            scale: vec3(if mirrored { -right.length() } else { right.length() }, up.length(), back.length()),
             cut,
         }
     }
@@ -193,7 +194,7 @@ fn null_layer(proj: &mut Project, c: &Comp, name: &str, poses: &[Pose]) -> Layer
     // A layer parented to it stands on the object at Position 0, 0, 0.
     set(&mut l, "transform/anchor", KV::Vec3([0.0; 3]));
     // 100 % is the object at its largest, so an object that grows from nothing has a size too.
-    let most = poses.iter().fold(Vec3::ZERO, |m, p| vec3(m.x.max(p.scale.x), m.y.max(p.scale.y), m.z.max(p.scale.z)));
+    let most = poses.iter().fold(Vec3::ZERO, |m, p| vec3(m.x.max(p.scale.x.abs()), m.y.max(p.scale.y), m.z.max(p.scale.z)));
     let pct = |v: f64, m: f64| if m > 1e-12 { v / m * 100.0 } else { 100.0 };
     key(&mut l, "transform/position", poses, |p| KV::Vec3(arr(p.eye)));
     key(&mut l, "transform/orientation", poses, |p| KV::Vec3(p.orientation()));
@@ -220,6 +221,10 @@ fn subjects(m: &Model, want: Want) -> Vec<(usize, Subject)> {
         .collect()
 }
 
+fn too_many(cmd: &str) -> EngineError {
+    bad(cmd, format!("too long to key on every frame (more than {MAX_POSES} positions): trim the model layer first"))
+}
+
 fn create(s: &mut Session, p: &Value, want: Want) -> Result<Value> {
     let (cmd, label) = match want {
         Want::Cameras => ("camera.fromModel", "Create Cameras from 3D Model"),
@@ -240,12 +245,17 @@ fn create(s: &mut Session, p: &Value, want: Want) -> Result<Value> {
         let Some(ItemKind::Footage(f)) = s.project.item(item).map(|i| &i.kind) else { continue };
         let Some(m) = s.footage.model(item, f) else { return Err(bad(cmd, format!("can't read the model of `{}`", l.name))) };
         let frames = frames(&comp, l);
+        // Whether to key on each frame is known only below; more frames than this never are.
+        let too_long = usize::try_from(frames.end - frames.start).is_ok_and(|n| n > MAX_POSES);
         let moving_layer = layer_moves(&comp, l);
         let subjects = subjects(&m, want);
         // The clip playing on each frame: one, unless Animation is keyed to change.
-        let times: Vec<Tick> = frames.map(|f| comp.frame_rate.tick_of(f)).collect();
+        let times: Vec<Tick> = if too_long { vec![] } else { frames.map(|f| comp.frame_rate.tick_of(f)).collect() };
         let playing = |t: Tick| ModelClock::of(&ctx.at(t), l).clip;
         let switches = l.props.prop("geometryOptions/animation").is_some_and(|p| p.is_animated() || p.has_expression());
+        if too_long && switches && !subjects.is_empty() {
+            return Err(too_many(cmd));
+        }
         let mut clips = vec![playing(ctx.time)];
         if switches {
             clips.extend(times.iter().map(|t| playing(*t)));
@@ -263,14 +273,14 @@ fn create(s: &mut Session, p: &Value, want: Want) -> Result<Value> {
                 Some((w, (clip, laps)))
             };
             let animated = switches || of_node.iter().any(|(_, motion)| motion.clips().next().is_some());
-            if want == Want::Nulls && !animated && !still {
+            if want == Want::Nulls && !animated && !moving_layer && !still {
                 continue;
             }
             let mut poses = vec![];
-            if (animated || moving_layer) && !times.is_empty() {
+            if (animated || moving_layer) && (too_long || !times.is_empty()) {
                 count = count.saturating_add(times.len());
-                if count > MAX_POSES {
-                    return Err(bad(cmd, format!("too long to key on every frame (more than {MAX_POSES} positions): trim the model layer first")));
+                if too_long || count > MAX_POSES {
+                    return Err(too_many(cmd));
                 }
                 let mut before = None;
                 for t in &times {
@@ -312,7 +322,16 @@ fn create(s: &mut Session, p: &Value, want: Want) -> Result<Value> {
         }
         Ok(made)
     })?;
-    Ok(json!({"layers": made}))
+    // What a 3D file has no place for, so that nobody takes it for complete.
+    let warnings: Vec<&str> = match want {
+        Want::Cameras => vec!["changes of the lens are not imported: if a camera zooms in the 3D scene, key cameraOptions/zoom"],
+        Want::Lights => vec!["changes of a light itself are not imported: if its brightness, colour or cone changes in the 3D scene, key its lightOptions"],
+        Want::Nulls => vec![],
+    };
+    if let Some(w) = warnings.first() {
+        s.toast(format!("{label}: {w}"));
+    }
+    Ok(json!({"layers": made, "warnings": warnings}))
 }
 
 pub(super) fn cameras(s: &mut Session, p: &Value) -> Result<Value> {

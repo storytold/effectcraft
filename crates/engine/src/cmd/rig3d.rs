@@ -496,7 +496,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Cameras from 3D Model",
             ["Layer", "Camera"],
             None,
-            "{comp?, layers?: 3D model layers (default selected)}",
+            "{comp?, layers?: 3D model layers (default selected)} → {layers, warnings: what the file could not carry}",
             has_comp,
             from_model::cameras
         ),
@@ -505,7 +505,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Lights from 3D Model",
             ["Layer", "Light"],
             None,
-            "{comp?, layers?: 3D model layers (default selected)}",
+            "{comp?, layers?: 3D model layers (default selected)} → {layers, warnings: what the file could not carry}",
             has_comp,
             from_model::lights
         ),
