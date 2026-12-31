@@ -909,6 +909,20 @@ fn plan_stretch(layer: &Layer, comp_timescale: u32, comp_name: &str, col: &mut C
     (stretch, time_scale)
 }
 
+/// The Position of a layer with Separate Dimensions as one static property, `None` without them.
+/// The renderer then reads X, Y and Z Position and not the combined Position, which still holds
+/// what it had when they were separated. The parts' own keys and expressions are not written
+/// (`plan_transform` reports them).
+fn joined_position(tr: &effectcraft_project::PropGroup) -> Option<Property> {
+    let x = tr.get("positionX")?;
+    let part = |id: &str| tr.get(id).map_or(0.0, |p| p.value.as_f64());
+    let mut joined = tr.get("position")?.clone();
+    joined.value = effectcraft_keyframe::Value::Vec3([x.value.as_f64(), part("positionY"), part("positionZ")]);
+    joined.keys.clear();
+    joined.expr = None;
+    Some(joined)
+}
+
 /// The Transform properties of a layer that are written.
 fn plan_transform(layer: &Layer, src: &LayerSrc, comp: &Comp, source_size: (u32, u32), cp: &CompPlan, comp_name: &str, col: &mut Collector) -> Vec<PropPlan> {
     let is_text = matches!(src, LayerSrc::Text(_));
@@ -917,10 +931,12 @@ fn plan_transform(layer: &Layer, src: &LayerSrc, comp: &Comp, source_size: (u32,
     let mut props = Vec::new();
     let at = PropAt { comp, comp_name, layer: &layer.name, source: source_size, text: is_text || cam_light || is_shape, null: matches!(src, LayerSrc::Null) };
     if let Some(tr) = layer.transform() {
+        let joined = joined_position(tr);
+        let get = |id: &str| joined.as_ref().filter(|_| id == "position").or_else(|| tr.get(id));
         for kind in PropKind::ALL {
             // A camera's or light's point of interest is After Effects' Anchor Point.
             let id = if cam_light && kind == PropKind::Anchor { "poi" } else { kind.id() };
-            let Some(p) = tr.get(id) else { continue };
+            let Some(p) = get(id) else { continue };
             if let Some(pp) = plan_prop(kind, None, p, at, cp, col) {
                 col.exported.properties += 1;
                 props.push(pp);
@@ -933,7 +949,7 @@ fn plan_transform(layer: &Layer, src: &LayerSrc, comp: &Comp, source_size: (u32,
                 if props.iter().any(|p: &PropPlan| p.kind == kind) {
                     continue;
                 }
-                if let Some(effectcraft_keyframe::Value::Vec3(v)) = tr.get(id).map(|p| &p.value) {
+                if let Some(effectcraft_keyframe::Value::Vec3(v)) = get(id).map(|p| &p.value) {
                     let value: Vec<f64> = v.iter().map(|c| if c.is_finite() { *c } else { 0.0 }).collect();
                     props.push(PropPlan { kind, value, keys: Vec::new(), expr: None });
                     col.exported.properties += 1;

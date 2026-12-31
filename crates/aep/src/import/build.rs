@@ -393,8 +393,10 @@ fn source_layer(f: &crate::Footage, name: &str, col: &mut Collector) -> Option<S
     Some(SourceLayer { index: l.index, name: l.name.clone(), layer_size, ..SourceLayer::default() })
 }
 
-/// How many trailing components of a stored footage path are tried below the project's folder.
-const RELOCATE_DEPTH: usize = 4;
+/// How many trailing components of a stored footage path are tried below the project's folder: more
+/// than real folders nest (After Effects' Collect Files keeps the whole tree below `(Footage)`),
+/// so that only a made-up path is cut short.
+const RELOCATE_DEPTH: usize = 32;
 
 /// The folder part of `path` (either separator), without the last separator.
 fn parent_of(path: &str) -> &str {
@@ -1309,9 +1311,23 @@ mod tests {
         // A share's server and name are its root.
         assert_eq!(relocate(r"\\nas\media\x\clip.mp4", r"E:\new", &at(r"E:\new\media\x\clip.mp4")), None);
         assert_eq!(relocate(r"\\nas\media\x\clip.mp4", r"E:\new", &at(r"E:\new\x\clip.mp4")).as_deref(), Some(r"E:\new\x\clip.mp4"));
-        // At most four components, the longest first.
+        // The longest first.
         let both = |p: &str| p == "/p/b/c/d/e.png" || p == "/p/e.png";
         assert_eq!(relocate("/a/b/c/d/e.png", "/p", &both).as_deref(), Some("/p/b/c/d/e.png"));
+        // After Effects' Collect Files keeps the folder tree below `(Footage)`.
+        let collected = r"C:\a\b\job\(Footage)\d\e\f\g\clip.mov";
+        assert_eq!(relocate(collected, "/p", &at("/p/(Footage)/d/e/f/g/clip.mov")).as_deref(), Some("/p/(Footage)/d/e/f/g/clip.mov"));
+        // A made-up path is tried a bounded number of times.
+        let tried = std::cell::Cell::new(0);
+        let deep = "x/".repeat(10_000) + "clip.mov";
+        assert_eq!(
+            relocate(&deep, "/p", &|_| {
+                tried.set(tried.get() + 1);
+                false
+            }),
+            None
+        );
+        assert_eq!(tried.get(), RELOCATE_DEPTH);
         // A bare root names no file.
         assert_eq!(relocate(r"D:\", "/p", &|_| true), None);
         // On Unix a backslash in the project's folder is part of a name: neither a separator nor trimmed.

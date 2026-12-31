@@ -85,7 +85,7 @@ case; checked against After Effects' own read-back and renders of those projects
   Position_0` / `_1` stored or keyed) arrives as X / Y / Z Position (`positionX`...), with their
   keys; before, the parts were reported and the combined Position's stale keys moved the layer.
 - **Moved footage**: footage missing at its stored path is looked for below the folder the
-  `.aep` is in now, by the last components of the stored path, the longest first (up to four),
+  `.aep` is in now, by the last components of the stored path, the longest first,
   as After Effects finds the footage of a project moved together with it.
   `ImportOptions::project_folder`; `file.importAep` passes the file's folder. The paths found are
   then resolved through the document-path policy like any other stored path.
