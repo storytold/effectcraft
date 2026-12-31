@@ -574,8 +574,8 @@ fn contents_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ctx: &egui::Contex
         mark(!view.alphabetical, "Categories"),
         mark(view.alphabetical, "Alphabetical"),
         "-".into(),
-        format!("    {}", tr("Refresh List")),
-        format!("    {}", tr("Clear Recently Used")),
+        tr("    Refresh List").to_string(),
+        tr("    Clear Recently Used").to_string(),
         "-".into(),
         copy_label.clone(),
     ];
