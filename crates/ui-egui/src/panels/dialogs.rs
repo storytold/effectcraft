@@ -261,34 +261,36 @@ fn modal_offset(ctx: &egui::Context, id: egui::Id, size: egui::Vec2, start: egui
     let offset_id = id.with("offset");
     let room = ((ctx.content_rect().size() - size) * 0.5).max(vec2(0.0, 0.0));
     let mut offset = ctx.data(|d| d.get_temp::<egui::Vec2>(offset_id)).unwrap_or(room * start).clamp(-room, room);
-    let Some(grip) = ctx.read_response(id.with("grip")) else { return offset };
-    let pointer_id = id.with("drag_pointer");
-    let delta = if grip.drag_stopped() {
-        // The release can share a frame with later motion or PointerGone (touch). Stop at
-        // the button event, even if the frame's final pointer is elsewhere or gone.
-        let last = ctx.data_mut(|d| d.remove_temp::<egui::Pos2>(pointer_id));
-        let release = ctx.input(|i| {
-            i.raw.events.iter().find_map(|event| match event {
-                egui::Event::PointerButton { pos, pressed: false, .. } => Some(*pos),
-                _ => None,
-            })
-        });
-        last.zip(release).map(|(from, to)| to - from)
-    } else if grip.dragged() {
-        let (current, origin) = ctx.input(|i| (i.pointer.interact_pos(), i.pointer.press_origin()));
-        let last = if grip.drag_started() { origin } else { ctx.data(|d| d.get_temp::<egui::Pos2>(pointer_id)) };
-        if let Some(pos) = current {
-            ctx.data_mut(|d| d.insert_temp(pointer_id, pos));
-        }
-        last.zip(current).map(|(from, to)| to - from)
-    } else {
-        None
-    };
-    if let Some(delta) = delta {
-        // Store only the movement that fits, so reversing at an edge moves the dialog immediately.
-        offset = (offset + delta).clamp(-room, room);
-        ctx.data_mut(|d| d.insert_temp(offset_id, offset));
+    let grip = id.with("grip");
+    // A release anywhere in the event batch clears Response::dragged(), even when a
+    // subsequent press has already given the title a new drag.
+    let dragging = ctx.is_being_dragged(grip);
+    if !dragging && ctx.drag_stopped_id() != Some(grip) {
+        return offset;
     }
+    let pointer_id = id.with("drag_pointer");
+    let last = ctx.data_mut(|d| d.remove_temp::<egui::Pos2>(pointer_id));
+    let (release, origin, current) = ctx.input(|i| {
+        let release = i.raw.events.iter().find_map(|event| match event {
+            egui::Event::PointerButton { pos, pressed: false, .. } => Some(*pos),
+            _ => None,
+        });
+        (release, i.pointer.press_origin(), i.pointer.interact_pos())
+    });
+    // Stop at the release, before any further motion or PointerGone. If the same grip
+    // was pressed again, only count movement since that press on the new drag.
+    let started = ctx.drag_started_id() == Some(grip);
+    if !started && let (Some(from), Some(to)) = (last, release) {
+        offset = (offset + (to - from)).clamp(-room, room);
+    }
+    if dragging && let Some(to) = current {
+        let from = if started || release.is_some() { origin } else { last };
+        if let Some(from) = from {
+            offset = (offset + (to - from)).clamp(-room, room);
+        }
+        ctx.data_mut(|d| d.insert_temp(pointer_id, to));
+    }
+    ctx.data_mut(|d| d.insert_temp(offset_id, offset));
     offset
 }
 
