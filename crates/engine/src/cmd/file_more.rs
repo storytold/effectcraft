@@ -251,12 +251,15 @@ fn new_comp_from_selection(s: &mut Session, p: &Value) -> Result<Value> {
                 sequence.as_ref().filter(|q| q["overlap"] == true).map_or(Tick::ZERO, |q| Tick::from_seconds_f64(q["duration"].as_f64().unwrap_or(1.0)));
             // (a source's length is whole frames here as in its layer: one rule for both, so the
             // composition neither loses its last picture nor renders one the layer does not reach)
-            // Stills too, and each source gets its layer's one frame at least.
+            // A still keeps the typed length, unless it is sequenced with a movie: there its
+            // layer's whole frames move what follows.
+            let mixed = g.len() > 1 && sequence.is_some() && g.iter().any(|i| source(*i).is_some());
             let duration = |i: ItemId| {
                 let still = Tick::from_seconds_f64(still);
                 match (proj.item(i), source(i)) {
                     (Some(item), Some(d)) => crate::cmd::layer::source_frames(rate, item, d),
-                    _ => crate::cmd::layer::covering_frames(rate, still),
+                    _ if mixed => crate::cmd::layer::covering_frames(rate, still),
+                    _ => still,
                 }
                 .max(rate.frame_duration())
             };
