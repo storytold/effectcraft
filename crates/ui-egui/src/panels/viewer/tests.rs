@@ -235,6 +235,10 @@ fn moving_shape_controls_follow_the_displayed_frame() {
     display(&mut h, middle);
     h.run_steps(2);
     let between = controls(&h);
+    let pos = pos + vec2(0.0, 48.0);
+    h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.step();
+    assert_eq!(controls(&h), wireframe, "release restores live handles even before the final picture arrives");
     let latest = h.state().frame_key(cid, 0, 1.0);
     display(&mut h, latest);
     h.run_steps(2);

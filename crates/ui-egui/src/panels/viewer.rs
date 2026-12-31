@@ -709,6 +709,8 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
             && app.session.state.viewer.fast_previews != effectcraft_engine::commands::viewer_cmds::FastPreviews::Wireframe
             && key.comp == v.cid.0
             && key.frame == comp.frame_rate.frame_at(time)
+            // This phase runs before phase_stopped clears the gesture on release.
+            && ui.input(|i| i.pointer.primary_down())
             && matches!(ui.data(|d| d.get_temp::<Gesture>(v.gid)), Some(Gesture::Move { .. }))
             && key.view == app.view_hash(v.cid)
             && !vt::showing_snapshot(app, &ctx)
