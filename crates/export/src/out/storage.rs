@@ -422,6 +422,32 @@ impl NewOutput {
         self.staged = None;
         still_named(id, &self.path)
     }
+
+    /// [`Self::publish`], keeping the finished file where another file took its name meanwhile:
+    /// under a free numbered name beside it, else (every number taken, or the name too long with
+    /// one) where it was rendered. Returns where it is when that is not the asked name.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn publish_or_keep(&mut self, dir: &CleanupDir) -> io::Result<Option<String>> {
+        let Err(mut error) = self.publish(dir) else { return Ok(None) };
+        if error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(error);
+        }
+        let asked = self.path.clone();
+        for n in 2..1000 {
+            self.path = numbered(&asked, n);
+            match self.publish(dir) {
+                Ok(()) => return Ok(Some(self.path.clone())),
+                Err(e) => error = e,
+            }
+            if error.kind() != io::ErrorKind::AlreadyExists {
+                break;
+            }
+        }
+        match &self.staged {
+            Some(staged) => Ok(Some(staged.to_string_lossy().into_owned())),
+            None => Err(error),
+        }
+    }
 }
 
 enum Direct {
@@ -1091,19 +1117,8 @@ impl Written {
             for (index, output) in self.created.iter_mut().enumerate().filter(|(_, output)| output.staged.is_some()) {
                 let dir = self.cleanup.get(parent(Path::new(&output.path))).ok_or_else(|| export_io("missing staging directory"))?;
                 let asked = output.path.clone();
-                // The file is whole: where another file took its name meanwhile, it is kept
-                // under a free one beside it instead of being thrown away with the job.
-                let mut published = output.publish(dir);
-                for n in 2..1000 {
-                    if !matches!(&published, Err(e) if e.kind() == io::ErrorKind::AlreadyExists) {
-                        break;
-                    }
-                    output.path = numbered(&asked, n);
-                    published = output.publish(dir);
-                }
-                published.map_err(|e| export_io(format!("cannot publish {asked}: {e}")))?;
-                if output.path != asked {
-                    kept = Some((index, asked, output.path.clone()));
+                if let Some(at) = output.publish_or_keep(dir).map_err(|e| export_io(format!("cannot publish {asked}: {e}")))? {
+                    kept = Some((index, asked, at));
                     break;
                 }
                 check_stop()?;
