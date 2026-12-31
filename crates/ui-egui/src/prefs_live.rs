@@ -105,7 +105,9 @@ pub fn dropped_files(app: &mut EffectcraftApp, ui: &egui::Ui, bounds: Rect) {
     // Only a drop on the Project panel merges projects (#4000). Native floating windows
     // have their own pointer coordinates, and keyboard focus is not a drop target.
     let import_projects = !proj.is_empty()
-        && !handed_by_a_floating_window
+        && !app.ui.start_screen
+        && !app.forwarded.has_window_drop
+        && app.ui.dock.is_docked(crate::dock::PanelKind::Project)
         && ctx.input(|i| i.pointer.hover_pos()).is_some_and(|pos| {
             app.dock_rects
                 .iter()
@@ -114,12 +116,20 @@ pub fn dropped_files(app: &mut EffectcraftApp, ui: &egui::Ui, bounds: Rect) {
                 .is_some_and(|(panel, _)| *panel == crate::dock::PanelKind::Project)
         });
 
+    // Import selects the new folder. Do not change the target of a pending command
+    // (for example Delete Project Items), even through another file in the same drop.
+    if import_projects && app.floats_blocked(&ctx) {
+        let skipped = proj.len() + rest.len() + skipped;
+        app.ui.status = crate::i18n::tr_args("Skipped {} more file(s) while a dialog is open; import them again after it", &[&skipped]);
+        return;
+    }
+
     if !import_projects && proj.len() > 1 {
         errors.push(crate::i18n::tr_args("Only one project can be opened per drop; skipped {} more", &[&proj.len().saturating_sub(1)]));
     }
     // While the After Effects losses prompt waits, opening a project would replace it (and the
     // project the answer imports into): the project waits for the answer, dropped again after it.
-    let proj = if !import_projects && crate::panels::aep_losses::asking(app) && !proj.is_empty() {
+    let proj = if crate::panels::aep_losses::asking(app) && !proj.is_empty() {
         errors.push(crate::i18n::tr_args("Skipped {} more file(s) while a dialog is open; import them again after it", &[&1]));
         Vec::new()
     } else {
