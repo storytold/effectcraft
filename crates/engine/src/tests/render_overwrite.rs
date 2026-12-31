@@ -966,3 +966,21 @@ fn items_refused_for_footage_are_not_compared_with_each_other() {
     assert_eq!(f.read("clip.mov"), SOURCE);
     assert_eq!(f.read("ok.mp4"), RENDERED);
 }
+
+/// What the file system will not take is said by the check before the start, not after the
+/// render has begun.
+#[test]
+fn preflight_names_an_output_the_file_system_will_not_take() {
+    let mut f = Fixture::new("blocked-output");
+    f.comp("Main");
+    std::fs::create_dir(f.path("folder.mp4")).unwrap();
+    f.write("notes", b"a file");
+    for output in [f.text("folder.mp4"), f.path("notes").join("out.mp4").to_string_lossy().into_owned()] {
+        f.s.execute("renderQueue.add", json!({"output": output})).unwrap();
+    }
+    let check = f.s.execute("renderQueue.preflight", json!({})).unwrap();
+    assert_eq!(check["ready"], false, "{check}");
+    assert_eq!(check["problems"].as_array().map(Vec::len), Some(2), "{check}");
+    assert!(f.render(json!({})).is_err());
+    assert!(f.exported().is_empty(), "nothing is started");
+}

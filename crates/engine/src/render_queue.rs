@@ -824,6 +824,41 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
     s.finished = true;
 }
 
+/// Outputs the file system will not take: a folder or a link where a single file goes, or a file
+/// where a folder has to be. One entry per item, for items not in `refused` already.
+fn blocked_outputs(items: &[Vec<PlannedOutput>], refused: &[crate::output_guard::Refused]) -> Vec<crate::output_guard::Refused> {
+    let mut blocked: Vec<crate::output_guard::Refused> = Vec::new();
+    // The web has no file system to ask.
+    if cfg!(target_arch = "wasm32") {
+        return blocked;
+    }
+    for PlannedOutput { item, path, .. } in items.iter().flatten() {
+        if refused.iter().chain(&blocked).any(|r| r.item == item.id) {
+            continue;
+        }
+        let path = std::path::Path::new(path);
+        // A sequence's path is the frame pattern, not a file.
+        let at_path = std::fs::symlink_metadata(path).ok().filter(|_| !item.output.format.is_sequence()).and_then(|meta| {
+            if meta.is_dir() {
+                Some(format!("{} is a folder, not a file", path.display()))
+            } else if meta.file_type().is_symlink() {
+                Some(format!("{} is a link: a render does not write through links", path.display()))
+            } else {
+                None
+            }
+        });
+        // The nearest part of the folder path that exists has to be a folder.
+        let reason = at_path.or_else(|| {
+            let (folder, meta) = path.ancestors().skip(1).find_map(|a| std::fs::metadata(a).ok().map(|m| (a, m)))?;
+            (!meta.is_dir()).then(|| format!("{} is a file, so no folder can be made there", folder.display()))
+        });
+        if let Some(reason) = reason {
+            blocked.push(crate::output_guard::Refused { item: item.id, reason });
+        }
+    }
+    blocked
+}
+
 /// The Render Settings of a queued item that decide which layers its render draws.
 #[derive(Clone, Copy, PartialEq)]
 struct QueuedRules {
@@ -1192,6 +1227,8 @@ impl Session {
         let replacing = self.check_outputs(&items);
         let unreadable = if allow_missing { Vec::new() } else { self.unreadable_footage(&items, &replacing) };
         let mut refused: Vec<crate::output_guard::Refused> = replacing.iter().chain(&unreadable).cloned().collect();
+        let blocked = blocked_outputs(&items, &refused);
+        refused.extend(blocked);
         let mut duplicates = self.duplicate_outputs(&items, &refused)?;
         while !allow_missing && !duplicates.is_empty() {
             let conflicts = self.deferred_conflicts(&items, &duplicates);

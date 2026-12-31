@@ -289,6 +289,8 @@ A dry run does not reserve paths, grant overwrite permission or test the encoder
 Dispatch repeats the checks against the current project and files.
 
 `ready` is true when at least one output is planned and no item has a problem.
+An item whose output is a folder or a link, or lies inside a path where a file stands, is a
+problem.
 `outputs` lists each runnable item's resolved path, one-based module and segment,
 frame count and, for sequences, `firstFrame`. The path keeps the frame pattern.
 `problems` lists refused items and their statuses. A collision between runnable
