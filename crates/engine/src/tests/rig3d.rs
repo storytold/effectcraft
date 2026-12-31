@@ -524,3 +524,145 @@ fn environment_background_draws_the_sky_through_the_camera() {
     s.execute("edit.undo", json!({})).unwrap();
     assert!(s.active_comp().unwrap().layer(bg.id).is_none());
 }
+
+// ---------------------------------------------------------------- layers that follow a model's animation
+
+/// A scene as Blender writes it: every object's movement in a clip of its own. The box slides
+/// (clip 1); the camera slides and tips over with a lamp on it (clip 2, 1 s); the rock stays.
+fn animated_scene(s: &mut Session, name: &str) -> u64 {
+    let floats: Vec<f32> = [
+        &[0.0, 1.0][..],                                      // times
+        &[0.0, 0.0, 0.0, 0.0, 2.0, 0.0],                      // box: up 2
+        &[0.0, 0.0, 5.0, 4.0, 0.0, 5.0],                      // camera: right 4
+        &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.5, 0.75f32.sqrt()], // camera: rolls 60 degrees
+    ]
+    .concat();
+    let mut bin: Vec<u8> = floats.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let view = |at: usize, len: usize| json!({"buffer": 0, "byteOffset": at * 4, "byteLength": len * 4});
+    let accessor =
+        |view: usize, count: usize, kind: &str| json!({"bufferView": view, "componentType": 5126, "count": count, "type": kind, "min": [0], "max": [1]});
+    let sampler = |out: usize| json!({"input": 0, "output": out, "interpolation": "LINEAR"});
+    let mut scene = json!({
+        "asset": {"version": "2.0"},
+        "scenes": [{"nodes": [0, 1, 2]}],
+        "nodes": [
+            {"name": "Box"},
+            {"name": "ShotCam", "camera": 0, "translation": [0, 0, 5], "children": [3]},
+            {"name": "Rock", "translation": [1, 0, 0]},
+            {"name": "Lamp", "extensions": {"KHR_lights_punctual": {"light": 0}}}
+        ],
+        "cameras": [{"type": "perspective", "name": "Shot", "perspective": {"yfov": 0.6, "znear": 0.1}}],
+        "extensions": {"KHR_lights_punctual": {"lights": [{"type": "spot", "name": "Lamp", "spot": {"outerConeAngle": 0.4}}]}},
+        "buffers": [{"byteLength": bin.len()}],
+        "bufferViews": [view(0, 2), view(2, 6), view(8, 6), view(14, 8)],
+        "accessors": [accessor(0, 2, "SCALAR"), accessor(1, 2, "VEC3"), accessor(2, 2, "VEC3"), accessor(3, 2, "VEC4")],
+        "animations": [
+            {"name": "BoxAction", "samplers": [sampler(1)], "channels": [{"sampler": 0, "target": {"node": 0, "path": "translation"}}]},
+            {"name": "ShotCamAction", "samplers": [sampler(2), sampler(3)], "channels": [
+                {"sampler": 0, "target": {"node": 1, "path": "translation"}},
+                {"sampler": 1, "target": {"node": 1, "path": "rotation"}}
+            ]}
+        ]
+    });
+    for a in scene["accessors"].as_array_mut().unwrap().iter_mut().skip(1) {
+        a.as_object_mut().unwrap().retain(|k, _| k != "min" && k != "max");
+    }
+    let mut text = scene.to_string().into_bytes();
+    text.resize(text.len().next_multiple_of(4), b' ');
+    bin.resize(bin.len().next_multiple_of(4), 0);
+    let mut glb = b"glTF".to_vec();
+    for v in [2, 12 + 8 + text.len() + 8 + bin.len(), text.len()] {
+        glb.extend((v as u32).to_le_bytes());
+    }
+    glb.extend(b"JSON");
+    glb.extend(&text);
+    glb.extend((bin.len() as u32).to_le_bytes());
+    glb.extend(b"BIN\0");
+    glb.extend(&bin);
+    let dir = std::env::temp_dir().join(format!("ec-rig3d-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, glb).unwrap();
+    s.execute("layer.newModel", json!({"path": path.to_string_lossy()})).unwrap()["layer"].as_u64().unwrap()
+}
+
+/// World (eye, forward, down) of a layer at `t` seconds.
+fn seen_at(s: &Session, id: u64, t: f64) -> (Vec3, Vec3, Vec3) {
+    let c = cid(s);
+    let comp = s.project.comp(c).unwrap();
+    layer_frame(&EvalCtx::new(&s.project, c, comp, Tick::from_seconds_f64(t)), comp.layer(LayerId(id)).unwrap())
+}
+
+#[test]
+fn a_models_camera_and_light_arrive_with_their_moves() {
+    let mut s = session();
+    let model = animated_scene(&mut s, "camera-move.glb");
+    let unit = layer_in(&s, cid(&s), model).props.prop("geometryOptions/unitScale").unwrap().value.as_f64();
+    // The layer plays the box's clip; the camera moves in the other one.
+    let cam = s.execute("camera.fromModel", json!({"layers": [model]})).unwrap()["layers"][0].as_u64().unwrap();
+    let (start, ..) = seen_at(&s, cam, 0.0);
+    let (half, fwd, down) = seen_at(&s, cam, 0.5);
+    assert!((half - start - vec3(2.0 * unit, 0.0, 0.0)).length() < 0.01, "{start:?} {half:?}");
+    assert!((fwd - vec3(0.0, 0.0, 1.0)).length() < 1e-3, "{fwd:?}");
+    // Half of a 60 degree roll: the picture's down is 30 degrees off, to one side.
+    assert!((down.y - 30f64.to_radians().cos()).abs() < 1e-3 && down.x.abs() > 0.4, "{down:?}");
+    // The layer loops, so the camera jumps back with it and doesn't sweep back between frames.
+    let (end, ..) = seen_at(&s, cam, 0.99);
+    assert!(end.x - start.x > 3.5 * unit, "{end:?}");
+    assert!((seen_at(&s, cam, 1.5).0 - half).length() < 0.01);
+    // The lamp on the camera goes where the camera goes and shines where it looks.
+    let lamp = s.execute("light.fromModel", json!({"layers": [model]})).unwrap()["layers"][0].as_u64().unwrap();
+    for t in [0.0, 0.5, 0.99] {
+        let (at, aim, _) = seen_at(&s, lamp, t);
+        let (eye, fwd, _) = seen_at(&s, cam, t);
+        assert!((at - eye).length() < 0.01 && (aim - fwd).length() < 1e-3, "{t}: {at:?} {eye:?} {aim:?}");
+    }
+}
+
+#[test]
+fn a_camera_follows_the_layers_animation_settings() {
+    let mut s = session();
+    let model = animated_scene(&mut s, "camera-settings.glb");
+    let set =
+        |s: &mut Session, name: &str, v: Value| s.execute("prop.set", json!({"layer": model, "path": format!("geometryOptions/{name}"), "value": v})).unwrap();
+    let camera = |s: &mut Session| s.execute("camera.fromModel", json!({"layers": [model]})).unwrap()["layers"][0].as_u64().unwrap();
+    set(&mut s, "loopAnimation", json!(false));
+    set(&mut s, "animationSpeed", json!(200));
+    let cam = camera(&mut s);
+    let at = |s: &Session, id: u64, t: f64| seen_at(s, id, t).0;
+    let end = at(&s, cam, 1.9);
+    assert!((at(&s, cam, 0.5) - end).length() < 0.01, "at double speed the move is over after half a second");
+    assert!((at(&s, cam, 0.25) - end).length() > 1.0);
+    let keys = layer_in(&s, cid(&s), cam).props.prop("transform/position").unwrap().keys.len();
+    assert!(keys < 20, "the still end has no keys: {keys}");
+    // Without an animation the model stands still, and so does the camera.
+    set(&mut s, "animation", json!(0));
+    let still = camera(&mut s);
+    assert!(!layer_in(&s, cid(&s), still).props.any_animated());
+}
+
+#[test]
+fn nulls_follow_the_objects_that_move() {
+    let mut s = session();
+    let model = animated_scene(&mut s, "objects.glb");
+    let unit = layer_in(&s, cid(&s), model).props.prop("geometryOptions/unitScale").unwrap().value.as_f64();
+    let made = |s: &Session, r: &Value| -> Vec<Layer> { r["layers"].as_array().unwrap().iter().map(|v| layer_in(s, cid(s), v.as_u64().unwrap())).collect() };
+    let r = s.execute("layer.nullsFromModel", json!({"layers": [model]})).unwrap();
+    let nulls = made(&s, &r);
+    assert_eq!(nulls.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Box"]);
+    let pos = |t: f64| Vec3::from(nulls[0].props.prop("transform/position").unwrap().value_at(Tick::from_seconds_f64(t)).as_vec3());
+    // Up in the model is up on screen.
+    assert!((pos(0.5) - pos(0.0) - vec3(0.0, -unit, 0.0)).length() < 0.01);
+    // What is parented to it at 0, 0, 0 is on the object.
+    let c = cid(&s);
+    let ctx = EvalCtx::new(&s.project, c, s.project.comp(c).unwrap(), Tick::from_seconds_f64(0.5));
+    assert!((ctx.world_matrix(&nulls[0]).apply(Vec3::ZERO) - pos(0.5)).length() < 1e-6);
+    // An upright object gives an upright null: text parented to it faces the viewer.
+    assert!(close3(v3(&nulls[0], "transform/orientation"), [0.0; 3], 1e-6) && close3(v3(&nulls[0], "transform/scale"), [100.0; 3], 1e-6));
+    let r = s.execute("layer.nullsFromModel", json!({"layers": [model], "still": true})).unwrap();
+    assert!(made(&s, &r).iter().any(|l| l.name == "Rock"));
+    // The rigged scene has nothing that moves.
+    let still = rigged_model(&mut s);
+    let e = s.execute("layer.nullsFromModel", json!({"layers": [still]})).unwrap_err().to_string();
+    assert!(e.contains("nothing in the model moves"), "{e}");
+}
