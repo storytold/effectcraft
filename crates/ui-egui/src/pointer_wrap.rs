@@ -16,6 +16,8 @@ struct State {
     /// frame's end.
     #[cfg(any(not(target_arch = "wasm32"), test))]
     waits_since: Option<f64>,
+    /// The offset the drag ended with, for the frame of its last step ([`wrapped_by`]).
+    ended: Vec2,
     /// A number scrub ends its Undo group when it ends; a viewer drag keeps its own merge key.
     closes_undo: bool,
     /// The gesture runs on the middle button.
@@ -164,6 +166,13 @@ pub(crate) fn track_viewer(response: &Response, button: PointerButton) {
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn track_viewer(_response: &Response, _button: PointerButton) {}
 
+/// How far the tracked drag's continuous line is from the real pointer: zero until the drag wraps,
+/// then the screens it has crossed, pointing the way it left. Holds in the frame that ends the drag too.
+pub(crate) fn wrapped_by(ctx: &Context) -> Vec2 {
+    let state = ctx.data(|d| d.get_temp::<State>(state_id())).unwrap_or_default();
+    state.offset + state.ended
+}
+
 /// Keep egui's drag coordinates continuous while the visible native pointer wraps.
 /// Rebase only when the OS acknowledges a successful warp: queued events from before
 /// it must not be interpreted as another monitor-width movement. A coalesced event
@@ -280,6 +289,7 @@ pub(crate) fn prepare_input(ctx: &Context, raw: &mut RawInput, injected: bool) -
             return committed && !was_active;
         }
         *state = State {
+            ended: if real_pos.is_some() { state.offset } else { Vec2::ZERO },
             #[cfg(any(not(target_arch = "wasm32"), test))]
             disabled: touch,
             ..Default::default()

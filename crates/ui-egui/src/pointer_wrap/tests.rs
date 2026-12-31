@@ -667,6 +667,130 @@ fn viewer_moves_scales_rotations_anchor_drags_and_pans_carry_on_across_the_scree
     }
 }
 
+/// The Rotation tool pulled off one edge of the screen and in again on the
+/// other, lap after lap, with a hand that drifts sideways, so the pointer comes past the anchor
+/// point now on one side and now on the other: every lap goes on turning the layer the way it was
+/// going, as far as the lap before, and pulled back over the same edges, onto the first screen and
+/// on, it turns back all the way. The cursor's jump adds nothing and the button's last step counts
+/// as any other. Breaks if a wrapped drag takes the pointer's angle
+/// round the anchor point: on the continuous line it turned slower and slower, and where the pointer
+/// is on the screen it turned back as soon as the pointer passed on the other side.
+#[test]
+fn a_rotation_keeps_its_pace_and_way_however_often_the_drag_crosses_the_screen() {
+    use crate::state::Tool;
+    let pulls = [vec2(10.0, 0.0), vec2(10.0, -0.3), vec2(10.0, 0.4), vec2(-10.0, 0.3), vec2(0.4, 10.0), vec2(-0.4, -10.0)];
+    for pull in pulls {
+        let name = format!("pulled by {pull:?}");
+        let (session, solid) = viewer_session();
+        let mut rig = AppRig::new(session);
+        rig.app.ui.tool = Tool::Rotate;
+        for _ in 0..6 {
+            rig.step(vec![]);
+        }
+        let anchor = rig.at([320.0, 180.0]);
+        let radius = 60.0;
+        // Beside the anchor point, square to the pull.
+        let press = anchor + if pull.x.abs() > pull.y.abs() { vec2(0.0, radius) } else { vec2(radius, 0.0) };
+        let turn = |rig: &AppRig| prop(rig, solid, "transform/rotation");
+        let undo = rig.undo_steps();
+        rig.step(vec![Event::PointerMoved(press)]);
+        rig.button(press, PointerButton::Primary, true);
+        // (a pointer stops short of the far edges, so a wrap there is not the mirror of one here)
+        let inside = Rect::from_min_max(Pos2::ZERO, pos2(1599.0, 999.0));
+        let (mut real, mut laps, mut lap_start) = (press, vec![], None);
+        for _ in 0..4000 {
+            real = inside.clamp(real + pull);
+            let Some(to) = rig.step(vec![Event::PointerMoved(real)]) else { continue };
+            let edge = turn(&rig);
+            rig.step(vec![Event::PointerMoved(to)]);
+            assert!((turn(&rig) - edge).abs() < 1e-3, "{name}: the jump itself turns nothing");
+            if let Some(from) = lap_start.replace(edge) {
+                laps.push(edge - from);
+            }
+            real = to;
+            if laps.len() == 4 {
+                break;
+            }
+        }
+        assert_eq!(laps.len(), 4, "{name}: the drag crosses the screen again and again");
+        let first = laps[0];
+        assert!(first.abs() > 90.0, "{name}: a lap turns the layer well round: {laps:?}");
+        assert!(laps.iter().all(|l| (l - first).abs() < 0.15 * first.abs()), "{name}: every lap turns it as far as the first: {laps:?}");
+        assert!(lap_start.is_some_and(|end| (end - laps.iter().sum::<f64>()) * first >= 0.0), "{name}: the way it turned before the first wrap");
+        // Back over every edge it crossed, onto the first screen and 600 points on.
+        let (mut wraps, mut before) = (0, turn(&rig));
+        for _ in 0..4000 {
+            real = inside.clamp(real - pull);
+            let jump = rig.step(vec![Event::PointerMoved(real)]);
+            let now = turn(&rig);
+            assert!((now - before) * first <= 1e-3, "{name}: pulled back it turned on, from {before} to {now}, after {wraps} edges");
+            before = now;
+            if let Some(to) = jump {
+                rig.step(vec![Event::PointerMoved(to)]);
+                real = to;
+                wraps += 1;
+            }
+            if wraps == 5 && (real - press).dot(pull.normalized()) < 200.0 {
+                break;
+            }
+        }
+        assert_eq!(wraps, 5, "{name}: back on the first screen");
+        // And the button's last step, on the move.
+        let at = turn(&rig);
+        rig.step(vec![Event::PointerMoved(real - pull)]);
+        let step = turn(&rig) - at;
+        assert!(step * first < 0.0, "{name}: it still turns back: {step}");
+        rig.button(real - pull * 2.0, PointerButton::Primary, false);
+        rig.step(vec![]);
+        assert!((turn(&rig) - at - step * 2.0).abs() < 0.1 * step.abs(), "{name}: the step of the release counts as any other");
+        assert_eq!(rig.undo_steps(), undo + 1, "{name}: one undo step");
+    }
+}
+
+/// The Rotation tool turned by going round and round the anchor point so wide that every
+/// round goes off the top of the screen and in again: each round is one full turn, as it is when
+/// the round stays on the screen. Breaks if every wrap makes the drag a slider: the way there and
+/// the way back then cancel out and the layer only swings.
+#[test]
+fn a_hand_going_round_the_anchor_point_turns_a_full_turn_a_round_over_the_screens_edge() {
+    use crate::state::Tool;
+    let (session, solid) = viewer_session();
+    let mut rig = AppRig::new(session);
+    rig.app.ui.tool = Tool::Rotate;
+    for _ in 0..6 {
+        rig.step(vec![]);
+    }
+    let anchor = rig.at([320.0, 180.0]);
+    let grab = 60.0;
+    let turn = |rig: &AppRig| prop(rig, solid, "transform/rotation");
+    let press = anchor + vec2(grab, 0.0);
+    rig.step(vec![Event::PointerMoved(press)]);
+    rig.button(press, PointerButton::Primary, true);
+    // To the right, 60 points further out than the top of the screen is, then round and round.
+    let radius = anchor.y + 60.0;
+    let inside = Rect::from_min_max(Pos2::ZERO, pos2(1599.0, 999.0));
+    assert!(inside.shrink(20.0).x_range().contains(anchor.x + radius), "the way out stays on the screen: {anchor:?}");
+    let mut path: Vec<Pos2> = (1..=20).map(|i| anchor + vec2(grab + (radius - grab) * i as f32 / 20.0, 0.0)).collect();
+    path.extend((1..=3 * 120).map(|i| anchor + egui::Vec2::angled((i as f32 * 3.0).to_radians()) * radius));
+    let (mut real, mut last, mut wraps, mut rounds) = (press, press, 0, vec![]);
+    for (i, p) in path.into_iter().enumerate() {
+        real = inside.clamp(real + (p - last));
+        last = p;
+        if let Some(to) = rig.step(vec![Event::PointerMoved(real)]) {
+            rig.step(vec![Event::PointerMoved(to)]);
+            real = to;
+            wraps += 1;
+        }
+        if i >= 20 && (i - 19) % 120 == 0 {
+            rounds.push(turn(&rig));
+        }
+    }
+    assert!(wraps >= 6, "every round goes over the edge and back: {wraps}");
+    for (n, turned) in rounds.iter().enumerate() {
+        assert!((turned - 360.0 * (n + 1) as f64).abs() < 30.0, "a full turn a round: {rounds:?}");
+    }
+}
+
 #[test]
 fn control_drag_survives_the_native_buttons_up_snapshot() {
     use craft_window::system::{FakeSystem, HeldButtons};
