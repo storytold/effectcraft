@@ -55,6 +55,7 @@ fn video_preview_last_position(ctx: &egui::Context, opening: bool, seen: Option<
 /// layout to use the current viewer rectangle for drops that also add layers.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn dropped_files(app: &mut EffectcraftApp, ui: &egui::Ui, bounds: Rect) {
+    use crate::dock::WorkspaceExt as _;
     use egui::{Align2, Stroke, StrokeKind, vec2};
 
     let ctx = ui.ctx().clone();
