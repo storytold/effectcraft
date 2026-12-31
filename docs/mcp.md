@@ -32,7 +32,7 @@ session leaves the others out, and doesn't follow a link once it leads away from
 link may spell its target through a root as it was given or as it resolves, in the same case).
 Over the bridge, where the desktop app lists the folder, a command that would take such a file is
 refused: an import, a timeline's import, setting a proxy and File Info. Replace Footage and the
-commands that read footage again (`file.reloadFootage`, `footage.reloadChanged`,
+commands that read footage again (`file.reloadFootage`, `file.readFootageColor`, `footage.reloadChanged`,
 `footage.check`) are refused outright there: run them in a `--headless` session. The timeline
 import also runs on its own, not in a batch.
 `prefs.set` can't turn on Automatically Reload Footage ▸ All Footage there. The app's own

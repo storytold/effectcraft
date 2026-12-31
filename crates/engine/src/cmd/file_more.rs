@@ -13,6 +13,11 @@ use super::{CommandSpec, always, b_p, bad, f_p, given_items, has_comp, has_proje
 use crate::sequence::SequenceOptions;
 use crate::{EngineError, Result, Session, cmd, query};
 
+fn has_movie_selection(s: &Session) -> std::result::Result<(), String> {
+    let movie = |i: &ItemId| matches!(s.project.item(*i).map(|x| &x.kind), Some(ItemKind::Footage(f)) if f.kind == effectcraft_project::FootageKind::Video);
+    if s.state.project_selection.iter().any(movie) { Ok(()) } else { Err("select movie footage in the Project panel".into()) }
+}
+
 fn has_footage_selection(s: &Session) -> std::result::Result<(), String> {
     if selected_footage(s).is_empty() { Err("select footage in the Project panel".into()) } else { Ok(()) }
 }
@@ -1578,6 +1583,12 @@ fn reload(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"reloaded": n}))
 }
 
+fn read_color(s: &mut Session, p: &Value) -> Result<Value> {
+    let items = items_p(s, p)?;
+    let n = crate::footage_reload::read_color(s, &items)?;
+    Ok(json!({"changed": n}))
+}
+
 fn reveal_in_finder(s: &mut Session, p: &Value) -> Result<Value> {
     let item = *items_p(s, p)?.first().ok_or_else(|| bad("file.revealInFinder", "select footage"))?;
     let path = match s.project.item(item).map(|x| &x.kind) {
@@ -1740,6 +1751,15 @@ pub fn specs() -> Vec<CommandSpec> {
             replace_with_solid
         ),
         cmd!("file.reloadFootage", "Reload Footage", ["File"], Some("Cmd+Alt+L"), "{items?|item?}", has_footage_selection, reload),
+        cmd!(
+            "file.readFootageColor",
+            "Read Color from File",
+            ["File"],
+            None,
+            "{items?|item?} — give movie footage the colour profile its file would import with (Reload Footage keeps the saved one). One undo step; returns {changed}",
+            has_movie_selection,
+            read_color
+        ),
         cmd!("file.revealInFinder", "Reveal in Finder", ["File"], None, "{item?}", has_footage_selection, reveal_in_finder),
     ]
 }

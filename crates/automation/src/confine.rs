@@ -472,6 +472,7 @@ impl Confinement {
                     | "file.relinkFootage"
                     | "file.replaceFootage"
                     | "file.reloadFootage"
+                    | "file.readFootageColor"
                     | "footage.reloadChanged"
             )
         {

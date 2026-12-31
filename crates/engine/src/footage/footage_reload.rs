@@ -266,6 +266,58 @@ pub fn reload_items(s: &mut Session, ids: &[ItemId]) -> crate::Result<usize> {
     Ok(reload(s, ids, true)?.0)
 }
 
+/// File ▸ Read Color from File: give movie items `ids` the colour profile their files would import
+/// with now; a reload keeps the saved one. Nothing else about the item changes. One undo step;
+/// returns how many items changed.
+pub(crate) fn read_color(s: &mut Session, ids: &[ItemId]) -> crate::Result<usize> {
+    let Some(importer) = s.importer.clone() else {
+        return Err(crate::EngineError::Other("media import is not available in this build".into()));
+    };
+    importer.reload_begins(&s.project);
+    let (mut updates, mut unread) = (vec![], false);
+    for i in ids {
+        let Some(ItemKind::Footage(f)) = s.project.item(*i).map(|x| &x.kind) else { continue };
+        if f.kind != FootageKind::Video {
+            continue;
+        }
+        let probed =
+            s.stored_paths.check(f).map_err(|(p, why)| crate::doc_path::refusal(&p, why)).and_then(|_| importer.probe_reload(&f.path, f.mpeg_picture_clock));
+        match probed {
+            Ok((p, _)) if p.color_profile != f.color_profile => {
+                let mut nf = f.clone();
+                nf.tone_map_hdr = f.tone_map_hdr_with(p.color_profile);
+                (nf.color_profile, nf.color_profile_detected) = (p.color_profile, p.color_profile_detected);
+                updates.push((*i, nf));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                unread = true;
+                // (The refusal of a second picture clock names the file itself.)
+                let said = e.strip_prefix(PICTURE_CLOCK_SIBLING_CONFLICT).map_or_else(|| format!("{}: {e}", f.path), str::to_string);
+                s.events.push(crate::Event::Toast { message: format!("Read Color from File: {said}"), error: true });
+            }
+        }
+    }
+    let n = updates.len();
+    if n > 0 {
+        s.edit("Read Color from File", None, |proj, _| {
+            for (i, f) in updates {
+                if let Some(it) = proj.item_mut(i) {
+                    it.kind = ItemKind::Footage(f);
+                }
+            }
+            Ok(())
+        })?;
+    }
+    match n {
+        0 if !unread => s.toast("The color already matches the file."),
+        0 => {}
+        1 => s.toast("1 item now uses its file's color."),
+        _ => s.toast(format!("{n} items now use their file's color.")),
+    }
+    Ok(n)
+}
+
 /// The files of items `ids` whose run a reload finds again in their folder: the sequences whose
 /// stored path is followed (`reload`).
 pub(crate) fn run_paths(s: &Session, ids: &[ItemId]) -> Vec<String> {
@@ -1046,6 +1098,49 @@ mod watcher_tests {
         assert_eq!(s.execute("footage.reloadChanged", json!({})).unwrap(), json!({"files": 1, "reloaded": 1}));
         assert!(matches!(&s.project.item(id).unwrap().kind, ItemKind::Footage(f) if f.data.as_deref() == Some("updated")));
         assert!(s.history.undo.is_empty());
+    }
+
+    /// Footage saved as Rec. 709 whose file states HLG keeps its profile on reload; Read Color
+    /// from File takes the file's, as one undo step, and says so.
+    #[test]
+    fn read_color_from_file_takes_the_file_colour_that_reload_keeps() {
+        use effectcraft_project::ColorSpace;
+
+        struct Hlg;
+        impl crate::Importer for Hlg {
+            fn probe(&self, path: &str) -> Result<Footage, String> {
+                Ok(Footage {
+                    path: path.into(),
+                    kind: FootageKind::Video,
+                    width: 64,
+                    color_profile: Some(ColorSpace::Rec2100Hlg),
+                    tone_map_hdr: true,
+                    ..Default::default()
+                })
+            }
+        }
+        let mut s = Session { importer: Some(Arc::new(Hlg)), ..Default::default() };
+        let saved = Footage { path: "phone.mp4".into(), kind: FootageKind::Video, width: 64, color_profile: Some(ColorSpace::Rec709), ..Default::default() };
+        let id = Arc::make_mut(&mut s.project).add_item("phone", Default::default(), None, ItemKind::Footage(saved));
+        let item = |s: &Session| match &s.project.item(id).unwrap().kind {
+            ItemKind::Footage(f) => (f.color_profile, f.tone_map_hdr),
+            _ => panic!("footage"),
+        };
+        let said =
+            |s: &mut Session| s.drain_events().into_iter().any(|e| matches!(e, crate::Event::Toast { message, error: false } if message.contains("color")));
+
+        s.execute("file.reloadFootage", json!({"items": [id.0]})).unwrap();
+        assert_eq!(item(&s), (Some(ColorSpace::Rec709), false));
+        s.drain_events();
+
+        assert_eq!(s.execute("file.readFootageColor", json!({"items": [id.0]})).unwrap()["changed"], 1);
+        assert_eq!(item(&s), (Some(ColorSpace::Rec2100Hlg), true));
+        assert!(said(&mut s));
+        assert_eq!(s.execute("file.readFootageColor", json!({"items": [id.0]})).unwrap()["changed"], 0);
+        assert!(said(&mut s), "it also says that nothing had to change");
+
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(item(&s), (Some(ColorSpace::Rec709), false));
     }
 
     /// An import turns Tone Map HDR to SDR on for HLG footage; a project saved before the setting
