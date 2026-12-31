@@ -2149,10 +2149,19 @@ fn w_shows_the_rotation_cursor_except_while_panning() {
     h.event(Event::PointerMoved(p + vec2(24.0, 0.0)));
     h.step();
     space(&mut h, false, false);
+    let before = h.state().ui.viewer.pan;
     let next = p + vec2(48.0, 0.0);
     assert_eq!(cursor_at(&mut h, next, egui::Modifiers::NONE), egui::CursorIcon::Grabbing);
     assert!(!has_arc(&h, next));
+    assert!(h.state().ui.viewer.pan[0] > before[0]);
+
+    // Switch panels for the release. The stored gesture alone must not hide Rotate.
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "layer.openLayer", json!({"layer": id.0})).unwrap();
+    h.step();
     h.input_mut().events.push(Event::PointerButton { pos: next, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(2);
+    h.state_mut().show_panel(effectcraft_ui_egui::dock::PanelKind::Composition);
     h.run_steps(3);
     assert!(has_arc(&h, next));
 }
