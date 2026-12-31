@@ -234,7 +234,18 @@ impl CleanupDir {
     fn take(&self, path: &Path, slot: &str, id: &Identity) -> io::Result<bool> {
         use rustix::fs::{self as at, AtFlags, CWD, Mode, OFlags};
         let dir = &self.handle;
-        rename_new(self.exclusive, CWD, path.as_os_str(), dir.as_fd(), slot.as_ref())?;
+        if let Err(e) = rename_new(self.exclusive, CWD, path.as_os_str(), dir.as_fd(), slot.as_ref()) {
+            // A full disk can refuse the rename, and removing the file is what makes room:
+            // look once more at what has the name, and remove it under that name.
+            if !matches!(e.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded) {
+                return Err(e);
+            }
+            let ours = id.matches(path)?;
+            if ours {
+                fs::remove_file(path)?;
+            }
+            return Ok(ours);
+        }
         let finish = || -> io::Result<bool> {
             // Treat an unreadable identity as a successor and put it back.
             let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::WRONLY;
@@ -2302,6 +2313,29 @@ mod tests {
     // NFS answers EINVAL to an exclusive rename; some macOS volumes answer ENOTSUP.
     fn refuse_exclusive_rename(_: BorrowedFd<'_>, _: &std::ffi::OsStr, _: BorrowedFd<'_>, _: &std::ffi::OsStr) -> io::Result<()> {
         Err(rustix::io::Errno::INVAL.into())
+    }
+
+    fn rename_on_a_full_disk(_: BorrowedFd<'_>, _: &std::ffi::OsStr, _: BorrowedFd<'_>, _: &std::ffi::OsStr) -> io::Result<()> {
+        Err(rustix::io::Errno::NOSPC.into())
+    }
+
+    fn reserve_on_a_full_disk(folder: &Path) -> io::Result<CleanupDir> {
+        let mut dir = CleanupDir::create(folder)?;
+        dir.exclusive = rename_on_a_full_disk;
+        Ok(dir)
+    }
+
+    #[test]
+    fn a_disk_with_no_room_for_a_rename_keeps_no_part_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("movie");
+        let mut files = Written::default();
+        let mut out = files.open_with(path.to_str().unwrap(), true, reserve_on_a_full_disk, Identity::capture).unwrap().unwrap();
+        out.write_all(b"half a movie").unwrap();
+        out.finish().unwrap();
+        let held = files.cleanup[dir.path()].path.clone();
+        assert_eq!(files.remove(), None);
+        assert!(!held.exists() || fs::read_dir(held).unwrap().next().is_none());
     }
 
     fn reserve_without_exclusive_rename(folder: &Path) -> io::Result<CleanupDir> {

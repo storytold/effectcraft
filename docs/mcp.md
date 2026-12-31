@@ -178,7 +178,8 @@ rename (NFS, some macOS volumes), the exporter first claims the name with an
 empty placeholder and then moves the file over it, so a name another writer took
 is still never replaced. Timeline pre-renders already write inside a private
 folder and reserve no cleanup directory. On Unix, cleanup uses the open directory
-handle even if the directory moves. If it cannot take a frame without
+handle even if the directory moves. When a full disk refuses that
+move, the file is checked again and removed under its own name. If it cannot take a frame without
 replacing a recovery file, it leaves the frame and reports it.
 On macOS and Linux, final cleanup moves an empty reservation to a fresh name
 and verifies its identity again before removal. For shared output folders,
