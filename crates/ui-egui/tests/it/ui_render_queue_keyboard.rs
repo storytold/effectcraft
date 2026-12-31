@@ -207,3 +207,32 @@ fn enter_after_a_click_opens_the_item_and_does_not_rename_a_layer() {
     assert_eq!(h.get_by_role_and_label(Role::TreeItem, &row_name(&h, 1)).accesskit_node().data().is_expanded(), Some(true), "Enter opens the clicked item");
     assert!(h.state().auto.query("timeline.layer.").iter().all(|e| !e.id.ends_with(".nameEdit")), "no layer rename started");
 }
+
+/// Writes nothing: every output fails.
+struct Broken;
+
+impl effectcraft_engine::Exporter for Broken {
+    fn formats(&self) -> Vec<effectcraft_engine::project::render_queue::OutputFormat> {
+        effectcraft_engine::project::render_queue::OutputFormat::ALL.to_vec()
+    }
+    fn export(&self, _: &effectcraft_engine::ExportJob, _: &mut dyn FnMut(u64, u64) -> bool) -> Result<effectcraft_engine::ExportResult, String> {
+        Err("the encoder gave up".into())
+    }
+}
+
+/// An open item says how its last render ended, without pointing at the Status cell.
+#[test]
+fn an_open_item_says_how_its_render_ended() {
+    let mut h = harness();
+    let item = h.state().session.project.render_queue[0].id;
+    let out = std::env::temp_dir().join("effectcraft-rq-outcome.mp4");
+    let session = &mut h.state_mut().session;
+    session.exporter = Some(std::sync::Arc::new(Broken));
+    session.execute("renderQueue.setOutput", json!({"item": item, "path": out.to_string_lossy()})).unwrap();
+    session.execute("renderQueue.setRender", json!({"items": [item + 1, item + 2], "render": false})).unwrap();
+    session.execute("renderQueue.render", json!({"wait": true})).unwrap();
+    h.run_steps(4);
+    click(&mut h, "renderQueue.item.1.twirl");
+    let said = h.root().children_recursive().any(|n| n.accesskit_node().label().is_some_and(|l| l == "Last Render: Failed: the encoder gave up"));
+    assert!(said, "the failure is in the open item, with its reason");
+}

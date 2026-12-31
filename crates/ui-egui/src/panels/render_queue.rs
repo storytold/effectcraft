@@ -5,7 +5,8 @@
 //!
 //! Every control dispatches an engine `renderQueue.*` command (so agents can do the same) and
 //! registers an automation id: `renderQueue.render`, `renderQueue.stop`, `renderQueue.notify`,
-//! `renderQueue.item.<n>.{row,twirl,render,renderSettings,outputModule,outputTo,outputPath,log}`.
+//! `renderQueue.item.<n>.{row,twirl,render,renderSettings,outputModule,outputTo,outputPath,log}`,
+//! and `renderQueue.item.<n>.outcome.<k>` for the lines that say how the last render ended.
 //!
 //! Click selects an item, Shift-click the items from the last one clicked, Ctrl/⌘-click adds or
 //! removes one. With several selected, a change to one of them (its Render checkbox, Render
@@ -20,8 +21,8 @@ use crate::controls::EditorUi as _;
 use crate::i18n::{tr, tr_args};
 use effectcraft_engine::project::render_queue::{
     AlphaMode, AudioFormat, AudioOutput, Channels, ColorDepth, CurrentOrOff, EffectsMode, ExrBitDepth, ExrCompression, FieldRender, H264Preset, OPUS_RATE,
-    OpusApplication, OutputFormat, PostRenderAction, ProResProfile, Pulldown, RESIZE_PRESETS, RenderLog, RenderQuality, RenderQueueItem, RenderStatus,
-    ResizeQuality, SwitchOverride, TimeSpan, WebmVideoCodec,
+    OpusApplication, OutputFormat, OutputState, PostRenderAction, ProResProfile, Pulldown, RESIZE_PRESETS, RenderLog, RenderQuality, RenderQueueItem,
+    RenderStatus, ResizeQuality, SwitchOverride, TimeSpan, WebmVideoCodec,
 };
 use effectcraft_engine::project::render_templates::RenderTemplates;
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
@@ -164,6 +165,40 @@ fn status_color(t: &Tokens, s: &RenderStatus) -> Color32 {
         RenderStatus::Unqueued => t.text_faint,
         RenderStatus::Queued => t.text,
     }
+}
+
+/// How each output of an item's last render ended, one line per output: the text and whether it
+/// failed. An item refused before it started has no outputs and says why.
+fn outcome_lines(it: &RenderQueueItem) -> Vec<(String, bool)> {
+    let outputs = &it.last_outputs;
+    if outputs.is_empty() {
+        return match &it.status {
+            RenderStatus::Failed(why) => vec![(tr_args("Failed: {}", &[why]), true)],
+            _ => vec![],
+        };
+    }
+    outputs
+        .iter()
+        .filter_map(|o| {
+            let (text, failed) = match &o.state {
+                OutputState::Done => {
+                    let file = o.file.as_deref().unwrap_or(&o.path);
+                    let size = o.bytes.map(|b| format!(" ({})", crate::panels::home::format_size(b))).unwrap_or_default();
+                    (tr_args("Done: {}{}", &[&file, &size]), false)
+                }
+                OutputState::Failed(why) => (tr_args("Failed: {}", &[why]), true),
+                OutputState::UserStopped => (tr_args("Stopped after {} of {} frames", &[&o.frames_done, &o.frames_total]), false),
+                OutputState::NotRun => (tr("Not run").to_string(), false),
+                OutputState::Rendering | OutputState::Paused => return None,
+            };
+            let text = match (outputs.len(), o.segment) {
+                (1, _) => text,
+                (_, ..=1) => tr_args("Output {}: {}", &[&o.module, &text]),
+                (_, part) => tr_args("Output {}, part {}: {}", &[&o.module, &part, &text]),
+            };
+            Some((text, failed))
+        })
+        .collect()
 }
 
 /// Render Settings menu: (label, params). `{"form": …}` entries open a form.
@@ -1036,6 +1071,29 @@ fn open_forms(app: &mut EffectcraftApp, forms: Vec<(RenderQueueItem, String)>, p
     }
 }
 
+/// The lines of [`outcome_lines`] under an open item, the first at `row`, with the label at
+/// `columns.0` and the text beside the drop-downs at `columns.1`. Returns where the next row starts.
+fn outcome_rows(app: &mut EffectcraftApp, ui: &mut egui::Ui, row: &ItemRow, it: &RenderQueueItem, columns: (f32, f32)) -> f32 {
+    let ItemRow { lp, list, r: first, n, .. } = *row;
+    let t = app.tokens;
+    let mut y = first.min.y;
+    for (k, (text, failed)) in outcome_lines(it).into_iter().enumerate() {
+        let r = Rect::from_min_size(pos2(list.min.x, y), vec2(list.width(), ROW_H));
+        y += ROW_H;
+        lp.rect_filled(r, 0.0, t.panel_bg);
+        let line = Rect::from_min_max(pos2(columns.1 + 70.0, r.min.y + 2.0), pos2(r.max.x - 8.0, r.max.y - 2.0));
+        lp.text(pos2(columns.0 - 6.0, r.center().y), Align2::LEFT_CENTER, tr("Last Render:"), Tokens::ui(11.5), t.text_dim);
+        let color = if failed { t.danger } else { t.text_dim };
+        lp.with_clip_rect(line.intersect(list)).text(pos2(line.min.x, r.center().y), Align2::LEFT_CENTER, &text, Tokens::ui(11.5), color);
+        let id = egui::Id::unique(("rq-outcome", it.id, k));
+        ui.interact(line, id, Sense::hover()).on_hover_text(&text);
+        let spoken = format!("{} {text}", tr("Last Render:"));
+        a11y::readout(ui, id.with("name"), line, &spoken);
+        app.auto.add(&format!("renderQueue.item.{n}.outcome.{}", k + 1), line, &text);
+    }
+    y
+}
+
 /// The Render Queue panel: the Current Render strip (elapsed and remaining time, Render/Stop and
 /// Notify, plus the progress bar), the column header, the queued items with their output template,
 /// status and timings, and the footer totals. Comps dragged from the Project are queued on
@@ -1228,6 +1286,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             }
             output_to(app, ui, &ItemRow { lp: &lp, list, r, n, rendering, picked: &picked }, it, dd.max.x, &mut editing, &mut actions);
         }
+        y = outcome_rows(app, ui, &ItemRow { lp: &lp, list, r: row.translate(vec2(0.0, y - row.min.y)), n, rendering, picked: &picked }, it, (cx_num, ix));
     }
     let content = y + scroll.offset - list.min.y;
     scroll.end(ui, &mut app.auto, "renderQueue.scroll", content, &t);
