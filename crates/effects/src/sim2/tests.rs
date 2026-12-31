@@ -640,3 +640,70 @@ fn card_dance_normal_follows_non_uniform_scale() {
         assert!(!piece.back, "X Scale {sx}: the card shows its front");
     }
 }
+
+/// A comp whose scene has `camera` (a camera layer when `layer`), for the comp-camera tests.
+struct CompCam {
+    camera: [[f64; 4]; 3],
+    layer: bool,
+}
+impl crate::EffectHost for CompCam {
+    fn layer(&self, _: u64, _: bool) -> Option<crate::LayerPixels> {
+        None
+    }
+    fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
+        None
+    }
+    fn comp_scene(&self) -> Option<crate::CompScene> {
+        Some(crate::CompScene { camera: Some(self.camera), camera_layer: self.layer, light: None })
+    }
+}
+
+/// A camera `d` px in front of layer point `c` looking at it, moved right by `dx` px and zoomed by `zoom`:
+/// `c + zoom·d·(p − c − dx) / (z + d)`.
+fn comp_cam(c: [f64; 2], d: f64, dx: f64, zoom: f64) -> [[f64; 4]; 3] {
+    let k = zoom * d;
+    [[k, 0.0, c[0], d * c[0] - k * (c[0] + dx)], [0.0, k, c[1], d * c[1] - k * c[1]], [0.0, 0.0, 1.0, d]]
+}
+
+fn balls_in(comp: &CompCam, vals: &[(&str, Value)]) -> Image {
+    run_fx("ec.sim.ccballaction", vals, ramp(32, 32), 0.0, EffectEnv { host: Some(comp), ..Default::default() }).img
+}
+
+/// The alpha-weighted centre of `img`.
+fn centre(img: &Image) -> [f32; 2] {
+    let (mut sx, mut sy, mut sa) = (0.0, 0.0, 0.0);
+    for (i, p) in img.data.iter().enumerate() {
+        let (x, y) = ((i as u32 % img.width) as f32, (i as u32 / img.width) as f32);
+        sx += x * p[3];
+        sy += y * p[3];
+        sa += p[3];
+    }
+    [sx / sa.max(1e-6), sy / sa.max(1e-6)]
+}
+
+/// #5627: with a camera layer in the comp, Ball Grid is seen through it, as Particle Emitter 3D is (#397).
+#[test]
+fn ball_grid_follows_the_comp_camera() {
+    let v = [("gridSpacing", num(4.0)), ("ballSize", num(80.0)), ("rotationAxis", Value::Enum(1)), ("rotation", num(30.0))];
+    let own = run("ec.sim.ccballaction", &v, ramp(32, 32), 0.0);
+    // A camera where the effect's own one stands (2 × the larger side in front of the centre) sees the same balls.
+    let here = CompCam { camera: comp_cam([16.0, 16.0], 64.0, 0.0, 1.0), layer: true };
+    let base = balls_in(&here, &v);
+    assert!(base.data.iter().any(|p| p[3] > 0.5), "balls drawn");
+    assert!(max_diff(&base, &own) < 1e-3, "the effect's own view, {}", max_diff(&base, &own));
+    // Moving the camera right moves the balls left.
+    let moved = balls_in(&CompCam { camera: comp_cam([16.0, 16.0], 64.0, 6.0, 1.0), ..here }, &v);
+    let (a, b) = (centre(&base), centre(&moved));
+    assert!(b[0] < a[0] - 3.0 && (b[1] - a[1]).abs() < 1.0, "{a:?} -> {b:?}");
+    // Zooming in makes the balls larger: more of the frame is covered.
+    let zoomed = balls_in(&CompCam { camera: comp_cam([16.0, 16.0], 64.0, 0.0, 2.0), ..here }, &v);
+    let cover = |i: &Image| i.data.iter().filter(|p| p[3] > 0.5).count();
+    assert!(cover(&zoomed) > cover(&base), "{} {}", cover(&zoomed), cover(&base));
+    // The comp's default view (no camera layer) keeps the effect's own camera.
+    assert_eq!(balls_in(&CompCam { layer: false, ..here }, &v), own);
+    // A camera facing away, or a degenerate one, draws nothing and never NaN.
+    for camera in [[[64.0, 0.0, 16.0, 0.0], [0.0, 64.0, 16.0, 0.0], [0.0, 0.0, -1.0, -64.0]], [[0.0; 4]; 3], [[f64::NAN; 4]; 3]] {
+        let img = balls_in(&CompCam { camera, layer: true }, &v);
+        assert!(img.data.iter().all(|p| p[3] == 0.0 && p.iter().all(|c| c.is_finite())), "{camera:?}");
+    }
+}

@@ -1349,6 +1349,8 @@ pub const READS_COMP_SCENE: &[&str] = &[
     "ec.transition.cardwipe",
     "ec.sim.caustics",
     "ec.sim.ccparticleworld",
+    // Ball Grid looks through the comp camera (#5627).
+    "ec.sim.ccballaction",
     // Light ▸ Using ▸ Comp Lights.
     "ec.sim.ccdrizzle",
     "ec.sim.ccmrmercury",

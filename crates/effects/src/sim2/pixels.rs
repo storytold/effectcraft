@@ -138,6 +138,10 @@ fn ball_action_plan(ctx: &EffectCtx, b: &Buf) -> SpritePlan {
         _ => [1.0, 1.0, 1.0],
     };
     let maxr = ((lw * lw + lh * lh).sqrt() * 0.5).max(1.0);
+    // With a camera layer in the comp the balls are seen through it, as Particle Emitter 3D's particles are (#5627);
+    // the comp's default view keeps the effect's own fixed camera.
+    let comp = ctx.env.host.and_then(|h| h.comp_scene()).filter(|sc| sc.camera_layer).and_then(|sc| sc.camera);
+    let proj = comp.map(|cam| crate::card3d::comp_proj(&cam, [cx, cy], b));
     let mut balls: Vec<(f64, Sprite)> = (0..nx * ny)
         .into_par_iter()
         .filter_map(|i| {
@@ -167,6 +171,14 @@ fn ball_action_plan(ctx: &EffectCtx, b: &Buf) -> SpritePlan {
             }
             let m = rot_axis(ax, ang);
             let q: [f64; 3] = std::array::from_fn(|k| m[k][0] * p0[0] + m[k][1] * p0[1] + m[k][2] * p0[2]);
+            if let Some(proj) = &proj {
+                // The ball's layer point in buffer-world units; the camera gives its pixel, its depth (larger is
+                // farther) and the pixels a buffer unit covers there. Behind the camera, or too close, it is left out.
+                let at = [b.offset[0] + (cx + q[0]) * f64::from(s), b.offset[1] + (cy + q[1]) * f64::from(s), q[2] * f64::from(s)];
+                let seen = proj.view(at, [0.0; 3])?;
+                let r = spacing * 0.5 * size * s * seen.scale as f32;
+                return (r.is_finite() && r > 0.0).then(|| (seen.depth, Sprite::new(seen.at[0] as f32, seen.at[1] as f32, r, [c[0], c[1], c[2], a], shape)));
+            }
             if d + q[2] <= d * 0.05 {
                 return None;
             }
