@@ -77,7 +77,7 @@ fn every_frame_is_ffmpegs(name: &str, codec: &[&str]) {
                     scope.spawn(move || (0..FRAMES).filter_map(|i| check(source, (i * 23 + w * 17) % FRAMES)).collect::<Vec<_>>())
                 })
                 .collect();
-            workers.into_iter().flat_map(|w| w.join().unwrap_or_default()).collect()
+            workers.into_iter().flat_map(|w| w.join().expect("frame-check worker panicked")).collect()
         });
         assert!(wrong.is_empty(), "{file}, four workers: {wrong:?}");
     }
