@@ -2756,9 +2756,8 @@ mod tests {
             let encode = beside.0.as_ref().map(|pools| pools.encode.current_num_threads());
             let split = format == OutputFormat::H264 && cores > 1;
             assert_eq!((beside.render_pool().is_some(), beside.encoder_threads().is_some()), (split, split), "{format:?}");
-            if cores > 1 {
-                assert_eq!(encode.is_some_and(|threads| threads < cores), split, "{format:?}");
-            }
+            let expected = movie_threads(cores).map(|(_, half)| if split { half } else { cores });
+            assert_eq!(encode, expected, "{format:?}");
         }
     }
 
