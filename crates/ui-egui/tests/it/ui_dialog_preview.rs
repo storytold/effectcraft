@@ -269,8 +269,9 @@ fn solid_title_follows_each_drag_sample() {
         assert!(drawn.distance(pointer) < 2.0, "title {drawn:?} lagged behind pointer {pointer:?}");
     }
     pointer += egui::vec2(-12.0, -8.0);
-    h.event(Event::PointerMoved(pointer));
-    h.event(Event::PointerButton { pos: pointer, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    // Queue both events in the same frame. Harness::event would split them across frames.
+    h.input_mut().events.push(Event::PointerMoved(pointer));
+    h.input_mut().events.push(Event::PointerButton { pos: pointer, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
     h.run_steps(3);
     let released = h.get_by_label("Solid Settings").rect().center();
     assert!(released.distance(pointer) < 2.0, "title moved to {released:?} after release at {pointer:?}");
