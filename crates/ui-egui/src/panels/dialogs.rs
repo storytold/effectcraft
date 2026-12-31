@@ -270,11 +270,20 @@ fn modal_offset(ctx: &egui::Context, id: egui::Id, size: egui::Vec2, start: egui
     }
     let pointer_id = id.with("drag_pointer");
     let (release, origin, current) = ctx.input(|i| {
-        let release = i.raw.events.iter().find_map(|event| match event {
-            egui::Event::PointerButton { pos, pressed: false, .. } => Some(*pos),
-            _ => None,
-        });
-        (release, i.pointer.press_origin(), i.pointer.interact_pos())
+        // egui gives the first press ownership, even if another button goes down later.
+        let mut release = None;
+        let mut origin = None;
+        for event in &i.raw.events {
+            if let egui::Event::PointerButton { pos, pressed, .. } = event {
+                if *pressed {
+                    origin.get_or_insert(*pos);
+                } else {
+                    release.get_or_insert(*pos);
+                    origin = None;
+                }
+            }
+        }
+        (release, origin, i.pointer.interact_pos())
     });
     // A held pointer can leave the viewport for several passes. Preserve the last sample.
     if dragging && current.is_none() {
