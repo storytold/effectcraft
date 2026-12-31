@@ -46,7 +46,7 @@ fn dragging_the_grip_keeps_the_corner_under_the_pointer() {
 fn title_drag_can_start_in_the_same_frame_as_a_release() {
     let mut h = about(vec2(1600.0, 1000.0));
     let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-    let title = |h: &Harness<'_, EffectcraftApp>| h.get_by_label("About EffectCraft").rect().center();
+    let title = |h: &Harness<'_, EffectcraftApp>| h.get_by_role_and_label(Role::Label, "About EffectCraft").rect().center();
     let corner = grip(&h);
     h.event(Event::PointerMoved(corner));
     h.step();
