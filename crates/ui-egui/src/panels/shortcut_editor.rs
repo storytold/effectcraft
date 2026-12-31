@@ -590,9 +590,11 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                         ui.add_space(4.0);
                         ui.caption(RichText::new(tr_args("⚠ {} is used by:", &[&(crate::menus::shortcut_text(&k))])).color(t.warning));
                         for c in conflicts.iter().take(4) {
-                            ui.caption(
-                                RichText::new(format!("   {} ({})", crate::i18n::command_label(&c.command, &c.label), scope_label(&c.scope))).color(t.warning),
-                            );
+                            let label = match table.bindables.iter().find(|b| b.key == c.key) {
+                                Some(b) => crate::i18n::command_label(&b.command, &b.label).to_string(),
+                                None => c.label.clone(),
+                            };
+                            ui.caption(RichText::new(format!("   {label} ({})", scope_label(&c.scope))).color(t.warning));
                         }
                     }
                 }
