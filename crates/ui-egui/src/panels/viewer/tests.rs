@@ -204,7 +204,12 @@ fn moving_shape_controls_follow_the_displayed_frame() {
         with_ctx(&h.state().session, |ctx| anchor_in_comp(ctx, ctx.comp.layer(LayerId(layer)).unwrap()).unwrap()[1])
     };
     let initial = h.state().frame_key(cid, 0, 1.0);
-    h.state_mut().viewer_shown = Some((None, initial));
+    let display = |h: &mut egui_kittest::Harness<'_, EffectcraftApp>, key| {
+        let ctx = h.ctx.clone();
+        let image = crate::frames::FrameImage::Cpu(Arc::new(egui::ColorImage::filled([640, 360], egui::Color32::WHITE)));
+        show_frame(h.state_mut(), &ctx, crate::frames::ViewerFrame { key, image, render_time: None }, 1);
+    };
+    display(&mut h, initial);
     let before = controls(&h);
     let start = position(&h);
     let pos = comp_to_screen(&h.ctx, [280.0, 160.0]).unwrap();
@@ -218,17 +223,26 @@ fn moving_shape_controls_follow_the_displayed_frame() {
     let moved = position(&h);
     assert!(moved > start);
     assert_eq!(controls(&h), before, "the picture has not moved yet");
+    h.state().frames.evict_frame_project(initial);
+    assert!(h.state().frames.frame_project(initial).is_none());
 
     h.event(egui::Event::PointerMoved(pos + vec2(0.0, 48.0)));
     h.run_steps(2);
     assert!(position(&h) > moved);
-    h.state_mut().viewer_shown = Some((None, middle));
+    assert_eq!(controls(&h), before, "eviction cannot move the controls away from the displayed picture");
+    use effectcraft_engine::commands::viewer_cmds::FastPreviews;
+    h.state_mut().session.state.viewer.fast_previews = FastPreviews::Wireframe;
+    h.run_steps(2);
+    let wireframe = controls(&h);
+    h.state_mut().session.state.viewer.fast_previews = FastPreviews::Off;
+    display(&mut h, middle);
     h.run_steps(2);
     let between = controls(&h);
     let latest = h.state().frame_key(cid, 0, 1.0);
-    h.state_mut().viewer_shown = Some((None, latest));
+    display(&mut h, latest);
     h.run_steps(2);
     let after = controls(&h);
+    assert_eq!(wireframe, after, "wireframe draws the live project");
     for i in 0..2 {
         assert!(before[i] < between[i] && between[i] < after[i], "each outline follows the intermediate picture");
     }

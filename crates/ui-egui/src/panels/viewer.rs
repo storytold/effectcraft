@@ -706,6 +706,7 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
         // the box and paths, leaving the live context in charge of snapping and the drag.
         let preview = if let Some((_, key)) = app.viewer_shown
             && key.revision < app.session.revision
+            && app.session.state.viewer.fast_previews != effectcraft_engine::commands::viewer_cmds::FastPreviews::Wireframe
             && key.comp == v.cid.0
             && key.frame == comp.frame_rate.frame_at(time)
             && matches!(ui.data(|d| d.get_temp::<Gesture>(v.gid)), Some(Gesture::Move { .. }))
@@ -713,7 +714,7 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
             && !vt::showing_snapshot(app, &ctx)
             && stand_in(app, &ctx, v.cid).is_none()
         {
-            app.frames.frame_project(key)
+            app.viewer_project.clone()
         } else {
             None
         };
