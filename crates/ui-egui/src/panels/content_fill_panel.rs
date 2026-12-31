@@ -45,7 +45,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 {
                 .unwrap_or(0);
             format!("{} — {masks} subtracting mask(s)", l.name)
         }
-        None => "Select a layer with a Subtract mask".into(),
+        None => tr("Select a layer with a Subtract mask").into(),
     };
     p.text(pos2(x0, y + 9.0), Align2::LEFT_CENTER, &target, Tokens::ui(11.5), if layer.is_some() { t.text_dim } else { t.text_faint });
     app.auto.add("contentFill.target", Rect::from_min_size(pos2(x0, y), vec2(rect.width() - 24.0, 18.0)), &target);
@@ -60,7 +60,9 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 {
     kit::label(ui, pos2(x0, y), "Fill Method:", &t);
     let methods = ["object", "surface", "edgeBlend"];
     let cur = methods.iter().position(|m| *m == st.method).unwrap_or(0);
-    if let Some(i) = kit::dropdown(app, ui, Rect::from_min_size(pos2(xv, y), vec2(w, 20.0)), "contentFill.method", &["Object", "Surface", "Edge Blend"], cur) {
+    if let Some(i) =
+        kit::dropdown(app, ui, Rect::from_min_size(pos2(xv, y), vec2(w, 20.0)), "contentFill.method", &[tr("Object"), tr("Surface"), tr("Edge Blend")], cur)
+    {
         set.insert("method".into(), json!(methods[i]));
     }
     y += ROW;
@@ -69,22 +71,30 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 {
     let lights = ["none", "subtle", "moderate", "strong"];
     let cur = lights.iter().position(|m| *m == st.lighting_correction).unwrap_or(0);
     if st.method != "edgeBlend"
-        && let Some(i) =
-            kit::dropdown(app, ui, Rect::from_min_size(pos2(xv, y), vec2(w, 20.0)), "contentFill.lighting", &["None", "Subtle", "Moderate", "Strong"], cur)
+        && let Some(i) = kit::dropdown(
+            app,
+            ui,
+            Rect::from_min_size(pos2(xv, y), vec2(w, 20.0)),
+            "contentFill.lighting",
+            &[tr("None"), tr("Subtle"), tr("Moderate"), tr("Strong")],
+            cur,
+        )
     {
         set.insert("lightingCorrection".into(), json!(lights[i]));
     }
     y += ROW;
     kit::label(ui, pos2(x0, y), "Range:", &t);
     let cur = usize::from(st.range == "entire");
-    if let Some(i) = kit::dropdown(app, ui, Rect::from_min_size(pos2(xv, y), vec2(w, 20.0)), "contentFill.range", &["Work Area", "Entire Duration"], cur) {
+    if let Some(i) =
+        kit::dropdown(app, ui, Rect::from_min_size(pos2(xv, y), vec2(w, 20.0)), "contentFill.range", &[tr("Work Area"), tr("Entire Duration")], cur)
+    {
         set.insert("range".into(), json!(if i == 1 { "entire" } else { "workArea" }));
     }
     y += ROW;
     // Reference frame: a layer of the comp at a time.
     kit::label(ui, pos2(x0, y), "Reference Frame:", &t);
     if let Some(c) = &comp {
-        let mut names = vec!["None".to_string()];
+        let mut names = vec![tr("None").to_string()];
         names.extend(c.layers.iter().map(|l| l.name.clone()));
         let cur = st.reference_layer.and_then(|r| c.layers.iter().position(|l| l.id == r)).map(|i| i + 1).unwrap_or(0);
         let opts: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -127,7 +137,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 {
                     Some(l) => {
                         kit::exec(app, "contentFill.generate", json!({"layer": l.id.0}));
                     }
-                    None => app.ui.status = "Select the layer to fill first".into(),
+                    None => app.ui.status = tr("Select the layer to fill first").into(),
                 }
             }
         }

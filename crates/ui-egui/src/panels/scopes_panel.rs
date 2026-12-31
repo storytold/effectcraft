@@ -52,7 +52,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     // Top bar: scope, standard, 8-bit / float, clamp.
     let mut x = rect.min.x + 8.0;
     let y = rect.min.y + 6.0;
-    let labels: Vec<&str> = ScopeKind::ALL.iter().map(|k| k.label()).collect();
+    let labels: Vec<&str> = ScopeKind::ALL.iter().map(|k| tr(k.label())).collect();
     let cur = ScopeKind::ALL.iter().position(|k| *k == kind).unwrap_or(0);
     if let Some(i) = kit::dropdown(app, ui, Rect::from_min_size(pos2(x, y), vec2(150.0, 20.0)), "scopes.kind", &labels, cur) {
         st.scope = ScopeKind::ALL[i].name().into();
@@ -63,7 +63,9 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         st.standard = ColorStandard::ALL[i].name().into();
     }
     x += 98.0;
-    if let Some(i) = kit::dropdown(app, ui, Rect::from_min_size(pos2(x, y), vec2(70.0, 20.0)), "scopes.scale", &["8 Bit", "Float"], usize::from(st.float)) {
+    if let Some(i) =
+        kit::dropdown(app, ui, Rect::from_min_size(pos2(x, y), vec2(70.0, 20.0)), "scopes.scale", &[tr("8 Bit"), tr("Float")], usize::from(st.float))
+    {
         st.float = i == 1;
     }
     x += 78.0;

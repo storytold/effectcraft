@@ -615,12 +615,12 @@ impl EffectcraftApp {
             self.auto.begin_frame();
             ui.vertical_centered(|ui| {
                 ui.add_space(32.0);
-                ui.caption(egui::RichText::new("Rendering script").heading());
-                ui.caption("The script will continue when rendering finishes. Editing is paused to preserve its undo group.");
+                ui.caption(egui::RichText::new(crate::i18n::tr("Rendering script")).heading());
+                ui.caption(crate::i18n::tr("The script will continue when rendering finishes. Editing is paused to preserve its undo group."));
                 if let Some(progress) = self.session.render_progress() {
-                    ui.caption(format!("{} / {} frames", progress.done, progress.total));
+                    ui.caption(crate::i18n::tr_args("{} / {} frames", &[&progress.done, &progress.total]));
                 }
-                let stop = ui.action("Stop Render");
+                let stop = ui.action(crate::i18n::tr("Stop Render"));
                 self.auto.add("scriptRender.stop", stop.rect, "Stop Render");
                 if stop.clicked() {
                     self.session.stop_render();
@@ -745,7 +745,7 @@ impl EffectcraftApp {
         let mut msg = if !self.ui.status.is_empty() {
             // A background result must get its display time after the foreground status.
             // Keep its details available on hover while the status takes precedence.
-            let status = crate::ErrorToast::bounded_text([self.ui.status.as_str()]);
+            let status = crate::ErrorToast::bounded_text([crate::i18n::tr(&self.ui.status)]);
             if let Some(details) = error { Some(format!("{status}\n{details}")) } else { Some(status) }
         } else {
             error.or_else(|| notice.clone())
@@ -954,7 +954,7 @@ impl EffectcraftApp {
             || !self.session.script_ui.file_dialogs.is_empty()
             || self.session.render_job.is_some()
         {
-            self.ui.status = "Project changed on disk. To keep your changes, use File ▸ Save As ▸ Save a Copy... Then File ▸ Revert loads the disk version; Revert discards unsaved changes.".into();
+            self.ui.status = crate::i18n::tr("Project changed on disk. To keep your changes, use File ▸ Save As ▸ Save a Copy... Then File ▸ Revert loads the disk version; Revert discards unsaved changes.").into();
             return;
         }
         // The app's own reload, not an agent's request: its gate doesn't apply, and only the agent's

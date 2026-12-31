@@ -239,7 +239,7 @@ pub fn preview(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         &p,
         Rect::from_min_max(pos2(x0 - 2.0, yy), pos2(f32::INFINITY, yy)),
         "moveTimeToPreviewTime",
-        "Move time to preview time",
+        tr("Move time to preview time"),
         o.move_time_to_preview_time,
     ) {
         changes.push(json!({"shortcut": current.id(), "moveTimeToPreviewTime": !o.move_time_to_preview_time}));

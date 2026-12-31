@@ -3,7 +3,7 @@
 //! otherwise they show the first selected text layer and apply to every selected text layer.
 
 use crate::controls::EditorUi as _;
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_args};
 use effectcraft_engine::keyframe::{BaselineOption, Composer, Direction, FigureStyle, FigureWidth, Justify, Kerning, LineJoin, TextDoc};
 use effectcraft_engine::render::EvalCtx;
 use egui::{Align2, Rect, Sense, pos2, vec2};
@@ -112,7 +112,7 @@ fn toggle(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, r: Rec
         },
     );
     let font = if bold { Tokens::semibold(13.0) } else { Tokens::ui(12.0) };
-    p.text(r.center(), Align2::CENTER_CENTER, label, font, if on { egui::Color32::WHITE } else { t.text });
+    p.text(r.center(), Align2::CENTER_CENTER, tr(label), font, if on { egui::Color32::WHITE } else { t.text });
     app.auto.add(id, r, label);
     resp.clicked()
 }
@@ -200,8 +200,8 @@ fn kerning_field(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
     let fy = y + 28.0;
     p.text(pos2(x0, fy + 9.0), Align2::LEFT_CENTER, "V/A", Tokens::semibold(11.0), t.text_dim);
     let label = match doc.kerning {
-        Kerning::Metrics => "Metrics".to_string(),
-        Kerning::Optical => "Optical".to_string(),
+        Kerning::Metrics => tr("Metrics").to_string(),
+        Kerning::Optical => tr("Optical").to_string(),
         Kerning::Manual(v) => format!("{v:.0}"),
     };
     let kr = Rect::from_min_size(pos2(x0 + 26.0, fy), vec2((w / 2.0 - 32.0).max(50.0), 20.0));
@@ -210,7 +210,7 @@ fn kerning_field(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
         widgets::open_popup(ui, kpop);
     }
     app.auto.add("character.kerning", kr, "Kerning");
-    let opts: Vec<String> = ["Metrics", "Optical", "0", "-50", "-25", "-10", "10", "25", "50", "100"].iter().map(|s| s.to_string()).collect();
+    let opts: Vec<String> = ["Metrics", "Optical", "0", "-50", "-25", "-10", "10", "25", "50", "100"].iter().map(|s| tr(s).to_string()).collect();
     if let Some(i) = widgets::popup_menu(ui, kpop, kr.left_bottom(), &opts, None) {
         let v = match i {
             0 => json!("metrics"),
@@ -238,7 +238,7 @@ fn stroke_order_field(
     let fy = y + 2.0 * 28.0;
     let dr = Rect::from_min_size(pos2(fx, fy), vec2(w / 2.0, 20.0));
     let labels: Vec<String> =
-        ["Fill Over Stroke", "Stroke Over Fill", "-", "All Fills Over All Strokes", "All Strokes Over All Fills"].iter().map(|s| s.to_string()).collect();
+        ["Fill Over Stroke", "Stroke Over Fill", "-", "All Fills Over All Strokes", "All Strokes Over All Fills"].iter().map(|s| tr(s).to_string()).collect();
     let current = match fill_stroke {
         1 => 3,
         2 => 4,
@@ -435,7 +435,7 @@ pub fn character(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         {
             let cr = Rect::from_min_size(pos2(x0 + i as f32 * 120.0, y), vec2(14.0, 14.0));
             let right = widgets::column_right(i, cr.min.x, 116.0);
-            let text = widgets::label_painter(&p, right).text(pos2(cr.max.x + 6.0, y + 7.0), Align2::LEFT_CENTER, label, Tokens::ui(11.0), t.text_dim);
+            let text = widgets::label_painter(&p, right).text(pos2(cr.max.x + 6.0, y + 7.0), Align2::LEFT_CENTER, tr(label), Tokens::ui(11.0), t.text_dim);
             if ui
                 .add_enabled_ui(enabled, |ui| widgets::checkbox_labelled_within(ui, cr, text, right, on, &t, egui::Id::unique(("char-vert", key))))
                 .inner
@@ -488,7 +488,7 @@ pub fn character(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         }
         Some(tt) if tt.range.is_some() => {
             let [a, b] = tt.range.unwrap_or_default();
-            let msg = if a == b { "Editing: caret (applies to typed text)".to_string() } else { format!("Editing: {} characters selected", b - a) };
+            let msg = if a == b { tr("Editing: caret (applies to typed text)").to_string() } else { tr_args("Editing: {} characters selected", &[&(b - a)]) };
             p.text(pos2(x0, y + 26.0), Align2::LEFT_CENTER, msg, Tokens::ui(10.5), t.text_faint);
         }
         _ => {}
@@ -540,9 +540,9 @@ fn opentype_popup(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui::Id, pos
                 // Unavailable features stay clickable: small caps and scripts are synthesized.
                 let synth = matches!(key, "smallCaps" | "allSmallCaps" | "superscript" | "subscript");
                 let text = match (avail, synth) {
-                    (true, _) => label.to_string(),
-                    (false, true) => format!("{label}  (synthesized)"),
-                    (false, false) => format!("{label}  (not in font)"),
+                    (true, _) => tr(label).to_string(),
+                    (false, true) => tr_args("{}  (synthesized)", &[&tr(label)]),
+                    (false, false) => tr_args("{}  (not in font)", &[&tr(label)]),
                 };
                 let r = ui.add(crate::controls::Action::choice(on, text).ink(if avail { t.text } else { t.text_faint }));
                 rects.push((format!("character.opentype.{key}"), r.rect, label.to_string()));
@@ -716,7 +716,7 @@ pub fn paragraph(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let rtl = doc.direction == Direction::Rtl;
     if world_ready || rtl {
         let dr = Rect::from_min_size(pos2(x0, y), vec2(w / 2.0 - 4.0, 22.0));
-        let dirs = vec!["Left-to-Right Text".to_string(), "Right-to-Left Text".to_string()];
+        let dirs = vec![tr("Left-to-Right Text").to_string(), tr("Right-to-Left Text").to_string()];
         let dpop = egui::Id::unique("para-direction-pop");
         if widgets::dropdown(ui, dr, &dirs[rtl as usize], &t, egui::Id::unique("para-direction")).clicked() && enabled {
             widgets::open_popup(ui, dpop);
@@ -728,9 +728,9 @@ pub fn paragraph(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     let cr = Rect::from_min_size(pos2(x0 + w / 2.0, y), vec2(w / 2.0, 22.0));
     let comps = if world_ready {
-        vec!["World-Ready Every-line Composer".to_string(), "World-Ready Single-line Composer".to_string()]
+        vec![tr("World-Ready Every-line Composer").to_string(), tr("World-Ready Single-line Composer").to_string()]
     } else {
-        vec!["Every-line Composer".to_string(), "Single-line Composer".to_string()]
+        vec![tr("Every-line Composer").to_string(), tr("Single-line Composer").to_string()]
     };
     let cpop = egui::Id::unique("para-composer-pop");
     let single = doc.composer == Composer::SingleLine;
@@ -988,9 +988,13 @@ pub fn align(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 {
         widgets::open_popup(ui, pid);
     }
     app.auto.add("align.to", dr, if to_sel { "Selection" } else { "Composition" });
-    if let Some(i) =
-        widgets::popup_menu(ui, pid, dr.left_bottom() + vec2(0.0, 2.0), &["Selection".to_string(), "Composition".to_string()], Some(if to_sel { 0 } else { 1 }))
-    {
+    if let Some(i) = widgets::popup_menu(
+        ui,
+        pid,
+        dr.left_bottom() + vec2(0.0, 2.0),
+        &[tr("Selection").to_string(), tr("Composition").to_string()],
+        Some(if to_sel { 0 } else { 1 }),
+    ) {
         app.ui.align_to_selection = i == 0;
     }
     y += 28.0;
@@ -1037,7 +1041,7 @@ fn align_tip(kind: &str, op: &str) -> String {
         "vcenter" => "Vertical Center",
         _ => "Bottom",
     };
-    if kind == "align" { format!("Align {what}") } else { format!("Distribute {what}") }
+    if kind == "align" { tr_args("Align {}", &[&tr(what)]) } else { tr_args("Distribute {}", &[&tr(what)]) }
 }
 
 /// Button glyph: the alignment edge as a line and two boxes (distribute: three boxes spread,

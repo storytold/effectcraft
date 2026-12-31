@@ -73,7 +73,7 @@ pub(crate) fn check(app: &mut EffectcraftApp) {
     // A Nightly session is replaced by ArtCraft Launcher, never by the stable release feed: a
     // "restart to update" there would install stable over the nightly build.
     if !crate::channel::stable_services_allowed() {
-        app.ui.status = "Updates come with the ArtCraft Launcher's Nightly channel.".into();
+        app.ui.status = crate::i18n::tr("Updates come with the ArtCraft Launcher's Nightly channel.").into();
         return;
     }
     #[cfg(not(target_arch = "wasm32"))]

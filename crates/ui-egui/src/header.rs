@@ -862,7 +862,7 @@ fn puppet_options(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter
     app.auto.add("header.puppet.showMesh", show, "Show mesh");
     x = show.max.x + 44.0;
     for (label, key, v, range) in [("Expansion:", "expansion", o.expansion, (-100.0, 200.0)), ("Density:", "density", o.density, (0.0, 100.0))] {
-        p.text(pos2(x, cy), Align2::LEFT_CENTER, label, Tokens::ui(12.0), t.text_dim);
+        p.text(pos2(x, cy), Align2::LEFT_CENTER, tr(label), Tokens::ui(12.0), t.text_dim);
         x += if key == "expansion" { 64.0 } else { 52.0 };
         let (r, nv, _) = widgets::hot_number_at(
             ui,

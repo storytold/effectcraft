@@ -34,8 +34,9 @@ fn number(
     enabled: bool,
 ) -> Option<f64> {
     let t = app.tokens;
-    p.text(pos2(x, y + 9.0), Align2::LEFT_CENTER, label, Tokens::ui(11.5), if enabled { t.text_dim } else { t.text_faint });
-    let lw = p.layout_no_wrap(label.to_string(), Tokens::ui(11.5), t.text).size().x;
+    let shown = tr(label);
+    p.text(pos2(x, y + 9.0), Align2::LEFT_CENTER, shown, Tokens::ui(11.5), if enabled { t.text_dim } else { t.text_faint });
+    let lw = p.layout_no_wrap(shown.to_string(), Tokens::ui(11.5), t.text).size().x;
     let (r, nv, _) = widgets::hot_number_at(
         ui,
         pos2(x + lw + 6.0, y),
@@ -66,7 +67,7 @@ fn popup_row(
     enabled: bool,
 ) -> Option<usize> {
     let t = app.tokens;
-    p.text(pos2(x, y + 10.0), Align2::LEFT_CENTER, label, Tokens::ui(11.5), if enabled { t.text_dim } else { t.text_faint });
+    p.text(pos2(x, y + 10.0), Align2::LEFT_CENTER, tr(label), Tokens::ui(11.5), if enabled { t.text_dim } else { t.text_faint });
     let r = Rect::from_min_size(pos2(x + 70.0, y), vec2((w - 70.0).max(60.0), 20.0));
     let pop = egui::Id::unique(("paint-pop", key));
     if widgets::dropdown(ui, r, options.get(cur).map(String::as_str).unwrap_or(""), &t, egui::Id::unique(("paint-dd", key))).clicked() && enabled {
@@ -164,7 +165,7 @@ pub fn paint(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 {
         set(app, json!({"mode": i}));
     }
     y += 26.0;
-    let chans: Vec<String> = CHANNELS.iter().map(|s| s.to_string()).collect();
+    let chans: Vec<String> = CHANNELS.iter().map(|s| tr(s).to_string()).collect();
     if let Some(i) = popup_row(app, ui, &p, x0, y, w, "Channels:", "paint.channels", &chans, o.channels as usize, !eraser) {
         set(app, json!({"channels": i}));
     }
@@ -189,7 +190,7 @@ pub fn paint(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 {
         }
     }
     y += 26.0;
-    let erase: Vec<String> = ERASE_MODES.iter().map(|s| s.to_string()).collect();
+    let erase: Vec<String> = ERASE_MODES.iter().map(|s| tr(s).to_string()).collect();
     if let Some(i) = popup_row(app, ui, &p, x0, y, w, "Erase:", "paint.erase", &erase, o.erase as usize, eraser) {
         set(app, json!({"eraseMode": i}));
     }
@@ -225,7 +226,7 @@ pub fn paint(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 {
     y += 26.0;
     // Source layer.
     let comp_layers: Vec<(u64, String)> = app.session.active_comp().map(|c| c.layers.iter().map(|l| (l.id.0, l.name.clone())).collect()).unwrap_or_default();
-    let mut names = vec!["Current Layer".to_string()];
+    let mut names = vec![tr("Current Layer").to_string()];
     names.extend(comp_layers.iter().map(|(_, n)| n.clone()));
     let cur = o.clone_source.and_then(|id| comp_layers.iter().position(|(l, _)| *l == id).map(|i| i + 1)).unwrap_or(0);
     if let Some(i) = popup_row(app, ui, &p, x0, y, w, "Source:", "paint.cloneSource", &names, cur, true) {
@@ -241,7 +242,7 @@ pub fn paint(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 {
         let r = Rect::from_min_size(pos2(x0 + i as f32 * (w / 2.0), y), vec2(18.0, 20.0));
         // The label stays in its own half of the row, whatever the language.
         let right = if i == 0 { x0 + w / 2.0 - 4.0 } else { f32::INFINITY };
-        let text = widgets::label_painter(&p, right).text(pos2(r.max.x + 4.0, r.center().y), Align2::LEFT_CENTER, label, Tokens::ui(11.5), t.text_dim);
+        let text = widgets::label_painter(&p, right).text(pos2(r.max.x + 4.0, r.center().y), Align2::LEFT_CENTER, tr(label), Tokens::ui(11.5), t.text_dim);
         if widgets::checkbox_labelled_within(ui, r, text, right, on, &t, egui::Id::unique(key)).changed() {
             set(app, json!({k: !on}));
         }
@@ -398,7 +399,7 @@ pub fn brushes(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 {
     y += 30.0;
     p.text(pos2(x0, y + 8.0), Align2::LEFT_CENTER, tr("Brush Dynamics"), Tokens::semibold(11.5), t.text);
     y += 22.0;
-    let opts = vec!["Off".to_string(), "Pen Pressure".to_string()];
+    let opts = vec![tr("Off").to_string(), tr("Pen Pressure").to_string()];
     for (label, key, on) in
         [("Size:", "sizePressure", o.size_pressure), ("Opacity:", "opacityPressure", o.opacity_pressure), ("Flow:", "flowPressure", o.flow_pressure)]
     {

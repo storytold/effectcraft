@@ -344,7 +344,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             for (c, l) in [(APP_COLOR, "Application-wide"), (PANEL_COLOR, "Panel-specific")] {
                 let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
                 ui.painter().rect_filled(r, 2.0, c);
-                ui.caption(RichText::new(l).color(t.text_dim));
+                ui.caption(RichText::new(tr(l)).color(t.text_dim));
             }
         });
         ui.add_space(6.0);
@@ -400,7 +400,12 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 }
             }
             if !name.starts_with('#') {
-                let who: Vec<String> = bindings.iter().copied().filter(|(sc, _)| split(sc) == (mods, name.to_string())).map(|(_, b)| b.label.clone()).collect();
+                let who: Vec<String> = bindings
+                    .iter()
+                    .copied()
+                    .filter(|(sc, _)| split(sc) == (mods, name.to_string()))
+                    .map(|(_, b)| crate::i18n::command_label(&b.command, &b.label).to_string())
+                    .collect();
                 if !who.is_empty() {
                     resp.on_hover_text(who.join("\n"));
                 }
@@ -431,8 +436,12 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         if let Some(k) = &st.key {
             p.text(info.left_top() + vec2(8.0, 6.0), Align2::LEFT_TOP, tr_args("Key: {}", &[&k]), Tokens::semibold(12.0), t.tab_text_active);
             let mut yy = info.min.y + 26.0;
-            let mut list: Vec<(String, String, String)> =
-                bindings.iter().copied().filter(|(sc, _)| split(sc).1 == *k).map(|(sc, b)| (sc.to_string(), b.label.clone(), b.scope.clone())).collect();
+            let mut list: Vec<(String, String, String)> = bindings
+                .iter()
+                .copied()
+                .filter(|(sc, _)| split(sc).1 == *k)
+                .map(|(sc, b)| (sc.to_string(), crate::i18n::command_label(&b.command, &b.label).to_string(), b.scope.clone()))
+                .collect();
             list.sort();
             if list.is_empty() {
                 p.text(pos2(info.min.x + 8.0, yy), Align2::LEFT_TOP, tr("Not assigned"), Tokens::ui(11.5), t.text_dim);
@@ -464,7 +473,8 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                     return true;
                 }
                 let keys = table.keys.get(&b.key).map(|k| k.join(" ")).unwrap_or_default();
-                let hay = format!("{} {} {} {}", b.label, b.command, b.path.join(" "), keys).to_lowercase();
+                let shown = crate::i18n::command_label(&b.command, &b.label);
+                let hay = format!("{} {shown} {} {} {}", b.label, b.command, b.path.join(" "), keys).to_lowercase();
                 q.split_whitespace().all(|w| hay.contains(w))
             })
             .collect();
@@ -492,7 +502,13 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                                 ui.painter().rect_filled(r, 0.0, t.row_alt);
                             }
                             let pp = ui.painter();
-                            pp.text(pos2(r.min.x + 6.0, r.center().y), Align2::LEFT_CENTER, &b.label, Tokens::ui(11.5), t.text);
+                            pp.text(
+                                pos2(r.min.x + 6.0, r.center().y),
+                                Align2::LEFT_CENTER,
+                                crate::i18n::command_label(&b.command, &b.label),
+                                Tokens::ui(11.5),
+                                t.text,
+                            );
                             pp.text(pos2(r.min.x + 230.0, r.center().y), Align2::LEFT_CENTER, b.path.join(" > "), Tokens::ui(10.5), t.text_faint);
                             let ks: Vec<String> = keys.iter().map(|k| crate::menus::shortcut_text(k)).collect();
                             let col = if b.scope == APP_SCOPE { APP_COLOR } else { PANEL_COLOR };
@@ -511,7 +527,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                         }
                     },
                 );
-                ui.caption(RichText::new(format!("{} of {} commands", rows.len(), table.bindables.len())).color(t.text_faint));
+                ui.caption(RichText::new(tr_args("{} of {} commands", &[&rows.len(), &table.bindables.len()])).color(t.text_faint));
             });
             ui.rule();
             // Selected command editor.
@@ -521,7 +537,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                     ui.caption(RichText::new(tr("Select a command to change its shortcut.")).color(t.text_dim));
                     return;
                 };
-                ui.caption(RichText::new(&b.label).font(Tokens::semibold(13.0)).color(t.tab_text_active));
+                ui.caption(RichText::new(crate::i18n::command_label(&b.command, &b.label)).font(Tokens::semibold(13.0)).color(t.tab_text_active));
                 ui.caption(RichText::new(format!("{} • {}", b.command, scope_label(&b.scope))).color(t.text_faint));
                 ui.add_space(6.0);
                 let keys = table.keys.get(&b.key).cloned().unwrap_or_default();
@@ -531,7 +547,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 for (n, k) in keys.iter().enumerate() {
                     ui.horizontal(|ui| {
                         ui.caption(RichText::new(crate::menus::shortcut_text(k)).monospace());
-                        let r = ui.compact_action("Remove");
+                        let r = ui.compact_action(tr("Remove"));
                         app.auto.add(&format!("shortcuts.removeKey.{n}"), r.rect, "Remove");
                         if r.clicked() {
                             let rest: Vec<&String> = keys.iter().filter(|x| *x != k).collect();
@@ -574,7 +590,9 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                         ui.add_space(4.0);
                         ui.caption(RichText::new(tr_args("⚠ {} is used by:", &[&(crate::menus::shortcut_text(&k))])).color(t.warning));
                         for c in conflicts.iter().take(4) {
-                            ui.caption(RichText::new(format!("   {} ({})", c.label, scope_label(&c.scope))).color(t.warning));
+                            ui.caption(
+                                RichText::new(format!("   {} ({})", crate::i18n::command_label(&c.command, &c.label), scope_label(&c.scope))).color(t.warning),
+                            );
                         }
                     }
                 }
@@ -605,7 +623,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     if let Some(name) = st.confirm_delete.clone() {
         let mut answer: Option<bool> = None;
         super::dialogs::modal(ctx, "Delete Preset", vec2(460.0, 150.0), t, |ui| {
-            ui.caption(RichText::new(format!("Delete the preset “{name}”?")).color(t.tab_text_active));
+            ui.caption(RichText::new(tr_args("Delete the preset “{}”?", &[&name])).color(t.tab_text_active));
             ui.add_space(4.0);
             ui.caption(RichText::new(tr("You can't undo this.")).color(t.text_dim).size(11.0));
             ui.add_space(18.0);

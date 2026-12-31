@@ -441,7 +441,7 @@ fn about(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         let mut tab = ui.data_mut(|d| d.get_temp::<usize>(tab_id)).unwrap_or(0);
         ui.horizontal(|ui| {
             for (i, (label, id)) in ABOUT_TABS.iter().enumerate() {
-                let r = ui.choice(tab == i, *label);
+                let r = ui.choice(tab == i, tr(label));
                 app.auto.add(&format!("about.tab.{id}"), r.rect, label);
                 if r.clicked() {
                     tab = i;
@@ -498,8 +498,8 @@ fn about_main(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, cmd: &mut
     p.text(r.min + vec2(90.0, 34.0), Align2::LEFT_CENTER, crate::channel::name_for(channel), Tokens::semibold(24.0), Color32::WHITE);
     // A Nightly build reports its prepared feed version and channel; stable keeps its Cargo version.
     let version = match crate::channel::channel_label() {
-        Some(label) => format!("Version {} ({label})  •  Motion graphics & VFX in pure Rust", crate::channel::version()),
-        None => format!("Version {}  •  Motion graphics & VFX in pure Rust", crate::channel::version()),
+        Some(label) => tr_args("Version {} ({})  •  Motion graphics & VFX in pure Rust", &[&crate::channel::version(), &label]),
+        None => tr_args("Version {}  •  Motion graphics & VFX in pure Rust", &[&crate::channel::version()]),
     };
     p.text(r.min + vec2(90.0, 62.0), Align2::LEFT_CENTER, version, Tokens::ui(12.0), t.text_dim);
     if let Some(line) = crate::channel::nightly_about_line() {
@@ -741,11 +741,11 @@ fn solid(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             let cur = super::comp_settings::PIXEL_ASPECTS
                 .iter()
                 .find(|(_, v)| (v - par).abs() < 1e-3)
-                .map(|p| p.0.to_string())
+                .map(|p| tr(p.0).to_string())
                 .unwrap_or_else(|| format!("{par:.2}"));
             let r = crate::controls::Picker::new("solid-par").width(240.0).selected_text(cur).show_ui(ui, |ui| {
                 for (label, v) in super::comp_settings::PIXEL_ASPECTS {
-                    if ui.choice((v - par).abs() < 1e-3, *label).clicked() {
+                    if ui.choice((v - par).abs() < 1e-3, tr(label)).clicked() {
                         par = *v;
                     }
                 }
@@ -755,11 +755,13 @@ fn solid(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         });
         let pct = |a: u32, b: u32| 100.0 * a as f64 / b.max(1) as f64;
         ui.caption(
-            egui::RichText::new(format!(
-                "Width: {:.1}% of comp\nHeight: {:.1}% of comp\nFrame Aspect Ratio: {}",
-                pct(size[0], comp_size.0),
-                pct(size[1], comp_size.1),
-                super::comp_settings::aspect_label(size[0] as f64 * par, size[1] as f64)
+            egui::RichText::new(tr_args(
+                "Width: {}% of comp\nHeight: {}% of comp\nFrame Aspect Ratio: {}",
+                &[
+                    &format!("{:.1}", pct(size[0], comp_size.0)),
+                    &format!("{:.1}", pct(size[1], comp_size.1)),
+                    &super::comp_settings::aspect_label(size[0] as f64 * par, size[1] as f64),
+                ],
             ))
             .color(Color32::GRAY),
         );

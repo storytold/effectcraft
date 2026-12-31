@@ -82,7 +82,7 @@ pub fn apply(app: &mut EffectcraftApp, ectx: &EvalCtx, map: &ViewerMap, a: Pos2,
     let boxed = b.filter(|b| (b.x - a.x).abs() >= MIN_BOX && (b.y - a.y).abs() >= MIN_BOX);
     let center = boxed.map_or(a, |b| Rect::from_two_pos(a, b).center());
     let Some(layer) = target(app, ectx, map.to_comp(center)) else {
-        app.ui.status = "Object Matte: click an object on a footage, solid or composition layer".into();
+        app.ui.status = crate::i18n::tr("Object Matte: click an object on a footage, solid or composition layer").into();
         return;
     };
     let Some(inv) = fx2c(ectx, layer).inverse() else { return };

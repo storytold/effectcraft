@@ -73,7 +73,7 @@ fn tabs(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, at: Pos2
     let (mut x, cy) = (at.x, at.y);
     let mut out = None;
     for (i, name) in names.iter().enumerate() {
-        let w = if cols.is_empty() { 16.0 + name.chars().count() as f32 * 6.2 } else { 20.0 };
+        let w = if cols.is_empty() { 16.0 + crate::i18n::tr(name).chars().count() as f32 * 6.2 } else { 20.0 };
         let r = Rect::from_min_size(pos2(x, cy - 9.0), vec2(w, 18.0));
         let resp = ui.interact(r, egui::Id::unique((id, i)), Sense::click());
         let sel = i == cur;
@@ -90,7 +90,7 @@ fn tabs(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, at: Pos2
                 }
             }
             None => {
-                p.text(r.center(), Align2::CENTER_CENTER, *name, Tokens::ui(11.0), if sel { t.text } else { t.text_dim });
+                p.text(r.center(), Align2::CENTER_CENTER, crate::i18n::tr(name), Tokens::ui(11.0), if sel { t.text } else { t.text_dim });
             }
         }
         app.auto.add(&format!("{id}.{i}"), r, name);
@@ -469,7 +469,7 @@ fn colorama_wheel(
     let pal = if custom { ColoramaPalette::parse(&str_value(layer, ectx, g, "palette")) } else { None }.unwrap_or_else(|| ColoramaPalette::preset(preset));
     let x0 = r.min.x + 38.0;
     let label = if custom { "Custom palette" } else { effectcraft_engine::effects::COLORAMA_PRESETS.get(preset as usize).copied().unwrap_or("Preset") };
-    p.text(pos2(x0, r.min.y + 15.0), Align2::LEFT_CENTER, tr_args("Output Cycle: {}", &[&label]), Tokens::ui(11.5), t.text_dim);
+    p.text(pos2(x0, r.min.y + 15.0), Align2::LEFT_CENTER, tr_args("Output Cycle: {}", &[&tr(label)]), Tokens::ui(11.5), t.text_dim);
     let size = wheel_size(r.width());
     let c = pos2(x0 + size / 2.0, r.min.y + 30.0 + size / 2.0);
     let (outer, inner) = (size / 2.0 - 8.0, size / 2.0 - 26.0);
@@ -816,9 +816,9 @@ fn reshape_buttons(
     }
     app.auto.add(&format!("effectControls.effect.{euid}.reshape.clear"), b3, "Clear");
     let status = if pairs.is_empty() {
-        "Correspondence: automatic (select the effect to edit points on the viewer)".to_string()
+        tr("Correspondence: automatic (select the effect to edit points on the viewer)").to_string()
     } else {
-        format!("{} correspondence point(s): drag them along the mask outlines in the viewer", pairs.len())
+        tr_args("{} correspondence point(s): drag them along the mask outlines in the viewer", &[&pairs.len()])
     };
     p.text(pos2(r.min.x + 24.0, r.min.y + 38.0), Align2::LEFT_CENTER, status, Tokens::ui(11.5), t.text_dim);
 }
@@ -895,7 +895,7 @@ fn extractor_layers(
     let aux = app.session.layer_channels(layer.id);
     let layers: Vec<&str> = aux.as_ref().map(|a| a.layers()).unwrap_or_default();
     let names: Vec<String> = match layers.as_slice() {
-        [] => vec!["No layers: not a multi-layer OpenEXR file".into()],
+        [] => vec![tr("No layers: not a multi-layer OpenEXR file").into()],
         _ => layers.iter().map(|l| if l.is_empty() { "RGBA".to_string() } else { l.to_string() }).collect(),
     };
     let cur = names.iter().position(|n| *n == label);

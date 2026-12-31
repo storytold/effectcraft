@@ -284,8 +284,9 @@ fn tab_body(
                     .map(|q| q.name.as_str())
                     .or_else(|| PRESETS.iter().find(|(_, w, h, par, f)| matches(d, *w, *h, *par, *f)).map(|p| p.0))
                     .unwrap_or("Custom");
+                let shown = if own.is_some() { current } else { tr(current) };
                 ui.horizontal(|ui| {
-                    let r = crate::controls::Picker::new("comp-preset").width(300.0).selected_text(current).show_ui(ui, |ui| {
+                    let r = crate::controls::Picker::new("comp-preset").width(300.0).selected_text(shown).show_ui(ui, |ui| {
                         // Your own presets first, then the built-in ones.
                         for q in custom {
                             if ui.choice(q.name == current, &q.name).clicked() {
@@ -296,7 +297,7 @@ fn tab_body(
                             ui.rule();
                         }
                         for (name, w, h, par, f) in PRESETS {
-                            if ui.choice(*name == current, *name).clicked() {
+                            if ui.choice(*name == current, tr(name)).clicked() {
                                 (d.width, d.height, d.pixel_aspect, d.fps) = (*w, *h, *par, *f);
                             }
                         }

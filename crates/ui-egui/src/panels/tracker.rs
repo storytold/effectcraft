@@ -84,7 +84,7 @@ fn trackable(l: &Layer) -> bool {
 }
 
 fn label(p: &egui::Painter, pos: Pos2, s: &str, t: &Tokens) {
-    p.text(pos, Align2::LEFT_CENTER, s, Tokens::ui(12.0), t.text_dim);
+    p.text(pos, Align2::LEFT_CENTER, crate::i18n::tr(s), Tokens::ui(12.0), t.text_dim);
 }
 
 /// A button that can be disabled (drawn dim and inert).
@@ -312,7 +312,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 {
         (effectcraft_engine::tracking::Direction::FrameForward, true, true, "frameForward", "Analyze 1 frame forward"),
     ] {
         let r = Rect::from_min_size(pos2(bx, y), vec2(30.0, 22.0));
-        let resp = ui.interact(r, egui::Id::unique(("tracker-analyze", id)), Sense::click()).on_hover_text(tip);
+        let resp = ui.interact(r, egui::Id::unique(("tracker-analyze", id)), Sense::click()).on_hover_text(crate::i18n::tr(tip));
         let stop = tracking && running_dir == Some(dir) && !frame;
         let on = enabled && (!tracking || stop);
         p.rect_filled(r, 4.0, if resp.hovered() && on { t.hover } else { t.field_bg });
@@ -405,7 +405,7 @@ fn mask_mode(app: &mut EffectcraftApp, ui: &mut egui::Ui, ctx: &egui::Context, p
         (effectcraft_engine::tracking::Direction::FrameForward, true, true, "frameForward", "Track selected masks 1 frame forward"),
     ] {
         let r = Rect::from_min_size(pos2(bx, y), vec2(30.0, 22.0));
-        let resp = ui.interact(r, egui::Id::unique(("tracker-mask-track", id)), Sense::click()).on_hover_text(tip);
+        let resp = ui.interact(r, egui::Id::unique(("tracker-mask-track", id)), Sense::click()).on_hover_text(crate::i18n::tr(tip));
         let stop = running && running_dir == Some(dir) && !frame;
         let on = !running || stop;
         p.rect_filled(r, 4.0, if resp.hovered() && on { t.hover } else { t.field_bg });
@@ -459,9 +459,9 @@ fn mask_mode(app: &mut EffectcraftApp, ui: &mut egui::Ui, ctx: &egui::Context, p
         ctx.request_repaint_after(std::time::Duration::from_millis(50));
     } else {
         let hint = if method.is_face() {
-            "Finds the face inside the mask and keys its outline (and, with Detailed Features, Face Track Points)."
+            crate::i18n::tr("Finds the face inside the mask and keys its outline (and, with Detailed Features, Face Track Points).")
         } else {
-            "Tracks the pixels inside the mask and keys its Mask Path."
+            crate::i18n::tr("Tracks the pixels inside the mask and keys its Mask Path.")
         };
         p.text(pos2(x0, y + 8.0), Align2::LEFT_CENTER, hint, Tokens::ui(11.0), t.text_faint);
     }

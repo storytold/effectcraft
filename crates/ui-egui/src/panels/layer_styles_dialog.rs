@@ -193,7 +193,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                             } else {
                                 ui.add_space(24.0);
                             }
-                            let r = ui.choice(sel == id, name);
+                            let r = ui.choice(sel == id, tr(name));
                             if r.clicked() {
                                 app.dialog_state.layer_style.selected = id.to_string();
                             }
@@ -207,7 +207,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             // Controls of the selected style.
             ui.vertical(|ui| {
                 let name = if sel == BLENDING { "Blending Options" } else { STYLES.iter().find(|s| s.0 == sel).map(|s| s.1).unwrap_or("") };
-                let head = ui.caption(egui::RichText::new(name).font(Tokens::semibold(13.0)));
+                let head = ui.caption(egui::RichText::new(tr(name)).font(Tokens::semibold(13.0)));
                 app.auto.add("dialog.layerStyle.page", head.rect, &sel);
                 ui.add_space(6.0);
                 // A layer with no styles still shows Blending Options, with the values the Layer

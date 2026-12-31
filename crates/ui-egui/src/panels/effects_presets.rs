@@ -562,7 +562,7 @@ fn contents_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ctx: &egui::Contex
     }
     app.auto.add("effects.menu", mr, "Effects & Presets options");
     let view = app.ui.effects_view.clone();
-    let mark = |on: bool, l: &str| if on { format!("✓ {l}") } else { format!("    {l}") };
+    let mark = |on: bool, l: &str| if on { format!("✓ {}", tr(l)) } else { format!("    {}", tr(l)) };
     let copy_label = format!("    {}", tr("Copy Presets Folder Path"));
     let menu = vec![
         mark(view.depth == "all", "Show Effects for All Color Depths"),
@@ -574,8 +574,8 @@ fn contents_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ctx: &egui::Contex
         mark(!view.alphabetical, "Categories"),
         mark(view.alphabetical, "Alphabetical"),
         "-".into(),
-        "    Refresh List".into(),
-        "    Clear Recently Used".into(),
+        format!("    {}", tr("Refresh List")),
+        format!("    {}", tr("Clear Recently Used")),
         "-".into(),
         copy_label.clone(),
     ];

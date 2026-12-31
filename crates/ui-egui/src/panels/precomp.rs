@@ -132,9 +132,9 @@ pub fn dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 let r = crate::controls::radio(ui, Radio::new(true).label(tr_args("Leave all attributes in \"{}\"", &[&d.layer_name])));
                 app.auto.add("dialog.precompose.leave", r.rect, "Leave all attributes");
                 ui.caption(
-                    egui::RichText::new(format!(
+                    egui::RichText::new(tr_args(
                         "Use this option to create a new intermediate composition with only \"{}\" in it. The new composition will become the source to the current layer.",
-                        d.layer_name
+                        &[&d.layer_name],
                     ))
                     .color(t.text_dim)
                     .size(11.0),

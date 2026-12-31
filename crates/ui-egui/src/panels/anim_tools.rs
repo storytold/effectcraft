@@ -16,18 +16,19 @@ use crate::{EffectcraftApp, widgets};
 const ROW: f32 = 26.0;
 
 fn label(p: &egui::Painter, x: f32, y: f32, s: &str, t: &Tokens) {
-    p.text(pos2(x, y + 9.0), Align2::LEFT_CENTER, s, Tokens::ui(12.0), t.text_dim);
+    p.text(pos2(x, y + 9.0), Align2::LEFT_CENTER, tr(s), Tokens::ui(12.0), t.text_dim);
 }
 
 /// A dropdown with options; returns the new index when changed.
 fn choice(app: &mut EffectcraftApp, ui: &mut egui::Ui, r: Rect, auto: &str, options: &[&str], cur: usize) -> Option<usize> {
     let t = app.tokens;
     let id = egui::Id::unique(("animtool-dd", auto));
-    if widgets::dropdown(ui, r, options.get(cur).copied().unwrap_or(""), &t, id).clicked() {
+    // The automation label stays the English option; only the drawn text is translated.
+    let opts: Vec<String> = options.iter().map(|s| tr(s).to_string()).collect();
+    if widgets::dropdown(ui, r, opts.get(cur).map(String::as_str).unwrap_or(""), &t, id).clicked() {
         widgets::open_popup(ui, id);
     }
     app.auto.add(auto, r, options.get(cur).copied().unwrap_or(""));
-    let opts: Vec<String> = options.iter().map(|s| s.to_string()).collect();
     widgets::popup_menu(ui, id, r.left_bottom(), &opts, Some(cur)).filter(|i| *i != cur)
 }
 
@@ -45,7 +46,7 @@ fn number(app: &mut EffectcraftApp, ui: &mut egui::Ui, at: egui::Pos2, auto: &st
 fn checkbox(app: &mut EffectcraftApp, ui: &mut egui::Ui, at: egui::Pos2, auto: &str, text: &str, on: bool) -> bool {
     let t = app.tokens;
     let r = Rect::from_min_size(at, vec2(16.0, 16.0));
-    let label = ui.painter().text(pos2(r.max.x + 6.0, r.center().y), Align2::LEFT_CENTER, text, Tokens::ui(12.0), t.text);
+    let label = ui.painter().text(pos2(r.max.x + 6.0, r.center().y), Align2::LEFT_CENTER, tr(text), Tokens::ui(12.0), t.text);
     let clicked = widgets::checkbox_labelled(ui, r, label, on, &t, egui::Id::unique(("animtool-cb", auto))).changed();
     app.auto.add(auto, r, text);
     if clicked { !on } else { on }
@@ -54,7 +55,7 @@ fn checkbox(app: &mut EffectcraftApp, ui: &mut egui::Ui, at: egui::Pos2, auto: &
 fn status_line(app: &EffectcraftApp, ui: &egui::Ui, rect: Rect, y: f32, need: usize) {
     let t = app.tokens;
     let n = app.session.state.selected_keys.len();
-    let msg = if n >= need { format!("{n} keyframes selected") } else { format!("Select at least {need} keyframes of a property") };
+    let msg = if n >= need { tr_args("{} keyframes selected", &[&n]) } else { tr_args("Select at least {} keyframes of a property", &[&need]) };
     ui.painter().with_clip_rect(rect).text(pos2(rect.min.x + 12.0, y), Align2::LEFT_CENTER, msg, Tokens::ui(11.0), t.text_faint);
 }
 
@@ -237,13 +238,14 @@ pub fn motion_sketch(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) ->
     let b = Rect::from_min_size(pos2(x0, y), vec2(120.0, 24.0));
     let armed = st.sketch_armed;
     let has_layer = !app.session.state.selected_layers.is_empty();
-    if widgets::text_button(ui, b, if armed { "Cancel Capture" } else { "Start Capture" }, has_layer && !armed, &t, egui::Id::unique("ms-start")).clicked() {
+    if widgets::text_button(ui, b, tr(if armed { "Cancel Capture" } else { "Start Capture" }), has_layer && !armed, &t, egui::Id::unique("ms-start")).clicked()
+    {
         if !has_layer {
-            app.ui.status = "Select a layer to sketch its motion".into();
+            app.ui.status = tr("Select a layer to sketch its motion").into();
         } else {
             st.sketch_armed = !armed;
             if st.sketch_armed {
-                app.ui.status = "Motion Sketch: drag in the Composition panel to record".into();
+                app.ui.status = tr("Motion Sketch: drag in the Composition panel to record").into();
             }
         }
     }
@@ -465,7 +467,7 @@ pub fn mask_interpolation(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rec
     }
     app.auto.add("maskInterp.apply", b, "Apply");
     let msg = if enabled { "Applies to the selected Mask Path keyframes" } else { "Select two or more Mask Path keyframes" };
-    p.text(pos2(x0, b.max.y + 16.0), Align2::LEFT_CENTER, msg, Tokens::ui(11.0), t.text_faint);
+    p.text(pos2(x0, b.max.y + 16.0), Align2::LEFT_CENTER, tr(msg), Tokens::ui(11.0), t.text_faint);
     let _ = (Color32::WHITE, Sense::hover(), Stroke::NONE);
     b.max.y + 22.0
 }

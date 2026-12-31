@@ -160,7 +160,7 @@ fn body(app: &mut EffectcraftApp, ui: &mut egui::Ui, time: Tick) -> (Actions, Ac
         let r = ui.add_enabled_ui(has_sel, |ui| {
             crate::widgets::menu_button(ui, tr("Add Selected As"), |ui| {
                 for (label, as_type) in [("Font Control", "font"), ("Uniform Scale", "scale")] {
-                    if ui.action(label).clicked() {
+                    if ui.action(tr(label)).clicked() {
                         actions.push(("essential.addProperty".into(), json!({"as": as_type})));
                         ui.close();
                     }
@@ -524,9 +524,9 @@ fn instance(app: &mut EffectcraftApp, ui: &mut egui::Ui, actions: &mut Actions, 
         let is_over = over.contains(&p.uid);
         ui.horizontal(|ui| {
             ui.caption(RichText::new(if is_over { "●" } else { "○" }).color(if is_over { t.accent } else { t.text_faint })).on_hover_text(if is_over {
-                "Overridden in this instance"
+                tr("Overridden in this instance")
             } else {
-                "Follows the source composition"
+                tr("Follows the source composition")
             });
             ui.caption(&c.name);
             let auto = format!("essential.instance.{}.value", c.id);
@@ -567,7 +567,7 @@ fn instance(app: &mut EffectcraftApp, ui: &mut egui::Ui, actions: &mut Actions, 
                 if r.clicked() {
                     actions.push(("essential.revert".into(), json!({"layer": layer.id.0, "control": c.id})));
                 }
-                let r = ui.compact_action("Push");
+                let r = ui.compact_action(tr("Push"));
                 app.auto.add(&format!("essential.instance.{}.push", c.id), r.rect, "Push to Comp");
                 if r.clicked() {
                     actions.push(("essential.pushToComp".into(), json!({"layer": layer.id.0, "control": c.id})));
