@@ -650,7 +650,7 @@ fn models_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, acts: &mut
                         _ if classic => tr("Built in").to_string(),
                         (false, true, true) if busy.is_some() => tr("Loading…").to_string(),
                         (false, true, _) => tr("Installed").to_string(),
-                        (false, false, true) => tr_args("Not installed: {} uses the classic engine", &[&user]),
+                        (false, false, true) => tr_args("Not installed: {} uses the classic engine", &[&tr(user)]),
                         _ => tr("Not installed").to_string(),
                     };
                     ui.caption(RichText::new(state).color(if active { t.accent } else { t.text_dim }));

@@ -1079,7 +1079,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let cx_label = cx_render + 48.0;
     let cx_num = cx_label + 20.0;
     let cx_name = cx_num + 28.0;
-    let w_time = 92.0;
+    let w_time = (p.layout_no_wrap(tr("Render Time").to_string(), Tokens::ui(11.0), t.text_dim).size().x + 8.0).max(92.0);
     let w_started = 156.0;
     let w_status = 112.0;
     let cx_time = (list.max.x - w_time).max(cx_name + 120.0);
@@ -1176,7 +1176,10 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             continue;
         }
         // Expanded: Render Settings / Output Module + Output To.
-        let ix = cx_name;
+        // Both dropdowns start past the longer label.
+        let label_x = cx_num - 6.0;
+        let label_w = |label: &str| lp.layout_no_wrap(tr(label).to_string(), Tokens::ui(11.5), t.text_dim).size().x;
+        let dd_x = (cx_name + 70.0).max(label_x + label_w("Render Settings:").max(label_w("Output Module:")) + 8.0);
         for sub in 0..2 {
             let r = Rect::from_min_size(pos2(list.min.x, y), vec2(list.width(), ROW_H));
             y += ROW_H;
@@ -1187,8 +1190,8 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             } else {
                 ("Output Module:", it.output.summary(), "outputModule", output_menu(it, &available, templates))
             };
-            lp.text(pos2(cx_num - 6.0, r.center().y), Align2::LEFT_CENTER, tr(label), Tokens::ui(11.5), t.text_dim);
-            let dd = Rect::from_min_size(pos2(ix + 70.0, r.min.y + 3.0), vec2(220.0, ROW_H - 6.0));
+            lp.text(pos2(label_x, r.center().y), Align2::LEFT_CENTER, tr(label), Tokens::ui(11.5), t.text_dim);
+            let dd = Rect::from_min_size(pos2(dd_x, r.min.y + 3.0), vec2(220.0, ROW_H - 6.0));
             let did = egui::Id::unique(("rq-dd", it.id, sub));
             let shown: String = if summary.chars().count() > 31 { summary.chars().take(30).chain(std::iter::once('…')).collect() } else { summary.clone() };
             let dd_resp = widgets::dropdown(ui, dd, &shown, &t, did);

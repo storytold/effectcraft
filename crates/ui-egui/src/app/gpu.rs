@@ -148,9 +148,9 @@ impl EffectcraftApp {
         self.viewer_readback = Default::default();
         self.wgpu = None;
         self.ui.status = if failure.presentation_lost {
-            "Graphics device lost. The project is still open; presentation requires restarting the application.".into()
+            crate::i18n::tr("Graphics device lost. The project is still open; presentation requires restarting the application.").into()
         } else {
-            "Shared GPU preview disabled; CPU compositing remains available.".into()
+            crate::i18n::tr("Shared GPU preview disabled; CPU compositing remains available.").into()
         };
         log::warn!("GPU preview retired: {}", failure.reason);
         ctx.request_repaint();

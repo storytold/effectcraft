@@ -1511,7 +1511,7 @@ fn build_rows_in(app: &EffectcraftApp, comp: &Comp, ectx: Option<&EvalCtx<'_>>) 
                             depth: 1,
                             kind: RowKind::Group {
                                 uid: GEOM_BIT | l.id.0,
-                                name: tr("Geometry Options").into(),
+                                name: "Geometry Options".into(),
                                 open: false,
                                 has_children: false,
                                 fx: None,
@@ -4720,6 +4720,8 @@ fn group_background(app: &mut EffectcraftApp, g: &Rw, rc: &RowCtx<'_>) -> (Strin
         _ => None,
     }) {
         Some(effect) => (crate::i18n::effects::group(effect, name), effectcraft_engine::effects::find(effect).is_none()),
+        // The cached rows keep the English name, so a language change shows at once.
+        None if *uid == GEOM_BIT | layer.id.0 => (tr(name).to_string(), false),
         None => (name.clone(), false),
     };
     // Selected groups (an effect, a mask, a shape group…) highlight like selected

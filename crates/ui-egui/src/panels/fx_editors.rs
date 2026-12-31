@@ -67,14 +67,54 @@ fn register_points(app: &mut EffectcraftApp, prefix: &str, gr: Rect, pts: &[[f32
     }
 }
 
-/// Small coloured tabs (`names[i]`, swatch `cols[i]`); returns the clicked one.
-fn tabs(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, at: Pos2, cur: usize, (names, cols): (&[&str], &[Color32]), id: &str) -> Option<usize> {
+/// Height of one row of [`tabs`], with the gap under it.
+const TAB_ROW: f32 = 20.0;
+
+/// Where the text tabs `names` go in `width`, from the first tab's top left: a tab that doesn't
+/// fit starts a new row.
+fn text_tab_rects(names: &[&str], width: f32) -> Vec<Rect> {
+    let (mut x, mut y) = (0.0_f32, 0.0_f32);
+    names
+        .iter()
+        .map(|name| {
+            let w = 16.0 + tr(name).chars().count() as f32 * 6.2;
+            if x > 0.0 && x + w > width {
+                x = 0.0;
+                y += TAB_ROW;
+            }
+            let r = Rect::from_min_size(pos2(x, y), vec2(w, 18.0));
+            x += w + 4.0;
+            r
+        })
+        .collect()
+}
+
+/// The Hue/Saturation Curves tabs in an editor `width` wide, and the height their extra rows take.
+fn huesat_tab_rects(width: f32) -> (Vec<Rect>, f32) {
+    let rects = text_tab_rects(&HUESAT.map(|c| c.1), width - 42.0);
+    let extra = rects.last().map_or(0.0, |r| r.min.y);
+    (rects, extra)
+}
+
+/// Where `n` colour swatch tabs go, from the first one's top left.
+fn swatch_tab_rects(n: usize) -> Vec<Rect> {
+    (0..n).map(|i| Rect::from_min_size(pos2(i as f32 * 24.0, 0.0), vec2(20.0, 18.0))).collect()
+}
+
+/// Small tabs (`names[i]`, or the swatch `cols[i]`) at `rects` from `at`; returns the clicked one.
+fn tabs(
+    app: &mut EffectcraftApp,
+    ui: &mut egui::Ui,
+    p: &egui::Painter,
+    (at, rects): (Pos2, &[Rect]),
+    cur: usize,
+    (names, cols): (&[&str], &[Color32]),
+    id: &str,
+) -> Option<usize> {
     let t = app.tokens;
-    let (mut x, cy) = (at.x, at.y);
     let mut out = None;
-    for (i, name) in names.iter().enumerate() {
-        let w = if cols.is_empty() { 16.0 + crate::i18n::tr(name).chars().count() as f32 * 6.2 } else { 20.0 };
-        let r = Rect::from_min_size(pos2(x, cy - 9.0), vec2(w, 18.0));
+    for (i, (name, r)) in names.iter().zip(rects).enumerate() {
+        let r = r.translate(at.to_vec2());
         let resp = ui.interact(r, egui::Id::unique((id, i)), Sense::click());
         let sel = i == cur;
         if sel {
@@ -90,15 +130,14 @@ fn tabs(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, at: Pos2
                 }
             }
             None => {
-                p.text(r.center(), Align2::CENTER_CENTER, crate::i18n::tr(name), Tokens::ui(11.0), if sel { t.text } else { t.text_dim });
+                p.text(r.center(), Align2::CENTER_CENTER, tr(name), Tokens::ui(11.0), if sel { t.text } else { t.text_dim });
             }
         }
         app.auto.add(&format!("{id}.{i}"), r, name);
         if resp.clicked() {
             out = Some(i);
         }
-        resp.on_hover_text(*name);
-        x += w + 4.0;
+        resp.on_hover_text(tr(name));
     }
     out
 }
@@ -124,7 +163,7 @@ pub(crate) fn graph_size(width: f32) -> f32 {
 pub fn inline_height(effect: &str, path: &str, width: f32) -> f32 {
     match (effect, path) {
         (LUMETRI, "curves/rgbCurves/") => 30.0 + graph_size(width) + 22.0,
-        (LUMETRI, "curves/hueSaturationCurves/") => 30.0 + graph_size(width) * 0.6 + 34.0,
+        (LUMETRI, "curves/hueSaturationCurves/") => 30.0 + huesat_tab_rects(width).1 + graph_size(width) * 0.6 + 34.0,
         (COLORAMA, "outputCycle/") => 30.0 + wheel_size(width) + 34.0,
         _ => 0.0,
     }
@@ -179,7 +218,7 @@ fn rgb_curves(
     let cy = r.min.y + 15.0;
     let cols = [Color32::from_gray(0xe8), Color32::from_rgb(0xf0, 0x50, 0x50), Color32::from_rgb(0x50, 0xd0, 0x60), Color32::from_rgb(0x50, 0x80, 0xff)];
     let names: Vec<&str> = RGB_CURVES.iter().map(|c| c.1).collect();
-    if let Some(n) = tabs(app, ui, p, pos2(x0, cy), ch, (&names, &cols), &format!("{prefix}.channel")) {
+    if let Some(n) = tabs(app, ui, p, (pos2(x0, cy - 9.0), &swatch_tab_rects(names.len())), ch, (&names, &cols), &format!("{prefix}.channel")) {
         app.ui.fx_curve_channel.insert(g.uid, n);
     }
     let id = RGB_CURVES[ch].0;
@@ -288,15 +327,15 @@ fn huesat_curves(
     let prefix = format!("effectControls.effect.{euid}.lumetri.hueSatCurves");
     let k = app.ui.fx_curve_channel.get(&g.uid).copied().unwrap_or(0).min(4);
     let x0 = r.min.x + 38.0;
-    let cy = r.min.y + 15.0;
     let names: Vec<&str> = HUESAT.iter().map(|c| c.1).collect();
-    if let Some(n) = tabs(app, ui, p, pos2(x0, cy), k, (&names, &[]), &format!("{prefix}.curve")) {
+    let (tab_rects, extra) = huesat_tab_rects(r.width());
+    if let Some(n) = tabs(app, ui, p, (pos2(x0, r.min.y + 6.0), &tab_rects), k, (&names, &[]), &format!("{prefix}.curve")) {
         app.ui.fx_curve_channel.insert(g.uid, n);
     }
     let (id, name, axis, periodic) = HUESAT[k];
     let cur = OffsetPoints::parse(&str_value(layer, ectx, g, id));
     let size = graph_size(r.width());
-    let gr = Rect::from_min_size(pos2(x0, r.min.y + 30.0), vec2(size, size * 0.6));
+    let gr = Rect::from_min_size(pos2(x0, r.min.y + 30.0 + extra), vec2(size, size * 0.6));
     // Background: the x axis' colours (hue spectrum, grey ramp) as a band, the neutral line.
     p.rect_filled(gr, 0.0, Color32::from_rgb(0x1c, 0x1c, 0x1c));
     let n = 48;
@@ -713,7 +752,7 @@ fn glow_map(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, laye
     }
     let ch = app.ui.fx_curve_channel.get(&euid).copied().unwrap_or(0).min(2);
     let cols = [Color32::from_rgb(0xf0, 0x50, 0x50), Color32::from_rgb(0x50, 0xd0, 0x60), Color32::from_rgb(0x50, 0x80, 0xff)];
-    if let Some(n) = tabs(app, ui, p, pos2(x0, r.min.y + 15.0), ch, (&["Red", "Green", "Blue"], &cols), &format!("{prefix}.channel")) {
+    if let Some(n) = tabs(app, ui, p, (pos2(x0, r.min.y + 6.0), &swatch_tab_rects(3)), ch, (&["Red", "Green", "Blue"], &cols), &format!("{prefix}.channel")) {
         app.ui.fx_curve_channel.insert(euid, n);
     }
     if reset_link(app, ui, p, Rect::from_min_size(pos2(x0 + size - 44.0, r.min.y + 6.0), vec2(44.0, 18.0)), &format!("{prefix}.reset")) {

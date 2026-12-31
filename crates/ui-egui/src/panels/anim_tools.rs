@@ -356,7 +356,10 @@ pub fn mask_interpolation(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rec
     let t = app.tokens;
     let p = ui.painter().with_clip_rect(rect);
     let x0 = rect.min.x + 12.0;
-    let xv = x0 + 130.0;
+    // The controls start past the longest label.
+    let label_w = |s: &str| p.layout_no_wrap(tr(s).to_string(), Tokens::ui(12.0), t.text_dim).size().x;
+    let longest = ["Keyframe Rate:", "Bending Resistance:", "Quality:", "Matching Method:"].into_iter().map(label_w).fold(0.0, f32::max);
+    let xv = x0 + (longest + 8.0).max(130.0);
     let w = (rect.max.x - xv - 12.0).clamp(80.0, 200.0);
     let mut y = rect.min.y + 10.0;
     let o = app.session.state.mask_interp.clone();

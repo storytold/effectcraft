@@ -745,7 +745,10 @@ impl EffectcraftApp {
         let mut msg = if !self.ui.status.is_empty() {
             // A background result must get its display time after the foreground status.
             // Keep its details available on hover while the status takes precedence.
-            let status = crate::ErrorToast::bounded_text([crate::i18n::tr(&self.ui.status)]);
+            // The status is translated where it is set, so script output and names stay as they are.
+            // `GPU_PREPARING` is kept in English there, because it is compared with the field.
+            let status = if self.ui.status == crate::GPU_PREPARING { crate::i18n::tr(crate::GPU_PREPARING) } else { self.ui.status.as_str() };
+            let status = crate::ErrorToast::bounded_text([status]);
             if let Some(details) = error { Some(format!("{status}\n{details}")) } else { Some(status) }
         } else {
             error.or_else(|| notice.clone())
@@ -1176,6 +1179,21 @@ mod tests {
             ctx.run_ui(egui::RawInput::default(), |ui| app.draw_toast(ui, ui.max_rect(), 0.0)).textures_delta.clear();
         }
         assert!(app.auto.elements.iter().any(|e| e.id == "toast" && e.label.contains("unseen import error")));
+    }
+
+    #[test]
+    fn a_status_from_a_script_shows_as_printed_in_every_language() {
+        crate::i18n::set_current("ru");
+        assert_ne!(crate::i18n::tr("Save"), "Save");
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        for (status, shown) in [("Save", "Save"), (crate::GPU_PREPARING, crate::i18n::tr(crate::GPU_PREPARING))] {
+            let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+            app.ui.status = status.into();
+            ctx.run_ui(egui::RawInput::default(), |ui| app.draw_toast(ui, ui.max_rect(), 0.0)).textures_delta.clear();
+            assert!(app.auto.elements.iter().any(|e| e.id == "toast" && e.label == shown), "{status}");
+        }
+        crate::i18n::set_current("en");
     }
 
     #[test]

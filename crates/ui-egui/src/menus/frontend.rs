@@ -371,7 +371,7 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
         "window.panel" => {
             let name = p.get("panel").and_then(Value::as_str).unwrap_or_default();
             if name.eq_ignore_ascii_case("tools") {
-                app.ui.status = "The Tools panel is the toolbar in the header".into();
+                app.ui.status = crate::i18n::tr("The Tools panel is the toolbar in the header").into();
                 return Ok(Value::Null);
             }
             let panel = PanelKind::from_name(name).ok_or_else(|| format!("unknown panel `{name}`"))?;
