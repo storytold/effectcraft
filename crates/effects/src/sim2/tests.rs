@@ -707,3 +707,33 @@ fn ball_grid_follows_the_comp_camera() {
         assert!(img.data.iter().all(|p| p[3] == 0.0 && p.iter().all(|c| c.is_finite())), "{camera:?}");
     }
 }
+
+/// The balls a tilted comp camera close to the layer keeps do not depend on the buffer's scale and offset: the
+/// near plane is set at the layer centre in buffer pixels, so a reduced preview resolution leaves none out.
+#[test]
+fn ball_grid_keeps_its_balls_at_a_reduced_preview_resolution() {
+    let v = [("gridSpacing", num(4.0)), ("ballSize", num(80.0))];
+    let spec = crate::find("ec.sim.ccballaction").unwrap();
+    let size = [32.0, 32.0];
+    let mut params = crate::Params { values: spec.params.iter().map(|p| (p.id.to_string(), crate::default_value(p, size))).collect() };
+    for (k, val) in v {
+        params.values.insert(k.to_string(), val);
+    }
+    // Turned about the vertical axis so the depth grows to the right (0.6 per layer pixel) and the balls of the left
+    // column (x = 2) are 0.4 deep: in front of the near plane the layer centre sets (2 % of its depth, 8.8), but
+    // behind the one a centre given in layer pixels would set at a quarter resolution (2 % of 37.6).
+    let camera = [[3.0, 0.0, 0.0, 0.0], [0.0, 3.0, 0.0, 0.0], [0.6, 0.0, 0.8, -0.8]];
+    let comp = CompCam { camera, layer: true };
+    let balls = |scale: f64, offset: [f64; 2]| {
+        // The buffer covers the layer from `offset` on (`Buf::to_px`), with room for it.
+        let w = (32.0 * scale + 4.0).ceil() as u32;
+        let ctx =
+            EffectCtx { params: &params, time: 0.0, layer_size: size, seed: 1, adjustment: false, env: EffectEnv { host: Some(&comp), ..Default::default() } };
+        super::pixels::ball_action_plan(&ctx, &Buf { img: ramp(w, w), offset, scale }).sprites.len()
+    };
+    let full = balls(1.0, [0.0, 0.0]);
+    assert!(full > 0, "the camera sees balls");
+    for (scale, offset) in [(0.25, [0.0, 0.0]), (0.5, [3.0, 2.0])] {
+        assert_eq!(balls(scale, offset), full, "scale {scale}, offset {offset:?}");
+    }
+}
