@@ -219,7 +219,8 @@ struct BirthCache {
 
 /// The comp frames (in `cache`) of the Texture Layer at the birth frames of the particles in
 /// `extra` (at most [`BIRTH_TEXTURE_FRAMES`] distinct frames, newest first; the cache holds at most
-/// `budget` bytes, older births show the nearest frame kept).
+/// `budget` bytes, older births show the nearest frame kept). When it is full, the frames other shutter samples
+/// fetched follow, newest first.
 fn birth_textures(ctx: &EffectCtx, extra: &[PwExtra], budget: usize, cache: &mut BirthCache) -> Vec<i64> {
     let (Some(host), Some(id)) = (ctx.env.host, ctx.params.get(PW_TEXTURE_LAYER).and_then(Value::as_layer)) else { return Vec::new() };
     let source = ctx.params.get(&crate::layer_source_id(PW_TEXTURE_LAYER)).map(Value::as_enum).unwrap_or(2);
@@ -260,6 +261,12 @@ fn birth_textures(ctx: &EffectCtx, extra: &[PwExtra], budget: usize, cache: &mut
         cache.bytes = cache.bytes.saturating_add(size);
         cache.frames.insert(f, t);
         out.push(f);
+    }
+    if cache.full {
+        // A birth left out may be nearest to a frame that only another sample asked for.
+        let mut others: Vec<i64> = cache.frames.keys().copied().filter(|f| !out.contains(f)).collect();
+        others.sort_unstable_by_key(|f| std::cmp::Reverse(*f));
+        out.extend(others);
     }
     out
 }
@@ -1034,5 +1041,7 @@ mod tests {
         assert_eq!(kept.len(), 2);
         // The next sample has a younger birth: it does not fit, the older two still show.
         assert_eq!(birth_textures(&effect, &births(&[0.0, 0.5, 1.0]), budget, &mut cache), kept);
+        // So they do for a sample that asks for none of them.
+        assert_eq!(birth_textures(&effect, &births(&[0.0]), budget, &mut cache), kept);
     }
 }
