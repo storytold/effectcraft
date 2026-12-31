@@ -2112,6 +2112,37 @@ fn cursor_at(h: &mut Harness<'_, EffectcraftApp>, p: Pos2, modifiers: egui::Modi
 }
 
 #[test]
+fn w_shows_the_rotation_cursor_except_while_panning() {
+    let mut h = harness();
+    let id = layer_named(&h, "Box");
+    h.state_mut().session.execute("layer.select", json!({"layers": [id.0]})).unwrap();
+    h.key_press(egui::Key::W);
+    h.run_steps(2);
+    let p = screen(&h, [340.0, 180.0]);
+    let cursor = cursor_at(&mut h, p, egui::Modifiers::NONE);
+    assert_eq!(h.state().ui.tool, Tool::Rotate);
+    assert_eq!(cursor, egui::CursorIcon::None);
+
+    // The Rotate glyph has an open arc around the pointer and an arrowhead above it.
+    let has_arc = |h: &Harness<'_, EffectcraftApp>| {
+        h.output().shapes.iter().any(|s| {
+            let egui::Shape::Path(path) = &s.shape else { return false };
+            !path.closed && Rect::from_points(&path.points).contains(p) && path.points.iter().all(|q| q.distance(p) < 8.0)
+        })
+    };
+    assert!(has_arc(&h));
+    assert!(h.output().shapes.iter().any(|s| {
+        let egui::Shape::Path(path) = &s.shape else { return false };
+        path.fill == egui::Color32::WHITE && path.points.len() == 3 && path.points.iter().all(|q| q.x > p.x && q.y < p.y && q.distance(p) < 8.0)
+    }));
+
+    h.input_mut().events.push(Event::PointerButton { pos: p, button: egui::PointerButton::Middle, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Grabbing);
+    assert!(!has_arc(&h));
+}
+
+#[test]
 fn pen_drags_an_existing_point_instead_of_adding_one() {
     for side in [400.0, 30.0] {
         for kind in ["mask", "shapePath"] {

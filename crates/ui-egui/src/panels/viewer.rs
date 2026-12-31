@@ -1271,6 +1271,10 @@ fn phase_hover(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
             }
             t if t.is_shape() => egui::CursorIcon::Crosshair,
             _ if app.ui.viewer.roi_draw => egui::CursorIcon::Crosshair,
+            Tool::Rotate if !super::space_hand(&ctx) && !ui.input(|i| i.pointer.middle_down()) => {
+                tools::paint_cursor(&ctx, hp, app.ui.tool.icon(), vec2(8.0, 8.0));
+                egui::CursorIcon::None
+            }
             Tool::ObjectMatte => {
                 // The tool draws its own crosshair (and the layer it would matte) while no box
                 // is being dragged.

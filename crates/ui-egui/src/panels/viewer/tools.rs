@@ -274,8 +274,13 @@ pub(super) fn pen_cursor(ctx: &egui::Context, at: Pos2, icon: crate::icons::Icon
         Icon::PenConvert => vec2(8.0, 3.5),
         _ => vec2(8.0, 1.8),
     };
-    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("viewer-pen-cursor")));
-    let rect = Rect::from_min_size(at - tip, vec2(16.0, 16.0));
+    paint_cursor(ctx, at, icon, tip);
+}
+
+/// Place the icon's hotspot at the pointer and outline it against the composition.
+pub(super) fn paint_cursor(ctx: &egui::Context, at: Pos2, icon: crate::icons::Icon, hotspot: egui::Vec2) {
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("viewer-tool-cursor")));
+    let rect = Rect::from_min_size(at - hotspot, vec2(16.0, 16.0));
     for d in [vec2(-1.0, 0.0), vec2(1.0, 0.0), vec2(0.0, -1.0), vec2(0.0, 1.0)] {
         crate::icons::paint(&painter, rect.translate(d), icon, Color32::BLACK);
     }
