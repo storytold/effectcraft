@@ -133,6 +133,14 @@ fn stale_combined_keys_are_not_exported_and_keys_of_a_part_are_reported() {
     let (value, losses) = exported_position(&project, false);
     assert_eq!((value, losses.len()), (Value::Vec3([300.0, 400.0, 0.0]), 0));
 
+    // Nor are bezier keys among them, whose ease a stretched layer could not keep.
+    with_layer(&mut project, c, 0, |l| {
+        l.stretch = 200.0;
+        l.props.sub_mut("transform").unwrap().get_mut("position").unwrap().keys[0].out_interp = effectcraft_keyframe::Interp::Bezier;
+    });
+    assert_eq!(exported_position(&project, false).1.len(), 0);
+    with_layer(&mut project, c, 0, |l| l.stretch = 100.0);
+
     // The keys of X Position are lost: refused without `allow_losses`, reported with it.
     with_layer(&mut project, c, 0, |l| {
         let x = l.props.sub_mut("transform").unwrap().get_mut("positionX").unwrap();

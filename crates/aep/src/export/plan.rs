@@ -891,7 +891,7 @@ fn plan_stretch(layer: &Layer, comp_timescale: u32, comp_name: &str, col: &mut C
         let num = i32::try_from(n).ok().map(|n| if reversed { -n } else { n });
         match num {
             Some(num) if exact && ts_exact && ts <= u64::from(u32::MAX) => {
-                if has_bezier_keys(&layer.props, 0) {
+                if has_bezier_keys(&layer.props, unused_position(layer), 0) {
                     col.lose(
                         LossCategory::ApproximatedKeyframes,
                         what(&format!(
@@ -921,6 +921,14 @@ fn joined_position(tr: &effectcraft_project::PropGroup) -> Option<Property> {
     joined.keys.clear();
     joined.expr = None;
     Some(joined)
+}
+
+/// The combined Position of a layer with Separate Dimensions: its keys are not written
+/// (`joined_position`), so nothing about them is lost.
+fn unused_position(layer: &Layer) -> Option<effectcraft_project::Uid> {
+    let tr = layer.transform()?;
+    tr.get("positionX")?;
+    tr.get("position").map(|p| p.uid)
 }
 
 /// The Transform properties of a layer that are written.
@@ -1014,8 +1022,7 @@ pub(crate) fn report_beyond(beyond: bool, what: &str, col: &mut Collector) {
 /// Reports keys whose evaluation the format does not keep: muted keys (written as active keys) and
 /// auto-Bezier keys (written with their stored ease, not the slope EffectCraft computes).
 fn report_key_flags(layer: &Layer, what: &str, col: &mut Collector) {
-    // Not written, so nothing about its keys is lost (`joined_position`).
-    let unused = layer.transform().filter(|tr| tr.get("positionX").is_some()).and_then(|tr| tr.get("position")).map(|p| p.uid);
+    let unused = unused_position(layer);
     layer.props.walk("", &mut |_, p| {
         if unused == Some(p.uid) {
             return;
@@ -1221,15 +1228,16 @@ fn plan_layer(cx: &PlanCx<'_>, at: CompAt<'_>, cp: &CompPlan, layer: &Layer, col
 }
 
 /// Whether any property below `g` has keyframes.
-/// Whether a property of the group has a key with a bezier side.
-fn has_bezier_keys(g: &effectcraft_project::PropGroup, depth: usize) -> bool {
+/// Whether a property of the group other than `unused` has a key with a bezier side.
+fn has_bezier_keys(g: &effectcraft_project::PropGroup, unused: Option<effectcraft_project::Uid>, depth: usize) -> bool {
     if depth > 64 {
         return true;
     }
     g.children.iter().any(|n| match n {
-        effectcraft_project::Node::Group(s) => has_bezier_keys(s, depth + 1),
+        effectcraft_project::Node::Group(s) => has_bezier_keys(s, unused, depth + 1),
         effectcraft_project::Node::Prop(p) => {
-            p.keys.iter().any(|k| k.in_interp == effectcraft_keyframe::Interp::Bezier || k.out_interp == effectcraft_keyframe::Interp::Bezier)
+            unused != Some(p.uid)
+                && p.keys.iter().any(|k| k.in_interp == effectcraft_keyframe::Interp::Bezier || k.out_interp == effectcraft_keyframe::Interp::Bezier)
         }
     })
 }
