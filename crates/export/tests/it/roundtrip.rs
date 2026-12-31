@@ -927,6 +927,41 @@ fn wav_and_aiff_audio_only() {
     }
 }
 
+/// An MP3 EffectCraft renders (#3105) imports back at the module's sample rate and length, with
+/// each channel's sound, and a higher bitrate writes a bigger file.
+#[test]
+fn rendered_mp3_imports_back() {
+    let d = out_dir("mp3-import");
+    let wav = d.join("tone.wav");
+    write_tone(&wav, 2.0);
+    let (p, cid) = project(Some(&wav));
+    let pool = MediaPool::new();
+    let mut sizes = vec![];
+    // 96 kHz is kept from another format: MP3 has no such rate, so the file is written at 48 kHz.
+    for (rate, written, kbps) in [(44_100, 44_100, 128), (48_000, 48_000, 192), (96_000, 48_000, 320)] {
+        let om = OutputModule { audio_sample_rate: rate, mp3_bitrate_kbps: kbps, ..OutputModule::for_format(OutputFormat::Mp3) };
+        let path = d.join(format!("{kbps}.mp3"));
+        let report = run(&p, cid, &pool, &om, &path);
+        assert!(report.audio);
+        assert_eq!(report.bytes, std::fs::metadata(&path).unwrap().len());
+        sizes.push(report.bytes);
+        let f = effectcraft_media::probe(&path).unwrap_or_else(|e| panic!("{kbps} kbps: {e}"));
+        assert!(f.has_audio && !f.has_video, "{kbps} kbps");
+        // The sample rate field of the first frame header (ISO/IEC 11172-3).
+        let header = std::fs::read(&path).unwrap();
+        assert_eq!([44_100, 48_000, 32_000][usize::from(header[2] >> 2 & 3)], written, "{kbps} kbps");
+        // The encoder's delay and the last frame's padding add at most three frames of 1152 samples.
+        let (len, frame) = (f.duration.seconds(), 1152.0 / f64::from(written));
+        assert!((1.2..1.2 + 3.0 * frame).contains(&len), "{kbps} kbps: {len} s");
+        // Tone on the left, silence on the right.
+        let s = MediaPool::new().audio_samples(&f, Tick::from_seconds_f64(0.3), 24_000, 48_000);
+        let (l, r) = (rms(s.iter().step_by(2).copied()), rms(s.iter().skip(1).step_by(2).copied()));
+        assert!((l - 0.3536).abs() < 0.02, "{kbps} kbps: left RMS {l}");
+        assert!(r < 0.02, "{kbps} kbps: right RMS {r}");
+    }
+    assert!(sizes.is_sorted_by(|a, b| a < b), "{sizes:?}");
+}
+
 /// An AIFF EffectCraft renders imports back (#1428): plain 16-bit and AIFF-C `fl32`.
 #[test]
 fn rendered_aiff_imports_back() {

@@ -174,6 +174,7 @@ pub fn builtin_output_modules() -> Vec<OutputModule> {
     v.push(alpha);
     v.push(om("AIFF 48kHz", OutputFormat::Aiff));
     v.push(om("WAV 48kHz", OutputFormat::Wav));
+    v.push(om("MP3 192 kbps", OutputFormat::Mp3));
     v.push(om("PNG Sequence", OutputFormat::PngSequence));
     let mut pa = om("PNG Sequence with Alpha", OutputFormat::PngSequence);
     pa.channels = Channels::Rgba;

@@ -1,4 +1,4 @@
-//! WebM output (VP9 video, optional VP9 alpha, Opus audio) and audio-only WAV / AIFF.
+//! WebM output (VP9 video, optional VP9 alpha, Opus audio) and audio-only WAV / AIFF / MP3.
 //!
 //! The WebM container is written from the Matroska / WebM specifications (IETF RFC 8794 EBML,
 //! the Matroska element registry and the WebM container guidelines): EBML header, Segment
@@ -11,17 +11,19 @@
 //! Opus from `craft_audio::opus::Encoder` (SILK / hybrid / CELT, 48 kHz, 20 ms packets,
 //! `CodecDelay` = pre-skip). WAV (RIFF, PCM or IEEE float; RF64 past 4 GiB) and AIFF (big-endian
 //! PCM, 80-bit extended sample rate; AIFF-C `fl32` for float; an error past 4 GiB, which AIFF
-//! cannot hold) follow their published file layouts.
+//! cannot hold) follow their published file layouts. MP3 (constant bitrate) comes from
+//! `craft_audio::mp3::Encoder`.
 
 use std::io::{Seek, SeekFrom, Write};
 
+use craft_audio::mp3;
 use craft_audio::opus::encoder as opus;
 use craft_audio::pcm_export;
 use effectcraft_project::Comp;
-use effectcraft_project::render_queue::{AudioFormat, Channels, OPUS_RATE};
+use effectcraft_project::render_queue::{AudioFormat, Channels, OPUS_RATE, OutputFormat};
 use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
 
-use crate::encode::{Codes, mix, output_codes, pcm_bytes};
+use crate::encode::{Codes, deinterleave, mix, output_codes, pcm_bytes};
 use crate::pipeline::{Beside, Stage};
 use crate::{Cx, ExportError, Report, Result, State, io, wants_audio};
 
@@ -463,10 +465,20 @@ fn audio_header(aiff: bool, channels: u16, sr: u32, fmt: AudioFormat, frames: u6
     Ok(out)
 }
 
-/// WAV or AIFF: the comp's audio over the render span (Audio Output: sample rate, mono/stereo,
-/// 16/24-bit integer or 32-bit float; plain AIFF has no float, so 32-bit float is AIFF-C `fl32`).
-pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> Result<Report> {
-    let sr = job.output.audio_sample_rate.clamp(8_000, 192_000);
+/// The bytes of a constant-bitrate MP3 holding `samples` samples per channel. The encoder pads the
+/// end so that a decoder, whose output lags by [`mp3::DELAY`] samples, still plays the last one.
+fn mp3_bytes(samples: u64, kbps: u32, sr: u32) -> u64 {
+    const FRAME: u64 = 1152;
+    let frames = if samples == 0 { 0 } else { (samples + u64::from(mp3::DELAY)).div_ceil(FRAME) };
+    frames * FRAME / 8 * 1000 * u64::from(kbps) / u64::from(sr)
+}
+
+/// WAV, AIFF or MP3: the comp's audio over the render span (Audio Output: sample rate, mono/stereo,
+/// and for WAV and AIFF 16/24-bit integer or 32-bit float; plain AIFF has no float, so 32-bit float
+/// is AIFF-C `fl32`).
+pub(crate) fn audio_file(job: &Cx, comp: &Comp, st: &mut State) -> Result<Report> {
+    let sr = job.output.written_sample_rate();
+    let aiff = job.output.format == OutputFormat::Aiff;
     let channels = if job.output.audio_channels == 1 { 1u16 } else { 2 };
     let fmt = job.output.audio_format;
     let bytes_per_sample = bytes_per_sample(fmt);
@@ -476,13 +488,25 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> R
     // Use the full sample count even on a 32-bit browser. Only a single
     // block needs to fit in usize.
     let frames = (end - start).max(0) as u64;
-    let header = audio_header(aiff, channels, sr, fmt, frames)?;
-    let data = frames * u64::from(channels * bytes_per_sample);
-    let size = header.len() as u64 + data + data % 2;
+    let mut encoder = if job.output.format == OutputFormat::Mp3 {
+        let config = mp3::Config::cbr(sr, usize::from(channels), job.output.written_mp3_kbps());
+        Some(mp3::Encoder::new(config).map_err(|e| ExportError::Encode(e.to_string()))?)
+    } else {
+        None
+    };
+    // An MP3 is a plain run of frames: no header, and no pad byte at the end.
+    let (header, pad, size) = if encoder.is_some() {
+        (vec![], false, mp3_bytes(frames, job.output.written_mp3_kbps(), sr))
+    } else {
+        let header = audio_header(aiff, channels, sr, fmt, frames)?;
+        let data = frames * u64::from(channels * bytes_per_sample);
+        let size = header.len() as u64 + data + data % 2;
+        (header, data % 2 == 1, size)
+    };
     let streaming = job.sink.is_some() || job.options.strict_footage;
     // A streamed file is opened before mixing, so like a movie it picks its storage once, at
     // creation: the quota is not asked again during mixing. Buffering until after mixing would
-    // hold the whole PCM file in memory; only the deferred desktop branch below re-places it.
+    // hold the whole file in memory; only the deferred desktop branch below re-places it.
     let mut path = if streaming { job.place(job.path, size) } else { String::new() };
     // Sinks and strict file replacements are private until success. An
     // ordinary desktop export must not truncate an existing file on cancel.
@@ -508,8 +532,15 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> R
         let sample = start + done as i64;
         let t = Tick::from_units(sample, i64::from(sr));
         let t = if t.to_units_floor(i64::from(sr)) < sample { Tick(t.0.saturating_add(1)) } else { t };
-        let pcm = job.timed(Stage::Audio, || pcm_bytes(&mix(job, t, k as usize, sr), fmt, aiff));
-        write(&pcm)?;
+        let bytes = job.timed(Stage::Audio, || {
+            let mut samples = mix(job, t, k as usize, sr);
+            let Some(encoder) = &mut encoder else { return pcm_bytes(&samples, fmt, aiff) };
+            // Too loud a mix clips as it does in a WAV.
+            samples.iter_mut().for_each(|s| *s = s.clamp(-1.0, 1.0));
+            let planar = deinterleave(&samples, usize::from(channels));
+            encoder.encode(&planar.iter().map(Vec::as_slice).collect::<Vec<_>>())
+        });
+        write(&bytes)?;
         done += k;
         let now = (u128::from(done) * u128::from(st.total) / u128::from(frames)) as u64;
         if now > reported {
@@ -520,7 +551,10 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> R
     if reported < st.total {
         st.advance(st.total - reported)?;
     }
-    if data % 2 == 1 {
+    if let Some(encoder) = &mut encoder {
+        write(&job.timed(Stage::Audio, || encoder.flush()))?;
+    }
+    if pad {
         write(&[0])?;
     }
     let bytes = job.timed(Stage::Write, || {

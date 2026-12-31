@@ -13,6 +13,7 @@
 //! | HEVC | MP4 (`hvc1`) | `craft_video::hevc` Main / Main 10 4:2:0, I + P slices, bitrate or constant quality, level, key-frame interval | no | AAC-LC (`craft_audio::aac`) |
 //! | AV1 | MP4 (`av01`) | `craft_video::av1` Main 8/10-bit 4:2:0, key + inter frames | no | AAC-LC (`craft_audio::aac`) |
 //! | WAV / AIFF | RIFF WAVE (RF64 past 4 GiB) / AIFF (AIFF-C for float; past 4 GiB an error) | — | — | PCM 16/24-bit or 32-bit float, mono/stereo (audio only) |
+//! | MP3 | MPEG audio frames, no tags | — | — | MP3 at a constant 32 to 320 kbps, mono/stereo, 32, 44.1 or 48 kHz (audio only) |
 //!
 //! Every frame goes through the internal `pipeline` module: the Render Settings overrides (Effects, Solo Switches,
 //! Guide Layers, Frame Blending, Motion Blur, Color Depth), field rendering (two fields half a
@@ -377,8 +378,7 @@ async fn export_with(cx: &Cx<'_>, progress: &mut dyn FnMut(&Progress) -> bool, t
         }
         OutputFormat::Gif => gif_export(cx, comp, w, h, &mut st).await?,
         OutputFormat::WebM => webm::webm(cx, comp, w, h, &mut st).await?,
-        OutputFormat::Wav => webm::audio_file(cx, comp, false, &mut st)?,
-        OutputFormat::Aiff => webm::audio_file(cx, comp, true, &mut st)?,
+        OutputFormat::Wav | OutputFormat::Aiff | OutputFormat::Mp3 => webm::audio_file(cx, comp, &mut st)?,
         f if f.is_sequence() => sequence(cx, comp, w, h, &mut st).await?,
         f => return Err(ExportError::Unsupported(f.label().into())),
     };
