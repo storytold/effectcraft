@@ -825,15 +825,16 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
 }
 
 /// Outputs the file system will not take: a folder or a link where a single file goes, or a file
-/// where a folder has to be. One entry per item, for items not in `refused` already.
-fn blocked_outputs(items: &[Vec<PlannedOutput>], refused: &[crate::output_guard::Refused]) -> Vec<crate::output_guard::Refused> {
+/// where a folder has to be. One entry per item, for items not in `refused` already. An item
+/// that storage overflow may redirect (`can_overflow` and its setting) is left to the render.
+fn blocked_outputs(items: &[Vec<PlannedOutput>], refused: &[crate::output_guard::Refused], can_overflow: bool) -> Vec<crate::output_guard::Refused> {
     let mut blocked: Vec<crate::output_guard::Refused> = Vec::new();
     // The web has no file system to ask.
     if cfg!(target_arch = "wasm32") {
         return blocked;
     }
     for PlannedOutput { item, path, .. } in items.iter().flatten() {
-        if refused.iter().chain(&blocked).any(|r| r.item == item.id) {
+        if (can_overflow && item.settings.storage_overflow) || refused.iter().chain(&blocked).any(|r| r.item == item.id) {
             continue;
         }
         let path = std::path::Path::new(path);
@@ -849,8 +850,15 @@ fn blocked_outputs(items: &[Vec<PlannedOutput>], refused: &[crate::output_guard:
         });
         // The nearest part of the folder path that exists has to be a folder.
         let reason = at_path.or_else(|| {
-            let (folder, meta) = path.ancestors().skip(1).find_map(|a| std::fs::metadata(a).ok().map(|m| (a, m)))?;
-            (!meta.is_dir()).then(|| format!("{} is a file, so no folder can be made there", folder.display()))
+            // Links are not followed to find it: one that leads nowhere is there all the same.
+            let folder = path.ancestors().skip(1).find(|a| std::fs::symlink_metadata(a).is_ok())?;
+            match std::fs::metadata(folder) {
+                Ok(meta) if !meta.is_dir() => Some(format!("{} is a file, so no folder can be made there", folder.display())),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    Some(format!("{} is a link that leads nowhere, so no folder can be made there", folder.display()))
+                }
+                _ => None,
+            }
         });
         if let Some(reason) = reason {
             blocked.push(crate::output_guard::Refused { item: item.id, reason });
@@ -1227,7 +1235,9 @@ impl Session {
         let replacing = self.check_outputs(&items);
         let unreadable = if allow_missing { Vec::new() } else { self.unreadable_footage(&items, &replacing) };
         let mut refused: Vec<crate::output_guard::Refused> = replacing.iter().chain(&unreadable).cloned().collect();
-        let blocked = blocked_outputs(&items, &refused);
+        // Use Storage Overflow sends an output elsewhere only with a quota and a folder to go to.
+        let can_overflow = self.storage_quota.is_some() && !self.project.render_prefs.overflow_folders.is_empty();
+        let blocked = blocked_outputs(&items, &refused, can_overflow);
         refused.extend(blocked);
         let mut duplicates = self.duplicate_outputs(&items, &refused)?;
         while !allow_missing && !duplicates.is_empty() {
