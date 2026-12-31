@@ -270,6 +270,8 @@ fn check_title_drag(after_release: Option<Event>) {
     h.input_mut().events.push(Event::PointerButton { pos: title, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
     h.input_mut().events.push(Event::PointerMoved(pointer));
     h.step();
+    assert!(h.get_by_label("Solid Settings").rect().center().distance(title) < 2.0);
+    h.step();
     assert!(h.get_by_label("Solid Settings").rect().center().distance(pointer) < 2.0);
     for step in [1, 2, 3, 4, 5, 6, 5, 4, 3] {
         pointer = title + egui::vec2(-32.0, -16.0) * step as f32;

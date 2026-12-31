@@ -56,6 +56,9 @@ fn title_drag_can_start_in_the_same_frame_as_a_release() {
     let first = start - vec2(24.0, 16.0);
     h.input_mut().events.extend([button(corner, false), button(start, true), Event::PointerMoved(first)]);
     h.step();
+    // Craft UI delivers the press first, then the held movement on the next frame.
+    assert!(title(&h).distance(start) < 2.0);
+    h.step();
     assert!(title(&h).distance(first) < 2.0);
     let second = first - vec2(12.0, 8.0);
     h.event(Event::PointerMoved(second));
@@ -82,6 +85,10 @@ fn title_drag_can_start_in_the_same_frame_as_a_release() {
         Event::PointerButton { pos: midway, button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE },
         Event::PointerMoved(down + movement),
     ]);
+    h.step();
+    assert!(title(&h).distance(up) < 2.0);
+    h.step();
+    assert!(title(&h).distance(up + movement * 0.5) < 2.0);
     h.step();
     assert!(title(&h).distance(up + movement) < 2.0);
 }

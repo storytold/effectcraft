@@ -269,41 +269,28 @@ fn modal_offset(ctx: &egui::Context, id: egui::Id, size: egui::Vec2, start: egui
         return offset;
     }
     let pointer_id = id.with("drag_pointer");
-    let (release, origin, current) = ctx.input(|i| {
-        // egui gives the first press ownership, even if another button goes down later.
-        let mut release = None;
-        let mut origin = None;
-        for event in &i.raw.events {
-            if let egui::Event::PointerButton { pos, pressed, .. } = event {
-                if *pressed {
-                    origin.get_or_insert(*pos);
-                } else {
-                    release.get_or_insert(*pos);
-                    origin = None;
-                }
-            }
-        }
-        (release, origin, i.pointer.interact_pos())
+    let (release, current) = ctx.input(|i| {
+        let release = i.raw.events.iter().find_map(|event| match event {
+            egui::Event::PointerButton { pos, pressed: false, .. } => Some(*pos),
+            _ => None,
+        });
+        (release, i.pointer.interact_pos())
     });
     // A held pointer can leave the viewport for several passes. Preserve the last sample.
     if dragging && current.is_none() {
         return offset;
     }
     let last = ctx.data_mut(|d| d.remove_temp::<egui::Pos2>(pointer_id));
-    // Stop at the release, before any further motion or PointerGone. If the same grip
-    // was pressed again, only count movement since that press on the new drag.
-    let started = ctx.drag_started_id() == Some(grip);
-    if !started && let (Some(from), Some(to)) = (last, release) {
+    // Craft UI ends a pass at the first press. On a re-grab, finish the old movement
+    // at the release and store the new press as the origin, skipping the gap between them.
+    let end = release.or(current.filter(|_| dragging));
+    if ctx.drag_started_id() != Some(grip) && let (Some(from), Some(to)) = (last, end) {
         offset = (offset + (to - from)).clamp(-room, room);
+        ctx.data_mut(|d| d.insert_temp(offset_id, offset));
     }
-    if dragging && let Some(to) = current {
-        let from = if started || release.is_some() { origin } else { last };
-        if let Some(from) = from {
-            offset = (offset + (to - from)).clamp(-room, room);
-        }
-        ctx.data_mut(|d| d.insert_temp(pointer_id, to));
+    if dragging && let Some(pos) = current {
+        ctx.data_mut(|d| d.insert_temp(pointer_id, pos));
     }
-    ctx.data_mut(|d| d.insert_temp(offset_id, offset));
     offset
 }
 
