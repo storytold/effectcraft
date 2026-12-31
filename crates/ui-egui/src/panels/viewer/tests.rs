@@ -188,14 +188,11 @@ fn moving_shape_controls_follow_the_displayed_frame() {
     let path = shape["path"].as_u64().unwrap();
     s.execute("layer.select", json!({"layers": [layer]})).unwrap();
     s.state.selected_vertices.clear();
-    let mut h = egui_kittest::Harness::builder()
-        .with_size(vec2(1200.0, 800.0))
-        .with_context_setup(crate::framework::install_headless)
-        .build_eframe(|_| {
-            let app = EffectcraftApp::new(s);
-            assert!(app.frames.shutdown(std::time::Duration::ZERO));
-            app
-        });
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 800.0)).with_context_setup(crate::framework::install_headless).build_eframe(|_| {
+        let app = EffectcraftApp::new(s);
+        assert!(app.frames.shutdown(std::time::Duration::ZERO));
+        app
+    });
     h.run_steps(4);
     let controls = |h: &egui_kittest::Harness<'_, EffectcraftApp>| {
         [format!("viewer.handle.{layer}.0"), format!("viewer.shapePath.{path}.vertex.0")].map(|id| h.state().auto.find(&id).unwrap().rect[1])
