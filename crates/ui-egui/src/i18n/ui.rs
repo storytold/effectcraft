@@ -7207,7 +7207,7 @@ const POLISH: &[(&str, &str)] = &[
     ("Outline scroll bar", "Pasek przewijania konspektu"),
     ("Time scroll bar", "Pasek przewijania czasu"),
     ("Layers scroll bar", "Pasek przewijania warstw"),
-    // AI-assisted clean-room Polish additions; native-language review pending.
+    // AI-assisted clean-room Polish additions; reviewed by the contributor, a native Polish speaker. Maintainer approval pending.
     ("Effect not installed", "Efekt nie jest zainstalowany"),
     (
         "Clipboard paste canceled because the editing context changed",
