@@ -43,8 +43,6 @@ The **Output Module:** menu lists the formats your build can export:
 
 To keep transparency, choose **Channels: RGB + Alpha** in the **Output Module:** menu. It appears for formats that can store alpha, such as QuickTime (ProRes), QuickTime (Uncompressed) and PNG Sequence. H.264, HEVC, AV1 and JPEG Sequence cannot.
 
-Uncompressed sound at **32 Bit Float** (WAV, AIFF, QuickTime) keeps peaks above 0 dB, so you can lower them later. The integer formats cut them off.
-
 ## Render only part of a composition
 
 Click **Render Settings:** and choose **Time Span: Work Area Only** or **Time Span: Length of Comp**. The same menu sets **Quality: Best** or **Quality: Draft** and the resolution (**Resolution: Full**, **Half**, **Third** or **Quarter**).
