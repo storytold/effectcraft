@@ -164,8 +164,8 @@ pub fn save_repro(s: &Session, path: Option<&str>) -> Result<(String, usize)> {
 // export
 
 /// Serialize one command without including an empty parameter object. The `expect` of the history
-/// commands is left out: it names a state id of the recording session, ids are never reused, so
-/// it would refuse the step on replay, and it only guards against concurrent edits.
+/// commands is left out: it names a state id of the recording session, a replay numbers its
+/// states anew, so it would refuse the step there, and it only guards against concurrent edits.
 fn command_line(id: &str, params: &Value) -> String {
     let mut params = params.clone();
     let history = matches!(id, "edit.undo" | "edit.redo" | "edit.history" | "edit.history.goto");
