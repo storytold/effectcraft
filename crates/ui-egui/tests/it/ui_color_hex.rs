@@ -71,12 +71,19 @@ fn hex_code_sets_an_effect_colour() {
 
 /// A colour button in a harness of its own, its picker open.
 fn picker(c: [f32; 3]) -> Harness<'static, [f32; 3]> {
-    let mut h = Harness::builder().with_size(vec2(560.0, 400.0)).build_ui_state(
-        |ui, c: &mut [f32; 3]| {
-            widgets::srgb_color_button(ui, c);
-        },
-        c,
-    );
+    let mut h = Harness::builder()
+        .with_size(vec2(560.0, 400.0))
+        .with_context_setup(|ctx| {
+            effectcraft_ui_egui::framework::install_headless(ctx);
+            // Use the same inline numbers and attached signs as the app's dialogs.
+            EffectcraftApp::new(Session::default()).before_input(ctx);
+        })
+        .build_ui_state(
+            |ui, c: &mut [f32; 3]| {
+                widgets::srgb_color_button(ui, c);
+            },
+            c,
+        );
     h.run_steps(2);
     let button = h.get_by_role(Role::ColorWell).rect().center();
     click(&mut h, button);
@@ -200,6 +207,21 @@ fn the_hsb_square_slider_and_fields_set_the_colour() {
     type_field(&mut h, "S:", "100");
     type_field(&mut h, "B:", "50");
     assert!(near(*h.state(), [0.5, 0.0, 0.0]), "{:?}", h.state());
+}
+
+/// The second B is Blue, beneath Brightness. Its bottom edge should still be clickable above the hex editor.
+#[test]
+fn the_last_blue_channel_accepts_arithmetic_at_its_lower_edge() {
+    let mut h = picker([0.0, 0.0, 0.0]);
+    let blue = h.get_all_by_role_and_label(Role::SpinButton, "B:").nth(1).unwrap().rect();
+    let hex = h.get_by_role_and_label(Role::TextInput, "#").rect();
+    assert!(blue.bottom() < hex.top(), "{blue:?} overlaps {hex:?}");
+    click(&mut h, pos2(blue.center().x, blue.bottom() - 2.0));
+    press(&mut h, Key::A, Modifiers::COMMAND);
+    h.input_mut().events.push(Event::Text("256/2".into()));
+    h.step();
+    press(&mut h, Key::Enter, Modifiers::NONE);
+    assert!(close(*h.state(), [0.0, 0.0, GREY]), "blue channel: {:?}", h.state());
 }
 
 /// With R chosen the slider sets red and the square blue (across) and green (up), as in After

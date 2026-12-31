@@ -582,7 +582,10 @@ fn draw_status_chip(app: &mut EffectcraftApp, ctx: &egui::Context, painter: &egu
 fn handle_escape(app: &mut EffectcraftApp, ui: &mut egui::Ui, st: &mut State) {
     let ctx = ui.ctx();
     // (Esc in a text field, the Selection being typed, only ends the typing; in a menu or dialog, it.)
-    let esc_taken = std::mem::replace(&mut st.esc_taken, ctx.text_edit_focused() || egui::Popup::is_any_open(ctx) || app.dialog.is_some());
+    let esc_taken = std::mem::replace(
+        &mut st.esc_taken,
+        ctx.text_edit_focused() || egui::Popup::is_any_open(ctx) || crate::framework::popup_or_modal_open(ctx) || app.dialog.is_some(),
+    );
     if ui.input(|i| i.key_pressed(egui::Key::Escape)) && !esc_taken && !st.esc_taken {
         app.ui.fx_pick = None;
         app.ui.status.clear();

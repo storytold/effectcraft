@@ -686,6 +686,29 @@ fn pcraft_note() -> Field {
     Field::note("pcraftNote", "Composition uses canvas-sized saved pixels. Masks, effects and profiles may differ; use Footage for the saved appearance.")
 }
 
+/// The layer a property dialog edits: `layer` (id) when given, else the first selected layer
+/// (the engine's `layer_p` default), so a command sent with a property `path` and no layer id
+/// opens the same dialog as the context menu does.
+fn form_layer<'a>(
+    comp: Option<&'a effectcraft_engine::project::Comp>,
+    selected: Option<&'a effectcraft_engine::project::Layer>,
+    p: &Value,
+) -> Option<&'a effectcraft_engine::project::Layer> {
+    match p.get("layer") {
+        Some(id) => comp?.layer(effectcraft_engine::project::LayerId(id.as_u64()?)),
+        None => selected,
+    }
+}
+
+/// The property a dialog edits: `prop` (uid) or, like the engine commands, a `path` such as
+/// `transform/opacity`.
+fn form_prop<'a>(layer: &'a effectcraft_engine::project::Layer, p: &Value) -> Option<&'a effectcraft_engine::project::Property> {
+    match p.get("prop") {
+        Some(id) => layer.props.find(id.as_u64()?),
+        None => layer.props.prop(p.get("path").and_then(Value::as_str)?),
+    }
+}
+
 /// If `id` is a dialog command invoked without its parameters, open its form and return true.
 pub fn open_form(app: &mut EffectcraftApp, id: &str, p: &Value) -> bool {
     let s = &app.session;
@@ -760,8 +783,8 @@ pub fn open_form(app: &mut EffectcraftApp, id: &str, p: &Value) -> bool {
         // Double-click a keyframe (or its context menu ▸ Edit Value…): the property's value at
         // that key, like After Effects' value dialog.
         "keys.set" if !has(p, &["value", "newTime"]) => {
-            let l = p.get("layer").and_then(Value::as_u64).and_then(|l| comp?.layer(effectcraft_engine::project::LayerId(l)));
-            let pr = l.and_then(|l| l.props.find(p.get("prop").and_then(Value::as_u64)?));
+            let l = form_layer(comp, layer, p);
+            let pr = l.and_then(|l| form_prop(l, p));
             let t = p.get("time").and_then(Value::as_f64).map(effectcraft_engine::time::Tick::from_seconds_f64);
             let Some((pr, t)) = pr.zip(t) else { return false };
             let Some(k) = pr.keys.iter().min_by_key(|k| (k.time.0 - t.0).abs()) else { return false };
@@ -770,8 +793,8 @@ pub fn open_form(app: &mut EffectcraftApp, id: &str, p: &Value) -> bool {
         }
         // A property's context menu ▸ Edit Value…: its value at the current time.
         "prop.set" if !has(p, &["value"]) => {
-            let l = p.get("layer").and_then(Value::as_u64).and_then(|l| comp?.layer(effectcraft_engine::project::LayerId(l)));
-            let Some((l, pr)) = l.and_then(|l| Some((l, l.props.find(p.get("prop").and_then(Value::as_u64)?)?))) else { return false };
+            let l = form_layer(comp, layer, p);
+            let Some((l, pr)) = l.and_then(|l| Some((l, form_prop(l, p)?))) else { return false };
             let Some(fields) = value_fields(&pr.name, &pr.value_at(l.layer_time(t))) else { return false };
             (pr.name.clone(), fields)
         }
@@ -1047,18 +1070,17 @@ fn string_list(
         for (i, item) in items.iter_mut().enumerate() {
             ui.horizontal(|ui| {
                 let id = *item.editor.get_or_insert_with(|| {
-                    // Reuse IDs between dialogs, but never their previous text edit state.
-                    let id = egui::Id::unique(("form-string-list", key, *next_editor));
+                    // Keep the editor with the item across reorders, but start fresh when the dialog reopens.
+                    let id = egui::Id::unique(("form-string-list", key, *next_editor, ui.ctx().cumulative_pass_nr()));
                     *next_editor = next_editor.saturating_add(1);
-                    ui.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(id));
                     id
                 });
-                let edit = ui.add(egui::TextEdit::multiline(&mut item.text).id(id).desired_rows(1).desired_width(160.0).hint_text(tr("Item name")));
+                let edit = ui.add(crate::controls::Input::new(&mut item.text).id(id).multiline(1).desired_width(160.0).hint_text(tr("Item name")));
                 regs.push((format!("{prefix}.{i}"), edit.rect, item.text.clone()));
                 let row = i + 1;
                 crate::a11y::name(&edit, &tr_args("Item {}", &[&row]));
                 let mut button = |action: &str, symbol: &str, label: &str, enabled: bool| {
-                    let b = ui.add_enabled(enabled, crate::controls::Action::new(symbol)).on_hover_text(tr(label));
+                    let b = ui.add_enabled_control(enabled, crate::controls::Action::new(symbol)).on_hover_text(tr(label));
                     // The glyph stays first (WCAG 2.5.3); the row says which item the action is for.
                     crate::a11y::button(&b, &tr_args("{} {}, item {}", &[&symbol, &tr(label), &row]), enabled);
                     regs.push((format!("{prefix}.{action}.{i}"), b.rect, label.into()));
@@ -1076,9 +1098,7 @@ fn string_list(
             });
         }
         if let Some(i) = remove {
-            if let Some(id) = items.remove(i).editor {
-                ui.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(id));
-            }
+            items.remove(i);
         } else if let Some((from, to)) = swap {
             items.swap(from, to);
         }
@@ -1093,7 +1113,13 @@ fn string_list(
 }
 
 /// The label and control rows of a form: the part of [`show_form`] that scrolls.
-fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect, String)>, browse: &mut Option<usize>, focused: &mut bool) {
+#[derive(Default)]
+struct FormKeys {
+    focused: bool,
+    accept: bool,
+    cancel: bool,
+}
+fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect, String)>, browse: &mut Option<usize>, keys: &mut FormKeys) {
     egui::Grid::new("form-grid").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
         // A field that does not show gets no row at all: no label, no control, no automation id,
         // and no place in the keyboard order.
@@ -1107,20 +1133,17 @@ fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect
             let r = match &mut fl.kind {
                 FieldKind::Number { value, speed } => {
                     let dec = if *speed < 0.01 { 5 } else { 3 };
-                    let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(value).speed(*speed).max_decimals(dec)));
-                    // The first field takes the keyboard when the form opens. (A number edits
-                    // as text once focused; the selection is clamped to what it shows.)
-                    if !std::mem::replace(focused, true) {
-                        crate::widgets::focus_on_open(ui.ctx(), &r, &" ".repeat(64));
-                    }
+                    let (r, submitted, escaped) =
+                        crate::controls::Number::new(value).step(*speed).precision(dec).render(ui, !std::mem::replace(&mut keys.focused, true));
+                    keys.accept |= submitted;
+                    keys.cancel |= escaped;
                     r.rect
                 }
                 FieldKind::Text(s) => {
-                    let r = ui.add(egui::TextEdit::singleline(s).desired_width(220.0));
-                    if !std::mem::replace(focused, true) {
-                        crate::widgets::focus_on_open(ui.ctx(), &r, s);
-                    }
-                    r.rect
+                    let edit = crate::controls::Input::new(s).desired_width(220.).render(ui, !std::mem::replace(&mut keys.focused, true));
+                    keys.accept |= edit.submitted;
+                    keys.cancel |= edit.escaped;
+                    edit.response.rect
                 }
                 FieldKind::StringList { items, next_editor } => string_list(ui, &fl.key, items, next_editor, regs),
                 FieldKind::Path { value, .. } => {
@@ -1198,7 +1221,12 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     let previewing = f.preview.is_some();
     let place = if previewing { super::live_preview::PLACE } else { super::dialogs::Placement::default() };
     let mut preview_on = f.preview.as_ref().is_some_and(|p| p.on);
-    let (mut ok, mut close) = (false, false);
+    let (mut ok, mut close) = (
+        false,
+        !crate::widgets::any_menu_open(ctx)
+            && !crate::color_picker::open_recently(ctx)
+            && (ctx.input(|i| i.key_pressed(egui::Key::Escape)) || crate::framework::field_escape(ctx)),
+    );
     let mut valid = true;
     // Rows are 30 px; a note wraps at about 40 characters a line, so OK and Cancel stay in view.
     let rows: f32 = f
@@ -1214,14 +1242,14 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     let h = 120.0 + rows + if previewing { 30.0 } else { 0.0 } + if f.check.is_some() { 24.0 } else { 0.0 };
     let mut regs: Vec<(String, egui::Rect, String)> = vec![];
     let mut browse: Option<usize> = None;
-    let mut focused = false;
+    let mut keys = FormKeys::default();
     // Wide enough for a label column and a 240 px popup. Only the fields scroll, and only
     // vertically: OK and Cancel sit under the scroll area, so they are always in view (#978).
     super::dialogs::modal_fit_placed(ctx, &f.title.clone(), vec2(480.0, h), t, place, |ui, _| {
         let footer = 14.0 + ui.spacing().interact_size.y + 2.0 * ui.spacing().item_spacing.y;
         let max_height = (super::dialogs::modal_space(ctx).y - 84.0 - footer).max(40.0);
         egui::ScrollArea::vertical().max_height(max_height).auto_shrink([false, true]).show(ui, |ui| {
-            form_grid(ui, &mut f, &mut regs, &mut browse, &mut focused);
+            form_grid(ui, &mut f, &mut regs, &mut browse, &mut keys);
         });
         if previewing {
             super::live_preview::checkbox(ui, &mut app.auto, &mut preview_on, "form.preview");
@@ -1242,7 +1270,7 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             });
         ui.add_space(14.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let b = ui.add_enabled(valid, crate::controls::Action::new(egui::RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent));
+            let b = ui.add_enabled_control(valid, crate::controls::Action::new(egui::RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent));
             regs.push(("form.ok".into(), b.rect, "OK".into()));
             if b.clicked() {
                 ok = true;
@@ -1279,7 +1307,9 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             None => app.ui.status = "no file dialog available: type the path".into(),
         }
     }
-    let enter = !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+    ok |= keys.accept;
+    close |= keys.cancel;
+    let enter = super::dialogs::ui_enter(ctx);
     if browse.is_some() {
         // A picked path changed the fields after the dialog was drawn; draw the new check next frame.
         ctx.request_repaint();
@@ -2133,5 +2163,82 @@ mod tests {
         assert!(open_form(&mut app, "file.interpretFootage", &json!({})));
         let white = app.dialog_state.form.fields.iter().find(|f| f.key == "convertedWhite").map(|f| f.kind.clone());
         assert!(matches!(white, Some(FieldKind::Number { value, .. }) if (value - 255.0).abs() < 1e-6), "{white:?}");
+    }
+
+    /// A property dialog sent with a property `path` (as every engine command takes it) and no ids
+    /// resolves the selected layer and that property, like the context menu's uid form.
+    #[test]
+    fn the_value_dialogs_resolve_a_property_path_on_the_selected_layer() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.session.execute("comp.new", json!({"name": "Comp", "width": 640, "height": 360, "frameRate": 24, "duration": 2})).unwrap();
+        app.session.execute("layer.newSolid", json!({"color": "#406080"})).unwrap();
+        app.session.execute("prop.addKey", json!({"path": "transform/opacity", "time": 0.0, "value": 40})).unwrap();
+        assert!(open_form(&mut app, "keys.set", &json!({"time": 0, "path": "transform/opacity"})));
+        assert_eq!(app.dialog_state.form.fields.len(), 1);
+        assert!(matches!(&app.dialog_state.form.fields[0].kind, FieldKind::Number { value, .. } if (value - 40.0).abs() < 1e-6));
+        assert!(open_form(&mut app, "prop.set", &json!({"path": "transform/opacity"})));
+        assert!(!open_form(&mut app, "prop.set", &json!({"path": "transform/nonexistent"})), "an unknown path opens nothing");
+    }
+
+    #[test]
+    fn value_dialogs_do_not_fall_back_from_invalid_explicit_ids() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.session.execute("comp.new", json!({"name": "Comp", "width": 640, "height": 360, "frameRate": 24, "duration": 2})).unwrap();
+        app.session.execute("layer.newSolid", json!({"color": "#406080"})).unwrap();
+        let path = "transform/opacity";
+        app.session.execute("prop.addKey", json!({"path": path, "time": 0.0, "value": 40})).unwrap();
+        let layer = app.session.state.selected_layers[0];
+        let prop = app.session.active_comp().unwrap().layer(layer).unwrap().props.prop(path).unwrap().uid;
+        for command in ["prop.set", "keys.set"] {
+            for invalid in [Value::Null, json!("1"), json!(-1), json!(1.5), json!(u64::MAX)] {
+                for key in ["layer", "prop"] {
+                    let mut params = json!({"path": path, "time": 0.0});
+                    params[key] = invalid.clone();
+                    assert!(!open_form(&mut app, command, &params), "{command} accepted {params}");
+                }
+            }
+            assert!(open_form(&mut app, command, &json!({"layer": layer.0, "prop": prop, "time": 0.0})));
+        }
+    }
+
+    #[test]
+    fn numeric_value_form_commits_and_submits_on_enter() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.session.execute("comp.new", json!({"name": "Comp", "width": 640, "height": 360, "frameRate": 24, "duration": 2})).unwrap();
+        let layer = app.session.execute("layer.newSolid", json!({"color": "#406080"})).unwrap()["layer"].as_u64().unwrap();
+        assert!(open_form(&mut app, "prop.set", &json!({"layer": layer, "path": "transform/opacity"})));
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
+        let mut step = |events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                app.auto.begin_frame();
+                crate::panels::dialogs::show(&mut app, ui.ctx());
+            });
+            out.textures_delta.clear();
+        };
+        for _ in 0..3 {
+            step(vec![]);
+        }
+        step(vec![egui::Event::Text("42".into())]);
+        step(vec![]);
+        step(vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        step(vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        step(vec![]);
+        assert_eq!(app.dialog, None, "Enter in a numeric Form field submits the dialog");
+        let opacity = app.session.active_comp().unwrap().layers[0].props.prop("transform/opacity").unwrap().value.as_f64();
+        assert!((opacity - 42.0).abs() < 1e-6, "Enter commits the typed value 42, got {opacity}");
     }
 }

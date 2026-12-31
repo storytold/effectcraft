@@ -971,7 +971,7 @@ pub(super) fn context_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, layers: 
         .collect();
     let converts =
         |id: u64, d: &TextDoc| d.box_size.is_none() == to_paragraph && !(to_paragraph && d.text.is_empty()) && (to_paragraph || !keyed_text.contains(&id));
-    let r = ui.add_enabled(docs.iter().any(|(id, d)| converts(*id, d)), crate::controls::Action::new(crate::i18n::tr(label)));
+    let r = ui.add_enabled_control(docs.iter().any(|(id, d)| converts(*id, d)), crate::controls::Action::new(crate::i18n::tr(label)));
     let r = if !to_paragraph && docs.iter().any(|(id, d)| d.box_size.is_some() && keyed_text.contains(id)) {
         r.on_disabled_hover_text(crate::i18n::tr("Source Text is animated: converting would move the text at its other keys."))
     } else {

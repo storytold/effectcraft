@@ -743,10 +743,19 @@ fn a_key_menu_edit_selects_the_clicked_key_before_applying_the_command() {
     let mut app = EffectcraftApp::new(s);
     let mut actions = vec![];
     {
-        let mut h = Harness::new_ui(|ui| key_menu(ui, &app, &layer, &prop, &prop.keys[0], false, &mut actions));
-        h.run();
+        // A Craft menu row runs inside an open menu, so host the rows in one.
+        let mut open = true;
+        let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).build_ui(|ui| {
+            use craft_ui::contract::Bind;
+            let opener = ui.allocate_response(egui::vec2(40.0, 20.0), egui::Sense::click());
+            Menu::context(literal("Keyframe"), &opener)
+                .anchor(craft_ui::contract::overlay::Anchor::Point(egui::pos2(20.0, 20.0)))
+                .open(Bind::bound(&mut open))
+                .show(ui, |ui, _| key_menu(ui, &app, &layer, &prop, &prop.keys[0], false, &mut actions));
+        });
+        h.run_steps(5);
         h.get_by_label("Easy Ease").click();
-        h.run();
+        h.run_steps(5);
     }
     assert_eq!(actions.iter().map(|(command, _)| command.as_str()).collect::<Vec<_>>(), ["keys.select", "keys.easyEase"]);
     for (command, params) in actions {

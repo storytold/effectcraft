@@ -304,7 +304,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                     }
                     let can_import = !d.selected.is_empty() || !d.file_name.trim().is_empty();
                     let label = egui::RichText::new(tr("Import")).color(egui::Color32::WHITE);
-                    let import = ui.add_enabled(can_import, crate::controls::Action::new(label).fill(t.accent));
+                    let import = ui.add_enabled_control(can_import, crate::controls::Action::new(label).fill(t.accent));
                     regs.push(("importDialog.import".into(), import.rect, "Import".into()));
                     if import.clicked() {
                         acts.push(Act::Import);
@@ -318,7 +318,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             });
             foot.add_space(6.0);
             if d.typed_name().is_none() && !d.note.is_empty() && d.sequence() {
-                foot.label(egui::RichText::new(&d.note).color(t.text_dim));
+                foot.caption(egui::RichText::new(&d.note).color(t.text_dim));
             }
             foot.horizontal(|ui| {
                 let mut on = collapse;
@@ -335,13 +335,13 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 };
                 let name = if ext.is_empty() { tr("Sequence").to_string() } else { format!("{ext} {}", tr("Sequence")) };
                 let mut sequence = can_sequence && d.sequence();
-                let seq = ui.add_enabled(can_sequence, crate::widgets::DragCheckbox::new(&mut sequence, name.as_str()));
+                let seq = ui.add_enabled_control(can_sequence, crate::widgets::DragCheckbox::new(&mut sequence, name.as_str()));
                 regs.push(("importDialog.sequence".into(), seq.rect, name.clone()));
                 if seq.changed() {
                     d.user_sequence = Some(sequence);
                 }
                 let as_sequence = can_sequence && sequence;
-                let alpha = ui.add_enabled(as_sequence, crate::widgets::DragCheckbox::new(&mut d.alphabetical, tr("Force alphabetical order")));
+                let alpha = ui.add_enabled_control(as_sequence, crate::widgets::DragCheckbox::new(&mut d.alphabetical, tr("Force alphabetical order")));
                 regs.push(("importDialog.alphabetical".into(), alpha.rect, "Force alphabetical order".into()));
                 ui.add_space(12.0);
                 let label = ui.caption(tr("Frame rate (fps)"));
@@ -350,7 +350,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 let fps = ui.add(rate).labelled_by(label.id);
                 regs.push(("importDialog.frameRate".into(), fps.rect, format!("{}", d.frame_rate)));
             });
-            foot.label(egui::RichText::new(tr("Sequence Options")).font(Tokens::semibold(12.0)).color(t.text));
+            foot.caption(egui::RichText::new(tr("Sequence Options")).font(Tokens::semibold(12.0)).color(t.text));
             foot.add_space(6.0);
             foot.horizontal(|ui| {
                 let label = ui.caption(tr("File name:"));
@@ -365,7 +365,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         body.vertical(|ui| {
             // The folder row: up, the path, Collapse Sequences.
             ui.horizontal(|ui| {
-                let up = ui.add_enabled(b.parent(&d.folder).is_some(), crate::controls::Action::new(tr("↑ Up")));
+                let up = ui.add_enabled_control(b.parent(&d.folder).is_some(), crate::controls::Action::new(tr("↑ Up")));
                 regs.push(("importDialog.up".into(), up.rect, "Up".into()));
                 if up.clicked() {
                     acts.push(Act::Up);
@@ -529,7 +529,14 @@ fn preview_pane(ui: &mut egui::Ui, t: &Tokens, preview: Option<&Preview>) {
     match &p.thumb {
         Some((tex, [tw, th])) => {
             let scale = (w / (*tw).max(1) as f32).min(w / (*th).max(1) as f32);
-            ui.image((tex.id(), vec2(*tw as f32 * scale, *th as f32 * scale)));
+            use craft_ui::{contract::Show as _, display::Picture, list::ThumbAspect};
+            let size = vec2(*tw as f32 * scale, *th as f32 * scale);
+            let (_, rect) = ui.allocate_space(size);
+            // Reuse the media browser's decoded texture, including its alpha channel.
+            Picture::painter(p.name.clone(), ThumbAspect::from_ratio(size.x / size.y), |cx, rect| {
+                cx.picture(tex.id(), rect, Rect::from_min_max(egui::Pos2::ZERO, pos2(1.0, 1.0)), 0.0);
+            })
+            .show_at(ui, rect);
         }
         None => {
             let (r, _) = ui.allocate_exact_size(vec2(w, w * 0.6), Sense::hover());
@@ -828,6 +835,32 @@ fn folder_params(d: &Draft) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A preview uses the browser's cached texture at its original aspect, including portrait clips.
+    #[test]
+    fn preview_fits_the_cached_thumbnail_without_stretching() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let t = Tokens::for_kind(Default::default());
+        let tex = ctx.load_texture("preview", egui::ColorImage::from_rgba_unmultiplied([1, 1], &[255, 128, 0, 192]), egui::TextureOptions::LINEAR);
+        for (size, fit) in [([96, 48], vec2(180., 90.)), ([32, 96], vec2(60., 180.))] {
+            let preview = Preview { thumb: Some((tex.clone(), size)), name: "Card.png".into(), lines: vec![] };
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(180.);
+                preview_pane(ui, &t, Some(&preview));
+            });
+            out.textures_delta.clear();
+            let rect = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Mesh(m) if m.texture_id == tex.id() => Some(m.calc_bounds()),
+                    _ => None,
+                })
+                .expect("the cached texture was drawn");
+            assert_eq!(rect.size(), fit);
+        }
+    }
 
     /// File ▸ Import ▸ File… opens the browser where the host has one, not the system dialog;
     /// with Collapse Sequences a run is one row, and picking it ticks the Sequence option, whose

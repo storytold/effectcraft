@@ -867,7 +867,7 @@ pub(crate) fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painte
                 actions.push(("__endMerge".into(), json!({})));
             }
             // Right-click: the Timeline's key menu, with the same commands.
-            crate::widgets::context_menu(&kresp, |ui| super::timeline::key_menu(ui, app, c.layer, c.prop, key, k.sel, actions));
+            super::timeline::track_menu(ui, &kresp, super::tr("Keyframe"), |ui| super::timeline::key_menu(ui, app, c.layer, c.prop, key, k.sel, actions));
         }
     }
 

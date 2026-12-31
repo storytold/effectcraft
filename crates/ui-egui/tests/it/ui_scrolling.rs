@@ -407,15 +407,23 @@ fn metadata_scrolls_to_the_end_of_a_long_comment() {
     app.ui.maximized = Some(PanelKind::Metadata);
     h.run_steps(3);
     let field = |h: &Harness<'_, EffectcraftApp>| {
-        h.get_by(|n| n.role() == egui::accesskit::Role::MultilineTextInput && n.value().is_some_and(|v| v.contains("line 99"))).rect()
+        // Craft exposes the field and hides its internal text editor from assistive technology.
+        let field = h.get_by(|n| !n.is_hidden() && n.role() == egui::accesskit::Role::MultilineTextInput && n.value().is_some_and(|v| v.contains("line 99")));
+        assert_eq!(field.accesskit_node().label().as_deref(), Some("Add a comment"));
+        // Craft clips accessibility bounds to the viewport. The registered control covers the whole document.
+        let full = rect(h, "metadata.projectComment");
+        assert!(full.intersects(field.rect()));
+        (full, field.rect())
     };
     let bar = rect(&h, "metadata.scroll");
-    let top = field(&h);
+    let (top, visible) = field(&h);
+    assert!((top.min.y - visible.min.y).abs() < 0.5, "the first line is accessible");
     assert!(top.height() > 1000.0, "the field holds every line: {top:?}");
     wheel(&mut h, pos2(bar.min.x - 60.0, bar.center().y), -5000.0);
     let (offset, max) = scrolled(&h, "metadata.scroll");
     assert!(max > 0.0 && (offset - max).abs() < 0.01, "scrolled to the end: {offset} of {max}");
-    let end = field(&h);
+    let (end, visible) = field(&h);
+    assert!((end.max.y - visible.max.y).abs() < 0.5, "the last line is accessible");
     assert!((top.min.y - end.min.y - offset).abs() < 0.5, "the field moves up with the panel: {top:?} to {end:?}");
     let below = bar.max.y - end.max.y;
     assert!((0.0..20.0).contains(&below), "its last line is in view, just above the panel's bottom: {end:?}, bar {bar:?}");

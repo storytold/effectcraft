@@ -9,6 +9,7 @@ struct Scrub {
     accept_warp: bool,
     warps: Vec<Pos2>,
     standard: bool,
+    color_channel: bool,
     ordinary: bool,
     angle: bool,
     angle_rects: Option<(Rect, Rect)>,
@@ -18,14 +19,17 @@ struct Scrub {
 
 impl Scrub {
     fn new() -> Self {
+        let ctx = Context::default();
+        crate::framework::install_headless(&ctx);
         Self {
-            ctx: Context::default(),
+            ctx,
             value: 0.0,
             bounds: Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)),
             time: 0.0,
             accept_warp: true,
             warps: Vec::new(),
             standard: false,
+            color_channel: false,
             ordinary: false,
             angle: false,
             angle_rects: None,
@@ -45,6 +49,11 @@ impl Scrub {
                 ui.put(
                     Rect::from_min_size(pos2(100.0, 100.0), vec2(60.0, 20.0)),
                     crate::widgets::drag_value(egui::DragValue::new(&mut self.value).speed(1.0).max_decimals(3)),
+                );
+            } else if self.color_channel {
+                ui.put(
+                    Rect::from_min_size(pos2(100.0, 100.0), vec2(60.0, 20.0)),
+                    crate::controls::Number::new(&mut self.value).color_channel().step(1.0).precision(3),
                 );
             } else if self.ordinary {
                 ui.interact(Rect::from_min_size(pos2(100.0, 100.0), vec2(60.0, 20.0)), Id::unique("ordinary"), egui::Sense::drag());
@@ -174,18 +183,21 @@ fn normal_pointer_movement_does_not_warp() {
 
 #[test]
 fn standard_editor_wraps_at_top_bottom_and_corner_without_a_value_jump() {
-    let mut s = Scrub::new();
-    s.standard = true;
-    s.begin();
-    for edge in [pos2(200.0, 0.0), pos2(200.0, 599.0), pos2(799.0, 599.0)] {
-        s.move_to(edge);
-        let target = *s.warps.last().unwrap();
-        assert_ne!(target, edge);
-        let before = s.value;
-        s.move_to(target);
-        assert_eq!(s.value, before);
-        s.move_to(target + vec2(5.0, -5.0));
-        assert_eq!(s.value, before + 10.0);
+    for channel in [false, true] {
+        let mut s = Scrub::new();
+        s.standard = !channel;
+        s.color_channel = channel;
+        s.begin();
+        for edge in [pos2(200.0, 0.0), pos2(200.0, 599.0), pos2(799.0, 599.0)] {
+            s.move_to(edge);
+            let target = *s.warps.last().unwrap();
+            assert_ne!(target, edge);
+            let before = s.value;
+            s.move_to(target);
+            assert_eq!(s.value, before);
+            s.move_to(target + vec2(5.0, -5.0));
+            assert_eq!(s.value, before + 10.0);
+        }
     }
 }
 

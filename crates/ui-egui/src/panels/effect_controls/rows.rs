@@ -576,17 +576,18 @@ fn value_text(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: &
     let mut buf: String = ui.data(|d| d.get_temp(bid)).unwrap_or_else(|| s.to_owned());
     let edited_id = bid.with("edited");
     let mut edited: bool = ui.data(|d| d.get_temp(edited_id)).unwrap_or(false);
-    let resp = widgets::text_field(ui, fr, &mut buf, "", &t);
+    let edit = widgets::field(ui, fr, &mut buf, "", &t, false);
+    let resp = edit.response;
     // Focus alone can display a held playback value. Only an actual edit may overwrite the live value on blur.
-    edited = (edited && !resp.gained_focus()) || resp.changed();
+    edited |= resp.changed();
     // Cut off by a narrow panel (a long Selection): the whole text on hover.
-    let cut = !resp.has_focus() && ui.painter().layout_no_wrap(buf.clone(), egui::TextStyle::Body.resolve(ui.style()), t.text).size().x > fr.width() - 17.0;
+    let cut = !edit.focused && ui.painter().layout_no_wrap(buf.clone(), egui::TextStyle::Body.resolve(ui.style()), t.text).size().x > fr.width() - 17.0;
     let resp = if cut { resp.on_hover_text(buf.clone()) } else { resp };
     // The field has no visible hint: give the screen reader the parameter's name.
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, ui.is_enabled(), &prop.name));
     app.auto.add(&format!("effectControls.prop.{uid}.value"), fr, &prop.name);
-    if resp.lost_focus() {
-        if edited && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if edit.finished {
+        if edited && !edit.escaped {
             // A click outside the panel can restore its held display clock before this commit.
             let live = cx.live_value(app);
             let current = match &live {
@@ -601,7 +602,7 @@ fn value_text(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: &
             d.remove::<String>(bid);
             d.remove::<bool>(edited_id);
         });
-    } else if resp.has_focus() {
+    } else if edit.focused {
         ui.data_mut(|d| {
             d.insert_temp(bid, buf);
             d.insert_temp(edited_id, edited);

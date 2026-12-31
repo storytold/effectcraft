@@ -109,6 +109,12 @@ pub(super) fn prepare(app: &mut EffectcraftApp, ui: &egui::Ui, g: &mut Rw) {
     }
 }
 
+/// A press that lands on a control drawn over the track (a cell's menu button) is that control's,
+/// not the start of a box: drop the one `prepare` began for it in this pass.
+pub(super) fn cancel(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<Marquee>(id()));
+}
+
 /// Only the marquee owner scrolls, with the same bounded edge speed as a pick whip.
 pub(super) fn scroll(app: &mut EffectcraftApp, g: &Rw) {
     let ctx = &g.tl.ctx;

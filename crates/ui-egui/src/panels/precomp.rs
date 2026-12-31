@@ -128,7 +128,7 @@ pub fn dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         });
         ui.add_space(10.0);
         RadioGroup::new(tr("Pre-compose"), Bind::bound(&mut d.leave)).show(ui, |ui, _| {
-            ui.add_enabled_ui(d.can_leave, |ui| {
+            ui.enabled_ui(d.can_leave, |ui| {
                 let r = crate::controls::radio(ui, Radio::new(true).label(tr_args("Leave all attributes in \"{}\"", &[&d.layer_name])));
                 app.auto.add("dialog.precompose.leave", r.rect, "Leave all attributes");
                 ui.caption(
@@ -150,7 +150,7 @@ pub fn dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             );
         });
         ui.add_space(4.0);
-        ui.add_enabled_ui(!d.leave, |ui| {
+        ui.enabled_ui(!d.leave, |ui| {
             let r = crate::widgets::labelled_checkbox(ui, &mut d.adjust, tr("Adjust composition duration to the time span of the selected layers"));
             app.auto.add("dialog.precompose.adjust", r.rect, "Adjust composition duration");
         });

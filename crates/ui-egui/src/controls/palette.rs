@@ -28,13 +28,26 @@ pub(crate) fn environment(ctx: &egui::Context, t: Tokens) -> RootEnv {
             (C::SurfaceControl, t.field_bg),
             (C::SurfaceSunken, t.field_bg),
             (C::TextNormal, t.text),
+            (C::TextMuted, t.text_dim),
+            (C::TextFaint, t.text_faint),
             (C::TextOnSelected, t.text),
             (C::LineFocus, t.focus),
             (C::LineControlEdge, t.field_border),
+            // A menu's, a dialog's and a panel's surface and edge as egui's windows and menus showed them (theme.rs
+            // `apply_visuals`: window_fill = panel_bg, window_stroke = field_border), not the suite theme's greys.
+            (C::SurfacePanel, t.panel_bg),
+            (C::LineBorder, t.field_border),
             (C::AccentIndicator, t.accent),
             (C::AccentSoft, t.row_selected),
             (C::AccentBorder, t.accent),
             (C::StateSelected, t.row_selected),
+            // Selected text as egui's `visuals.selection` (theme.rs `apply_visuals`): the accent behind white text,
+            // not Craft's faded accent behind the normal ink.
+            (C::StateTextSelection, t.accent),
+            (C::StateTextSelectionInk, egui::Color32::WHITE),
+            // A disabled control's fill as egui showed it: the inactive widget fill (`field_bg`, theme.rs) at the
+            // disabled alpha (0.5) over the window fill (`panel_bg`), not the suite theme's grey panel.
+            (C::StateDisabledFill, t.field_bg.lerp_to_gamma(t.panel_bg, 0.5)),
         ]
         .into_iter()
         .map(|(key, color)| (key, Rgba(color.to_srgba_unmultiplied())))

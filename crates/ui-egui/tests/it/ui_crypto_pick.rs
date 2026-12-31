@@ -15,6 +15,7 @@ use effectcraft_ui_egui::state::Tool;
 use effectcraft_ui_egui::{Dialog, EffectcraftApp};
 use egui::{Event, Modifiers, PointerButton, Pos2, pos2, vec2};
 use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
 use serde_json::json;
 
 const READING: &str = "Reading Cryptomatte IDs…";
@@ -927,11 +928,12 @@ fn space_hand_and_zoom_clicks_do_not_pick() {
         h.step();
     }
     h.run_steps(3);
-    assert!(egui::Popup::is_any_open(&h.ctx), "a right-click opens the viewer's context menu");
+    // The viewer's menu is a Craft menu, not an egui popup: look for its first row.
+    assert!(h.query_by_label("Composition Settings…").is_some(), "a right-click opens the viewer's context menu");
     assert!(h.state().ui.fx_pick.is_some() && selection(&h, &ids).is_empty(), "and picks nothing");
     h.key_press(egui::Key::Escape);
     h.run_steps(3);
-    assert!(!egui::Popup::is_any_open(&h.ctx));
+    assert!(h.query_by_label("Composition Settings…").is_none(), "Escape closes it");
     let a = comp_to_screen(&h.ctx, [50.0, 40.0]).unwrap();
     click(&mut h, a, Modifiers::NONE);
     assert_eq!(selection(&h, &ids), "c1_1", "the Selection tool picks");

@@ -313,7 +313,7 @@ pub fn viewer_hook(
         let some = !pts.is_empty();
         let many = pts.len() > 1;
         let mut pick: Option<(&str, serde_json::Value)> = None;
-        if ui.add_enabled(some, crate::controls::Action::new(tr("Set Ground Plane and Origin"))).clicked() {
+        if ui.add_enabled_control(some, crate::controls::Action::new(tr("Set Ground Plane and Origin"))).clicked() {
             pick = Some(("camera.setGroundPlane", with(None, false)));
         }
         ui.rule();
@@ -323,7 +323,7 @@ pub fn viewer_hook(
             ("Create Null and Camera", "null"),
             ("Create Shadow Catcher, Camera and Light", "shadowCatcher"),
         ] {
-            if ui.add_enabled(some, crate::controls::Action::new(label)).clicked() {
+            if ui.add_enabled_control(some, crate::controls::Action::new(label)).clicked() {
                 pick = Some(("camera.createFromSolve", with(Some(kind), false)));
             }
         }
@@ -331,12 +331,12 @@ pub fn viewer_hook(
         for (label, kind) in
             [("Create Multiple Text Layers and Camera", "text"), ("Create Multiple Solids and Camera", "solid"), ("Create Multiple Nulls and Camera", "null")]
         {
-            if ui.add_enabled(many, crate::controls::Action::new(label)).clicked() {
+            if ui.add_enabled_control(many, crate::controls::Action::new(label)).clicked() {
                 pick = Some(("camera.createFromSolve", with(Some(kind), true)));
             }
         }
         ui.rule();
-        if ui.add_enabled(some, crate::controls::Action::new(tr("Delete Selected Points"))).clicked() {
+        if ui.add_enabled_control(some, crate::controls::Action::new(tr("Delete Selected Points"))).clicked() {
             pick = Some(("camera.deletePoints", with(None, false)));
         }
         if let Some((cmd, q)) = pick {

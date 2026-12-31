@@ -688,21 +688,21 @@ fn models_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, acts: &mut
                 }
                 ui.horizontal(|ui| {
                     if !installed && !web && m["url"].as_str().is_some_and(|url| !url.is_empty()) {
-                        let r = ui.add_enabled(busy.is_none(), crate::controls::Action::new(tr("Download")));
+                        let r = ui.add_enabled_control(busy.is_none(), crate::controls::Action::new(tr("Download")));
                         reg(app, &format!("settings.{prefix}.download.{id}"), &r, "Download");
                         if r.clicked() {
                             acts.push(Act::Run(format!("{prefix}.model.download"), json!({"id": id})));
                         }
                     }
                     if !web {
-                        let r = ui.add_enabled(busy.is_none(), crate::controls::Action::new(tr("Install from File…")));
+                        let r = ui.add_enabled_control(busy.is_none(), crate::controls::Action::new(tr("Install from File…")));
                         reg(app, &format!("settings.{prefix}.install.{id}"), &r, "Install from File");
                         if r.clicked() {
                             acts.push(Act::PickModel(task));
                         }
                     }
                     if installed {
-                        let r = ui.add_enabled(busy.is_none(), crate::controls::Action::new(tr("Remove")));
+                        let r = ui.add_enabled_control(busy.is_none(), crate::controls::Action::new(tr("Remove")));
                         reg(app, &format!("settings.{prefix}.remove.{id}"), &r, "Remove");
                         if r.clicked() {
                             acts.push(Act::Run(format!("{prefix}.model.remove"), json!({"id": id})));
@@ -714,7 +714,7 @@ fn models_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, acts: &mut
     });
     if let Some(b) = &busy {
         ui.horizontal(|ui| {
-            ui.spinner();
+            craft_ui::display::Spinner::new().show(ui);
             ui.caption(b);
         });
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
@@ -765,7 +765,7 @@ fn library_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, acts: &mu
     }
     if let Some(b) = &busy {
         ui.horizontal(|ui| {
-            ui.spinner();
+            craft_ui::display::Spinner::new().show(ui);
             ui.caption(b);
         });
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
@@ -789,14 +789,14 @@ fn library_toolbar_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, query: &str, 
             app.dialog_state.library_query = q;
         }
         let label = if has_catalog { tr("Refresh") } else { tr("Fetch Catalog") };
-        let r = ui.add_enabled(idle, crate::controls::Action::new(label));
+        let r = ui.add_enabled_control(idle, crate::controls::Action::new(label));
         reg(app, "settings.library.refresh", &r, "Refresh");
         if r.clicked() {
             acts.push(Act::Run("library.refresh".into(), json!({})));
         }
         let updates = packages.iter().filter(|p| p["updateAvailable"].as_bool().unwrap_or(false)).count();
         if updates > 0 {
-            let r = ui.add_enabled(idle, crate::controls::Action::new(tr_args("Update All ({})", &[&updates])));
+            let r = ui.add_enabled_control(idle, crate::controls::Action::new(tr_args("Update All ({})", &[&updates])));
             reg(app, "settings.library.updateAll", &r, "Update All");
             if r.clicked() {
                 acts.push(Act::Run("library.update".into(), json!({})));
@@ -884,7 +884,8 @@ fn library_actions_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &Value, id
     let showing = app.dialog_state.library_preview.as_deref() == Some(id);
     ui.horizontal(|ui| {
         if available {
-            let r = ui.add_enabled(idle || showing, crate::controls::Action::new(if showing { tr("Hide Preview") } else { tr("Preview") }).selected(showing));
+            let r = ui
+                .add_enabled_control(idle || showing, crate::controls::Action::new(if showing { tr("Hide Preview") } else { tr("Preview") }).selected(showing));
             reg(app, &format!("settings.library.preview.{id}"), &r, "Preview");
             if r.clicked() {
                 if showing {
@@ -905,7 +906,7 @@ fn library_actions_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &Value, id
             if !shown {
                 continue;
             }
-            let r = ui.add_enabled(idle, crate::controls::Action::new(label));
+            let r = ui.add_enabled_control(idle, crate::controls::Action::new(label));
             reg(app, &format!("settings.library.{key}.{id}"), &r, name);
             if r.clicked() {
                 acts.push(Act::Run(command.into(), json!({"id": id})));
@@ -925,7 +926,7 @@ fn library_preview_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, i
             return;
         }
         ui.horizontal(|ui| {
-            ui.spinner();
+            craft_ui::display::Spinner::new().show(ui);
             ui.caption(RichText::new(tr("Rendering a preview in the sandbox…")).color(t.text_dim));
         });
         return;
@@ -1016,7 +1017,8 @@ fn browser_storage_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, a
     let text = if quota > 0 { format!("{} of {} used ({:.1} %)", human_bytes(usage), human_bytes(quota), frac * 100.0) } else { "Usage unknown".into() };
     let r = ui
         .horizontal(|ui| {
-            ui.add(egui::ProgressBar::new(frac.clamp(0.0, 1.0)).desired_width(220.0).desired_height(8.0));
+            let (_, rect) = ui.allocate_space(vec2(220., 8.));
+            craft_ui::display::Progress::new(frac.clamp(0.0, 1.)).show_at(ui, rect);
             ui.caption(&text);
         })
         .response;
@@ -1167,12 +1169,12 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         // pages scroll and the buttons stay in view.
         let (mut body, body_h) = super::dialogs::above_footer(ui, height, |foot| {
             foot.horizontal(|ui| {
-                let r = ui.add_enabled(idx > 0, crate::controls::Action::new(tr("Previous")));
+                let r = ui.add_enabled_control(idx > 0, crate::controls::Action::new(tr("Previous")));
                 app.auto.add("settings.previous", r.rect, "Previous");
                 if r.clicked() {
                     page = all[idx - 1].id.to_string();
                 }
-                let r = ui.add_enabled(idx + 1 < all.len(), crate::controls::Action::new(tr("Next")));
+                let r = ui.add_enabled_control(idx + 1 < all.len(), crate::controls::Action::new(tr("Next")));
                 app.auto.add("settings.next", r.rect, "Next");
                 if r.clicked() {
                     page = all[idx + 1].id.to_string();
@@ -1186,7 +1188,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                     cancel |= r.clicked();
                 });
             });
-            foot.separator();
+            foot.rule();
         });
         {
             let ui = &mut body;

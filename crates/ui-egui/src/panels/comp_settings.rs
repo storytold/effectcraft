@@ -185,11 +185,12 @@ fn timecode_field(ui: &mut egui::Ui, buf: &mut Option<String>, secs: &mut f64, r
     let n = (*secs * rate.as_f64()).round() as i64;
     let shown = field_text(n, rate, as_frames);
     let mut text = buf.clone().unwrap_or_else(|| shown.clone());
-    let r = ui.add(egui::TextEdit::singleline(&mut text).desired_width(96.0).font(Tokens::mono(12.0)));
+    let edit = crate::controls::Input::new(&mut text).desired_width(96.0).mono().render(ui, false);
+    let r = edit.response;
     if r.changed() {
         *buf = Some(text.clone());
     }
-    if r.lost_focus() {
+    if edit.finished {
         if let Some(t) = parse_field(&text, rate, as_frames) {
             *secs = t.max(rate.tick_of(min_frames)).seconds();
         }
@@ -238,7 +239,7 @@ pub fn choose_name(
     let mut save = already_open && submitted;
     let mut cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        let b = ui.add_enabled(ok, crate::controls::Action::new(egui::RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent));
+        let b = ui.add_enabled_control(ok, crate::controls::Action::new(egui::RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent));
         auto.add("dialog.comp.presetNameSave", b.rect, "OK");
         save |= b.clicked();
         let c = ui.action(tr("Cancel"));
