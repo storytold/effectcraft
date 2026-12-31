@@ -2164,6 +2164,16 @@ fn w_shows_the_rotation_cursor_except_while_panning() {
     h.state_mut().show_panel(effectcraft_ui_egui::dock::PanelKind::Composition);
     h.run_steps(3);
     assert!(has_arc(&h, next));
+
+    let empty = screen(&h, [10.0, 10.0]);
+    let before = h.state().ui.viewer.pan;
+    h.input_mut().events.push(Event::PointerMoved(empty));
+    h.input_mut().events.push(Event::PointerButton { pos: empty, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.step();
+    let end = empty + vec2(20.0, 0.0);
+    assert_eq!(cursor_at(&mut h, end, egui::Modifiers::NONE), egui::CursorIcon::None);
+    assert!(has_arc(&h, end));
+    assert_eq!(h.state().ui.viewer.pan, before, "a new Rotate drag must not continue the previous pan");
 }
 
 #[test]

@@ -1246,6 +1246,12 @@ fn phase_hover(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
         vertex_hits.iter().rev().filter(|h| h.tangent.is_some() == tangents).find(|h| h.pos.distance(pos) < reach).copied()
     };
     let gid = egui::Id::unique("viewer-gesture");
+    // A previous pan may have ended over another panel. A fresh press cannot belong to it.
+    let mut rotating_pan = app.ui.tool == Tool::Rotate && matches!(ui.data(|d| d.get_temp::<Gesture>(gid)), Some(Gesture::Pan { .. }));
+    if rotating_pan && ui.input(|i| i.pointer.primary_pressed()) {
+        ui.data_mut(|d| d.remove::<Gesture>(gid));
+        rotating_pan = false;
+    }
     if let Some(hp) = hover_pos {
         app.pointer_comp = Some({
             let c = map.to_comp(hp);
@@ -1272,9 +1278,7 @@ fn phase_hover(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
             t if t.is_shape() => egui::CursorIcon::Crosshair,
             _ if app.ui.viewer.roi_draw => egui::CursorIcon::Crosshair,
             // A Space-pan stays captured until pointer release, even after Space goes up.
-            Tool::Rotate if resp.dragged_by(egui::PointerButton::Primary) && matches!(ui.data(|d| d.get_temp::<Gesture>(gid)), Some(Gesture::Pan { .. })) => {
-                egui::CursorIcon::Grabbing
-            }
+            Tool::Rotate if rotating_pan && resp.dragged_by(egui::PointerButton::Primary) => egui::CursorIcon::Grabbing,
             Tool::Rotate if !super::space_hand(&ctx) && !ui.input(|i| i.pointer.middle_down()) => {
                 tools::paint_cursor(&ctx, hp, app.ui.tool.icon(), vec2(8.0, 8.0));
                 egui::CursorIcon::None
