@@ -107,6 +107,44 @@ fn sad(a: &Plane, b: &Plane, bx: i64, by: i64, bs: i64, dx: i64, dy: i64) -> f32
     s
 }
 
+// A tiny bias towards short vectors breaks ties in flat areas.
+const STEP_COST: f32 = 1e-4;
+
+/// At the coarsest level the only seed is zero. Use its cost as a bound, but
+/// visit it in the usual order so an earlier displacement still wins a tie.
+fn wide_search(a: &Plane, b: &Plane, bx: i64, by: i64, bs: i64, radius: i64) -> [i64; 2] {
+    let zero = sad(a, b, bx, by, bs, 0, 0);
+    if zero < STEP_COST {
+        return [0, 0];
+    }
+    let mut best = ([0, 0], f32::INFINITY);
+    for dy in -radius..=radius {
+        'candidate: for dx in -radius..=radius {
+            let penalty = STEP_COST * (dx.abs() + dy.abs()) as f32;
+            let bound = best.1.min(zero);
+            if penalty > bound {
+                continue;
+            }
+            // Every remaining difference is nonnegative. Add the penalty
+            // only for comparisons to preserve the rounding of the full SAD.
+            let mut sum = 0.0;
+            for y in by..by + bs {
+                for x in bx..bx + bs {
+                    sum += (a.get(x, y) - b.get(x + dx, y + dy)).abs();
+                }
+                if sum + penalty > bound {
+                    continue 'candidate;
+                }
+            }
+            let cost = sum + penalty;
+            if cost < best.1 {
+                best = ([dx, dy], cost);
+            }
+        }
+    }
+    best.0
+}
+
 /// Block-matching flow from `a` to `b` (same size). `block` is the tile size at full resolution;
 /// `radius` the search range at the coarsest level (motion up to about `radius · 2^levels`).
 pub fn block_flow(a: &Image, b: &Image, block: u32, radius: i32) -> Flow {
@@ -200,6 +238,9 @@ pub fn block_flow_window(a: &Image, b: &Image, tile: u32, window: u32, radius: i
                 let (c, rr) = ((i % cols) as i64, (i / cols) as i64);
                 let bx = origin(c, w) / k;
                 let by = origin(rr, h) / k;
+                if r >= 16 {
+                    return wide_search(la, lb, bx, by, lbs, r);
+                }
                 // Candidates: this tile's and its neighbours' vectors from the coarser level.
                 let mut seeds: Vec<[i64; 2]> = vec![[0, 0]];
                 if level != top {
@@ -218,8 +259,7 @@ pub fn block_flow_window(a: &Image, b: &Image, tile: u32, window: u32, radius: i
                     for dy in -r..=r {
                         for dx in -r..=r {
                             let d = [s[0] + dx, s[1] + dy];
-                            // A tiny bias towards short vectors breaks ties in flat areas.
-                            let e = sad(la, lb, bx, by, lbs, d[0], d[1]) + 1e-4 * (d[0].abs() + d[1].abs()) as f32;
+                            let e = sad(la, lb, bx, by, lbs, d[0], d[1]) + STEP_COST * (d[0].abs() + d[1].abs()) as f32;
                             if e < best.1 {
                                 best = (d, e);
                             }
@@ -360,6 +400,20 @@ mod tests {
         let (a, b) = (texture(520, 520, 0.0), texture(520, 520, 2.0));
         let capped = block_flow_window(&a, &b, 260, 512, 2);
         assert_eq!(block_flow_window(&a, &b, 260, u32::MAX, 2).v, capped.v);
+    }
+
+    #[test]
+    fn wide_search_keeps_the_first_tie_and_ignores_nonfinite_costs() {
+        let a = Plane { w: 8, h: 4, d: vec![0.0; 32] };
+        let mut b = Plane { w: 8, h: 4, d: a.d.clone() };
+        // Only the right edge differs. Moving left costs exactly as much
+        // as staying put, and is visited first.
+        b.d[3] = STEP_COST;
+        assert_eq!(wide_search(&a, &b, 0, 0, 4, 16), [-1, 0]);
+        b.d[3] = STEP_COST.next_down();
+        assert_eq!(wide_search(&a, &b, 0, 0, 4, 16), [0, 0]);
+        b.d[3] = f32::NAN;
+        assert_eq!(wide_search(&a, &b, 0, 0, 4, 16), [-1, 0]);
     }
 
     #[test]

@@ -2,6 +2,7 @@ use super::common::{Actions, PARAM_NAME_X, ROW, effect_active, prune_lock, shown
 use super::editors::{curves_editor, editor_height, histogram_only, levels_editor, object_matte_editor, roto_editor, warp_editor};
 use super::rows::{FxScope, group_rows, toggle_closed};
 use super::{Align2, Color32, EffectcraftApp, EvalCtx, GroupKind, Icon, Layer, PropGroup, Rect, Sense, Stroke, Tokens, json, pos2, vec2, widgets};
+use crate::controls::EditorUi as _;
 use crate::dock::{PanelKind, WorkspaceExt as _};
 use crate::panels::dialogs::{Field, form};
 
@@ -129,25 +130,19 @@ fn rename_field(app: &mut EffectcraftApp, ui: &mut egui::Ui, h: &EffectHdr, mut 
     if opening {
         value = shown.to_string();
     }
-    let response = ui.put(name_rect, egui::TextEdit::singleline(&mut value).id(rename_id.with("field")).font(Tokens::semibold(12.0)));
+    let edit = crate::controls::Input::new(&mut value).at(ui, rename_id.with("field"), name_rect, opening);
     app.auto.add(&format!("effectControls.effect.{}.nameEdit", g.uid), name_rect, "Effect name");
     // Focus the field the frame it first exists, its whole name selected so typing replaces it:
     // focusing an id not yet on screen leaves the accessibility tree with a focus it doesn't
     // contain. The Enter that opened it (it is drawn in that pass) doesn't also commit it.
     if opening {
-        widgets::select_all(&ctx, response.id, &value);
-        response.request_focus();
         ctx.data_mut(|d| d.insert_temp(rename_id, value));
         return;
     }
-    // Escape cancels. egui drops the field's focus on Escape in the same frame, so the
-    // key is checked on the focus being lost as well as held.
-    let escape = (response.has_focus() || response.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape));
-    let commit = response.lost_focus() || (response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-    if escape || commit {
+    if edit.finished {
         ctx.data_mut(|d| d.remove::<String>(rename_id));
         // The field opens with the drawn name, so committing it unchanged is not a rename.
-        if !escape && !value.trim().is_empty() && value != shown {
+        if !edit.escaped && !value.trim().is_empty() && value != shown {
             actions.push(("prop.renameGroup".into(), json!({"layer": layer_id, "prop": g.uid, "name": value})));
         }
     } else {
@@ -169,7 +164,7 @@ fn effect_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &EditorCx, g: 
         effectcraft_engine::effects::warp_stab::ID => warp_editor(app, ui, cx.bp, cx.layer, g, er, actions),
         effectcraft_engine::effects::camera_tracker::ID => crate::panels::camera_tracker_ui::editor(app, ui, cx.bp, cx.layer, g, er, actions),
         effectcraft_engine::effects::roto::ID => roto_editor(app, ui, cx.bp, cx.layer, g, er, actions),
-        effectcraft_engine::effects::object_matte::ID => object_matte_editor(app, ui, cx.bp, cx.layer, g, er, actions),
+        effectcraft_engine::effects::object_matte::ID => object_matte_editor(app, ui, cx.ectx, cx.layer, g, er, actions),
         "ec.color.levels" | "ec.color.levelsic" => levels_editor(app, ui, cx.bp, cx.layer, g, effect, cx.ectx, er, actions),
         crate::panels::fx_editors::GLOW | crate::panels::fx_editors::RESHAPE | crate::panels::fx_editors::EXTRACTOR => {
             crate::panels::fx_editors::header_editor(app, ui, cx.bp, cx.layer, g, effect, cx.ectx, er, actions)
@@ -461,7 +456,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             let lid = layer.id.0;
             let mut picked_label: Option<usize> = None;
             let mut item = |ui: &mut egui::Ui, label: &str, enabled: bool, cmd: &str, params: serde_json::Value| {
-                if ui.add_enabled(enabled, egui::Button::new(crate::i18n::context_item(cmd, &params, label))).clicked() {
+                if ui.add_enabled_control(enabled, crate::controls::Action::new(crate::i18n::context_item(cmd, &params, label))).clicked() {
                     actions.push((cmd.into(), params));
                     ui.close();
                 }
@@ -469,12 +464,12 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             item(ui, "Copy", true, "effect.copy", json!({"layer": lid, "effect": g.uid}));
             item(ui, "Paste", has_clip, "effect.paste", json!({"layers": [lid]}));
             item(ui, "Duplicate", true, "effect.duplicate", json!({"layer": lid, "effect": g.uid}));
-            if ui.button(crate::i18n::tr("Rename")).clicked() {
+            if ui.action(crate::i18n::tr("Rename")).clicked() {
                 ctx.data_mut(|d| d.insert_temp(rename_id, shown.clone()));
                 ctx.data_mut(|d| d.insert_temp(rename_id.with("start"), true));
                 ui.close();
             }
-            ui.separator();
+            ui.rule();
             ui.menu_button(crate::i18n::tr("Label"), |ui| {
                 let cur = g.label.unwrap_or(effectcraft_engine::color::Label::None);
                 for (i, l) in effectcraft_engine::color::Label::ALL.into_iter().enumerate() {
@@ -486,7 +481,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             });
             item(ui, "Reset", true, "effect.reset", json!({"layer": lid, "effect": g.uid}));
             item(ui, "Remove", true, "effect.remove", json!({"layer": lid, "effect": g.uid}));
-            ui.separator();
+            ui.rule();
             item(ui, "Move Up", fi > 0, "effect.reorder", json!({"layer": lid, "effect": g.uid, "index": fi.max(1)}));
             item(ui, "Move Down", fi + 1 < fx.len(), "effect.reorder", json!({"layer": lid, "effect": g.uid, "index": fi + 2}));
             if let Some(i) = picked_label {

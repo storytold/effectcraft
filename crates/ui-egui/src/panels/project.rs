@@ -8,6 +8,7 @@
 //! extend the selection and open / close folders; rows and buttons carry AccessKit names and
 //! states for screen readers). Edits are engine commands, so they are undoable.
 
+use crate::controls::EditorUi as _;
 use std::sync::{Arc, Mutex};
 
 use effectcraft_engine::color::Label;
@@ -418,6 +419,10 @@ fn keyboard_nav(app: &mut EffectcraftApp, ctx: &egui::Context) -> Option<ItemId>
 /// Match names and dependency status, retain folder ancestors, and expand them while filtering.
 /// Iterative traversal bounds cyclic document trees and builds each folder's child list once.
 pub(crate) fn visible_rows(app: &EffectcraftApp) -> Vec<(ItemId, usize)> {
+    visible_rows_by(app, |kids| sort_items(kids, &app.ui.project_sort, app.ui.project_sort_desc))
+}
+
+fn visible_rows_by(app: &EffectcraftApp, mut sort: impl FnMut(&mut [&Item])) -> Vec<(ItemId, usize)> {
     let project = &app.session.project;
     let q = app.ui.project_search.to_lowercase();
     let filtered = !q.is_empty() || app.ui.project_status != crate::state::ProjectStatus::All;
@@ -437,10 +442,13 @@ pub(crate) fn visible_rows(app: &EffectcraftApp) -> Vec<(ItemId, usize)> {
     for item in project.items.values() {
         children.entry(item.parent).or_default().push(item);
     }
-    for kids in children.values_mut() {
-        sort_items(kids, &app.ui.project_sort, app.ui.project_sort_desc);
-    }
-    let mut pending: Vec<_> = children.get(&None).into_iter().flatten().rev().map(|i| (*i, 0usize)).collect();
+    // Size sorting reads the filesystem. Only visit sibling lists we will display.
+    let mut siblings = |parent| {
+        let mut kids = children.remove(&parent).unwrap_or_default();
+        sort(&mut kids);
+        kids.into_iter().rev()
+    };
+    let mut pending: Vec<_> = siblings(None).map(|i| (i, 0usize)).collect();
     let mut seen = std::collections::BTreeSet::new();
     let mut rows = Vec::new();
     while let Some((item, depth)) = pending.pop() {
@@ -449,7 +457,7 @@ pub(crate) fn visible_rows(app: &EffectcraftApp) -> Vec<(ItemId, usize)> {
         }
         rows.push((item.id, depth));
         if item.is_folder() && (filtered || app.ui.project_open_folders.contains(&item.id.0)) {
-            pending.extend(children.get(&Some(item.id)).into_iter().flatten().rev().map(|i| (*i, depth.saturating_add(1))));
+            pending.extend(siblings(Some(item.id)).map(|i| (i, depth.saturating_add(1))));
         }
     }
     rows
@@ -539,7 +547,7 @@ fn details_header(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter
             egui::Popup::menu(&aresp).show(|ui| {
                 for (cid, name, n) in &names {
                     let label = if *n == 1 { name.clone() } else { format!("{name} ({n})") };
-                    let b = ui.button(label);
+                    let b = ui.action(label);
                     app.auto.add(&format!("project.details.usedIn.{cid}"), b.rect, name);
                     if b.clicked() {
                         open = Some(*cid);
@@ -863,42 +871,42 @@ fn item_menu(
     let t = app.tokens;
     let footage = matches!(it.kind, ItemKind::Footage(_));
     // First on a comp, as in After Effects; for this comp, not the viewer's (#1058).
-    if matches!(it.kind, ItemKind::Comp(_)) && ui.button(crate::i18n::tr("Composition Settings…")).clicked() {
+    if matches!(it.kind, ItemKind::Comp(_)) && ui.action(crate::i18n::tr("Composition Settings…")).clicked() {
         actions.push(("comp.settings".into(), json!({"comp": id.0})));
         ui.close();
     }
-    if ui.button(crate::i18n::tr("Delete")).clicked() {
+    if ui.action(crate::i18n::tr("Delete")).clicked() {
         actions.push(("project.delete".into(), json!({"items": targets(app, id, selected)})));
         ui.close();
     }
-    if matches!(it.kind, ItemKind::Comp(_)) && ui.button(crate::i18n::tr("Open Composition")).clicked() {
+    if matches!(it.kind, ItemKind::Comp(_)) && ui.action(crate::i18n::tr("Open Composition")).clicked() {
         actions.push(("comp.open".into(), json!({"comp": id.0})));
         ui.close();
     }
-    if ui.button(crate::i18n::tr("Rename")).clicked() {
+    if ui.action(crate::i18n::tr("Rename")).clicked() {
         ctx.data_mut(|d| d.insert_temp::<Editing>(edit_id(), (id.0, "name".into(), it.name.clone())));
         ui.close();
     }
     let duplicate_items = targets(app, id, selected);
     // Like Edit > Duplicate: folders disable the whole operation, including mixed selections.
     let can_duplicate = !duplicate_items.is_empty() && duplicate_items.iter().all(|id| app.session.project.item(ItemId(*id)).is_some_and(|i| !i.is_folder()));
-    let mut duplicate = egui::Button::new(crate::i18n::tr("Duplicate"));
+    let mut duplicate = crate::controls::Action::new(crate::i18n::tr("Duplicate"));
     if let Some(shortcut) = app.session.shortcuts().shortcut_of("edit.duplicate", &serde_json::Value::Null) {
         duplicate = duplicate.shortcut_text(crate::menus::shortcut_text(shortcut));
     }
-    let response = ui.add_enabled(can_duplicate, duplicate);
+    let response = ui.add_enabled_control(can_duplicate, duplicate);
     app.auto.add("project.context.duplicate", response.rect, "Duplicate");
     if response.clicked() {
         actions.push(("project.duplicate".into(), json!({"items": duplicate_items})));
         ui.close();
     }
-    if it.parent.is_some() && ui.button(crate::i18n::tr("Move to Project Root")).clicked() {
+    if it.parent.is_some() && ui.action(crate::i18n::tr("Move to Project Root")).clicked() {
         actions.push(("project.move".into(), json!({"items": targets(app, id, selected), "folder": null})));
         ui.close();
     }
     // A composition cannot contain itself, so its own row offers nothing to add to (#2589).
     if !it.is_folder() {
-        let add = ui.add_enabled(app.session.state.active_comp != Some(id), egui::Button::new(crate::i18n::tr("Add to Composition")));
+        let add = ui.add_enabled_control(app.session.state.active_comp != Some(id), crate::controls::Action::new(crate::i18n::tr("Add to Composition")));
         app.auto.add("project.context.addToComposition", add.rect, "Add to Composition");
         if add.clicked() {
             actions.push(("layer.addItem".into(), json!({"item": id.0})));
@@ -907,7 +915,7 @@ fn item_menu(
     }
     // File ▸ New Comp from Selection on the selection (the right-clicked row joins it
     // above): several items ask how in its dialog, as in After Effects (#360).
-    if ui.button(crate::i18n::tr("New Comp from Selection")).clicked() {
+    if ui.action(crate::i18n::tr("New Comp from Selection")).clicked() {
         actions.push(("file.newCompFromSelection".into(), json!({})));
         ui.close();
     }
@@ -919,11 +927,11 @@ fn item_menu(
         1 => format!("{} ({})", crate::i18n::tr("Replace with Precomposition"), crate::i18n::tr("used once")),
         n => format!("{} ({})", crate::i18n::tr("Replace with Precomposition"), crate::i18n::tr_args("used {} times", &[&n])),
     };
-    if (footage || matches!(it.kind, ItemKind::Solid(_))) && ui.button(label).clicked() {
+    if (footage || matches!(it.kind, ItemKind::Solid(_))) && ui.action(label).clicked() {
         actions.push(("file.replaceWithPrecomp".into(), json!({"item": id.0})));
         ui.close();
     }
-    ui.separator();
+    ui.rule();
     ui.menu_button(crate::i18n::tr("Label"), |ui| {
         for l in Label::ALL {
             if widgets::label_entry(ui, l, &app.session.prefs.label_name(l), l == it.label, &t).clicked() {
@@ -957,18 +965,14 @@ fn cell_edit(
     let ctx = ui.ctx().clone();
     let Some((eid, ef, mut buf)) = editing.clone().filter(|(e, f, _)| *e == id && f == field) else { return false };
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(cell));
-    // The field keeps Tab (egui would move the keyboard to the next widget, where Enter no
-    // longer renames, #881): Tab commits like Enter and gives the keyboard back to the panel.
-    let filter = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
-    let resp = child.add(egui::TextEdit::singleline(&mut buf).desired_width(cell.width()).font(Tokens::ui(12.0)).event_filter(filter));
+    let edit = crate::controls::Input::new(&mut buf).desired_width(cell.width()).render(&mut child, true);
     app.auto.add(&format!("project.item.{}.{field}Edit", id), cell, field);
-    let tab = resp.has_focus() && ctx.input(|i| i.key_pressed(egui::Key::Tab));
-    if tab {
-        resp.surrender_focus();
-    }
-    if resp.lost_focus() || tab {
+    if edit.finished {
+        if edit.tab.is_some() {
+            ctx.memory_mut(|m| m.stop_text_input());
+        }
         ctx.data_mut(|d| d.remove::<Editing>(edit_id()));
-        if !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if !edit.escaped {
             let (cmd, params) = if ef == "name" {
                 ("project.rename", json!({"item": eid, "name": buf}))
             } else {
@@ -977,7 +981,6 @@ fn cell_edit(
             actions.push((cmd.into(), params));
         }
     } else {
-        widgets::keep_focus(&ctx, &resp, &buf);
         ctx.data_mut(|d| d.insert_temp::<Editing>(edit_id(), (eid, ef, buf)));
     }
     true
@@ -1636,7 +1639,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         for (key, label, command) in
             [("newComp", "New Composition…", "comp.new"), ("newFolder", "New Folder", "project.newFolder"), ("import", "Import File…", "file.import")]
         {
-            let response = ui.button(label);
+            let response = ui.action(label);
             app.auto.add(&format!("project.context.{key}"), response.rect, label);
             if response.clicked() {
                 actions.push((command.into(), json!({})));
@@ -1665,7 +1668,7 @@ fn label_index(l: Label) -> usize {
 /// The column header's context menu: show or hide the optional columns.
 fn column_menu(app: &mut EffectcraftApp, resp: &egui::Response) {
     crate::widgets::context_menu(resp, |ui| {
-        ui.label(egui::RichText::new(crate::i18n::tr("Columns")).weak());
+        ui.caption(egui::RichText::new(crate::i18n::tr("Columns")).weak());
         for (key, label, _) in COLUMNS {
             let mut on = app.ui.project_columns.iter().any(|c| c == key);
             if crate::widgets::labelled_checkbox(ui, &mut on, crate::i18n::tr(label)).changed() {
@@ -2082,6 +2085,39 @@ mod availability_filter_tests {
     use super::*;
     use crate::state::ProjectStatus;
     use effectcraft_engine::project::{Footage, Proxy};
+
+    #[test]
+    fn size_sort_reads_only_reached_folders() {
+        let mut s = effectcraft_engine::Session::default();
+        let p = Arc::make_mut(&mut s.project);
+        let folder = p.add_item("Shots", Label::None, None, ItemKind::Folder);
+        let cycle = p.add_item("Cycle", Label::None, None, ItemKind::Folder);
+        p.item_mut(cycle).unwrap().parent = Some(cycle);
+        let mut plate = |parent| p.add_item("Plate", Label::None, Some(parent), ItemKind::Footage(Footage::default()));
+        let (a, b) = (plate(folder), plate(folder));
+        plate(cycle);
+        let mut app = EffectcraftApp::new(s);
+        let rows = |app: &EffectcraftApp, size| {
+            let mut reads = Vec::new();
+            let rows = visible_rows_by(app, |kids| {
+                sort_by_size(kids, false, |item| {
+                    if item.is_folder() {
+                        return None;
+                    }
+                    reads.push(item.id);
+                    if item.id == a { size } else { Some(10) }
+                });
+            });
+            reads.sort();
+            (rows, reads)
+        };
+        assert_eq!(rows(&app, None), (vec![(folder, 0)], vec![]));
+        app.ui.project_open_folders.insert(folder.0);
+        assert_eq!(rows(&app, Some(20)), (vec![(folder, 0), (b, 1), (a, 1)], vec![a, b]));
+        app.ui.project_open_folders.clear();
+        app.ui.project_search = "plate".into();
+        assert_eq!(rows(&app, Some(10)), (vec![(folder, 0), (a, 1), (b, 1)], vec![a, b]));
+    }
 
     #[test]
     fn status_and_search_keep_only_matching_items_and_their_folder_ancestors() {

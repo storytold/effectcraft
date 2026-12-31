@@ -2,6 +2,7 @@
 //! Character and Paragraph panels show and change the selected text (creating style runs);
 //! otherwise they show the first selected text layer and apply to every selected text layer.
 
+use crate::controls::EditorUi as _;
 use crate::i18n::tr;
 use effectcraft_engine::keyframe::{BaselineOption, Composer, Direction, FigureStyle, FigureWidth, Justify, Kerning, LineJoin, TextDoc};
 use effectcraft_engine::render::EvalCtx;
@@ -519,7 +520,7 @@ fn opentype_popup(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui::Id, pos
     let area = egui::Area::new(id.with("area")).order(egui::Order::Foreground).fixed_pos(pos).show(ui.ctx(), |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             ui.set_min_width(230.0);
-            ui.label(egui::RichText::new(format!("{} {}", doc.font, doc.style)).small().color(t.text_dim));
+            ui.caption(egui::RichText::new(format!("{} {}", doc.font, doc.style)).small().color(t.text_dim));
             let toggles: [(&str, &str, bool, &[&str]); 12] = [
                 ("ligatures", "Standard Ligatures", doc.ligatures, &["liga", "clig"]),
                 ("discretionaryLigatures", "Discretionary Ligatures", o.discretionary_ligatures, &["dlig"]),
@@ -543,14 +544,14 @@ fn opentype_popup(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui::Id, pos
                     (false, true) => format!("{label}  (synthesized)"),
                     (false, false) => format!("{label}  (not in font)"),
                 };
-                let r = ui.selectable_label(on, egui::RichText::new(text).color(if avail { t.text } else { t.text_faint }));
+                let r = ui.add(crate::controls::Action::choice(on, text).ink(if avail { t.text } else { t.text_faint }));
                 rects.push((format!("character.opentype.{key}"), r.rect, label.to_string()));
                 if r.clicked() {
                     actions.push(json!({key: !on}));
                 }
             }
-            ui.separator();
-            ui.label(egui::RichText::new(tr("Figures")).small().color(t.text_dim));
+            ui.rule();
+            ui.caption(egui::RichText::new(tr("Figures")).small().color(t.text_dim));
             let figs = [
                 ("default", "Default Figure Style", FigureStyle::Default, FigureWidth::Default),
                 ("tabularLining", "Tabular Lining", FigureStyle::Lining, FigureWidth::Tabular),
@@ -560,23 +561,22 @@ fn opentype_popup(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui::Id, pos
             ];
             for (key, label, st, fw) in figs {
                 let on = o.figure_style == st && o.figure_width == fw;
-                let r = ui.selectable_label(on, label);
+                // egui's selectable label in the text ink where egui put it, as the feature rows above (`Action::ink`).
+                let r = ui.add(crate::controls::Action::choice(on, label).ink(t.text));
                 rects.push((format!("character.opentype.figures.{key}"), r.rect, label.to_string()));
                 if r.clicked() {
                     actions.push(json!({"figures": key}));
                 }
             }
-            ui.separator();
-            ui.label(egui::RichText::new(tr("Stylistic Sets")).small().color(t.text_dim));
+            ui.rule();
+            ui.caption(egui::RichText::new(tr("Stylistic Sets")).small().color(t.text_dim));
             egui::Grid::new(id.with("sets")).spacing(vec2(3.0, 3.0)).show(ui, |ui| {
                 for n in 1..=20u32 {
                     let key = format!("ss{n:02}");
                     let on = o.stylistic_set(n);
                     let avail = has(&key);
-                    let r = ui.add_sized(
-                        vec2(38.0, 20.0),
-                        egui::Button::selectable(on, egui::RichText::new(format!("{n}")).color(if avail || on { t.text } else { t.text_faint })),
-                    );
+                    let r = ui
+                        .add_sized(vec2(38.0, 20.0), crate::controls::Action::choice(on, format!("{n}")).ink(if avail || on { t.text } else { t.text_faint }));
                     rects.push((format!("character.opentype.{key}"), r.rect, format!("Stylistic Set {n}")));
                     if r.clicked() {
                         actions.push(json!({key: !on}));
@@ -813,12 +813,14 @@ pub(super) fn font_picker(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui:
     // The font field itself becomes editable. The popup contains only results.
     let arrow = Rect::from_min_max(pos2(rect.max.x - 22.0, rect.min.y), rect.max);
     let edit_rect = Rect::from_min_max(rect.min, pos2(arrow.min.x, rect.max.y));
-    let search = ui.put(edit_rect, egui::TextEdit::singleline(&mut state.query).id(search_id).hint_text(current).font(Tokens::ui(12.0)));
+    let escape = escape || crate::framework::field_escape(ui.ctx());
+    let edit = crate::controls::Input::new(&mut state.query).hint_text(current).up_down_reports().at(ui, search_id, edit_rect, fresh);
+    let search = edit.response;
+    let up = up || edit.up_down == Some(true);
+    let down = down || edit.up_down == Some(false);
+    let enter = enter || edit.submitted;
+    let escape = escape || edit.escaped;
     app.auto.add(&format!("{auto}.search"), search.rect, "Search fonts");
-    if fresh {
-        search.request_focus();
-    }
-    ui.memory_mut(|m| m.set_focus_lock_filter(search_id, egui::EventFilter { vertical_arrows: true, escape: true, ..Default::default() }));
     if widgets::icon_button(ui, arrow, crate::icons::Icon::ChevronDown, false, &t, id.with("arrow"))
         .on_hover_text(crate::i18n::tr("Close font search"))
         .clicked()
@@ -827,7 +829,7 @@ pub(super) fn font_picker(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui:
             d.insert_temp(id.with("open"), false);
             d.remove::<FontSearch>(state_id);
         });
-        ui.memory_mut(|m| m.surrender_focus(search_id));
+        crate::controls::release_input(ui.ctx(), search_id);
         return None;
     }
     app.auto.add(&format!("{auto}.toggle"), arrow, "Close font list");
@@ -858,7 +860,7 @@ pub(super) fn font_picker(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui:
         // The native checkbox can take focus on release after changing on press.
         // Typing goes on into the search field after either event.
         if toggled || row.clicked() {
-            ui.memory_mut(|m| m.request_focus(search_id));
+            craft_ui::runtime::focus::request(ui.ctx(), craft_ui::runtime::focus::FocusTarget::Id(search_id));
         }
         let query = state.query.trim().to_lowercase();
         let mut seen = std::collections::HashSet::new();
@@ -901,18 +903,18 @@ pub(super) fn font_picker(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui:
         }
         let mut chosen = entered;
         if filtered.is_empty() {
-            let r = ui.label(tr("No matching fonts"));
+            let r = ui.caption(tr("No matching fonts"));
             app.auto.add(&format!("{auto}.empty"), r.rect, "No matching fonts");
         }
         let mut was_recent = false;
         for (index, r) in filtered.iter().enumerate() {
             if all && was_recent && !r.recent {
-                ui.separator();
+                ui.rule();
             }
             was_recent = r.recent;
             let row_width = ui.available_width();
             let label_width = if preview { (row_width - 100.0).max(40.0) } else { row_width };
-            let resp = ui.add_sized([row_width, 24.0], egui::Button::selectable(index == selected, ""));
+            let resp = ui.add_sized([row_width, 24.0], crate::controls::Action::choice(index == selected, "").plate());
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), index == selected, &r.display));
             let label_rect = Rect::from_min_size(resp.rect.min + vec2(5.0, 0.0), vec2(label_width - 5.0, resp.rect.height()));
             let name = drawn_font_name(ui.ctx(), r);
@@ -963,7 +965,7 @@ pub(super) fn font_picker(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui:
             d.insert_temp(id.with("open"), false);
             d.remove::<FontSearch>(state_id);
         });
-        ui.memory_mut(|m| m.surrender_focus(search_id));
+        crate::controls::release_input(ui.ctx(), search_id);
     } else {
         ui.data_mut(|d| d.insert_temp(state_id, state));
     }

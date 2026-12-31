@@ -18,7 +18,7 @@ pub(crate) fn name_stem(base: &str) -> &str {
     }
 }
 
-pub(crate) fn numbered_name(base: &str, taken: impl Fn(&str) -> bool) -> String {
+pub(crate) fn numbered_name(base: &str, mut taken: impl FnMut(&str) -> bool) -> String {
     let stem = name_stem(base);
     (2u64..).map(|k| format!("{stem} {k}")).find(|n| !taken(n)).unwrap_or_default()
 }
@@ -125,6 +125,7 @@ impl Default for Project {
             render_templates: Default::default(),
             render_prefs: Default::default(),
             instance_ids: Default::default(),
+            comp_ids: Default::default(),
         }
     }
 }
@@ -270,7 +271,23 @@ impl Project {
     /// `numbered_name` gives it (`Comp 1` → `Comp 2`, `Name` → `Name 2`, then `Name 3`,
     /// `v-b1.mp4` → `v-b1.mp4 2`). Items for which `ignore` holds don't count.
     pub fn numbered_item_name(&self, base: &str, ignore: impl Fn(&Item) -> bool) -> String {
-        numbered_name(base, |n| self.items.values().any(|i| i.name == n && !ignore(i)))
+        // Try the common first candidate without allocating an index. On collisions, group
+        // exact matches in item order so ignore still sees only the same items in the same order.
+        let mut by_name: Option<std::collections::HashMap<&str, Vec<&Item>>> = None;
+        numbered_name(base, |n| {
+            if let Some(index) = &by_name {
+                return index.get(n).is_some_and(|items| items.iter().any(|item| !ignore(item)));
+            }
+            if !self.items.values().any(|i| i.name == n && !ignore(i)) {
+                return false;
+            }
+            let mut index = std::collections::HashMap::new();
+            for item in self.items.values() {
+                index.entry(item.name.as_str()).or_insert_with(Vec::new).push(item);
+            }
+            by_name = Some(index);
+            true
+        })
     }
     /// `base` when no project item has that name, else the next free numbered name as
     /// [`Project::numbered_item_name`] gives it. Items for which `ignore` holds don't count.

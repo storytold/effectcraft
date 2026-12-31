@@ -1,6 +1,7 @@
 use super::clipboard::copy_image;
 use super::window::fit_window;
 use super::*;
+use crate::controls::EditorUi as _;
 
 impl EffectcraftApp {
     /// Completed, non-discarded UI passes since launch.
@@ -614,12 +615,12 @@ impl EffectcraftApp {
             self.auto.begin_frame();
             ui.vertical_centered(|ui| {
                 ui.add_space(32.0);
-                ui.heading("Rendering script");
-                ui.label("The script will continue when rendering finishes. Editing is paused to preserve its undo group.");
+                ui.caption(egui::RichText::new("Rendering script").heading());
+                ui.caption("The script will continue when rendering finishes. Editing is paused to preserve its undo group.");
                 if let Some(progress) = self.session.render_progress() {
-                    ui.label(format!("{} / {} frames", progress.done, progress.total));
+                    ui.caption(format!("{} / {} frames", progress.done, progress.total));
                 }
-                let stop = ui.button("Stop Render");
+                let stop = ui.action("Stop Render");
                 self.auto.add("scriptRender.stop", stop.rect, "Stop Render");
                 if stop.clicked() {
                     self.session.stop_render();

@@ -2,6 +2,8 @@
 //! dialogs on the app's [`DialogHost`](craft_ui::dialog::DialogHost).
 
 use crate::EffectcraftApp;
+#[cfg(target_arch = "wasm32")]
+use crate::controls::EditorUi as _;
 
 #[cfg(not(target_arch = "wasm32"))]
 use craft_ui::dialog::DialogResult;
@@ -166,11 +168,11 @@ pub(crate) fn show(app: &mut EffectcraftApp, ctx: &egui::Context) {
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
                 if let Some(msg) = &app.updates_rt.status_message {
-                    ui.label(msg);
+                    ui.caption(msg);
                 }
                 ui.add_space(8.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(crate::i18n::tr("Close")).clicked() {
+                    if ui.action(crate::i18n::tr("Close")).clicked() {
                         close = true;
                     }
                 });

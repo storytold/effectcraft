@@ -440,6 +440,95 @@ fn essential_graphics_scale_keeps_constrain_proportions() {
     assert!(unlinked[0] > linked[0] && unlinked[1] == linked[1], "unlinked, X moves alone: {unlinked:?}");
 }
 
+/// An Essential Graphics Angle control is a scrubbable field in degrees: dragging it changes the
+/// layer's rotation through the session.
+#[test]
+fn essential_graphics_angle_scrubs_the_rotation() {
+    let mut h = harness();
+    let layer = h.state().session.active_comp().unwrap().layers[0].id.0;
+    h.state_mut().session.execute("prop.set", json!({"layer": layer, "path": "transform/rotation", "value": 10.0})).unwrap();
+    let c =
+        h.state_mut().session.execute("essential.addProperty", json!({"layer": layer, "path": "transform/rotation"})).unwrap()["controls"][0].as_u64().unwrap();
+    open(&mut h, "essentialGraphics");
+    let value = format!("essential.control.{c}.value");
+    let rotation = |h: &Harness<'_, EffectcraftApp>| {
+        let comp = h.state().session.active_comp().unwrap();
+        let l = comp.layers.iter().find(|l| l.id.0 == layer).unwrap();
+        l.props.prop("transform/rotation").unwrap().value.as_f64()
+    };
+    assert_eq!(rotation(&h), 10.0);
+    drag_x(&mut h, &value, 30.0);
+    assert!(rotation(&h) > 10.0, "dragging right raises the angle: {}", rotation(&h));
+}
+
+/// An Essential Graphics row's reorder arrows and remove cross are frameless glyphs that take no
+/// more room than the glyph, so a narrow panel still shows the row's value fields and trailing
+/// buttons; the arrows still reorder the rows.
+#[test]
+fn essential_graphics_row_glyph_buttons_stay_compact_and_reorder() {
+    let mut h = harness();
+    let layer = h.state().session.active_comp().unwrap().layers[0].id.0;
+    let add = |h: &mut Harness<'_, EffectcraftApp>, path: &str| {
+        let out = h.state_mut().session.execute("essential.addProperty", json!({"layer": layer, "path": path})).unwrap();
+        out["controls"][0].as_u64().unwrap()
+    };
+    let scale = add(&mut h, "transform/scale");
+    let rotation = add(&mut h, "transform/rotation");
+    open(&mut h, "essentialGraphics");
+    // [x, y, width, height]
+    let rect = |h: &Harness<'_, EffectcraftApp>, id: &str| h.state().auto.find(id).unwrap_or_else(|| panic!("{id} is drawn")).rect;
+    let row_height = rect(&h, &format!("essential.control.{rotation}.value"))[3];
+    for part in ["up", "down", "remove"] {
+        let r = rect(&h, &format!("essential.control.{rotation}.{part}"));
+        assert!(r[2] > 0.0 && r[2] < row_height, "{part} is a glyph, not a padded button: {r:?} vs row {row_height}");
+    }
+    let up = rect(&h, &format!("essential.control.{rotation}.up"));
+    let name = rect(&h, &format!("essential.control.{rotation}.name"));
+    assert!(name[0] - up[0] < 2.5 * row_height, "the name follows the arrows closely: up {up:?}, name {name:?}");
+    let ids = |h: &Harness<'_, EffectcraftApp>| -> Vec<u64> {
+        h.state().session.active_comp().unwrap().essential.as_ref().unwrap().controls.iter().map(|c| c.id).collect()
+    };
+    assert_eq!(ids(&h), vec![scale, rotation]);
+    click(&mut h, &format!("essential.control.{rotation}.up"));
+    assert_eq!(ids(&h), vec![rotation, scale], "the up arrow moves the row up");
+}
+
+/// An overridden Essential Graphics instance control's Revert and Push are small buttons as large
+/// as egui's small button: a line of Body text high with the button padding at the sides (they
+/// were two points lower and narrower, measured in Small). Revert still drops the override.
+#[test]
+fn essential_graphics_instance_revert_and_push_keep_the_small_button_size() {
+    let mut h = harness();
+    let (inst, rotation) = {
+        let s = &mut h.state_mut().session;
+        let plate = s.active_comp().unwrap().layers[0].id.0;
+        let rotation = s.execute("essential.addProperty", json!({"layer": plate, "path": "transform/rotation"})).unwrap()["controls"][0].as_u64().unwrap();
+        s.execute("comp.new", json!({"name": "Top", "width": 320, "height": 180, "duration": 4})).unwrap();
+        let inst = s.execute("layer.addItem", json!({"item": "Panels", "time": 0.0})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.select", json!({"layers": [inst]})).unwrap();
+        s.execute("essential.set", json!({"layer": inst, "control": rotation, "value": 30.0})).unwrap();
+        (inst, rotation)
+    };
+    open(&mut h, "essentialGraphics");
+    let style = h.ctx.global_style();
+    let font = egui::TextStyle::Body.resolve(&style);
+    let pad = style.spacing.button_padding.x;
+    for (part, label) in [("revert", "Revert"), ("push", "Push")] {
+        let id = format!("essential.instance.{rotation}.{part}");
+        let r = h.state().auto.find(&id).unwrap_or_else(|| panic!("{id} is drawn")).rect;
+        let text = h.ctx.fonts_mut(|f| f.layout_no_wrap(label.into(), font.clone(), egui::Color32::WHITE).size());
+        assert!((r[3] - text.y).abs() < 0.5, "{part} is a line of Body text high: {r:?} vs {text:?}");
+        assert!((r[2] - (text.x + 2.0 * pad)).abs() < 0.5, "{part} is its Body label plus the button padding wide: {r:?} vs {text:?}");
+    }
+    let overridden = |h: &mut Harness<'_, EffectcraftApp>| {
+        let out = h.state_mut().session.execute("essential.instance", json!({"layer": inst})).unwrap();
+        out["controls"].as_array().unwrap().iter().find(|c| c["control"] == rotation).unwrap()["overridden"].as_bool().unwrap()
+    };
+    assert!(overridden(&mut h));
+    click(&mut h, &format!("essential.instance.{rotation}.revert"));
+    assert!(!overridden(&mut h), "Revert drops the instance's override");
+}
+
 /// #956: the Properties panel's Scale chain link shares the Timeline's Constrain Proportions
 /// state: unlinking in Properties unlinks the Timeline row too, and X/Y scale together only
 /// while linked.
@@ -587,28 +676,51 @@ fn transition_presets_apply_from_effects_and_presets() {
 /// applies once the button is released.
 #[test]
 fn ui_scale_applies_when_the_drag_ends() {
-    let mut h = harness();
-    open_settings(&mut h);
-    let e = h.state().auto.find("settings.appearance.uiScale").expect("the UI Scale field");
-    let from = pos2(e.rect[0] + e.rect[2] / 2.0, e.rect[1] + e.rect[3] / 2.0);
-    h.input_mut().events.push(Event::PointerMoved(from));
-    h.input_mut().events.push(Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
-    h.step();
-    for k in 1..=8 {
-        h.input_mut().events.push(Event::PointerMoved(from + egui::vec2(10.0 * k as f32, 0.0)));
+    for step in [egui::vec2(10.0, 0.0), egui::vec2(5.0, -5.0)] {
+        let mut h = harness();
+        open_settings(&mut h);
+        let e = h.state().auto.find("settings.appearance.uiScale").expect("the UI Scale field");
+        let from = pos2(e.rect[0] + e.rect[2] / 2.0, e.rect[1] + e.rect[3] / 2.0);
+        h.input_mut().events.push(Event::PointerMoved(from));
+        h.input_mut().events.push(Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
         h.step();
-        assert_eq!(scale(&h), (100, 1.0), "nothing applies mid-drag");
+        for k in 1..=8 {
+            h.input_mut().events.push(Event::PointerMoved(from + step * k as f32));
+            h.step();
+            assert_eq!(scale(&h), (100, 1.0), "nothing applies mid-drag");
+        }
+        h.input_mut().events.push(Event::PointerButton {
+            pos: from + step * 8.0,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        });
+        h.run_steps(4);
+        let (pct, zoom) = scale(&h);
+        assert!(pct == 120 && (zoom - pct as f32 / 100.0).abs() < 1e-6, "applied on release: {pct} {zoom}");
+        click(&mut h, "settings.cancel");
+        h.run_steps(2);
+        assert_eq!(scale(&h), (100, 1.0));
     }
-    h.input_mut().events.push(Event::PointerButton {
-        pos: from + egui::vec2(80.0, 0.0),
-        button: egui::PointerButton::Primary,
-        pressed: false,
-        modifiers: Default::default(),
-    });
+}
+
+/// Long VR environment names in the VR Comp Editor stay inside the panel's bounds and remain
+/// selectable.
+#[test]
+fn vr_editor_keeps_long_environment_names_inside_the_panel() {
+    let mut h = harness();
+    let first = h.state_mut().session.execute("comp.vr.createEnvironment", json!({"size": 64})).unwrap()["output"].as_u64().unwrap();
+    let second = h.state_mut().session.execute("comp.vr.createEnvironment", json!({"size": 64})).unwrap()["output"].as_u64().unwrap();
+    let long_name = "Very Long 360 VR Environment Comp Output Name That Exceeds The Panel Width";
+    h.state_mut().session.execute("project.rename", json!({"item": second, "name": long_name})).unwrap();
+    h.state_mut().show_panel(effectcraft_ui_egui::dock::PanelKind::VrCompEditor);
     h.run_steps(4);
-    let (pct, zoom) = scale(&h);
-    assert!(pct > 100 && (zoom - pct as f32 / 100.0).abs() < 1e-6, "applied on release: {pct} {zoom}");
-    click(&mut h, "settings.cancel");
-    h.run_steps(2);
-    assert_eq!(scale(&h), (100, 1.0));
+    let panel = h.state().auto.find("panel.VrCompEditor").expect("VR Comp Editor panel").rect;
+    let first_r = h.state().auto.find(&format!("vrEditor.env.{first}")).expect("first env").rect;
+    let second_r = h.state().auto.find(&format!("vrEditor.env.{second}")).expect("long env").rect;
+    assert!(second_r[0] >= panel[0] && second_r[0] + second_r[2] <= panel[0] + panel[2], "long env {second_r:?} overflows panel {panel:?}");
+    assert!(second_r[2] > first_r[2], "long env uses the available panel width");
+    click(&mut h, &format!("vrEditor.env.{second}"));
+    click(&mut h, "vrEditor.open");
+    assert_eq!(h.state().session.active_comp_id().map(|id| id.0), Some(second), "clicking the constrained long choice selects that environment");
 }

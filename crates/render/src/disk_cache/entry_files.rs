@@ -16,6 +16,15 @@ use crate::reads::{FileStamp, MAX_READ_FILES, ReadFile, ReadFiles};
 /// Longest path an entry stores (bytes): a longer one is not a path this app opened.
 const MAX_PATH_BYTES: usize = 1 << 16;
 
+/// Count, then length, path, tag and at most a full native stamp per file.
+pub(super) const MAX_LIST_BYTES: usize = 4 + MAX_READ_FILES * (4 + MAX_PATH_BYTES + 1 + 8 + 1 + 16);
+
+#[derive(Debug)]
+pub(super) enum DecodeError {
+    Short,
+    Invalid,
+}
+
 /// A file's identity as a frame entry keeps it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntryStamp {
@@ -124,18 +133,22 @@ impl EntryFiles {
 
     /// The list at the start of `p` and what follows it; `None` when it is damaged.
     pub(super) fn decode(p: &[u8]) -> Option<(EntryFiles, &[u8])> {
+        Self::decode_prefix(p).ok()
+    }
+
+    pub(super) fn decode_prefix(p: &[u8]) -> Result<(EntryFiles, &[u8]), DecodeError> {
         let mut r = Reader(p);
         let n = r.u32()? as usize;
         if n > MAX_READ_FILES {
-            return None;
+            return Err(DecodeError::Invalid);
         }
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
             let len = r.u32()? as usize;
             if len > MAX_PATH_BYTES {
-                return None;
+                return Err(DecodeError::Invalid);
             }
-            let path: Arc<str> = std::str::from_utf8(r.take(len)?).ok()?.into();
+            let path: Arc<str> = std::str::from_utf8(r.take(len)?).map_err(|_| DecodeError::Invalid)?.into();
             let stamp = match r.u8()? {
                 0 => {
                     let len = r.u64()?;
@@ -144,16 +157,16 @@ impl EntryFiles {
                     match has {
                         0 => EntryStamp::Native { len, modified: None },
                         1 => EntryStamp::Native { len, modified: Some(t) },
-                        _ => return None,
+                        _ => return Err(DecodeError::Invalid),
                     }
                 }
                 1 => EntryStamp::Virtual { len: r.u64()?, hash: r.u64()? },
                 2 => EntryStamp::Missing,
-                _ => return None,
+                _ => return Err(DecodeError::Invalid),
             };
             out.push(EntryFile { path, stamp });
         }
-        Some((EntryFiles(out), r.0))
+        Ok((EntryFiles(out), r.0))
     }
 }
 
@@ -172,27 +185,27 @@ fn file_unchanged(f: &EntryFile, virtual_id: Option<VirtualFileId<'_>>) -> bool 
 struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
-    /// Takes the next `n` bytes, or `None` when fewer remain.
-    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        let head = self.0.get(..n)?;
-        self.0 = self.0.get(n..)?;
-        Some(head)
+    /// Takes the next `n` bytes, or `Short` when fewer remain.
+    fn take(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
+        let (head, rest) = self.0.split_at_checked(n).ok_or(DecodeError::Short)?;
+        self.0 = rest;
+        Ok(head)
     }
     /// Reads one byte.
-    fn u8(&mut self) -> Option<u8> {
-        self.take(1)?.first().copied()
+    fn u8(&mut self) -> Result<u8, DecodeError> {
+        self.take(1)?.first().copied().ok_or(DecodeError::Short)
     }
     /// Reads a little-endian `u32`.
-    fn u32(&mut self) -> Option<u32> {
-        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    fn u32(&mut self) -> Result<u32, DecodeError> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().map_err(|_| DecodeError::Short)?))
     }
     /// Reads a little-endian `u64`.
-    fn u64(&mut self) -> Option<u64> {
-        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    fn u64(&mut self) -> Result<u64, DecodeError> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().map_err(|_| DecodeError::Short)?))
     }
     /// Reads a little-endian `i128`.
-    fn i128(&mut self) -> Option<i128> {
-        Some(i128::from_le_bytes(self.take(16)?.try_into().ok()?))
+    fn i128(&mut self) -> Result<i128, DecodeError> {
+        Ok(i128::from_le_bytes(self.take(16)?.try_into().map_err(|_| DecodeError::Short)?))
     }
 }
 

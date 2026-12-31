@@ -4,6 +4,7 @@
 //!
 //! Edits go through engine commands (`view.*`, `comp.*`); the viewer calls in from small hooks.
 
+use crate::controls::EditorUi as _;
 use effectcraft_engine::commands::viewer_cmds::FastPreviews;
 use effectcraft_engine::project::{Comp, ItemId, LayerId};
 use effectcraft_engine::render::EvalCtx;
@@ -674,12 +675,12 @@ fn popup(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: &str, anchor: Rect, it
         let mut chosen = None;
         for (i, (label, on)) in items.iter().enumerate() {
             if label == "-" {
-                ui.separator();
+                ui.rule();
                 continue;
             }
             // The item is the English source: the drawn text is looked up in the catalog, while
             // the automation label stays English for scripts and tests.
-            let r = ui.selectable_label(*on, crate::i18n::tr(label));
+            let r = ui.choice(*on, crate::i18n::tr(label));
             app.auto.add(&format!("viewer.{auto}.{i}"), r.rect, label);
             if r.clicked() {
                 chosen = Some(i);
@@ -709,7 +710,7 @@ fn view3d_popup(
         let mut chosen = None;
         for (i, c) in choices.iter().enumerate() {
             let label = crate::panels::viewer::choice_label(c);
-            let r = ui.selectable_label(views.is_chosen(comp, views.active(), c), label.as_str());
+            let r = ui.choice(views.is_chosen(comp, views.active(), c), label.as_str());
             app.auto.add(&format!("viewer.view3dItem.{i}"), r.rect, &label);
             if r.clicked() {
                 chosen = Some(i);
@@ -857,16 +858,7 @@ pub(crate) fn bottom_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect,
 /// The exposure drag field (stops) at `er`; a change runs `view.exposure`.
 fn exposure_field(app: &mut EffectcraftApp, ui: &mut egui::Ui, er: Rect, stops: f64) {
     let mut ev = stops;
-    let resp = ui.put(
-        er,
-        crate::widgets::drag_value(
-            egui::DragValue::new(&mut ev)
-                .speed(0.05)
-                .range(-40.0..=40.0)
-                .fixed_decimals(1)
-                .custom_formatter(|v, _| if v == 0.0 { "0.0".into() } else { format!("{v:+.1}") }),
-        ),
-    );
+    let resp = ui.put(er, crate::controls::Number::new(&mut ev).step(0.05).range(-40.0..=40.0).precision(1).signed());
     let resp = resp.on_hover_text(crate::i18n::tr("Adjust Exposure (stops)"));
     app.auto.add_response("viewer.exposure", &resp, "Adjust Exposure");
     if resp.changed() {

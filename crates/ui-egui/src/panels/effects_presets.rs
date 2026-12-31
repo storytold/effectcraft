@@ -5,6 +5,7 @@
 //! selected layers; dragging an effect or an animation preset onto a layer (timeline, viewer,
 //! Effect Controls) applies it there.
 
+use crate::controls::EditorUi as _;
 use crate::i18n::tr;
 use egui::{Align2, Color32, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::json;
@@ -19,6 +20,16 @@ use crate::{EffectcraftApp, widgets};
 const ROW_H: f32 = 21.0;
 const RECENT_MAX: usize = 8;
 pub(crate) const REVEAL_PRESETS_ID: &str = "fx-reveal-presets";
+
+fn report_preset_warnings(app: &mut EffectcraftApp, result: &serde_json::Value) {
+    let warnings: Vec<&str> = result["warnings"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str).collect();
+    if warnings.is_empty() {
+        return;
+    }
+    let message = warnings.join("; ");
+    app.ui.status = message.clone();
+    app.push_error_toast(crate::ErrorToast::new([message.as_str()], Some(&message)));
+}
 
 /// A user animation preset file.
 #[derive(Clone, Debug, PartialEq)]
@@ -576,9 +587,9 @@ fn contents_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ctx: &egui::Contex
             let mut chosen = None;
             for (i, label) in menu.iter().enumerate() {
                 if label == "-" {
-                    ui.separator();
+                    ui.rule();
                 } else {
-                    let resp = ui.selectable_label(false, label);
+                    let resp = ui.choice(false, label);
                     // The ✓ and the padding are the menu's drawing: say it as a state.
                     let checkable = matches!(i, 0 | 1 | 2 | 4 | 6 | 7);
                     a11y::menu_item(&resp, label.trim_start_matches('✓').trim(), checkable.then(|| label.starts_with('✓')));
@@ -903,6 +914,9 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     match app.session.execute(cmd, params) {
         Err(e) => app.ui.status = e.to_string(),
         Ok(applied) => {
+            if matches!(&apply, Apply::Preset(_)) {
+                report_preset_warnings(app, &applied);
+            }
             if let Apply::Effect(id) = &apply {
                 push_recent(&mut app.ui.effects_recent, id);
                 app.show_panel(crate::dock::PanelKind::EffectControls);
@@ -916,6 +930,14 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effects_panel_surfaces_warnings_from_successful_presets() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        report_preset_warnings(&mut app, &serde_json::json!({"warnings": ["Enable the Source Text expression"]}));
+        assert_eq!(app.ui.status, "Enable the Source Text expression");
+        assert_eq!(app.error_toasts.front().map(|toast| toast.message.as_str()), Some("Enable the Source Text expression"));
+    }
 
     #[test]
     fn search_match_ranges() {

@@ -228,3 +228,12 @@ fn shatter_wireframes_and_foam_extras() {
     );
     composited("ec.sim.foam", &[("view", e(1)), ("flowMap/flowMap", Value::Layer(Some(0))), ("flowMap/flowMapSteepness", n(0.5))], 1.0, 0.0);
 }
+
+#[test]
+fn card_wipe_only_reads_pixels_for_gradient_order() {
+    for order in [0, 7, 8] {
+        let vals = [("completion", n(40.0)), ("flipOrder", e(order)), ("backSelf", on())];
+        let Some((extra, _)) = super::effect_readback_bytes("ec.transition.cardwipe", &vals) else { return };
+        assert_eq!(extra > 0, order == 8);
+    }
+}

@@ -191,8 +191,22 @@ fn open_drop_shadow(h: &mut Harness<'_, EffectcraftApp>, scale: u32) -> u64 {
 /// `id` whole: inside the window, and painted with none of it clipped away.
 fn in_view(h: &Harness<'_, EffectcraftApp>, id: &str) -> Pos2 {
     let r = rect(h, id);
-    // (A shape it paints: the topmost lying inside it, not the panels behind the dialog.)
-    let clip = h.output().shapes.iter().rev().find(|c| matches!(&c.shape, egui::Shape::Rect(s) if r.expand(1.0).contains_rect(s.rect))).map(|c| c.clip_rect);
+    // Craft paints the field frame as a group. Check the outer frame's clip,
+    // since a selection inside it has its own, narrower text clip.
+    let clip = h
+        .output()
+        .shapes
+        .iter()
+        .filter_map(|c| {
+            let bounds = match &c.shape {
+                egui::Shape::Rect(s) => s.rect,
+                egui::Shape::Vec(_) => c.shape.visual_bounding_rect(),
+                _ => return None,
+            };
+            r.expand(1.0).contains_rect(bounds).then_some((bounds.area(), c.clip_rect))
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, clip)| clip);
     assert!(h.ctx.content_rect().contains_rect(r) && clip.is_some_and(|c| c.contains_rect(r)), "{id} is cut off: {r:?} in {clip:?}");
     r.center()
 }
@@ -221,6 +235,159 @@ fn layer_style_buttons_stay_in_view() {
             }
         }
     }
+}
+
+/// The Layer Style sliders store what egui's `Slider::max_decimals` stored: a value the track sets is
+/// rounded to the row's decimals (Opacity: whole percent), not wherever along the track the pointer fell.
+#[test]
+fn layer_style_slider_sets_values_at_the_rows_decimals() {
+    let mut h = harness(1400.0);
+    let lid = open_drop_shadow(&mut h, 100);
+    let row = rect(&h, "dialog.layerStyle.prop.dropShadow/opacity");
+    let track = h
+        .query_all_by_role(egui::accesskit::Role::Slider)
+        .filter(|n| n.accesskit_node().label().as_deref() == Some("Opacity"))
+        .map(|n| n.rect())
+        .find(|r| r.min.x > row.max.x && r.y_range().contains(row.center().y))
+        .expect("the Opacity row's slider track");
+    assert_eq!(style_value(&mut h, lid, "opacity"), 75.0);
+    let mut seen = vec![];
+    for f in [0.137, 0.4537, 0.711] {
+        click(&mut h, pos2(track.min.x + track.width() * f, track.center().y));
+        let v = style_value(&mut h, lid, "opacity");
+        assert!(v.fract() == 0.0 && (v - 100.0 * f64::from(f)).abs() < 10.0, "a click {f} along the track {track:?} set {v}");
+        seen.push(v);
+    }
+    drag(&mut h, pos2(track.min.x + track.width() * 0.2, track.center().y), pos2(track.min.x + track.width() * 0.6383, track.center().y));
+    // The drag follows the pointer to where it ends; rounding only what the document gets must not stop it after its first move.
+    let v = style_value(&mut h, lid, "opacity");
+    assert!(v.fract() == 0.0 && (v - 63.83).abs() < 10.0, "a drag along the track to 0.6383 set {v} (after {seen:?})");
+}
+
+/// The accessible names inside the control `id` registered, of the nodes with `role`.
+fn names_in(h: &Harness<'_, EffectcraftApp>, role: egui::accesskit::Role, id: &str) -> Vec<Option<String>> {
+    let within = rect(h, id).expand(1.0);
+    h.query_all_by_role(role).filter(|n| within.contains(n.rect().center())).map(|n| n.accesskit_node().label()).collect()
+}
+
+/// A slider's value field has its track's name, as egui's Slider labelled its value field by the slider: the Layer
+/// Style Opacity field was "Opacity".
+#[test]
+fn layer_style_slider_value_field_is_named_like_its_track() {
+    use egui::accesskit::Role;
+    let mut h = harness(1400.0);
+    open_drop_shadow(&mut h, 100);
+    let id = "dialog.layerStyle.value.dropShadow/opacity";
+    assert_eq!(names_in(&h, Role::Slider, id), [Some("Opacity".to_owned())], "the Opacity track");
+    assert_eq!(names_in(&h, Role::SpinButton, id), [Some("Opacity".to_owned())], "the Opacity value field");
+}
+
+/// A unit is no name: the VR Comp Editor's Pan field is "Pan", like its track, not "°".
+#[test]
+fn vr_orientation_value_fields_are_named_like_their_tracks() {
+    use egui::accesskit::Role;
+    let mut h = harness(1400.0);
+    h.state_mut().session.execute("comp.vr.createEnvironment", json!({"size": 64})).unwrap();
+    let panel = effectcraft_ui_egui::dock::PanelKind::VrCompEditor;
+    h.state_mut().show_panel(panel);
+    h.state_mut().ui.maximized = Some(panel);
+    h.run_steps(3);
+    for name in ["Pan", "Tilt", "Roll"] {
+        let id = format!("vrEditor.{}", name.to_lowercase());
+        assert_eq!(names_in(&h, Role::Slider, &id), [Some(name.to_owned())], "the {name} track");
+        assert_eq!(names_in(&h, Role::SpinButton, &id), [Some(name.to_owned())], "the {name} value field");
+    }
+}
+
+/// The value texts of New Light's value fields (SpinButtons), top to bottom, with their centres: those between its Light
+/// Type picker and its buttons, not the viewer's Adjust Exposure field the modal dialog covers.
+fn spin_values(h: &Harness<'_, EffectcraftApp>) -> Vec<(String, Pos2)> {
+    let (kind, ok) = (rect(h, "dialog.light.type"), rect(h, "dialog.light.ok"));
+    let within = Rect::from_min_max(pos2(kind.min.x - 4.0, kind.max.y), pos2(ok.max.x, ok.min.y));
+    let mut v: Vec<(String, Pos2)> = h
+        .query_all_by_role(egui::accesskit::Role::SpinButton)
+        .filter(|n| within.contains(n.rect().center()) && !n.accesskit_node().label().is_some_and(|l| l.starts_with("Adjust Exposure")))
+        .map(|n| (n.accesskit_node().value().unwrap_or_default(), n.rect().center()))
+        .collect();
+    v.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
+    v
+}
+
+/// New Light's percent fields keep the space their suffix has before the sign, as egui's DragValue wrote `" %"`:
+/// "100 %", while the degree field (suffix `"°"`) stays against its number ("90°"). A typed number reads back the
+/// same way once Tab commits it. Enter commits the typed value and accepts the dialog, as egui's DragValue gave the
+/// keyboard up on Enter so that the same press reached OK: the new light has the typed intensity. Typing selects the
+/// run first (Ctrl+A), as ui_new_primitive's `type_into` does.
+#[test]
+fn light_dialog_percent_fields_keep_the_space_before_the_sign() {
+    let (mut h, _) = new_light();
+    let texts = spin_values(&h).into_iter().map(|(t, _)| t).collect::<Vec<_>>();
+    assert_eq!(texts, ["100 %", "90°", "50 %", "100 %", "0 px"], "Intensity, Cone Angle, Cone Feather, Shadow Darkness, Shadow Diffusion");
+    type_into_intensity(&mut h, "75");
+    press_key(&mut h, egui::Key::Tab);
+    assert_eq!(spin_values(&h)[0].0, "75 %", "Intensity after typing 75 and Tab");
+    let (mut h, before) = new_light();
+    type_into_intensity(&mut h, "25");
+    press_key(&mut h, egui::Key::Enter);
+    assert_eq!(h.state().dialog, None, "Enter in Intensity accepted Light Settings");
+    let layers = &h.state().session.active_comp().unwrap().layers;
+    assert_eq!(layers.len(), before + 1, "OK made the light");
+    let light = layers.iter().find(|l| l.props.prop("lightOptions/intensity").is_some()).expect("the new light").id.0;
+    let value = h.state_mut().session.execute("prop.get", json!({"layer": light, "path": "lightOptions/intensity"})).unwrap()["value"].clone();
+    assert_eq!(value.as_f64(), Some(25.0), "the light has the intensity typed before Enter: {value}");
+}
+
+/// A percent typed with its unit, with or without the space, reads back with the space ("60 %"). This is the port's own:
+/// Craft's NumberField reads a typed unit, where egui's DragValue refused "60 %" and kept the value it had.
+#[test]
+fn light_dialog_percent_fields_read_a_typed_unit() {
+    for (typed, read) in [("60 %", "60 %"), ("40%", "40 %")] {
+        let (mut h, _) = new_light();
+        type_into_intensity(&mut h, typed);
+        press_key(&mut h, egui::Key::Tab);
+        assert_eq!(spin_values(&h)[0].0, read, "Intensity after typing {typed:?} and Tab");
+    }
+}
+
+/// One Escape in a New Light value field cancels the typing with the dialog, as egui's DragValue gave the keyboard up on
+/// Escape and the dialog read the press as its Cancel: no light is made. So does an Escape in the field with nothing typed.
+#[test]
+fn escape_in_a_light_dialog_value_field_cancels_the_dialog() {
+    for typed in [Some("75"), None] {
+        let (mut h, before) = new_light();
+        match typed {
+            Some(typed) => type_into_intensity(&mut h, typed),
+            None => {
+                let at = spin_values(&h)[0].1;
+                click(&mut h, at);
+            }
+        }
+        press_key(&mut h, egui::Key::Escape);
+        assert_eq!(h.state().dialog, None, "one Escape in Intensity ({typed:?} typed) cancelled Light Settings");
+        assert_eq!(h.state().session.active_comp().unwrap().layers.len(), before, "Cancel made no light");
+    }
+}
+
+/// Opens Layer ▸ New ▸ Light in a new window, with the comp's layer count before it.
+fn new_light() -> (Harness<'static, EffectcraftApp>, usize) {
+    let mut h = harness(1400.0);
+    let ctx = h.ctx.clone();
+    let before = h.state().session.active_comp().unwrap().layers.len();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "layer.newLight", json!({})).unwrap();
+    h.run_steps(5);
+    (h, before)
+}
+
+/// Clicks New Light's Intensity field, selects its text and types `typed`, without committing it.
+fn type_into_intensity(h: &mut Harness<'_, EffectcraftApp>, typed: &str) {
+    let at = spin_values(h)[0].1;
+    click(h, at);
+    for pressed in [true, false] {
+        h.input_mut().events.push(Event::Key { key: egui::Key::A, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::COMMAND });
+    }
+    h.step();
+    h.input_mut().events.push(Event::Text(typed.into()));
+    h.step();
 }
 
 /// #2057: Gradient Overlay's gradient has an Edit Gradient… button in the Layer Style dialog. It

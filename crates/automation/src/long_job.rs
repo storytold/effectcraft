@@ -133,7 +133,13 @@ impl McpServer {
                 break;
             }
             if !open {
-                // stdin closed: finish the render (a piped script expects its reply), read nothing more
+                // A pipe normally expects completion after EOF, but a paused
+                // worker can no longer receive a resume request.
+                if let Some(job) = &shared
+                    && state.as_ref().is_some_and(|s| s.pause_requested)
+                {
+                    job.cancel();
+                }
                 std::thread::sleep(POLL);
                 continue;
             }
@@ -142,7 +148,7 @@ impl McpServer {
                     if cancelled_id(&line).as_ref() == Some(&call.id) {
                         cancelled = true;
                         if let Some(job) = &shared {
-                            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                            job.cancel();
                         }
                         continue;
                     }
