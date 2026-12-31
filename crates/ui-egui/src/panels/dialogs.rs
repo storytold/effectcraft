@@ -261,9 +261,11 @@ fn modal_offset(ctx: &egui::Context, id: egui::Id, size: egui::Vec2, start: egui
     let offset_id = id.with("offset");
     let room = ((ctx.content_rect().size() - size) * 0.5).max(vec2(0.0, 0.0));
     let mut offset = ctx.data(|d| d.get_temp::<egui::Vec2>(offset_id)).unwrap_or(room * start).clamp(-room, room);
-    if let Some(grip) = ctx.read_response(id.with("grip")).filter(|r| r.dragged()) {
+    if ctx.read_response(id.with("grip")).is_some_and(|grip| grip.dragged() || grip.drag_stopped()) {
+        // A last move and the release can arrive together, when drag_delta() is already zero.
+        let delta = ctx.input(|i| i.pointer.delta());
         // Store only the movement that fits, so reversing at an edge moves the dialog immediately.
-        offset = (offset + grip.drag_delta()).clamp(-room, room);
+        offset = (offset + delta).clamp(-room, room);
         ctx.data_mut(|d| d.insert_temp(offset_id, offset));
     }
     offset
