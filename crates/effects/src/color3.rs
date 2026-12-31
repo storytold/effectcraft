@@ -251,12 +251,14 @@ fn tint_offset(c: [f32; 4]) -> [f32; 3] {
 
 /// Scale a colour's distance from its Rec. 709 luminance by `k`, in linear light with a pure 2.4
 /// gamma. This is where Lumetri's Hue vs Sat works: measured on After Effects 2026 with 45 600
-/// colour patches, it matches to within rounding.
+/// colour patches, it matches to within rounding. Values below 0 (32 bpc) go through the same
+/// curve mirrored about 0, so that a scale near 1 leaves every colour near where it was.
 fn scale_saturation_linear(c: [f32; 3], k: f32) -> [f32; 3] {
     const GAMMA: f32 = 2.4;
-    let l = c.map(|v| v.max(0.0).powf(GAMMA));
+    let signed_pow = |v: f32, e: f32| v.abs().powf(e).copysign(v);
+    let l = c.map(|v| signed_pow(v, GAMMA));
     let y = 0.2126 * l[0] + 0.7152 * l[1] + 0.0722 * l[2];
-    l.map(|v| (y + (v - y) * k).max(0.0).powf(1.0 / GAMMA))
+    l.map(|v| signed_pow(y + (v - y) * k, 1.0 / GAMMA))
 }
 
 /// Control points `x,y x,y …` (0..1, whitespace or `;` separated), sorted by x.
@@ -1017,6 +1019,28 @@ mod tests {
     }
 
     #[test]
+    fn lumetri_hue_vs_sat_near_neutral_keeps_values_below_0_for_what_follows() {
+        // 32 bpc: the smallest move off neutral must not cut a negative channel before Hue vs Luma
+        // lifts it (the effect's own output stops at 0).
+        for from in [[0.6f32, 0.2, -0.1], [1.8, 0.4, -0.15], [-0.05, 0.5, 2.5]] {
+            let at = |y: &str| {
+                let img = Image::filled(2, 2, [from[0], from[1], from[2], 1.0]);
+                let ps = [("curves/hueSaturationCurves/hueVsSat", s(y)), ("curves/hueSaturationCurves/hueVsLuma", s("0.6,0.7"))];
+                run("ec.color.lumetri", &ps, img).get(0, 0)
+            };
+            for y in ["0.6,0.5", "0.6,0.50001", "0.6,0.49999"] {
+                let out = at(y);
+                for k in 0..3 {
+                    assert!((out[k] - (from[k] + 0.2)).abs() < 1e-3, "{from:?} at {y}: {out:?}");
+                }
+            }
+            // At 0 the colour is one grey, whatever the sign of its channels was.
+            let grey = at("0.6,0");
+            assert!((grey[0] - grey[1]).abs() < 1e-4 && (grey[1] - grey[2]).abs() < 1e-4, "{from:?}: {grey:?}");
+        }
+    }
+
+    #[test]
     fn lumetri_luma_vs_sat_after_hue_vs_sat_keeps_the_grey() {
         // Hue vs Sat at 0 turns red grey in linear light; Luma vs Sat at 0 then has no colour left
         // to remove, so the grey must keep its brightness.
@@ -1035,10 +1059,7 @@ mod tests {
     fn lumetri_luma_vs_sat_pivot_follows_hue_vs_hue() {
         // Hue vs Hue turns red into green; Luma vs Sat at 0 then greys the colour around its own
         // luminance, that of green (0.7152), not that of the red it started from (0.2126).
-        let ps = [
-            ("curves/hueSaturationCurves/hueVsHue", s("0.6,0.8333333")),
-            ("curves/hueSaturationCurves/lumaVsSat", s("0,0 1,0")),
-        ];
+        let ps = [("curves/hueSaturationCurves/hueVsHue", s("0.6,0.8333333")), ("curves/hueSaturationCurves/lumaVsSat", s("0,0 1,0"))];
         let px = run("ec.color.lumetri", &ps, Image::filled(2, 2, [1.0, 0.0, 0.0, 1.0])).get(0, 0);
         for k in 0..3 {
             assert!((px[k] - 0.7152).abs() < 1e-3, "{px:?}");
