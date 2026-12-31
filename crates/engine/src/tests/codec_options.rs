@@ -351,6 +351,11 @@ fn audio_options_skip_the_items_whose_format_cannot_use_them() {
     assert_ne!(s.project.render_queue[wi].output.opus_application, before[wi].output.opus_application);
     assert_eq!(s.project.render_queue[hi].output.opus_application, before[hi].output.opus_application);
 
+    // A bitrate one format takes and another cannot store.
+    let m = s.execute("renderQueue.add", json!({"format": "mp3", "audioBitrate": 128})).unwrap()["item"].clone();
+    s.execute("renderQueue.setOutputModule", json!({"items": [m, w], "audioBitrate": 24})).unwrap();
+    assert_eq!((s.project.render_queue[2].output.written_mp3_kbps(), s.project.render_queue[wi].output.opus_bitrate_kbps), (128, 24));
+
     // An option no selected item can use still fails with the single-item error, changing nothing.
     let h2 = s.execute("renderQueue.add", json!({"format": "h264"})).unwrap()["item"].clone();
     let snapshot = s.project.render_queue.clone();

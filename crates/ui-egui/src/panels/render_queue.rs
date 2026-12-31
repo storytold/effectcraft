@@ -19,7 +19,7 @@
 use crate::controls::EditorUi as _;
 use crate::i18n::{tr, tr_args};
 use effectcraft_engine::project::render_queue::{
-    AlphaMode, AudioFormat, AudioOutput, Channels, ColorDepth, CurrentOrOff, EffectsMode, ExrBitDepth, ExrCompression, FieldRender, H264Preset,
+    AlphaMode, AudioFormat, AudioOutput, Channels, ColorDepth, CurrentOrOff, EffectsMode, ExrBitDepth, ExrCompression, FieldRender, H264Preset, MP3_BITRATES,
     MP3_SAMPLE_RATES, OPUS_RATE, OpusApplication, OutputFormat, PostRenderAction, ProResProfile, Pulldown, RESIZE_PRESETS, RenderLog, RenderQuality,
     RenderQueueItem, RenderStatus, ResizeQuality, SwitchOverride, TimeSpan, WebmVideoCodec,
 };
@@ -365,7 +365,8 @@ fn audio_menu(o: &effectcraft_engine::project::render_queue::OutputModule, v: &m
             v.push((mark(o.audio == a, &label), json!({"audio": l})));
         }
         if o.format != OutputFormat::WebM {
-            for sr in [44_100u32, 48_000, 96_000].into_iter().filter(|sr| o.format != OutputFormat::Mp3 || MP3_SAMPLE_RATES.contains(sr)) {
+            let rates = if o.format == OutputFormat::Mp3 { &MP3_SAMPLE_RATES } else { &[44_100, 48_000, 96_000] };
+            for &sr in rates {
                 v.push((mark(o.written_sample_rate() == sr, &format!("Sample Rate: {:.1} kHz", sr as f64 / 1000.0)), json!({"sampleRate": sr})));
             }
         }
@@ -377,8 +378,10 @@ fn audio_menu(o: &effectcraft_engine::project::render_queue::OutputModule, v: &m
             }
         }
         if o.format == OutputFormat::Mp3 {
-            for kbps in [96u32, 128, 160, 192, 256, 320] {
-                v.push((mark(o.written_mp3_kbps() == kbps, &tr_args("MP3 Bitrate: {} kbps", &[&kbps])), json!({"audioBitrate": kbps})));
+            // The usual ones, and the one in use when it is another.
+            let written = o.written_mp3_kbps();
+            for kbps in MP3_BITRATES.into_iter().filter(|k| matches!(k, 96 | 128 | 160 | 192 | 256 | 320) || *k == written) {
+                v.push((mark(written == kbps, &tr_args("MP3 Bitrate: {} kbps", &[&kbps])), json!({"audioBitrate": kbps})));
             }
         }
     }
@@ -1270,7 +1273,20 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
 
 #[cfg(test)]
 mod tests {
-    use super::Selection;
+    use super::{Selection, audio_menu};
+    use effectcraft_engine::project::render_queue::{OutputFormat, OutputModule};
+
+    /// The menu offers the sample rate and bitrate an MP3 is written at, whatever set them.
+    #[test]
+    fn the_mp3_menu_holds_the_settings_in_use() {
+        for (audio_sample_rate, mp3_bitrate_kbps) in [(22_050, 64), (96_000, 192)] {
+            let o = OutputModule { format: OutputFormat::Mp3, audio_sample_rate, mp3_bitrate_kbps, ..OutputModule::default() };
+            let mut menu = vec![];
+            audio_menu(&o, &mut menu);
+            let offers = |key: &str, value: u32| menu.iter().any(|(_, params)| params[key] == value);
+            assert!(offers("sampleRate", o.written_sample_rate()) && offers("audioBitrate", o.written_mp3_kbps()), "{menu:?}");
+        }
+    }
 
     const Q: [u64; 5] = [10, 20, 30, 40, 50];
 

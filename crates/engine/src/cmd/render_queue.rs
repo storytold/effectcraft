@@ -564,11 +564,13 @@ fn apply_output(
             }
             OutputFormat::Mp3 => {
                 let kbps = kbps()?;
-                om.mp3_bitrate_kbps = MP3_BITRATES
-                    .into_iter()
-                    .find(|b| f64::from(*b) == kbps)
-                    .ok_or_else(|| bad(cmd, format!("MP3 requires audioBitrate {} kbps", one_of(&MP3_BITRATES))))?;
-                any = true;
+                match MP3_BITRATES.into_iter().find(|b| f64::from(*b) == kbps) {
+                    Some(kbps) => {
+                        om.mp3_bitrate_kbps = kbps;
+                        any = true;
+                    }
+                    None => refuse_audio(&mut skips, "audioBitrate", bad(cmd, format!("MP3 requires audioBitrate {} kbps", one_of(&MP3_BITRATES))))?,
+                }
             }
             _ => {
                 let e =

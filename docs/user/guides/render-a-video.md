@@ -40,7 +40,6 @@ The **Output Module:** menu lists the formats your build can export:
 | Animated GIF             | `.gif`                      |
 | WAV                      | `.wav`, audio only          |
 | AIFF                     | `.aif`, audio only          |
-| MP3                      | `.mp3`, audio only          |
 
 To keep transparency, choose **Channels: RGB + Alpha** in the **Output Module:** menu. It appears for formats that can store alpha, such as QuickTime (ProRes), QuickTime (Uncompressed) and PNG Sequence. H.264, HEVC, AV1 and JPEG Sequence cannot.
 
