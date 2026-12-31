@@ -12,6 +12,7 @@
 //! While a preview is active the dialog opens at the lower right of the window, without the dark
 //! backdrop, and the window behind it is not greyed out, so the canvas stays in view.
 
+use crate::controls::EditorUi as _;
 use egui::vec2;
 use serde_json::Value;
 
@@ -124,6 +125,6 @@ pub fn cancel(app: &mut EffectcraftApp) {
 
 /// The Preview checkbox, when the open dialog previews; `id` is its automation id.
 pub fn checkbox(ui: &mut egui::Ui, auto: &mut crate::automation::Registry, on: &mut bool, id: &str) {
-    let r = ui.checkbox(on, crate::i18n::tr("Preview"));
+    let r = ui.check(on, crate::i18n::tr("Preview"));
     auto.add(id, r.rect, "Preview");
 }

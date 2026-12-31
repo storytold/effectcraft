@@ -9,7 +9,8 @@
 use std::collections::BTreeMap;
 
 use effectcraft_geom::{Mat4, Vec2, Vec3, vec2, vec3};
-use effectcraft_project::{AutoOrient, Layer};
+use effectcraft_project::{AutoOrient, Comp, Layer, LayerId};
+use effectcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 
 use crate::EvalCtx;
@@ -503,11 +504,63 @@ pub struct ViewCam {
     pub ortho: bool,
 }
 
+/// The largest perspective zoom of a [`ViewCam`] that is kept as it is.
+pub const MAX_VIEW_CAM: f64 = 1e6;
+
+/// The largest coordinate and screen-down component of a [`ViewCam`] that is kept as it is. In a
+/// perspective view Look At backs the eye away by zoom · radius · 2.2 / the comp's shorter side,
+/// some 1.4e9 for a 30,000 × 1 comp at its default zoom, so the limit is past that; it is still
+/// small enough that the view matrix and the projection stay finite.
+pub const MAX_VIEW_COORD: f64 = 1e10;
+
+/// The largest orthographic scale of a [`ViewCam`] that is kept as it is: twice the scale at which
+/// Look At frames the smallest layer (1 px) of the largest comp (30,000 px: 30,000 / 2.2, about
+/// 13,600), so a view the app framed reopens as it was. The compositor skips a layer whose plane
+/// homography is edge-on within 1e-10, which for an orthographic view happens once the scale times
+/// the layer origin's distance from the view's centre (in comp pixels) nears 1e10; for a layer
+/// within a comp's size, this scale keeps that product some ten times short of it.
+pub const MAX_ORTHO_SCALE: f64 = 3e4;
+
 impl ViewCam {
     pub fn state(&self) -> CameraState {
         let eye = Vec3::from(self.eye);
         let poi = Vec3::from(self.poi);
         CameraState { view: basis_view(eye, poi - eye, Vec3::from(self.down)), eye, zoom: self.zoom, ortho: self.ortho, dof: None }
+    }
+
+    /// This camera brought within [`MAX_VIEW_COORD`], [`MAX_VIEW_CAM`] and, for an orthographic
+    /// one, [`MAX_ORTHO_SCALE`], so that it can be drawn. A zoom past its limit becomes the limit.
+    /// An eye or point of interest past the coordinate limit does not turn the view: the point of
+    /// interest is brought within half the limit, and the eye's distance from it is cut along the
+    /// direction it had (the screen-down hint is shortened the same way). `None` when it can't be
+    /// brought there: a number that isn't finite, or a zoom of 0 or less. Every place that writes
+    /// a view camera uses this, so the camera a session shows is the one a saved project reopens
+    /// with.
+    pub fn limited(self) -> Option<ViewCam> {
+        let numbers = [self.eye, self.poi, self.down];
+        if !numbers.iter().flatten().chain([&self.zoom]).all(|x| x.is_finite()) || self.zoom <= 0.0 {
+            return None;
+        }
+        let coord = |v: [f64; 3], max: f64| v.map(|x| x.clamp(-max, max));
+        // `v` shortened, in its own direction, until no component is past `max`
+        let shorten = |v: [f64; 3], max: f64| {
+            let big = v.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+            if big > max { v.map(|x| x * (max / big)) } else { v }
+        };
+        let (mut eye, mut poi) = (self.eye, self.poi);
+        if eye.iter().chain(&poi).any(|x| x.abs() > MAX_VIEW_COORD) {
+            // Half the offset: the difference of two huge numbers need not be finite.
+            let [ex, ey, ez] = eye;
+            let [px, py, pz] = poi;
+            let off = shorten([ex / 2.0 - px / 2.0, ey / 2.0 - py / 2.0, ez / 2.0 - pz / 2.0], MAX_VIEW_COORD / 4.0);
+            poi = coord(poi, MAX_VIEW_COORD / 2.0);
+            let [px, py, pz] = poi;
+            let [ox, oy, oz] = off;
+            eye = coord([px + 2.0 * ox, py + 2.0 * oy, pz + 2.0 * oz], MAX_VIEW_COORD);
+        }
+        let down = coord(shorten(self.down, MAX_VIEW_COORD), MAX_VIEW_COORD);
+        let zoom = self.zoom.min(if self.ortho { MAX_ORTHO_SCALE } else { MAX_VIEW_CAM });
+        Some(ViewCam { eye, poi, down, zoom, ortho: self.ortho })
     }
 }
 
@@ -561,14 +614,43 @@ pub struct Views3D {
     /// ([`Views3D::DEFAULT_PANES`]). The active position shows `current` instead.
     #[serde(default)]
     pub panes: Vec<View3D>,
+    /// Camera layers picked by name in a 3D View menu, by layout position: a position whose view
+    /// is Active Camera looks through its camera layer instead of the comp's topmost active
+    /// camera. Positions not present use the active camera.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cameras: BTreeMap<usize, LayerId>,
     /// The layout position `current` belongs to (states saved without it: [`Views3D::HOME`]).
     #[serde(default = "Views3D::home")]
     pub active: u8,
 }
 
+/// One row of a 3D View menu: a view, and for the rows of the comp's camera layers that layer
+/// (with its name).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewChoice {
+    pub view: View3D,
+    pub camera: Option<(LayerId, String)>,
+}
+
+/// The rows of a 3D View menu for `comp`: Active Camera, then every camera layer of the comp by
+/// name (top of the stack first), then the other views. The order is this app's choice.
+pub fn view_choices(comp: &Comp) -> Vec<ViewChoice> {
+    let mut rows = vec![ViewChoice { view: View3D::ActiveCamera, camera: None }];
+    rows.extend(comp.layers.iter().filter(|l| l.is_camera()).map(|l| ViewChoice { view: View3D::ActiveCamera, camera: Some((l.id, l.name.clone())) }));
+    rows.extend(View3D::ALL.into_iter().filter(|v| *v != View3D::ActiveCamera).map(|view| ViewChoice { view, camera: None }));
+    rows
+}
+
 impl Default for Views3D {
     fn default() -> Self {
-        Views3D { current: View3D::default(), last: View3D::default(), cams: BTreeMap::new(), panes: Vec::new(), active: Self::home() }
+        Views3D {
+            current: View3D::default(),
+            last: View3D::default(),
+            cams: BTreeMap::new(),
+            panes: Vec::new(),
+            active: Self::home(),
+            cameras: BTreeMap::new(),
+        }
     }
 }
 
@@ -639,6 +721,46 @@ impl Views3D {
     }
     pub fn cam(&self, v: View3D, w: f64, h: f64) -> ViewCam {
         self.cams.get(&v).copied().unwrap_or_else(|| default_view_cam(v, w, h))
+    }
+    /// Pick the camera layer position `pos` looks through in its Active Camera view (`None` = the
+    /// comp's active camera).
+    pub fn pick_camera(&mut self, pos: usize, camera: Option<LayerId>) {
+        match camera {
+            Some(id) => self.cameras.insert(pos, id),
+            None => self.cameras.remove(&pos),
+        };
+    }
+    /// The camera layer position `pos` looks through while its view is Active Camera: the one
+    /// picked by name when it is still a camera layer of `comp`, else the comp's active camera at
+    /// `t`. `None` in the other views, and in a comp without a camera layer.
+    pub fn through_camera<'a>(&self, comp: &'a Comp, t: Tick, pos: usize) -> Option<&'a Layer> {
+        if self.view_at(pos) != View3D::ActiveCamera {
+            return None;
+        }
+        self.picked_camera(comp, pos).or_else(|| comp.active_camera(t))
+    }
+    /// The camera layer picked by name for `pos`, if it is still a camera layer of `comp`.
+    pub fn picked_camera<'a>(&self, comp: &'a Comp, pos: usize) -> Option<&'a Layer> {
+        self.cameras.get(&pos).and_then(|id| comp.layer(*id)).filter(|l| l.is_camera())
+    }
+    /// Whether `choice` is the view position `pos` shows now.
+    pub fn is_chosen(&self, comp: &Comp, pos: usize, choice: &ViewChoice) -> bool {
+        if self.view_at(pos) != choice.view {
+            return false;
+        }
+        let picked = self.picked_camera(comp, pos).map(|l| l.id);
+        choice.view != View3D::ActiveCamera || picked == choice.camera.as_ref().map(|(id, _)| *id)
+    }
+    /// The name of the camera layer position `pos` looks through when it was picked by name.
+    pub fn picked_camera_name<'a>(&self, comp: &'a Comp, pos: usize) -> Option<&'a str> {
+        if self.view_at(pos) != View3D::ActiveCamera {
+            return None;
+        }
+        self.picked_camera(comp, pos).map(|l| l.name.as_str())
+    }
+    /// The name of position `pos`'s view: the picked camera layer's name, else the view's English name.
+    pub fn pane_label(&self, comp: &Comp, pos: usize) -> String {
+        self.picked_camera_name(comp, pos).unwrap_or_else(|| self.view_at(pos).label()).to_string()
     }
     /// Camera override for rendering: None for the active camera view.
     pub fn override_camera(&self, w: f64, h: f64) -> Option<CameraState> {

@@ -452,3 +452,284 @@ fn pointer_reentering_over_another_title_switches_menus() {
     assert!(shown(&h, "Keyboard Shortcuts"), "coming back over Edit opened it");
     assert!(!shown(&h, "Open Project"), "and closed File");
 }
+
+/// The left edge of the label `text` painted inside `row`, from every text shape in `shape`.
+fn label_edges(shape: &egui::Shape, text: &str, row: Rect, out: &mut Vec<f32>) {
+    match shape {
+        egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| label_edges(s, text, row, out)),
+        egui::Shape::Text(t) if t.galley.text().trim() == text => {
+            let painted = t.galley.rect.translate(t.pos.to_vec2());
+            if row.expand(1.).contains_rect(painted) {
+                out.push(painted.min.x);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The open menu's row `text` and where it paints its label: the row is found by its accessible name (the bar's rows
+/// name their check column, and a submenu row its arrow), the label by its text inside the row.
+fn menu_row(h: &Harness<'_, EffectcraftApp>, text: &str) -> (Rect, f32) {
+    menu_row_where(h, text, |_| true)
+}
+
+/// [`menu_row`] among the rows whose bounds `keep` takes: a label other panels show too (Edit ▸ Label's "None", the
+/// timeline's parent pickers) is found in its own menu.
+fn menu_row_where(h: &Harness<'_, EffectcraftApp>, text: &str, keep: impl Fn(Rect) -> bool) -> (Rect, f32) {
+    let name = |l: &str| l.replace(['\u{2714}', '\u{23f5}'], "").trim().to_owned();
+    let mut found = Vec::new();
+    for node in h.query_all_by(|n| n.label().is_some_and(|l| name(&l) == text)).filter(|n| keep(n.rect())) {
+        let mut edges = Vec::new();
+        for s in &h.output().shapes {
+            label_edges(&s.shape, text, node.rect(), &mut edges);
+        }
+        found.extend(edges.into_iter().map(|x| (node.rect(), x)));
+    }
+    assert_eq!(found.len(), 1, "one painted label {text:?} in its menu row: {found:?}");
+    found[0]
+}
+
+fn label_x(h: &Harness<'_, EffectcraftApp>, text: &str) -> f32 {
+    menu_row(h, text).1
+}
+
+/// The left edge of the swatch the open menu paints in its row `row` (a 12 pt square).
+fn swatch_x(h: &Harness<'_, EffectcraftApp>, row: Rect) -> f32 {
+    fn squares(shape: &egui::Shape, row: Rect, out: &mut Vec<f32>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| squares(s, row, out)),
+            egui::Shape::Rect(r) if (8.0..=14.0).contains(&r.rect.width()) && (r.rect.width() - r.rect.height()).abs() < 1.0 && row.contains_rect(r.rect) => {
+                out.push(r.rect.min.x)
+            }
+            _ => {}
+        }
+    }
+    let mut xs = Vec::new();
+    for s in &h.output().shapes {
+        squares(&s.shape, row, &mut xs);
+    }
+    xs.into_iter().reduce(f32::min).unwrap_or_else(|| panic!("no swatch in the row {row:?}"))
+}
+
+/// Every row of a menu-bar menu starts its label in the one check column the egui bar gave every row
+/// (`menus::bar::gutter`): command rows and toggle rows, checked or not (Craft rows), at the submenu rows' (egui
+/// rows'). The command rows had lost the column (12 pt to the left) and the checked rows had a mark slot of their own
+/// (8 pt to the right).
+#[test]
+fn menu_bar_rows_start_their_labels_in_one_column() {
+    let mut h = harness();
+    h.state_mut().ui.viewer.rulers = true;
+    h.state_mut().ui.viewer.grid = false;
+    let view = rect(&h, "menu.View");
+    click_at(&mut h, view.center());
+    let (bounds, submenu) = menu_row(&h, "Resolution");
+    for row in ["New Viewer", "Show Rulers", "Show Grid"] {
+        let (rect, x) = menu_row(&h, row);
+        assert!((x - submenu).abs() < 0.5, "View: {row} starts at {x}, the submenu rows at {submenu}");
+        // The row is shown from further left, but it is the menu's row, as the submenu rows are: hit test, accessible node.
+        assert_eq!(rect.x_range(), bounds.x_range(), "View: {row}'s bounds, the submenu row's");
+    }
+    // The rect egui keeps for the focused row, which automation's `keyboardFocus` and focus scrolling read, is the
+    // menu's row as well.
+    key(&mut h, Key::ArrowDown);
+    assert!(focused(&h).starts_with("New Viewer"), "Down focused the first row: {:?}", focused(&h));
+    let id = h.ctx.memory(|m| m.focused()).expect("a focused row");
+    let kept = h.ctx.read_response(id).expect("the focused row is registered").rect;
+    assert_eq!(kept.x_range(), bounds.x_range(), "View: the focused New Viewer row is kept at {kept:?}, the menu's row is {bounds:?}");
+    key(&mut h, Key::Escape);
+    let edit = rect(&h, "menu.Edit");
+    click_at(&mut h, edit.center());
+    let submenu = label_x(&h, "History");
+    assert!((label_x(&h, "Label") - submenu).abs() < 0.5, "Edit's submenu rows share one column");
+    let command = label_x(&h, "Keyboard Shortcuts");
+    assert!((command - submenu).abs() < 0.5, "Edit: Keyboard Shortcuts starts at {command}, the submenu rows at {submenu}");
+    // Edit ▸ Label keeps the column too: its command rows start their labels in it, and its swatch rows their swatches,
+    // as the egui rows put the 14 pt column before the swatch's 12 pt atom; a swatch row's label follows that atom
+    // and egui's gap between atoms. The swatch rows had no column (12 pt to the left), and the command rows followed them.
+    let (history, _) = menu_row(&h, "History");
+    let column = submenu - history.min.x;
+    let (label, _) = menu_row(&h, "Label");
+    move_to(&mut h, label.center());
+    h.run_steps(5);
+    let (plain_row, plain) = menu_row(&h, "Select Label Group");
+    assert!((plain - plain_row.min.x - column).abs() < 0.5, "Edit ▸ Label: Select Label Group starts {} in, the column {column}", plain - plain_row.min.x);
+    let atom_gap = h.ctx.global_style().spacing.icon_spacing;
+    let (colors, _) = menu_row(&h, "Edit Label Colors...");
+    for row in ["None", "Red", "Brown", "Dark Green"] {
+        // "None" is also the text of the timeline's parent pickers: the row is looked up between this menu's first and
+        // last rows.
+        let (bounds, text) = menu_row_where(&h, row, |r| r.min.y >= plain_row.max.y && r.max.y <= colors.min.y);
+        assert_eq!(bounds.x_range(), plain_row.x_range(), "Edit ▸ Label: {row}'s bounds, the command row's");
+        // The swatch is painted 11 pt wide, centred in the 12 pt atom.
+        let swatch = swatch_x(&h, bounds) - bounds.min.x;
+        assert!((swatch - column).abs() <= 1.0, "Edit ▸ Label: {row}'s swatch starts {swatch} in, the column {column}");
+        let label = text - bounds.min.x;
+        assert!((label - (column + 12.0 + atom_gap)).abs() < 1.0, "Edit ▸ Label: {row}'s label starts {label} in, {} after the column", label - column);
+    }
+}
+
+/// A swatch row of Edit ▸ Label is the menu's row from edge to edge, as the egui row was: a click at its left end, in
+/// the check column before the swatch, labels the layer, and the pointer there gives the row the hover fill.
+#[test]
+fn a_label_swatch_row_runs_from_its_left_edge() {
+    use effectcraft_engine::color::Label;
+    let mut h = harness();
+    let widgets = h.ctx.global_style().visuals.widgets.clone();
+    // A new solid, selected: Edit ▸ Label labels the selected layers.
+    let solid = h.state_mut().session.execute("layer.newSolid", json!({"name": "Plate", "color": "#406080"})).unwrap()["layer"].as_u64().unwrap();
+    h.state_mut().session.execute("layer.select", json!({"layers": [solid]})).unwrap();
+    h.run_steps(2);
+    let label_of = |h: &Harness<'_, EffectcraftApp>| {
+        let comp = h.state().session.active_comp().expect("the demo's comp");
+        comp.layers.iter().find(|l| l.id.0 == solid).expect("the new solid").label
+    };
+    assert_ne!(label_of(&h), Label::Brown, "a new solid starts with another label");
+    let edit = rect(&h, "menu.Edit");
+    click_at(&mut h, edit.center());
+    let (label, _) = menu_row(&h, "Label");
+    move_to(&mut h, label.center());
+    h.run_steps(5);
+    let (brown, _) = menu_row(&h, "Brown");
+    let left = pos2(brown.min.x + 3.0, brown.center().y);
+    // Into the submenu level with the Label row, then down its left edge to Brown.
+    move_to(&mut h, pos2(left.x, label.center().y));
+    for k in 1..=10 {
+        move_to(&mut h, pos2(left.x, label.center().y + (left.y - label.center().y) * k as f32 / 10.0));
+    }
+    let (still, _) = menu_row(&h, "Brown");
+    assert_eq!(still, brown, "the Label submenu stayed open where it was");
+    let fills = row_fills(&h, brown);
+    assert!(fills.contains(&widgets.hovered.bg_fill), "the pointer at the row's left end: {fills:?}");
+    click_at(&mut h, left);
+    assert_eq!(label_of(&h), Label::Brown, "a click at {left:?}, the left end of the row {brown:?}, labelled the layer");
+}
+
+/// The rect egui keeps for the keyboard's swatch row in Edit ▸ Label (what automation's `keyboardFocus` and focus
+/// scrolling read) is the menu's row, not the rect the Craft row is shown at, which starts after the check column.
+#[test]
+fn the_keyboard_row_of_edit_label_is_kept_at_its_row() {
+    let mut h = harness();
+    let edit = rect(&h, "menu.Edit");
+    click_at(&mut h, edit.center());
+    let (label, _) = menu_row(&h, "Label");
+    move_to(&mut h, label.center());
+    h.run_steps(5);
+    let (red, _) = menu_row(&h, "Red");
+    // Into the submenu at Red's right end, then Down until the keyboard is on Red.
+    move_to(&mut h, pos2(red.max.x - 4.0, label.center().y));
+    move_to(&mut h, pos2(red.max.x - 4.0, red.center().y));
+    let mut seen = Vec::new();
+    while focused(&h) != "Red" && seen.len() < 8 {
+        key(&mut h, Key::ArrowDown);
+        seen.push(focused(&h));
+    }
+    assert_eq!(focused(&h), "Red", "Down reached Red: {seen:?}");
+    // The menu's row: where the row paints the keyboard's fill (`Action::menu_row`, the allocated rect).
+    fn fills(shape: &egui::Shape, band: Rect, fill: egui::Color32, out: &mut Vec<Rect>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| fills(s, band, fill, out)),
+            egui::Shape::Rect(r) if r.fill == fill && band.contains(r.rect.center()) => out.push(r.rect),
+            _ => {}
+        }
+    }
+    let mut row = Vec::new();
+    let active = h.ctx.global_style().visuals.widgets.active.bg_fill;
+    for s in &h.output().shapes {
+        fills(&s.shape, red, active, &mut row);
+    }
+    let row = row.first().copied().expect("the keyboard's row is filled");
+    let id = h.ctx.memory(|m| m.focused()).expect("a focused row");
+    let kept = h.ctx.read_response(id).expect("the focused row is registered").rect;
+    assert_eq!(kept.x_range(), row.x_range(), "Edit ▸ Label: the focused Red row is kept at {kept:?}, the menu's row is {row:?}");
+    assert_eq!(red.x_range(), row.x_range(), "Edit ▸ Label: Red's accessible bounds {red:?}, the menu's row {row:?}");
+}
+
+/// The fills painted behind the band `row` (rects at least half as wide as the row whose centre is in it).
+fn row_fills(h: &Harness<'_, EffectcraftApp>, row: Rect) -> Vec<egui::Color32> {
+    fn walk(shape: &egui::Shape, row: Rect, out: &mut Vec<egui::Color32>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, row, out)),
+            egui::Shape::Rect(r) if r.rect.width() > row.width() / 2.0 && row.contains(r.rect.center()) => out.push(r.fill),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for s in &h.output().shapes {
+        walk(&s.shape, row, &mut out);
+    }
+    out
+}
+
+/// The keyboard's row in a menu-bar menu takes egui's focused fill (`widgets.active`), as the bar's focused egui button
+/// did; a row only the pointer is on takes the hover fill. While the keyboard browses, the pointer moving onto a row
+/// takes the focus there (`menu_keys::Nav::entry`), so that row takes the focused fill and the one it left none; the
+/// next key moves the focus on, and the pointer's row goes back to the hover fill.
+#[test]
+fn the_keyboard_row_of_a_bar_menu_takes_the_focused_fill() {
+    let mut h = harness();
+    let widgets = h.ctx.global_style().visuals.widgets.clone();
+    let (active, hovered) = (widgets.active.bg_fill, widgets.hovered.bg_fill);
+    let view = rect(&h, "menu.View");
+    click_at(&mut h, view.center());
+    move_to(&mut h, pos2(1390.0, 880.0));
+    key(&mut h, Key::ArrowDown);
+    key(&mut h, Key::ArrowDown);
+    assert!(focused(&h).contains("Split with New Locked Viewer"), "Down twice reached the second row: {:?}", focused(&h));
+    let (split, _) = menu_row(&h, "Split with New Locked Viewer");
+    let (first, _) = menu_row(&h, "New Viewer");
+    let fills = row_fills(&h, split);
+    assert!(fills.contains(&active), "the keyboard's row is filled {fills:?}, egui's focused fill is {active:?}");
+    assert!(!fills.contains(&hovered), "and not in the hover fill: {fills:?}");
+    move_to(&mut h, first.center());
+    move_to(&mut h, first.center() + vec2(2.0, 1.0));
+    assert!(focused(&h).contains("New Viewer") && !focused(&h).contains("Split"), "the pointer took the focus: {:?}", focused(&h));
+    assert!(row_fills(&h, first).contains(&active), "the pointer's row took the focused fill: {:?}", row_fills(&h, first));
+    assert!(!row_fills(&h, split).iter().any(|c| [active, hovered].contains(c)), "the row it left has none: {:?}", row_fills(&h, split));
+    key(&mut h, Key::ArrowDown);
+    assert!(focused(&h).contains("Split with New Locked Viewer"), "Down moved the focus on: {:?}", focused(&h));
+    assert!(row_fills(&h, split).contains(&active), "the keyboard's row: {:?}", row_fills(&h, split));
+    let fills = row_fills(&h, first);
+    assert!(fills.contains(&hovered) && !fills.contains(&active), "the pointer's row is back to the hover fill: {fills:?}");
+}
+
+/// A row only the pointer is on, in a menu the keyboard has not browsed, takes the hover fill.
+#[test]
+fn the_pointer_row_of_a_bar_menu_takes_the_hover_fill() {
+    let mut h = harness();
+    let widgets = h.ctx.global_style().visuals.widgets.clone();
+    let view = rect(&h, "menu.View");
+    click_at(&mut h, view.center());
+    let (first, _) = menu_row(&h, "New Viewer");
+    move_to(&mut h, first.center());
+    let fills = row_fills(&h, first);
+    assert!(fills.contains(&widgets.hovered.bg_fill) && !fills.contains(&widgets.active.bg_fill), "the pointer's row: {fills:?}");
+}
+
+pub(crate) fn painted(shape: &egui::Shape, title: &str, target: Rect) -> bool {
+    match shape {
+        egui::Shape::Vec(shapes) => shapes.iter().any(|s| painted(s, title, target)),
+        egui::Shape::Text(t) if t.galley.text().trim().starts_with(title) && !t.galley.elided => {
+            target.expand(1.).contains_rect(Rect::from_min_size(t.pos, t.galley.size()))
+        }
+        _ => false,
+    }
+}
+
+/// A menu title must paint its full name inside the rectangle that opens it.
+/// AccessKit alone can report a complete name while the screen shows an ellipsis.
+#[test]
+fn menu_titles_fit_their_click_targets_and_open_by_pointer() {
+    let mut h = harness();
+    let mut right = 0.0;
+    for title in ["File", "Edit", "Composition", "Layer", "Effect", "Animation", "View", "Window", "Help"] {
+        let target = rect(&h, &format!("menu.{title}"));
+        assert!(target.min.x >= right, "{title} overlaps the previous menu");
+        right = target.max.x;
+        assert!(h.output().shapes.iter().any(|s| painted(&s.shape, title, s.clip_rect.intersect(target))), "{title} must fit in {target:?}");
+        click_at(&mut h, target.center());
+        assert!(egui::Popup::is_any_open(&h.ctx), "{title} opens at the painted position");
+        h.key_press(Key::Escape);
+        h.run_steps(2);
+        assert!(!egui::Popup::is_any_open(&h.ctx), "Escape closes {title}");
+    }
+}

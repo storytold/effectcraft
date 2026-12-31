@@ -10,6 +10,7 @@
 //! operation; the tests below hold it to them.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use effectcraft_engine::viewer::{Channel, DisplayPass, PassColor, PassConv, PassCurve};
 use eframe::egui_wgpu;
@@ -136,7 +137,14 @@ pub struct DisplayGpu {
     mip_layout: wgpu::BindGroupLayout,
     no_lut: wgpu::TextureView,
     max_side: u32,
+    /// Whether the device accepted the pipelines: `CHECKING` until the browser has said so
+    /// (its error scopes report asynchronously), then `ACCEPTED` or `REJECTED`.
+    checked: Arc<AtomicU8>,
 }
+
+const CHECKING: u8 = 0;
+const ACCEPTED: u8 = 1;
+const REJECTED: u8 = 2;
 
 impl DisplayGpu {
     /// The pipelines, or why the device would not make them (a shader a backend rejects): the
@@ -154,9 +162,32 @@ impl DisplayGpu {
             }
             made.map_err(|_| "the display pass's pipelines: the backend panicked".to_string())
         }
+        // The browser's error scopes answer later: the pipelines are not used until they have
+        // (`DisplayGpu::accepted`), so a rejected pipeline never reaches a render pass, whose
+        // error would retire the whole GPU preview.
         #[cfg(target_arch = "wasm32")]
         {
-            Ok(DisplayGpu::new(device))
+            let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+            let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let mut g = DisplayGpu::new(device);
+            g.checked = Arc::new(AtomicU8::new(CHECKING));
+            let (validation, internal, checked) = (validation.pop(), internal.pop(), g.checked.clone());
+            wasm_bindgen_futures::spawn_local(async move {
+                let error = validation.await.or(internal.await);
+                if let Some(e) = &error {
+                    log::warn!("the viewer's display pass runs on the CPU: the display pass's pipelines: {e}");
+                }
+                checked.store(if error.is_some() { REJECTED } else { ACCEPTED }, Ordering::Release);
+            });
+            Ok(g)
+        }
+    }
+
+    /// Whether the device accepted the pipelines: `None` while the browser has not said yet.
+    pub fn accepted(&self) -> Option<bool> {
+        match self.checked.load(Ordering::Acquire) {
+            CHECKING => None,
+            c => Some(c != REJECTED),
         }
     }
 
@@ -222,6 +253,7 @@ impl DisplayGpu {
             mip_layout,
             no_lut: no_lut.create_view(&Default::default()),
             max_side: device.limits().max_texture_dimension_2d,
+            checked: Arc::new(AtomicU8::new(ACCEPTED)),
         }
     }
 

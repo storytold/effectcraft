@@ -2,6 +2,7 @@ use super::entries::{entry_checked, entry_enabled, entry_label, entry_shortcut, 
 use super::invoke::invoke;
 use super::shortcuts::shortcut_text;
 use super::{EffectcraftApp, MenuEntry, MenuNode, Value, json};
+use crate::controls::EditorUi as _;
 
 /// The id under which [`menu_bar`] remembers which of its menus was open at the end of the last
 /// frame (its title's open look, and the hover that switches between the titles).
@@ -57,7 +58,7 @@ pub fn menu_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui) {
                 if open_prev == Some(drawn) {
                     ui.style_mut().visuals.widgets.inactive = ui.style().visuals.widgets.open;
                 }
-                let mut response = ui.add(egui::Button::new(crate::i18n::label(app, "", label)));
+                let mut response = ui.add(crate::controls::Action::new(crate::i18n::label(app, "", label)).frame(false));
                 ui.style_mut().visuals.widgets.inactive = inactive;
                 // A press on a title opens its menu at once (a second press on the open one closes
                 // it), and while it is held the menus below are browsable. The keyboard and the
@@ -154,7 +155,7 @@ fn menu_nodes(
     for n in nodes {
         match n {
             MenuNode::Separator => {
-                ui.separator();
+                ui.rule();
             }
             MenuNode::Dynamic { name } => {
                 // Recent projects / footage / presets, undo history, shortcut slots, viewers,
@@ -165,7 +166,7 @@ fn menu_nodes(
                 if nodes.is_empty()
                     && let Some(e) = empty
                 {
-                    ui.add_enabled(false, egui::Button::new((gutter(false), e)));
+                    ui.add_enabled_control(false, crate::controls::Action::menu(e, None));
                 }
                 for (i, n) in nodes.iter().enumerate() {
                     // A folder of scripts or panels: a submenu.
@@ -180,12 +181,12 @@ fn menu_nodes(
                         "recentScripts" => app.session.prefs.recent_scripts.get(i).map(|r| r.text().to_string()),
                         _ => None,
                     };
-                    let mut b = egui::Button::new((gutter(entry_checked(app, e) == Some(true)), e.label.as_str()));
+                    let mut b = crate::controls::Action::menu(e.label.as_str(), entry_checked(app, e));
                     // File ▸ Scripts entries show the key a script was given.
                     if let Some(s) = entry_shortcut(app, e) {
                         b = b.shortcut_text(shortcut_text(&s));
                     }
-                    let r = ui.add_enabled(entry_enabled(app, e), b);
+                    let r = ui.add_enabled_control(entry_enabled(app, e), b);
                     let r = match &tip {
                         Some(t) => r.on_hover_text(t),
                         None => r,
@@ -289,6 +290,27 @@ pub(crate) fn entry_for(app: &EffectcraftApp, ui: &mut egui::Ui, command: &str, 
     }
 }
 
+/// [`entry_for`] as a Craft `MenuItem` row, for panel context menus built on Craft's
+/// `Menu::context`: the same label, check, shortcut text and enabled state as the menu bar.
+pub(crate) fn craft_entry_for(app: &EffectcraftApp, ui: &mut egui::Ui, command: &str, clicked: &mut Option<(String, Value)>) {
+    use craft_keymap::mnemonic::literal;
+    use craft_ui::contract::{Props as _, Show as _};
+    use craft_ui::menu::MenuItem;
+    let Some((_, e)) = effectcraft_engine::menus::entries().into_iter().find(|(_, e)| e.command == command) else {
+        return;
+    };
+    let mut row = MenuItem::new(literal(&entry_label(app, e))).enabled(entry_enabled(app, e));
+    if let Some(on) = entry_checked(app, e) {
+        row = row.check(on);
+    }
+    if let Some(s) = entry_shortcut(app, e) {
+        row = row.shortcut(shortcut_text(&s));
+    }
+    if row.show(ui).ran {
+        *clicked = Some((e.command.clone(), e.params_or_empty()));
+    }
+}
+
 /// Frontend state for dynamic menus (the current workspace and the saved ones).
 pub(crate) fn dyn_ctx<'a>(workspace: &'a str, saved_workspaces: &'a [String]) -> effectcraft_engine::menus::DynCtx<'a> {
     effectcraft_engine::menus::DynCtx { workspace: Some(workspace), saved_workspaces }
@@ -300,17 +322,16 @@ fn gutter(checked: bool) -> egui::Atom<'static> {
     (if checked { "✔" } else { "" }).atom_size(egui::vec2(14.0, 14.0))
 }
 
+/// The bar's row for entry `e`.
 fn menu_entry(app: &EffectcraftApp, ui: &mut egui::Ui, e: &MenuEntry) -> egui::Response {
-    let (label, check, enabled) = (entry_label(app, e), gutter(entry_checked(app, e) == Some(true)), entry_enabled(app, e));
+    let (label, enabled) = (entry_label(app, e), entry_enabled(app, e));
     // Edit ▸ Label's entries show the label's colour before its name.
     if e.command == "edit.label"
         && let Some(l) = e.params.get("label").and_then(Value::as_str).and_then(effectcraft_engine::color::Label::from_name)
     {
-        let out = ui.add_enabled_ui(enabled, |ui| egui::Button::new((check, crate::widgets::label_swatch(), label)).atom_ui(ui)).inner;
-        crate::widgets::paint_label_swatch(ui, &out, l, &app.tokens);
-        return out.response;
+        return ui.add_enabled_control(enabled, crate::controls::Action::menu(label, entry_checked(app, e)).label_color(l, &app.tokens));
     }
-    let mut b = egui::Button::new((check, label));
+    let mut b = crate::controls::Action::menu(label, entry_checked(app, e));
     let shortcut = entry_shortcut(app, e).or_else(|| {
         // Display the context-sensitive marker key without registering a second native accelerator.
         (e.command == "layer.addMarker").then(|| app.session.shortcuts().shortcut_of("comp.addMarker", &Value::Null).map(str::to_owned)).flatten()
@@ -318,5 +339,5 @@ fn menu_entry(app: &EffectcraftApp, ui: &mut egui::Ui, e: &MenuEntry) -> egui::R
     if let Some(s) = shortcut {
         b = b.shortcut_text(shortcut_text(&s));
     }
-    ui.add_enabled(enabled, b)
+    ui.add_enabled_control(enabled, b)
 }

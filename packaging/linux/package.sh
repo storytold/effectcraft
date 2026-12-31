@@ -209,6 +209,19 @@ CLI_WRAPPER
   [[ -d "$NFPM_STAGE/usr/lib" ]] || DROP_LIB_TREE='\|^  - src: \${STAGE}/usr/lib/|,+2d;'
   # shellcheck disable=SC2016
   sed "${DROP_LIB_TREE}s|\${STAGE}|$NFPM_STAGE|g;s|\${NFPM_BIN}|$NFPM_BIN|g;s|\${NFPM_CLI}|$NFPM_CLI|g" "$HERE/nfpm.yaml" >"$WORK/nfpm.yaml"
+  # RPM gives a scriptlet a count, not a package name. Stamp only the staged install
+  # hook. The removal hook and direct, unstamped RPM builds refresh desktop caches only.
+  if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$VERSION" =~ (^|\.)0[0-9] ]]; then
+    echo "error: stable package version components must not have leading zeros: $VERSION" >&2
+    exit 2
+  fi
+  package_id=skip
+  if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$NFPM_NAME" != *-nightly ]]; then
+    package_id="${NFPM_NAME}-$VERSION-1.$ARCH"
+    [[ "$package_id" =~ ^[a-zA-Z0-9._-]+$ ]] || exit 1
+  fi
+  sed "s|@ARTCRAFT_PACKAGE@|$package_id|" "$HERE/postinst.sh" >"$WORK/postinstall.sh"
+  sed -i "s|^  postinstall: packaging/linux/postinst.sh$|  postinstall: $WORK/postinstall.sh|" "$WORK/nfpm.yaml"
   for fmt in deb rpm; do
     if has "$fmt"; then (cd "$ROOT" && nfpm package -f "$WORK/nfpm.yaml" -p "$fmt" -t "$DIST/$BASENAME.$fmt"); fi
   done
@@ -293,7 +306,8 @@ APPRUN_CLI
     TOOL="$CARGO_TARGET_DIR/appimagetool-$APPIMAGETOOL_VERSION-$ARCH.AppImage"
     if [[ ! -x "$TOOL" ]]; then
       download="$TOOL.download"
-      curl --proto '=https' -fsSL -o "$download" \
+      # Retry transient TLS/connection timeouts (aarch64 nightly package hit one, #5164).
+      curl --proto '=https' -fsSL --retry 5 --retry-all-errors --connect-timeout 30 -o "$download" \
         "https://github.com/AppImage/appimagetool/releases/download/$APPIMAGETOOL_VERSION/appimagetool-$ARCH.AppImage"
       verify_sha256 "$APPIMAGETOOL_SHA256" "$download"
       chmod 755 "$download"
@@ -304,7 +318,7 @@ APPRUN_CLI
   RUNTIME="$CARGO_TARGET_DIR/appimage-runtime-$APPIMAGE_RUNTIME_VERSION-$ARCH"
   if [[ ! -f "$RUNTIME" ]]; then
     download="$RUNTIME.download"
-    curl --proto '=https' -fsSL -o "$download" \
+    curl --proto '=https' -fsSL --retry 5 --retry-all-errors --connect-timeout 30 -o "$download" \
       "https://github.com/AppImage/type2-runtime/releases/download/$APPIMAGE_RUNTIME_VERSION/runtime-$ARCH"
     verify_sha256 "$APPIMAGE_RUNTIME_SHA256" "$download"
     mv "$download" "$RUNTIME"

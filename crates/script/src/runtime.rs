@@ -69,9 +69,9 @@ impl Outcome {
 pub(crate) struct Active {
     pub(crate) session: crate::ui::SessionParcel,
     pub(crate) output: Vec<String>,
-    /// Open groups: name, project snapshot, original bounded history and saved-project
-    /// identity. The history snapshot preserves earlier steps if long groups hit the limit.
-    pub(crate) groups: Vec<(String, Arc<Project>, History, Arc<Project>)>,
+    /// Open groups: name, project snapshot, original bounded history and save generation.
+    /// The history snapshot preserves earlier steps if long groups hit the limit.
+    pub(crate) groups: Vec<(String, Arc<Project>, History, u64)>,
     pub(crate) name: String,
     /// The script context running (its `app.scheduleTask` tasks are kept under this id, see
     /// [`crate::tasks`]).
@@ -100,7 +100,7 @@ impl Drop for Active {
         if self.session.recoverable()
             && let Some((name, snap, prior, saved)) = self.groups.first()
         {
-            collapse(&mut self.session, name, snap, prior, saved);
+            collapse(&mut self.session, name, snap, prior, *saved);
         }
     }
 }
@@ -212,9 +212,10 @@ fn leave_comp(s: &mut Session, id: &str, c: effectcraft_engine::project::ItemId,
 /// Run a keyframe command that acts on the selected keys (`keys.velocity`, `keys.interpolation`,
 /// `keys.delete`) on the keys `targets` names instead (`[{layer, prop, index}]`, 0-based, in the
 /// command's comp): After Effects' per-key methods (`setTemporalEaseAtKey`, `removeKey`…) leave
-/// the user's key selection as it was. Selected keys that no longer exist drop out of it.
-fn exec_on_keys(s: &mut Session, id: &str, params: J, targets: &J) -> Result<J, String> {
-    use effectcraft_engine::KeyRef;
+/// the user's key selection as it was. The commands take the keys as their own `keys` and `comp`,
+/// so neither the active comp nor any selection is touched on the way. Each key goes by its stored
+/// place (`index`), not by a time, so a key on a retimed layer needs no time conversion to be found.
+fn exec_on_keys(s: &mut Session, id: &str, mut params: J, targets: &J) -> Result<J, String> {
     use effectcraft_engine::project::{ItemId, LayerId};
     let cid = params.get("comp").and_then(J::as_u64).map(ItemId).or(s.state.active_comp).ok_or("no composition is open")?;
     let comp = s.project.comp(cid).ok_or("the composition no longer exists")?;
@@ -227,21 +228,11 @@ fn exec_on_keys(s: &mut Session, id: &str, params: J, targets: &J) -> Result<J, 
         if l.switches.locked {
             return Err(format!("Can not change keyframes of \"{}\": the layer is locked", l.name));
         }
-        let key = l.props.find(prop).and_then(|pr| pr.keys.get(usize::try_from(index).ok()?)).ok_or("the keyframe no longer exists")?;
-        keys.push(KeyRef { layer: LayerId(layer), prop, time: key.time });
+        l.props.find(prop).and_then(|pr| pr.keys.get(usize::try_from(index).ok()?)).ok_or("the keyframe no longer exists")?;
+        keys.push(json!({"layer": layer, "prop": prop, "index": index}));
     }
-    // Make the keys' comp active before selecting them: activating a comp brings back the key
-    // selection it had, which would replace these keys and leave the command nothing to act on
-    // when the comp isn't the active one (#1531).
-    let prev = s.state.active_comp;
-    s.activate_comp(cid);
-    let saved = std::mem::replace(&mut s.state.selected_keys, keys);
-    let r = exec(s, id, params);
-    let comp = s.active_comp();
-    let exists = |k: &KeyRef| comp.and_then(|c| c.layer(k.layer)).and_then(|l| l.props.find(k.prop)).is_some_and(|pr| pr.keys.iter().any(|x| x.time == k.time));
-    s.state.selected_keys = saved.into_iter().filter(exists).collect();
-    leave_comp(s, id, cid, prev);
-    r
+    params.as_object_mut().ok_or("the command's parameters must be an object")?.insert("keys".into(), J::Array(keys));
+    s.execute_for_script(id, params).map_err(|e| e.to_string())
 }
 
 /// `__query(kind, json)` → JSON.
@@ -287,13 +278,13 @@ fn native_undo(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
                     if name.is_empty() || name == "undefined" { "Script".into() } else { name },
                     snap,
                     a.session.history.clone(),
-                    a.session.saved_project.clone(),
+                    a.session.saved_baseline_generation,
                 ));
             }
             _ => {
                 if a.groups.len() == 1 {
                     if let Some((name, snap, prior, saved)) = a.groups.pop() {
-                        collapse(&mut a.session, &name, &snap, &prior, &saved);
+                        collapse(&mut a.session, &name, &snap, &prior, saved);
                     }
                 } else {
                     a.groups.pop();
@@ -308,19 +299,19 @@ fn native_undo(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
 
 /// Fold every command in a group into a single bounded-history entry, even if the
 /// oldest intermediate undo state was trimmed before the group ended.
-pub(crate) fn collapse(s: &mut Session, name: &str, snap: &Arc<Project>, prior: &History, saved: &Arc<Project>) {
+pub(crate) fn collapse(s: &mut Session, name: &str, snap: &Arc<Project>, prior: &History, saved_generation: u64) {
     let h = &mut s.history;
-    if let Some(start) = h.undo.iter().rposition(|(_, p)| Arc::ptr_eq(p, snap)) {
+    if let Some(start) = h.undo.iter().rposition(|(_, p)| h.same_state(p, snap)) {
         // The group is short enough that its opening snapshot is still in history.
         let first = h.undo[start].1.clone();
         h.undo.truncate(start);
         h.undo.push((name.to_string(), first));
         h.merge_key = None;
-    } else if !Arc::ptr_eq(&s.project, snap) && Arc::ptr_eq(&s.saved_project, saved) && !h.undo.is_empty() {
+    } else if !h.same_state(&s.project, snap) && s.saved_baseline_generation == saved_generation && !h.undo.is_empty() {
         // The group exceeded Levels of Undo. Restore the pre-group history (including
         // older steps and redo branches) and record one step for the *whole* group.
-        // A New / Open Project changes saved_project; never resurrect the old history.
-        *h = prior.clone();
+        // A New / Open Project changes the save generation; never resurrect the old history.
+        h.restore_before_group(prior);
         h.record(name, snap.clone(), s.prefs.general.undo_levels.max(1) as usize);
     }
 }
@@ -392,9 +383,17 @@ fn without_verbatim_prefix(p: std::path::PathBuf) -> std::path::PathBuf {
 
 pub(crate) const GATE: &str = "Preferences ▸ Scripting & Expressions ▸ Allow Scripts to Write Files and Access Network";
 
-/// The file-access gate: reads under the project's folder are always allowed; other reads, all
-/// writes and listing other folders need the Allow Scripts to Write Files preference.
-fn check_access(s: &Session, path: &str, write: bool) -> Result<std::path::PathBuf, String> {
+/// The file-access gate: reads under the project's folder, and of what the user picked in one of
+/// the script's file dialogs ([`ScriptUi::picked_paths`](effectcraft_engine::scriptui::ScriptUi)),
+/// are always allowed; other reads, all writes and listing other folders need the Allow Scripts
+/// to Write Files preference. `host` is the script context asking.
+fn check_access(s: &Session, host: u32, path: &str, write: bool) -> Result<std::path::PathBuf, String> {
+    check_access_for(s, host, path, write, false)
+}
+
+/// [`check_access`], for listing a folder when `listing` is set: a file picked in an open dialog
+/// grants reading that path, not listing what a folder at that path holds.
+fn check_access_for(s: &Session, host: u32, path: &str, write: bool, listing: bool) -> Result<std::path::PathBuf, String> {
     let p = normalize(path);
     if s.prefs.scripting.allow_scripts_write_files {
         return Ok(p);
@@ -408,7 +407,12 @@ fn check_access(s: &Session, path: &str, write: bool) -> Result<std::path::PathB
             return Ok(p);
         }
     }
-    Err(format!("Unable to access {path}: scripts can only read files in the project's folder unless {GATE} is on"))
+    // A picked file grants that path only (not what a folder put there later holds); a picked
+    // folder grants what is inside it.
+    if s.script_ui.picked_paths.iter().any(|(h, picked, folder)| *h == host && ((!listing && p == *picked) || (*folder && p.starts_with(picked)))) {
+        return Ok(p);
+    }
+    Err(format!("Unable to access {path}: scripts can only read files in the project's folder or ones picked in a file dialog unless {GATE} is on"))
 }
 
 /// Encode a binary script string as bytes, without silently corrupting code points outside
@@ -429,21 +433,21 @@ fn native_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
         if op == "execute" {
             return exec(&mut a.session, "file.executeFile", json!({"path": path})).map(|v| json!(v.get("opened").is_some()));
         }
-        let s = &a.session;
+        let (s, host) = (&a.session, a.host);
         match op.as_str() {
             // Through the session's services, like the reads: hosts without a file system (the
             // browser's file table) answer for their own files.
-            "access" => Ok(json!(s.services.exists(&check_access(s, &path, false)?.to_string_lossy()))),
+            "access" => Ok(json!(s.services.exists(&check_access(s, host, &path, false)?.to_string_lossy()))),
             "exists" | "isDir" => {
                 // Unreadable locations report "missing" instead of failing.
-                let Ok(p) = check_access(s, &path, false) else { return Ok(json!(false)) };
+                let Ok(p) = check_access(s, host, &path, false) else { return Ok(json!(false)) };
                 let p = p.to_string_lossy();
                 Ok(json!(if op == "exists" { s.services.exists(&p) } else { s.services.is_dir(&p) }))
             }
             // The write gate alone, with no side effect on the file (export wrappers).
-            "checkWrite" => check_access(s, &path, true).map(|_| json!(true)),
+            "checkWrite" => check_access(s, host, &path, true).map(|_| json!(true)),
             "read" | "readBinary" => {
-                let p = check_access(s, &path, false)?;
+                let p = check_access(s, host, &path, false)?;
                 let bytes = s.services.read_file(&p.to_string_lossy()).map_err(|e| format!("Unable to read {path}: {e}"))?;
                 if op == "readBinary" {
                     // Each byte becomes a single JS character (U+0000..U+00FF).
@@ -453,7 +457,7 @@ fn native_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
                 }
             }
             "write" | "writeBinary" | "append" => {
-                let p = check_access(s, &path, true)?;
+                let p = check_access(s, host, &path, true)?;
                 let ps = p.to_string_lossy().to_string();
                 let mut bytes = if op == "append" { s.services.read_file(&ps).unwrap_or_default() } else { vec![] };
                 if op == "writeBinary" {
@@ -465,15 +469,15 @@ fn native_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
                 Ok(json!(bytes.len()))
             }
             "copy" => {
-                let src = check_access(s, &path, false)?;
-                let dst = check_access(s, &data, true)?;
+                let src = check_access(s, host, &path, false)?;
+                let dst = check_access(s, host, &data, true)?;
                 // Copy the original bytes, not UTF-8-decoded script text.
                 let bytes = s.services.read_file(&src.to_string_lossy()).map_err(|e| format!("Unable to read {path}: {e}"))?;
                 s.services.write_file(&dst.to_string_lossy(), &bytes).map_err(|e| format!("Unable to write {data}: {e}"))?;
                 Ok(json!(true))
             }
             "list" => {
-                let p = check_access(s, &path, false)?;
+                let p = check_access_for(s, host, &path, false, true)?;
                 let mut names: Vec<String> = std::fs::read_dir(&p)
                     .map_err(|e| format!("Unable to list {path}: {e}"))?
                     .filter_map(|e| e.ok())
@@ -483,12 +487,12 @@ fn native_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
                 Ok(json!(names))
             }
             "mkdir" => {
-                let p = check_access(s, &path, true)?;
+                let p = check_access(s, host, &path, true)?;
                 std::fs::create_dir_all(&p).map_err(|e| format!("Unable to create {path}: {e}"))?;
                 Ok(json!(true))
             }
             "remove" => {
-                let p = check_access(s, &path, true)?;
+                let p = check_access(s, host, &path, true)?;
                 let r = if p.is_dir() { std::fs::remove_dir(&p) } else { std::fs::remove_file(&p) };
                 Ok(json!(r.is_ok()))
             }
@@ -508,7 +512,8 @@ fn native_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
 
 /// `__evalFile(path)`: ExtendScript's `$.evalFile`. Evaluates a script file in the global scope
 /// and returns its last value. Relative paths resolve against the folder of the file being
-/// evaluated (the running script's for the outermost call, else the project's); reads follow the
+/// evaluated (the running script's for the outermost call, else the project's), then the
+/// project's folder when the name is not there; reads follow the
 /// file gate `#include` uses ([`crate::scriptfile`]) and calls nest at most
 /// [`MAX_DEPTH`](crate::scriptfile::MAX_DEPTH) deep.
 fn native_eval_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -523,13 +528,10 @@ fn native_eval_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
         }
         let s = &a.session;
         let root = scriptfile::script_dir(s, &a.name);
-        let dir = a
-            .loading
-            .last()
-            .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
-            .or_else(|| root.clone())
-            .or_else(|| project_dir(s).map(|d| normalize(&d)));
-        let path = scriptfile::resolve(s, &name, dir.as_deref(), &[]).map_err(|e| format!("$.evalFile {e}"))?;
+        let project = project_dir(s).map(|d| normalize(&d));
+        let dir = a.loading.last().and_then(|p| p.parent().map(std::path::Path::to_path_buf)).or_else(|| root.clone()).or_else(|| project.clone());
+        let fallback: Vec<std::path::PathBuf> = project.into_iter().collect();
+        let path = scriptfile::resolve(s, &name, dir.as_deref(), &fallback).map_err(|e| format!("$.evalFile {e}"))?;
         scriptfile::check_read(s, &path, root.as_deref())?;
         let text = scriptfile::read(s, &path)?;
         check_nesting(&text)?;
@@ -727,7 +729,7 @@ impl Drop for Restore<'_> {
 pub(crate) fn settle() -> Vec<String> {
     with_active(|a| {
         if let Some((name, snap, prior, saved)) = a.groups.first().cloned() {
-            collapse(&mut a.session, &name, &snap, &prior, &saved);
+            collapse(&mut a.session, &name, &snap, &prior, saved);
             a.groups.clear();
         }
         a.session.sanitize_state();

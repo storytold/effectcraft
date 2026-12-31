@@ -136,17 +136,31 @@ pub(crate) fn decode(path: &str, bytes: &[u8], footage: &Footage, op: AlphaOp) -
 /// The largest side vector footage is drawn at, decoded or continuously rasterised.
 const MAX_VECTOR_SIDE: u32 = 16384;
 
+/// A failed continuous document parse still permits the renderer to try
+/// ordinary decoding. A drawing limit applies to the scale tried.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum VectorProblem {
+    #[error("{0}")]
+    Diagnostic(String),
+    #[error("{0}")]
+    Refusal(String),
+    #[error("{0}")]
+    DrawingLimit(String, f64),
+}
+
 /// The vector footage `footage` (of the file `path` with these `bytes`) rasterised at `scale` ×
 /// its size as [`effectcraft_render::vector_fit`] draws it (Continuously Rasterize).
 ///
-/// `None` when the file cannot be read as a vector document. `Some(Err(_))` when a render budget
-/// refused part of the drawing (for example a layer scaled past the surface limit), so the caller
-/// can report it instead of showing a partial or empty image as if it were complete.
-pub(crate) fn rasterize_vector(path: &str, bytes: &[u8], footage: &Footage, scale: f64) -> Option<Result<Image>> {
-    let doc = footage_doc(path, bytes, footage)?.ok()?;
+/// `None` for other formats. Report a refused page or render budget to the caller so
+/// the affected footage item can explain why it could not be drawn.
+pub(crate) fn rasterize_vector(path: &str, bytes: &[u8], footage: &Footage, scale: f64) -> Option<std::result::Result<Image, VectorProblem>> {
+    let doc = match footage_doc(path, bytes, footage)? {
+        Ok(doc) => doc,
+        Err(reason) => return Some(Err(VectorProblem::Diagnostic(MediaError::Decode(reason).to_string()))),
+    };
     let ((sw, sh), to_image) = fit(&doc, footage, scale);
     let drawn = effectcraft_svg::try_rasterize_with(&doc, sw.clamp(1, MAX_VECTOR_SIDE), sh.clamp(1, MAX_VECTOR_SIDE), to_image);
-    Some(drawn.map_err(|e| MediaError::Decode(format!("{path}: {e}"))))
+    Some(drawn.map_err(|e| VectorProblem::DrawingLimit(MediaError::Decode(format!("{path}: {e}")).to_string(), scale)))
 }
 
 /// The page framing of vector footage: as After Effects places it for footage from an After
@@ -169,6 +183,7 @@ fn fit(doc: &effectcraft_svg::Doc, footage: &Footage, scale: f64) -> ((u32, u32)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use effectcraft_render::RenderRead;
 
     /// #2136: an SVG that declares 30000×30000 asked for a 14 GB image and aborted the app; it
     /// is now an error, and a drawable size still decodes.
@@ -194,6 +209,21 @@ mod tests {
         assert_eq!((ok.width, ok.height), (100, 100));
         let e = rasterize_vector("scaled.svg", svg, &footage, 1000.0).unwrap().err().map(|e| e.to_string()).unwrap_or_default();
         assert!(e.contains("scaled.svg"), "{e}");
+
+        use effectcraft_render::FootageSource;
+        let pool = crate::MediaPool::new();
+        pool.add_bytes("scaled.svg", svg.as_slice().into());
+        let id = effectcraft_project::ItemId(1);
+        assert!(pool.vector_frame(id, &footage, 1000.0).is_none());
+        assert!(pool.frame_at(&footage, effectcraft_time::Tick::ZERO).is_ok());
+        assert!(pool.problem(&footage).is_some(), "ordinary fallback does not retry the failed rasterization");
+        assert_eq!(pool.render_problem(&footage, RenderRead::Ordinary), None);
+        let draw = |scale| pool.render_problem(&footage, RenderRead::Continuous { scale, fallback_failed: false });
+        assert_eq!(draw(Some(1000.0)), pool.problem(&footage));
+        assert_eq!(draw(Some(1.0)), None);
+        assert_eq!(draw(None), None);
+        assert!(pool.vector_frame(id, &footage, 1.0).is_some());
+        assert_eq!(pool.problem(&footage), None);
     }
 
     /// A 200 × 100 pt page: red left half, blue right half.
@@ -207,6 +237,52 @@ mod tests {
             ],
             1,
         )
+    }
+
+    #[test]
+    fn a_readable_pdf_page_cannot_clear_another_pages_decode_error() {
+        use effectcraft_project::ItemId;
+        use effectcraft_render::FootageSource;
+        use effectcraft_time::Tick;
+
+        let path = "damaged.pdf";
+        let bytes = effectcraft_pdf::write::pdf(
+            &[
+                (1, "<< /Type /Catalog /Pages 2 0 R >>".into(), None),
+                (2, "<< /Type /Pages /Kids [3 0 R 5 0 R 3 0 R] /Count 3 >>".into(), None),
+                (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 20 10] >>".into(), None),
+                (5, "<< /Type /Pages /Parent 2 0 R /Count 1 >>".into(), None),
+            ],
+            1,
+        );
+        let first = probe(path, &bytes).unwrap().unwrap();
+        // The third entry used to be selectable because the broken branch
+        // before it was incorrectly counted as one blank page.
+        let later = Footage { page: 2, ..first.clone() };
+        let pool = crate::MediaPool::new();
+        pool.add_bytes(path, bytes.into());
+        assert!(pool.frame_at(&later, Tick::ZERO).is_err());
+        let reason = pool.problem(&later).expect("the saved page cannot be decoded");
+        assert!(reason.contains("page 3"), "{reason}");
+        assert_eq!(pool.problem(&first), None);
+        assert!(pool.vector_frame(ItemId(1), &first, 1.0).is_some());
+        assert_eq!(pool.problem(&later), Some(reason));
+        assert_eq!(pool.problem(&Footage { placed_page: true, ..later.clone() }), None);
+        pool.forget(path);
+        assert_eq!(pool.problem(&later), None);
+        assert!(pool.vector_frame(ItemId(2), &later, 1.0).is_none());
+        assert!(pool.problem(&later).is_some());
+        assert_eq!(pool.render_problem(&later, RenderRead::Continuous { scale: None, fallback_failed: true }), pool.problem(&later));
+        assert_eq!(
+            pool.render_problem(&later, RenderRead::Continuous { scale: None, fallback_failed: false }),
+            None,
+            "a document error still permits the ordinary fallback"
+        );
+        assert!(pool.frame_at(&first, Tick::ZERO).is_ok());
+        assert_eq!(pool.problem(&first), None);
+        assert!(pool.problem(&later).is_some());
+        pool.add_bytes(path, halves_pdf().into());
+        assert_eq!(pool.problem(&later), None);
     }
 
     /// An opaque red pixel.

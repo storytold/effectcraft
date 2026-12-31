@@ -5,7 +5,7 @@ use craft_color::ColorInfo;
 use craft_frame::PixelData;
 use craft_media::avi;
 use craft_media_source::FrameRequest;
-use craft_time::Tick;
+use effectcraft_time::Tick;
 
 use crate::stream::{self, MediaSource};
 

@@ -7,6 +7,8 @@ use std::collections::HashMap;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Obj {
     Null,
+    /// A child list lost to parser recovery, distinct from an explicit PDF null.
+    OmittedKids,
     Bool(bool),
     Num(f64),
     Name(String),
@@ -78,6 +80,28 @@ impl<'a> Lexer<'a> {
                 }
             } else {
                 break;
+            }
+        }
+    }
+
+    /// Did this dictionary contain a top-level compound value under `key`?
+    /// Recovery can omit such an entry. Skip nested values and strings whole,
+    /// without allocating or descending recursively into the omitted value.
+    pub(super) fn has_compound_entry(data: &'a [u8], key: &[u8]) -> bool {
+        let Some(body) = data.strip_prefix(b"<<") else { return false };
+        let mut lexer = Self::new(body, 0);
+        loop {
+            lexer.skip_ws();
+            match body.get(lexer.pos) {
+                None | Some(b'>') => return false,
+                Some(b'/') => {
+                    lexer.pos += 1;
+                    if name_bytes(lexer.word()).eq(key.iter().copied()) && lexer.at_compound() {
+                        return true;
+                    }
+                }
+                Some(_) if lexer.at_compound() => lexer.skip_compound(),
+                Some(_) => lexer.skip_scalar(),
             }
         }
     }
@@ -771,7 +795,7 @@ impl File {
     }
 
     pub fn get<'a>(&'a self, d: &'a Dict, key: &str) -> Option<&'a Obj> {
-        d.get(key).map(|o| self.resolve(o)).filter(|o| !matches!(o, Obj::Null))
+        d.get(key).map(|o| self.resolve(o)).filter(|o| !matches!(o, Obj::Null | Obj::OmittedKids))
     }
 
     pub fn get_dict<'a>(&'a self, d: &'a Dict, key: &str) -> Option<&'a Dict> {

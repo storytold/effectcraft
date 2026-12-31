@@ -84,6 +84,12 @@ fn tracker_panel_and_track_point_widgets() {
     assert_eq!(h.state().dialog, Some(effectcraft_ui_egui::Dialog::TrackOptions));
     h.step();
     assert!(ids(&h).iter().any(|i| i == "dialog.trackOptions.ok"));
+    h.run_steps(3);
+    let channels = ["rgb", "luminance", "saturation"].map(|channel| rect(&h, &format!("dialog.trackOptions.channel.{channel}")));
+    for pair in channels.windows(2) {
+        assert!((pair[0].center().y - pair[1].center().y).abs() < 1.0, "the channel buttons share one row");
+        assert!(pair[0].right() < pair[1].left(), "the channel labels have a gap between them");
+    }
     h.state_mut().dialog = None;
     effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "track.editTargetDialog", json!({})).unwrap();
     assert_eq!(h.state().dialog, Some(effectcraft_ui_egui::Dialog::TrackTarget));

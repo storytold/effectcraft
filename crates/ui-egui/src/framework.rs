@@ -12,11 +12,11 @@
 use std::sync::{Arc, OnceLock};
 
 use craft_host::target::ShellInfo;
-use craft_host::{AppInfo, Host};
+use craft_host::{AppIconSource, AppInfo, Host};
 use craft_keymap::Overrides;
 use craft_ui::fonts::{I18nScripts, SystemFonts, UiFonts};
 use craft_ui::runtime::commands::{CommandInput, CommandSet as _, NavCommand, QuitCommand};
-use craft_ui::runtime::env::{RootEnv, Scale};
+use craft_ui::runtime::env::Scale;
 use craft_ui::runtime::focus::{EditSet, KeyUse};
 use craft_ui::runtime::frame::{FrameInput, FrameOutput};
 use craft_ui::runtime::keys::{Intent, escape_mods, with_window_intents};
@@ -41,7 +41,7 @@ fn ui_fonts() -> UiFonts<'static> {
     UiFonts::new(&SCRIPTS).system_fonts(SystemFonts::Off)
 }
 
-fn install_with(ctx: &egui::Context, shell: ShellInfo, windows: Arc<dyn WindowSystem>) -> Result<(), String> {
+pub(crate) fn install_with(ctx: &egui::Context, shell: ShellInfo, windows: Arc<dyn WindowSystem>) -> Result<(), String> {
     let spec = craft_ui::InstallSpec::new(shell, windows).app_id(crate::channel::app_id());
     embed::install(ctx, spec, &ui_fonts()).map(drop).map_err(|error| format!("the UI runtime could not be installed: {error}"))
 }
@@ -65,7 +65,7 @@ pub fn install_headless(ctx: &egui::Context) {
 pub(crate) fn host() -> Arc<Host> {
     Arc::new(
         Host::builder(AppInfo { id: "effectcraft", name: "EffectCraft", version: env!("CARGO_PKG_VERSION") })
-            .icon_png(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.effectcraft.png"))
+            .app_icon(AppIconSource::new(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.effectcraft.png")))
             .build(),
     )
 }
@@ -101,9 +101,8 @@ impl EffectcraftApp {
     /// of their own.
     pub(crate) fn frame_input(&mut self, ctx: &egui::Context, output: FrameOutput) -> FrameInput {
         self.forwarded.clips.extend(clipboard_events(&output));
-        let mode = if self.tokens.kind.is_light() { craft_theme::Mode::Light } else { craft_theme::Mode::Dark };
         let scale = self.session.prefs.appearance.ui_scale as f32 / 100.0;
-        let root = RootEnv::new().mode(mode).scale(Scale::new(scale));
+        let root = crate::controls::environment(ctx, self.tokens).scale(Scale::new(scale));
         let app_modal = self.floats_blocked(ctx).then_some(ViewportId::ROOT);
         FrameInput::new(root).commands(CommandInput::new().overrides(command_overrides())).host(Arc::clone(&self.framework_host)).app_modal(app_modal)
     }
@@ -129,7 +128,10 @@ fn clipboard_events(output: &FrameOutput) -> Vec<egui::Event> {
         .filter_map(|fired| match fired.command.id.as_str() {
             id if id == EditCommands::Copy.id() => Some(egui::Event::Copy),
             id if id == EditCommands::Cut.id() => Some(egui::Event::Cut),
-            id if id == EditCommands::Paste.id() => fired.pasted.as_ref()?.text.as_ref().map(|text| egui::Event::Paste(text.to_string())),
+            id if id == EditCommands::Paste.id() => {
+                let pasted = fired.pasted.as_ref()?;
+                pasted.text.as_ref().map(|text| egui::Event::Paste(text.to_string())).or_else(|| pasted.image.clone().map(egui::Event::PasteImage))
+            }
             _ => None,
         })
         .collect()
@@ -187,6 +189,29 @@ pub(crate) fn return_window_keys(ctx: &egui::Context) {
     }
 }
 
+/// Takes the Enter the focused framework field left untaken for the default action of the scope around it. A Craft
+/// number field (`NumberEnter::DefaultAction`) commits its typed value on Enter and leaves the `Submit` to its dialog.
+/// EffectCraft's dialogs are egui modals that read their default action from egui ([`crate::panels::dialogs::ui_enter`]),
+/// and no framework scope around them takes it, so the dialog takes it here. Only a framework stop's: the window's own
+/// Enter stays in egui's input ([`return_window_keys`]), and a foreign egui widget with the keyboard keeps its Enter.
+pub(crate) fn take_field_submit(ctx: &egui::Context) -> bool {
+    craft_ui::runtime::focus::focused_rec(ctx).is_some() && craft_ui::runtime::keys::take_submit(ctx)
+}
+
+/// Whether this pass's Escape stayed with the focused framework field: a text field takes the Escape that ends its
+/// typing and keeps the one it does not use, so the press never reaches egui's input ([`return_window_keys`] returns
+/// only the Escape no text field holds). An open dialog reads it as its Cancel, as egui's DragValue gave the keyboard
+/// up on Escape and the dialog read the press: one Escape cancels the typing with the dialog.
+pub(crate) fn field_escape(ctx: &egui::Context) -> bool {
+    escape_mods(ctx).is_some() && craft_ui::runtime::focus::focused_rec(ctx).is_some()
+}
+
+/// Whether a Craft popup (menu, list, dropdown) or modal layer is open in this viewport, excluding
+/// floating dock panels (which `OpenFilter::Keys` counts because of their focus scopes).
+pub(crate) fn popup_or_modal_open(ctx: &egui::Context) -> bool {
+    !craft_ui::runtime::overlay::open_popups(ctx).is_empty() || craft_ui::contract::overlay::any_open(ctx, craft_ui::contract::overlay::OpenFilter::Modal)
+}
+
 /// Takes the window's `intent` when it is there: no later reader sees it.
 fn take_window_intent(ctx: &egui::Context, intent: Intent) -> bool {
     let mut taken = false;
@@ -227,5 +252,15 @@ mod tests {
         let ctx = egui::Context::default();
         app.frame_input(&ctx, output);
         assert_eq!(app.forwarded.clips, [egui::Event::Copy, egui::Event::Paste("x".into())]);
+        let bitmap = Arc::new(egui::ColorImage::filled([1, 1], egui::Color32::WHITE));
+        let mut output = FrameOutput::default();
+        let mut paste = fired("edit.paste", None);
+        let mut content = ClipContent::default();
+        content.image = Some(bitmap.clone());
+        paste.pasted = Some(content);
+        output.fired.push(paste);
+        app.forwarded.clips.clear();
+        app.frame_input(&ctx, output);
+        assert_eq!(app.forwarded.clips, [egui::Event::PasteImage(bitmap)]);
     }
 }
