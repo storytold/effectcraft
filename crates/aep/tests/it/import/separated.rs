@@ -126,6 +126,10 @@ fn stale_combined_keys_are_not_exported_and_keys_of_a_part_are_reported() {
         let combined = tr.get_mut("position").unwrap();
         combined.keys = vec![key(0.0, Value::Vec3([1.0, 2.0, 0.0])), key(1.0, Value::Vec3([3.0, 4.0, 0.0]))];
     });
+    // A muted key among them is not written either, so it is no loss.
+    with_layer(&mut project, c, 0, |l| {
+        l.props.sub_mut("transform").unwrap().get_mut("position").unwrap().keys[0].muted = true;
+    });
     let (value, losses) = exported_position(&project, false);
     assert_eq!((value, losses.len()), (Value::Vec3([300.0, 400.0, 0.0]), 0));
 
@@ -137,6 +141,17 @@ fn stale_combined_keys_are_not_exported_and_keys_of_a_part_are_reported() {
     assert!(export(&project, &ExportOptions { allow_losses: false }).is_err());
     let (value, losses) = exported_position(&project, true);
     assert_eq!((value, losses), (Value::Vec3([300.0, 400.0, 0.0]), vec![ExportLoss::TransformProperties]));
+
+    // So is an expression, also one that is switched off.
+    for enabled in [true, false] {
+        with_layer(&mut project, c, 0, |l| {
+            let x = l.props.sub_mut("transform").unwrap().get_mut("positionX").unwrap();
+            x.keys.clear();
+            x.expr = Some(effectcraft_project::Expression { text: "value + 1".into(), enabled });
+        });
+        assert!(export(&project, &ExportOptions { allow_losses: false }).is_err(), "{enabled}");
+        assert_eq!(exported_position(&project, true).1, vec![ExportLoss::TransformProperties], "{enabled}");
+    }
 }
 
 #[test]

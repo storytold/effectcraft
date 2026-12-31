@@ -1014,7 +1014,12 @@ pub(crate) fn report_beyond(beyond: bool, what: &str, col: &mut Collector) {
 /// Reports keys whose evaluation the format does not keep: muted keys (written as active keys) and
 /// auto-Bezier keys (written with their stored ease, not the slope EffectCraft computes).
 fn report_key_flags(layer: &Layer, what: &str, col: &mut Collector) {
+    // Not written, so nothing about its keys is lost (`joined_position`).
+    let unused = layer.transform().filter(|tr| tr.get("positionX").is_some()).and_then(|tr| tr.get("position")).map(|p| p.uid);
     layer.props.walk("", &mut |_, p| {
+        if unused == Some(p.uid) {
+            return;
+        }
         if p.keys.iter().any(|k| k.muted) {
             col.lose(LossCategory::ApproximatedKeyframes, format!("{what}: '{}': a muted key is written as an active key", p.name));
         }
@@ -1272,6 +1277,8 @@ fn is_non_default_extra(id: &str, p: &Property) -> bool {
     }
     let comps = p.value.components();
     match id {
+        // An expression that is switched off is not written either.
+        "positionX" | "positionY" | "positionZ" => p.expr.as_ref().is_some_and(|e| !e.text.trim().is_empty()),
         "orientation" | "rotation_x" | "rotation_y" | "x_rotation" | "y_rotation" | "orient" => comps.iter().any(|c| c.abs() > 1e-9),
         _ => false,
     }
