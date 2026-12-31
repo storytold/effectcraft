@@ -37,7 +37,7 @@ pub(super) struct Turn {
     /// The pointer's last [`STRETCH`]: which way it went, and how much further from the centre.
     heading: Vec2,
     out: f32,
-    /// The turn so far (degrees).
+    /// The turn so far (degrees, as it goes on screen: positive is clockwise).
     pub(super) turned: f64,
     /// Where the turn last clearly changed its way, and the furthest it has gone since.
     leg: [f64; 2],
@@ -95,7 +95,10 @@ impl Turn {
                     slider.on[axis] = side[axis];
                 }
             }
-            slider.travel += f64::from(by.dot(slider.on));
+            // One axis's worth of a step along both: the pace stays when the second axis wraps.
+            let (x, y) = (by.x * slider.on.x, by.y * slider.on.y);
+            let on = if x * y > 0.0 { if x.abs() > y.abs() { x } else { y } } else { x + y };
+            slider.travel += f64::from(on);
             self.turned = slider.turned();
         } else {
             let angle = angle(self.last, to);

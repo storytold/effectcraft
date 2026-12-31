@@ -951,3 +951,40 @@ fn pressing_primary_during_a_wrapped_middle_button_pan_does_not_jump_the_view() 
     let after = rig.app.ui.viewer.pan[0];
     assert!((after - before).abs() < 1.0, "pressing Primary with Middle held keeps the pan continuous: {before} -> {after}");
 }
+
+/// Under a mirrored parent the layer's value runs the other way: a pull straight out to the right
+/// still turns the layer clockwise on screen, so its Rotation goes down.
+#[test]
+fn a_pull_past_the_edge_turns_a_mirrored_layer_the_same_way_on_screen() {
+    use crate::state::Tool;
+    use serde_json::json;
+    let (mut session, solid) = viewer_session();
+    let parent = session.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
+    session.execute("prop.set", json!({"layer": parent, "path": "transform/scale", "value": [-100, 100, 100]})).unwrap();
+    session.execute("layer.setParent", json!({"layers": [solid], "parent": parent})).unwrap();
+    session.execute("layer.select", json!({"layers": [solid]})).unwrap();
+    let mut rig = AppRig::new(session);
+    rig.app.ui.tool = Tool::Rotate;
+    for _ in 0..6 {
+        rig.step(vec![]);
+    }
+    let press = rig.at([320.0, 180.0]) + vec2(60.0, 0.0);
+    let start = prop(&rig, solid, "transform/rotation");
+    rig.step(vec![Event::PointerMoved(press)]);
+    rig.button(press, PointerButton::Primary, true);
+    let inside = Rect::from_min_max(Pos2::ZERO, pos2(1599.0, 999.0));
+    let (mut real, mut wrapped) = (press, 0);
+    for _ in 0..600 {
+        real = inside.clamp(real + vec2(10.0, 0.0));
+        if let Some(to) = rig.step(vec![Event::PointerMoved(real)]) {
+            rig.step(vec![Event::PointerMoved(to)]);
+            real = to;
+            wrapped += 1;
+        }
+        if wrapped == 2 {
+            break;
+        }
+    }
+    let turned = prop(&rig, solid, "transform/rotation") - start;
+    assert!(wrapped == 2 && turned < -5.0, "{wrapped} wraps, turned {turned}");
+}

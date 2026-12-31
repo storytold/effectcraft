@@ -2026,10 +2026,11 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                     let c = map.to_comp(p);
                     (c[1] - pivot[1]).atan2(c[0] - pivot[0]).to_degrees()
                 };
-                turn.step(pos, crate::pointer_wrap::wrapped_by(&ctx), |from, to| sign * turn_delta(angle(from), angle(to)));
+                turn.step(pos, crate::pointer_wrap::wrapped_by(&ctx), |from, to| turn_delta(angle(from), angle(to)));
                 ui.data_mut(|dd| dd.insert_temp(gid, Gesture::Rotate { layer, pivot, sign, turn, start_rot, others: others.clone() }));
                 // Shift snaps the accumulated value (so 405° snaps to 1x +45°, not to 45°).
-                let r = rotate_value(start_rot, turn.turned, mods.shift);
+                // The turn is counted as it goes on screen; a flipped parent turns the value the other way.
+                let r = rotate_value(start_rot, sign * turn.turned, mods.shift);
                 let _ = app
                     .session
                     .execute("prop.set", json!({"layer": layer.0, "path": "transform/rotation", "value": r, "merge": merge, "editAllSelected": true}));

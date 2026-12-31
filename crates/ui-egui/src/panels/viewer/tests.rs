@@ -774,3 +774,22 @@ fn a_point_of_a_layer_scaled_to_nothing_has_no_tangent_to_drag() {
     assert_eq!(drags(Mat3::IDENTITY), [true, true]);
     assert_eq!(drags(Mat3::scale(gv2(0.0, 1.0))), [false, false], "no pointer position maps back to the path");
 }
+
+/// A drag along a diagonal keeps its pace when its second axis wraps too.
+#[test]
+fn a_diagonal_pull_keeps_its_pace_when_the_second_axis_wraps() {
+    let mut turn = Turn::new(Pos2::ZERO, egui::pos2(100.0, 0.0));
+    let mut at = egui::pos2(100.0, 0.0);
+    let mut step = |wrapped: egui::Vec2| {
+        let before = turn.turned;
+        at += egui::vec2(10.0, 10.0);
+        turn.step(at, wrapped, |_, _| 0.0);
+        turn.turned - before
+    };
+    let mut pace = 0.0;
+    for _ in 0..60 {
+        pace = step(egui::vec2(1600.0, 0.0));
+    }
+    let after = step(egui::vec2(1600.0, 1000.0));
+    assert!(pace > 0.0 && (after - pace).abs() < 1e-6, "{pace} then {after}");
+}
