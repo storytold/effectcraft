@@ -330,14 +330,18 @@ fn new_shape(s: &mut Session, p: &Value) -> Result<Value> {
     let pos = position_p(p, c)?.unwrap_or([comp.width as f64 / 2.0, comp.height as f64 / 2.0]);
     let paint = paint_p(p, &s.state.shape_tool, c)?;
     let target = draw_target(s, &comp, p, c)?;
-    // In the target layer's space: the centre maps through the layer's transform, the size by
-    // its scale.
+    // In the target layer's space: the centre maps through the layer's transform, the size is
+    // measured across the box.
     let (centre, size) = match target.and_then(|l| comp.layer(l)) {
         Some(l) if str_p(p, "space") != Some("layer") => {
-            let ctx = effectcraft_render::EvalCtx::new(&s.project, cid, &comp, s.time_of(cid));
+            // With expressions, as the layer is drawn and as a drag of the tool sees it.
+            let ctx = super::expr_tools::eval_ctx(s, cid, &comp, s.time_of(cid));
             let inv = ctx.layer_to_comp(l).0.inverse().ok_or_else(|| bad(c, "the layer is scaled to nothing"))?;
             let q = inv.apply(vec2(pos[0], pos[1]));
-            ([q.x, q.y], [inv.apply_vec(vec2(size[0], 0.0)).length(), inv.apply_vec(vec2(0.0, size[1])).length()])
+            // A 3D layer's matrix carries the camera depth, so only whole points map through it:
+            // the size is the distance between the mapped middles of opposite sides.
+            let span = |dx: f64, dy: f64| (inv.apply(vec2(pos[0] + dx, pos[1] + dy)) - inv.apply(vec2(pos[0] - dx, pos[1] - dy))).length();
+            ([q.x, q.y], [span(size[0] / 2.0, 0.0), span(0.0, size[1] / 2.0)])
         }
         Some(_) => (pos, size),
         None => ([0.0, 0.0], size),
