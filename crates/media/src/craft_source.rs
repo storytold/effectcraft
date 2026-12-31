@@ -59,6 +59,8 @@ use filmcraft_codecs::ColorCodes;
 mod frame_grid;
 #[cfg(test)]
 mod frame_grid_tests;
+#[cfg(test)]
+mod open_gop_tests;
 mod raw_avi;
 use raw_avi::RawAvi;
 
@@ -1343,6 +1345,12 @@ fn open_matroska(name: &str, source: SharedBytes) -> Option<Result<SharedSource>
         (None, None, None, (1, 1), 0, duration)
     };
 
+    // Matroska stamps are whole units (a millisecond, as a rule), often rounded up: the request is
+    // looked up by the nearest unit, or every third frame of a 30 fps film shows the one before.
+    let grid_clock = video_idx.and_then(|idx| file.tracks.get(idx)).and_then(|track| {
+        let (num, den) = track.timebase;
+        den.checked_div(num).and_then(|units| u32::try_from(units).ok()).filter(|&units| units > 0)
+    });
     let container = ContainerFile::Matroska(Box::new(file));
     let (audio_tracks, audio_infos) = open_audio_tracks(&container, &*source, audio_candidates)?.ok()?;
     if video_info.is_none() && audio_tracks.is_empty() {
@@ -1370,7 +1378,7 @@ fn open_matroska(name: &str, source: SharedBytes) -> Option<Result<SharedSource>
         video: video_state,
         audio_tracks,
         apv_cache: None,
-        grid_clock: None,
+        grid_clock,
     })))
 }
 
@@ -2322,8 +2330,8 @@ struct CraftMediaSource {
     video: Option<Mutex<VideoState>>,
     audio_tracks: Vec<AudioTrackEntry>,
     apv_cache: Option<ApvFrameCache>,
-    /// The video clock where the track sits on its frame grid ([`frame_grid`]): a picture's
-    /// requested time then rounds to the nearest unit of it.
+    /// The video clock, where a picture's requested time rounds to the nearest unit of it: a track
+    /// on its frame grid ([`frame_grid`]), and Matroska.
     grid_clock: Option<u32>,
 }
 
@@ -2555,7 +2563,16 @@ impl MediaSource for CraftMediaSource {
         // A scan cannot identify AVI keyframes, but each nonempty ProRes chunk is
         // an independent picture. Do not read an earlier, possibly damaged chunk.
         let direct_avi_prores = state.decoder.codec() == CodecId::ProRes && self.file.scanned_avi_has_picture(video_idx, target_idx);
-        let sync_idx = if direct_avi_prores { target_idx } else { self.file.sync_sample_before(video_idx, target_idx) };
+        let mut sync_idx = if direct_avi_prores { target_idx } else { self.file.sync_sample_before(video_idx, target_idx) };
+        // Open GOP: a picture shown before the key picture it follows in the file is predicted
+        // from the group before, so decoding starts there.
+        while sync_idx > 0 && target_pts < self.file.sample_pts(video_idx, sync_idx) {
+            let earlier = self.file.sync_sample_before(video_idx, sync_idx - 1);
+            if earlier >= sync_idx {
+                break;
+            }
+            sync_idx = earlier;
+        }
         let draft_changed = state.decoder.draft() != want_draft;
         if draft_changed {
             state.decoder.set_draft(want_draft);
@@ -2621,14 +2638,17 @@ impl MediaSource for CraftMediaSource {
             state.last_target = (budget > 0 && !want_draft).then_some(target_idx);
             return Ok(exact.frame.clone());
         }
-        // Fallback: latest decoded frame at or before target_pts, or earliest available.
-        let best = state
-            .decoded
-            .iter()
-            .filter(|c| c.serves(want_draft) && c.pts <= target_pts)
+        // Fallback: the latest decoded frame before target_pts. A later one only at the start of
+        // the file, where pictures predicted from a group that was cut away cannot be decoded at
+        // all: the first that can be stands for them, as for a time before the first picture.
+        // Anywhere else it would be another moment shown as this one, with nothing said.
+        let serving = || state.decoded.iter().filter(|c| c.serves(want_draft));
+        let first = || serving().min_by_key(|c| c.pts).filter(|_| state.gop_start_idx == 0);
+        let best = serving()
+            .filter(|c| c.pts <= target_pts)
             .max_by_key(|c| c.pts)
-            .or_else(|| state.decoded.iter().find(|c| c.serves(want_draft)))
-            .ok_or_else(|| MediaError::Decode("video decoder produced no frame".into()))?;
+            .or_else(first)
+            .ok_or_else(|| MediaError::Decode("this frame could not be decoded".into()))?;
         Ok(best.frame.clone())
     }
 
@@ -3083,9 +3103,18 @@ fn push_decoded(
     file: &ContainerFile,
     track_idx: usize,
 ) -> Result<()> {
+    // What is shown before the key picture decoding started at may lack the pictures it is
+    // predicted from: it is not kept, and a request for it starts a group earlier. At the start of
+    // the file there is none earlier. An H.264 decoder still gives such pictures, built without
+    // what they are predicted from, so they are not kept either.
+    let lacks_references = state.gop_start_idx > 0 || state.decoder.codec() == CodecId::H264;
+    let start_pts = lacks_references.then(|| file.sample_pts(track_idx, state.gop_start_idx));
     for vf in frames {
         let picture_draft = vf.draft;
         let pts = vf.pts.unwrap_or(0);
+        if start_pts.is_some_and(|start| pts < start) {
+            continue;
+        }
         let pts_tick = file.pts_to_tick(track_idx, pts);
         let frame = Arc::new(to_craft_frame(vf, presentation, pts_tick).inspect_err(|_| {
             state.failed_pts = Some(pts);
