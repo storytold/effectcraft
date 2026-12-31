@@ -1096,7 +1096,8 @@ Where scripts come from:
 - `journal.export {path?}` returns `{script, steps}` (or writes `path`): the commands since the
   project was last replaced (`file.newProject`, `file.open`, `file.openDemoProject`). Queries and
   saves are not in it; commands a script or `file.runScript` ran are covered by that one step.
-  A batch adds its steps, and none of them when it is rolled back.
+  A batch adds its steps; when it is rolled back it adds only its `prefs.set` and `prefs.reset` steps,
+  because settings are not rolled back.
   A successful Revert starts a new replay boundary at the saved file it reopened.
 - `help.exportRepro {path?}` saves the same for a bug report, by default to `Repros/` in the
   settings folder (macOS `~/Library/Application Support/EffectCraft/Repros`, next to `Logs/`).
