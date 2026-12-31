@@ -250,6 +250,30 @@ fn drag(h: &mut Harness<'_, EffectcraftApp>, from: Pos2, to: Pos2) {
     h.run_steps(3);
 }
 
+#[test]
+fn solid_title_follows_each_drag_sample() {
+    let mut h = harness(solid_setup);
+    let layer = solid_layer(&h);
+    open(&mut h, "layer.settings", json!({"layer": layer}));
+    let title = h.get_by_label("Solid Settings").rect().center();
+    h.event(Event::PointerMoved(title));
+    h.step();
+    h.event(Event::PointerButton { pos: title, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.step();
+    let mut pointer = title;
+    for step in [1, 2, 3, 4, 5, 6, 5, 4, 3] {
+        pointer = title + egui::vec2(-32.0, -16.0) * step as f32;
+        h.event(Event::PointerMoved(pointer));
+        h.step();
+        let drawn = h.get_by_label("Solid Settings").rect().center();
+        assert!(drawn.distance(pointer) < 2.0, "title {drawn:?} lagged behind pointer {pointer:?}");
+    }
+    h.event(Event::PointerButton { pos: pointer, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.run_steps(3);
+    let released = h.get_by_label("Solid Settings").rect().center();
+    assert!(released.distance(pointer) < 2.0, "title moved to {released:?} after release at {pointer:?}");
+}
+
 /// A previewing dialog opens at the lower right, but it can be dragged by its title to wherever
 /// the canvas needs to be seen, and the preview keeps working from there.
 #[test]
