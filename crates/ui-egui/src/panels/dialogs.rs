@@ -284,7 +284,9 @@ fn modal_offset(ctx: &egui::Context, id: egui::Id, size: egui::Vec2, start: egui
     // Craft UI ends a pass at the first press. On a re-grab, finish the old movement
     // at the release and store the new press as the origin, skipping the gap between them.
     let end = release.or(current.filter(|_| dragging));
-    if ctx.drag_started_id() != Some(grip) && let (Some(from), Some(to)) = (last, end) {
+    if ctx.drag_started_id() != Some(grip)
+        && let (Some(from), Some(to)) = (last, end)
+    {
         offset = (offset + (to - from)).clamp(-room, room);
         ctx.data_mut(|d| d.insert_temp(offset_id, offset));
     }
