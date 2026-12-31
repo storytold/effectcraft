@@ -242,6 +242,9 @@ pub(crate) fn encode_png(rgba: &[u8], w: u32, h: u32) -> std::result::Result<Vec
 fn queue_frame(s: &mut Session, p: &Value) -> Result<Value> {
     use effectcraft_project::render_queue::{Channels, RenderQueueItem, TimeSpan};
     use effectcraft_project::render_templates::TemplateSlot;
+    // A script may not queue a render to a path of its choice (or to the project's folder)
+    // without the permission to write files, as `file.createProxy` checks.
+    s.refuse_script_write(str_p(p, "path").unwrap_or("the frame file"))?;
     let cid = comp_id(s, p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let t = f_p(p, "time").map(Tick::from_seconds_f64).unwrap_or(s.time());

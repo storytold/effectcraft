@@ -387,3 +387,23 @@ fn queued_save_frame_ignores_the_template_frame_rate_override() {
     let comp = s.project.comp(it.comp).unwrap();
     assert_eq!(it.settings.frame_count(comp), 1);
 }
+
+#[test]
+fn queued_save_frame_from_a_script_needs_the_permission_to_write_files() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Comp", "width": 32, "height": 32, "frameRate": 24, "duration": 1})).unwrap();
+    let queued = s.project.render_queue.len();
+    // With and without a path of the script's choosing: neither queues anything while it is off.
+    for params in [json!({"queue": true, "path": "/elsewhere/x.png"}), json!({"queue": true})] {
+        s.prefs.scripting.allow_scripts_write_files = false;
+        let r = s.execute_for_script("comp.saveFrameAs", params.clone());
+        assert!(r.is_err(), "{params}: {r:?}");
+        assert_eq!(s.project.render_queue.len(), queued, "{params}: a refused call queued a render");
+    }
+    s.prefs.scripting.allow_scripts_write_files = true;
+    let r = s.execute_for_script("comp.saveFrameAs", json!({"queue": true, "path": "/elsewhere/x.png"}));
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(s.project.render_queue.len(), queued + 1);
+    s.prefs.scripting.allow_scripts_write_files = false;
+    assert!(s.execute_checked("comp.saveFrameAs", json!({"queue": true})).is_ok(), "the user's own command is not gated");
+}
