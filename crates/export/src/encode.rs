@@ -6,7 +6,9 @@ use std::io::Write;
 
 use craft_media::isobmff::{Brand, CodecConfig, ColorInfo, FieldInfo, FourCc, Mp4Writer, PcmConfig, SampleEntry, TrackConfig, WriteSample, WriterOptions};
 use craft_video::prores::{ChromaFormat, Frame};
-use effectcraft_project::render_queue::{AudioFormat, Channels, FieldRender, H264Preset, OutputFormat, OutputModule, ProResProfile, ResizeQuality};
+use effectcraft_project::render_queue::{
+    AudioFormat, Channels, FieldRender, H264Preset, OutputFormat, OutputModule, ProResProfile, RateControlMode, ResizeQuality,
+};
 use effectcraft_project::{BitDepth, Comp, ProjectSettings};
 use effectcraft_time::{FrameRate, Tick};
 use rayon::prelude::*;
@@ -155,8 +157,13 @@ fn h264_config(w: u32, h: u32, rate: FrameRate, om: &OutputModule, codes: Codes,
     cfg.format = craft_video::h264::PacketFormat::LengthPrefixed;
     cfg.aud = false;
     cfg.keyint = om.keyint(rate.as_f64());
-    let kbps = om.bitrate_kbps.max(100);
-    cfg.rate = craft_video::h264::RateControl::Vbr { target_kbps: kbps, max_kbps: kbps.saturating_add(kbps / 2) };
+    cfg.rate = match om.codec.rate_control {
+        RateControlMode::Bitrate => {
+            let kbps = om.bitrate_kbps.max(100);
+            craft_video::h264::RateControl::Vbr { target_kbps: kbps, max_kbps: kbps.saturating_add(kbps / 2) }
+        }
+        RateControlMode::Quality => craft_video::h264::RateControl::Crf(om.codec.h264_crf()),
+    };
     cfg.color = craft_video::h264::ColorConfig { primaries: codes.primaries, transfer: codes.transfer, matrix: codes.matrix, full_range: false };
     use craft_video::h264::Preset;
     cfg.preset = match om.h264_preset {
