@@ -296,7 +296,7 @@ const IMAGE: &[&str] = &[
 ];
 const AUDIO: &[&str] = &["wav", "aif", "aiff", "mp3", "m4a", "aac", "flac", "ogg", "opus"];
 const DATA: &[&str] = &["json", "csv", "tsv", "mgjson"];
-const MODEL: &[&str] = &["gltf", "glb", "obj", "stl", "fbx"];
+pub(crate) const MODEL: &[&str] = &["gltf", "glb", "obj", "stl", "fbx", "usd", "usda", "usdc", "usdz"];
 
 /// Kind of file from its extension.
 pub fn kind_of(path: &str) -> Option<&'static str> {

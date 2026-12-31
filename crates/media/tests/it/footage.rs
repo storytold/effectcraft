@@ -1456,6 +1456,23 @@ fn fbx_imports_as_a_model() {
     assert_eq!(f.codec, "FBX (1 meshes, 1 triangles)");
 }
 
+/// A USD scene is importable under each of its extensions, and what it leaves out reaches the user.
+#[test]
+fn usd_imports_as_a_model() {
+    let usd = "#usda 1.0\ndef Mesh \"Tri\" {\n int[] faceVertexCounts = [3]\n int[] faceVertexIndices = [0, 1, 2]\n point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]\n}\ndef Points \"Dust\" {}\n";
+    let dir = tempfile::tempdir().expect("dir");
+    for ext in ["usd", "usda"] {
+        let path = dir.path().join(format!("scene.{ext}"));
+        std::fs::write(&path, usd).expect("write");
+        assert!(effectcraft_media::is_importable(&path));
+        let (f, left_out) = effectcraft_media::probe_noting(&path).expect("probe");
+        assert_eq!(f.kind, FootageKind::Model);
+        assert!(f.codec.starts_with("USD (1 meshes"), "{}", f.codec);
+        assert!(left_out.is_some_and(|note| note.contains("Points")));
+    }
+    assert!(["scene.usdc", "scene.usdz"].iter().all(|p| effectcraft_media::is_importable(Path::new(p))));
+}
+
 #[test]
 fn wav_audio() {
     let Some(p) = tone_wav() else { return };

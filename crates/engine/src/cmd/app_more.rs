@@ -466,6 +466,7 @@ pub const IMPORT_FORMATS: &[&str] = &[
     "OBJ",
     "STL",
     "FBX",
+    "USD/USDZ",
     "Lottie JSON",
 ];
 

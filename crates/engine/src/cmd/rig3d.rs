@@ -470,7 +470,7 @@ fn from_model(s: &mut Session, p: &Value, lights: bool) -> Result<Value> {
         }
     }
     if found.is_empty() {
-        return Err(bad(cmd, if lights { "the model has no lights (KHR_lights_punctual)" } else { "the model has no cameras" }));
+        return Err(bad(cmd, if lights { "the model has no lights" } else { "the model has no cameras" }));
     }
     let made = s.edit(if lights { "Create Lights from 3D Model" } else { "Create Cameras from 3D Model" }, None, |proj, st| {
         let mut made = vec![];

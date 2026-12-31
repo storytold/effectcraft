@@ -79,7 +79,7 @@ trips and renders, checked by tests, not against After Effects), **partial** (na
 | glTF / GLB | R | yes (meshes, PBR, skins, animations) | good |
 | OBJ / MTL | R | yes | good |
 | FBX | R (`usdFbx`) | yes (7.x binary and ASCII: meshes with normals, UVs and per-polygon materials, the Model hierarchy with pivots and pre/post rotation, Lambert/Phong materials with embedded or relative textures, axes turned to Y-up; no animation, skinning, cameras or lights; 6.x rejected) | partial |
-| USD / USDZ | R (`usd_plugins`) | none | gap 13 |
+| USD / USDZ | R (`usd_plugins`) | yes (`.usd`, `.usda`, `.usdc`, `.usdz`: meshes with normals, texture coordinates and `GeomSubset` materials, cubes, spheres, cylinders, cones and planes, transforms, internal references, point instancers, `UsdPreviewSurface` with its textures, cameras and lights; the import names what it leaves out: other files, variants, animation, skeletons, curves and points) | partial, gap 13 |
 | STL | R (`usdStl`) | yes (binary and ASCII, VisCAM and Magics facet colours; Z-up turned to Y-up) | good |
 | Substance 3D materials `.sbsar` | R (26.0) | none | gap 13 |
 
@@ -178,7 +178,7 @@ as a separate file to avoid overwriting other links.
 ## Estimate
 
 **≈ 130–230 h**: `.aep` / `.aepx` 80–160 h (import and export of the common scope are in `crates/aep`; the rest is in [aep-import.md](aep-import.md)), wiring TGA / DPX /
-HDR / MXF / AVI / DNx import and DPX output 10–20 h, FBX animation and skinning, USD and Substance 20–40 h,
+HDR / MXF / AVI / DNx import and DPX output 10–20 h, FBX and USD animation and skinning, Substance 20–40 h,
 `.mogrt`-compatible templates 15–30 h (partly parallel with the rest).
 
 ## Revision history

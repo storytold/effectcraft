@@ -196,7 +196,7 @@ pub fn probe_noting_with_origin(path: impl AsRef<Path>, mpeg_picture_clock: bool
     collect_left_out(|| probe_with_origin(path, mpeg_picture_clock))
 }
 
-/// Probe a 3D model (glTF 2.0 / OBJ / STL / FBX): a [`FootageKind::Model`] item whose duration is its
+/// Probe a 3D model (glTF 2.0 / OBJ / STL / FBX / USD): a [`FootageKind::Model`] item whose duration is its
 /// longest animation. `resolve` reads sibling resources.
 pub fn probe_model(path: &str, bytes: &[u8], resolve: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Footage> {
     let m = effectcraft_model::load(path, bytes, resolve).map_err(|e| MediaError::Decode(format!("{path}: {e}")))?;
@@ -209,6 +209,8 @@ pub fn probe_model(path: &str, bytes: &[u8], resolve: &dyn Fn(&str) -> Option<Ve
         Some("obj") => "OBJ",
         Some("stl") => "STL",
         Some("fbx") => "FBX",
+        Some("usd") => "USD",
+        Some("usdz") => "USDZ",
         Some("glb") => "GLB",
         _ => "glTF",
     };

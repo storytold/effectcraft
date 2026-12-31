@@ -30,6 +30,7 @@ craft-svg = { version = "0.1.0", git = "https://github.com/storytold/craft-libs"
 craft-webp = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "cdc0c31a0585ae0f2d9fe5b9409499134720c44f" }
 craft-lottie = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "cdc0c31a0585ae0f2d9fe5b9409499134720c44f" }
 craft-mesh = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "cdc0c31a0585ae0f2d9fe5b9409499134720c44f", default-features = false, features = ["stl", "obj", "gltf", "fbx"] }
+craft-usd = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "cdc0c31a0585ae0f2d9fe5b9409499134720c44f" }
 craft-mesh-ops = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "cdc0c31a0585ae0f2d9fe5b9409499134720c44f" }
 craft-texture = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "cdc0c31a0585ae0f2d9fe5b9409499134720c44f", default-features = false }
 craft-aep = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "cdc0c31a0585ae0f2d9fe5b9409499134720c44f" }

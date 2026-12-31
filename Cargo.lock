@@ -2455,6 +2455,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-usd"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=cdc0c31a0585ae0f2d9fe5b9409499134720c44f#cdc0c31a0585ae0f2d9fe5b9409499134720c44f"
+dependencies = [
+ "half",
+ "lz4_flex 0.11.7",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "craft-vectorcraft-format"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=cdc0c31a0585ae0f2d9fe5b9409499134720c44f#cdc0c31a0585ae0f2d9fe5b9409499134720c44f"
@@ -3407,6 +3417,8 @@ version = "0.27.1"
 dependencies = [
  "craft-mesh",
  "craft-mesh-ops",
+ "craft-usd",
+ "craft-zip",
  "effectcraft-geom",
  "image",
  "log",
@@ -3512,7 +3524,7 @@ dependencies = [
  "half",
  "kurbo",
  "log",
- "lz4_flex",
+ "lz4_flex 0.14.0",
  "proptest",
  "rayon",
  "serde",
@@ -5904,6 +5916,12 @@ name = "log"
 version = "0.4.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
+
+[[package]]
+name = "lz4_flex"
+version = "0.11.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13591d77a9b6d941f7e6fcade7f9dfd9e801308752bde50c0a9bb5852778c22c"
 
 [[package]]
 name = "lz4_flex"

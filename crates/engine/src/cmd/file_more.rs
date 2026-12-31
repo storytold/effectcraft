@@ -1247,7 +1247,7 @@ fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
     // rechecked below still refuse a file that changed and stayed changed.
     let extension = std::path::Path::new(first).extension().and_then(std::ffi::OsStr::to_str).unwrap_or_default();
     let wav = extension.eq_ignore_ascii_case("wav");
-    let pathname_only = wav || ["gltf", "glb", "obj", "stl", "fbx"].iter().any(|e| extension.eq_ignore_ascii_case(e));
+    let pathname_only = wav || crate::footage::media_browser::MODEL.iter().any(|e| extension.eq_ignore_ascii_case(e));
     let (selected, picture_checked) = if scoped {
         match origin {
             // A legacy indexed edit keeps indexed timing.
