@@ -420,7 +420,7 @@ impl Code {
             let star = ch == '*'
                 && (key_async
                     || (self.word_key && self.word_is(c, "static"))
-                    || self.last.is_some_and(|(p, _)| matches!(p, '{' | ',' | ';') || (p == '}' && body == Body::Class)));
+                    || self.last.is_some_and(|(p, _)| matches!(p, '{' | ',' | ';') || (p == '}' && body == Body::Class && self.block_closed)));
             if let Some(b) = self.braces.last_mut() {
                 b.method.asyncs |= key_async && (is_ident_part(ch) || matches!(ch, '[' | '"' | '*' | '#'));
                 b.method.generator |= star;
@@ -2329,6 +2329,9 @@ mod tests {
         assert_eq!(n(&rewrite("async * f(1)")), n("__mul(async, f(1))"));
         assert_eq!(n(&rewrite("o = { a: async * 2 }")), n("o = { a: __mul(async, 2) }"));
         assert_eq!(n(&rewrite("class C { x = static * 2 }")), n("class C { x = __mul(static, 2) }"));
+        // So is a field's function; the `}` of a method ends it.
+        assert!(rewrite("class C { x = function() {} * 2 }").contains("__mul("));
+        assert_eq!(rewrite("class C { a() {} *g() {} }"), "class C { a() {} *g() {} }");
     }
 
     #[test]
