@@ -195,7 +195,10 @@ fn moving_shape_controls_follow_the_displayed_frame() {
     });
     h.run_steps(4);
     let controls = |h: &egui_kittest::Harness<'_, EffectcraftApp>| {
-        [format!("viewer.handle.{layer}.0"), format!("viewer.shapePath.{path}.vertex.0")].map(|id| h.state().auto.find(&id).unwrap().rect[1])
+        // Registry::find prefers the previous pass. Read the controls painted on this pass,
+        // including the first pass after the pointer goes up.
+        let elements = &h.state().auto.elements;
+        [format!("viewer.handle.{layer}.0"), format!("viewer.shapePath.{path}.vertex.0")].map(|id| elements.iter().find(|e| e.id == id).unwrap().rect[1])
     };
     let position = |h: &egui_kittest::Harness<'_, EffectcraftApp>| {
         with_ctx(&h.state().session, |ctx| anchor_in_comp(ctx, ctx.comp.layer(LayerId(layer)).unwrap()).unwrap()[1])
