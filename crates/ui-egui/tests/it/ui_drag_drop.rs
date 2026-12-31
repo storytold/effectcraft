@@ -696,6 +696,42 @@ fn illustrator_import_offers_and_applies_retain_layer_sizes() {
     assert!(f.layer.as_ref().unwrap().layer_size);
 }
 
+#[test]
+fn a_project_dropped_on_the_project_panel_merges_into_the_open_project() {
+    use effectcraft_engine::project::ItemKind;
+
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("A.ecproj");
+    let b = dir.path().join("B.ecproj");
+    let mut source = Session::default();
+    source.execute("comp.new", json!({"name": "Intro", "width": 320, "height": 180, "frameRate": 30, "duration": 2})).unwrap();
+    source.execute("file.saveAs", json!({"path": b})).unwrap();
+    drop(source);
+
+    for target in ["panel.Project", "viewer.area"] {
+        let (mut h, _) = harness();
+        h.state_mut().session.execute("file.saveAs", json!({"path": a})).unwrap();
+        let active = h.state().session.active_comp_id();
+        h.event(Event::PointerMoved(rect(&h, target).center()));
+        h.step();
+        h.input_mut().dropped_files.push(Arc::new(Dropped(b.clone())));
+        h.run_steps(2);
+
+        let s = &h.state().session;
+        if target == "viewer.area" {
+            assert_eq!(s.path.as_deref(), b.to_str(), "outside the Project panel the drop still opens B");
+            continue;
+        }
+        assert_eq!(s.path.as_deref(), a.to_str());
+        assert_eq!(s.active_comp_id(), active);
+        let intro = s.project.items.values().find(|item| item.name == "Intro").expect("imported composition");
+        assert!(matches!(intro.kind, ItemKind::Comp(_)));
+        let folder = s.project.item(intro.parent.expect("inside the imported folder")).unwrap();
+        assert!(matches!(folder.kind, ItemKind::Folder));
+        assert_eq!(folder.name, "B.ecproj");
+    }
+}
+
 /// An After Effects project, written by File ▸ Export ▸ Adobe After Effects Project… to a folder of its
 /// own: composition "Intro" with a solid.
 fn aep_file(tag: &str) -> std::path::PathBuf {
