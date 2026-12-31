@@ -1232,6 +1232,22 @@ pub fn specs() -> Vec<CommandSpec> {
 
 // History panel
 
+/// The params to journal instead of an `edit.history.goto` by `id`: it names the state by its
+/// `index` in the list, as ids belong to one session and a replay gives out its own. `None` keeps
+/// the params as given. Call before the command runs: the jump reorders the list.
+pub(crate) fn goto_journal_params(s: &Session, cmd: &str, p: &Value) -> Option<Value> {
+    if cmd != "edit.history.goto" || p.get("steps").is_some_and(|v| !v.is_null()) {
+        return None;
+    }
+    let id = p.get("id").and_then(Value::as_str)?;
+    let index = s.history_tree().iter().position(|n| n.id == id)?;
+    let mut p = p.clone();
+    let o = p.as_object_mut()?;
+    o.remove("id");
+    o.insert("index".into(), json!(index));
+    Some(p)
+}
+
 /// `edit.history.list`: every state of the (branching) undo history.
 fn history_list(s: &mut Session, _: &Value) -> Result<Value> {
     let nodes = s.history_tree();

@@ -735,6 +735,23 @@ mod tests {
         let r = run(&mut Session::new(), &text, &Options::default());
         assert!(r.ok, "{r:?}");
     }
+
+    #[test]
+    fn a_repro_with_a_history_jump_by_id_reaches_the_same_state() {
+        let mut s = Session::new();
+        s.execute("file.newProject", json!({})).unwrap();
+        s.execute("comp.new", json!({})).unwrap();
+        let target = s.current_state_id();
+        s.execute("layer.newNull", json!({})).unwrap();
+        let here = s.current_state_id();
+        s.execute("edit.history.goto", json!({"id": target, "expect": here})).unwrap();
+        let text = super::export(&s, None);
+        let mut replayed = Session::new();
+        let r = run(&mut replayed, &text, &Options::default());
+        assert!(r.ok, "{r:?}");
+        let current = |s: &Session| s.history_tree().iter().position(|n| n.current);
+        assert_eq!(current(&replayed), current(&s), "{text}");
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
