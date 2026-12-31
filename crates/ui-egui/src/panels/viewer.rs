@@ -1750,7 +1750,10 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                     begin_handle_scale(app, ectx, comp, lid, hi, cpt)
                 } else if let Some(stroke) = begin_liquify(app, ectx, cpt) {
                     Some(stroke)
-                } else if let Some(l) = pick(app, ectx, cpt, mods.shift).filter(|_| mods.alt || !editing_points(app, &vertex_hits)) {
+                } else if (mods.alt || !editing_points(app, &vertex_hits))
+                    && let Some(l) = pick(app, ectx, cpt, mods.shift)
+                {
+                    // (`pick` changes the layer selection, which would end the point editing.)
                     begin_layer_move(app, ui, ectx, comp, l, cpt, mods.alt)
                 } else {
                     // With path vertices on screen the marquee selects vertices (layers stay

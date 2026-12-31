@@ -5014,6 +5014,10 @@ fn a_drag_on_a_shape_whose_points_are_edited_selects_points() {
     assert_eq!(selected(&h), [2], "the box selects the point inside it");
     drag(&mut h, egui::pos2(left.x + 20.0, left.y - 20.0), egui::pos2(left.x - 15.0, left.y + 15.0));
     assert_eq!(selected(&h), [3]);
+    // Shift adds to the selection, also from a press on the shape.
+    drag_path(&mut h, &[inside, egui::pos2(right.x + 15.0, right.y + 15.0)], egui::Modifiers::SHIFT);
+    h.run_steps(2);
+    assert_eq!(selected(&h), [2, 3], "Shift adds the point inside the box");
     assert_eq!(position(&h), before, "the layer stays where it is");
     // A box around nothing ends the point selection and keeps the layer selected.
     drag(&mut h, inside, inside - vec2(20.0, 20.0));
