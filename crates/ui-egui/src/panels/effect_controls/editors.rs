@@ -123,7 +123,7 @@ pub(super) fn object_matte_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, e
     let status_rect = Rect::from_min_size(pos2(r.min.x + 24.0, r.min.y + 30.0), vec2((r.width() - 24.0).max(0.0), 16.0));
     let warning = freeze_status != NoMismatch && !running;
     let color = if warning { t.text } else { t.text_dim };
-    let response = ui.put(status_rect, egui::Label::new(egui::RichText::new(&status).font(Tokens::ui(11.5)).color(color)).truncate().selectable(false));
+    let response = ui.put(status_rect, crate::controls::Caption::new(egui::RichText::new(&status).font(Tokens::ui(11.5)).color(color)).truncate());
     if !running {
         ui.ctx().accesskit_node_builder(response.id, |node| {
             node.set_role(egui::Role::Status);

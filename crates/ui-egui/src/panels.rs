@@ -1,5 +1,6 @@
 //! Panel bodies.
 
+use crate::controls::EditorUi as _;
 pub mod aep_losses;
 pub mod anim_tools;
 pub mod camera_tracker_ui;
@@ -361,14 +362,15 @@ pub(crate) fn panel_menu_area(app: &mut EffectcraftApp, ui: &mut egui::Ui) {
             ui.set_min_width(200.0_f32.min(width));
             // only ever narrows what the area measured: the separator fills whatever width it is given
             ui.set_max_width(ui.max_rect().width().min(width));
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
             // Justified: each entry spans the menu, so a press anywhere along it takes the entry.
             ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
-                if ui.button(tr("Close Panel")).clicked() {
+                if ui.action(tr("Close Panel")).clicked() {
                     let _ = app.dock_command(ui.ctx(), craft_behavior::dock::Action::close(panel));
                     close = true;
                 }
                 let floating = crate::dock::WorkspaceExt::is_floating(&app.ui.dock, panel);
-                if !floating && ui.button(tr("Undock Panel")).clicked() {
+                if !floating && ui.action(tr("Undock Panel")).clicked() {
                     let r = crate::dock_ui::default_float_rect(ui.ctx().content_rect());
                     let _ = app.dock_command(ui.ctx(), craft_behavior::dock::Action::float(panel, r));
                     close = true;
@@ -377,16 +379,16 @@ pub(crate) fn panel_menu_area(app: &mut EffectcraftApp, ui: &mut egui::Ui) {
                 // egui embeds viewports (the web), floating windows stay in the page.
                 if !ui.ctx().embed_viewports() {
                     let windowed = app.in_panel_window(panel);
-                    if ui.button(if windowed { tr("Move Panel to Main Window") } else { tr("Move Panel to New Window") }).clicked() {
+                    if ui.action(if windowed { tr("Move Panel to Main Window") } else { tr("Move Panel to New Window") }).clicked() {
                         let _ = crate::menus::invoke(app, &ui.ctx().clone(), "window.panelWindow", serde_json::json!({"panel": panel, "window": !windowed}));
                         close = true;
                     }
                 }
-                if !floating && ui.button(if app.ui.maximized == Some(panel) { tr("Restore Panel Size") } else { tr("Maximize Panel") }).clicked() {
+                if !floating && ui.action(if app.ui.maximized == Some(panel) { tr("Restore Panel Size") } else { tr("Maximize Panel") }).clicked() {
                     app.toggle_maximize(panel);
                     close = true;
                 }
-                ui.separator();
+                ui.rule();
                 match panel {
                     PanelKind::Timeline => {
                         for (label, id) in [
@@ -395,12 +397,12 @@ pub(crate) fn panel_menu_area(app: &mut EffectcraftApp, ui: &mut egui::Ui) {
                             ("Enable Motion Blur", "motionBlur"),
                             ("Draft 3D", "draft3d"),
                         ] {
-                            if ui.button(label).clicked() {
+                            if ui.action(label).clicked() {
                                 let _ = app.session.execute("comp.setSwitch", serde_json::json!({"switch": id}));
                                 close = true;
                             }
                         }
-                        if ui.button(tr("Composition Settings…")).clicked() {
+                        if ui.action(tr("Composition Settings…")).clicked() {
                             let _ = dialogs::open_comp_settings(app);
                             close = true;
                         }
@@ -411,7 +413,7 @@ pub(crate) fn panel_menu_area(app: &mut EffectcraftApp, ui: &mut egui::Ui) {
                         let mut picked = None;
                         if let Some(comp) = comp {
                             picked = viewer::comp_entries(ui, &mut app.auto, &app.session, &scope, comp);
-                            ui.separator();
+                            ui.rule();
                         }
                         let params = serde_json::json!({});
                         // New Viewer and View Options… follow their registered commands' availability;
@@ -423,7 +425,7 @@ pub(crate) fn panel_menu_area(app: &mut EffectcraftApp, ui: &mut egui::Ui) {
                             ("safeMargins", "view.safeMargins", "Title/Action Safe", false),
                         ] {
                             let enabled = !registered || app.session.is_enabled(command);
-                            let response = ui.add_enabled(enabled, egui::Button::new(crate::i18n::context_item(command, &params, label)));
+                            let response = ui.add_enabled(enabled, crate::controls::Action::new(crate::i18n::context_item(command, &params, label)));
                             app.auto.add(&format!("{scope}.{key}"), response.rect, label);
                             if response.clicked() {
                                 picked = Some((command.to_owned(), params.clone()));
@@ -437,7 +439,7 @@ pub(crate) fn panel_menu_area(app: &mut EffectcraftApp, ui: &mut egui::Ui) {
                         }
                     }
                     _ => {
-                        ui.label(egui::RichText::new(crate::i18n::label(app, "window.panel", panel.title())).weak());
+                        ui.caption(egui::RichText::new(crate::i18n::label(app, "window.panel", panel.title())).weak());
                     }
                 }
             });

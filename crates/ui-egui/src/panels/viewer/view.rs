@@ -1,5 +1,6 @@
 use super::tools::draw_rigs;
 use super::{Align2, Color32, EffectcraftApp, EvalCtx, Rect, Sense, Stroke, StrokeKind, Tokens, View3D, json, multiview, pos2, three_d, vec2, vt, widgets};
+use crate::controls::EditorUi as _;
 use crate::frames::{FrameImage, FrameKey};
 
 /// Lay out the panes of View ▸ Switch View Layout in `full`, draw the inactive ones and return
@@ -381,7 +382,7 @@ fn pane_selector(
         ui.set_min_width(124.0);
         let mut chosen = None;
         for (k, c) in choices.iter().enumerate() {
-            let item = ui.selectable_label(views.is_chosen(comp, pos, c), super::choice_label(c));
+            let item = ui.choice(views.is_chosen(comp, pos, c), super::choice_label(c));
             let english = c.camera.as_ref().map_or_else(|| c.view.label(), |(_, name)| name.as_str());
             app.auto.add(&format!("viewer.view.{pane}.typeItem.{k}"), item.rect, english);
             if item.clicked() {

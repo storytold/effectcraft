@@ -5,13 +5,30 @@ use effectcraft_engine::Session;
 use effectcraft_ui_egui::EffectcraftApp;
 use egui::{Event, Pos2, Rect, pos2, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 
 // The pointer/geometry helpers are shared with the sibling menu and long-tail test modules:
 // `rect`, `click_at`, `move_to` and press-and-hold (`hold`) live in ui_menus, `drag` in ui_tail.
 use super::ui_menus::{click_at, move_to, press as hold, rect};
 use super::ui_tail::drag;
+
+/// AccessKit reports the visible part of a Craft menu item. Check it against
+/// the actual widget and use the full rectangle to track movement even when
+/// the whole entry is below the viewport.
+fn shortcuts_row(h: &Harness<'_, EffectcraftApp>, opened: &str) -> Rect {
+    let node = h.query_by_label_contains("Keyboard Shortcuts").expect(opened);
+    // AccessKit packs the local node id followed by its tree index.
+    let id = (u128::from(node.accesskit_node().id()) >> 64) as u64;
+    let row = h.ctx.viewport(|v| v.prev_pass.widgets.layers().flat_map(|(_, rows)| rows).find(|r| r.id.accesskit_id().0 == id).copied()).expect("command row");
+    let visible = node.rect();
+    if row.interact_rect.is_positive() {
+        assert!(visible.is_positive() && visible.intersects(row.interact_rect), "the exposed entry tracks its hit area: {visible:?}, {row:?}");
+    } else {
+        assert!(!visible.is_positive(), "the clipped entry is offscreen: {visible:?}");
+    }
+    row.rect
+}
 
 /// Open the demo project in a UI test harness with the requested window size.
 fn harness(w: f32, h: f32) -> Harness<'static, EffectcraftApp> {
@@ -55,11 +72,11 @@ fn a_menu_taller_than_the_window_scrolls() {
     assert!(!h.ctx.global_style().spacing.scroll.floating, "scroll bars show without hovering the list");
     let edit = rect(&h, "menu.Edit");
     click_at(&mut h, edit.center());
-    let last = h.query_by_label_contains("Keyboard Shortcuts").expect("the Edit menu is open").rect();
+    let last = shortcuts_row(&h, "the Edit menu is open");
     assert!(last.max.y > 520.0, "Edit is taller than the window ({last:?})");
     let first = h.query_by_label_contains("Quick Apply").expect("Quick Apply").rect();
     wheel(&mut h, first.center(), -2000.0);
-    let last = h.query_by_label_contains("Keyboard Shortcuts").expect("still open").rect();
+    let last = shortcuts_row(&h, "the Edit menu is open");
     assert!(last.min.y >= 0.0 && last.max.y <= 520.0, "scrolled into the window ({last:?})");
     click_at(&mut h, last.center());
     assert_eq!(h.state().dialog, Some(effectcraft_ui_egui::Dialog::Shortcuts), "the entry takes the click");
@@ -75,7 +92,7 @@ fn open_tall_edit(h: &mut Harness<'_, EffectcraftApp>, held: bool, opened: &str)
     } else {
         click_at(h, edit.center());
     }
-    let before = h.query_by_label_contains("Keyboard Shortcuts").expect(opened).rect();
+    let before = shortcuts_row(h, opened);
     assert!(before.max.y > 520.0, "Edit is taller than the window ({before:?})");
     let menu = open_popup(h);
     (before, menu)
@@ -94,7 +111,7 @@ fn holding_the_title_scrolls_the_menu_from_its_bottom_edge() {
     for step in 0..5 {
         move_to(&mut h, pos2(menu.center().x, menu.max.y - 6.0 - 6.0 * step as f32));
         h.run_steps(8);
-        let now = h.query_by_label_contains("Keyboard Shortcuts").expect("still open").rect();
+        let now = shortcuts_row(&h, "the Edit menu is open");
         if now.min.y < before.min.y {
             walked = true;
             break;
@@ -113,7 +130,7 @@ fn without_the_hold_the_edge_does_not_scroll_the_menu() {
     for step in 0..5 {
         move_to(&mut h, pos2(menu.center().x, menu.max.y - 6.0 - 6.0 * step as f32));
         h.run_steps(8);
-        let now = h.query_by_label_contains("Keyboard Shortcuts").expect("still open").rect();
+        let now = shortcuts_row(&h, "the Edit menu is open");
         let crawled = before.min.y - now.min.y;
         assert!(crawled < 60.0, "step {step}: the edge scrolled the menu with no title held down ({before:?} -> {now:?})");
     }
@@ -123,13 +140,13 @@ fn without_the_hold_the_edge_does_not_scroll_the_menu() {
 fn held_edit_crawl(h: &mut Harness<'_, EffectcraftApp>) -> Pos2 {
     let edit = rect(h, "menu.Edit");
     hold(h, edit.center());
-    let before = h.query_by_label_contains("Keyboard Shortcuts").expect("Edit opens on press").rect();
+    let before = shortcuts_row(h, "Edit stays open while browsing");
     let menu = open_popup(h);
     for step in 0..5 {
         let p = pos2(menu.center().x, menu.max.y - 6.0 - 6.0 * step as f32);
         move_to(h, p);
         h.run_steps(8);
-        let after = h.query_by_label_contains("Keyboard Shortcuts").expect("Edit stays open").rect();
+        let after = shortcuts_row(h, "Edit stays open while browsing");
         if after.min.y < before.min.y - 0.1 {
             return p;
         }
@@ -165,18 +182,18 @@ fn menu_edge_crawl_advances_once_on_replay_then_continues_at_a_later_time() {
     let time = h.ctx.input(|i| i.time) + 1.0 / 60.0;
     menu_at(&mut h, time);
     assert_eq!(h.output().platform_output.num_completed_passes, 2, "the actual menu was replayed");
-    let once = h.query_by_label_contains("Keyboard Shortcuts").unwrap().rect();
+    let once = shortcuts_row(&h, "the Edit menu is open");
     for _ in 0..3 {
         menu_at(&mut h, time);
-        assert_eq!(h.query_by_label_contains("Keyboard Shortcuts").unwrap().rect(), once, "same-time replay cannot queue another crawl");
+        assert_eq!(shortcuts_row(&h, "the Edit menu is open"), once, "same-time replay cannot queue another crawl");
     }
     let later = time + 1.0 / 60.0;
     menu_at(&mut h, later);
     menu_at(&mut h, later);
-    let advanced = h.query_by_label_contains("Keyboard Shortcuts").unwrap().rect();
+    let advanced = shortcuts_row(&h, "the Edit menu is open");
     assert!(advanced.min.y < once.min.y - 0.1, "a later input time advances the held menu ({once:?} -> {advanced:?})");
     menu_at(&mut h, later);
-    assert_eq!(h.query_by_label_contains("Keyboard Shortcuts").unwrap().rect(), advanced, "the later time also takes only one step");
+    assert_eq!(shortcuts_row(&h, "the Edit menu is open"), advanced, "the later time also takes only one step");
 }
 
 /// The actual menu viewport's vertical range, rather than its outer Area/frame rectangle.
@@ -197,10 +214,10 @@ fn menu_edge_crawl_is_bounded_stops_and_keeps_wheel_and_menu_state_independent()
     let mut h = harness(1200.0, 520.0);
     held_edit_crawl(&mut h);
     h.run_steps(180);
-    let bottom = h.query_by_label_contains("Keyboard Shortcuts").unwrap().rect();
+    let bottom = shortcuts_row(&h, "the Edit menu is open");
     assert!(bottom.max.y <= 520.0, "the last item is inside the viewport at the bottom ({bottom:?})");
     h.run_steps(20);
-    assert_eq!(h.query_by_label_contains("Keyboard Shortcuts").unwrap().rect(), bottom, "the bottom bound stops the crawl");
+    assert_eq!(shortcuts_row(&h, "the Edit menu is open"), bottom, "the bottom bound stops the crawl");
 
     let bar = menu_scrollbar(&h, "Edit");
     let x = bar.min.x - 12.0; // Inside the menu content, not on the scroll-bar track.
@@ -213,29 +230,29 @@ fn menu_edge_crawl_is_bounded_stops_and_keeps_wheel_and_menu_state_independent()
     h.run_steps(20);
     assert_eq!(h.query_by_label_contains("Quick Apply").unwrap().rect(), top, "the top bound stops the crawl");
 
-    let last_at_top = h.query_by_label_contains("Keyboard Shortcuts").unwrap().rect();
+    let last_at_top = shortcuts_row(&h, "the Edit menu is open");
     move_to(&mut h, pos2(x, bar.max.y - 6.0));
     h.run_steps(15);
-    let scrolled = h.query_by_label_contains("Keyboard Shortcuts").unwrap().rect();
+    let scrolled = shortcuts_row(&h, "the Edit menu is open");
     assert!(scrolled.min.y < last_at_top.min.y - 0.1, "the bottom band starts scrolling again ({last_at_top:?} -> {scrolled:?})");
     move_to(&mut h, pos2(x, bar.center().y));
     h.run_steps(2); // Consume the last one-shot target before checking the stopped menu.
-    let stopped = h.query_by_label_contains("Keyboard Shortcuts").unwrap().rect();
+    let stopped = shortcuts_row(&h, "the Edit menu is open");
     h.run_steps(20);
-    assert_eq!(h.query_by_label_contains("Keyboard Shortcuts").unwrap().rect(), stopped, "leaving the band stops the crawl");
+    assert_eq!(shortcuts_row(&h, "the Edit menu is open"), stopped, "leaving the band stops the crawl");
     assert!(
         last_at_top.min.y > stopped.min.y + 1.0,
         "there is upward wheel room: bottom {bottom:?}, top {last_at_top:?}, resumed {scrolled:?}, stopped {stopped:?}"
     );
     wheel(&mut h, pos2(x, bar.center().y), 120.0);
-    let wheeled_up = h.query_by_label_contains("Keyboard Shortcuts").unwrap().rect();
+    let wheeled_up = shortcuts_row(&h, "the Edit menu is open");
     assert!(
         wheeled_up.min.y > stopped.min.y + 1.0,
         "upward wheel input moves the menu after the one-shot target: bottom {bottom:?}, top {last_at_top:?}, resumed {scrolled:?}, stopped {stopped:?}, wheeled {wheeled_up:?}"
     );
     assert!(wheeled_up.min.y > bottom.min.y + 1.0, "there is downward wheel room ({bottom:?} -> {wheeled_up:?})");
     wheel(&mut h, pos2(x, bar.center().y), -120.0);
-    let wheeled = h.query_by_label_contains("Keyboard Shortcuts").unwrap().rect();
+    let wheeled = shortcuts_row(&h, "the Edit menu is open");
     assert!(
         wheeled.min.y < wheeled_up.min.y - 1.0,
         "wheel input still moves the menu after the one-shot target ({wheeled_up:?} -> {wheeled:?}); bottom {bottom:?}, top {last_at_top:?}, resumed {scrolled:?}, stopped {stopped:?}"

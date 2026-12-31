@@ -2,7 +2,12 @@
 //! composition duration, Open New Composition), the Composition Navigator bar above the viewer
 //! (the flow of nested comps, click to open) and the Composition Mini-Flowchart popup (Tab).
 
+use crate::controls::EditorUi as _;
 use crate::i18n::{tr, tr_args};
+use craft_ui::{
+    choice::{Radio, RadioGroup},
+    contract::{Bind, Props, ShowContainer},
+};
 use effectcraft_engine::project::{ItemId, LayerSource, Project};
 use egui::{Align2, Color32, Rect, Sense, Stroke, pos2, vec2};
 use serde::{Deserialize, Serialize};
@@ -115,32 +120,35 @@ pub fn dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     let (mut ok, mut cancel) = (false, false);
     super::dialogs::modal(ctx, "Pre-compose", vec2(520.0, 360.0), t, |ui| {
         ui.horizontal(|ui| {
-            ui.label(tr("New composition name:"));
-            let r = ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(260.0));
-            crate::widgets::focus_on_open(ui.ctx(), &r, &d.name);
+            ui.caption(tr("New composition name:"));
+            let (r, submitted, escaped) = crate::controls::Input::new(&mut d.name).desired_width(260.0).name(ui);
+            ok |= submitted;
+            cancel |= escaped;
             app.auto.add("dialog.precompose.name", r.rect, "New composition name");
         });
         ui.add_space(10.0);
-        ui.add_enabled_ui(d.can_leave, |ui| {
-            let r = ui.radio_value(&mut d.leave, true, tr_args("Leave all attributes in \"{}\"", &[&d.layer_name]));
-            app.auto.add("dialog.precompose.leave", r.rect, "Leave all attributes");
-            ui.label(
-                egui::RichText::new(format!(
-                    "Use this option to create a new intermediate composition with only \"{}\" in it. The new composition will become the source to the current layer.",
-                    d.layer_name
-                ))
-                .color(t.text_dim)
-                .size(11.0),
+        RadioGroup::new(tr("Pre-compose"), Bind::bound(&mut d.leave)).show(ui, |ui, _| {
+            ui.add_enabled_ui(d.can_leave, |ui| {
+                let r = crate::controls::radio(ui, Radio::new(true).label(tr_args("Leave all attributes in \"{}\"", &[&d.layer_name])));
+                app.auto.add("dialog.precompose.leave", r.rect, "Leave all attributes");
+                ui.caption(
+                    egui::RichText::new(format!(
+                        "Use this option to create a new intermediate composition with only \"{}\" in it. The new composition will become the source to the current layer.",
+                        d.layer_name
+                    ))
+                    .color(t.text_dim)
+                    .size(11.0),
+                );
+            });
+            ui.add_space(6.0);
+            let r = crate::controls::radio(ui, Radio::new(false).label(tr("Move all attributes into the new composition")));
+            app.auto.add("dialog.precompose.move", r.rect, "Move all attributes");
+            ui.caption(
+                egui::RichText::new(tr("Use this option to place the currently selected layers together into a new intermediate composition."))
+                    .color(t.text_dim)
+                    .size(11.0),
             );
         });
-        ui.add_space(6.0);
-        let r = ui.radio_value(&mut d.leave, false, "Move all attributes into the new composition");
-        app.auto.add("dialog.precompose.move", r.rect, "Move all attributes");
-        ui.label(
-            egui::RichText::new(tr("Use this option to place the currently selected layers together into a new intermediate composition."))
-                .color(t.text_dim)
-                .size(11.0),
-        );
         ui.add_space(4.0);
         ui.add_enabled_ui(!d.leave, |ui| {
             let r = crate::widgets::labelled_checkbox(ui, &mut d.adjust, tr("Adjust composition duration to the time span of the selected layers"));
@@ -151,12 +159,12 @@ pub fn dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         app.auto.add("dialog.precompose.open", r.rect, "Open New Composition");
         ui.add_space(14.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let r = ui.add(egui::Button::new(egui::RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent));
+            let r = ui.add(crate::controls::Action::new(egui::RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent));
             app.auto.add("dialog.precompose.ok", r.rect, "OK");
-            ok = r.clicked();
-            let r = ui.button(tr("Cancel"));
+            ok |= r.clicked();
+            let r = ui.action(tr("Cancel"));
             app.auto.add("dialog.precompose.cancel", r.rect, "Cancel");
-            cancel = r.clicked();
+            cancel |= r.clicked();
         });
     });
     app.dialog_state.precompose = d.clone();

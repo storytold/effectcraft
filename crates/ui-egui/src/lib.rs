@@ -27,6 +27,7 @@ pub(crate) mod capture;
 pub mod channel;
 pub mod color_picker;
 pub mod control;
+mod controls;
 pub mod credits;
 pub mod display_gpu;
 pub mod dock;

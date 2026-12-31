@@ -1,7 +1,12 @@
 //! Animation dialogs: Keyframe Velocity, Keyframe Interpolation and Time Stretch. Each one is
 //! pre-filled from the engine (`keys.info`, the layer) and commits through one engine command.
 
+use crate::controls::EditorUi as _;
 use crate::i18n::tr;
+use craft_ui::{
+    choice::{Radio, RadioGroup},
+    contract::{Bind, Props, ShowContainer},
+};
 use egui::{Color32, vec2};
 use serde_json::{Value, json};
 
@@ -115,10 +120,10 @@ fn buttons(ui: &mut egui::Ui, app: &mut EffectcraftApp, t: &Tokens, prefix: &str
     let (mut ok, mut cancel) = (false, false);
     ui.add_space(14.0);
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        let r = ui.add(egui::Button::new(egui::RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent));
+        let r = ui.add(crate::controls::Action::new(egui::RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent));
         app.auto.add(&format!("{prefix}.ok"), r.rect, "OK");
         ok = r.clicked();
-        let r = ui.button(tr("Cancel"));
+        let r = ui.action(tr("Cancel"));
         app.auto.add(&format!("{prefix}.cancel"), r.rect, "Cancel");
         cancel = r.clicked();
     });
@@ -133,8 +138,7 @@ struct DragSpec<'a> {
 }
 
 fn drag(ui: &mut egui::Ui, app: &mut EffectcraftApp, id: &str, v: &mut f64, spec: DragSpec, enabled: bool) {
-    let r =
-        ui.add_enabled(enabled, crate::widgets::drag_value(egui::DragValue::new(v).speed(spec.speed).range(spec.range).max_decimals(2).suffix(spec.suffix)));
+    let r = ui.add_enabled(enabled, crate::controls::Number::new(v).step(spec.speed).range(spec.range).precision(2).unit(spec.suffix));
     app.auto.add(id, r.rect, id);
 }
 
@@ -145,21 +149,21 @@ pub fn velocity(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     let h = 250.0 + 2.0 * 26.0 * d.dims as f32;
     super::dialogs::modal(ctx, &title, vec2(440.0, h), t, |ui| {
         for (label, out) in [("Incoming Velocity", false), ("Outgoing Velocity", true)] {
-            ui.label(egui::RichText::new(label).font(Tokens::medium(12.5)));
+            ui.caption(egui::RichText::new(label).font(Tokens::medium(12.5)));
             let enabled = if out { d.has_out } else { d.has_in };
             egui::Grid::new(("vel", out)).num_columns(3).spacing([12.0, 6.0]).show(ui, |ui| {
                 for dim in 0..d.dims {
                     let tag = if d.dims > 1 { format!("Dimension {}", ["X", "Y", "Z", "W"][dim.min(3)]) } else { String::new() };
-                    ui.label(egui::RichText::new(tag).color(t.text_dim));
+                    ui.caption(egui::RichText::new(tag).color(t.text_dim));
                     let side = if out { "out" } else { "in" };
                     ui.horizontal(|ui| {
-                        ui.label(tr("Speed:"));
+                        ui.caption(tr("Speed:"));
                         let v = if out { &mut d.out_speed[dim] } else { &mut d.in_speed[dim] };
                         drag(ui, app, &format!("dialog.velocity.{side}Speed.{dim}"), v, DragSpec { speed: 1.0, range: -1e7..=1e7, suffix: "" }, enabled);
-                        ui.label(egui::RichText::new(&d.units).color(t.text_dim));
+                        ui.caption(egui::RichText::new(&d.units).color(t.text_dim));
                     });
                     ui.horizontal(|ui| {
-                        ui.label(tr("Influence:"));
+                        ui.caption(tr("Influence:"));
                         let v = if out { &mut d.out_inf[dim] } else { &mut d.in_inf[dim] };
                         drag(ui, app, &format!("dialog.velocity.{side}Influence.{dim}"), v, DragSpec { speed: 0.2, range: 0.1..=100.0, suffix: " %" }, enabled);
                     });
@@ -199,9 +203,9 @@ pub fn velocity(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
 fn combo(ui: &mut egui::Ui, app: &mut EffectcraftApp, id: &str, sel: &mut usize, opts: &[&str], enabled: bool) {
     ui.add_enabled_ui(enabled, |ui| {
         // The options are the English source strings; the automation id and label stay English.
-        let r = egui::ComboBox::from_id_salt(id).width(200.0).selected_text(tr(opts[*sel])).show_ui(ui, |ui| {
+        let r = crate::controls::Picker::new(id).width(200.0).selected_text(tr(opts[*sel])).show_ui(ui, |ui| {
             for (i, o) in opts.iter().enumerate() {
-                ui.selectable_value(sel, i, tr(o));
+                ui.choose(sel, i, tr(o));
             }
         });
         app.auto.add(id, r.response.rect, id);
@@ -213,18 +217,18 @@ pub fn interpolation(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) 
     let (mut ok, mut cancel) = (false, false);
     super::dialogs::modal(ctx, "Keyframe Interpolation", vec2(440.0, 250.0), t, |ui| {
         egui::Grid::new("interp-grid").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
-            ui.label(tr("Temporal Interpolation:"));
+            ui.caption(tr("Temporal Interpolation:"));
             combo(ui, app, "dialog.interpolation.temporal", &mut d.temporal, &TEMPORAL.map(|x| x.0), true);
             ui.end_row();
-            ui.label(tr("Spatial Interpolation:"));
+            ui.caption(tr("Spatial Interpolation:"));
             combo(ui, app, "dialog.interpolation.spatial", &mut d.spatial, &SPATIAL.map(|x| x.0), d.has_spatial);
             ui.end_row();
-            ui.label(tr("Roving:"));
+            ui.caption(tr("Roving:"));
             combo(ui, app, "dialog.interpolation.roving", &mut d.roving, &ROVING, d.has_spatial);
             ui.end_row();
         });
         ui.add_space(6.0);
-        ui.label(egui::RichText::new(format!("{} keyframe{} selected", d.count, if d.count == 1 { "" } else { "s" })).color(t.text_dim));
+        ui.caption(egui::RichText::new(format!("{} keyframe{} selected", d.count, if d.count == 1 { "" } else { "s" })).color(t.text_dim));
         (ok, cancel) = buttons(ui, app, t, "dialog.interpolation");
     });
     app.dialog_state.interp = d.clone();
@@ -255,12 +259,12 @@ pub fn time_stretch(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     let mut d = app.dialog_state.stretch.clone();
     let (mut ok, mut cancel) = (false, false);
     super::dialogs::modal(ctx, "Time Stretch", vec2(420.0, 300.0), t, |ui| {
-        ui.label(egui::RichText::new(tr("Stretch")).font(Tokens::medium(12.5)));
+        ui.caption(egui::RichText::new(tr("Stretch")).font(Tokens::medium(12.5)));
         egui::Grid::new("stretch-grid").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
-            ui.label(tr("Original Duration:"));
-            ui.label(format!("{:.2} s", d.orig_duration));
+            ui.caption(tr("Original Duration:"));
+            ui.caption(format!("{:.2} s", d.orig_duration));
             ui.end_row();
-            ui.label(tr("Stretch Factor:"));
+            ui.caption(tr("Stretch Factor:"));
             let before = d.percent;
             drag(
                 ui,
@@ -274,7 +278,7 @@ pub fn time_stretch(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 d.duration = d.orig_duration * d.percent.abs() / d.orig_percent.abs();
             }
             ui.end_row();
-            ui.label(tr("New Duration:"));
+            ui.caption(tr("New Duration:"));
             let before = d.duration;
             drag(ui, app, "dialog.timeStretch.duration", &mut d.duration, DragSpec { speed: 0.05, range: 0.01..=100000.0, suffix: " s" }, true);
             if (before - d.duration).abs() > 1e-9 && d.orig_duration > 1e-9 {
@@ -288,11 +292,13 @@ pub fn time_stretch(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             ui.end_row();
         });
         ui.add_space(10.0);
-        ui.label(egui::RichText::new(tr("Hold In Place")).font(Tokens::medium(12.5)));
-        for (i, l) in ["Layer In-point", "Current Frame", "Layer Out-point"].into_iter().enumerate() {
-            let r = ui.radio_value(&mut d.hold, i, l);
-            app.auto.add(&format!("dialog.timeStretch.hold.{i}"), r.rect, l);
-        }
+        ui.caption(egui::RichText::new(tr("Hold In Place")).font(Tokens::medium(12.5)));
+        RadioGroup::new(tr("Hold In Place"), Bind::bound(&mut d.hold)).show(ui, |ui, _| {
+            for (i, l) in ["Layer In-point", "Current Frame", "Layer Out-point"].into_iter().enumerate() {
+                let r = crate::controls::radio(ui, Radio::new(i).label(tr(l)));
+                app.auto.add(&format!("dialog.timeStretch.hold.{i}"), r.rect, l);
+            }
+        });
         (ok, cancel) = buttons(ui, app, t, "dialog.timeStretch");
     });
     app.dialog_state.stretch = d.clone();

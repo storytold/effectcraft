@@ -1,5 +1,6 @@
 //! Small custom widgets in the motion-graphics app visual language.
 
+use crate::controls::EditorUi as _;
 use egui::{Align2, Color32, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
 use effectcraft_project::ParamUi;
@@ -673,8 +674,8 @@ impl<'a> DragCheckbox<'a> {
 impl egui::Widget for DragCheckbox<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let before = *self.value;
-        let mut response = ui.add(egui::Checkbox::new(self.value, self.text));
-        // egui changes on release; our shared gesture changes on press and entry.
+        let mut response = ui.check(self.value, self.text);
+        // The checkbox changes on release; our shared gesture changes on press and entry.
         *self.value = before;
         response.flags.remove(egui::response::Flags::CHANGED);
         if response.clicked() {
@@ -1072,35 +1073,9 @@ pub fn check_label(on: bool, label: &str) -> String {
     if on { format!("✓ {label}") } else { format!("   {label}") }
 }
 
-/// The atom id of [`label_swatch`]'s slot inside a button, which [`paint_label_swatch`] looks
-/// up on the laid-out button.
-fn label_swatch_id() -> egui::IdSalt {
-    egui::IdSalt::new("label-swatch")
-}
-
-/// The colour swatch of a Label menu row, as an atom for its button: Label menus show each
-/// label's colour before its name (After Effects), so a label is picked by its colour. Paint it
-/// with [`paint_label_swatch`] once the button is laid out.
-pub fn label_swatch() -> egui::Atom<'static> {
-    egui::Atom::custom(label_swatch_id(), vec2(12.0, 12.0))
-}
-
-/// Paint the [`label_swatch`] of a laid-out button: label `l`'s colour, an empty box for None.
-pub fn paint_label_swatch(ui: &Ui, out: &egui::WidgetAtomResponse, l: effectcraft_engine::color::Label, t: &Tokens) {
-    let Some(r) = out.rect(label_swatch_id()) else { return };
-    let r = Rect::from_center_size(r.center(), vec2(11.0, 11.0));
-    if l == effectcraft_engine::color::Label::None {
-        ui.painter().rect_stroke(r, 2.0, Stroke::new(1.0, t.text_dim), StrokeKind::Inside);
-    } else {
-        ui.painter().rect_filled(r, 2.0, t.label(l));
-    }
-}
-
 /// A Label menu row: label `l`'s swatch then `name`, highlighted when it is the `current` label.
 pub fn label_entry(ui: &mut Ui, l: effectcraft_engine::color::Label, name: &str, current: bool, t: &Tokens) -> Response {
-    let out = egui::Button::selectable(current, (label_swatch(), name)).atom_ui(ui);
-    paint_label_swatch(ui, &out, l, t);
-    out.response
+    ui.add(crate::controls::Action::choice(current, name).label_color(l, t))
 }
 
 /// The open label menu `id` at `pos` (open it with [`open_popup`]): every label's swatch and its
@@ -1176,9 +1151,9 @@ pub fn popup_menu(ui: &mut Ui, id: egui::Id, pos: egui::Pos2, options: &[String]
         ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
             for (i, o) in options.iter().enumerate() {
                 if o == "-" {
-                    ui.separator();
+                    ui.rule();
                 } else {
-                    let r = ui.add(egui::Button::selectable(current == Some(i), o).wrap());
+                    let r = ui.add(crate::controls::Action::choice(current == Some(i), o).wrap());
                     // The keyboard starts on the current entry (the first one, with none current).
                     if current == Some(i) || (current.is_none() && first) {
                         focus_when_opened(ui, id, &r);
@@ -1278,7 +1253,7 @@ fn popup_list_anchored<R>(
     let area_id = id.with("area");
     let first_layout = ui.ctx().memory(|m| m.area_rect(area_id)).is_none();
     let mut chosen = None;
-    // A bottom pivot moves the top edge with the height, so a list that grew since last frame
+    // A popup moves when the measured content differs from the estimate. A list that grew since last frame
     // is laid out again at its new height rather than drawn one frame off its rect.
     let area = egui::Area::new(area_id).order(egui::Order::Foreground).pivot(pivot).fixed_pos(pos).max_height_from_constrain(above).show(ui.ctx(), |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
@@ -1290,7 +1265,7 @@ fn popup_list_anchored<R>(
             });
         });
     });
-    if above && first_layout {
+    if first_layout {
         // The first pass only measures the list, drawn off the spot it ends up at: lay it out
         // again in this frame, so the rows (and what is registered for them) are where they stay.
         ui.ctx().request_discard("popup list measured");

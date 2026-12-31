@@ -4,6 +4,7 @@
 //! `layerStyles/<style>/<property>` property, so the viewer previews live; Cancel rolls the
 //! edits made in the dialog back, OK keeps them (one undo step per control drag).
 
+use crate::controls::EditorUi as _;
 use crate::i18n::tr;
 use effectcraft_engine::commands::expr_tools::eval_ctx;
 use effectcraft_engine::commands::text_edit::active_editor_snapshot;
@@ -102,9 +103,9 @@ fn control(ui: &mut egui::Ui, p: &Property, v: &KV) -> (egui::Response, Option<V
         }
         (KV::Enum(i), ParamUi::Popup { options }) => {
             let mut sel = *i as usize;
-            let r = egui::ComboBox::from_id_salt(("ls-popup", p.uid)).selected_text(options.get(sel).cloned().unwrap_or_default()).show_ui(ui, |ui| {
+            let r = crate::controls::Picker::new(("ls-popup", p.uid)).selected_text(options.get(sel).cloned().unwrap_or_default()).show_ui(ui, |ui| {
                 for (k, o) in options.iter().enumerate() {
-                    ui.selectable_value(&mut sel, k, o);
+                    ui.choose(&mut sel, k, o);
                 }
             });
             (r.response, (sel != *i as usize).then(|| json!(sel)))
@@ -118,10 +119,10 @@ fn control(ui: &mut egui::Ui, p: &Property, v: &KV) -> (egui::Response, Option<V
                     crate::pointer_wrap::track_typing(&r);
                     r
                 }
-                ParamUi::Percent => ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut y).speed(0.5).suffix("%"))),
-                ParamUi::Angle => ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut y).speed(0.5).suffix("°"))),
-                ParamUi::Pixels => ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut y).speed(0.25).suffix(" px"))),
-                _ => ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut y).speed(0.1))),
+                ParamUi::Percent => ui.add(crate::controls::Number::new(&mut y).step(0.5).unit("%")),
+                ParamUi::Angle => ui.add(crate::controls::Number::new(&mut y).step(0.5).unit("°")),
+                ParamUi::Pixels => ui.add(crate::controls::Number::new(&mut y).step(0.25).unit(" px")),
+                _ => ui.add(crate::controls::Number::new(&mut y).step(0.1)),
             };
             let changed = r.changed() && y != *x;
             (r, changed.then(|| json!(y)))
@@ -132,7 +133,7 @@ fn control(ui: &mut egui::Ui, p: &Property, v: &KV) -> (egui::Response, Option<V
             let changed = r.changed();
             (r, changed.then(|| json!(rgb)))
         }
-        _ => (ui.label(egui::RichText::new(format!("{v:?}").chars().take(24).collect::<String>()).weak()), None),
+        _ => (ui.caption(egui::RichText::new(format!("{v:?}").chars().take(24).collect::<String>()).weak()), None),
     }
 }
 
@@ -159,12 +160,12 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         let (mut body, body_h) = super::dialogs::above_footer(ui, height, |foot| {
             foot.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let ok = ui.button(tr("OK"));
+                    let ok = ui.action(tr("OK"));
                     app.auto.add("dialog.layerStyle.ok", ok.rect, "OK");
                     if ok.clicked() {
                         close = Some(true);
                     }
-                    let cancel = ui.button(tr("Cancel"));
+                    let cancel = ui.action(tr("Cancel"));
                     app.auto.add("dialog.layerStyle.cancel", cancel.rect, "Cancel");
                     if cancel.clicked() {
                         close = Some(false);
@@ -195,7 +196,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                             } else {
                                 ui.add_space(24.0);
                             }
-                            let r = ui.selectable_label(sel == id, name);
+                            let r = ui.choice(sel == id, name);
                             if r.clicked() {
                                 app.dialog_state.layer_style.selected = id.to_string();
                             }
@@ -205,18 +206,18 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                     }
                 });
             });
-            ui.separator();
+            ui.rule();
             // Controls of the selected style.
             ui.vertical(|ui| {
                 let name = if sel == BLENDING { "Blending Options" } else { STYLES.iter().find(|s| s.0 == sel).map(|s| s.1).unwrap_or("") };
-                let head = ui.label(egui::RichText::new(name).font(Tokens::semibold(13.0)));
+                let head = ui.caption(egui::RichText::new(name).font(Tokens::semibold(13.0)));
                 app.auto.add("dialog.layerStyle.page", head.rect, &sel);
                 ui.add_space(6.0);
                 // A layer with no styles still shows Blending Options, with the values the Layer
                 // Styles group would start from; the first change creates the group (#1389).
                 let missing = blending_template.as_ref().filter(|_| sel == BLENDING && styles.is_none());
                 let Some(g) = styles.as_ref().and_then(|s| s.sub(&sel)).or(missing) else {
-                    ui.label(egui::RichText::new(tr("Not applied: tick it in the list to add it.")).weak());
+                    ui.caption(egui::RichText::new(tr("Not applied: tick it in the list to add it.")).weak());
                     return;
                 };
                 // Both ways, in the room left under the heading: in a narrow window (or at a high UI
@@ -234,7 +235,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                                 if matches!(p.ui, ParamUi::Hidden) {
                                     return;
                                 }
-                                let lbl = ui.label(&p.name);
+                                let lbl = ui.caption(&p.name);
                                 // The Global Light switch and its Blending Options values are read where
                                 // the linked rows read them: an expression on them shows its result here
                                 // too, not the stored value.
@@ -243,7 +244,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                                     // The Gradient Editor, over this dialog (a style the dialog
                                     // only shows has no property to edit yet).
                                     let path = g.match_path_of(p.uid).unwrap_or_default();
-                                    let r = ui.add_enabled(missing.is_none(), egui::Button::new(tr("Edit Gradient…")));
+                                    let r = ui.add_enabled(missing.is_none(), crate::controls::Action::new(tr("Edit Gradient…")));
                                     if r.clicked() {
                                         actions.push(("prop.editGradient".into(), json!({"layer": lid, "prop": p.uid})));
                                         app.dialog_state.layer_style.gradient_open = true;

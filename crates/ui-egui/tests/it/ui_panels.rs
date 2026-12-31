@@ -587,28 +587,51 @@ fn transition_presets_apply_from_effects_and_presets() {
 /// applies once the button is released.
 #[test]
 fn ui_scale_applies_when_the_drag_ends() {
-    let mut h = harness();
-    open_settings(&mut h);
-    let e = h.state().auto.find("settings.appearance.uiScale").expect("the UI Scale field");
-    let from = pos2(e.rect[0] + e.rect[2] / 2.0, e.rect[1] + e.rect[3] / 2.0);
-    h.input_mut().events.push(Event::PointerMoved(from));
-    h.input_mut().events.push(Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
-    h.step();
-    for k in 1..=8 {
-        h.input_mut().events.push(Event::PointerMoved(from + egui::vec2(10.0 * k as f32, 0.0)));
+    for step in [egui::vec2(10.0, 0.0), egui::vec2(5.0, -5.0)] {
+        let mut h = harness();
+        open_settings(&mut h);
+        let e = h.state().auto.find("settings.appearance.uiScale").expect("the UI Scale field");
+        let from = pos2(e.rect[0] + e.rect[2] / 2.0, e.rect[1] + e.rect[3] / 2.0);
+        h.input_mut().events.push(Event::PointerMoved(from));
+        h.input_mut().events.push(Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
         h.step();
-        assert_eq!(scale(&h), (100, 1.0), "nothing applies mid-drag");
+        for k in 1..=8 {
+            h.input_mut().events.push(Event::PointerMoved(from + step * k as f32));
+            h.step();
+            assert_eq!(scale(&h), (100, 1.0), "nothing applies mid-drag");
+        }
+        h.input_mut().events.push(Event::PointerButton {
+            pos: from + step * 8.0,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        });
+        h.run_steps(4);
+        let (pct, zoom) = scale(&h);
+        assert!(pct == 120 && (zoom - pct as f32 / 100.0).abs() < 1e-6, "applied on release: {pct} {zoom}");
+        click(&mut h, "settings.cancel");
+        h.run_steps(2);
+        assert_eq!(scale(&h), (100, 1.0));
     }
-    h.input_mut().events.push(Event::PointerButton {
-        pos: from + egui::vec2(80.0, 0.0),
-        button: egui::PointerButton::Primary,
-        pressed: false,
-        modifiers: Default::default(),
-    });
+}
+
+/// Long VR environment names in the VR Comp Editor stay inside the panel's bounds and remain
+/// selectable.
+#[test]
+fn vr_editor_keeps_long_environment_names_inside_the_panel() {
+    let mut h = harness();
+    let first = h.state_mut().session.execute("comp.vr.createEnvironment", json!({"size": 64})).unwrap()["output"].as_u64().unwrap();
+    let second = h.state_mut().session.execute("comp.vr.createEnvironment", json!({"size": 64})).unwrap()["output"].as_u64().unwrap();
+    let long_name = "Very Long 360 VR Environment Comp Output Name That Exceeds The Panel Width";
+    h.state_mut().session.execute("project.rename", json!({"item": second, "name": long_name})).unwrap();
+    h.state_mut().show_panel(effectcraft_ui_egui::dock::PanelKind::VrCompEditor);
     h.run_steps(4);
-    let (pct, zoom) = scale(&h);
-    assert!(pct > 100 && (zoom - pct as f32 / 100.0).abs() < 1e-6, "applied on release: {pct} {zoom}");
-    click(&mut h, "settings.cancel");
-    h.run_steps(2);
-    assert_eq!(scale(&h), (100, 1.0));
+    let panel = h.state().auto.find("panel.VrCompEditor").expect("VR Comp Editor panel").rect;
+    let first_r = h.state().auto.find(&format!("vrEditor.env.{first}")).expect("first env").rect;
+    let second_r = h.state().auto.find(&format!("vrEditor.env.{second}")).expect("long env").rect;
+    assert!(second_r[0] >= panel[0] && second_r[0] + second_r[2] <= panel[0] + panel[2], "long env {second_r:?} overflows panel {panel:?}");
+    assert!(second_r[2] > first_r[2], "long env uses the available panel width");
+    click(&mut h, &format!("vrEditor.env.{second}"));
+    click(&mut h, "vrEditor.open");
+    assert_eq!(h.state().session.active_comp_id().map(|id| id.0), Some(second), "clicking the constrained long choice selects that environment");
 }

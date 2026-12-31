@@ -2,6 +2,7 @@
 //! Character and Paragraph panels show and change the selected text (creating style runs);
 //! otherwise they show the first selected text layer and apply to every selected text layer.
 
+use crate::controls::EditorUi as _;
 use crate::i18n::tr;
 use effectcraft_engine::keyframe::{BaselineOption, Composer, Direction, FigureStyle, FigureWidth, Justify, Kerning, LineJoin, TextDoc};
 use effectcraft_engine::render::EvalCtx;
@@ -519,7 +520,7 @@ fn opentype_popup(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui::Id, pos
     let area = egui::Area::new(id.with("area")).order(egui::Order::Foreground).fixed_pos(pos).show(ui.ctx(), |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             ui.set_min_width(230.0);
-            ui.label(egui::RichText::new(format!("{} {}", doc.font, doc.style)).small().color(t.text_dim));
+            ui.caption(egui::RichText::new(format!("{} {}", doc.font, doc.style)).small().color(t.text_dim));
             let toggles: [(&str, &str, bool, &[&str]); 12] = [
                 ("ligatures", "Standard Ligatures", doc.ligatures, &["liga", "clig"]),
                 ("discretionaryLigatures", "Discretionary Ligatures", o.discretionary_ligatures, &["dlig"]),
@@ -543,14 +544,14 @@ fn opentype_popup(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui::Id, pos
                     (false, true) => format!("{label}  (synthesized)"),
                     (false, false) => format!("{label}  (not in font)"),
                 };
-                let r = ui.selectable_label(on, egui::RichText::new(text).color(if avail { t.text } else { t.text_faint }));
+                let r = ui.choice(on, egui::RichText::new(text).color(if avail { t.text } else { t.text_faint }));
                 rects.push((format!("character.opentype.{key}"), r.rect, label.to_string()));
                 if r.clicked() {
                     actions.push(json!({key: !on}));
                 }
             }
-            ui.separator();
-            ui.label(egui::RichText::new(tr("Figures")).small().color(t.text_dim));
+            ui.rule();
+            ui.caption(egui::RichText::new(tr("Figures")).small().color(t.text_dim));
             let figs = [
                 ("default", "Default Figure Style", FigureStyle::Default, FigureWidth::Default),
                 ("tabularLining", "Tabular Lining", FigureStyle::Lining, FigureWidth::Tabular),
@@ -560,14 +561,14 @@ fn opentype_popup(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui::Id, pos
             ];
             for (key, label, st, fw) in figs {
                 let on = o.figure_style == st && o.figure_width == fw;
-                let r = ui.selectable_label(on, label);
+                let r = ui.choice(on, label);
                 rects.push((format!("character.opentype.figures.{key}"), r.rect, label.to_string()));
                 if r.clicked() {
                     actions.push(json!({"figures": key}));
                 }
             }
-            ui.separator();
-            ui.label(egui::RichText::new(tr("Stylistic Sets")).small().color(t.text_dim));
+            ui.rule();
+            ui.caption(egui::RichText::new(tr("Stylistic Sets")).small().color(t.text_dim));
             egui::Grid::new(id.with("sets")).spacing(vec2(3.0, 3.0)).show(ui, |ui| {
                 for n in 1..=20u32 {
                     let key = format!("ss{n:02}");
@@ -575,7 +576,7 @@ fn opentype_popup(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui::Id, pos
                     let avail = has(&key);
                     let r = ui.add_sized(
                         vec2(38.0, 20.0),
-                        egui::Button::selectable(on, egui::RichText::new(format!("{n}")).color(if avail || on { t.text } else { t.text_faint })),
+                        crate::controls::Action::choice(on, egui::RichText::new(format!("{n}")).color(if avail || on { t.text } else { t.text_faint })),
                     );
                     rects.push((format!("character.opentype.{key}"), r.rect, format!("Stylistic Set {n}")));
                     if r.clicked() {
@@ -901,18 +902,18 @@ pub(super) fn font_picker(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui:
         }
         let mut chosen = entered;
         if filtered.is_empty() {
-            let r = ui.label(tr("No matching fonts"));
+            let r = ui.caption(tr("No matching fonts"));
             app.auto.add(&format!("{auto}.empty"), r.rect, "No matching fonts");
         }
         let mut was_recent = false;
         for (index, r) in filtered.iter().enumerate() {
             if all && was_recent && !r.recent {
-                ui.separator();
+                ui.rule();
             }
             was_recent = r.recent;
             let row_width = ui.available_width();
             let label_width = if preview { (row_width - 100.0).max(40.0) } else { row_width };
-            let resp = ui.add_sized([row_width, 24.0], egui::Button::selectable(index == selected, ""));
+            let resp = ui.add_sized([row_width, 24.0], crate::controls::Action::choice(index == selected, ""));
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), index == selected, &r.display));
             let label_rect = Rect::from_min_size(resp.rect.min + vec2(5.0, 0.0), vec2(label_width - 5.0, resp.rect.height()));
             let name = drawn_font_name(ui.ctx(), r);

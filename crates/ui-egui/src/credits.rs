@@ -2,7 +2,9 @@
 //! with recorded consent) and the AI models that helped. The tables are baked into the binary by
 //! build.rs from contributors/contributors.json; nothing is read at run time.
 
+use crate::controls::EditorUi as _;
 use crate::i18n::{tr, tr_args};
+use craft_ui::{buttons::Link, contract::Show};
 use std::cmp::Ordering;
 
 use egui::RichText;
@@ -243,19 +245,19 @@ pub fn contributors_ui(ui: &mut egui::Ui, auto: &mut Registry) {
     let id = egui::Id::unique("credits_view");
     let mut v = ui.data_mut(|d| d.get_temp::<View>(id)).unwrap_or_default();
     ui.horizontal_wrapped(|ui| {
-        ui.label(tr("Show"));
+        ui.caption(tr("Show"));
         for m in NameMode::ALL {
-            let r = ui.selectable_label(v.names == m, tr(m.label()));
+            let r = ui.choice(v.names == m, tr(m.label()));
             auto.add(&format!("about.credits.show.{}", m.id()), r.rect, m.label());
             if r.clicked() {
                 v.names = m;
             }
         }
-        ui.separator();
-        ui.label(tr("Sort"));
-        let combo = egui::ComboBox::from_id_salt("credits_sort").selected_text(tr(v.key.label().0)).show_ui(ui, |ui| {
+        ui.rule();
+        ui.caption(tr("Sort"));
+        let combo = crate::controls::Picker::new("credits_sort").selected_text(tr(v.key.label().0)).show_ui(ui, |ui| {
             for k in SortKey::ALL {
-                let r = ui.selectable_label(v.key == k, tr(k.label().0));
+                let r = ui.choice(v.key == k, tr(k.label().0));
                 auto.add(&format!("about.credits.sort.{}", k.id()), r.rect, k.label().0);
                 if r.clicked() {
                     v.key = k;
@@ -264,28 +266,28 @@ pub fn contributors_ui(ui: &mut egui::Ui, auto: &mut Registry) {
             }
         });
         auto.add("about.credits.sort", combo.response.rect, "Sort");
-        let r = ui.button(if v.ascending { "▲" } else { "▼" }).on_hover_text(tr("Reverse the order"));
+        let r = ui.action(if v.ascending { "▲" } else { "▼" }).on_hover_text(tr("Reverse the order"));
         auto.add("about.credits.reverse", r.rect, "Reverse the order");
         if r.clicked() {
             v.ascending = !v.ascending;
         }
-        ui.separator();
-        let r = ui.selectable_label(!v.table, tr("Grab bag"));
+        ui.rule();
+        let r = ui.choice(!v.table, tr("Grab bag"));
         auto.add("about.credits.view.grabBag", r.rect, "Grab bag");
         if r.clicked() {
             v.table = false;
         }
-        let r = ui.selectable_label(v.table, tr("Table"));
+        let r = ui.choice(v.table, tr("Table"));
         auto.add("about.credits.view.table", r.rect, "Table");
         if r.clicked() {
             v.table = true;
         }
     });
     let list = sorted(CONTRIBUTORS, v.names, v.key, v.ascending);
-    ui.label(RichText::new(tr_args("{} contributors · {} commits", &[&(list.len()), &(group(TOTAL_COMMITS))])).small().weak());
-    ui.separator();
+    ui.caption(RichText::new(tr_args("{} contributors · {} commits", &[&(list.len()), &(group(TOTAL_COMMITS))])).small().weak());
+    ui.rule();
     if list.is_empty() {
-        ui.label(tr("No contributor data was built into this copy."));
+        ui.caption(tr("No contributor data was built into this copy."));
     } else if v.table {
         // The table scrolls vertically itself, under a fixed header; it only scrolls sideways once
         // its columns are dragged wider than the window.
@@ -295,9 +297,9 @@ pub fn contributors_ui(ui: &mut egui::Ui, auto: &mut Registry) {
             ui.horizontal_wrapped(|ui| {
                 for (i, c) in list.iter().enumerate() {
                     if i > 0 {
-                        ui.label(RichText::new("·").weak());
+                        ui.caption(RichText::new("·").weak());
                     }
-                    let r = ui.hyperlink_to(c.name(v.names), format!("https://github.com/{}", c.login)).on_hover_text(c.summary());
+                    let r = Link::new(c.name(v.names)).url(format!("https://github.com/{}", c.login)).show(ui).response.on_hover_text(c.summary());
                     auto.add(&format!("about.credits.contributor.{}", c.login), r.rect, &c.name(v.names));
                 }
             });
@@ -420,7 +422,7 @@ fn table(ui: &mut egui::Ui, list: &[&Contributor], v: &mut View, auto: &mut Regi
             for k in SortKey::ALL {
                 header.col(|ui| {
                     let text = header_text(k);
-                    let r = aligned(ui, k != SortKey::Name, |ui| ui.selectable_label(v.key == k, text)).on_hover_text(tr(k.label().0));
+                    let r = aligned(ui, k != SortKey::Name, |ui| ui.choice(v.key == k, text)).on_hover_text(tr(k.label().0));
                     auto.add(&format!("about.credits.header.{}", k.id()), r.rect, k.label().0);
                     if r.clicked() {
                         if v.key == k {
@@ -437,12 +439,13 @@ fn table(ui: &mut egui::Ui, list: &[&Contributor], v: &mut View, auto: &mut Regi
             for (c, cells) in list.iter().zip(rows) {
                 body.row(h, |mut row| {
                     row.col(|ui| {
-                        let r = aligned(ui, false, |ui| ui.hyperlink_to(c.name(v.names), format!("https://github.com/{}", c.login))).on_hover_text(c.summary());
+                        let r = aligned(ui, false, |ui| Link::new(c.name(v.names)).url(format!("https://github.com/{}", c.login)).show(ui).response)
+                            .on_hover_text(c.summary());
                         auto.add(&format!("about.credits.contributor.{}", c.login), r.rect, &c.name(v.names));
                     });
                     for text in cells {
                         row.col(|ui| {
-                            aligned(ui, true, |ui| ui.label(text));
+                            aligned(ui, true, |ui| ui.caption(text));
                         });
                     }
                 });
@@ -453,7 +456,7 @@ fn table(ui: &mut egui::Ui, list: &[&Contributor], v: &mut View, auto: &mut Regi
 /// About ▸ Models: AI models credited in Co-Authored-By trailers.
 pub fn models_ui(ui: &mut egui::Ui) {
     if MODELS.is_empty() {
-        ui.label(tr("No model credits were built into this copy."));
+        ui.caption(tr("No model credits were built into this copy."));
         return;
     }
     let assisted: u64 = MODELS.iter().map(|m| m.commits).max().unwrap_or(0).max(1);
@@ -481,7 +484,7 @@ pub fn models_ui(ui: &mut egui::Ui) {
             .header(h + 4.0, |mut header| {
                 for (title, r) in titles.into_iter().zip(right) {
                     header.col(|ui| {
-                        aligned(ui, r, |ui| ui.label(RichText::new(title).strong()));
+                        aligned(ui, r, |ui| ui.caption(RichText::new(title).strong()));
                     });
                 }
             })
@@ -490,7 +493,7 @@ pub fn models_ui(ui: &mut egui::Ui) {
                     body.row(h, |mut row| {
                         for (text, r) in cells.into_iter().zip(right) {
                             row.col(|ui| {
-                                aligned(ui, r, |ui| ui.label(text));
+                                aligned(ui, r, |ui| ui.caption(text));
                             });
                         }
                     });

@@ -1,6 +1,7 @@
 //! The Tools bar: home, the tool slots, tool options, snapping, workspaces and the community
 //! buttons.
 
+use crate::controls::EditorUi as _;
 use crate::i18n::{tr, tr_args};
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde_json::json;
@@ -237,7 +238,7 @@ fn slot_flyout(app: &mut EffectcraftApp, ui: &mut egui::Ui, si: usize, slot: &[T
     let close_behavior = if held && resp.clicked() { egui::PopupCloseBehavior::IgnoreClicks } else { egui::PopupCloseBehavior::CloseOnClickOutside };
     egui::Popup::menu(resp).style(crate::widgets::menu_style).open_memory(command).close_behavior(close_behavior).show(|ui| {
         for tool in slot.iter() {
-            let row = ui.selectable_label(app.ui.tool == *tool, crate::i18n::tr(tool.label()));
+            let row = ui.choice(app.ui.tool == *tool, crate::i18n::tr(tool.label()));
             app.auto.add(&format!("tools.select.{tool:?}"), row.rect, tool.label());
             if row.clicked() {
                 app.ui.tool = *tool;
@@ -400,7 +401,7 @@ fn appearance_button(app: &mut EffectcraftApp, ui: &mut egui::Ui, rx: f32, cy: f
 
 /// The appearance button's context menu: settings and the favorite themes.
 fn appearance_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui) {
-    let settings = ui.button(tr("Appearance Settings…"));
+    let settings = ui.action(tr("Appearance Settings…"));
     app.auto.add_response("header.appearanceSettings", &settings, "Appearance Settings…");
     if settings.clicked() {
         crate::panels::settings::open(app, "appearance");
@@ -410,10 +411,10 @@ fn appearance_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui) {
     for options in [effectcraft_engine::prefs::LIGHT_THEMES, effectcraft_engine::prefs::DARK_THEMES] {
         let group: Vec<_> = options.iter().filter(|(_, id)| favorites.iter().any(|saved| saved == id)).collect();
         if !group.is_empty() {
-            ui.separator();
+            ui.rule();
         }
         for (label, id) in group {
-            let r = ui.selectable_label(app.ui.theme.name() == *id, tr(label));
+            let r = ui.choice(app.ui.theme.name() == *id, tr(label));
             app.auto.add_response(&format!("header.favoriteTheme.{id}"), &r, label);
             if r.clicked() {
                 if let Some(kind) = crate::theme::ThemeKind::from_name(id) {
@@ -917,12 +918,12 @@ fn workspace_label(name: &str) -> &str {
 
 fn ws_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, target: &str) {
     for w in app.workspace_names() {
-        if ui.selectable_label(app.ui.workspace == w, workspace_label(&w)).clicked() {
+        if ui.choice(app.ui.workspace == w, workspace_label(&w)).clicked() {
             app.set_workspace(&w);
             ui.close();
         }
     }
-    ui.separator();
+    ui.rule();
     // The workspace options After Effects puts at the foot of its workspace menu, in its order and
     // grouping: reset the current layout, save over it, save a copy, then edit the list. All four
     // are engine commands, so a script drives the same things from the command line.
@@ -931,7 +932,7 @@ fn ws_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, target: &str) {
         ("window.saveWorkspace", "Save Changes to this Workspace"),
         ("window.saveWorkspaceAs", "Save as New Workspace..."),
     ] {
-        if ui.button(crate::i18n::command_label(id, source)).clicked() {
+        if ui.action(crate::i18n::command_label(id, source)).clicked() {
             // The menu belongs to the tab it was opened on, so resetting or saving from a right
             // click acts on that workspace. Save As and Edit keep working on the workspace that is
             // showing: Save As would otherwise switch the layout before the user has named the
@@ -944,8 +945,8 @@ fn ws_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, target: &str) {
             ui.close();
         }
     }
-    ui.separator();
-    if ui.button(crate::i18n::command_label("window.editWorkspaces", "Edit Workspaces...")).clicked() {
+    ui.rule();
+    if ui.action(crate::i18n::command_label("window.editWorkspaces", "Edit Workspaces...")).clicked() {
         run_workspace_command(app, ui, "window.editWorkspaces");
         ui.close();
     }

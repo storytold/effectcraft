@@ -31,6 +31,7 @@
 //! `importDialog.frameRate`, `importDialog.system`, `importDialog.importFolder`,
 //! `importDialog.import`, `importDialog.cancel`.
 
+use crate::controls::EditorUi as _;
 use effectcraft_engine::media_browser as mb;
 use egui::{Align2, Key, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
@@ -290,25 +291,25 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         let (mut body, body_h) = super::dialogs::above_footer(ui, height, |foot| {
             // Bottom up: the buttons, the sequence options, the file name.
             foot.horizontal(|ui| {
-                let system = ui.button(tr("System Dialog…"));
+                let system = ui.action(tr("System Dialog…"));
                 regs.push(("importDialog.system".into(), system.rect, "System Dialog…".into()));
                 if system.clicked() {
                     acts.push(Act::System);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let cancel = ui.button(tr("Cancel"));
+                    let cancel = ui.action(tr("Cancel"));
                     regs.push(("importDialog.cancel".into(), cancel.rect, "Cancel".into()));
                     if cancel.clicked() {
                         acts.push(Act::Cancel);
                     }
                     let can_import = !d.selected.is_empty() || !d.file_name.trim().is_empty();
                     let label = egui::RichText::new(tr("Import")).color(egui::Color32::WHITE);
-                    let import = ui.add_enabled(can_import, egui::Button::new(label).fill(t.accent));
+                    let import = ui.add_enabled(can_import, crate::controls::Action::new(label).fill(t.accent));
                     regs.push(("importDialog.import".into(), import.rect, "Import".into()));
                     if import.clicked() {
                         acts.push(Act::Import);
                     }
-                    let folder = ui.button(tr("Import Folder"));
+                    let folder = ui.action(tr("Import Folder"));
                     regs.push(("importDialog.importFolder".into(), folder.rect, "Import Folder".into()));
                     if folder.clicked() {
                         acts.push(Act::ImportFolder);
@@ -321,7 +322,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             }
             foot.horizontal(|ui| {
                 let mut on = collapse;
-                let check = ui.checkbox(&mut on, tr("Collapse sequences"));
+                let check = ui.check(&mut on, tr("Collapse sequences"));
                 regs.push(("importDialog.collapse".into(), check.rect, "Collapse sequences".into()));
                 if on != collapse {
                     acts.push(Act::Collapse(on));
@@ -334,17 +335,17 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 };
                 let name = if ext.is_empty() { tr("Sequence").to_string() } else { format!("{ext} {}", tr("Sequence")) };
                 let mut sequence = can_sequence && d.sequence();
-                let seq = ui.add_enabled(can_sequence, egui::Checkbox::new(&mut sequence, name.as_str()));
+                let seq = ui.add_enabled(can_sequence, crate::widgets::DragCheckbox::new(&mut sequence, name.as_str()));
                 regs.push(("importDialog.sequence".into(), seq.rect, name.clone()));
                 if seq.changed() {
                     d.user_sequence = Some(sequence);
                 }
                 let as_sequence = can_sequence && sequence;
-                let alpha = ui.add_enabled(as_sequence, egui::Checkbox::new(&mut d.alphabetical, tr("Force alphabetical order")));
+                let alpha = ui.add_enabled(as_sequence, crate::widgets::DragCheckbox::new(&mut d.alphabetical, tr("Force alphabetical order")));
                 regs.push(("importDialog.alphabetical".into(), alpha.rect, "Force alphabetical order".into()));
                 ui.add_space(12.0);
-                let label = ui.label(tr("Frame rate (fps)"));
-                let rate = egui::DragValue::new(&mut d.frame_rate).range(1.0..=999.0).speed(0.1).max_decimals(3);
+                let label = ui.caption(tr("Frame rate (fps)"));
+                let rate = crate::controls::Number::new(&mut d.frame_rate).range(1.0..=999.0).step(0.1).precision(3);
                 // Import Folder also reads this rate, even with no files selected.
                 let fps = ui.add(rate).labelled_by(label.id);
                 regs.push(("importDialog.frameRate".into(), fps.rect, format!("{}", d.frame_rate)));
@@ -352,10 +353,11 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             foot.label(egui::RichText::new(tr("Sequence Options")).font(Tokens::semibold(12.0)).color(t.text));
             foot.add_space(6.0);
             foot.horizontal(|ui| {
-                let label = ui.label(tr("File name:"));
-                let field = ui.add(egui::TextEdit::singleline(&mut d.file_name).desired_width(ui.available_width())).labelled_by(label.id);
+                let label = ui.caption(tr("File name:"));
+                let (field, submitted) = crate::controls::Input::new(&mut d.file_name).desired_width(ui.available_width()).edit(ui);
+                let field = field.labelled_by(label.id);
                 regs.push(("importDialog.fileName".into(), field.rect, d.file_name.clone()));
-                if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                if submitted {
                     acts.push(Act::Import);
                 }
             });
@@ -363,16 +365,17 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         body.vertical(|ui| {
             // The folder row: up, the path, Collapse Sequences.
             ui.horizontal(|ui| {
-                let up = ui.add_enabled(b.parent(&d.folder).is_some(), egui::Button::new(tr("↑ Up")));
+                let up = ui.add_enabled(b.parent(&d.folder).is_some(), crate::controls::Action::new(tr("↑ Up")));
                 regs.push(("importDialog.up".into(), up.rect, "Up".into()));
                 if up.clicked() {
                     acts.push(Act::Up);
                 }
-                let label = ui.label(tr("Folder:"));
+                let label = ui.caption(tr("Folder:"));
                 let width = (ui.available_width() - 160.0).max(120.0);
-                let path = ui.add(egui::TextEdit::singleline(&mut d.folder_text).desired_width(width)).labelled_by(label.id);
+                let (path, submitted) = crate::controls::Input::new(&mut d.folder_text).desired_width(width).edit(ui);
+                let path = path.labelled_by(label.id);
                 regs.push(("importDialog.path".into(), path.rect, d.folder_text.clone()));
-                if path.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                if submitted {
                     acts.push(Act::Go(d.folder_text.trim().to_string()));
                 }
             });
@@ -395,12 +398,12 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                         for (i, node) in nodes.iter().enumerate() {
                             ui.horizontal(|ui| {
                                 ui.add_space(node.depth as f32 * 14.0);
-                                let arrow = ui.add(egui::Button::new(if node.open { "▾" } else { "▸" }).frame(false).small());
+                                let arrow = ui.add(crate::controls::Action::new(if node.open { "▾" } else { "▸" }).frame(false).small());
                                 let arrow = arrow.on_hover_text(tr(if node.open { "Collapse" } else { "Expand" }));
                                 if arrow.clicked() {
                                     acts.push(Act::Toggle(node.path.clone()));
                                 }
-                                let r = ui.selectable_label(node.path == d.folder, &node.name);
+                                let r = ui.choice(node.path == d.folder, &node.name);
                                 regs.push((format!("importDialog.tree.{i}"), r.rect, node.name.clone()));
                                 if r.clicked() {
                                     acts.push(Act::Go(node.path.clone()));
@@ -409,21 +412,21 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                         }
                     });
                 });
-                ui.separator();
+                ui.rule();
                 let list_w = (ui.available_width() - preview_w - 16.0).max(200.0);
                 // The folder's entries.
                 column(ui, list_w, &mut |ui| {
                     if let Some(e) = &d.error {
-                        ui.colored_label(t.danger, e);
+                        ui.caption(egui::RichText::new(e).color(t.danger));
                         return;
                     }
                     if d.rows.is_empty() {
-                        ui.label(egui::RichText::new(tr("No importable files in this folder")).color(t.text_faint));
+                        ui.caption(egui::RichText::new(tr("No importable files in this folder")).color(t.text_faint));
                         return;
                     }
                     selection_moved = rows(ui, d, t, list_h, &mut acts, &mut regs);
                 });
-                ui.separator();
+                ui.rule();
                 column(ui, ui.available_width(), &mut |ui| preview_pane(ui, t, preview.as_ref()));
             });
         });
@@ -519,7 +522,7 @@ fn preview_of(app: &EffectcraftApp, ctx: &egui::Context, now: f64) -> Option<Pre
 /// The preview pane.
 fn preview_pane(ui: &mut egui::Ui, t: &Tokens, preview: Option<&Preview>) {
     let Some(p) = preview else {
-        ui.label(egui::RichText::new(tr("No preview")).color(t.text_faint));
+        ui.caption(egui::RichText::new(tr("No preview")).color(t.text_faint));
         return;
     };
     let w = ui.available_width();
@@ -533,9 +536,9 @@ fn preview_pane(ui: &mut egui::Ui, t: &Tokens, preview: Option<&Preview>) {
             ui.painter().rect_filled(r, 3.0, t.field_bg);
         }
     }
-    ui.add(egui::Label::new(egui::RichText::new(&p.name).color(t.text)).wrap());
+    ui.add(crate::controls::Caption::new(egui::RichText::new(&p.name).color(t.text)).wrap());
     for line in &p.lines {
-        ui.label(egui::RichText::new(line).color(t.text_dim));
+        ui.caption(egui::RichText::new(line).color(t.text_dim));
     }
 }
 

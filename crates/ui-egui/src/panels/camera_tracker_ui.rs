@@ -13,6 +13,7 @@
 //!
 //! Everything is dispatched to the `camera.*` commands.
 
+use crate::controls::EditorUi as _;
 use crate::i18n::{tr, tr_args};
 use std::sync::Arc;
 
@@ -312,30 +313,30 @@ pub fn viewer_hook(
         let some = !pts.is_empty();
         let many = pts.len() > 1;
         let mut pick: Option<(&str, serde_json::Value)> = None;
-        if ui.add_enabled(some, egui::Button::new(tr("Set Ground Plane and Origin"))).clicked() {
+        if ui.add_enabled(some, crate::controls::Action::new(tr("Set Ground Plane and Origin"))).clicked() {
             pick = Some(("camera.setGroundPlane", with(None, false)));
         }
-        ui.separator();
+        ui.rule();
         for (label, kind) in [
             ("Create Text and Camera", "text"),
             ("Create Solid and Camera", "solid"),
             ("Create Null and Camera", "null"),
             ("Create Shadow Catcher, Camera and Light", "shadowCatcher"),
         ] {
-            if ui.add_enabled(some, egui::Button::new(label)).clicked() {
+            if ui.add_enabled(some, crate::controls::Action::new(label)).clicked() {
                 pick = Some(("camera.createFromSolve", with(Some(kind), false)));
             }
         }
-        ui.separator();
+        ui.rule();
         for (label, kind) in
             [("Create Multiple Text Layers and Camera", "text"), ("Create Multiple Solids and Camera", "solid"), ("Create Multiple Nulls and Camera", "null")]
         {
-            if ui.add_enabled(many, egui::Button::new(label)).clicked() {
+            if ui.add_enabled(many, crate::controls::Action::new(label)).clicked() {
                 pick = Some(("camera.createFromSolve", with(Some(kind), true)));
             }
         }
-        ui.separator();
-        if ui.add_enabled(some, egui::Button::new(tr("Delete Selected Points"))).clicked() {
+        ui.rule();
+        if ui.add_enabled(some, crate::controls::Action::new(tr("Delete Selected Points"))).clicked() {
             pick = Some(("camera.deletePoints", with(None, false)));
         }
         if let Some((cmd, q)) = pick {

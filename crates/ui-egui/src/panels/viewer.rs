@@ -4,6 +4,7 @@
 //! 3D views (Active Camera / Front / … / Custom View 3), camera tools (orbit, pan, dolly) and
 //! camera/light wireframes.
 
+use crate::controls::EditorUi as _;
 use effectcraft_engine::commands::shape_tool::PaintKind;
 use effectcraft_engine::effects::puppet::PinKind;
 use effectcraft_engine::geom::{Mat3, vec2 as gv2};
@@ -1041,14 +1042,14 @@ fn phase_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
             ui.menu_button(crate::i18n::tr("Select"), |ui| {
                 crate::widgets::menu_scroll(ui, false, |ui| {
                     for (id, name) in &hits {
-                        if ui.button(name).clicked() {
+                        if ui.action(name).clicked() {
                             context_actions.push(("layer.select".to_owned(), serde_json::json!({"layers":[id]})));
                             ui.close();
                         }
                     }
                 })
             });
-            ui.separator();
+            ui.rule();
         }
         if context_layers.is_empty() {
             super::timeline::new_layer_menu(ui, &mut app.auto, "viewer.context", &[], &mut context_actions);
@@ -1066,7 +1067,7 @@ fn phase_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
             );
             super::timeline::layer_menu(ui, &context_layers, caps, (&mut app.auto, "viewer.layerMenu"), &mut context_actions);
         }
-        ui.separator();
+        ui.rule();
         if let Some(action) = comp_entries(ui, &mut app.auto, &app.session, "viewer.context", cid) {
             context_actions.push(action);
             ui.close();
@@ -1074,7 +1075,7 @@ fn phase_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
         let preview = ui.menu_button(crate::i18n::command_label("", "Preview"), |ui| {
             let params = serde_json::json!({});
             let label = "Play Current Preview";
-            let play = ui.button(crate::i18n::context_item("playback.toggle", &params, label));
+            let play = ui.action(crate::i18n::context_item("playback.toggle", &params, label));
             app.auto.add_response("viewer.context.preview.play", &play, label);
             if play.clicked() {
                 context_actions.push(("playback.toggle".into(), params.clone()));
@@ -1084,7 +1085,7 @@ fn phase_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
                 ("cacheWhenIdle", "playback.cacheWhenIdle", "Cache Frames When Idle", app.ui.cache_when_idle),
                 ("audio", "playback.audio", "Audio", app.session.prefs.preview.active().include_audio),
             ] {
-                let response = ui.selectable_label(checked, crate::i18n::context_item(command, &params, label));
+                let response = ui.choice(checked, crate::i18n::context_item(command, &params, label));
                 app.auto.add_response(&format!("viewer.context.preview.{key}"), &response, label);
                 if response.clicked() {
                     context_actions.push((command.into(), params.clone()));
@@ -1097,7 +1098,7 @@ fn phase_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
             for (views, label) in [(1, "1 View"), (2, "2 Views"), (4, "4 Views")] {
                 let params = serde_json::json!({"views": views});
                 let text = crate::i18n::context_item("view.layout", &params, label);
-                let response = ui.selectable_label(app.session.state.view_layout.max(1) == views, text);
+                let response = ui.choice(app.session.state.view_layout.max(1) == views, text);
                 app.auto.add_response(&format!("viewer.context.layout.{views}"), &response, label);
                 if response.clicked() {
                     context_actions.push(("view.layout".into(), params));
@@ -1135,7 +1136,7 @@ pub(crate) fn comp_entries(
     let params = serde_json::json!({"comp": comp.0});
     let mut picked = None;
     for (key, command, label, at_shown_time) in COMP_ENTRIES {
-        let response = ui.button(crate::i18n::context_item(command, &params, label));
+        let response = ui.action(crate::i18n::context_item(command, &params, label));
         auto.add(&format!("{scope}.{key}"), response.rect, label);
         if response.clicked() {
             let params = if at_shown_time { serde_json::json!({"comp": comp.0, "time": session.time_of(comp).seconds()}) } else { params.clone() };
