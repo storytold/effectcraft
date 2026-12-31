@@ -406,18 +406,19 @@ pub(crate) fn mix(cx: &Cx, start: effectcraft_time::Tick, n: usize, sr: u32) -> 
     if cx.output.audio_channels == 1 { st.as_chunks::<2>().0.iter().map(|p| (p[0] + p[1]) * 0.5).collect() } else { st }
 }
 
-/// PCM bytes of samples in `fmt` (little or big endian).
+/// PCM bytes of samples in `fmt` (little or big endian). Integers stop at full scale; float keeps
+/// what is over it.
 pub(crate) fn pcm_bytes(buf: &[f32], fmt: AudioFormat, big_endian: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(buf.len() * 4);
     for &s in buf {
-        let s = s.clamp(-1.0, 1.0);
+        let full = s.clamp(-1.0, 1.0);
         match fmt {
             AudioFormat::S16 => {
-                let v = (s * 32767.0).round() as i16;
+                let v = (full * 32767.0).round() as i16;
                 out.extend_from_slice(&if big_endian { v.to_be_bytes() } else { v.to_le_bytes() });
             }
             AudioFormat::S24 => {
-                let v = (s * 8_388_607.0).round() as i32;
+                let v = (full * 8_388_607.0).round() as i32;
                 let b = v.to_le_bytes();
                 if big_endian {
                     out.extend_from_slice(&[b[2], b[1], b[0]]);
