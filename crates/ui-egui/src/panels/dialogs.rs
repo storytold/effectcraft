@@ -268,17 +268,19 @@ fn modal_offset(ctx: &egui::Context, id: egui::Id, size: egui::Vec2, start: egui
         // the button event, even if the frame's final pointer is elsewhere or gone.
         let last = ctx.data_mut(|d| d.remove_temp::<egui::Pos2>(pointer_id));
         let release = ctx.input(|i| {
-            i.raw.events.iter().rev().find_map(|event| match event {
+            i.raw.events.iter().find_map(|event| match event {
                 egui::Event::PointerButton { pos, pressed: false, .. } => Some(*pos),
                 _ => None,
             })
         });
         last.zip(release).map(|(from, to)| to - from)
     } else if grip.dragged() {
-        if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+        let (current, origin) = ctx.input(|i| (i.pointer.interact_pos(), i.pointer.press_origin()));
+        let last = if grip.drag_started() { origin } else { ctx.data(|d| d.get_temp::<egui::Pos2>(pointer_id)) };
+        if let Some(pos) = current {
             ctx.data_mut(|d| d.insert_temp(pointer_id, pos));
         }
-        Some(grip.drag_delta())
+        last.zip(current).map(|(from, to)| to - from)
     } else {
         None
     };

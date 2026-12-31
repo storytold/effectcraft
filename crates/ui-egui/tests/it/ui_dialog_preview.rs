@@ -262,11 +262,15 @@ fn check_title_drag(after_release: Option<Event>) {
     let layer = solid_layer(&h);
     open(&mut h, "layer.settings", json!({"layer": layer}));
     let title = h.get_by_label("Solid Settings").rect().center();
-    h.event(Event::PointerMoved(title));
+    h.event(Event::PointerMoved(title + egui::vec2(40.0, 0.0)));
     h.step();
-    h.event(Event::PointerButton { pos: title, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    // Motion before the press must not move the dialog.
+    let mut pointer = title + egui::vec2(-8.0, 0.0);
+    h.input_mut().events.push(Event::PointerMoved(title));
+    h.input_mut().events.push(Event::PointerButton { pos: title, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.input_mut().events.push(Event::PointerMoved(pointer));
     h.step();
-    let mut pointer = title;
+    assert!(h.get_by_label("Solid Settings").rect().center().distance(pointer) < 2.0);
     for step in [1, 2, 3, 4, 5, 6, 5, 4, 3] {
         pointer = title + egui::vec2(-32.0, -16.0) * step as f32;
         h.event(Event::PointerMoved(pointer));
