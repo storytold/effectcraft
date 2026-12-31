@@ -8,6 +8,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod boolean;
+mod far;
 pub mod feather;
 mod fit;
 pub mod interp;
@@ -313,7 +314,9 @@ pub fn fill_coverage(paths: &[BezPath], m: &Mat3, w: u32, h: u32, rule: FillRule
     for p in paths {
         all.extend(p.elements().iter().copied());
     }
-    let Some(sp) = to_skia(&all) else { return out };
+    let far = far::cut(&all, m, w, h);
+    let m = if far.is_some() { &Mat3::IDENTITY } else { m };
+    let Some(sp) = to_skia(far.as_ref().unwrap_or(&all)) else { return out };
     let fr = match rule {
         FillRule::NonZero => tiny_skia::FillRule::Winding,
         FillRule::EvenOdd => tiny_skia::FillRule::EvenOdd,
@@ -505,6 +508,25 @@ mod tests {
                 assert!((b.in_tangents[i][c] - sp.in_tangents[i][c]).abs() < 1e-9, "{i} {b:?}");
                 assert!((b.out_tangents[i][c] - sp.out_tangents[i][c]).abs() < 1e-9);
             }
+        }
+    }
+
+    /// A shape grown far past what the rasteriser's fixed point holds (a runaway expression) still
+    /// covers the picture it surrounds, and leaves alone the part it does not reach.
+    #[test]
+    fn a_shape_far_larger_than_the_rasteriser_holds_still_fills_its_picture() {
+        for size in [1e10, 1e12, 1e18] {
+            let around = fill_coverage(&[rect([size, size], [0.0, 0.0], 0.0)], &Mat3::IDENTITY, 20, 10, FillRule::NonZero);
+            assert!(around.data.iter().all(|&v| v > 0.99), "{size}: the picture is inside the shape");
+            let right_half = BezPath::from_iter([
+                kurbo::PathEl::MoveTo(Point::new(10.0, -size)),
+                kurbo::PathEl::LineTo(Point::new(size, -size)),
+                kurbo::PathEl::LineTo(Point::new(size, size)),
+                kurbo::PathEl::LineTo(Point::new(10.0, size)),
+                kurbo::PathEl::ClosePath,
+            ]);
+            let half = fill_coverage(&[right_half], &Mat3::IDENTITY, 20, 10, FillRule::NonZero);
+            assert!(half.data.chunks(20).all(|row| row[..9].iter().all(|&v| v < 0.01) && row[11..].iter().all(|&v| v > 0.99)), "{size}: cut at x = 10");
         }
     }
 
