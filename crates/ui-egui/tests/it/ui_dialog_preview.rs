@@ -250,6 +250,51 @@ fn drag(h: &mut Harness<'_, EffectcraftApp>, from: Pos2, to: Pos2) {
     h.run_steps(3);
 }
 
+#[test]
+fn solid_title_follows_each_drag_sample() {
+    check_title_drag(None);
+    check_title_drag(Some(Event::PointerMoved(egui::pos2(20.0, 80.0))));
+    check_title_drag(Some(Event::PointerGone));
+}
+
+fn check_title_drag(after_release: Option<Event>) {
+    let mut h = harness(solid_setup);
+    let layer = solid_layer(&h);
+    open(&mut h, "layer.settings", json!({"layer": layer}));
+    let title = h.get_by_label("Solid Settings").rect().center();
+    h.event(Event::PointerMoved(title + egui::vec2(40.0, 0.0)));
+    h.step();
+    // Motion before the press must not move the dialog.
+    let mut pointer = title + egui::vec2(-8.0, 0.0);
+    h.input_mut().events.push(Event::PointerMoved(title));
+    h.input_mut().events.push(Event::PointerButton { pos: title, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.input_mut().events.push(Event::PointerMoved(pointer));
+    h.step();
+    assert!(h.get_by_label("Solid Settings").rect().center().distance(title) < 2.0);
+    h.step();
+    assert!(h.get_by_label("Solid Settings").rect().center().distance(pointer) < 2.0);
+    for step in [1, 2, 3, 4, 5, 6, 5, 4, 3] {
+        pointer = title + egui::vec2(-32.0, -16.0) * step as f32;
+        h.event(Event::PointerMoved(pointer));
+        h.step();
+        let drawn = h.get_by_label("Solid Settings").rect().center();
+        assert!(drawn.distance(pointer) < 2.0, "title {drawn:?} lagged behind pointer {pointer:?}");
+    }
+    pointer += egui::vec2(-12.0, -8.0);
+    // Queue the whole batch in the same frame. Harness::event would split them across frames.
+    h.input_mut().events.push(Event::PointerMoved(pointer));
+    h.input_mut().events.push(Event::PointerButton { pos: pointer, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    if let Some(event) = after_release {
+        h.input_mut().events.push(event);
+    }
+    h.step();
+    let at_release = h.get_by_label("Solid Settings").rect().center();
+    assert!(at_release.distance(pointer) < 2.0, "title {at_release:?} missed the release at {pointer:?}");
+    h.run_steps(2);
+    let released = h.get_by_label("Solid Settings").rect().center();
+    assert!(released.distance(pointer) < 2.0, "title moved to {released:?} after release at {pointer:?}");
+}
+
 /// A previewing dialog opens at the lower right, but it can be dragged by its title to wherever
 /// the canvas needs to be seen, and the preview keeps working from there.
 #[test]
