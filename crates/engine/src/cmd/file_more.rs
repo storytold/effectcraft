@@ -252,7 +252,14 @@ fn new_comp_from_selection(s: &mut Session, p: &Value) -> Result<Value> {
             // (a source's length is whole frames here as in its layer: one rule for both, so the
             // composition neither loses its last picture nor renders one the layer does not reach)
             // Stills too, and each source gets its layer's one frame at least.
-            let duration = |i: ItemId| crate::cmd::layer::covering_frames(rate, source(i).unwrap_or(Tick::from_seconds_f64(still))).max(rate.frame_duration());
+            let duration = |i: ItemId| {
+                let still = Tick::from_seconds_f64(still);
+                match (proj.item(i), source(i)) {
+                    (Some(item), Some(d)) => crate::cmd::layer::source_frames(rate, item, d),
+                    _ => crate::cmd::layer::covering_frames(rate, still),
+                }
+                .max(rate.frame_duration())
+            };
             let dur = match &sequence {
                 Some(_) if g.len() > 1 => g.iter().map(|i| duration(*i)).fold(Tick::ZERO, |a, d| a + d) - Tick(overlap.0.saturating_mul(g.len() as i64 - 1)),
                 _ => g.iter().map(|i| duration(*i)).max().unwrap_or(Tick::from_seconds_f64(still)),

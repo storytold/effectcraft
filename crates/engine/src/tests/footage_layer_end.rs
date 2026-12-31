@@ -114,3 +114,30 @@ fn a_sequence_of_clips_and_stills_ends_with_its_last_layer() {
     let items = [movie(&mut s, 25.99), movie(&mut s, 0.02)];
     ends_with_its_last_layer(&mut s, &items, 1.0);
 }
+
+/// Each play of a looped clip has its own rounded clock: four plays of 1667 ms are 400 frames.
+#[test]
+fn looped_footage_adds_no_frame_for_each_rounded_clock() {
+    let rate = FrameRate::new(60, 1);
+    // (the plays, one play's length in ms; 2000 ms is a whole number of frames)
+    for (loops, ms, frames) in [(1, 1667, 100), (2, 1667, 200), (4, 1667, 400), (1, 2000, 120), (4, 2000, 480)] {
+        let mut s = Session::default();
+        s.execute("comp.new", json!({"name": "Long", "width": 64, "height": 36, "frameRate": 60, "duration": 20})).unwrap();
+        let cid = s.active_comp_id().unwrap();
+        let item = movie(&mut s, 100.0);
+        s.edit("fixture", None, |p, _| {
+            if let Some(ItemKind::Footage(f)) = p.items.get_mut(&item).map(|i| &mut i.kind) {
+                (f.frame_rate, f.duration, f.loop_count) = (rate, Tick::from_units(ms, 1000), loops);
+            }
+            Ok(())
+        })
+        .unwrap();
+        s.execute("layer.addItem", json!({"item": item.0})).unwrap();
+        assert_eq!(s.project.comp(cid).unwrap().layers[0].out_point, rate.tick_of(frames), "{loops} x {ms}");
+
+        s.state.project_selection = vec![item];
+        let made = s.execute("file.newCompFromSelection", json!({})).unwrap();
+        let comp = s.project.comp(ItemId(made["comps"][0].as_u64().unwrap())).unwrap();
+        assert_eq!(comp.duration, rate.tick_of(frames), "{loops} x {ms}");
+    }
+}
