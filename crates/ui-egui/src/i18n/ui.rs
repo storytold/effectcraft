@@ -7391,7 +7391,7 @@ const POLISH: &[(&str, &str)] = &[
     ("Search plug-ins and effects", "Szukaj wtyczek i efektów"),
     ("Search project", "Szukaj w projekcie"),
     ("Select a layer to lock Effect Controls", "Wybierz warstwę, aby zablokować panel Ustawienia efektów"),
-    ("Selected layers: {}", "Liczba wybranych warstw: {}"),
+    ("Selected layers: {}", "Wybrane warstwy: {}"),
     ("Sequence", "Sekwencja"),
     ("Sequence Options", "Opcje sekwencji"),
     ("Set the segmentation span to the layer’s visible frames in this composition", "Ustaw zakres segmentacji na widoczne klatki warstwy w tej kompozycji"),
@@ -7423,7 +7423,7 @@ const POLISH: &[(&str, &str)] = &[
     ),
     ("These settings are saved as you change them; Cancel doesn't undo them.", "Te ustawienia są zapisywane podczas zmiany; Anuluj ich nie cofa."),
     ("Timeline outline width", "Szerokość konspektu osi czasu"),
-    ("Track Matte pick whip: drag onto a layer", "Przypisz matową ścieżkę: przeciągnij na warstwę"),
+    ("Track Matte pick whip: drag onto a layer", "Łącznik maski warstwy: przeciągnij na warstwę"),
     ("Unfreeze and freeze again", "Odmroź i zamroź ponownie"),
     ("Unpack Anyway", "Rozpakuj mimo to"),
     (
