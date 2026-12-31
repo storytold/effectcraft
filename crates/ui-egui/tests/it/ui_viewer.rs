@@ -2124,13 +2124,13 @@ fn w_shows_the_rotation_cursor_except_while_panning() {
     assert_eq!(cursor, egui::CursorIcon::None);
 
     // The Rotate glyph has an open arc around the pointer and an arrowhead above it.
-    let has_arc = |h: &Harness<'_, EffectcraftApp>| {
+    let has_arc = |h: &Harness<'_, EffectcraftApp>, p: Pos2| {
         h.output().shapes.iter().any(|s| {
             let egui::Shape::Path(path) = &s.shape else { return false };
             !path.closed && Rect::from_points(&path.points).contains(p) && path.points.iter().all(|q| q.distance(p) < 8.0)
         })
     };
-    assert!(has_arc(&h));
+    assert!(has_arc(&h, p));
     assert!(h.output().shapes.iter().any(|s| {
         let egui::Shape::Path(path) = &s.shape else { return false };
         path.fill == egui::Color32::WHITE && path.points.len() == 3 && path.points.iter().all(|q| q.x > p.x && q.y < p.y && q.distance(p) < 8.0)
@@ -2139,7 +2139,22 @@ fn w_shows_the_rotation_cursor_except_while_panning() {
     h.input_mut().events.push(Event::PointerButton { pos: p, button: egui::PointerButton::Middle, pressed: true, modifiers: egui::Modifiers::NONE });
     h.step();
     assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Grabbing);
-    assert!(!has_arc(&h));
+    assert!(!has_arc(&h, p));
+    h.input_mut().events.push(Event::PointerButton { pos: p, button: egui::PointerButton::Middle, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(2);
+
+    space(&mut h, true, false);
+    h.input_mut().events.push(Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    h.event(Event::PointerMoved(p + vec2(24.0, 0.0)));
+    h.step();
+    space(&mut h, false, false);
+    let next = p + vec2(48.0, 0.0);
+    assert_eq!(cursor_at(&mut h, next, egui::Modifiers::NONE), egui::CursorIcon::Grabbing);
+    assert!(!has_arc(&h, next));
+    h.input_mut().events.push(Event::PointerButton { pos: next, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(3);
+    assert!(has_arc(&h, next));
 }
 
 #[test]
