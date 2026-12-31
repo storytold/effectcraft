@@ -9,11 +9,56 @@ fn out_dims() -> vec2<i32> {
 
 // ---------------------------------------------------------------- compositing
 
+// One row's sum per invocation, in a cols × lines tile per destination pixel; with u[1].w = 1 a
+// column's, x and y exchanged throughout. u[1] = (rows, cols, lines, columns); f[0..2] = affine inverse rows; f[4].xy = bounds origin;
+// f[5].xy = box half-sizes; f[6].xy = original source size.
+@compute @workgroup_size(16, 16)
+fn warp_box_rows(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let p = vec2<i32>(gid.xy);
+    if (any(p >= out_dims())) {
+        return;
+    }
+    let rows = i32(P.u[1].x);
+    let tile = vec2<i32>(P.u[1].yz);
+    let k = (p.y % tile.y) * tile.x + p.x % tile.x;
+    var row = vec4<f32>(0.0);
+    if (k < rows) {
+        let pixel = p / tile + vec2<i32>(P.f[4].xy);
+        let fx = f32(pixel.x) + 0.5;
+        let fy = f32(pixel.y) + 0.5;
+        let r0 = P.f[0];
+        let r1 = P.f[1];
+        let columns = P.u[1].w != 0u;
+        let at = vec2<f32>(r0.x * fx + r0.y * fy + r0.z, r1.x * fx + r1.y * fy + r1.z);
+        let c = select(at, at.yx, columns);
+        let half_size = select(P.f[5].xy, P.f[5].yx, columns);
+        let sz = select(P.f[6].xy, P.f[6].yx, columns);
+        var j = k;
+        if (rows < i32(sz.y)) {
+            // Address by source row modulo rows so rounding the top one row differently
+            // in warp_blend still finds the right sum. Clamp before converting (sample_box).
+            let base = i32(clamp(floor(c.y - half_size.y), -sz.y, sz.y)) - 1;
+            j = base + imod(k - base, rows);
+        }
+        if (j >= 0 && j < i32(sz.y)) {
+            let l = c.x - half_size.x;
+            let r = c.x + half_size.x;
+            let x0 = i32(clamp(floor(l), 0.0, sz.x));
+            let x1 = i32(clamp(ceil(r), 0.0, sz.x));
+            row = sample_box_row(src, j, l, r, x0, x1, columns);
+        }
+    }
+    // Also overwrite padding at the end of a folded tile and rows outside the source.
+    textureStore(out, p, row);
+}
+
 // Warp `src` by the inverse matrix (output pixel → source pixel) and blend over `aux`
 // (raster::composite_warp / accumulate_warp).
-// u[0] = (mode, sampling, seed, flags: 1 accumulate, 2 clear outside bounds, 4 box footprint)
-// f[0..3] = inverse rows; f[3] = (opacity, weight); f[4] = bounds (x0, y0, x1, y1);
-// f[5] = (box half-width, half-height, how far beyond the source a sample still reaches on x, y)
+// u[0] = (mode, sampling, seed, flags: 1 accumulate, 2 clear outside bounds, 4 box footprint, 8 precomputed rows)
+// u[1] = (rows, cols, lines, columns) for warp_box_rows; f[0..3] = inverse rows;
+// f[3] = (opacity, weight, levels, inverse levels); f[4] = bounds (x0, y0, x1, y1);
+// f[5] = (box half-width, half-height, how far beyond the source a sample still reaches on x, y);
+// f[6].xy = original source size when src holds row sums.
 @compute @workgroup_size(16, 16)
 fn warp_blend(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = out_dims();
@@ -47,7 +92,8 @@ fn warp_blend(@builtin(global_invocation_id) gid: vec3<u32>) {
         px = px / w;
         py = py / w;
     }
-    let sz = vec2<f32>(textureDimensions(src));
+    let precomputed = (flags & 8u) != 0u;
+    let sz = select(vec2<f32>(textureDimensions(src)), P.f[6].xy, precomputed);
     let stencil = is_stencil(mode);
     let reach = P.f[5].zw;
     if (px < -reach.x || py < -reach.y || px > sz.x + reach.x || py > sz.y + reach.y) {
@@ -58,7 +104,28 @@ fn warp_blend(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     var s: vec4<f32>;
-    if ((flags & 4u) != 0u) {
+    if (precomputed) {
+        let rows = i32(P.u[1].x);
+        let tile = vec2<i32>(P.u[1].yz);
+        let origin = (vec2<i32>(x, y) - vec2<i32>(b.xy)) * tile;
+        // The sums are of rows, added down the box, or of columns, added across it.
+        let columns = P.u[1].w != 0u;
+        let mid = select(py, px, columns);
+        let reach_j = select(P.f[5].y, P.f[5].x, columns);
+        let end = select(sz.y, sz.x, columns);
+        let top = mid - reach_j;
+        let bot = mid + reach_j;
+        let y0r = i32(clamp(floor(top), 0.0, end));
+        let y1r = i32(clamp(ceil(bot), 0.0, end));
+        var acc = vec4<f32>(0.0);
+        for (var j = y0r; j < y1r; j = j + 1) {
+            let k = j % rows;
+            let row = textureLoad(src, origin + vec2<i32>(k % tile.x, k / tile.x), 0);
+            let cy = min(bot, f32(j + 1)) - max(top, f32(j));
+            acc = acc + row * cy;
+        }
+        s = acc / (4.0 * P.f[5].x * P.f[5].y);
+    } else if ((flags & 4u) != 0u) {
         s = sample_box(src, px, py, P.f[5].x, P.f[5].y);
     } else {
         s = sample(src, sampling, px, py);

@@ -40,6 +40,44 @@ pub struct WarpOptions {
     pub seed: u32,
 }
 
+/// Each destination pixel owns a cols × lines tile of sums in a width × height texture: one per row of
+/// its box, or per column (`columns`), whichever are fewer.
+pub(crate) struct BoxRowsLayout {
+    pub rows: u32,
+    pub columns: bool,
+    pub cols: u32,
+    pub lines: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub(crate) fn box_rows_layout((hx, hy): (f64, f64), (sw, sh): (u32, u32), (w, h): (u32, u32), max_dim: u32) -> Option<BoxRowsLayout> {
+    // Small boxes don't repay the extra pass. A thin box already costs about one axis's
+    // length in reads, and storing a sum per row can cost more than reading it directly.
+    const MIN_SIDE: u32 = 8;
+    const DIRECT_LIMIT: u32 = 1024;
+    if !hx.is_finite() || !hy.is_finite() || w == 0 || h == 0 || h > max_dim {
+        return None;
+    }
+    let span = |half: f64, size: u32| ((2.0 * half).ceil().min(f64::from(size)) as u32).saturating_add(1).min(size);
+    let (nx, ny) = (span(hx, sw), span(hy, sh));
+    if nx < MIN_SIDE || ny < MIN_SIDE || nx.saturating_mul(ny) <= DIRECT_LIMIT {
+        return None;
+    }
+    // The shorter side is stored: the pixels of a turned layer's bounds times the longer one could
+    // be far more than the source holds.
+    let columns = nx < ny;
+    let (short, size) = if columns { (nx, sw) } else { (ny, sh) };
+    // Three spare rows beyond the maximum coverage let the passes round the top differently.
+    let rows = short.saturating_add(3).min(size);
+    let cols = rows.div_ceil(max_dim / h);
+    let lines = rows.div_ceil(cols);
+    let width = w.checked_mul(cols)?;
+    let height = h.checked_mul(lines)?;
+    let fits = u64::from(width) * u64::from(height) <= (2 * u64::from(sw) * u64::from(sh)).max(1 << 16);
+    (fits && width <= max_dim && height <= max_dim).then_some(BoxRowsLayout { rows, columns, cols, lines, width, height })
+}
+
 /// Draw `src` transformed by `m` onto `dst`, or accumulate it with a sample weight.
 pub fn warp(e: &mut Enc, dst: &GpuImage, src: &GpuImage, m: &Mat3, opts: WarpOptions, accumulate: Option<f32>) -> GpuImage {
     warp_q(e, dst, src, m, opts, accumulate, None)
@@ -89,6 +127,15 @@ pub fn warp_q(e: &mut Enc, dst: &GpuImage, src: &GpuImage, m: &Mat3, opts: WarpO
     p.f[4] = [x0 as f32, y0 as f32, x1 as f32, y1 as f32];
     let (hx, hy) = footprint.unwrap_or((0.5, 0.5));
     p.f[5] = [hx as f32, hy as f32, hx.max(1.0) as f32, hy.max(1.0) as f32];
+    let size = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+    if let Some(layout) = footprint.and_then(|box_size| box_rows_layout(box_size, (src.width, src.height), size, e.g.max_dim)) {
+        p.u[0][3] |= 8;
+        p.u[1] = [layout.rows, layout.cols, layout.lines, u32::from(layout.columns)];
+        p.f[6] = [src.width as f32, src.height as f32, 0.0, 0.0];
+        let sums = e.scratch(layout.width, layout.height);
+        e.pixels("warp_box_rows", &p, src, None, &sums, None);
+        img = sums;
+    }
     let mut out = e.scratch(dst.width, dst.height);
     e.pixels("warp_blend", &p, &img, Some(dst), &out, None);
     out.levels = levels;

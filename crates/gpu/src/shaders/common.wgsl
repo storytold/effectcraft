@@ -225,6 +225,17 @@ fn sample(t: texture_2d<f32>, sampling: u32, x: f32, y: f32) -> vec4<f32> {
     return sample_bilinear(t, x, y);
 }
 
+// Row j of a box, each texel weighted by how much of it lies between l and r; with `columns`,
+// column j instead (x and y exchanged).
+fn sample_box_row(t: texture_2d<f32>, j: i32, l: f32, r: f32, x0: i32, x1: i32, columns: bool) -> vec4<f32> {
+    var row = vec4<f32>(0.0);
+    for (var i = x0; i < x1; i = i + 1) {
+        let cx = min(r, f32(i + 1)) - max(l, f32(i));
+        row = row + textureLoad(t, select(vec2<i32>(i, j), vec2<i32>(j, i), columns), 0) * cx;
+    }
+    return row;
+}
+
 // raster::warp::sample_box: the mean of `t` over the box of half-sizes (hx, hy) centred on (x, y),
 // on the source's own axes; what lies outside the texture is transparent. Each row is summed
 // with its horizontal coverage, then weighted by its vertical one.
@@ -242,11 +253,7 @@ fn sample_box(t: texture_2d<f32>, x: f32, y: f32, hx: f32, hy: f32) -> vec4<f32>
     var acc = vec4<f32>(0.0);
     for (var j = y0; j < y1; j = j + 1) {
         let cy = min(bot, f32(j + 1)) - max(top, f32(j));
-        var row = vec4<f32>(0.0);
-        for (var i = x0; i < x1; i = i + 1) {
-            let cx = min(r, f32(i + 1)) - max(l, f32(i));
-            row = row + textureLoad(t, vec2<i32>(i, j), 0) * cx;
-        }
+        let row = sample_box_row(t, j, l, r, x0, x1, false);
         acc = acc + row * cy;
     }
     return acc / (4.0 * hx * hy);

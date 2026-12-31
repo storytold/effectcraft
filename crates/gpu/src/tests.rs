@@ -772,6 +772,69 @@ fn a_layer_shrunk_on_its_own_axes_averages_a_box_like_the_cpu() {
     assert!((got.get(20, 0)[0] - mean).abs() < 1e-4, "{:?} vs {mean}", got.get(20, 0));
 }
 
+#[test]
+fn a_layer_shrunk_far_matches_the_cpu() {
+    use effectcraft_geom::{Mat3, vec2};
+    let Some(g) = gpu() else { return };
+    let img = pattern(13, 700, 500);
+    let up = g.ctx.upload_image(&img).expect("upload");
+    let turned = Mat3::translate(vec2(17.3, 2.6)) * Mat3::rotate_deg(30.0) * Mat3::scale(vec2(0.02, 0.05));
+    let cases = [
+        ("1 %", Mat3::scale(vec2(0.01, 0.01)), None),
+        ("0.2 %", Mat3::scale(vec2(0.002, 0.002)), None),
+        ("2 × 5 % turned 30°", turned, None),
+        ("6 × 1 % turned 45°", Mat3::translate(vec2(18.4, 3.1)) * Mat3::rotate_deg(45.0) * Mat3::scale(vec2(0.06, 0.01)), None),
+        ("10 × 0.2 %", Mat3::scale(vec2(0.1, 0.002)), None),
+        ("3 % wide", Mat3::scale(vec2(0.03, 1.0)), None),
+        ("reflected", Mat3::translate(vec2(15.7, 3.2)) * Mat3::scale(vec2(-0.01, 0.01)), None),
+        ("accumulated", turned, Some(0.375)),
+    ];
+    for (name, m, weight) in cases {
+        let mut want = Image::new(36, 500);
+        let sampling = effectcraft_raster::Sampling::Bilinear;
+        if let Some(w) = weight {
+            effectcraft_raster::accumulate_warp(&mut want, &img, &m, sampling, w);
+        } else {
+            effectcraft_raster::composite_warp(&mut want, &img, &m, &effectcraft_raster::WarpOpts::default());
+        }
+        let mut e = crate::context::Enc::new(&g.ctx);
+        let empty = e.image(want.width, want.height);
+        let opts = crate::ops::WarpOptions { sampling, mode: BlendMode::Normal, opacity: 1.0, seed: 0 };
+        let out = crate::ops::warp(&mut e, &empty, &up, &m, opts, weight);
+        let got = e.download(&out).expect("download");
+        let d = diff(&want, &got, tolerance(BitDepth::Bpc32));
+        assert_eq!(d.over, 0, "{name}: max {} at {:?} on {}", d.max, d.worst, g.ctx.name);
+    }
+}
+
+#[test]
+fn a_layer_shrunk_far_bounds_reads_per_gpu_invocation() {
+    use crate::ops::box_rows_layout;
+    use effectcraft_geom::{Mat3, vec2};
+    let source = (3840, 2160);
+    let footprint = effectcraft_raster::box_footprint(&Mat3::scale(vec2(0.001, 0.001))).unwrap();
+    // Rounded out with a one-pixel margin on each side.
+    let area = (6, 5);
+    let layout = box_rows_layout(footprint, source, area, 8192).expect("split the million-texel box");
+    assert!((2.0 * footprint.0).ceil() + 1.0 <= 5000.0);
+    assert_eq!(layout.rows, 1004);
+    assert!(layout.rows <= 5000);
+    assert_eq!((layout.cols, layout.lines), (1, 1004));
+    assert_eq!((layout.width, layout.height), (6, 5020));
+    let folded = box_rows_layout(footprint, source, area, 2048).expect("fold rows across columns");
+    assert_eq!((folded.cols, folded.lines), (3, 335));
+    assert_eq!((folded.width, folded.height), (18, 1675));
+    assert!(box_rows_layout(footprint, source, (683, 5), 2048).is_none());
+    assert!(box_rows_layout((15.5, 15.5), source, area, 8192).is_none());
+    assert!(box_rows_layout((3.0, 500.0), source, area, 8192).is_none());
+    assert!(box_rows_layout((500.0, 3.0), source, area, 8192).is_none());
+    // 12.5 % x 0.1 % turned 45 degrees: a sum per column, not the 1.9 GB of a sum per row.
+    let turned = box_rows_layout((4.0, 500.0), source, (344, 344), 16384).expect("columns");
+    assert!(turned.columns && turned.rows == 12);
+    assert!(u64::from(turned.width) * u64::from(turned.height) < 3840 * 2160);
+    assert_eq!(box_rows_layout((500.0, 500.0), (700, 500), area, 8192).unwrap().rows, 500);
+}
+
 /// Horizontal GPU box passes used to restart the running sum every 256 px; the CPU keeps one sum
 /// per row, so images wider than 256 disagreed in f32 rounding. Width 320 forces that path.
 /// Exact on llvmpipe (CI lavapipe), which fails without the fix; other adapters use the usual
