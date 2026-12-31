@@ -26,7 +26,7 @@ fn taken_during_the_render(movie: &std::path::Path) -> String {
     // Written once a frame is in, when the render has its own file open.
     export(&job, &mut |p| {
         if p.done > 0 && !movie.exists() {
-            std::fs::write(&movie, b"another's").unwrap();
+            std::fs::write(movie, b"another's").unwrap();
         }
         true
     })
