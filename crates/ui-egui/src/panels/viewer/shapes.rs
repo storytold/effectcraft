@@ -1,4 +1,4 @@
-use super::geometry::{l2c, layer_quad, point_in_quad};
+use super::geometry::{drag_inverse, l2c, layer_quad, point_in_quad, unproject};
 use super::{
     Color32, Comp, EffectcraftApp, EvalCtx, Layer, LayerId, LayerSource, Mat3, PaintKind, Pos2, Rect, Stroke, Tick, Tokens, Tool, ViewerMap, gv2, json, ov,
     pos2,
@@ -145,6 +145,8 @@ pub(super) struct ShapeDrag {
     centre: [f64; 2],
     size: [f64; 2],
     target: ShapeTarget,
+    /// The layer it lands on (`None` for a new shape layer).
+    layer: Option<LayerId>,
     /// The selected layer's name and the index its next mask would take, for the ghost's caption
     /// and colour.
     layer_name: String,
@@ -200,6 +202,7 @@ pub(super) fn shape_drag(app: &EffectcraftApp, tool: Tool, start: [f64; 2], end:
         centre: if mods.command { start } else { [start[0].min(end[0]) + w / 2.0, start[1].min(end[1]) + h / 2.0] },
         size: [w, h],
         target,
+        layer: layer.map(|l| l.id),
         layer_name: layer.map_or_else(String::new, |l| l.name.clone()),
         mask_index,
     })
@@ -260,40 +263,45 @@ fn bounds_of(pts: &[Pos2]) -> Option<Rect> {
 }
 
 /// Creates the shape for a drag from `a` to `b` with the given tool, as a mask or as a shape layer.
-pub(super) fn create_shape(app: &mut EffectcraftApp, tool: Tool, a: [f64; 2], b: [f64; 2], mods: egui::Modifiers) {
+/// `a` and `b` are in the picture of the viewer `ectx` belongs to; a shape on a layer goes back to
+/// that layer's own pixels through the pane's view and the layer as drawn (expressions included).
+pub(super) fn create_shape(app: &mut EffectcraftApp, ectx: &EvalCtx, tool: Tool, a: [f64; 2], b: [f64; 2], mods: egui::Modifiers) {
     let Some(d) = shape_drag(app, tool, a, b, mods) else { return };
-    let (kind, (w, h), (cx, cy)) = (d.kind, (d.size[0], d.size[1]), (d.centre[0], d.centre[1]));
-    // A mask on the selected layer, as the ghost showed.
-    if d.target == ShapeTarget::Mask {
-        // In layer space: invert the layer transform.
-        let sel_layer = app.session.state.selected_layers.first().copied().and_then(|id| app.session.active_comp().and_then(|c| c.layer(id)).cloned());
-        if let Some(l) = sel_layer
-            && let Some(comp) = app.session.active_comp_arc()
-        {
-            let ectx = EvalCtx {
-                project: &app.session.project,
-                comp_id: app.session.active_comp_id().unwrap_or_default(),
-                comp: &comp,
-                time: app.session.time(),
-                expr: None,
-                footage: None,
-                property_overrides: &[],
-                media_overrides: &[],
-                reads: None,
-            };
-            let inv = l2c(&ectx, &l).0.inverse().unwrap_or(Mat3::IDENTITY);
-            let p0 = inv.apply(gv2(cx - w / 2.0, cy - h / 2.0));
-            let p1 = inv.apply(gv2(cx + w / 2.0, cy + h / 2.0));
-            let rect = [p0.x.min(p1.x), p0.y.min(p1.y), (p1.x - p0.x).abs(), (p1.y - p0.y).abs()];
-            if let Err(e) = app.session.execute("layer.addMask", json!({"layer": l.id.0, "shape": kind, "rect": rect})) {
-                app.ui.status = e.to_string();
-            }
+    let (kind, [w, h], [cx, cy]) = (d.kind, d.size, d.centre);
+    // A new shape layer, painted with the Tools bar's Fill and Stroke.
+    let Some(id) = d.layer else {
+        if let Err(e) = app.session.execute("shape.newShape", json!({"kind": kind, "size": [w, h], "position": [cx, cy]})) {
+            app.ui.status = e.to_string();
         }
         return;
-    }
-    // Into the selected shape layer's Contents as a new group (as in After Effects), else a new
-    // shape layer; painted with the Tools bar's Fill and Stroke.
-    if let Err(e) = app.session.execute("shape.newShape", json!({"kind": kind, "size": [w, h], "position": [cx, cy]})) {
+    };
+    let Some(layer) = ectx.comp.layer(id) else { return };
+    let Some(inv) = drag_inverse(&l2c(ectx, layer).0) else {
+        app.ui.status = crate::i18n::tr("Nothing drawn: the layer is seen edge-on or scaled to nothing.").to_string();
+        return;
+    };
+    // A point past the horizon of a tilted layer is nowhere on it.
+    let at = |x: f64, y: f64| unproject(&inv, [x, y]);
+    let (x0, x1, y0, y1) = (cx - w / 2.0, cx + w / 2.0, cy - h / 2.0, cy + h / 2.0);
+    let request = if d.target == ShapeTarget::Mask {
+        // A mask on the selected layer, as the ghost showed.
+        at(x0, y0).zip(at(x1, y1)).map(|(p0, p1)| {
+            let rect = [p0[0].min(p1[0]), p0[1].min(p1[1]), (p1[0] - p0[0]).abs(), (p1[1] - p0[1]).abs()];
+            ("layer.addMask", json!({"layer": id.0, "shape": kind, "rect": rect}))
+        })
+    } else if let (Some(centre), Some(left), Some(right), Some(top), Some(bottom)) = (at(cx, cy), at(x0, cy), at(x1, cy), at(cx, y0), at(cx, y1)) {
+        // Into the shape layer's Contents as a new group. The size is measured across the box,
+        // which also holds through a perspective view.
+        let size = [(right[0] - left[0]).hypot(right[1] - left[1]), (bottom[0] - top[0]).hypot(bottom[1] - top[1])];
+        Some(("shape.newShape", json!({"kind": kind, "layer": id.0, "space": "layer", "size": size, "position": centre})))
+    } else {
+        None
+    };
+    let Some((command, args)) = request else {
+        app.ui.status = crate::i18n::tr("Nothing drawn: the drag goes past the horizon of the tilted layer.").to_string();
+        return;
+    };
+    if let Err(e) = app.session.execute(command, args) {
         app.ui.status = e.to_string();
     }
 }

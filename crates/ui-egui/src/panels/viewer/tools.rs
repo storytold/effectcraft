@@ -1,4 +1,4 @@
-use super::geometry::{cam_state, l2c, parent_inverse, project_segment};
+use super::geometry::{cam_state, drag_inverse, l2c, parent_inverse, project_segment};
 use super::gesture::{Gesture, pen_id};
 use super::pen::PenAction;
 use super::{
@@ -361,7 +361,7 @@ fn close_path(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx) {
 fn append_vertex(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, map: &ViewerMap, pos: Pos2, mods: egui::Modifiers) {
     let gid = egui::Id::unique("viewer-gesture");
     let Some(p) = super::pen::current_path(ui.ctx(), ectx) else { return };
-    let Some(inv) = p.m.inverse() else { return };
+    let Some(inv) = drag_inverse(&p.m) else { return };
     let c = snapped(app, ui, ectx, map, pos, mods);
     let last = p.sp.vertices.last().map(|v| p.m.apply(gv2(v[0], v[1])));
     let c = match last {
@@ -391,14 +391,14 @@ fn start_path(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, map: 
     let layer = target.and_then(|id| ectx.comp.layer(id));
     let (lid, uid, inv) = match layer {
         Some(l) if !matches!(l.source, LayerSource::Shape) || app.session.state.shape_tool.creates_mask => {
-            let Some(inv) = l2c(ectx, l).0.inverse() else { return };
+            let Some(inv) = drag_inverse(&l2c(ectx, l).0) else { return };
             let lp = inv.apply(gv2(c[0], c[1]));
             let Ok(v) = app.session.execute("mask.new", json!({"layer": l.id.0, "vertices": [[lp.x, lp.y]]})) else { return };
             let Some(mask) = v["mask"].as_u64() else { return };
             (l.id, mask, inv)
         }
         Some(l) => {
-            let Some(inv) = l2c(ectx, l).0.inverse() else { return };
+            let Some(inv) = drag_inverse(&l2c(ectx, l).0) else { return };
             let lp = inv.apply(gv2(c[0], c[1]));
             let r = app.session.execute("shape.newPath", json!({"layer": l.id.0, "vertices": [[lp.x, lp.y]], "space": "layer"}));
             let Some(path) = r.ok().and_then(|v| v["path"].as_u64()) else { return };

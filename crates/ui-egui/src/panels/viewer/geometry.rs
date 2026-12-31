@@ -71,6 +71,27 @@ pub(crate) fn path_vertex_delta(inv: &Mat3, origin: [f64; 2], delta: [f64; 2]) -
     d.iter().all(|v| v.is_finite()).then_some(d)
 }
 
+/// How small the determinant of a layer's own two axes on screen may be beside their size before
+/// the layer counts as seen edge-on (a quarter turn leaves about 1e-17 of it, not zero).
+const EDGE_ON: f64 = 1e-9;
+
+/// The inverse of `m` (layer → comp) for a pointer action that writes layer pixels (a path point,
+/// a box handle, a pin, a shape): none where there is none, or where the layer is seen edge-on,
+/// so that a small step of the pointer would throw them very far.
+pub(crate) fn drag_inverse(m: &Mat3) -> Option<Mat3> {
+    let [[a, b, c], [d, e, f], [g, h, i]] = m.0;
+    if i != 0.0 {
+        // The two axes at the layer's origin, wherever on screen that is.
+        let (x, y) = (c / i, f / i);
+        let (a, b, d, e) = (a - g * x, b - h * x, d - g * y, e - h * y);
+        let det = a * e - b * d;
+        if det.is_nan() || det.abs() <= EDGE_ON * (a * a + b * b + d * d + e * e) {
+            return None;
+        }
+    }
+    m.inverse()
+}
+
 /// The closed polygon `poly` (layer pixels) through `m`, clipped to the part in front of the
 /// camera's near plane (comp pixels; empty when none of it is).
 pub(super) fn project_clipped(m: &Mat3, poly: &[[f64; 2]]) -> Vec<[f64; 2]> {
