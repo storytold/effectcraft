@@ -53,7 +53,7 @@ use craft_media_source::{
 };
 use craft_video::frame::{ColorFamily, ColorTags, Plane, Samples, Subsampling, VideoFrame as DecodedVideoFrame};
 use craft_video::{TrackDecoder, TrackDecoderOptions, VideoError, prores};
-use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
+use effectcraft_time::{FrameRate, Tick};
 use filmcraft_codecs::ColorCodes;
 
 mod frame_grid;
@@ -1219,10 +1219,7 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
         .is_some_and(|entry| matches!(entry.codec, isobmff::CodecConfig::Apv(_)))
         .then(ApvFrameCache::default);
     // (after everything read from the index as written: duration, APV admission)
-    let lookup_lead = video_idx
-        .and_then(|idx| file.tracks.get_mut(idx))
-        .and_then(|track| frame_grid::snap_to_frame_grid(track).then(|| Tick(TICKS_PER_SECOND / (2 * i64::from(track.timescale.max(1))))))
-        .unwrap_or(Tick::ZERO);
+    let grid_clock = video_idx.and_then(|idx| file.tracks.get_mut(idx)).and_then(|track| frame_grid::snap_to_frame_grid(track).then_some(track.timescale));
     let container = ContainerFile::Isobmff(file);
     let (audio_tracks, audio_infos) = open_audio_tracks(&container, &*source, audio_candidates)?.ok()?;
     if video_info.is_none() && audio_tracks.is_empty() {
@@ -1250,7 +1247,7 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
         video: video_state,
         audio_tracks,
         apv_cache,
-        lookup_lead,
+        grid_clock,
     })))
 }
 
@@ -1373,7 +1370,7 @@ fn open_matroska(name: &str, source: SharedBytes) -> Option<Result<SharedSource>
         video: video_state,
         audio_tracks,
         apv_cache: None,
-        lookup_lead: Tick::ZERO,
+        grid_clock: None,
     })))
 }
 
@@ -1432,7 +1429,7 @@ fn finish_container_source(
         video: video_state,
         audio_tracks,
         apv_cache: None,
-        lookup_lead: Tick::ZERO,
+        grid_clock: None,
     })))
 }
 
@@ -1619,7 +1616,7 @@ fn open_parsed_mxf(name: &str, source: SharedBytes, file: mxf::MxfFile) -> Optio
         video: video_state,
         audio_tracks,
         apv_cache: None,
-        lookup_lead: Tick::ZERO,
+        grid_clock: None,
     })))
 }
 
@@ -2325,9 +2322,9 @@ struct CraftMediaSource {
     video: Option<Mutex<VideoState>>,
     audio_tracks: Vec<AudioTrackEntry>,
     apv_cache: Option<ApvFrameCache>,
-    /// Added to a picture's requested time: half a unit of the video clock where the track sits on
-    /// its frame grid ([`frame_grid`]), so the request rounds to the nearest unit; else zero.
-    lookup_lead: Tick,
+    /// The video clock where the track sits on its frame grid ([`frame_grid`]): a picture's
+    /// requested time then rounds to the nearest unit of it.
+    grid_clock: Option<u32>,
 }
 
 #[derive(Default)]
@@ -2520,7 +2517,7 @@ impl MediaSource for CraftMediaSource {
         {
             return self.apv_frame(track, video_idx, cache, req.time);
         }
-        let time = Tick(req.time.0.saturating_add(self.lookup_lead.0));
+        let time = self.grid_clock.map_or(req.time, |clock| frame_grid::nearest_unit(req.time, clock));
         let (target_idx, target_pts) = self.file.target_sample(video_idx, time).ok_or_else(|| MediaError::Decode("no video samples".into()))?;
 
         let mut state = video_mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

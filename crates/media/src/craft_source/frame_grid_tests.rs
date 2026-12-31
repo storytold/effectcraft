@@ -95,3 +95,18 @@ fn a_variable_rate_track_keeps_its_times() {
         assert_eq!(shown_at(&source, Tick(own.0 - half_unit.0)), Tick::from_units(at[i - 1], 25_000), "sample {} just before", i - 1);
     }
 }
+
+/// 29.97 fps over 2997: frame 5000 starts half a unit before its grid point.
+#[test]
+fn a_frame_starting_half_a_unit_before_its_grid_point_is_shown() {
+    let source = movie(2997, &[100; 5001]);
+    assert_eq!(shown_at(&source, Tick::from_units(5000 * 1001, 30_000)), Tick::from_units(500_000, 2997));
+}
+
+/// 29.97 fps on a clock of 600 with every stamp rounded up: too coarse to tell from one stamp,
+/// plain when all of them are.
+#[test]
+fn frame_times_all_rounded_up_on_a_coarse_clock_show_every_frame_once() {
+    let up: Vec<i64> = (0..300u64).map(|k| (k * 600 * 1001).div_ceil(30_000) as i64).collect();
+    assert_eq!(played(&movie(600, &durations(&up, 20)), 300, 30_000, 1001), 300);
+}
