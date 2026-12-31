@@ -175,6 +175,25 @@ fn with_ctx<T>(s: &effectcraft_engine::Session, f: impl FnOnce(&EvalCtx) -> T) -
     f(&EvalCtx::new(&s.project, s.active_comp_id().unwrap(), comp, Tick::ZERO))
 }
 
+/// Deliver pictures by hand so a worker cannot catch up during a drag.
+#[cfg(not(target_arch = "wasm32"))]
+fn paused_viewer(s: effectcraft_engine::Session) -> egui_kittest::Harness<'static, EffectcraftApp> {
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 800.0)).with_context_setup(crate::framework::install_headless).build_eframe(|_| {
+        let app = EffectcraftApp::new(s);
+        assert!(app.frames.shutdown(std::time::Duration::ZERO));
+        app
+    });
+    h.run_steps(4);
+    h
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn display(h: &mut egui_kittest::Harness<'_, EffectcraftApp>, key: crate::frames::FrameKey) {
+    let ctx = h.ctx.clone();
+    let image = crate::frames::FrameImage::Cpu(Arc::new(egui::ColorImage::filled([640, 360], egui::Color32::WHITE)));
+    show_frame(h.state_mut(), &ctx, crate::frames::ViewerFrame { key, image, render_time: None }, 1);
+}
+
 /// #5909: advance the displayed frame by hand so render speed cannot hide a mismatch.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
@@ -188,12 +207,7 @@ fn moving_shape_controls_follow_the_displayed_frame() {
     let path = shape["path"].as_u64().unwrap();
     s.execute("layer.select", json!({"layers": [layer]})).unwrap();
     s.state.selected_vertices.clear();
-    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 800.0)).with_context_setup(crate::framework::install_headless).build_eframe(|_| {
-        let app = EffectcraftApp::new(s);
-        assert!(app.frames.shutdown(std::time::Duration::ZERO));
-        app
-    });
-    h.run_steps(4);
+    let mut h = paused_viewer(s);
     let controls = |h: &egui_kittest::Harness<'_, EffectcraftApp>| {
         // Registry::find prefers the previous pass. Read the controls painted on this pass,
         // including the first pass after the pointer goes up.
@@ -204,11 +218,6 @@ fn moving_shape_controls_follow_the_displayed_frame() {
         with_ctx(&h.state().session, |ctx| anchor_in_comp(ctx, ctx.comp.layer(LayerId(layer)).unwrap()).unwrap()[1])
     };
     let initial = h.state().frame_key(cid, 0, 1.0);
-    let display = |h: &mut egui_kittest::Harness<'_, EffectcraftApp>, key| {
-        let ctx = h.ctx.clone();
-        let image = crate::frames::FrameImage::Cpu(Arc::new(egui::ColorImage::filled([640, 360], egui::Color32::WHITE)));
-        show_frame(h.state_mut(), &ctx, crate::frames::ViewerFrame { key, image, render_time: None }, 1);
-    };
     display(&mut h, initial);
     let before = controls(&h);
     let start = position(&h);
@@ -250,6 +259,57 @@ fn moving_shape_controls_follow_the_displayed_frame() {
     for i in 0..2 {
         assert!(before[i] < between[i] && between[i] < after[i], "each outline follows the intermediate picture");
     }
+}
+
+/// A nested edit during a Move must not appear inside the old outer transform.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn moving_collapsed_precomp_keeps_internal_wireframes_with_the_displayed_frame() {
+    let mut s = effectcraft_engine::Session::default();
+    let comp = json!({"width": 640, "height": 360, "duration": 2});
+    s.execute("comp.new", comp.clone()).unwrap();
+    let inner = s.active_comp_id().unwrap();
+    let solid = s.execute("layer.newSolid", json!({"width": 120, "height": 80, "color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("comp.new", comp).unwrap();
+    let outer = s.active_comp_id().unwrap();
+    let layer = s.execute("layer.addItem", json!({"item": inner.0})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layers": [layer], "switch": "collapse", "value": true})).unwrap();
+    s.execute("layer.select", json!({"layers": [layer]})).unwrap();
+    s.prefs.previews.show_internal_wireframes = true;
+    let mut h = paused_viewer(s);
+    let initial = h.state().frame_key(outer, 0, 1.0);
+    display(&mut h, initial);
+    // Find the inner solid's outline by its projected size, distinct from the precomp box.
+    let size = comp_to_screen(&h.ctx, [120.0, 80.0]).unwrap() - comp_to_screen(&h.ctx, [0.0, 0.0]).unwrap();
+    let outline = |h: &egui_kittest::Harness<'_, EffectcraftApp>| {
+        h.output()
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                let egui::Shape::Path(path) = &shape.shape else { return None };
+                let rect = Rect::from_points(&path.points);
+                (path.closed && (rect.size() - size).length() < 1.0).then_some(rect.center())
+            })
+            .expect("internal wireframe")
+    };
+    let before = outline(&h);
+    let pos = before - vec2(10.0, 5.0);
+    h.event(egui::Event::PointerMoved(pos));
+    h.step();
+    h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    let pos = pos + vec2(0.0, 24.0);
+    h.event(egui::Event::PointerMoved(pos));
+    h.run_steps(2);
+    assert_eq!(outline(&h), before, "the displayed outer layer has not moved");
+    h.state_mut().session.execute("prop.set", json!({"comp": inner.0, "layer": solid, "path": "transform/position", "value": [400, 180]})).unwrap();
+    h.run_steps(2);
+    assert_eq!(outline(&h), before, "the nested edit belongs to a newer picture");
+    let latest = h.state().frame_key(outer, 0, 1.0);
+    display(&mut h, latest);
+    h.run_steps(2);
+    let after = outline(&h);
+    assert!(after.x > before.x && after.y > before.y, "the inner edit and outer drag appear together");
 }
 
 /// #2870: the pivot of a child follows its parent, through the camera for a 3D layer

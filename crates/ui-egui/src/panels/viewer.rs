@@ -750,10 +750,10 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
             if app.session.prefs.previews.show_internal_wireframes
                 && l.switches.collapse
                 && let effectcraft_engine::project::LayerSource::Comp { item } = &l.source
-                && let Some(nc) = app.session.project.comp(*item)
+                && let Some(nc) = ectx.project.comp(*item)
             {
                 let (outer, _) = l2c(ectx, l);
-                let nctx = EvalCtx::new(&app.session.project, *item, nc, ectx.nested_time(l));
+                let nctx = EvalCtx::new(ectx.project, *item, nc, ectx.nested_time(l));
                 for nl in nc.layers.iter().filter(|nl| nl.is_active_at(nctx.time) && !nl.is_3d()) {
                     if let Some((_, q, _)) = layer_quad(&nctx, nl) {
                         let sq: Vec<Pos2> = q
