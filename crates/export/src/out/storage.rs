@@ -100,7 +100,8 @@ fn parent(path: &Path) -> &Path {
 pub(crate) enum Policy {
     /// Stage new files privately. A frame of an image sequence is published as soon as it is
     /// complete, so a crash leaves the finished frames under their real names; any other file
-    /// is published after the module succeeds. A name someone else took first is an error. The
+    /// is published after the module succeeds. A name someone else took first is an error, and
+    /// a finished file other than a frame is then kept under a free name beside it. The
     /// folder is shared with other exports until this job replaces an existing file there,
     /// which takes the exclusive lock.
     Strict,
@@ -1085,10 +1086,33 @@ impl Written {
         // Publish new names first. A later failure removes just the files
         // we still own, whether their name is private or already public.
         #[cfg(not(target_arch = "wasm32"))]
-        for output in self.created.iter_mut().filter(|output| output.staged.is_some()) {
-            let dir = self.cleanup.get(parent(Path::new(&output.path))).ok_or_else(|| export_io("missing staging directory"))?;
-            output.publish(dir).map_err(|e| export_io(format!("cannot publish {}: {e}", output.path)))?;
-            check_stop()?;
+        {
+            let mut kept = None;
+            for (index, output) in self.created.iter_mut().enumerate().filter(|(_, output)| output.staged.is_some()) {
+                let dir = self.cleanup.get(parent(Path::new(&output.path))).ok_or_else(|| export_io("missing staging directory"))?;
+                let asked = output.path.clone();
+                // The file is whole: where another file took its name meanwhile, it is kept
+                // under a free one beside it instead of being thrown away with the job.
+                let mut published = output.publish(dir);
+                for n in 2..1000 {
+                    if !matches!(&published, Err(e) if e.kind() == io::ErrorKind::AlreadyExists) {
+                        break;
+                    }
+                    output.path = numbered(&asked, n);
+                    published = output.publish(dir);
+                }
+                published.map_err(|e| export_io(format!("cannot publish {asked}: {e}")))?;
+                if output.path != asked {
+                    kept = Some((index, asked, output.path.clone()));
+                    break;
+                }
+                check_stop()?;
+            }
+            if let Some((index, asked, kept)) = kept {
+                // No longer this job's to remove.
+                self.created.remove(index);
+                return Err(export_io(format!("cannot publish {asked}: another file took that name. The finished render is kept as {kept}")));
+            }
         }
         let mut journals = std::mem::take(&mut self.journals);
         // One durable flush per journal, not per file: a delayed storage
@@ -1194,6 +1218,18 @@ impl Written {
         self.cleanup.clear();
         (!failures.is_empty()).then(|| failures.join(", "))
     }
+}
+
+/// `clip.mov` as `clip (2).mov`.
+fn numbered(path: &str, n: u32) -> String {
+    let path = Path::new(path);
+    let mut name = path.file_stem().unwrap_or_default().to_os_string();
+    name.push(format!(" ({n})"));
+    if let Some(extension) = path.extension() {
+        name.push(".");
+        name.push(extension);
+    }
+    path.with_file_name(name).to_string_lossy().into_owned()
 }
 
 fn room_error(what: &str, need: u64, free: u64) -> ExportError {
@@ -2346,8 +2382,9 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"theirs");
         assert_eq!(files.remove(), None);
         drop(files);
-        assert_eq!(names(dir.path()).unwrap(), ["frame"]);
+        assert_eq!(names(dir.path()).unwrap(), ["frame", "frame (2)"]);
         assert_eq!(fs::read(&path).unwrap(), b"theirs");
+        assert_eq!(fs::read(dir.path().join("frame (2)")).unwrap(), b"mine");
     }
 
     #[test]
