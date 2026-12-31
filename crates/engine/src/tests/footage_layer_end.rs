@@ -81,3 +81,36 @@ fn a_length_rounded_up_to_a_millisecond_adds_no_frame() {
     s.execute("layer.addItem", json!({"item": item.0})).unwrap();
     assert_eq!(s.project.comp(cid).unwrap().layers[0].out_point, rate.tick_of(100));
 }
+
+/// Make one composition from `items`, their layers in a row: it ends where its last layer does.
+fn ends_with_its_last_layer(s: &mut Session, items: &[ItemId], still: f64) {
+    s.state.project_selection = items.to_vec();
+    let made = s.execute("file.newCompFromSelection", json!({"single": true, "sequence": true, "duration": still})).unwrap();
+    let comp = s.project.comp(ItemId(made["comps"][0].as_u64().unwrap())).unwrap();
+    assert_eq!(comp.layers.iter().map(|l| l.out_point).max(), Some(comp.duration), "{still}");
+}
+
+#[test]
+fn a_sequence_of_clips_and_stills_ends_with_its_last_layer() {
+    // A clip, then stills whose length ends inside a frame.
+    let mut s = Session::default();
+    let clip = movie(&mut s, 25.8);
+    let mut items = vec![clip];
+    for _ in 0..2 {
+        let still = movie(&mut s, 0.0);
+        s.edit("fixture", None, |p, _| {
+            if let Some(ItemKind::Footage(f)) = p.items.get_mut(&still).map(|i| &mut i.kind) {
+                f.kind = FootageKind::Still;
+            }
+            Ok(())
+        })
+        .unwrap();
+        items.push(still);
+    }
+    ends_with_its_last_layer(&mut s, &items, 1.004);
+
+    // A clip shorter than the rounding allowance still has its one frame.
+    let mut s = Session::default();
+    let items = [movie(&mut s, 25.99), movie(&mut s, 0.02)];
+    ends_with_its_last_layer(&mut s, &items, 1.0);
+}
