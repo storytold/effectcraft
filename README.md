@@ -172,7 +172,7 @@ A dedicated Render Queue, with Render Settings and Output Modules: **H.264** MP4
 **ProRes** MOV (Proxy to 4444 XQ with alpha) with audio, **HEVC** (Main / Main 10) and **AV1**
 MP4, **WebM** (VP9 with inter frames and alpha, or AV1; Opus audio), PNG, JPEG, TIFF, Targa and 32-bit EXR sequences, animated GIF and WAV/AIFF. Field
 rendering with 3:2 pulldown, effect/solo/guide/depth overrides, crop, region of interest and
-resize, one window for all of an Output Module, Render Settings and Output Module templates with defaults, post-render actions, storage
+resize, one window for all of an Output Module, Render Settings and Output Module templates with defaults, further output modules on their own lines, post-render actions, storage
 overflow and render logs. The same queue runs from the command line. Every encoder is pure
 Rust (craft-libs' H.264, ProRes, HEVC, VP9, AV1 and AAC; EffectCraft's own Opus); there is no
 FFmpeg inside.

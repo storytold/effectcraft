@@ -265,3 +265,45 @@ fn taking_lock_aspect_off_keeps_the_written_size() {
     set(&mut s, json!({"width": 500, "lockAspect": false, "keepShape": false}));
     assert_eq!(size(&s, 1), (500, locked.1), "the height that was written, not the stored one");
 }
+
+// ---------------------------------------------------------------- A second Output Module
+
+/// An output added from the menu goes to the selected item, not the last, and shows on its own
+/// line with a Remove: no file is written that the panel does not show.
+#[test]
+fn an_added_output_module_shows_and_can_be_removed() {
+    let mut h = exporting_queue(2);
+    // The first item closed and selected.
+    h.ctx.data_mut(|d| d.insert_temp(egui::Id::unique("rq-ui"), (Vec::<u64>::new(), None::<u64>)));
+    h.run_steps(2);
+    let row = support::center(&h, "renderQueue.item.1.row");
+    click_with(&mut h, row, Modifiers::NONE);
+
+    let at = h.get_by_label("Composition").rect().center();
+    click_at(&mut h, at);
+    let at = h.get_by_label_contains("Add Output Module").rect().center();
+    click_at(&mut h, at);
+    h.run_steps(3);
+    let extras = |h: &Harness<'_, EffectcraftApp>| h.state().session.project.render_queue.iter().map(|i| i.extra_outputs.len()).collect::<Vec<_>>();
+    assert_eq!(extras(&h), [1, 0], "the selected item, not the last");
+    let line = h.state().auto.find("renderQueue.item.1.module.2").expect("its own line").label.clone();
+    let mut as_item = h.state().session.project.render_queue[0].clone();
+    as_item.output = as_item.extra_outputs[0].clone();
+    let file = h.state().session.resolve_output(&as_item).unwrap();
+    let file = std::path::Path::new(&file).file_name().unwrap().to_string_lossy().to_string();
+    assert!(line.contains("Output Module 2") && line.contains(&file), "{line}");
+
+    let first = h.state().session.project.render_queue[0].output.clone();
+    let remove = h.get_by_label("Remove Output Module 2").rect().center();
+    click_at(&mut h, remove);
+    h.run_steps(2);
+    assert_eq!(extras(&h), [0, 0]);
+    assert_eq!(h.state().session.project.render_queue[0].output, first, "the first output stays as it is");
+    assert!(h.state().auto.find("renderQueue.item.1.module.2").is_none(), "its line went with it");
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(extras(&h), [1, 0], "Remove is one undo step");
+
+    let id = h.state().session.project.render_queue[0].id;
+    let refused = h.state_mut().session.execute("render.removeOutputModule", json!({"item": id, "module": 1}));
+    assert!(refused.is_err(), "the first output module cannot be removed");
+}

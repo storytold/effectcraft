@@ -1210,11 +1210,14 @@ fn add_output_module(s: &mut Session, p: &Value) -> Result<Value> {
         om = OutputModule::for_format(f);
     }
     if str_p(p, "output").is_none() && str_p(p, "path").is_none() {
-        // Same name with a module suffix so the files don't collide.
-        om.output = match om.output.rfind('.') {
-            Some(dot) => format!("{}_{n}{}", &om.output[..dot], &om.output[dot..]),
-            None => format!("{}_{n}", om.output),
-        };
+        // Same name with a module suffix so the files don't collide. A removed module leaves a
+        // number free below a taken one, so count up past every name the item has.
+        let (stem, ext) = om.output.split_at(om.output.rfind('.').unwrap_or(om.output.len()));
+        let taken = |name: &String| std::iter::once(&it.output).chain(&it.extra_outputs).any(|m| m.output == *name);
+        let free = (n..).map(|k| format!("{stem}_{k}{ext}")).find(|name| !taken(name));
+        if let Some(name) = free {
+            om.output = name;
+        }
     }
     apply_output(&mut om, &s.project.render_templates, s.state.region_of_interest, p, "render.addOutputModule", None)?;
     s.edit("Add Output Module", None, |proj, _| {
@@ -1226,6 +1229,22 @@ fn add_output_module(s: &mut Session, p: &Value) -> Result<Value> {
     let mut v = item_json(s, &s.project.render_queue[i], i);
     v["module"] = json!(n);
     Ok(v)
+}
+
+/// Take a further output module off a render item. The first one stays: an item always has one.
+/// Nothing left to be made changed, so the item keeps its status.
+fn remove_output_module(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "render.removeOutputModule";
+    let i = item_index(s, p, C)?;
+    let m = module_p(s, i, p, C)?;
+    if m == 0 {
+        return Err(bad(C, "module: 2 or more (the first output module stays)"));
+    }
+    s.edit("Remove Output Module", None, |proj, _| {
+        proj.render_queue[i].extra_outputs.remove(m - 1);
+        Ok(())
+    })?;
+    Ok(item_json(s, &s.project.render_queue[i], i))
 }
 
 /// Composition ▸ Pre-render…: queue the comp with a lossless-with-alpha module whose post-render
@@ -1545,6 +1564,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{item?|index? (default: the last item), format?, output?, channels?, quality?, bitrate?, h264Preset?, proresProfile?, exrCompression?, exrBitDepth?, stillBitDepth?, audio?}",
             has_items,
             add_output_module
+        ),
+        cmd!(
+            "render.removeOutputModule",
+            "Remove Output Module",
+            [],
+            None,
+            "{item?|index?, module: n (2 or more; the first stays)}",
+            has_items,
+            remove_output_module
         ),
         cmd!("render.preRender", "Pre-render...", ["Composition"], None, "{comp?, output?: path|template, format?}", can_add, pre_render),
         cmd!("render.saveCurrentPreview", "Save Current Preview...", ["Composition"], None, "{comp?, path}", has_comp, save_current_preview),
