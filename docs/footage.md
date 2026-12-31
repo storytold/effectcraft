@@ -16,6 +16,10 @@ Agents: `file.import {"paths": ["/shots/plate.mov", "/shots/logo.psd"]}`. `media
 {"path": "/shots", "collapseSequences": true}` lists a folder with each numbered run as one entry
 (`sequence`: its file count, first and last frame, missing frames and files).
 
+A new layer, and a composition made from a file, cover every frame at whose start the source still
+has a picture. So a clip that ends inside a frame keeps its last picture. A rest of up to a
+millisecond counts as a rounded clock and adds no frame. Existing projects keep their layers.
+
 ## MPEG-2 timing in older projects
 
 On import, EffectCraft checks for a single progressive MPEG-2 video track with regular

@@ -26,6 +26,7 @@ mod essential_more;
 mod export_overwrite;
 mod face;
 mod fidelity;
+mod footage_layer_end;
 mod frame_export;
 mod fuzz_open;
 mod history;

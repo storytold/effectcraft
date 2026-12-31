@@ -233,7 +233,7 @@ fn new_comp_from_selection(s: &mut Session, p: &Value) -> Result<Value> {
     });
     let queue = b_p(p, "addToRenderQueue").unwrap_or(false);
     let proj = s.project.clone();
-    let duration = |i: ItemId| proj.item(i).and_then(|it| it.duration()).filter(|d| *d > Tick::ZERO).unwrap_or(Tick::from_seconds_f64(still));
+    let source = |i: ItemId| proj.item(i).and_then(|it| it.duration()).filter(|d| *d > Tick::ZERO);
     let groups: Vec<Vec<ItemId>> = if single { vec![items.clone()] } else { items.iter().map(|i| vec![*i]).collect() };
     super::app_more::grouped(s, "New Comp from Selection", |s| {
         let mut made = vec![];
@@ -249,6 +249,9 @@ fn new_comp_from_selection(s: &mut Session, p: &Value) -> Result<Value> {
             };
             let overlap =
                 sequence.as_ref().filter(|q| q["overlap"] == true).map_or(Tick::ZERO, |q| Tick::from_seconds_f64(q["duration"].as_f64().unwrap_or(1.0)));
+            // (a source's length is whole frames here as in its layer: one rule for both, so the
+            // composition neither loses its last picture nor renders one the layer does not reach)
+            let duration = |i: ItemId| source(i).map_or(Tick::from_seconds_f64(still), |d| crate::cmd::layer::covering_frames(rate, d));
             let dur = match &sequence {
                 Some(_) if g.len() > 1 => g.iter().map(|i| duration(*i)).fold(Tick::ZERO, |a, d| a + d) - Tick(overlap.0.saturating_mul(g.len() as i64 - 1)),
                 _ => g.iter().map(|i| duration(*i)).max().unwrap_or(Tick::from_seconds_f64(still)),
