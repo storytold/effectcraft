@@ -28,10 +28,10 @@ fn owner(s: &Session, p: &Value, cmd: &str) -> Result<(ItemId, Owner)> {
     }
 }
 
-fn markers_of(c: &Comp, o: Owner) -> Option<&Vec<Marker>> {
+fn markers_of(c: &Comp, o: Owner) -> Option<(&[Marker], Option<&Layer>)> {
     match o {
-        Owner::Comp => Some(&c.markers),
-        Owner::Layer(l) => c.layer(l).map(|l| &l.markers),
+        Owner::Comp => Some((&c.markers, None)),
+        Owner::Layer(l) => c.layer(l).map(|l| (l.markers.as_slice(), Some(l))),
     }
 }
 
@@ -42,31 +42,28 @@ fn to_marker_time(c: &Comp, o: Owner, comp_t: Tick) -> Tick {
         Owner::Layer(l) => c.layer(l).map_or(comp_t, |l| l.layer_time(comp_t)),
     }
 }
-fn to_comp_time(c: &Comp, o: Owner, t: Tick) -> Tick {
-    match o {
-        Owner::Comp => t,
-        Owner::Layer(l) => c.layer(l).map_or(t, |l| l.comp_time(t)),
-    }
+fn to_comp_time(layer: Option<&Layer>, t: Tick) -> Tick {
+    layer.map_or(t, |l| l.comp_time(t))
 }
 
 /// `index` (0-based) or `at` (comp seconds, within half a frame).
 fn find_index(c: &Comp, o: Owner, p: &Value, cmd: &str) -> Result<usize> {
-    let ms = markers_of(c, o).ok_or_else(|| bad(cmd, "no such layer"))?;
+    let (ms, layer) = markers_of(c, o).ok_or_else(|| bad(cmd, "no such layer"))?;
     if let Some(i) = uint_p(p, "index")? {
         return (i < ms.len() as u64).then_some(i as usize).ok_or_else(|| bad(cmd, format!("no marker #{i} ({} markers)", ms.len())));
     }
     if let Some(at) = f_p(p, "at") {
         let t = Tick::from_seconds_f64(at);
         let half = Tick(c.frame_duration().0 / 2);
-        return ms.iter().position(|m| (to_comp_time(c, o, m.time) - t).0.abs() <= half.0).ok_or_else(|| bad(cmd, format!("no marker at {at} s")));
+        return ms.iter().position(|m| (to_comp_time(layer, m.time) - t).0.abs() <= half.0).ok_or_else(|| bad(cmd, format!("no marker at {at} s")));
     }
     Err(bad(cmd, "give the marker `index` (0-based) or `at` (comp seconds)"))
 }
 
-fn marker_json(c: &Comp, o: Owner, i: usize, m: &Marker) -> Value {
+fn marker_json(layer: Option<&Layer>, i: usize, m: &Marker) -> Value {
     json!({
         "index": i,
-        "time": to_comp_time(c, o, m.time).seconds(),
+        "time": to_comp_time(layer, m.time).seconds(),
         "duration": m.duration.seconds(),
         "comment": m.comment,
         "chapter": m.chapter,
@@ -81,8 +78,8 @@ fn marker_json(c: &Comp, o: Owner, i: usize, m: &Marker) -> Value {
 fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, o) = owner(s, p, "markers.list")?;
     let c = s.project.comp(cid).ok_or(EngineError::NoComp)?;
-    let ms = markers_of(c, o).cloned().unwrap_or_default();
-    Ok(Value::Array(ms.iter().enumerate().map(|(i, m)| marker_json(c, o, i, m)).collect()))
+    let (ms, layer) = markers_of(c, o).unwrap_or_default();
+    Ok(Value::Array(ms.iter().enumerate().map(|(i, m)| marker_json(layer, i, m)).collect()))
 }
 
 /// The nested comp's markers on a precomp layer, at their times in the containing comp `comp`
@@ -223,7 +220,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
         let snapshot = comp.clone();
         let mut m = match idx {
-            Some(i) => markers_of(&snapshot, o).and_then(|v| v.get(i)).cloned().ok_or_else(|| bad(c, "marker vanished"))?,
+            Some(i) => markers_of(&snapshot, o).and_then(|(v, _)| v.get(i)).cloned().ok_or_else(|| bad(c, "marker vanished"))?,
             None => Marker { time: to_marker_time(&snapshot, o, snapshot.frame_rate.snap_nearest(now)), ..Default::default() },
         };
         apply_fields(&snapshot, o, &mut m, p, c)?;
@@ -260,8 +257,9 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, o) = owner(s, p, c)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
     let i = find_index(&comp, o, p, c)?;
-    let m = markers_of(&comp, o).and_then(|v| v.get(i)).cloned().ok_or_else(|| bad(c, "no marker"))?;
-    let ct = to_comp_time(&comp, o, m.time);
+    let (ms, layer) = markers_of(&comp, o).ok_or_else(|| bad(c, "no marker"))?;
+    let m = ms.get(i).cloned().ok_or_else(|| bad(c, "no marker"))?;
+    let ct = to_comp_time(layer, m.time);
     let targets: Vec<LayerId> = match o {
         Owner::Layer(_) => vec![],
         Owner::Comp => match p.get("toLayer") {

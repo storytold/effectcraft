@@ -79,7 +79,10 @@ fn protocol_round_trips() {
     s.execute("renderQueue.add", serde_json::json!({})).unwrap();
     let item = s.project.render_queue[0].clone();
     let reqs = [
-        WorkerJob::Render { strict_footage: true, items: vec![vec![(item.clone(), "/out.gif".into())]] },
+        WorkerJob::Render {
+            strict_footage: true,
+            items: vec![vec![crate::render_queue::PlannedOutput { item: item.clone(), path: "/out.gif".into(), module: 1, segment: 1 }]],
+        },
         WorkerJob::Warp { comp, layer: LayerId(3), effect: 9 },
         WorkerJob::WarpPlan { comp, layer: LayerId(3), effect: 9, time: Tick::from_seconds_f64(0.5) },
         WorkerJob::RotoFreeze { comp, layer: LayerId(3), effect: 9 },
@@ -175,11 +178,20 @@ fn protocol_round_trips() {
     }
 }
 
+fn check_project_payload(req: &WorkerRequest) {
+    let project = Project::from_json_transfer(&req.project).unwrap();
+    let saved = project.to_json();
+    assert!(req.project.len() < saved.len());
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&req.project).unwrap(), serde_json::from_str::<serde_json::Value>(&saved).unwrap());
+    assert_eq!(Project::from_json(&req.project).ok(), Project::from_json(&saved).ok());
+}
+
 /// An [`Offload`] that runs the job right away in a second session, through JSON (what a
 /// Web Worker does, minus the threads).
 struct Inline;
 impl Offload for Inline {
     fn start(&self, req: WorkerRequest, inbox: Arc<Inbox>) -> Result<(), String> {
+        check_project_payload(&req);
         let req: WorkerRequest = serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
         let mut w = Session { exporter: Some(Arc::new(crate::rq_tests::MockExporter { log: Default::default() })), ..Default::default() };
         let post: Post = Rc::new(move |r| inbox.push(serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap()));
@@ -195,6 +207,7 @@ fn render_runs_through_the_offload() {
         Session { exporter: Some(Arc::new(crate::rq_tests::MockExporter { log: Default::default() })), offload: Some(Arc::new(Inline)), ..Default::default() };
     s.execute("file.openDemoProject", serde_json::json!({})).unwrap();
     s.execute("renderQueue.add", serde_json::json!({"output": "/x.gif"})).unwrap();
+    Arc::make_mut(&mut s.project).items.values_mut().next().unwrap().name = "夜 \"cut\"".into();
     let ids = s.start_render(false).unwrap();
     // (the inline offload has replied already; replies are applied when polled)
     s.poll_render();
@@ -228,6 +241,7 @@ fn render_runs_through_the_offload_for_a_project_past_the_file_id_limit() {
 struct InlineWith(Arc<dyn effectcraft_render::FootageSource>);
 impl Offload for InlineWith {
     fn start(&self, req: WorkerRequest, inbox: Arc<Inbox>) -> Result<(), String> {
+        check_project_payload(&req);
         let req: WorkerRequest = serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
         let mut w = Session { footage: self.0.clone(), ..Default::default() };
         let post: Post = Rc::new(move |r| inbox.push(serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap()));
@@ -330,6 +344,24 @@ fn progress_hook_is_scoped() {
 }
 
 #[test]
+fn worker_proxy_decisions_do_not_leak_across_items_or_queues() {
+    use effectcraft_project::{Footage, Proxy};
+    let mut p = Project::default();
+    for (name, enabled, missing) in [("z", true, false), ("a", false, false), ("b", true, true), ("c", true, false)] {
+        let id = p.add_item(name, Default::default(), None, ItemKind::Footage(Footage { path: "original".into(), ..Default::default() }));
+        let footage = Footage { path: name.into(), missing, ..Default::default() };
+        p.items.get_mut(&id).unwrap().proxy = Some(Box::new(Proxy { footage, enabled }));
+    }
+    let mut modes = vec![ProxyUse::UseNone; 500];
+    assert_eq!(files_with_proxies(&p, &modes), ["original"]);
+    modes.extend([ProxyUse::UseCompOnly, ProxyUse::CurrentSettings]);
+    assert_eq!(files_with_proxies(&p, &modes), ["c", "original", "z"]);
+    modes.push(ProxyUse::UseAll);
+    assert_eq!(files_with_proxies(&p, &modes), ["a", "c", "original", "z"]);
+    assert_eq!(footage_files(&p), ["original"]);
+}
+
+#[test]
 fn worker_proxy_files_follow_queue_settings_and_include_sequence_frames() {
     use effectcraft_project::{Footage, Proxy};
     let mut s = Session::default();
@@ -341,4 +373,36 @@ fn worker_proxy_files_follow_queue_settings_and_include_sequence_frames() {
     let files = files_with_proxies(&s.project, &[ProxyUse::UseNone, ProxyUse::UseCompOnly]);
     assert_eq!(files.iter().filter(|p| *p == "proxy1.png").count(), 1);
     assert!(files.contains(&"proxy2.png".into()));
+}
+
+#[test]
+fn stopping_before_the_first_worker_reply_does_not_reuse_a_previous_runs_outputs() {
+    use effectcraft_project::render_queue::OutputState;
+    use serde_json::json;
+
+    struct Waiting;
+    impl Offload for Waiting {
+        fn start(&self, _: WorkerRequest, _: Arc<Inbox>) -> Result<(), String> {
+            Ok(())
+        }
+        fn cancel(&self, _: u64) {}
+    }
+    let mut s =
+        Session { exporter: Some(Arc::new(crate::rq_tests::MockExporter { log: Default::default() })), offload: Some(Arc::new(Waiting)), ..Default::default() };
+    s.execute("file.openDemoProject", json!({})).unwrap();
+    s.execute("renderQueue.add", json!({"output": "/a.gif"})).unwrap();
+    s.start_render(true).unwrap();
+    assert_eq!(s.project.render_queue[0].last_outputs[0].state, OutputState::Done);
+    s.execute("renderQueue.setOutput", json!({"path": "/b.gif"})).unwrap();
+    let start = s.execute("renderQueue.render", json!({"wait":false})).unwrap();
+    let shared = s.render_job.as_ref().unwrap().shared.clone();
+    shared.retain_reply_items(start["items"].as_array().unwrap().clone());
+    assert!(s.execute("renderQueue.pause", json!({})).is_err());
+    assert!(s.stop_render());
+    s.poll_render();
+    let item = &s.project.render_queue[0];
+    assert_eq!(item.status, RenderStatus::UserStopped);
+    assert_eq!(item.last_outputs[0].state, OutputState::NotRun);
+    assert!(item.last_outputs[0].path.ends_with("b.gif"));
+    assert_eq!(shared.completed_items().unwrap()[0]["last_outputs"], json!(item.last_outputs));
 }

@@ -186,17 +186,39 @@ fn environment_light_is_listed_and_takes_a_source_layer() {
 /// Environment Layer, and a dead id rendered as nothing at all (#2153).
 #[test]
 fn deleting_a_source_layer_clears_the_reference() {
+    use effectcraft_keyframe::{Keyframe, Value};
+    use effectcraft_project::LayerId;
+    use effectcraft_time::Tick;
+
     let mut s = session();
     let sky = s.execute("layer.newSolid", json!({"width": 256, "height": 128, "name": "Sky"})).unwrap()["layer"].as_u64().unwrap();
     let env = s.execute("layer.newLight", json!({"kind": "Environment", "name": "Env"})).unwrap()["layer"].as_u64().unwrap();
     s.execute("prop.set", json!({"layer": env, "path": "lightOptions/source", "value": sky})).unwrap();
     assert_eq!(prop(&s, env, "lightOptions/source").as_layer(), Some(sky));
+    let other = s.execute("layer.newSolid", json!({})).unwrap()["layer"].as_u64().unwrap();
+    let keyed = LayerId(s.execute("layer.newLight", json!({"kind": "Environment"})).unwrap()["layer"].as_u64().unwrap());
+    // Only the key references the deleted layer. Its base value must survive.
+    let cid = s.active_comp_id().unwrap();
+    let light = std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().layer_mut(keyed).unwrap();
+    let source = light.props.prop_mut("lightOptions/source").unwrap();
+    source.value = Value::Layer(Some(other));
+    source.keys.push(Keyframe::new(Tick::ZERO, Value::Layer(Some(sky))));
+    let before = s.active_comp().unwrap().clone();
     s.execute("edit.clear", json!({"layers": [sky]})).unwrap();
     assert_eq!(prop(&s, env, "lightOptions/source").as_layer(), None, "the reference goes with the layer");
+    let after = s.active_comp().unwrap().layers.clone();
+    let source = s.active_comp().unwrap().layer(keyed).unwrap().props.prop("lightOptions/source").unwrap();
+    assert_eq!(source.value.as_layer(), Some(other));
+    assert_eq!(source.keys[0].value, Value::Layer(None));
+    let unchanged = LayerId(other);
+    assert!(std::ptr::eq(before.layer(unchanged).unwrap(), s.active_comp().unwrap().layer(unchanged).unwrap()));
     // One history step with the delete, so undo brings both back.
     s.undo();
     assert_eq!(prop(&s, env, "lightOptions/source").as_layer(), Some(sky));
     assert!(s.active_comp().unwrap().layer(effectcraft_project::LayerId(sky)).is_some());
+    assert_eq!(s.active_comp().unwrap().layers, before.layers);
+    s.redo();
+    assert_eq!(s.active_comp().unwrap().layers, after);
 }
 
 /// #2436: only the Advanced 3D renderer lights with Environment lights, and new comps are

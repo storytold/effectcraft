@@ -473,6 +473,9 @@ mod tests {
         let save = |rgb: [u8; 3]| image::RgbaImage::from_pixel(64, 36, image::Rgba([rgb[0], rgb[1], rgb[2], 255])).save(&png).unwrap();
         save([255, 0, 0]);
         let mut session = effectcraft_host::session();
+        // The test supplies both file stamps. A live scan can replace them with the real
+        // timestamp and trigger a second reload between the two frame-key checks.
+        session.prefs.import.auto_reload_footage = "off".into();
         session.execute("comp.new", serde_json::json!({"width": 64, "height": 36, "duration": 2})).unwrap();
         let cid = session.active_comp_id().unwrap();
         let item = session.execute("file.import", serde_json::json!({"paths": [png.to_string_lossy()]})).unwrap()["items"][0].clone();
