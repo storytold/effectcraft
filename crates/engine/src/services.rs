@@ -284,6 +284,12 @@ pub trait Importer: Send + Sync {
     fn probe_reload(&self, path: &str, picture: bool) -> std::result::Result<(effectcraft_project::Footage, Option<String>), String> {
         if picture { self.probe_noting(path) } else { self.probe_with_origin(path, false).map(|f| (f, None)) }
     }
+    /// Probe `path` to read what its colour is now, for an edit that keeps everything else: an
+    /// importer that shares one byte source between all edits of a path (the browser's) installs
+    /// nothing, so what plays stays what the project describes.
+    fn probe_color(&self, path: &str, picture: bool) -> std::result::Result<effectcraft_project::Footage, String> {
+        self.probe_reload(path, picture).map(|(footage, _)| footage)
+    }
     /// Opt in to measuring a supported ordinary native video through its opened file.
     /// Unknown importers and formats keep their existing path probe.
     fn probe_native_indexed_video(&self, _path: &str, _file: std::fs::File) -> Option<std::result::Result<effectcraft_project::Footage, String>> {

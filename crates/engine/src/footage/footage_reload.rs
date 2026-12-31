@@ -273,7 +273,6 @@ pub(crate) fn read_color(s: &mut Session, ids: &[ItemId]) -> crate::Result<usize
     let Some(importer) = s.importer.clone() else {
         return Err(crate::EngineError::Other("media import is not available in this build".into()));
     };
-    importer.reload_begins(&s.project);
     let (mut updates, mut unread) = (vec![], false);
     for i in ids {
         let Some(ItemKind::Footage(f)) = s.project.item(*i).map(|x| &x.kind) else { continue };
@@ -281,9 +280,9 @@ pub(crate) fn read_color(s: &mut Session, ids: &[ItemId]) -> crate::Result<usize
             continue;
         }
         let probed =
-            s.stored_paths.check(f).map_err(|(p, why)| crate::doc_path::refusal(&p, why)).and_then(|_| importer.probe_reload(&f.path, f.mpeg_picture_clock));
+            s.stored_paths.check(f).map_err(|(p, why)| crate::doc_path::refusal(&p, why)).and_then(|_| importer.probe_color(&f.path, f.mpeg_picture_clock));
         match probed {
-            Ok((p, _)) if p.color_profile != f.color_profile => {
+            Ok(p) if p.color_profile != f.color_profile => {
                 let mut nf = f.clone();
                 nf.tone_map_hdr = f.tone_map_hdr_with(p.color_profile);
                 (nf.color_profile, nf.color_profile_detected) = (p.color_profile, p.color_profile_detected);
@@ -292,9 +291,7 @@ pub(crate) fn read_color(s: &mut Session, ids: &[ItemId]) -> crate::Result<usize
             Ok(_) => {}
             Err(e) => {
                 unread = true;
-                // (The refusal of a second picture clock names the file itself.)
-                let said = e.strip_prefix(PICTURE_CLOCK_SIBLING_CONFLICT).map_or_else(|| format!("{}: {e}", f.path), str::to_string);
-                s.events.push(crate::Event::Toast { message: format!("Read Color from File: {said}"), error: true });
+                s.events.push(crate::Event::Toast { message: format!("Read Color from File: {}: {e}", f.path), error: true });
             }
         }
     }
