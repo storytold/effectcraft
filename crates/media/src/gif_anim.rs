@@ -192,6 +192,17 @@ mod tests {
     }
 
     #[test]
+    fn refused_replacement_bytes_leave_the_pools_source_in_place() {
+        let bytes = gif(&[(RED, 5), (GREEN, 10)]);
+        let pool = MediaPool::new();
+        let (f, _) = pool.probe_and_add_bytes("a.gif", bytes.into(), false).unwrap();
+        assert_eq!(colour_at(&pool, &f, 0.01), [1.0, 0.0, 0.0]);
+        // A browser Store replacement the probe refuses must not displace what items play.
+        assert!(pool.probe_and_add_bytes("a.gif", std::sync::Arc::from(&b"not a gif"[..]), false).is_err());
+        assert_eq!(colour_at(&pool, &f, 0.01), [1.0, 0.0, 0.0]);
+    }
+
+    #[test]
     fn an_animated_gif_is_a_movie_with_the_files_timing() {
         let bytes = gif(&[(RED, 5), (GREEN, 10), (BLUE, 5)]);
         let f = probe_bytes("a.gif", bytes.clone().into()).unwrap();

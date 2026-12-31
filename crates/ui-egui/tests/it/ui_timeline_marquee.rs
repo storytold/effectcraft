@@ -228,6 +228,28 @@ fn a_shift_box_adds_to_the_selection_and_drops_only_what_it_added() {
 }
 
 #[test]
+fn a_shift_box_over_another_layer_shows_that_the_property_rows_are_dropped() {
+    let (mut h, id) = harness();
+    let session = &mut h.state_mut().session;
+    let other = session.execute("layer.newSolid", json!({"name": "M", "color": "#2040e0", "width": 80, "height": 80})).unwrap()["layer"].as_u64().unwrap();
+    session.execute("layer.select", json!({"layers": [id]})).unwrap();
+    let transform = session.active_comp().unwrap().layer(LayerId(id)).unwrap().props.group("transform").unwrap().uid;
+    session.execute("prop.select", json!({"layer": id, "prop": transform, "selectKeys": false})).unwrap();
+    h.run_steps(3);
+    let area = h.state().auto.find("timeline.layerMarquee").unwrap().rect;
+    let header = h.state().auto.find(&format!("timeline.layer.{other}.twirl")).unwrap().rect;
+    let from = pos2(area[0] + 40.0, area[1] + area[3] - 10.0);
+    let to = pos2(area[0] + 60.0, header[1] + header[3] / 2.0);
+    press_with(&mut h, from, Modifiers::SHIFT);
+    drag(&mut h, from, to);
+    let shown = preview(&h).expect("the box shows a selection");
+    release_with(&mut h, to, Modifiers::SHIFT);
+    let after = selection(&h.state().session.state);
+    assert!(after.0.contains(&other) && after.1.is_empty(), "the box added the layer: {after:?}");
+    assert_eq!(after, shown);
+}
+
+#[test]
 fn a_box_over_only_locked_keys_still_clears_the_selection() {
     let (mut h, id) = harness();
     select_key(&mut h, id, 2.0);

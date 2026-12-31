@@ -66,7 +66,7 @@ fn apply(app: &mut EffectcraftApp, cmd: &str, params: serde_json::Value) {
 }
 
 /// Wiggler panel: Apply To, Noise Type, Dimension, Frequency, Magnitude.
-pub fn wiggler(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
+pub fn wiggler(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 {
     let t = app.tokens;
     let p = ui.painter().with_clip_rect(rect);
     let x0 = rect.min.x + 12.0;
@@ -141,10 +141,11 @@ pub fn wiggler(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     app.auto.add("wiggler.apply", b, "Apply");
     status_line(app, ui, rect, b.max.y + 16.0, 2);
+    b.max.y + 22.0
 }
 
 /// Smoother panel: Apply To (from the selected property), Tolerance.
-pub fn smoother(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
+pub fn smoother(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 {
     let t = app.tokens;
     let p = ui.painter().with_clip_rect(rect);
     let x0 = rect.min.x + 12.0;
@@ -180,10 +181,11 @@ pub fn smoother(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     app.auto.add("smoother.apply", b, "Apply");
     status_line(app, ui, rect, b.max.y + 16.0, 3);
+    b.max.y + 22.0
 }
 
 /// Motion Sketch panel: Capture speed, Smoothing, Show Wireframe / Background, Start Capture.
-pub fn motion_sketch(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
+pub fn motion_sketch(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 {
     let t = app.tokens;
     let p = ui.painter().with_clip_rect(rect);
     let x0 = rect.min.x + 12.0;
@@ -218,7 +220,7 @@ pub fn motion_sketch(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     y += ROW;
     let Some(c) = app.session.active_comp() else {
         app.ui.anim_tools = st;
-        return;
+        return y;
     };
     let fr = c.frame_rate;
     let (s, e) = (app.session.time(), c.work_area.1);
@@ -247,6 +249,7 @@ pub fn motion_sketch(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     app.auto.add("motionSketch.start", b, "Start Capture");
     app.ui.anim_tools = st;
+    b.max.y
 }
 
 /// A capture in progress: recording start (ui seconds), comp start time, points (s, x, y).
@@ -347,7 +350,7 @@ pub fn sketch_overlay(app: &mut EffectcraftApp, ui: &mut egui::Ui) {
 /// Quality, Add Mask Shape Vertices, Matching Method, 1:1 Vertex Matches, First Vertices Match;
 /// Apply runs `mask.interpolate` on the selected Mask Path keyframes. The options live in the
 /// editor state (`mask.interpolationOptions`).
-pub fn mask_interpolation(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
+pub fn mask_interpolation(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 {
     let t = app.tokens;
     let p = ui.painter().with_clip_rect(rect);
     let x0 = rect.min.x + 12.0;
@@ -464,4 +467,5 @@ pub fn mask_interpolation(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rec
     let msg = if enabled { "Applies to the selected Mask Path keyframes" } else { "Select two or more Mask Path keyframes" };
     p.text(pos2(x0, b.max.y + 16.0), Align2::LEFT_CENTER, msg, Tokens::ui(11.0), t.text_faint);
     let _ = (Color32::WHITE, Sense::hover(), Stroke::NONE);
+    b.max.y + 22.0
 }

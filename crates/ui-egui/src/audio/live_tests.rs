@@ -127,6 +127,40 @@ impl FootageSource for Gated {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn failed_device_start_releases_the_feeder_source() {
+    struct FailingDevice;
+    impl AudioDevice for FailingDevice {
+        fn sample_rate(&self) -> u32 {
+            48000
+        }
+        fn start(&mut self, _: Arc<AudioFeed>) -> Result<(), String> {
+            Err("device unavailable".into())
+        }
+        fn stop(&mut self) {}
+    }
+
+    let (entered, waiting) = mpsc::channel();
+    let (resume, gate) = mpsc::channel();
+    let p = playback(Arc::new(Gated { entered, resume: Mutex::new(gate) }));
+    let src = p.state.lock().unwrap().src.clone();
+    let comp = p.comp;
+    drop(p);
+    let result = AudioPlayback::start(Box::new(FailingDevice), src, comp, Tick::ZERO, Tick::ZERO, Tick::from_seconds_f64(0.01), false, 0);
+    assert_eq!(result.err().as_deref(), Some("device unavailable"));
+
+    // The feeder may already be mixing the short clip. Only dropping its source
+    // disconnects the channel, even if it finishes mixing and goes idle.
+    loop {
+        match waiting.recv_timeout(Duration::from_secs(10)) {
+            Ok(()) => resume.send(()).unwrap(),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("the feeder retained its source after startup failed"),
+        }
+    }
+}
+
 /// A slow mix must not block edits or publish samples from the superseded project generation.
 #[test]
 fn a_block_in_flight_cannot_publish_after_a_mute() {

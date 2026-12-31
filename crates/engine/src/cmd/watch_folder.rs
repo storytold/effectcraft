@@ -27,23 +27,33 @@ pub fn status_path(project: &Path) -> PathBuf {
 
 /// Projects in `folder` (and its direct subfolders) without a status file, sorted.
 pub fn pending(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
+    pending_with(folder, Path::is_dir)
+}
+
+fn pending_with(folder: &Path, mut is_dir: impl FnMut(&Path) -> bool) -> std::io::Result<Vec<PathBuf>> {
     let mut out = vec![];
-    let scan = |dir: &Path, out: &mut Vec<PathBuf>, subdirs: &mut Vec<PathBuf>| -> std::io::Result<()> {
+    let mut scan = |dir: &Path, out: &mut Vec<PathBuf>, mut subdirs: Option<&mut Vec<PathBuf>>| -> std::io::Result<()> {
         for e in std::fs::read_dir(dir)? {
             let p = e?.path();
-            if p.is_dir() {
-                subdirs.push(p);
-            } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("ecproj")) && !status_path(&p).exists() {
+            let project = p.extension().is_some_and(|x| x.eq_ignore_ascii_case("ecproj"));
+            // Only the root needs directory discovery. Avoid a network stat per output frame.
+            if !project && subdirs.is_none() {
+                continue;
+            }
+            if is_dir(&p) {
+                if let Some(dirs) = &mut subdirs {
+                    dirs.push(p);
+                }
+            } else if project && !status_path(&p).exists() {
                 out.push(p);
             }
         }
         Ok(())
     };
     let mut subdirs = vec![];
-    scan(folder, &mut out, &mut subdirs)?;
+    scan(folder, &mut out, Some(&mut subdirs))?;
     for d in subdirs {
-        let mut ignore = vec![];
-        let _ = scan(&d, &mut out, &mut ignore);
+        let _ = scan(&d, &mut out, None);
     }
     out.sort();
     Ok(out)
@@ -155,4 +165,38 @@ pub fn specs() -> Vec<CommandSpec> {
             poll_cmd
         ),
     ]
+}
+
+#[test]
+fn watch_folder_skips_frame_probes_and_stops_one_level_down() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("queue");
+    let batch = folder.join("batch");
+    let nested = batch.join("nested.ecproj");
+    std::fs::create_dir_all(&nested).unwrap();
+    let project = batch.join("job.EcPrOj");
+    let frame = batch.join("frame.png");
+    let status = status_path(&project);
+    let top = folder.join("top.ecproj");
+    for file in [&project, &frame, &status, &top, &nested.join("deep.ecproj")] {
+        std::fs::write(file, []).unwrap();
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&nested, batch.join("link.ecproj")).unwrap();
+    let lost = folder.join("lost");
+    std::fs::create_dir(&lost).unwrap();
+    let jobs = pending_with(&folder, |p| {
+        assert_ne!(p, frame, "output frames should need no metadata lookup");
+        let dir = p.is_dir();
+        if p == lost {
+            std::fs::remove_dir(p).unwrap();
+        }
+        dir
+    })
+    .unwrap();
+    assert_eq!(jobs, std::slice::from_ref(&top));
+    std::fs::remove_file(status).unwrap();
+    assert_eq!(pending(&folder).unwrap(), [project, top]);
+    root.close().unwrap();
+    assert!(pending(&folder).is_err());
 }

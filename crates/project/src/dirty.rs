@@ -47,9 +47,11 @@ impl Project {
         // Precomps (drawing the same comp before and after) whose comp changed: where they show it.
         let mut touched = Vec::new();
         let mut nested = Vec::new();
+        let mut old_indices = None;
         for l in new_c.layers.iter().filter(|l| !quiet.contains(&l.id)) {
             let LayerSource::Comp { item } = l.source else { continue };
-            if old_c.layer(l.id).is_none_or(|before| before.source != l.source) {
+            let indices = old_indices.get_or_insert_with(|| old_c.layer_indices());
+            if indices.get(&l.id).and_then(|&i| old_c.layers.get(i)).is_none_or(|before| before.source != l.source) {
                 continue;
             }
             // (an unchanged `Arc` says nothing of the comps nested in it: walk it anyway)

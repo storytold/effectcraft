@@ -9,7 +9,7 @@ use effectcraft_engine::project::ItemId;
 use effectcraft_engine::time::Tick;
 use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::audio::{AudioDevice, AudioFeed};
-use effectcraft_ui_egui::frames::{RemoteDone, RemoteFrame, RemoteFrames, RemoteJob};
+use effectcraft_ui_egui::frames::{RemoteDone, RemoteFrame, RemoteFrames, RemoteJob, RemotePixels};
 use egui::{Event, Modifiers, pos2};
 use egui_kittest::Harness;
 use serde_json::json;
@@ -67,7 +67,7 @@ impl GatedFrames {
         for (frame, width, height, done) in pending {
             if frames.contains(&frame) {
                 let rgba = vec![0; (width as usize).saturating_mul(height as usize).saturating_mul(4)];
-                done(Ok(RemoteFrame { width, height, rgba, ms: 1.0 }));
+                done(Ok(RemoteFrame { width, height, pixels: RemotePixels::Rgba8(rgba), ms: 1.0 }));
             } else {
                 done(Err("held back by the test renderer".into()));
             }

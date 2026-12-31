@@ -16,12 +16,11 @@ use std::sync::{Arc, Mutex};
 use effectcraft_engine::Session;
 use effectcraft_engine::remote::{FrameMsg, FrameReply, FrameServer, Mirror};
 use effectcraft_engine::render::RenderOpts;
-use effectcraft_engine::render::disk_cache;
 use effectcraft_engine::storage::StorageHost;
 use effectcraft_gpu::Gpu;
 use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::control::{self, ControlRequest, Outcome};
-use effectcraft_ui_egui::frames::{FrameImage, FrameKey, Frames, RemoteDone, RemoteFrame, RemoteFrames, RemoteJob, RenderSource};
+use effectcraft_ui_egui::frames::{FrameImage, FrameKey, Frames, RemoteDone, RemoteFrame, RemoteFrames, RemoteJob, RemotePixels, RenderSource};
 use egui_kittest::Harness;
 use serde_json::{Value, json};
 
@@ -61,9 +60,9 @@ impl RemoteFrames for GpuWorker {
     fn start(&self, job: RemoteJob, done: RemoteDone) {
         // The page reads a hit from the disk cache instead of asking the worker.
         if let Some(k) = job.disk_key
-            && let Some(f) = self.disk.lock().unwrap().get(&k).and_then(|e| disk_cache::read_frame_entry(e, None))
+            && let Some(f) = self.disk.lock().unwrap().get(&k).and_then(|e| RemoteFrame::from_disk_entry(e, None))
         {
-            return done(Ok(RemoteFrame { width: f.width, height: f.height, rgba: f.rgba, ms: 0.0 }));
+            return done(Ok(f));
         }
         let mut st = self.state.lock().unwrap();
         let (mirror, server, next) = &mut *st;
@@ -89,15 +88,16 @@ impl RemoteFrames for GpuWorker {
             out = server.resume();
         }
         match out.into_iter().next() {
-            Some((FrameReply::Frame { width, height, ms, passes, gpu, .. }, Some(rgba))) => {
+            Some((FrameReply::Frame { width, height, ms, passes, gpu, half, .. }, Some(px))) => {
                 self.rendered.lock().unwrap().push((passes, gpu));
                 if let Some(k) = job.disk_key
                     && let Some(files) = server.take_files()
-                    && let Some(entry) = disk_cache::frame_entry(width, height, &rgba, &files, None)
+                    && let Some(entry) = effectcraft_engine::remote::disk_entry(half, width, height, &px, &files, None)
                 {
                     self.disk.lock().unwrap().insert(k, entry);
                 }
-                done(Ok(RemoteFrame { width, height, rgba, ms }))
+                let pixels = if half { RemotePixels::F16(effectcraft_engine::remote::f16_bits(&px)) } else { RemotePixels::Rgba8(px) };
+                done(Ok(RemoteFrame { width, height, pixels, ms }))
             }
             other => done(Err(format!("{:?}", other.map(|o| o.0)))),
         }

@@ -9,7 +9,7 @@ use effectcraft_engine::{
 };
 use effectcraft_ui_egui::{
     EffectcraftApp,
-    frames::{RemoteDone, RemoteFrame, RemoteFrames, RemoteJob, to_color_image},
+    frames::{RemoteDone, RemoteFrame, RemoteFrames, RemoteJob, RemotePixels, to_color_image},
 };
 use egui_kittest::Harness;
 use serde_json::json;
@@ -32,7 +32,12 @@ impl HeldRenderer {
         let (job, done) = self.0.lock().unwrap().remove(0);
         let image = Renderer::new(&job.project, &NoFootage, job.opts).comp_frame(job.comp, job.t);
         let pixels = to_color_image(&image);
-        done(Ok(RemoteFrame { width: image.width, height: image.height, rgba: pixels.pixels.iter().flat_map(|c| c.to_array()).collect(), ms: 20.0 }));
+        done(Ok(RemoteFrame {
+            width: image.width,
+            height: image.height,
+            pixels: RemotePixels::Rgba8(pixels.pixels.iter().flat_map(|c| c.to_array()).collect()),
+            ms: 20.0,
+        }));
         pixels
     }
 }

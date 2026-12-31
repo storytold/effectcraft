@@ -808,10 +808,18 @@ fn import_folder(app: &mut EffectcraftApp) {
         [one] => one.entry.path.clone(),
         _ => d.folder.clone(),
     };
-    let params = import_params(d, true);
+    let params = folder_params(d);
     let command = d.command.clone();
     app.dialog = None;
     crate::menus::import_picked(app, &command, &params, vec![folder]);
+}
+
+/// Import Folder's parameters: runs stay separate sequences, so the stored Force alphabetical
+/// order tick (which merges every still of a type into one sequence) is not sent.
+fn folder_params(d: &Draft) -> Value {
+    let mut params = import_params(d, true);
+    params["alphabetical"] = json!(false);
+    params
 }
 
 #[cfg(test)]
@@ -961,6 +969,29 @@ mod tests {
         assert!(d.sequence(), "a typed name keeps an explicit tick");
         assert_eq!(params["sequence"], json!(true));
         assert_eq!(group(services, &paths, SequenceOptions::for_import(&params)), vec![Source::Sequence { files, alphabetical: false }]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Import Folder keeps a folder's runs apart even when Force alphabetical order was left ticked
+    /// by an earlier import: `left_` and `right_` stills stay two sequences.
+    #[test]
+    fn import_folder_ignores_the_stored_alphabetical_tick() {
+        use effectcraft_engine::sequence::{SequenceOptions, Source, group};
+        let dir = std::env::temp_dir().join(format!("ec-import-folder-alpha-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for side in ["left", "right"] {
+            for n in 1..=2 {
+                std::fs::write(dir.join(format!("{side}_{n:04}.png")), b"").unwrap();
+            }
+        }
+        let app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        let d = Draft { alphabetical: true, ..Draft::default() };
+        let params = folder_params(&d);
+        assert_eq!(params["alphabetical"], json!(false));
+        let sources = group(app.session.services.as_ref(), &[dir.to_string_lossy().to_string()], SequenceOptions::for_import(&params));
+        let sequences = sources.iter().filter(|s| matches!(s, Source::Sequence { .. })).count();
+        assert_eq!(sequences, 2, "{sources:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -29,6 +29,7 @@ mod crash_report;
 mod diagnostic_state;
 mod launch_guard;
 mod launch_profile;
+mod native_clipboard;
 #[cfg(target_os = "macos")]
 mod native_menu;
 mod nightly_session;
@@ -226,11 +227,15 @@ fn agent_scope(folders: &craft_control::agents::AgentFolders) -> Result<effectcr
     let answer = effectcraft_automation::agents::folders_answer(Some(&confinement));
     let check = confinement.clone();
     let reads = confinement.clone();
+    let recovery = confinement.clone();
     Ok(effectcraft_ui_egui::control::AgentScope {
         gate: confinement.gate(),
         check_write: Box::new(move |path| check.check(path, Access::Write).map(drop).map_err(|e| e.to_string())),
         folders: answer,
-        footage: std::sync::Arc::new(move |inner| std::sync::Arc::new(effectcraft_automation::confine::ConfinedFootage::new(inner, reads.clone()))),
+        footage: effectcraft_engine::FootageWrap {
+            source: std::sync::Arc::new(move |inner| std::sync::Arc::new(effectcraft_automation::confine::ConfinedFootage::new(inner, reads.clone()))),
+            recovery: std::sync::Arc::new(move |inner| std::sync::Arc::new(effectcraft_automation::confine::ConfinedServices::new(inner, recovery.clone()))),
+        },
     })
 }
 
@@ -272,7 +277,7 @@ struct Args {
     home: Option<bool>,
 }
 
-/// Parse the arguments after the program name; `Ok(None)` for `--version`. `env_port` is
+/// Parse the arguments after the program name; `Ok(None)` for `--version` and `-V`. `env_port` is
 /// `EFFECTCRAFT_CONTROL_PORT`, used when `--control` isn't given. An unknown option or a bad port
 /// is an error, so it is neither imported as a file nor dropped; after `--` every argument is a file.
 fn parse_args(args: impl IntoIterator<Item = String>, env_port: Result<String, std::env::VarError>) -> Result<Option<Args>, String> {
@@ -290,7 +295,7 @@ fn parse_args(args: impl IntoIterator<Item = String>, env_port: Result<String, s
             "--demo" => out.demo = true,
             "--empty" => out.demo = false,
             "--home" => out.home = Some(true),
-            "--version" => return Ok(None),
+            "--version" | "-V" => return Ok(None),
             _ => match a.strip_prefix("--control=") {
                 Some(v) => out.control_port = Some(control_port("--control", Some(v))?),
                 // macOS LaunchServices may pass a process serial number (`-psn_0_1234`), notably on
@@ -362,16 +367,11 @@ fn install_file_dialogs(app: &mut EffectcraftApp) -> Option<std::sync::mpsc::Rec
 fn start_helpers_if_opted_in(session: &mut effectcraft_engine::Session) {
     // A Nightly session starts no external helper from an inherited environment variable: the
     // Launcher owns that session, and a stable shell's opt-in must not reach it.
-    if !stable_services() || session.helpers.is_none() || std::env::var_os("EFFECTCRAFT_HELPERS").is_none_or(|v| v != "1") {
+    if !stable_services() {
         return;
     }
-    match session.execute("effect.helpers.scan", json!({})) {
-        Ok(r) => {
-            for e in r["errors"].as_array().into_iter().flatten() {
-                log::warn!("effect helpers: {}", e.as_str().unwrap_or("error"));
-            }
-        }
-        Err(e) => log::warn!("effect helpers: {e}"),
+    for e in effectcraft_host::start_helpers_if_opted_in(session) {
+        log::warn!("effect helpers: {e}");
     }
 }
 
@@ -418,7 +418,7 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
     let Args { control_port, files, demo, home } = match parse_args(arguments.iter().map(|a| a.to_string_lossy().into_owned()), env_port) {
         Ok(Some(args)) => args,
         Ok(None) => {
-            println!("effectcraft {}", env!("CARGO_PKG_VERSION"));
+            println!("{}", build_flavor::app_version_line(build_flavor::COMPILED, env!("CARGO_PKG_VERSION"), env!("EFFECTCRAFT_BUILT_VERSION")));
             return Ok(());
         }
         // Before the session log, preferences and the window: nothing has started yet.
@@ -671,6 +671,7 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
             // File ▸ Import opens the import file browser, with the sequence options under the
             // file list (unless Settings ▸ Import ▸ Use System File Dialog for Import).
             app.hooks.import_browser = true;
+            let clipboard_probe = native_clipboard::install(&mut app.hooks, &cc.egui_ctx, cc.winit_window().cloned());
             #[cfg(target_os = "macos")]
             {
                 app.hooks.app_action = Some(Box::new(native_menu::app_action));
@@ -697,6 +698,7 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
                 #[cfg(target_os = "macos")]
                 apple_events: apple_events.connect(&cc.egui_ctx),
                 app,
+                clipboard_probe,
                 file_dialogs,
                 dialog_errors,
                 window: window::Tracker::new(opened, saved_window, control_port.is_none()),
@@ -786,6 +788,7 @@ fn startup_failed(e: &eframe::Error, gl_next: bool) {
 /// The desktop app: the egui app plus, on macOS, the system menu bar.
 struct Desktop {
     app: EffectcraftApp,
+    clipboard_probe: Option<craft_platform::clipboard::ClipboardProbe>,
     /// The commands' file dialogs, shown at the end of the frame that asked for them.
     file_dialogs: Option<std::sync::mpsc::Receiver<file_dialogs::Asked>>,
     /// Why a blocking picker couldn't open (#3084), for the status line.
@@ -816,6 +819,10 @@ impl eframe::App for Desktop {
     /// The desktop host's logic tick: update the macOS menu bar, run the shared app tick, close the IME pass, show the
     /// file dialogs asked for and, last, the root window's close path.
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if let Some(probe) = self.clipboard_probe.as_mut() {
+            let wanted = self.app.session.active_comp_id().is_some();
+            self.app.hooks.clipboard_svg_offered = probe.pasteable(wanted).unwrap_or(false);
+        }
         #[cfg(target_os = "macos")]
         self.menu_sync.before(&mut self.app, |app| self.menu.update(app, ctx));
         self.app.tick(ctx, frame);
@@ -913,6 +920,23 @@ mod tests {
     use super::{Args, parse_args};
     use std::env::VarError;
 
+    #[test]
+    fn window_recovery_carries_the_agent_read_folders() {
+        let root = tempfile::tempdir().unwrap();
+        let mut folders = craft_control::agents::AgentFolders::default();
+        folders.read = Some(root.path().join("shots"));
+        std::fs::create_dir(root.path().join("shots")).unwrap();
+        let scope = super::agent_scope(&folders).unwrap();
+        let services = (scope.footage.recovery)(std::sync::Arc::new(effectcraft_engine::FsServices));
+        for (name, allowed) in [("shots/inside.ts", true), ("other.ts", false)] {
+            let path = root.path().join(name);
+            std::fs::write(&path, b"clip").unwrap();
+            let path = path.to_string_lossy();
+            assert_eq!(services.stamp(&path).is_some(), allowed);
+            assert_eq!(services.open_picture_file(&path).is_ok(), allowed);
+        }
+    }
+
     fn parse_env(args: &[&str], env_port: Result<String, VarError>) -> Result<Option<Args>, String> {
         parse_args(args.iter().map(|a| a.to_string()), env_port)
     }
@@ -949,11 +973,7 @@ mod tests {
         let root = if cfg!(windows) { r"C:\NightlyData\profiles\effectcraft" } else { "/nightly-data/profiles/effectcraft" };
         assert!(is_nightly_version_query(argv(&["--version"])));
         assert!(is_nightly_version_query(argv(&["-V"])));
-        for form in [
-            &["--launch-profile", "nightly-v1", "--profile-root", root][..],
-            &["--profile-root", root, "--launch-profile", "nightly-v1"][..],
-            &["--launch-profile", "nightly-v1", "--profile-root", root, "--"][..],
-        ] {
+        for form in [&["--launch-profile", "nightly-v1", "--profile-root", root][..], &["--profile-root", root, "--launch-profile", "nightly-v1"][..]] {
             for flag in ["--version", "-V"] {
                 let mut query = argv(form);
                 query.push(flag.into());
@@ -963,11 +983,26 @@ mod tests {
         for query in [
             argv(&["--launch-profile", "nightly-v1", "--profile-root", root]),
             argv(&["--launch-profile", "future-v2", "--profile-root", root, "--version"]),
+            // After the launcher's `--` the arguments are the app's own, and `parse_args` reads them.
+            argv(&["--launch-profile", "nightly-v1", "--profile-root", root, "--", "--version"]),
             argv(&["--demo"]),
             argv(&[]),
         ] {
             assert!(!is_nightly_version_query(query.clone()), "{query:?}");
         }
+    }
+
+    /// Both version flags after the launcher's `--` reach the app's own arguments and print the version.
+    #[test]
+    fn a_version_flag_after_the_launcher_arguments_asks_for_the_version() {
+        let root = if cfg!(windows) { r"C:\NightlyData\profiles\effectcraft" } else { "/nightly-data/profiles/effectcraft" };
+        for flag in ["--version", "-V"] {
+            let argv = ["--launch-profile", "nightly-v1", "--profile-root", root, "--", flag].map(std::ffi::OsString::from);
+            let launch = crate::launch_profile::parse(crate::build_flavor::BuildFlavor::NightlyV1, argv).unwrap();
+            let own = launch.passthrough_args.into_iter().map(|arg| arg.into_string().unwrap());
+            assert_eq!(parse_args(own, Err(VarError::NotPresent)), Ok(None), "{flag}");
+        }
+        assert_eq!(parse(&["--", "-V"]).unwrap().files, ["-V"]);
     }
 
     /// The window's wgpu instance skips indirect-call validation (Intel Metal, #1153).
