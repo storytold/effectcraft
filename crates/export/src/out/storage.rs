@@ -240,6 +240,11 @@ impl CleanupDir {
             if !matches!(e.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded) {
                 return Err(e);
             }
+            // Only a part file still in this job's private cleanup directory: anything at a
+            // public name could be replaced between the check and the removal.
+            if path.parent() != Some(self.path.as_path()) {
+                return Err(e);
+            }
             let ours = id.matches(path)?;
             if ours {
                 fs::remove_file(path)?;
@@ -2336,6 +2341,21 @@ mod tests {
         let held = files.cleanup[dir.path()].path.clone();
         assert_eq!(files.remove(), None);
         assert!(!held.exists() || fs::read_dir(held).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn a_full_disk_leaves_a_published_file_to_be_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame");
+        let mut files = Written::default();
+        let mut out = files.open_with(path.to_str().unwrap(), true, reserve_on_a_full_disk, Identity::capture).unwrap().unwrap();
+        out.write_all(b"whole").unwrap();
+        out.finish().unwrap();
+        // Under its public name, another program may put its own file there at any moment.
+        let created = files.created.last_mut().unwrap();
+        fs::rename(created.staged.take().unwrap(), &path).unwrap();
+        assert!(files.remove().is_some_and(|why| why.contains(path.to_str().unwrap())));
+        assert_eq!(fs::read(&path).unwrap(), b"whole");
     }
 
     fn reserve_without_exclusive_rename(folder: &Path) -> io::Result<CleanupDir> {
