@@ -1279,7 +1279,7 @@ fn phase_hover(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
             _ if app.ui.viewer.roi_draw => egui::CursorIcon::Crosshair,
             // A Space-pan stays captured until pointer release, even after Space goes up.
             Tool::Rotate if rotating_pan && resp.dragged_by(egui::PointerButton::Primary) => egui::CursorIcon::Grabbing,
-            Tool::Rotate if !super::space_hand(&ctx) && !ui.input(|i| i.pointer.middle_down()) => {
+            Tool::Rotate if (resp.hovered() || resp.dragged()) && !super::space_hand(&ctx) && !ui.input(|i| i.pointer.middle_down()) => {
                 tools::paint_cursor(&ctx, hp, app.ui.tool.icon(), vec2(8.0, 8.0));
                 egui::CursorIcon::None
             }

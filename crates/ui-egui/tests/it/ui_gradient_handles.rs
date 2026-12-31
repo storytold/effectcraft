@@ -81,6 +81,33 @@ fn near(a: [f64; 2], b: [f64; 2], tol: f64) -> bool {
     (a[0] - b[0]).abs() <= tol && (a[1] - b[1]).abs() <= tol
 }
 
+#[test]
+fn rotation_cursor_yields_to_gradient_handles_without_losing_wheel_zoom() {
+    let (mut s, ids) = setup(false, |_, _, _| {});
+    s.state.selected_props = vec![(LayerId(ids.layer), ids.gfill)];
+    let mut h = harness(s);
+    h.key_press(egui::Key::W);
+    h.run_steps(2);
+    assert_eq!(h.state().ui.tool, effectcraft_ui_egui::state::Tool::Rotate);
+    for uid in [ids.start, ids.end] {
+        let p = handle(&h, uid).unwrap();
+        h.input_mut().events.push(egui::Event::PointerMoved(p));
+        h.run_steps(2);
+        assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Move);
+        assert!(!super::ui_viewer::has_rotation_arc(&h, p), "Rotate must not paint over the handle");
+    }
+    let before = h.state().ui.viewer.zoom;
+    h.input_mut().events.push(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, 1.0),
+        modifiers: egui::Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+    });
+    h.run_steps(20);
+    assert_ne!(h.state().ui.viewer.zoom, before);
+}
+
 /// With the Gradient Fill selected, its End Point is a handle on the point; dragging it moves the
 /// point by the drag (in comp pixels, the layer and group being unscaled), as one undo step,
 /// without moving the layer.

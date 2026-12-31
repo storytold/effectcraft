@@ -2111,10 +2111,18 @@ fn cursor_at(h: &mut Harness<'_, EffectcraftApp>, p: Pos2, modifiers: egui::Modi
     h.output().platform_output.cursor_icon
 }
 
+// The Rotate glyph has an open arc around the pointer and an arrowhead above it.
+pub(super) fn has_rotation_arc(h: &Harness<'_, EffectcraftApp>, p: Pos2) -> bool {
+    h.output().shapes.iter().any(|s| {
+        let egui::Shape::Path(path) = &s.shape else { return false };
+        !path.closed && Rect::from_points(&path.points).contains(p) && path.points.iter().all(|q| q.distance(p) < 8.0)
+    })
+}
+
 #[test]
 fn w_shows_the_rotation_cursor_except_while_panning() {
-    let mut h = harness();
-    let id = layer_named(&h, "Box");
+    let mut h = selection_harness();
+    let id = layer_named(&h, "Front");
     h.state_mut().session.execute("layer.select", json!({"layers": [id.0]})).unwrap();
     h.key_press(egui::Key::W);
     h.run_steps(2);
@@ -2123,14 +2131,7 @@ fn w_shows_the_rotation_cursor_except_while_panning() {
     assert_eq!(h.state().ui.tool, Tool::Rotate);
     assert_eq!(cursor, egui::CursorIcon::None);
 
-    // The Rotate glyph has an open arc around the pointer and an arrowhead above it.
-    let has_arc = |h: &Harness<'_, EffectcraftApp>, p: Pos2| {
-        h.output().shapes.iter().any(|s| {
-            let egui::Shape::Path(path) = &s.shape else { return false };
-            !path.closed && Rect::from_points(&path.points).contains(p) && path.points.iter().all(|q| q.distance(p) < 8.0)
-        })
-    };
-    assert!(has_arc(&h, p));
+    assert!(has_rotation_arc(&h, p));
     assert!(h.output().shapes.iter().any(|s| {
         let egui::Shape::Path(path) = &s.shape else { return false };
         path.fill == egui::Color32::WHITE && path.points.len() == 3 && path.points.iter().all(|q| q.x > p.x && q.y < p.y && q.distance(p) < 8.0)
@@ -2139,7 +2140,7 @@ fn w_shows_the_rotation_cursor_except_while_panning() {
     h.input_mut().events.push(Event::PointerButton { pos: p, button: egui::PointerButton::Middle, pressed: true, modifiers: egui::Modifiers::NONE });
     h.step();
     assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Grabbing);
-    assert!(!has_arc(&h, p));
+    assert!(!has_rotation_arc(&h, p));
     h.input_mut().events.push(Event::PointerButton { pos: p, button: egui::PointerButton::Middle, pressed: false, modifiers: egui::Modifiers::NONE });
     h.run_steps(2);
 
@@ -2152,7 +2153,7 @@ fn w_shows_the_rotation_cursor_except_while_panning() {
     let before = h.state().ui.viewer.pan;
     let next = p + vec2(48.0, 0.0);
     assert_eq!(cursor_at(&mut h, next, egui::Modifiers::NONE), egui::CursorIcon::Grabbing);
-    assert!(!has_arc(&h, next));
+    assert!(!has_rotation_arc(&h, next));
     assert!(h.state().ui.viewer.pan[0] > before[0]);
 
     // Switch panels for the release. The stored gesture alone must not hide Rotate.
@@ -2163,16 +2164,18 @@ fn w_shows_the_rotation_cursor_except_while_panning() {
     h.run_steps(2);
     h.state_mut().show_panel(effectcraft_ui_egui::dock::PanelKind::Composition);
     h.run_steps(3);
-    assert!(has_arc(&h, next));
+    assert!(has_rotation_arc(&h, next));
 
-    let empty = screen(&h, [10.0, 10.0]);
+    // Both layers are 80 × 80 at the center. No hit here can replace a stale Pan with Rotate.
+    let empty = screen(&h, [80.0, 80.0]);
+    assert!(rect(&h, "viewer.area").contains(empty));
     let before = h.state().ui.viewer.pan;
     h.input_mut().events.push(Event::PointerMoved(empty));
     h.input_mut().events.push(Event::PointerButton { pos: empty, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
     h.step();
     let end = empty + vec2(20.0, 0.0);
     assert_eq!(cursor_at(&mut h, end, egui::Modifiers::NONE), egui::CursorIcon::None);
-    assert!(has_arc(&h, end));
+    assert!(has_rotation_arc(&h, end));
     assert_eq!(h.state().ui.viewer.pan, before, "a new Rotate drag must not continue the previous pan");
 }
 
