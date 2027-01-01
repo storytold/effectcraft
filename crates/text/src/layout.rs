@@ -1189,7 +1189,7 @@ impl<'a> Para<'a> {
                     }
                     let Some((word_start, priority)) = pair_priority(self.text, right.cluster, left.cluster) else { continue };
                     let st = &self.runs[left.run].1;
-                    let Some((gid, tatweel_adv)) = tatweel_metrics(left.face, left.size, st.h_scale) else { continue };
+                    let Some((gid, tatweel_adv)) = tatweel_metrics(left.face, left.size, st.h_scale, self.variation_ids[left.run]) else { continue };
                     out.push(KashidaCandidate {
                         left_cluster: left.cluster,
                         right_cluster: right.cluster,

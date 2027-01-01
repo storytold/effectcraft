@@ -164,15 +164,24 @@ pub(crate) fn pair_priority(text: &str, right_cluster: usize, left_cluster: usiz
     Some((w_start, priority))
 }
 
-/// Glyph id and scaled horizontal advance of U+0640 ARABIC TATWEEL in `face`, if drawable.
-pub(crate) fn tatweel_metrics(face: FaceId, size: f32, h_scale: f32) -> Option<(u32, f32)> {
+/// Glyph id and scaled horizontal advance of U+0640 ARABIC TATWEEL in `face`, if drawable at
+/// the run's variable-font coordinates (`variation_id == 0` uses the font defaults).
+pub(crate) fn tatweel_metrics(face: FaceId, size: f32, h_scale: f32, variation_id: u32) -> Option<(u32, f32)> {
     let f = fonts::face(face);
     let gid = f.glyph('\u{0640}')?;
-    if crate::outline_units(face, gid).is_none_or(|p| p.elements().is_empty()) {
+    let font = f.font()?;
+    let coords = if variation_id == 0 { None } else { Some(crate::variable::coords(variation_id)) };
+    let coords_slice = coords.as_ref().map_or(&[][..], |c| c.as_slice());
+    let outline = if coords_slice.is_empty() { crate::outline_units(face, gid) } else { crate::variable::outline_units_at(face, gid, coords_slice) };
+    if outline.is_none_or(|p| p.elements().is_empty()) {
         return None;
     }
-    let font = f.font()?;
-    let adv = font.glyph_metrics(Size::new(size), LocationRef::default()).advance_width(skrifa::GlyphId::new(gid))? * h_scale;
+    let adv = if coords_slice.is_empty() {
+        font.glyph_metrics(Size::new(size), LocationRef::default()).advance_width(skrifa::GlyphId::new(gid))?
+    } else {
+        let loc = font.axes().location(coords_slice.iter().map(|(t, v)| (crate::variable::tag_of(t), *v)));
+        font.glyph_metrics(Size::new(size), LocationRef::from(&loc)).advance_width(skrifa::GlyphId::new(gid))?
+    } * h_scale;
     (adv.is_finite() && adv > 0.5).then_some((gid, adv))
 }
 

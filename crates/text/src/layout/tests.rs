@@ -529,10 +529,11 @@ fn arabic_kashida_justification_elongates_words_and_preserves_carets() {
     fonts::scan_system();
     let inter = fonts::resolve("Inter", "Regular").face;
     let fallback = fonts::fallback_for('\u{0640}', inter);
-    if !fonts::face(fallback).has_char('\u{0640}') || tatweel_metrics(fallback, 40.0, 1.0).is_none() {
+    if !fonts::face(fallback).has_char('\u{0640}') || tatweel_metrics(fallback, 40.0, 1.0, 0).is_none() {
         eprintln!("no installed font covers U+0640; skipping kashida layout assertions");
         return;
     }
+    eprintln!("kashida test using face {}", fonts::face(fallback).info.family);
 
     let s = st(40.0);
     let text = "السلام عليكم ورحمة الله وبركاته في عالم التصميم العربي الحديث";
@@ -574,6 +575,74 @@ fn arabic_kashida_justification_elongates_words_and_preserves_carets() {
         assert!(cx.is_finite());
     }
     assert!(!long.selection_rects(0, text.len()).is_empty());
+}
+
+#[test]
+fn arabic_kashida_measures_tatweel_at_run_variation_coords() {
+    fonts::scan_system();
+    let mut found: Option<(String, String, fonts::FaceId, String, f32, f32, f32)> = None;
+    for (fam, styles) in fonts::families() {
+        for style in &styles {
+            let r = fonts::resolve(&fam, style);
+            if !fonts::face(r.face).has_char('\u{0640}') {
+                continue;
+            }
+            let Some((_, base_adv)) = tatweel_metrics(r.face, 40.0, 1.0, 0) else { continue };
+            for axis in crate::variable::font_axes(r.face) {
+                for probe in [axis.max, axis.min] {
+                    if (probe - axis.default).abs() < 1e-2 {
+                        continue;
+                    }
+                    let vid = crate::variable::intern(&[(axis.tag.clone(), probe)]);
+                    if let Some((_, v_adv)) = tatweel_metrics(r.face, 40.0, 1.0, vid)
+                        && (v_adv - base_adv).abs() > 0.25
+                    {
+                        found = Some((fam.clone(), style.clone(), r.face, axis.tag, probe, base_adv, v_adv));
+                        break;
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        if found.is_some() {
+            break;
+        }
+    }
+    let Some((family, style, face, tag, val, base_adv, v_adv)) = found else {
+        eprintln!("no installed variable Arabic face with varying U+0640 width; skipping variation kashida test");
+        return;
+    };
+    eprintln!("variable kashida test using {family} {style} ({tag}={val}: adv {base_adv:.2} -> {v_adv:.2})");
+    let text = "السلام";
+    let mut s = st(40.0);
+    s.family = family;
+    s.style = style;
+    s.variations = vec![(tag.clone(), val)];
+    let p = ParagraphStyle {
+        width: Some(320.0),
+        align: Align::Justify,
+        justify_last: Align::Justify,
+        rtl: Some(true),
+        kashida: Kashida::Long,
+        ..Default::default()
+    };
+    let laid = layout_rich_uncached(text, &[(0..text.len(), s)], &[p]);
+    let inserted: Vec<_> = laid.glyphs.iter().filter(|g| g.inserted).collect();
+    assert!(!inserted.is_empty(), "expected inserted kashida glyphs for {tag}={val}");
+    let vid = crate::variable::intern(&[(tag, val)]);
+    for g in &inserted {
+        assert_eq!(g.face, face);
+        assert_eq!(g.variations, vid);
+    }
+    // Check that the rendered box width still matches the target justified width (no gap/overlap from stale default advance).
+    assert!((laid.lines[0].width - 320.0).abs() < 1.0, "justified width mismatch: {}", laid.lines[0].width);
+    // Sanity: default vs varied advance truly differed.
+    assert!((v_adv - base_adv).abs() > 0.25);
 }
 
 /// After Effects 2026 (EXPORTER read-back t7): right-to-left point text with any justified
