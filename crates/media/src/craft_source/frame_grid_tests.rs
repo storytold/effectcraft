@@ -87,6 +87,28 @@ fn mostly_late_stamps_after_an_on_time_first_picture_show_every_frame_once() {
     }
 }
 
+/// The first picture late along with most of the others, as a trimmed copy can start: the few on
+/// time (or early) show where the grid lies.
+#[test]
+fn mostly_late_stamps_from_a_late_first_picture_show_every_frame_once() {
+    // three late then two on time in every five, one alone on time, and three late, one on time and
+    // one early (rounded twice)
+    let patterns: [fn(usize) -> i32; 3] = [|k| i32::from(k % 5 < 3), |k| i32::from(k != 7), |k| [1, 1, 1, 0, -1][k % 5]];
+    for (pattern, offset) in patterns.into_iter().enumerate() {
+        let source = movie_offset_by(25_000, &[1000; 60], offset);
+        assert_eq!(played(&source, 60, 25, 1), 60, "pattern {pattern}");
+    }
+}
+
+/// On a coarse clock too: a long late run from the first picture is the slip, not the few after it.
+#[test]
+fn a_late_run_from_the_first_picture_on_a_coarse_clock_is_moved() {
+    let source = movie_offset_by(600, &[20; 120], |k| i32::from(k < 100));
+    for k in 0..120 {
+        assert_eq!(shown_at(&source, Tick::from_units(k, 30)), Tick::from_units(k * 20, 600), "frame {k}");
+    }
+}
+
 /// Times rounded twice: in every five frames one starts a unit late and one a unit early.
 #[test]
 fn frames_a_unit_off_a_fine_clock_show_every_frame_once() {

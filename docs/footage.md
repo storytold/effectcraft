@@ -52,7 +52,9 @@ where the grid falls on a whole unit, and only when held over ten such places in
 on a 600 Hz clock they are 50 frames apart). A variable-rate track keeps its times. The file itself
 is not changed. The grid starts at the first picture, or earlier where most of the stamps agree it
 lies earlier, so a first picture that is itself a unit late does not move the others. It never starts
-after the first picture, also when most of the stamps are late.
+after the first picture, also when most of the stamps are late. Where no stamp is one or two units
+after that grid, it starts at the earliest stamp one or two units before it, so a first picture that
+is late together with most of the others does not keep them late.
 
 ## Image sequences
 

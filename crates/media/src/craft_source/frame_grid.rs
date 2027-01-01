@@ -16,6 +16,9 @@ const MIN_SLIP_RUN: usize = 10;
 /// a frame, with room for 29.97 over 2997). Phone clips on a clock of 600 have 10 to 25.
 const FINE_CLOCK: i128 = 90;
 
+/// How many units apart two roundings of one grid point can lie: one unit late and one early.
+const ROUNDING_SPAN: i128 = 2;
+
 /// `time` moved to the nearest unit of a `timescale` clock, half up: the first tick of that unit.
 /// Worked out from the request itself, since half a unit is no whole number of ticks on every
 /// clock.
@@ -33,7 +36,9 @@ pub(super) fn nearest_unit(time: Tick, timescale: u32) -> Tick {
 /// The grid steps by the nominal frame duration and starts at the first picture, or earlier where
 /// most stamps agree it lies earlier (the most common distance, at whole-unit grid points, from the
 /// first picture), so a first picture that is itself a unit late does not move the others' grid. It
-/// never starts after the first picture: stamps that are mostly late are not the grid. A track is moved
+/// never starts after the first picture: stamps that are mostly late are not the grid. Where no stamp
+/// lies up to [`ROUNDING_SPAN`] units after that grid, it starts at the earliest stamp up to as many
+/// units before it: the stamps on it are then late ones, the first picture among them. A track is moved
 /// only when every picture is less than a quarter of a frame from its own grid point and no two
 /// land on the same one; else it is variable rate and keeps all its times. One unit late on a fine
 /// clock is moved onto the grid, and so is every late stamp of a track whose stamps are all one
@@ -71,12 +76,20 @@ pub(super) fn snap_to_frame_grid(track: &mut isobmff::Track) -> bool {
     // and the picture before each is then shown in its place.
     let mut distances: Vec<i128> = track.samples.iter().zip(&from_first).filter(|(_, p)| !p.2).map(|(s, p)| i128::from(s.pts) - p.1).collect();
     distances.sort_unstable();
-    let correction = distances
+    let common = distances
         .chunk_by(|a, b| a == b)
         .max_by_key(|c| (c.len(), c.first() == Some(&0), -c.first().map_or(0, |d| d.abs())))
         .and_then(|c| c.first().copied())
         .unwrap_or(0)
         .min(0);
+    // The first picture may be late together with most of the others, which then read as on time.
+    // With stamps just before that grid and none just after it, they are as well late ones on an
+    // earlier grid, and only that reading leaves no picture after its grid point.
+    let correction = if distances.iter().any(|&d| d > common && d <= common + ROUNDING_SPAN) {
+        common
+    } else {
+        distances.iter().copied().find(|&d| d >= common - ROUNDING_SPAN).unwrap_or(common)
+    };
     let anchor = i64::try_from(i128::from(first) + correction).unwrap_or(first);
     let Some(placed) = place_all(anchor).or(Some(from_first)) else { return false };
     // the offsets at whole-unit grid points, in grid order, each with how many points in a row hold it
