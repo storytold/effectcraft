@@ -827,6 +827,7 @@ Layer.prototype = {
   get specular() { return this.materialOption.specularIntensity; },
   get specularIntensity() { return this.materialOption.specularIntensity; },
   get specularShininess() { return this.materialOption.specularShininess; },
+  get motionTrackers() { return this.__group('motionTrackers'); },
   get marker() { return new Markers(this.__c, this.__l); },
   effect: function (k) {
     var g = __child(this.__c, this.__l, '', 'effects');
@@ -1349,7 +1350,8 @@ __global('thisProperty', function () { return __S.prop || (__S.prop = __mkProp(_
 ['name', 'index', 'inPoint', 'outPoint', 'startTime', 'width', 'height', 'hasParent', 'parent', 'hasVideo', 'enabled', 'active', 'source',
   'transform', 'position', 'scale', 'rotation', 'opacity', 'anchorPoint', 'text', 'marker',
   'orientation', 'rotationX', 'rotationY', 'rotationZ', 'materialOption', 'acceptsLights', 'acceptsShadows', 'ambient',
-  'castsShadows', 'diffuse', 'lightTransmission', 'metal', 'shininess', 'specular', 'specularIntensity', 'specularShininess'].forEach(function (k) {
+  'castsShadows', 'diffuse', 'lightTransmission', 'metal', 'shininess', 'specular', 'specularIntensity', 'specularShininess',
+  'motionTrackers'].forEach(function (k) {
   __global(k, function () { return thisLayer[k]; });
 });
 ['numKeys', 'velocity', 'speed'].forEach(function (k) {

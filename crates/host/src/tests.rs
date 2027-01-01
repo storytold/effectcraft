@@ -382,6 +382,28 @@ fn pick_whip_expressions_evaluate() {
     assert_eq!(value(&s, a, "transform/rotation").as_f64(), 12.0);
 }
 
+#[test]
+fn pick_whip_follows_a_track_point_on_this_layer_and_another() {
+    let mut s = super::session();
+    s.execute("comp.new", json!({"name": "C", "width": 200, "height": 200, "frameRate": 30, "duration": 2})).unwrap();
+    let src = s.execute("layer.newSolid", json!({"name": "Src", "color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+    let dst = s.execute("layer.newSolid", json!({"color": "#000000"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("track.new", json!({"layer": src})).unwrap();
+    let point = "motionTrackers/#1/#1/featureCenter";
+    let position = "transform/position";
+    let reference = "motionTrackers.tracker1.trackPoint1.featureCenter";
+    for (layer, prefix) in [(src, ""), (dst, "thisComp.layer(\"Src\").")] {
+        let args = json!({"layer": layer, "path": position, "target": {"layer": src, "path": point}});
+        assert_eq!(s.execute("prop.pickWhip", args).unwrap(), format!("{prefix}{reference}"));
+    }
+    for center in [[12.0, 34.0], [56.0, 78.0]] {
+        s.execute("prop.set", json!({"layer": src, "path": point, "value": center})).unwrap();
+        assert_eq!(value(&s, src, position).as_vec2(), center);
+        assert_eq!(value(&s, dst, position).as_vec2(), center);
+    }
+    assert_eq!(s.execute("expr.errors", json!({})).unwrap()["count"], 0);
+}
+
 /// The expression error bar's list: evaluation errors and syntax errors, with the layer and
 /// property they belong to.
 #[test]
