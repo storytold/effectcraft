@@ -1385,3 +1385,22 @@ fn create_proxy_from_a_script_needs_the_permission_to_write_files() {
     s.prefs.scripting.allow_scripts_write_files = false;
     assert!(s.execute_checked("file.createProxy", json!({"kind": "movie", "output": "/elsewhere/proxy.mov"})).is_ok(), "the user's own command is not gated");
 }
+
+#[test]
+fn still_proxy_ignores_the_template_frame_rate_override() {
+    use effectcraft_project::render_templates::{TemplateKind, TemplateSlot};
+    let mut s = session();
+    s.execute("comp.new", json!({"name": "Slow", "width": 16, "height": 16, "frameRate": 10, "duration": 1})).unwrap();
+    s.state.project_selection = vec![s.active_comp_id().unwrap()];
+    let mut project = (*s.project).clone();
+    let mut template = project.render_templates.default_render_settings(TemplateSlot::StillProxy);
+    template.frame_rate = Some(FrameRate::new(1_000_000, 1));
+    project.render_templates.save_render_settings("Fast", template);
+    project.render_templates.set_default(TemplateKind::RenderSettings, TemplateSlot::StillProxy, "Fast").unwrap();
+    s.project = project.into();
+    s.execute_checked("file.createProxy", json!({"kind": "still"})).unwrap();
+    let it = s.project.render_queue.last().unwrap();
+    assert!(it.settings.frame_rate.is_none());
+    let comp = s.project.comp(it.comp).unwrap();
+    assert_eq!(it.settings.frame_count(comp), 1);
+}

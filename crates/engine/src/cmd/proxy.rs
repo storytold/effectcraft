@@ -177,6 +177,8 @@ fn create_proxy(s: &mut Session, p: &Value) -> Result<Value> {
         // One frame at the current time (the comp's poster frame when not the active comp).
         let t = if s.active_comp_id() == Some(cid) { s.time() } else { comp.poster_time };
         it.settings.time_span = TimeSpan::Custom { start: t, end: t + comp.frame_duration() };
+        // A Frame Rate override would count that one comp frame in its own steps: one frame is one frame.
+        it.settings.frame_rate = None;
         it.output = templates.default_output_module(slot);
         if !it.output.format.is_sequence() {
             it.output = OutputModule::for_format(OutputFormat::PngSequence);
