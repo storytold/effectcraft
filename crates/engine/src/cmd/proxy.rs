@@ -164,6 +164,8 @@ fn create_proxy(s: &mut Session, p: &Value) -> Result<Value> {
         "movie" => false,
         k => return Err(bad(C, format!("kind: still|movie, not `{k}`"))),
     };
+    // A script can run this command directly (`app.run`): the proxy it renders is a file written.
+    s.refuse_script_write(str_p(p, "path").or(str_p(p, "output")).unwrap_or("the proxy file"))?;
     let mut it = RenderQueueItem::new(0, cid);
     // The Movie / Still Proxy Default templates, at draft quality and the proxy resolution.
     let templates = &s.project.render_templates;
@@ -175,6 +177,8 @@ fn create_proxy(s: &mut Session, p: &Value) -> Result<Value> {
         // One frame at the current time (the comp's poster frame when not the active comp).
         let t = if s.active_comp_id() == Some(cid) { s.time() } else { comp.poster_time };
         it.settings.time_span = TimeSpan::Custom { start: t, end: t + comp.frame_duration() };
+        // A Frame Rate override would count that one comp frame in its own steps: one frame is one frame.
+        it.settings.frame_rate = None;
         it.output = templates.default_output_module(slot);
         if !it.output.format.is_sequence() {
             it.output = OutputModule::for_format(OutputFormat::PngSequence);
