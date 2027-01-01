@@ -12,7 +12,7 @@
 use rayon::prelude::*;
 
 use crate::Image;
-use crate::three_d::bokeh::{boost_highlights, progressive_blur};
+use crate::three_d::bokeh::{boost_highlights, fill_edges, progressive_blur};
 use crate::three_d::camera::Dof;
 
 /// Largest blur radius (output pixels).
@@ -43,7 +43,9 @@ pub fn depth_of_field(img: &Image, depth: &[f32], dof: &Dof, scale: f64) -> Imag
             }
         });
     }
-    progressive_blur(&src, &dof.iris, &radius)
+    let mut out = progressive_blur(&src, &dof.iris, &radius);
+    fill_edges(&mut out, &dof.iris, &radius);
+    out
 }
 
 #[cfg(test)]
@@ -91,6 +93,26 @@ mod tests {
             }
             let iou = same as f64 / any as f64;
             assert!(iou > 0.8, "{sides} sides, rotation {rotation}: overlap {iou:.2}");
+        }
+    }
+
+    #[test]
+    fn a_picture_that_fills_the_frame_keeps_its_light_at_the_sides() {
+        let mut full = Image::new(81, 81);
+        full.data.fill([0.5, 0.25, 0.75, 1.0]);
+        for iris in [Iris::default(), Iris { sides: 0, ..Default::default() }, Iris { sides: 6, fringe: 1.0, ..Default::default() }] {
+            let (d, mut depth) = dof(16.0, iris);
+            for ramp in [false, true] {
+                if ramp {
+                    // From in focus to blurred, so the levels mix.
+                    depth.iter_mut().enumerate().for_each(|(i, z)| *z = 500.0 + (i % 81) as f32 * 18.75);
+                }
+                let out = depth_of_field(&full, &depth, &d, 1.0);
+                for (i, p) in out.data.iter().enumerate() {
+                    let even = p.iter().zip([0.5, 0.25, 0.75, 1.0]).all(|(a, b)| (a - b).abs() < 2e-3);
+                    assert!(even, "{} sides, pixel {},{}: {p:?}", iris.sides, i % 81, i / 81);
+                }
+            }
         }
     }
 
