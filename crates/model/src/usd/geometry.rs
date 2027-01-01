@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, PI};
+use std::rc::Rc;
 
 use craft_mesh as cm;
 use craft_usd::scene::Layer;
@@ -28,7 +29,7 @@ pub(super) fn model(layer: &Layer, assets: &mut Assets) -> Result<Model> {
         drawn: 0,
     };
     let top = b.stage.root();
-    b.visit_children(&top, 0, None, 0)?;
+    b.visit_children(&top, 0, &Above::default())?;
     let Builder { mut stage, mut scene, nodes, materials, .. } = b;
     if scene.meshes.is_empty() {
         let why = if stage.warnings.is_empty() { String::new() } else { format!(" ({})", stage.warnings.join("; ")) };
@@ -46,13 +47,26 @@ pub(super) fn model(layer: &Layer, assets: &mut Assets) -> Result<Model> {
 /// What is known of a mesh already read: its index and triangle count.
 type Placed = Option<(usize, usize)>;
 
+/// What a prim takes from those above it.
+#[derive(Clone, Default)]
+struct Above {
+    /// The path of the bound material.
+    material: Option<Rc<str>>,
+    /// A guide or a stand-in, which is not drawn.
+    helper: bool,
+    depth: usize,
+}
+
+/// What a mesh is made of: its prim, and its and its subsets' materials.
+type MeshKey = (Vec<usize>, Vec<Option<Vec<usize>>>);
+
 struct Builder<'a> {
     stage: Stage<'a>,
     limits: cm::Limits,
     scene: cm::Scene,
     nodes: Vec<Node>,
-    /// Meshes by prim and inherited material, so instances share one.
-    meshes: HashMap<(Prim, Option<&'a str>), Placed>,
+    /// Meshes by what they are made of, so instances share one.
+    meshes: HashMap<MeshKey, Placed>,
     materials: Materials,
     /// Triangles of all meshes, and of all their instances.
     triangles: usize,
@@ -60,10 +74,10 @@ struct Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
-    fn visit_children(&mut self, prim: &Prim, node: usize, material: Option<&'a str>, depth: usize) -> Result<()> {
+    fn visit_children(&mut self, prim: &Prim, node: usize, above: &Above) -> Result<()> {
         for child in self.stage.children(prim) {
             if self.stage.is_shown(&child) {
-                self.visit(&child, node, material, depth + 1)?;
+                self.visit(&child, node, above)?;
             }
         }
         Ok(())
@@ -82,37 +96,43 @@ impl<'a> Builder<'a> {
         Ok(index)
     }
 
-    /// `prim` and what is below it, as nodes below `parent`; `material` is the inherited one.
-    fn visit(&mut self, prim: &Prim, parent: usize, material: Option<&'a str>, depth: usize) -> Result<()> {
+    /// `prim` and what is below it, as nodes below `parent`.
+    fn visit(&mut self, prim: &Prim, parent: usize, above: &Above) -> Result<()> {
         let kind = self.stage.type_name(prim);
         if matches!(kind, "Material" | "Shader" | "NodeGraph" | "GeomSubset" | "Skeleton" | "SkelAnimation" | "BlendShape") {
             return Ok(());
         }
+        let depth = above.depth + 1;
         if depth > self.limits.max_depth {
             return Err(ModelError::Parse(format!("the USD scene is nested deeper than {} levels", self.limits.max_depth)));
         }
         let (local, reset) = self.stage.placement(prim);
         let name = self.stage.name(prim);
         let node = self.node(if reset { 0 } else { parent }, Node { name, matrix: Some(local), ..Node::default() })?;
-        let material = self.stage.binding(prim).or(material);
+        let material = self.stage.binding(prim).map(Rc::from).or_else(|| above.material.clone());
+        let own = Above { material, helper: self.stage.is_helper(prim).unwrap_or(above.helper), depth };
         match kind {
-            "Mesh" | "Cube" | "Sphere" | "Cylinder" | "Cone" | "Plane" => self.place_mesh(prim, kind, node, material)?,
-            "PointInstancer" => return self.instancer(prim, node, material, depth),
+            "PointInstancer" => return self.instancer(prim, node, &own),
+            _ if own.helper => {}
+            "Mesh" | "Cube" | "Sphere" | "Cylinder" | "Cone" | "Plane" => self.place_mesh(prim, kind, node, own.material.as_deref())?,
             "Camera" => self.camera(prim, node),
             "DistantLight" | "SphereLight" | "RectLight" | "DiskLight" | "CylinderLight" => self.light(prim, kind, node),
             "" | "Xform" | "Scope" | "SkelRoot" => {}
             other => warn(&mut self.stage.warnings, format!("`{other}` objects are not supported and were left out")),
         }
-        self.visit_children(prim, node, material, depth)
+        self.visit_children(prim, node, &own)
     }
 
     /// Hang the mesh of `prim` on `node`, reading it the first time.
-    fn place_mesh(&mut self, prim: &Prim, kind: &str, node: usize, material: Option<&'a str>) -> Result<()> {
-        let key = (prim.clone(), material);
+    fn place_mesh(&mut self, prim: &Prim, kind: &str, node: usize, material: Option<&str>) -> Result<()> {
+        let subsets = if kind == "Mesh" { self.subsets(prim) } else { vec![] };
+        let bound = [material].into_iter().chain(subsets.iter().map(|(_, path)| Some(path.as_str())));
+        let bound = bound.map(|path| self.stage.prim_at(path?).map(|m| m.key())).collect();
+        let key = (prim.key(), bound);
         let placed = match self.meshes.get(&key) {
             Some(placed) => *placed,
             None => {
-                let mesh = if kind == "Mesh" { self.mesh(prim, material)? } else { self.shape(prim, kind, material)? };
+                let mesh = if kind == "Mesh" { self.mesh(prim, material, &subsets)? } else { self.shape(prim, kind, material)? };
                 let placed = mesh.map(|mesh| {
                     let triangles = mesh.parts.iter().map(cm::Part::triangle_count).sum();
                     self.scene.meshes.push(mesh);
@@ -149,7 +169,8 @@ impl<'a> Builder<'a> {
 
     /// The material `path` as this prim uses it.
     fn surface(&mut self, prim: &Prim, path: Option<&str>) -> Surface {
-        let double_sided = self.stage.number(prim, "doubleSided").is_some_and(|v| v != 0.0);
+        // A plane shows both sides unless it says otherwise, every other shape one.
+        let double_sided = self.stage.number(prim, "doubleSided").map_or(self.stage.type_name(prim) == "Plane", |v| v != 0.0);
         let plain = self.display_color(prim);
         self.materials.surface(&mut self.stage, path, plain, double_sided)
     }
@@ -197,7 +218,7 @@ impl<'a> Builder<'a> {
     }
 
     /// A polygon mesh; `None` when it has nothing to show.
-    fn mesh(&mut self, prim: &Prim, material: Option<&'a str>) -> Result<Option<cm::Mesh>> {
+    fn mesh(&mut self, prim: &Prim, material: Option<&str>, subsets: &[(Prim, String)]) -> Result<Option<cm::Mesh>> {
         let name = self.stage.name(prim);
         let (Some(points), Some(sizes), Some(indices)) =
             (self.stage.numbers(prim, "points"), self.stage.numbers(prim, "faceVertexCounts"), self.stage.numbers(prim, "faceVertexIndices"))
@@ -217,7 +238,7 @@ impl<'a> Builder<'a> {
             warn(&mut self.stage.warnings, "subdivision surfaces show the mesh they are made from, with smooth shading");
         }
         let faces = Faces { sizes, indices, points: positions.len() };
-        let surfaces = self.face_surfaces(prim, sizes.len(), material);
+        let surfaces = self.face_surfaces(prim, sizes.len(), material, subsets);
         let normals = ["primvars:normals", "normals"].iter().find_map(|n| self.values(prim, n, 3, &faces));
         let mut mesh = MeshWriter::new(name, positions, faces, normals, scheme == Some("none"));
         for surface in &surfaces.list {
@@ -234,21 +255,23 @@ impl<'a> Builder<'a> {
         Ok(mesh.finish())
     }
 
-    /// The surface of every face: the bound material, or the one of the `GeomSubset` it is in.
-    fn face_surfaces(&mut self, prim: &Prim, faces: usize, material: Option<&'a str>) -> Surfaces {
+    /// The face subsets of a mesh that have a material, with its path.
+    fn subsets(&mut self, prim: &Prim) -> Vec<(Prim, String)> {
+        let of_faces = |s: &Stage, p: &Prim| s.type_name(p) == "GeomSubset" && s.is_active(p) && s.text(p, "elementType").is_none_or(|t| t == "face");
+        let children = self.stage.children(prim).into_iter();
+        children.filter(|p| of_faces(&self.stage, p)).filter_map(|p| self.stage.binding(&p).map(|path| (p, path))).collect()
+    }
+
+    /// The surface of every face: the bound material, or the one of the subset it is in.
+    fn face_surfaces(&mut self, prim: &Prim, faces: usize, material: Option<&str>, subsets: &[(Prim, String)]) -> Surfaces {
         let mut out = Surfaces { list: vec![self.surface(prim, material)], of_face: vec![0; faces] };
-        for child in self.stage.children(prim) {
-            let of_faces = self.stage.text(&child, "elementType").is_none_or(|t| t == "face");
-            if self.stage.type_name(&child) != "GeomSubset" || !of_faces {
-                continue;
-            }
-            let Some(path) = self.stage.binding(&child) else { continue };
+        for (subset, path) in subsets {
             let surface = self.surface(prim, Some(path));
             let slot = out.list.iter().position(|s| s.material == surface.material).unwrap_or(out.list.len());
             if slot == out.list.len() {
                 out.list.push(surface);
             }
-            for face in self.stage.numbers(&child, "indices").unwrap_or_default() {
+            for face in self.stage.numbers(subset, "indices").unwrap_or_default() {
                 if let Some(of_face) = index(*face).and_then(|f| out.of_face.get_mut(f)) {
                     *of_face = slot;
                 }
@@ -274,7 +297,9 @@ impl<'a> Builder<'a> {
             Some("uniform") => Spread::Face,
             Some("vertex" | "varying") => Spread::Point,
             Some("faceVarying") => Spread::Corner,
-            // Not said: the one the number of values fits.
+            // Not said: normals are then one per point, by the schema, if their number allows;
+            // otherwise the one the number of values fits.
+            _ if name == "normals" && count == faces.points => Spread::Point,
             _ if count == faces.indices.len() => Spread::Corner,
             _ if count == faces.points => Spread::Point,
             _ if count == faces.sizes.len() => Spread::Face,
@@ -284,24 +309,25 @@ impl<'a> Builder<'a> {
     }
 
     /// Copies of the prototypes at every place of a point instancer.
-    fn instancer(&mut self, prim: &Prim, node: usize, material: Option<&'a str>, depth: usize) -> Result<()> {
+    fn instancer(&mut self, prim: &Prim, node: usize, above: &Above) -> Result<()> {
         let prototypes: Vec<Option<Prim>> = self.stage.targets(prim, "prototypes").iter().map(|path| self.stage.prim_at(path)).collect();
-        let hidden: HashSet<usize> = self.stage.numbers(prim, "invisibleIds").unwrap_or_default().iter().filter_map(|&v| index(v)).collect();
+        // Ids are any whole numbers, also negative ones.
+        let hidden: HashSet<i64> = self.stage.numbers(prim, "invisibleIds").unwrap_or_default().iter().map(|&v| v as i64).collect();
         let ids = self.stage.numbers(prim, "ids").unwrap_or_default();
         let places = self.stage.numbers(prim, "positions").unwrap_or_default().as_chunks::<3>().0;
         let turns = self.stage.numbers(prim, "orientations").unwrap_or_default().as_chunks::<4>().0;
         let sizes = self.stage.numbers(prim, "scales").unwrap_or_default().as_chunks::<3>().0;
         for (i, which) in self.stage.numbers(prim, "protoIndices").unwrap_or_default().iter().enumerate() {
-            let id = ids.get(i).map_or(Some(i), |&v| index(v));
+            let id = ids.get(i).map_or(i as i64, |&v| v as i64);
             let (Some(place), Some(Some(prototype))) = (places.get(i), index(*which).and_then(|w| prototypes.get(w))) else { continue };
-            if id.is_some_and(|id| hidden.contains(&id)) {
+            if hidden.contains(&id) {
                 continue;
             }
             let turn = turns.get(i).map_or(Mat4::IDENTITY, |&[w, x, y, z]| quat_matrix([x, y, z, w]));
             let size = sizes.get(i).map_or(Mat4::IDENTITY, |&[x, y, z]| Mat4::scale(vec3(x, y, z)));
             let matrix = Mat4::translate(vec3(place[0], place[1], place[2])) * turn * size;
             let instance = self.node(node, Node { name: format!("Instance {}", i + 1), matrix: Some(matrix), ..Node::default() })?;
-            self.visit(prototype, instance, material, depth + 1)?;
+            self.visit(prototype, instance, above)?;
         }
         Ok(())
     }
@@ -342,8 +368,11 @@ impl<'a> Builder<'a> {
         let color = ["inputs:color", "color"].iter().find_map(|n| self.stage.numbers(prim, n));
         let brightness = value("intensity", if kind == "DistantLight" { 50_000.0 } else { 1.0 }) * value("exposure", 0.0).exp2();
         let radius = value("radius", 0.5);
+        let angle = value("angle", 0.53).to_radians();
         let (light, area) = match kind {
-            "DistantLight" => (cm::LightKind::Directional, 2.0 * PI * (1.0 - (value("angle", 0.53).to_radians() / 2.0).cos())),
+            // Without a size there is nothing to multiply by.
+            "DistantLight" if angle == 0.0 => (cm::LightKind::Directional, 1.0),
+            "DistantLight" => (cm::LightKind::Directional, 2.0 * PI * (1.0 - (angle / 2.0).cos())),
             "RectLight" => (cm::LightKind::Spot { inner: 0.0, outer: FRAC_PI_2 }, value("width", 1.0) * value("height", 1.0)),
             "DiskLight" => (cm::LightKind::Spot { inner: 0.0, outer: FRAC_PI_2 }, PI * radius * radius),
             "CylinderLight" => (cm::LightKind::Point, 2.0 * radius * value("length", 1.0)),
@@ -451,6 +480,10 @@ struct PartWriter<'a> {
 
 struct MeshWriter<'a> {
     out: cm::Mesh,
+    points: &'a [[f64; 3]],
+    /// Where each point its faces use is in `out`, which holds only those: many meshes can name
+    /// one long list of points.
+    kept: HashMap<usize, u32>,
     faces: Faces<'a>,
     normals: Option<Values<'a>>,
     flat: bool,
@@ -462,9 +495,20 @@ struct MeshWriter<'a> {
 
 impl<'a> MeshWriter<'a> {
     /// `flat`: faces without normals are flat (the mesh is not a subdivision surface).
-    fn new(name: String, points: &[[f64; 3]], faces: Faces<'a>, normals: Option<Values<'a>>, flat: bool) -> Self {
-        let out = cm::Mesh { name, positions: points.to_vec(), ..cm::Mesh::default() };
-        MeshWriter { out, faces, normals, flat, parts: vec![], uvs: vec![], uv_pool: Pool::default(), normal_pool: Pool::default() }
+    fn new(name: String, points: &'a [[f64; 3]], faces: Faces<'a>, normals: Option<Values<'a>>, flat: bool) -> Self {
+        let out = cm::Mesh { name, ..cm::Mesh::default() };
+        MeshWriter {
+            out,
+            points,
+            kept: HashMap::new(),
+            faces,
+            normals,
+            flat,
+            parts: vec![],
+            uvs: vec![],
+            uv_pool: Pool::default(),
+            normal_pool: Pool::default(),
+        }
     }
 
     /// Add every face to the part of its surface; how many were damaged and left out.
@@ -499,18 +543,27 @@ impl<'a> MeshWriter<'a> {
     }
 
     fn corner(&mut self, face: usize, corner: usize, part: usize) -> Option<cm::Corner> {
-        let point = index(*self.faces.indices.get(corner)?).filter(|p| *p < self.out.positions.len() && self.is_finite(*p))?;
+        let point = index(*self.faces.indices.get(corner)?)?;
+        let position = self.position(point)?;
         let at = At { face, corner, point };
         let normal = self.normals.as_ref().and_then(|n| n.get::<3>(at)).filter(|n| n.iter().any(|v| *v != 0.0));
         let normal = normal.map(|n| self.normal_pool.index(n.map(|v| v as f32), &mut self.out.normals, |v| v.map(f64::from)));
         let part = self.parts.get(part)?;
         let uv = part.uvs.as_ref().and_then(|uvs| uvs.get::<2>(at)).map(|uv| part.surface.place_uv(uv));
         let uv = uv.map(|uv| self.uv_pool.index(uv, &mut self.uvs, |v| v));
-        Some(cm::Corner { position: point as u32, normal: normal.unwrap_or(cm::NONE), uv: uv.unwrap_or(cm::NONE) })
+        Some(cm::Corner { position, normal: normal.unwrap_or(cm::NONE), uv: uv.unwrap_or(cm::NONE) })
     }
 
-    fn is_finite(&self, point: usize) -> bool {
-        self.out.positions.get(point).is_some_and(|p| p.iter().all(|v| v.is_finite()))
+    /// Where `point` is in the mesh written; `None` when it is not in the file or not a place.
+    fn position(&mut self, point: usize) -> Option<u32> {
+        if let Some(&kept) = self.kept.get(&point) {
+            return Some(kept);
+        }
+        let at = self.points.get(point).filter(|p| p.iter().all(|v| v.is_finite()))?;
+        let kept = self.out.positions.len() as u32;
+        self.out.positions.push(*at);
+        self.kept.insert(point, kept);
+        Some(kept)
     }
 
     fn finish(self) -> Option<cm::Mesh> {

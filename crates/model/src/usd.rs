@@ -72,10 +72,15 @@ fn is_layer(name: &str) -> bool {
 
 fn read(bytes: &[u8], assets: &mut Assets) -> Result<Model> {
     let layer = craft_usd::scene::read_layer(bytes).map_err(usd_error)?;
-    let animated = has_time_samples(bytes);
+    let animated = names_field(bytes, "timeSamples", &[".timeSamples"]);
+    let inherits =
+        names_field(bytes, "inheritPaths", &["inherits = <", "inherits = ["]) || names_field(bytes, "specializes", &["specializes = <", "specializes = ["]);
     let mut model = geometry::model(&layer, assets)?;
     if animated {
         model.warnings.push("animation is not read: the model stands as in its first frame".into());
+    }
+    if inherits {
+        model.warnings.push("what prims inherit from others (inherits, specializes) is not read: objects made that way can be missing".into());
     }
     for w in &model.warnings {
         log::warn!("model: {w}");
@@ -120,14 +125,14 @@ fn package_path(folder: &str, name: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-/// Whether a layer holds animated values. `craft-usd` gives the first sample of each and does not
-/// say that there were more, so the file is asked: the text names them `.timeSamples`, and a
-/// binary layer lists every field name it uses in its token table.
-fn has_time_samples(bytes: &[u8]) -> bool {
+/// Whether a layer uses a field `craft-usd` reads past without a word: of animated values it gives
+/// the first. So the file is asked: a binary layer lists every field name it uses (`token`) in its
+/// token table, and the text writes one of `text`.
+fn names_field(bytes: &[u8], token: &str, text: &[&str]) -> bool {
     if bytes.starts_with(BINARY_MAGIC) {
-        return token_table(bytes).is_some_and(|tokens| tokens.split(|&b| b == 0).any(|t| t == b"timeSamples"));
+        return token_table(bytes).is_some_and(|tokens| tokens.split(|&b| b == 0).any(|t| t == token.as_bytes()));
     }
-    bytes.windows(b".timeSamples".len()).any(|w| w == b".timeSamples")
+    text.iter().any(|t| bytes.windows(t.len()).any(|w| w == t.as_bytes()))
 }
 
 /// The token table of a binary layer, its strings separated by zero bytes.

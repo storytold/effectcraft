@@ -306,6 +306,38 @@ fn checked_handle_refuses_a_model_that_requests_side_files() {
 }
 
 #[test]
+fn a_model_probed_from_memory_finds_its_textures_in_the_pool() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let scene = br#"#usda 1.0
+def Mesh "M" {
+ int[] faceVertexCounts = [3]
+ int[] faceVertexIndices = [0, 1, 2]
+ point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+ rel material:binding = </L>
+}
+def Material "L" {
+ token outputs:surface.connect = </L/S.outputs:surface>
+ def Shader "S" {
+  uniform token info:id = "UsdPreviewSurface"
+  color3f inputs:diffuseColor.connect = </L/T.outputs:rgb>
+ }
+ def Shader "T" {
+  uniform token info:id = "UsdUVTexture"
+  asset inputs:file = @wood.png@
+ }
+}
+"#;
+    let mut png = std::io::Cursor::new(vec![]);
+    image::RgbaImage::new(1, 1).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let pool = MediaPool::new();
+    let note = || pool.probe_and_add_bytes(&path("scene.usda"), scene.as_slice().into(), true).unwrap().1;
+    assert!(note().is_some_and(|n| n.contains("wood.png")));
+    pool.add_bytes(&path("wood.png"), png.into_inner().into());
+    assert_eq!(note(), None);
+}
+
+#[test]
 fn h264_mp4_probe_and_frames() {
     let Some(p) = h264_mp4() else { return };
     let f = probe(&p).expect("probe");

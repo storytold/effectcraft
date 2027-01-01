@@ -198,6 +198,9 @@ fn textured(inputs: &str, nodes: &str) -> String {
     )
 }
 
+/// Texture values that are numbers, not colours.
+const RAW: &str = " token inputs:sourceColorSpace = \"raw\"";
+
 fn texture_node(name: &str, file: &str, more: &str) -> String {
     format!("def Shader \"{name}\" {{\n uniform token info:id = \"UsdUVTexture\"\n asset inputs:file = @{file}@\n{more}\n}}\n")
 }
@@ -207,9 +210,9 @@ fn a_package_brings_its_textures_and_packs_the_channels_the_renderer_reads() {
     let inputs = " color3f inputs:diffuseColor.connect = </L/Base.outputs:rgb>\n float inputs:opacity.connect = </L/Mask.outputs:r>\n float inputs:roughness.connect = </L/Rough.outputs:r>\n float inputs:metallic.connect = </L/Metal.outputs:g>\n normal3f inputs:normal.connect = </L/Bumps.outputs:rgb>";
     let nodes = [
         texture_node("Base", "maps/base.png", " float4 inputs:scale = (0.5, 1, 1, 1)\n token inputs:wrapS = \"clamp\""),
-        texture_node("Mask", "./maps/grey.png", ""),
-        texture_node("Rough", "../scene/maps/grey.png", ""),
-        texture_node("Metal", "maps/metal.png", ""),
+        texture_node("Mask", "./maps/grey.png", RAW),
+        texture_node("Rough", "../scene/maps/grey.png", RAW),
+        texture_node("Metal", "maps/metal.png", RAW),
         texture_node("Bumps", "maps/bumps.png", " float4 inputs:scale = (2, -2, 2, 1)\n float4 inputs:bias = (-1, 1, -1, 0)"),
     ]
     .concat();
@@ -247,13 +250,13 @@ fn a_package_brings_its_textures_and_packs_the_channels_the_renderer_reads() {
 #[test]
 fn an_image_that_fits_is_used_as_it_is_and_shared() {
     let inputs = " float inputs:roughness.connect = </L/T.outputs:g>\n float inputs:metallic.connect = </L/T.outputs:b>\n float inputs:occlusion.connect = </L/T.outputs:r>";
-    let body = textured(inputs, &texture_node("T", "orm.png", ""));
+    let body = textured(inputs, &texture_node("T", "orm.png", RAW));
     let image = png(1, 1, |_, _| [10, 20, 30, 255]);
     let m = parse(&usda(&body), &|name| (name == "orm.png").then(|| image.clone())).unwrap();
     assert_eq!(m.textures.len(), 1);
     assert_eq!(m.materials[0].metallic_roughness_tex, m.materials[0].occlusion_tex);
     // Roughness alone must not take metalness from the image's blue.
-    let body = textured(" float inputs:roughness.connect = </L/T.outputs:g>\n float inputs:metallic = 0.5", &texture_node("T", "orm.png", ""));
+    let body = textured(" float inputs:roughness.connect = </L/T.outputs:g>\n float inputs:metallic = 0.5", &texture_node("T", "orm.png", RAW));
     let m = parse(&usda(&body), &|_| Some(image.clone())).unwrap();
     assert_eq!((m.materials[0].metallic, m.textures[0].data[0][2]), (0.5, 1.0));
 }
@@ -364,7 +367,8 @@ fn a_binary_layer_with_samples_is_known_to_be_animated() {
         prim.attrs = vec![UsdAttr::new(name, "int", Some(UsdValue::Int(1)))];
         write_usdc(&UsdLayer::new(prim)).unwrap()
     };
-    assert!(has_time_samples(&layer("timeSamples")) && !has_time_samples(&layer("other")));
+    let animated = |name: &str| names_field(&layer(name), "timeSamples", &[]);
+    assert!(animated("timeSamples") && !animated("other"));
 }
 
 #[test]
@@ -422,4 +426,124 @@ fn cut_off_and_altered_files_never_panic() {
 fn asset_paths_stay_inside_the_package() {
     assert_eq!(package_path("a/b", "../c/./d.png").as_deref(), Some("a/c/d.png"));
     assert_eq!(package_path("a", "../../d.png"), None);
+}
+
+/// The materials the drawn meshes show, by mesh instance.
+fn shown(m: &Model) -> Vec<&crate::Material> {
+    m.instances(None, 0.0).iter().map(|i| &m.materials[i.mesh.primitives[0].material.unwrap()]).collect()
+}
+
+#[test]
+fn a_copy_can_change_the_material_it_brings() {
+    let source = format!(
+        "def Xform \"Source\" {{\n{}def Scope \"Looks\" {{\n def Material \"M\" {{\n color3f inputs:tint = (1, 0, 0)\n token outputs:surface.connect = </Source/Looks/M/S.outputs:surface>\n def Shader \"S\" {{\n uniform token info:id = \"UsdPreviewSurface\"\n color3f inputs:diffuseColor.connect = </Source/Looks/M.inputs:tint>\n}}\n}}\n}}\n}}\n",
+        square("Seat", " rel material:binding = </Source/Looks/M>")
+    );
+    let changed = "over \"Looks\" {\n over \"M\" {\n color3f inputs:tint = (0, 0, 1)\n}\n}\n";
+    let copy = |name: &str, more: &str| format!("def Xform \"{name}\" ( prepend references = </Source> ) {{\n{more}}}\n");
+    let m = model(&format!("{source}{}{}", copy("Same", ""), copy("Changed", changed)));
+    let colors: Vec<_> = shown(&m).iter().map(|m| m.base_color).collect();
+    assert_eq!(colors, [[1.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]]);
+    // What changes nothing shares the mesh and the material.
+    assert_eq!((m.meshes.len(), m.materials.len()), (2, 2));
+    // A copy inside a copy.
+    let outer = format!(
+        "def Xform \"Outer\" {{\n{}}}\ndef Xform \"Again\" ( references = </Outer> ) {{\n over \"Changed\" {{\n{}}}\n}}\n",
+        copy("Changed", changed),
+        changed.replace("(0, 0, 1)", "(0, 1, 0)")
+    );
+    let m = model(&format!("{source}{outer}"));
+    assert_eq!(shown(&m).iter().map(|m| m.base_color[..3].to_vec()).collect::<Vec<_>>(), [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]]);
+}
+
+#[test]
+fn a_child_can_be_drawn_below_a_guide() {
+    let guide = |purpose: &str| format!("def Xform \"G\" {{\n uniform token purpose = \"guide\"\n{}}}\n", square("Child", purpose));
+    let m = model(&format!("{}{}", guide(" uniform token purpose = \"render\""), square("Other", "")));
+    assert_eq!(placed(&m).len(), 2);
+    assert_eq!(placed(&model(&format!("{}{}", guide(""), square("Other", "")))).len(), 1);
+}
+
+#[test]
+fn schema_defaults_fill_what_a_file_leaves_out() {
+    let sides = |body: &str| model(body).materials[0].double_sided;
+    assert!(sides("def Plane \"P\" {}") && !sides("def Plane \"P\" { uniform bool doubleSided = 0 }") && !sides("def Cube \"C\" {}"));
+    // Three normals of a triangle are one per point, in the order of the points.
+    let turned = "def Mesh \"M\" {\n int[] faceVertexCounts = [3]\n int[] faceVertexIndices = [2, 0, 1]\n point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]\n normal3f[] normals = [(1, 0, 0), (0, 1, 0), (0, 0, 1)]\n}\n";
+    let p = &model(turned).meshes[0].primitives[0];
+    let at = |place: [f32; 3]| p.normals[p.positions.iter().position(|q| *q == place).unwrap()];
+    assert_eq!((at([0.0, 0.0, 0.0]), at([1.0, 0.0, 0.0])), ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]));
+    // Sunlight without an angle is as bright as the file says.
+    let sun = |angle: &str| {
+        model(&format!("{}def DistantLight \"Sun\" {{ float inputs:intensity = 3\n float inputs:angle = {angle} }}", square("M", ""))).lights[0].intensity
+    };
+    assert!(sun("0") > sun("0.5"));
+}
+
+#[test]
+fn inactive_subsets_and_hidden_instances_are_left_out() {
+    let off = TWO_FACES.replace("def GeomSubset \"Side\" {", "def GeomSubset \"Side\" ( active = false ) {");
+    assert_eq!(model(&off).meshes[0].primitives.len(), 1);
+    let places = " int[] protoIndices = [0, 0]\n point3f[] positions = [(1, 0, 0), (2, 0, 0)]\n int64[] ids = [-1, 5000000000]\n int64[] invisibleIds = [-1]\n rel prototypes = [</I/A>]";
+    let m = model(&format!("def PointInstancer \"I\" {{\n{places}\n{}}}", square("A", "")));
+    assert_eq!(placed(&m).iter().map(|p| p[0][0]).collect::<Vec<_>>(), [2.0]);
+}
+
+#[test]
+fn a_mesh_can_use_a_few_of_many_points() {
+    let many = vec!["(9, 9, 9)"; 1000].join(", ");
+    let long = format!("class Mesh \"Long\" {{\n point3f[] points = [{many}, (0, 0, 0), (1, 0, 0), (0, 1, 0)]\n}}\n");
+    let layer = format!("{long}def Mesh \"M\" ( references = </Long> ) {{\n int[] faceVertexCounts = [3]\n int[] faceVertexIndices = [1000, 1001, 1002]\n}}\n");
+    let m = model(&layer);
+    assert_eq!((m.triangle_count(), m.bounds().unwrap().1), (1, [1.0, 1.0, 0.0]));
+}
+
+#[test]
+fn number_textures_are_read_as_their_image_is_stored() {
+    let roughness = |space: &str, image: Vec<u8>| {
+        let body = textured(" float inputs:roughness.connect = </L/T.outputs:r>", &texture_node("T", "r.png", space));
+        let m = parse(&usda(&body), &|_| Some(image.clone())).unwrap();
+        m.textures[0].data[0][1]
+    };
+    let color = || png(1, 1, |_, _| [128, 128, 128, 255]);
+    let mut grey = std::io::Cursor::new(vec![]);
+    image::GrayImage::from_pixel(1, 1, image::Luma([128])).write_to(&mut grey, image::ImageFormat::Png).unwrap();
+    // Left to the image: 8-bit colour is sRGB, one channel is not.
+    assert!((roughness("", color()) - 0.216).abs() < 0.01);
+    assert!((roughness(RAW, color()) - 0.502).abs() < 0.01);
+    assert!((roughness("", grey.into_inner()) - 0.502).abs() < 0.01);
+}
+
+#[test]
+fn constant_occlusion_is_kept() {
+    let m = model(&textured(" float inputs:occlusion = 0.25", ""));
+    assert_eq!(m.textures[m.materials[0].occlusion_tex.unwrap().texture].data[0][0], 0.25);
+    assert!(model(&textured(" float inputs:occlusion = 1", "")).textures.is_empty());
+}
+
+#[test]
+fn textures_that_cannot_be_kept_as_they_are_say_so() {
+    let wrap = |mode: &str| format!("{RAW}\n token inputs:wrapS = \"{mode}\"");
+    let inputs = " float inputs:roughness.connect = </L/A.outputs:g>\n float inputs:metallic.connect = </L/B.outputs:b>";
+    let of = |a: &str, b: &str| {
+        let body = textured(inputs, &[texture_node("A", "a.png", &wrap(a)), texture_node("B", "a.png", &wrap(b))].concat());
+        let model = |body: &str| parse(&usda(body), &|_| Some(png(1, 1, |_, _| [9; 4]))).unwrap();
+        // Coordinates that stay inside the image, and ones that leave it.
+        [model(&body), model(&body.replace("(1, 0), (1, 1)", "(3, 0), (3, 1)"))]
+    };
+    let ([inside, outside], [_, black], [_, same]) = (of("repeat", "clamp"), of("black", "black"), of("clamp", "clamp"));
+    assert!(warned(&outside, "repeat differently") && warned(&black, "black outside"));
+    assert!(inside.warnings.is_empty() && same.warnings.is_empty());
+    // Two thin images whose join would hold more pixels than any texture may.
+    let inputs = " color3f inputs:diffuseColor.connect = </L/A.outputs:rgb>\n float inputs:opacity.connect = </L/B.outputs:r>";
+    let body = textured(inputs, &[texture_node("A", "wide", ""), texture_node("B", "tall", "")].concat());
+    let (wide, tall) = (png(16_384, 1, |_, _| [9; 4]), png(1, 16_384, |_, _| [9; 4]));
+    let m = parse(&usda(&body), &|name| Some(if name == "wide" { wide.clone() } else { tall.clone() })).unwrap();
+    assert!(m.textures.is_empty() && warned(&m, "16384×16384"), "{:?}", m.warnings);
+}
+
+#[test]
+fn inheritance_is_named() {
+    let m = model(&format!("class Xform \"C\" {{\n{}}}\ndef Xform \"A\" ( inherits = </C> ) {{}}\n{}", square("Lost", ""), square("M", "")));
+    assert!(warned(&m, "inherit"), "{:?}", m.warnings);
 }

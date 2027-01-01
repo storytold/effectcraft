@@ -117,7 +117,7 @@ pub fn probe_relink_file(path: &str, mut file: std::fs::File) -> Result<Footage>
         }
         return model;
     }
-    probe_bytes_with_origin(path, bytes.into(), false)
+    probe_bytes_with_origin(path, bytes.into(), false, &no_side_files)
 }
 
 /// A relink search must collect any omission from the same verified input.
@@ -152,7 +152,7 @@ pub fn probe_with_origin(path: impl AsRef<Path>, mpeg_picture_clock: bool) -> Re
     if crate::MODEL_EXTENSIONS.contains(&ext_of(path).as_str()) {
         return probe_model(&path.to_string_lossy(), &bytes, &side_file_reader(path));
     }
-    probe_bytes_with_origin(&path.to_string_lossy(), bytes.into(), mpeg_picture_clock)
+    probe_bytes_with_origin(&path.to_string_lossy(), bytes.into(), mpeg_picture_clock, &no_side_files)
 }
 
 /// Reads the files a model file names (buffers, textures, MTL files). Like the pool, it follows only
@@ -238,10 +238,15 @@ pub fn probe_model(path: &str, bytes: &[u8], resolve: &dyn Fn(&str) -> Option<Ve
 
 /// Probe in-memory file contents; `path` names the footage (and is stored as `Footage::path`).
 pub fn probe_bytes(path: &str, bytes: Arc<[u8]>) -> Result<Footage> {
-    probe_bytes_with_origin(path, bytes, true)
+    probe_bytes_with_origin(path, bytes, true, &no_side_files)
 }
 
-fn probe_bytes_with_origin(path: &str, bytes: Arc<[u8]>, mpeg_picture_clock: bool) -> Result<Footage> {
+/// For bytes that come without the files a model names beside them.
+fn no_side_files(_: &str) -> Option<Vec<u8>> {
+    None
+}
+
+fn probe_bytes_with_origin(path: &str, bytes: Arc<[u8]>, mpeg_picture_clock: bool, side_file: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Footage> {
     // DPX / Cineon film scans (our own reader; `image` has none).
     if let Some(f) = crate::dpx::probe(path, &bytes)? {
         return Ok(f);
@@ -250,7 +255,7 @@ fn probe_bytes_with_origin(path: &str, bytes: Arc<[u8]>, mpeg_picture_clock: boo
         return Ok(f);
     }
     if crate::MODEL_EXTENSIONS.contains(&ext_of(Path::new(path)).as_str()) {
-        return probe_model(path, &bytes, &|_| None);
+        return probe_model(path, &bytes, side_file);
     }
     if let Some(fmt) = crate::still_format(path, &bytes) {
         // An animated GIF is a movie; one with a single frame is a still.
@@ -292,7 +297,17 @@ pub fn probe_bytes_noting(path: &str, bytes: Arc<[u8]>) -> Result<(Footage, Opti
 
 /// Like [`probe_bytes_noting`] with the MPEG clock of an existing edit.
 pub fn probe_bytes_noting_with_origin(path: &str, bytes: Arc<[u8]>, mpeg_picture_clock: bool) -> Result<(Footage, Option<String>)> {
-    collect_left_out(|| probe_bytes_with_origin(path, bytes, mpeg_picture_clock))
+    probe_bytes_beside(path, bytes, mpeg_picture_clock, &no_side_files)
+}
+
+/// Like [`probe_bytes_noting_with_origin`], where `side_file` reads the files a model names.
+pub(crate) fn probe_bytes_beside(
+    path: &str,
+    bytes: Arc<[u8]>,
+    mpeg_picture_clock: bool,
+    side_file: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> Result<(Footage, Option<String>)> {
+    collect_left_out(|| probe_bytes_with_origin(path, bytes, mpeg_picture_clock, side_file))
 }
 
 /// A movie lasts as long as its video edit list shows (#2592): the reader reports the media

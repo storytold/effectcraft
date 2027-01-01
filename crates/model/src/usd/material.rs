@@ -3,13 +3,17 @@
 //! USD reads each channel of a material from its own texture, with a scale and a bias; the model
 //! keeps colour with opacity in one image and roughness with metalness in another. Images that
 //! already hold what the model wants are used as they are; the others are drawn into a new one.
+//!
+//! One departure from the specification: a texture that cannot be read and names no fallback leaves
+//! the surface's own default (grey for the colour), not the black the specification gives it, so
+//! that the shape stays visible. The import names the texture.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::stage::{Input, Prim, Stage};
 use super::{Assets, warn};
-use crate::{AlphaMode, MAX_IMPORT_TEXTURE_PIXELS, Material, Model, TexRef, Texture, Wrap};
+use crate::{AlphaMode, MAX_IMPORT_TEXTURE_PIXELS, MAX_TEXTURE_PIXELS, Material, Model, TexRef, Texture, Wrap};
 
 /// The grey of a surface that names no colour.
 const GREY: f32 = 0.18;
@@ -60,7 +64,10 @@ struct Tex {
     scale: [f32; 4],
     bias: [f32; 4],
     wrap: [Wrap; 2],
-    /// Whether the stored values are sRGB, when the file says.
+    /// Whether the image is to end in black, which the model has no way to say.
+    ends_black: bool,
+    /// Whether the stored values are sRGB; `None` until the image is read where the file leaves it
+    /// to the image.
     srgb: Option<bool>,
     fallback: Option<[f32; 4]>,
 }
@@ -74,7 +81,7 @@ impl Tex {
 
     /// Whether channel `c` of the image is the value itself.
     fn is_plain(&self, c: usize) -> bool {
-        self.scale[c] == 1.0 && self.bias[c] == 0.0 && self.srgb != Some(true)
+        self.scale[c] == 1.0 && self.bias[c] == 0.0 && (c == 3 || self.srgb != Some(true))
     }
 
     /// The single value where the image holds `stored`.
@@ -105,7 +112,7 @@ struct Look {
 
 #[derive(Default)]
 pub(super) struct Materials {
-    /// By the material's path (or the plain colour's bits) and whether both sides show.
+    /// By what the material is made of (or the plain colour's bits) and whether both sides show.
     known: HashMap<(String, bool), Surface>,
     list: Vec<(Material, Option<Look>)>,
 }
@@ -115,13 +122,14 @@ impl Materials {
     /// is none.
     pub(super) fn surface(&mut self, stage: &mut Stage, path: Option<&str>, plain: [f32; 4], double_sided: bool) -> Surface {
         let shader = path.and_then(|path| Some((path, preview_surface(stage, path)?)));
-        let key = shader.as_ref().map_or_else(|| format!("{:?}", plain.map(f32::to_bits)), |(path, _)| path.to_string());
+        let shader = shader.map(|(path, (material, shader))| (path, format!("{:?} {:?}", material.key(), shader.key()), shader));
+        let key = shader.as_ref().map_or_else(|| format!("{:?}", plain.map(f32::to_bits)), |(_, key, _)| key.clone());
         if let Some(known) = self.known.get(&(key.clone(), double_sided)) {
             return known.clone();
         }
         let mut surface = Surface { material: self.list.len(), uv: None, transform: UvTransform::NONE };
         let entry = match shader {
-            Some((path, shader)) => {
+            Some((path, _, shader)) => {
                 let mut reader = Reader { stage, surface: &mut surface, placed: false };
                 let look = reader.look(&shader);
                 let name = path.rsplit('/').next().unwrap_or(path).to_string();
@@ -145,7 +153,15 @@ impl Materials {
     /// Give the model its materials, read their textures, and add the tangents normal maps need.
     pub(super) fn finish(self, model: &mut Model, assets: &mut Assets, warnings: &mut Vec<String>) {
         let mut images = Images { assets, warnings, decoded: HashMap::new(), made: HashMap::new(), textures: vec![], pixels_left: MAX_IMPORT_TEXTURE_PIXELS };
-        model.materials = self.list.into_iter().map(|(m, look)| look.map_or(m.clone(), |look| images.textured(m, look))).collect();
+        // Where coordinates stay inside the image, how it repeats does not show.
+        let mut repeats = vec![false; self.list.len()];
+        for p in model.meshes.iter().flat_map(|m| &m.primitives) {
+            if let Some(repeats) = p.material.and_then(|m| repeats.get_mut(m)).filter(|r| !**r) {
+                *repeats = p.uvs.iter().flatten().any(|v| !(-1e-4..=1.0001).contains(v));
+            }
+        }
+        let list = self.list.into_iter().zip(repeats);
+        model.materials = list.map(|((m, look), repeats)| look.map_or(m.clone(), |look| images.textured(m, look, repeats))).collect();
         model.textures = images.textures;
         for p in model.meshes.iter_mut().flat_map(|m| &mut m.primitives) {
             if p.tangents.is_empty() && p.material.and_then(|m| model.materials.get(m)).is_some_and(|m| m.normal_tex.is_some()) {
@@ -155,8 +171,8 @@ impl Materials {
     }
 }
 
-/// The `UsdPreviewSurface` shader of the material at `path`.
-fn preview_surface(stage: &mut Stage, path: &str) -> Option<Prim> {
+/// The material at `path` and its `UsdPreviewSurface` shader.
+fn preview_surface(stage: &mut Stage, path: &str) -> Option<(Prim, Prim)> {
     let name = path.rsplit('/').next().unwrap_or(path).to_string();
     let Some(material) = stage.prim_at(path) else {
         warn(&mut stage.warnings, format!("material `{name}` is not in the file"));
@@ -165,7 +181,7 @@ fn preview_surface(stage: &mut Stage, path: &str) -> Option<Prim> {
     if let Input::Node(shader, _) = stage.input(&material, "outputs:surface")
         && stage.text(&shader, "info:id") == Some("UsdPreviewSurface")
     {
-        return Some(shader);
+        return Some((material, shader));
     }
     warn(&mut stage.warnings, format!("material `{name}` has no preview surface, the only kind that is read; it shows a plain colour"));
     None
@@ -225,6 +241,7 @@ impl Reader<'_, '_> {
         let file = self.stage.input_text(node, "inputs:file").filter(|f| !f.is_empty())?.to_string();
         self.place(node);
         let four = |v: Option<&[f64]>| v.and_then(<[f64]>::first_chunk::<4>).map(|v| v.map(|x| x as f32)).filter(|v| v.iter().all(|x| x.is_finite()));
+        let modes = ["inputs:wrapS", "inputs:wrapT"].map(|name| self.stage.input_text(node, name));
         let wrap = |mode: Option<&str>| match mode {
             Some("clamp" | "black") => Wrap::Clamp,
             Some("mirror") => Wrap::Mirror,
@@ -240,7 +257,8 @@ impl Reader<'_, '_> {
             channel: ["r", "g", "b", "a"].iter().position(|c| *c == output).unwrap_or(0),
             scale: four(self.stage.input_numbers(node, "inputs:scale")).unwrap_or([1.0; 4]),
             bias: four(self.stage.input_numbers(node, "inputs:bias")).unwrap_or([0.0; 4]),
-            wrap: [wrap(self.stage.input_text(node, "inputs:wrapS")), wrap(self.stage.input_text(node, "inputs:wrapT"))],
+            wrap: modes.map(wrap),
+            ends_black: modes.contains(&Some("black")),
             srgb,
             fallback: four(self.stage.input_numbers(node, "inputs:fallback")),
         })
@@ -297,7 +315,8 @@ impl Look {
 struct Images<'s, 'a> {
     assets: &'s mut Assets<'a>,
     warnings: &'s mut Vec<String>,
-    decoded: HashMap<String, Option<Arc<Texture>>>,
+    /// The images by file, and whether they are read as sRGB when the material does not say.
+    decoded: HashMap<String, Option<(Arc<Texture>, bool)>>,
     /// The model's textures by what they were made from.
     made: HashMap<String, Option<usize>>,
     textures: Vec<Arc<Texture>>,
@@ -305,14 +324,17 @@ struct Images<'s, 'a> {
 }
 
 impl Images<'_, '_> {
-    /// `material` with the textures `look` names.
-    fn textured(&mut self, mut material: Material, mut look: Look) -> Material {
+    /// `material` with the textures `look` names. `repeats`: it is used outside of its images.
+    fn textured(&mut self, mut material: Material, mut look: Look, repeats: bool) -> Material {
         self.readable(&mut look.base);
         self.readable(&mut look.opacity);
         self.readable(&mut look.roughness);
         self.readable(&mut look.metallic);
         self.readable(&mut look.occlusion);
         self.readable(&mut look.emissive);
+        if repeats {
+            self.name_repeats(&look);
+        }
         let normal = look.normal.take().filter(|t| self.image(&t.file).is_some());
         material = Material { name: material.name, double_sided: material.double_sided, ..look.untextured() };
         let (color, factor) = self.color(&look.base, &look.opacity);
@@ -330,14 +352,32 @@ impl Images<'_, '_> {
         material
     }
 
-    /// The image `file` names, decoded once.
+    /// Say where textures do not go on outside of their image as the file wants.
+    fn name_repeats(&mut self, look: &Look) {
+        let (base, opacity, rough, metal) = (&look.base.tex, &look.opacity.tex, &look.roughness.tex, &look.metallic.tex);
+        if [base, opacity, rough, metal, &look.occlusion.tex, &look.emissive.tex, &look.normal].into_iter().flatten().any(|t| t.ends_black) {
+            warn(self.warnings, "textures that end in black outside their image repeat its edge there instead");
+        }
+        let differ = |pair: [&Option<Tex>; 2]| matches!(pair, [Some(a), Some(b)] if a.wrap != b.wrap);
+        if differ([base, opacity]) || differ([rough, metal]) {
+            warn(self.warnings, "textures that are joined into one but repeat differently all repeat as the first one");
+        }
+    }
+
+    /// The image `file` names.
     fn image(&mut self, file: &str) -> Option<Arc<Texture>> {
+        self.read(file).map(|(image, _)| image)
+    }
+
+    /// The image `file` names, decoded once, and whether it is sRGB where nothing says: by the
+    /// specification, when it has three or four channels of 8 bits.
+    fn read(&mut self, file: &str) -> Option<(Arc<Texture>, bool)> {
         if let Some(known) = self.decoded.get(file) {
             return known.clone();
         }
-        let image = match self.assets.read(file).map(|bytes| Texture::decode_within(&bytes, &mut self.pixels_left)) {
-            Some(Ok(image)) => Some(Arc::new(image)),
-            Some(Err(e)) => {
+        let image = match self.assets.read(file).map(|bytes| Ok((Texture::decode_within(&bytes, &mut self.pixels_left)?, is_8_bit_color(&bytes)))) {
+            Some(Ok((image, srgb))) => Some((Arc::new(image), srgb)),
+            Some(Err::<_, crate::ModelError>(e)) => {
                 warn(self.warnings, format!("texture `{file}` was left out: {e}"));
                 None
             }
@@ -350,10 +390,11 @@ impl Images<'_, '_> {
         image
     }
 
-    /// Put a texture's fallback in the place of an image that cannot be read.
+    /// Settle how a texture's image is read, or put its fallback in the place of one that cannot be.
     fn readable<const N: usize>(&mut self, channel: &mut Channel<N>) {
-        let Some(tex) = &channel.tex else { return };
-        if self.image(&tex.file).is_some() {
+        let Some(tex) = &mut channel.tex else { return };
+        if let Some((_, srgb)) = self.read(&tex.file) {
+            tex.srgb.get_or_insert(srgb);
             return;
         }
         if let Some(fallback) = tex.fallback {
@@ -398,12 +439,18 @@ impl Images<'_, '_> {
         }
     }
 
-    /// An image as large as the largest of `from`, each pixel `at` what they hold there.
+    /// An image as large as the largest of `from`, each pixel `at` what they hold there. It repeats
+    /// as the first of them does.
     fn draw<const N: usize>(&mut self, from: [Option<&Tex>; N], at: impl Fn([[f32; 4]; N]) -> [f32; 4]) -> Option<Arc<Texture>> {
         let wrap = from.iter().flatten().next()?.wrap;
         let images = from.map(|t| t.and_then(|t| self.image(&t.file)));
         let width = images.iter().flatten().map(|i| i.width).max()?;
         let height = images.iter().flatten().map(|i| i.height).max()?;
+        // A wide image and a tall one can each be small enough and their join not.
+        if width as u64 * height as u64 > MAX_TEXTURE_PIXELS {
+            warn(self.warnings, format!("textures were left out: joined they would be {width}×{height} (at most {MAX_TEXTURE_PIXELS} pixels)"));
+            return None;
+        }
         self.charge(width, height)?;
         let mut data = Vec::with_capacity(width as usize * height as usize);
         for y in 0..height {
@@ -428,7 +475,7 @@ impl Images<'_, '_> {
         let made = self.once(format!("color {tex:?} {:?}", opacity.tex), |s| {
             let image = s.image(&tex.file)?;
             let alpha_fits = match &opacity.tex {
-                Some(alpha) => alpha.file == tex.file && alpha.channel == 3 && alpha.is_plain(3),
+                Some(alpha) => alpha.file == tex.file && alpha.wrap == tex.wrap && alpha.channel == 3 && alpha.is_plain(3),
                 None => image.data.iter().all(|p| p[3] == 1.0),
             };
             if scaled && stored_srgb && alpha_fits {
@@ -453,7 +500,7 @@ impl Images<'_, '_> {
         // where its number is 0.
         let reads = |t: Option<&Tex>, c: usize, number: f32| t.map_or(number == 0.0, |t| t.channel == c && t.is_plain(c));
         let first = rough.or(metal);
-        let one_file = [rough, metal].into_iter().flatten().all(|t| Some(&t.file) == first.map(|f| &f.file));
+        let one_file = [rough, metal].into_iter().flatten().all(|t| first.is_some_and(|f| f.file == t.file && f.wrap == t.wrap));
         if let Some(tex) = first {
             let as_is = one_file && reads(rough, 1, material.roughness) && reads(metal, 2, material.metallic);
             let key = if as_is { format!("as is {} {:?}", tex.file, tex.wrap) } else { format!("rough {rough:?} metal {metal:?}") };
@@ -473,6 +520,13 @@ impl Images<'_, '_> {
             material.occlusion_tex = self.once(key, |s| match as_is {
                 true => s.image(&tex.file).and_then(|image| s.wrapped(&image, tex.wrap)),
                 false => s.draw([Some(tex)], |[o]| [tex.single(o), 1.0, 1.0, 1.0]),
+            });
+        } else if look.occlusion.value[0] < 1.0 {
+            // The model has no number for it, only a texture.
+            let value = look.occlusion.value[0].max(0.0);
+            material.occlusion_tex = self.once(format!("occlusion {value}"), |s| {
+                s.charge(1, 1)?;
+                Some(Arc::new(Texture::solid([value, 1.0, 1.0, 1.0])))
             });
         }
     }
@@ -498,6 +552,13 @@ fn pixel(image: &Texture, x: u32, y: u32, width: u32, height: u32) -> [f32; 4] {
     let scaled = |at: u32, size: u32, of: u32| (at as u64 * size as u64 / of.max(1) as u64) as usize;
     let at = scaled(y, image.height, height) * image.width as usize + scaled(x, image.width, width);
     image.data.get(at).copied().unwrap_or([1.0; 4])
+}
+
+/// Whether an image file holds three or four channels of 8 bits.
+fn is_8_bit_color(bytes: &[u8]) -> bool {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok();
+    let color = reader.and_then(|r| r.into_decoder().ok()).map(|d| image::ImageDecoder::color_type(&d));
+    matches!(color, Some(image::ColorType::Rgb8 | image::ColorType::Rgba8))
 }
 
 fn to_linear(v: f32) -> f32 {
