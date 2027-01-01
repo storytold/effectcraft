@@ -30,7 +30,9 @@ pub(super) fn nearest_unit(time: Tick, timescale: u32) -> Tick {
 /// rounded to the nearest clock unit (the track is constant rate and a unit is short against a
 /// frame, so a grid point between two units is found).
 ///
-/// The grid starts at the first picture and steps by the nominal frame duration. A track is moved
+/// The grid steps by the nominal frame duration and starts where most stamps agree it lies (the
+/// most common distance, at whole-unit grid points, from the first picture), so a first picture that
+/// is itself a unit off moves with the others' grid, not the other way round. A track is moved
 /// only when every picture is less than a quarter of a frame from its own grid point and no two
 /// land on the same one; else it is variable rate and keeps all its times. One unit late on a fine
 /// clock is moved onto the grid, and so is every late stamp of a track whose stamps are all one
@@ -41,19 +43,39 @@ pub(super) fn nearest_unit(time: Tick, timescale: u32) -> Tick {
 pub(super) fn snap_to_frame_grid(track: &mut isobmff::Track) -> bool {
     let Some(first) = track.samples.iter().map(|s| s.pts).min() else { return false };
     let Some((step_num, step_den)) = frame_step(track.timescale, &track.samples) else { return false };
-    // a sample's grid index, its grid point, whether that point falls between two units, and how
-    // far the stamp is from the exact grid (in `step_den`ths of a unit)
-    let place = |pts: i64| -> Option<(i128, i128, bool, i128)> {
-        let off = i128::from(pts) - i128::from(first);
-        // the nearest grid index, then its grid point (both rounded half up)
-        let n = (2 * off * step_den + step_num).div_euclid(2 * step_num);
-        let at = i128::from(first) + (2 * n * step_num + step_den).div_euclid(2 * step_den);
-        if (i128::from(pts) - at).abs() * 4 * step_den >= step_num {
-            return None;
-        }
-        Some((n, at, (n * step_num).rem_euclid(step_den) != 0, off * step_den - n * step_num))
+    // every sample's grid index, its grid point, whether that point falls between two units, and
+    // how far the stamp is from the exact grid (in `step_den`ths of a unit), for a grid that
+    // starts at `anchor`
+    let place_all = |anchor: i64| -> Option<Vec<(i128, i128, bool, i128)>> {
+        track
+            .samples
+            .iter()
+            .map(|s| {
+                let off = i128::from(s.pts) - i128::from(anchor);
+                // the nearest grid index, then its grid point (both rounded half up)
+                let n = (2 * off * step_den + step_num).div_euclid(2 * step_num);
+                let at = i128::from(anchor) + (2 * n * step_num + step_den).div_euclid(2 * step_den);
+                if (i128::from(s.pts) - at).abs() * 4 * step_den >= step_num {
+                    return None;
+                }
+                Some((n, at, (n * step_num).rem_euclid(step_den) != 0, off * step_den - n * step_num))
+            })
+            .collect()
     };
-    let Some(placed) = track.samples.iter().map(|s| place(s.pts)).collect::<Option<Vec<_>>>() else { return false };
+    let Some(from_first) = place_all(first) else { return false };
+    // The first picture may itself be the one off, which would shift every other one. Where the
+    // stamps agree the grid lies is the most common distance, at whole-unit grid points, from a
+    // grid that starts at the first picture; a tie keeps the grid where it is, or else moves it
+    // the least.
+    let mut distances: Vec<i128> = track.samples.iter().zip(&from_first).filter(|(_, p)| !p.2).map(|(s, p)| i128::from(s.pts) - p.1).collect();
+    distances.sort_unstable();
+    let correction = distances
+        .chunk_by(|a, b| a == b)
+        .max_by_key(|c| (c.len(), c.first() == Some(&0), -c.first().map_or(0, |d| d.abs())))
+        .and_then(|c| c.first().copied())
+        .unwrap_or(0);
+    let anchor = i64::try_from(i128::from(first) + correction).unwrap_or(first);
+    let Some(placed) = place_all(anchor).or(Some(from_first)) else { return false };
     // the offsets at whole-unit grid points, in grid order, each with how many points in a row hold it
     let mut whole: Vec<(i128, i128)> = track.samples.iter().zip(&placed).filter(|(_, p)| !p.2).map(|(s, &(n, at, ..))| (n, i128::from(s.pts) - at)).collect();
     whole.sort_unstable();
@@ -62,8 +84,9 @@ pub(super) fn snap_to_frame_grid(track: &mut isobmff::Track) -> bool {
     let runs: Vec<(i128, usize)> = whole.chunk_by(|a, b| a.1 == b.1 && b.0 - a.0 == period).flat_map(|c| c.iter().map(move |w| (w.0, c.len()))).collect();
     let held = |n: i128| runs.binary_search_by_key(&n, |r| r.0).ok().and_then(|i| runs.get(i)).is_some_and(|r| r.1 >= MIN_SLIP_RUN);
     // One stamp a unit late may be meant. All stamps less than a unit apart in their distance from
-    // the exact grid are one rounding of it: how the file was written. (The first is at 0.)
-    let (low, high) = placed.iter().fold((0, 0), |(low, high), p| (p.3.min(low), p.3.max(high)));
+    // the exact grid are one rounding of it: how the file was written.
+    let low = placed.iter().map(|p| p.3).min().unwrap_or(0);
+    let high = placed.iter().map(|p| p.3).max().unwrap_or(0);
     let one_rounding = high - low < step_den;
     let fine = step_num >= FINE_CLOCK.saturating_mul(step_den);
     let snapped: Option<Vec<(i128, i64)>> = track

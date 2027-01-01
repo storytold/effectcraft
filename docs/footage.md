@@ -50,7 +50,8 @@ exact frame times rounded one way (down, up or to the nearest unit), also when i
 into that pattern, as a trimmed copy can. Otherwise one unit off on a coarse clock is moved only
 where the grid falls on a whole unit, and only when held over ten such places in a row (at 29.97 fps
 on a 600 Hz clock they are 50 frames apart). A variable-rate track keeps its times. The file itself
-is not changed.
+is not changed. The grid is lined up with where most of the stamps agree it lies, not with the
+first picture, so a first picture that is itself a unit off does not move the others.
 
 ## Image sequences
 

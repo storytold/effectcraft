@@ -14,13 +14,18 @@ use super::open_isobmff;
 /// A ProRes movie on `clock` units a second with these sample durations. Every sample is the same
 /// picture: which one was looked up shows in the time the returned frame carries.
 fn movie(clock: u32, durations: &[u32]) -> Arc<dyn MediaSource> {
+    movie_offset_by(clock, durations, |_| 0)
+}
+
+/// The same, each sample's picture stamped `offset(index)` units after the time it is decoded.
+fn movie_offset_by(clock: u32, durations: &[u32], offset: impl Fn(usize) -> i32) -> Arc<dyn MediaSource> {
     let mut encoder = prores::Encoder::new(prores::Profile::Proxy, 64, 48);
     let picture = prores::Frame::new(64, 48, prores::ChromaFormat::Yuv422, 10, false).expect("frame");
     let packet = encoder.encode(&picture).expect("ProRes packet");
     let mut writer = Mp4Writer::new(Cursor::new(Vec::new()), WriterOptions::new(Brand::Mov)).expect("MOV writer");
     let track = writer.add_track(TrackConfig::new(SampleEntry::prores(isobmff::FourCc(*b"apco"), 64, 48), clock)).expect("track");
-    for &duration in durations {
-        writer.write_sample(track, WriteSample { data: &packet, duration, composition_offset: 0, is_sync: true }).expect("sample");
+    for (i, &duration) in durations.iter().enumerate() {
+        writer.write_sample(track, WriteSample { data: &packet, duration, composition_offset: offset(i), is_sync: true }).expect("sample");
     }
     let bytes: Arc<[u8]> = writer.finish().expect("MOV finish").into_inner().into();
     open_isobmff("grid.mov", Arc::new(bytes)).expect("the shared reader takes ProRes").expect("open")
@@ -49,6 +54,24 @@ fn played(source: &Arc<dyn MediaSource>, frames: i64, num: i64, den: i64) -> usi
 fn every_fifth_frame_one_unit_late_shows_every_frame_once() {
     let late: Vec<i64> = (0..50).map(|k| k * 1000 + i64::from(k % 5 == 4)).collect();
     assert_eq!(played(&movie(25_000, &durations(&late, 1000)), 50, 25, 1), 50);
+}
+
+/// The same pattern with the late frames at the first picture: it is the odd one, not the rest.
+#[test]
+fn every_fifth_frame_late_from_the_first_picture_shows_every_frame_once() {
+    let source = movie_offset_by(25_000, &[1000; 50], |k| i32::from(k % 5 == 0));
+    assert_eq!(played(&source, 50, 25, 1), 50);
+}
+
+/// Only the first picture is a unit late: every other frame is still shown at its own time.
+#[test]
+fn a_first_picture_alone_a_unit_late_shifts_no_frame() {
+    for late_every in [60, 12] {
+        let source = movie_offset_by(25_000, &[1000; 60], |k| i32::from(k % late_every == 0));
+        for k in 0..60 {
+            assert_eq!(shown_at(&source, Tick::from_units(k, 25)), Tick::from_units(k * 1000, 25_000), "frame {k}, a slip every {late_every}");
+        }
+    }
 }
 
 /// Times rounded twice: in every five frames one starts a unit late and one a unit early.
