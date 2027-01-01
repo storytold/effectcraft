@@ -1246,12 +1246,38 @@ fn phase_hover(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
         vertex_hits.iter().rev().filter(|h| h.tangent.is_some() == tangents).find(|h| h.pos.distance(pos) < reach).copied()
     };
     let gid = egui::Id::unique("viewer-gesture");
+    // A previous pan may have ended over another panel. A press with no drag running cannot belong
+    // to it, whatever the tool or button.
+    let mut stored = ui.data(|d| d.get_temp::<Gesture>(gid));
+    if matches!(stored, Some(Gesture::Pan { .. })) && !resp.dragged() && ui.input(|i| i.pointer.any_pressed()) {
+        ui.data_mut(|d| d.remove::<Gesture>(gid));
+        stored = None;
+    }
+    // The gesture a drag is running; a Space-pan, say, stays one after Space goes up. None on the
+    // frame the drag starts (`phase_dragstart` has not stored its gesture yet), nor when the middle
+    // button takes the drag over (`middle_pan`, later in this pass).
+    let (middle, primary) = ui.input(|i| (i.pointer.middle_down(), i.pointer.primary_down() || i.pointer.primary_released()));
+    let running = stored.filter(|_| resp.dragged() && !resp.drag_started() && (primary || !middle));
+    // Whether Rotate's arrow is the pointer: during a turn, or idle with the Rotation tool.
+    let turning = match &running {
+        Some(g) => matches!(g, Gesture::Rotate { .. }),
+        None => app.ui.tool == Tool::Rotate && !app.ui.viewer.roi_draw && (resp.hovered() || resp.dragged()) && !super::space_hand(&ctx) && !middle,
+    };
+    // An armed pick keeps its crosshair uncovered.
+    let picking = app.ui.fx_pick.is_some() || app.ui.text_color_pick.is_some() || crate::color_picker::eyedropper_armed(&ctx);
     if let Some(hp) = hover_pos {
         app.pointer_comp = Some({
             let c = map.to_comp(hp);
             [c[0] as f32, c[1] as f32]
         });
         let cursor = match app.ui.tool {
+            Tool::Rotate if matches!(running, Some(Gesture::Pan { .. })) => egui::CursorIcon::Grabbing,
+            // Painted only inside the window: a drag can leave it, or wrap at a monitor edge, and
+            // the system pointer then has to stay visible.
+            _ if turning && !picking && ctx.content_rect().contains(hp) => {
+                tools::paint_cursor(&ctx, hp, Tool::Rotate.icon(), vec2(8.0, 8.0));
+                egui::CursorIcon::None
+            }
             Tool::Hand => egui::CursorIcon::Grab,
             Tool::Zoom => egui::CursorIcon::ZoomIn,
             Tool::Type | Tool::TypeVertical => super::viewer_text::type_tool_cursor(app, ectx, &map, &ctx, hp),

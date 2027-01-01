@@ -2111,6 +2111,211 @@ fn cursor_at(h: &mut Harness<'_, EffectcraftApp>, p: Pos2, modifiers: egui::Modi
     h.output().platform_output.cursor_icon
 }
 
+// The Rotate glyph has an open arc around the pointer and an arrowhead above it.
+pub(super) fn has_rotation_arc(h: &Harness<'_, EffectcraftApp>, p: Pos2) -> bool {
+    h.output().shapes.iter().any(|s| {
+        let egui::Shape::Path(path) = &s.shape else { return false };
+        !path.closed && Rect::from_points(&path.points).contains(p) && path.points.iter().all(|q| q.distance(p) < 8.0)
+    })
+}
+
+#[test]
+fn w_shows_the_rotation_cursor_except_while_panning() {
+    let mut h = selection_harness();
+    let id = layer_named(&h, "Front");
+    h.state_mut().session.execute("layer.select", json!({"layers": [id.0]})).unwrap();
+    h.key_press(egui::Key::W);
+    h.run_steps(2);
+    let p = screen(&h, [340.0, 180.0]);
+    let cursor = cursor_at(&mut h, p, egui::Modifiers::NONE);
+    assert_eq!(h.state().ui.tool, Tool::Rotate);
+    assert_eq!(cursor, egui::CursorIcon::None);
+
+    assert!(has_rotation_arc(&h, p));
+    assert!(h.output().shapes.iter().any(|s| {
+        let egui::Shape::Path(path) = &s.shape else { return false };
+        path.fill == egui::Color32::WHITE && path.points.len() == 3 && path.points.iter().all(|q| q.x > p.x && q.y < p.y && q.distance(p) < 8.0)
+    }));
+
+    h.input_mut().events.push(Event::PointerButton { pos: p, button: egui::PointerButton::Middle, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Grabbing);
+    assert!(!has_rotation_arc(&h, p));
+    h.input_mut().events.push(Event::PointerButton { pos: p, button: egui::PointerButton::Middle, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(2);
+
+    space(&mut h, true, false);
+    h.input_mut().events.push(Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    h.event(Event::PointerMoved(p + vec2(24.0, 0.0)));
+    h.step();
+    space(&mut h, false, false);
+    let before = h.state().ui.viewer.pan;
+    let next = p + vec2(48.0, 0.0);
+    assert_eq!(cursor_at(&mut h, next, egui::Modifiers::NONE), egui::CursorIcon::Grabbing);
+    assert!(!has_rotation_arc(&h, next));
+    assert!(h.state().ui.viewer.pan[0] > before[0]);
+
+    // Switch panels for the release. The stored gesture alone must not hide Rotate.
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "layer.openLayer", json!({"layer": id.0})).unwrap();
+    h.step();
+    h.input_mut().events.push(Event::PointerButton { pos: next, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(2);
+    h.state_mut().show_panel(effectcraft_ui_egui::dock::PanelKind::Composition);
+    h.run_steps(3);
+    assert!(has_rotation_arc(&h, next));
+
+    // Both layers are 80 × 80 at the center. No hit here can replace a stale Pan with Rotate.
+    let empty = screen(&h, [80.0, 80.0]);
+    assert!(rect(&h, "viewer.area").contains(empty));
+    let before = h.state().ui.viewer.pan;
+    h.input_mut().events.push(Event::PointerMoved(empty));
+    h.input_mut().events.push(Event::PointerButton { pos: empty, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.step();
+    let end = empty + vec2(20.0, 0.0);
+    assert_eq!(cursor_at(&mut h, end, egui::Modifiers::NONE), egui::CursorIcon::None);
+    assert!(has_rotation_arc(&h, end));
+    assert_eq!(h.state().ui.viewer.pan, before, "a new Rotate drag must not continue the previous pan");
+}
+
+fn button_at(h: &mut Harness<'_, EffectcraftApp>, pos: Pos2, button: egui::PointerButton, pressed: bool) {
+    h.input_mut().events.push(Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE });
+    h.step();
+}
+
+#[test]
+fn rotation_cursor_yields_to_armed_picks() {
+    let mut h = selection_harness();
+    let id = layer_named(&h, "Front");
+    let s = &mut h.state_mut().session;
+    s.execute("layer.select", json!({"layers": [id.0]})).unwrap();
+    s.execute("effect.apply", json!({"layers": [id.0], "effect": "Color Control"})).unwrap();
+    let color = s.active_comp().unwrap().layer(id).unwrap().effects().unwrap().groups().next().unwrap().get("color").unwrap().uid;
+    h.state_mut().show_panel(effectcraft_ui_egui::dock::PanelKind::EffectControls);
+    h.key_press(egui::Key::W);
+    h.run_steps(3);
+    let p = screen(&h, [340.0, 180.0]);
+    let check = |h: &mut Harness<'_, EffectcraftApp>, what: &str| {
+        assert_eq!(h.state().ui.tool, Tool::Rotate);
+        assert_eq!(cursor_at(h, p, egui::Modifiers::NONE), egui::CursorIcon::Crosshair, "{what}");
+        assert!(!has_rotation_arc(h, p), "{what}");
+    };
+
+    for kind in ["point", "color"] {
+        h.state_mut().ui.fx_pick = Some(effectcraft_ui_egui::state::FxPick { kind: kind.into(), layer: id.0, prop: color, name: "Color".into() });
+        h.run_steps(2);
+        check(&mut h, kind);
+        h.state_mut().ui.fx_pick = None;
+    }
+
+    let text = effectcraft_ui_egui::state::TextColorPick { layer: id.0, field: "fillColor".into(), range: None, layers: vec![] };
+    h.state_mut().ui.text_color_pick = Some(text);
+    h.run_steps(2);
+    check(&mut h, "text colour");
+    h.state_mut().ui.text_color_pick = None;
+
+    for target in [format!("effectControls.prop.{color}.value"), "colorPicker.eyedropper".to_string()] {
+        h.run_steps(2);
+        let at = rect(&h, &target).center();
+        click(&mut h, at);
+    }
+    check(&mut h, "colour picker eyedropper");
+}
+
+#[test]
+fn rotation_cursor_follows_the_running_drag() {
+    let mut h = selection_harness();
+    let id = layer_named(&h, "Front");
+    h.key_press(egui::Key::W);
+    h.run_steps(2);
+    let p = screen(&h, [340.0, 180.0]);
+    let rotation =
+        |h: &Harness<'_, EffectcraftApp>| h.state().session.active_comp().unwrap().layer(id).unwrap().props.prop("transform/rotation").unwrap().value.as_f64();
+    let turns = |h: &mut Harness<'_, EffectcraftApp>, to: Pos2, what: &str| {
+        let before = rotation(h);
+        assert_eq!(cursor_at(h, to, egui::Modifiers::NONE), egui::CursorIcon::None, "{what}");
+        assert!(has_rotation_arc(h, to), "{what}");
+        assert_ne!(rotation(h), before, "{what}: the layer still turns");
+    };
+    h.input_mut().events.push(Event::PointerMoved(p));
+    button_at(&mut h, p, egui::PointerButton::Primary, true);
+    turns(&mut h, p + vec2(0.0, 30.0), "plain drag");
+
+    // Past the window's edge (or wrapped there) a painted arrow would leave no pointer at all.
+    let outside = pos2(1700.0, p.y + 60.0);
+    assert_ne!(cursor_at(&mut h, outside, egui::Modifiers::NONE), egui::CursorIcon::None);
+    turns(&mut h, p + vec2(0.0, 45.0), "back inside");
+
+    space(&mut h, true, false);
+    turns(&mut h, p + vec2(-10.0, 40.0), "Space during the drag");
+    space(&mut h, false, false);
+    h.key_press(egui::Key::V);
+    h.run_steps(2);
+    assert_eq!(h.state().ui.tool, Tool::Selection);
+    turns(&mut h, p + vec2(-25.0, 35.0), "another tool picked during the drag");
+    h.key_press(egui::Key::W);
+    button_at(&mut h, p + vec2(-25.0, 35.0), egui::PointerButton::Middle, true);
+    turns(&mut h, p + vec2(-40.0, 20.0), "middle button during the drag");
+}
+
+#[test]
+fn a_right_button_space_pan_keeps_the_grabbing_cursor() {
+    let mut h = selection_harness();
+    h.key_press(egui::Key::W);
+    h.run_steps(2);
+    let p = screen(&h, [340.0, 180.0]);
+    space(&mut h, true, false);
+    h.input_mut().events.push(Event::PointerMoved(p));
+    button_at(&mut h, p, egui::PointerButton::Secondary, true);
+    h.event(Event::PointerMoved(p + vec2(24.0, 0.0)));
+    h.step();
+    space(&mut h, false, false);
+    let next = p + vec2(48.0, 0.0);
+    let pans = |h: &mut Harness<'_, EffectcraftApp>, to: Pos2| {
+        let before = h.state().ui.viewer.pan;
+        assert_eq!(cursor_at(h, to, egui::Modifiers::NONE), egui::CursorIcon::Grabbing);
+        assert!(!has_rotation_arc(h, to));
+        assert!(h.state().ui.viewer.pan[0] > before[0]);
+    };
+    pans(&mut h, next);
+    // A left press does not make the running pan a stale one.
+    button_at(&mut h, next, egui::PointerButton::Primary, true);
+    pans(&mut h, next + vec2(24.0, 0.0));
+}
+
+#[test]
+fn a_pan_released_elsewhere_does_not_move_a_later_drag() {
+    for button in [egui::PointerButton::Primary, egui::PointerButton::Secondary] {
+        let mut h = selection_harness();
+        let id = layer_named(&h, "Front");
+        let p = screen(&h, [340.0, 180.0]);
+        space(&mut h, true, false);
+        h.input_mut().events.push(Event::PointerMoved(p));
+        button_at(&mut h, p, egui::PointerButton::Primary, true);
+        let next = p + vec2(48.0, 0.0);
+        cursor_at(&mut h, next, egui::Modifiers::NONE);
+        space(&mut h, false, false);
+        let ctx = h.ctx.clone();
+        effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "layer.openLayer", json!({"layer": id.0})).unwrap();
+        h.step();
+        button_at(&mut h, next, egui::PointerButton::Primary, false);
+        h.state_mut().show_panel(effectcraft_ui_egui::dock::PanelKind::Composition);
+        h.run_steps(3);
+
+        h.key_press(egui::Key::Z);
+        h.run_steps(2);
+        assert_eq!(h.state().ui.tool, Tool::Zoom);
+        let before = h.state().ui.viewer.pan;
+        assert_ne!(before, [0.0; 2], "the first drag panned");
+        let empty = screen(&h, [80.0, 80.0]);
+        h.input_mut().events.push(Event::PointerMoved(empty));
+        button_at(&mut h, empty, button, true);
+        cursor_at(&mut h, empty + vec2(20.0, 0.0), egui::Modifiers::NONE);
+        assert_eq!(h.state().ui.viewer.pan, before, "{button:?}");
+    }
+}
+
 #[test]
 fn pen_drags_an_existing_point_instead_of_adding_one() {
     for side in [400.0, 30.0] {
