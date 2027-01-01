@@ -692,7 +692,7 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
             log::info!("app created; the window shows after its first frame");
             Ok(Box::new(Desktop {
                 #[cfg(target_os = "macos")]
-                menu: native_menu::NativeBar::new(&cc.egui_ctx),
+                menu: effectcraft_ui_egui::native_menu::SharedMenu::new(&mut app, &cc.egui_ctx),
                 #[cfg(target_os = "macos")]
                 menu_sync: Default::default(),
                 #[cfg(target_os = "macos")]
@@ -794,7 +794,7 @@ struct Desktop {
     /// Why a blocking picker couldn't open (#3084), for the status line.
     dialog_errors: std::sync::mpsc::Receiver<String>,
     #[cfg(target_os = "macos")]
-    menu: native_menu::NativeBar,
+    menu: effectcraft_ui_egui::native_menu::SharedMenu,
     #[cfg(target_os = "macos")]
     menu_sync: effectcraft_ui_egui::native_menu::MenuSync,
     /// Documents opened from Finder, the Dock or `open` (macOS).
@@ -841,6 +841,8 @@ impl eframe::App for Desktop {
         // A file dialog this frame's commands opened (or one that closed) syncs the menu again.
         #[cfg(target_os = "macos")]
         self.menu_sync.after(&mut self.app, |app| self.menu.update(app, ui.ctx()));
+        #[cfg(target_os = "macos")]
+        self.menu.after_ui(&mut self.app, ui.ctx());
         if let Some(asked) = &self.file_dialogs {
             file_dialogs::show_asked(asked, frame, ui.ctx());
         }
@@ -883,6 +885,8 @@ impl eframe::App for Desktop {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         #[cfg(target_os = "macos")]
         self.apple_events.feed(self.app.is_ready(), ctx, raw_input);
+        #[cfg(target_os = "macos")]
+        self.menu.poll(ctx);
         self.app.raw_input_hook(ctx, raw_input);
     }
 }

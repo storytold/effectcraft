@@ -1900,6 +1900,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-menu"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=cdc0c31a0585ae0f2d9fe5b9409499134720c44f#cdc0c31a0585ae0f2d9fe5b9409499134720c44f"
+dependencies = [
+ "craft-behavior",
+ "craft-host",
+ "craft-i18n",
+ "craft-keymap",
+ "craft-quit",
+ "craft-theme",
+ "craft-theme-store",
+ "craft-ui",
+ "craft-window",
+ "egui",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "craft-mesh"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=cdc0c31a0585ae0f2d9fe5b9409499134720c44f#cdc0c31a0585ae0f2d9fe5b9409499134720c44f"
@@ -2101,6 +2120,7 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=cdc0c31a0585ae0f2d9fe5b9409499134720c44f#cdc0c31a0585ae0f2d9fe5b9409499134720c44f"
 dependencies = [
  "dispatch2",
+ "egui",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "wasm-bindgen",
@@ -3038,7 +3058,6 @@ dependencies = [
  "egui",
  "fmv-macos-events",
  "log",
- "muda",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
@@ -3615,6 +3634,7 @@ dependencies = [
  "craft-control",
  "craft-host",
  "craft-keymap",
+ "craft-menu",
  "craft-mime",
  "craft-preview-policy",
  "craft-theme",
