@@ -12274,7 +12274,7 @@ const BOSNIAN_PANELS: &[(&str, &str)] = &[
     (
         "Hands-on tutorials that run inside EffectCraft. Do each step yourself, or press Show me.",
         "Praktični vodiči koji se pokreću unutar programa EffectCraft. Svaki korak uradi sam ili pritisni Pokaži mi."),
-    ("Remove this object's strokes", "Ukloni konture ovog objekta"),
+    ("Remove this object's strokes", "Ukloni četkice ovog objekta"),
     ("Object {}", "Objekat {}"),
     ("Object {} ({})", "Objekat {} ({})"),
     ("Output file name template", "Šablon naziva izlazne datoteke"),
