@@ -11007,6 +11007,7 @@ const BOSNIAN_PANELS: &[(&str, &str)] = &[
     ("Appearance Settings…", "Postavke izgleda…"),
     ("Add to favorites", "Dodaj u favorite"),
     ("Remove from favorites", "Ukloni iz favorita"),
+    ("Remove this object's strokes", "Ukloni poteze četkice ovog objekta"),
     ("   OK   ", "   OK   "),
     ("  Delete  ", "  Obriši  "),
     (" Open Auto-Save ", " Otvori automatsko čuvanje "),
