@@ -33,15 +33,17 @@ pub(super) fn nearest_unit(time: Tick, timescale: u32) -> Tick {
 /// The grid starts at the first picture and steps by the nominal frame duration. A track is moved
 /// only when every picture is less than a quarter of a frame from its own grid point and no two
 /// land on the same one; else it is variable rate and keeps all its times. One unit late on a fine
-/// clock is moved onto the grid, and so is every late stamp of a track whose stamps are all the
-/// grid rounded up. Any other single unit is left where the grid falls between two
-/// units, and on a whole-unit grid point is moved only when the offset is held over
-/// [`MIN_SLIP_RUN`] such points in a row. Presentation order is kept.
+/// clock is moved onto the grid, and so is every late stamp of a track whose stamps are all one
+/// rounding of the exact grid (down, up or nearest, from wherever in a unit the first frame fell).
+/// Any other single unit is left where the grid falls between two units, and on a whole-unit grid
+/// point is moved only when the offset is held over [`MIN_SLIP_RUN`] such points in a row.
+/// Presentation order is kept.
 pub(super) fn snap_to_frame_grid(track: &mut isobmff::Track) -> bool {
     let Some(first) = track.samples.iter().map(|s| s.pts).min() else { return false };
     let Some((step_num, step_den)) = frame_step(track.timescale, &track.samples) else { return false };
-    // a sample's grid index, its grid point, and whether that point falls between two units
-    let place = |pts: i64| -> Option<(i128, i128, bool, bool)> {
+    // a sample's grid index, its grid point, whether that point falls between two units, and how
+    // far the stamp is from the exact grid (in `step_den`ths of a unit)
+    let place = |pts: i64| -> Option<(i128, i128, bool, i128)> {
         let off = i128::from(pts) - i128::from(first);
         // the nearest grid index, then its grid point (both rounded half up)
         let n = (2 * off * step_den + step_num).div_euclid(2 * step_num);
@@ -49,8 +51,7 @@ pub(super) fn snap_to_frame_grid(track: &mut isobmff::Track) -> bool {
         if (i128::from(pts) - at).abs() * 4 * step_den >= step_num {
             return None;
         }
-        let up = i128::from(first) + (n * step_num + step_den - 1).div_euclid(step_den);
-        Some((n, at, (n * step_num).rem_euclid(step_den) != 0, i128::from(pts) == up))
+        Some((n, at, (n * step_num).rem_euclid(step_den) != 0, off * step_den - n * step_num))
     };
     let Some(placed) = track.samples.iter().map(|s| place(s.pts)).collect::<Option<Vec<_>>>() else { return false };
     // the offsets at whole-unit grid points, in grid order, each with how many points in a row hold it
@@ -60,8 +61,10 @@ pub(super) fn snap_to_frame_grid(track: &mut isobmff::Track) -> bool {
     let period = step_den / gcd(step_num, step_den);
     let runs: Vec<(i128, usize)> = whole.chunk_by(|a, b| a.1 == b.1 && b.0 - a.0 == period).flat_map(|c| c.iter().map(move |w| (w.0, c.len()))).collect();
     let held = |n: i128| runs.binary_search_by_key(&n, |r| r.0).ok().and_then(|i| runs.get(i)).is_some_and(|r| r.1 >= MIN_SLIP_RUN);
-    // one stamp a unit late may be meant; all of them on the unit after the grid is how the file was written
-    let rounded_up = placed.iter().all(|p| p.3);
+    // One stamp a unit late may be meant. All stamps less than a unit apart in their distance from
+    // the exact grid are one rounding of it: how the file was written. (The first is at 0.)
+    let (low, high) = placed.iter().fold((0, 0), |(low, high), p| (p.3.min(low), p.3.max(high)));
+    let one_rounding = high - low < step_den;
     let fine = step_num >= FINE_CLOCK.saturating_mul(step_den);
     let snapped: Option<Vec<(i128, i64)>> = track
         .samples
@@ -69,7 +72,7 @@ pub(super) fn snap_to_frame_grid(track: &mut isobmff::Track) -> bool {
         .zip(&placed)
         .map(|(s, &(n, at, rounded, _))| {
             let late = i128::from(s.pts) - at;
-            let keep = late == 0 || (late.abs() == 1 && !(late > 0 && (fine || rounded_up)) && (rounded || !held(n)));
+            let keep = late == 0 || (late.abs() == 1 && !(late > 0 && (fine || one_rounding)) && (rounded || !held(n)));
             Some((n, if keep { s.pts } else { i64::try_from(at).ok()? }))
         })
         .collect();

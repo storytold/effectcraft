@@ -110,3 +110,28 @@ fn frame_times_all_rounded_up_on_a_coarse_clock_show_every_frame_once() {
     let up: Vec<i64> = (0..300u64).map(|k| (k * 600 * 1001).div_ceil(30_000) as i64).collect();
     assert_eq!(played(&movie(600, &durations(&up, 20)), 300, 30_000, 1001), 300);
 }
+
+/// The same for a movie whose first frame is partway into the rounding pattern, as a trimmed copy
+/// is: every stamp rounded down, up or to the nearest unit, then counted from the first.
+#[test]
+fn rounded_frame_times_starting_partway_show_every_frame_once() {
+    const UNITS: u64 = 600 * 1001;
+    let down: fn(u64) -> u64 = |t| t / 30_000;
+    let up: fn(u64) -> u64 = |t| t.div_ceil(30_000);
+    let nearest: fn(u64) -> u64 = |t| (t + 15_000) / 30_000;
+    for (name, round, first) in [("down", down, 40), ("up", up, 40), ("nearest", nearest, 10)] {
+        let stamps: Vec<i64> = (first..first + 300).map(|k| (round(k * UNITS) - round(first * UNITS)) as i64).collect();
+        assert_eq!(played(&movie(600, &durations(&stamps, 20)), 300, 30_000, 1001), 300, "rounded {name}");
+    }
+}
+
+/// One stamp a unit late among nearest-rounded ones is no rounding of the grid: it keeps its time.
+#[test]
+fn one_late_stamp_between_units_on_a_coarse_clock_keeps_its_time() {
+    let mut stamps: Vec<i64> = (0..300u64).map(|k| ((k * 600 * 1001 + 15_000) / 30_000) as i64).collect();
+    // frame 5's grid point is 100.1 units
+    stamps[5] += 1;
+    let source = movie(600, &durations(&stamps, 20));
+    assert_eq!(shown_at(&source, Tick::from_units(5 * 1001, 30_000)), Tick::from_units(stamps[4], 600));
+    assert_eq!(shown_at(&source, Tick::from_units(stamps[5], 600)), Tick::from_units(stamps[5], 600));
+}
