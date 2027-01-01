@@ -32,6 +32,30 @@ pub(crate) fn active(r: &Renderer, ctx: &EvalCtx) -> bool {
     r.collapse3d.map_or(ctx.comp, |c| c.parent.comp).renderer == effectcraft_project::Renderer::Advanced3D
 }
 
+/// Working memory (bytes) of one frame of `comp` at `scale` in the software renderer's Advanced
+/// 3D passes, nested comps included: the supersampled colour, depth and visibility, the resolved
+/// frame and its motion-blur sum, and the shadow maps. 0 without 3D layers.
+/// Textures are not counted.
+pub fn frame_bytes(project: &effectcraft_project::Project, comp: effectcraft_project::ItemId, scale: f64) -> u64 {
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![comp];
+    let mut most = 0;
+    while let Some(id) = stack.pop() {
+        let Some(c) = project.comp(id).filter(|_| seen.insert(id)) else { continue };
+        stack.extend(c.layers.iter().filter_map(|l| l.source.item()));
+        if c.renderer != effectcraft_project::Renderer::Advanced3D || !c.layers.iter().any(|l| l.switches.three_d) {
+            continue;
+        }
+        let side = |n: u32| (f64::from(n) * scale).ceil().max(1.0) as u64;
+        let px = side(c.width).saturating_mul(side(c.height));
+        // 2 × 2 samples of colour, depth and visibility; two colours and two depths per pixel.
+        let raster = px.saturating_mul(4 * (16 + 4 + 20) + 2 * (16 + 4));
+        let shadows = if c.layers.iter().any(Layer::is_light) { raster::MAX_SHADOW_TEXELS * 4 } else { 0 };
+        most = most.max(raster.saturating_add(shadows));
+    }
+    most
+}
+
 /// Box-filter a supersampled target down by `k`: (premultiplied colour, mean depth of the
 /// covered subsamples, ∞ where none).
 pub fn resolve(t: &Target, k: u32) -> (Image, Vec<f32>) {
