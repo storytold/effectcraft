@@ -489,9 +489,12 @@ impl Session {
     pub fn poll_camera(&mut self, auto: bool) -> bool {
         let changed = self.poll_camera_job();
         if auto && self.camera_job.is_none() && self.offloaded(JobKind::Camera).is_none() {
-            while let Some((c, l, e)) = self.camera_pending.first().copied() {
-                self.camera_pending.remove(0);
-                if super::needs_analysis(self, |p| is_solved(p, (c, l, e))) && self.start_camera(c, l, e, false).is_ok() {
+            loop {
+                let (mut pending, mut held) = (std::mem::take(&mut self.camera_pending), std::mem::take(&mut self.camera_held));
+                let next = super::next_to_analyse(self, &mut pending, &mut held, is_solved);
+                (self.camera_pending, self.camera_held) = (pending, held);
+                let Some((c, l, e)) = next else { break };
+                if self.start_camera(c, l, e, false).is_ok() {
                     return true;
                 }
             }

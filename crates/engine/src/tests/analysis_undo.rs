@@ -231,3 +231,36 @@ fn a_workers_solve_is_dropped_when_its_tracks_are_gone() {
         }
     }
 }
+
+/// What Undo skipped because it brought a result back is looked at again once Redo takes the
+/// result away: the edited layer gets its analysis, whether or not it is edited again.
+#[test]
+fn an_analysis_skipped_for_undo_is_made_after_redo() {
+    for case in cases() {
+        for edited_again in [false, true] {
+            let (mut s, clip) = analysed(&case);
+            edit(&mut s, clip, &case);
+            poll(&mut s);
+            assert!(s.undo());
+            finish(&mut s);
+            assert!(!running(&s), "{}: {}", case.effect, case.edit.0);
+            assert!(s.redo());
+            if edited_again {
+                s.execute_checked("layer.rename", json!({"layer": clip.0, "name": "again"})).unwrap();
+            }
+            poll(&mut s);
+            assert!(running(&s), "{}: {} edited_again={edited_again}", case.effect, case.edit.0);
+            finish(&mut s);
+            assert!(!running(&s));
+
+            let comp = s.active_comp_id().unwrap();
+            let layer = s.project.comp(comp).unwrap().layer(clip).unwrap();
+            let target = (comp, clip, layer.effects().unwrap().groups().next().unwrap().uid);
+            if case.effect == "Warp Stabilizer" {
+                assert!(crate::analysis::warp::is_analysed(&s.project, target));
+            } else {
+                assert!(crate::analysis::camera_track::is_solved(&s.project, target));
+            }
+        }
+    }
+}

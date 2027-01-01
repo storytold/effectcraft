@@ -366,9 +366,12 @@ impl Session {
     pub fn poll_warp(&mut self, auto: bool) -> bool {
         let changed = self.poll_warp_job();
         if auto && self.warp_job.is_none() && self.offloaded(JobKind::Warp).is_none() {
-            while let Some((c, l, e)) = self.warp_pending.first().copied() {
-                self.warp_pending.remove(0);
-                if super::needs_analysis(self, |p| is_analysed(p, (c, l, e))) && self.start_warp(c, l, e, false).is_ok() {
+            loop {
+                let (mut pending, mut held) = (std::mem::take(&mut self.warp_pending), std::mem::take(&mut self.warp_held));
+                let next = super::next_to_analyse(self, &mut pending, &mut held, is_analysed);
+                (self.warp_pending, self.warp_held) = (pending, held);
+                let Some((c, l, e)) = next else { break };
+                if self.start_warp(c, l, e, false).is_ok() {
                     return true;
                 }
             }
