@@ -263,7 +263,7 @@ fn textures_sample_bilinear_with_wrap_modes() {
 /// winding reversed and the camera and light mirrored through the quad's plane, from behind.
 fn normal_mapped_quad(texel: [f32; 4], tangent_w: f32, light_dir: [f32; 3], back: bool) -> Scene {
     let mut s = quad_scene(4, 4, &[([0.0, 0.0, 4.0, 4.0], 100.0, [0.8, 0.6, 0.4, 1.0])]);
-    s.texels = vec![texel];
+    s.texels = vec![vec![texel].into()];
     s.textures = vec![TexInfo { offset: 0, width: 1, height: 1, wrap_u: 0, wrap_v: 0 }];
     (s.materials[0].unlit, s.materials[0].tex_normal) = (false, 0);
     for v in &mut s.vertices {
@@ -327,7 +327,7 @@ fn a_normal_map_does_not_change_the_shadow_bias() {
     // (normal toward the light) and back face (normal away, reversed) alike.
     let mut s = Scene { linear_io: true, ..Scene::default() };
     s.materials = vec![Material { base: [1.0; 4], tex_normal: 0, double_sided: true, ..Material::default() }];
-    s.texels = vec![[0.8, 0.5, 0.9, 1.0]];
+    s.texels = vec![vec![[0.8, 0.5, 0.9, 1.0]].into()];
     s.textures = vec![TexInfo { offset: 0, width: 1, height: 1, wrap_u: 0, wrap_v: 0 }];
     s.ortho = true;
     s.cam_fwd = [0.0, 0.0, 1.0];

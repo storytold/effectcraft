@@ -804,6 +804,8 @@ pub struct GpuContext {
     zeros: Mutex<HashMap<(u32, u32), GpuImage>>,
     /// Advanced 3D render pipelines (built on first use).
     pub(crate) adv3d: std::sync::OnceLock<crate::adv3d::Pipes>,
+    /// Texture pixels of the latest Advanced 3D scenes.
+    pub(crate) adv3d_texels: crate::adv3d::TexelBuffers,
     /// The adapter can run the Advanced 3D rasteriser (`adv3d::raster_unsupported`); without
     /// it Advanced 3D scenes render on the CPU.
     pub(crate) adv3d_raster: bool,
@@ -1146,6 +1148,7 @@ impl GpuContext {
             transfers: Default::default(),
             zeros: Default::default(),
             adv3d: std::sync::OnceLock::new(),
+            adv3d_texels: Default::default(),
             yuv: std::sync::OnceLock::new(),
             software: info.device_type == wgpu::DeviceType::Cpu,
             adv3d_raster: adv3d_unsupported.is_none(),
@@ -1700,6 +1703,7 @@ impl GpuContext {
             transfers: Default::default(),
             zeros: Default::default(),
             adv3d: std::sync::OnceLock::new(),
+            adv3d_texels: Default::default(),
             adv3d_raster: self.adv3d_raster,
             particles: Default::default(),
             particle_states: Default::default(),

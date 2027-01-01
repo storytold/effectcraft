@@ -131,7 +131,7 @@ fn wrap(i: i64, n: i64, mode: u32) -> i64 {
 }
 
 /// Bilinear texture sample at (u, v) (0..1 across the texture, texel centres at +0.5).
-pub fn sample(t: &TexInfo, texels: &[[f32; 4]], u: f32, v: f32) -> [f32; 4] {
+pub fn sample(t: &TexInfo, pixels: &[[f32; 4]], u: f32, v: f32) -> [f32; 4] {
     let (w, h) = (t.width as i64, t.height as i64);
     if w == 0 || h == 0 {
         return [1.0; 4];
@@ -144,7 +144,7 @@ pub fn sample(t: &TexInfo, texels: &[[f32; 4]], u: f32, v: f32) -> [f32; 4] {
     let get = |xi: i64, yi: i64| -> [f32; 4] {
         let xi = wrap(xi, w, t.wrap_u);
         let yi = wrap(yi, h, t.wrap_v);
-        texels.get(t.offset as usize + (yi * w + xi) as usize).copied().unwrap_or([0.0; 4])
+        pixels.get((yi * w + xi) as usize).copied().unwrap_or([0.0; 4])
     };
     let (a, b, c, d) = (get(x0, y0), get(x0 + 1, y0), get(x0, y0 + 1), get(x0 + 1, y0 + 1));
     let mut o = [0.0; 4];
@@ -154,6 +154,11 @@ pub fn sample(t: &TexInfo, texels: &[[f32; 4]], u: f32, v: f32) -> [f32; 4] {
         o[k] = top + (bot - top) * fy;
     }
     o
+}
+
+/// [`sample`] of the scene's texture `i` (`None` when it has no such texture).
+fn texture(s: &Scene, i: usize, u: f32, v: f32) -> Option<[f32; 4]> {
+    Some(sample(s.textures.get(i)?, s.texels.get(i)?, u, v))
 }
 
 /// Equirectangular coordinates of a world direction (AE world: +Y down; the environment's up
@@ -175,14 +180,14 @@ pub fn equirect_dir(u: f32, v: f32, rot: f32) -> [f32; 3] {
 /// Diffuse (irradiance) and roughness-filtered specular radiance of the environment.
 pub fn env_light(s: &Scene, e: &EnvInfo, n: [f32; 3], r: [f32; 3], rough: f32) -> ([f32; 3], [f32; 3]) {
     let (u, v) = equirect_uv(n, e.rotation);
-    let irr = s.textures.get(e.irradiance as usize).map_or([0.0; 4], |t| sample(t, &s.texels, u, v));
+    let irr = texture(s, e.irradiance as usize, u, v).unwrap_or([0.0; 4]);
     let (u, v) = equirect_uv(r, e.rotation);
     let lv = rough.clamp(0.0, 1.0) * (e.mips.saturating_sub(1)) as f32;
     let l0 = lv.floor() as u32;
     let l1 = (l0 + 1).min(e.mips.saturating_sub(1));
     let f = lv - l0 as f32;
-    let a = s.textures.get((e.radiance + l0) as usize).map_or([0.0; 4], |t| sample(t, &s.texels, u, v));
-    let b = s.textures.get((e.radiance + l1) as usize).map_or([0.0; 4], |t| sample(t, &s.texels, u, v));
+    let a = texture(s, (e.radiance + l0) as usize, u, v).unwrap_or([0.0; 4]);
+    let b = texture(s, (e.radiance + l1) as usize, u, v).unwrap_or([0.0; 4]);
     let spec = [mix(a[0], b[0], f), mix(a[1], b[1], f), mix(a[2], b[2], f)];
     (scale([irr[0], irr[1], irr[2]], e.intensity), scale(spec, e.intensity))
 }
@@ -464,7 +469,7 @@ pub fn shade(s: &Scene, f: &Frag) -> Option<[f32; 4]> {
     if !f.front && !m.double_sided {
         return None;
     }
-    let tex = |i: i32| -> Option<[f32; 4]> { (i >= 0).then(|| s.textures.get(i as usize).map(|t| sample(t, &s.texels, f.uv[0], f.uv[1]))).flatten() };
+    let tex = |i: i32| -> Option<[f32; 4]> { usize::try_from(i).ok().and_then(|i| texture(s, i, f.uv[0], f.uv[1])) };
     let mut base = m.base;
     if let Some(t) = tex(m.tex_base) {
         for k in 0..4 {

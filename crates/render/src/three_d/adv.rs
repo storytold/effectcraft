@@ -15,6 +15,7 @@ pub mod dof;
 pub mod raster;
 pub mod scene;
 pub mod shade;
+pub mod texels;
 
 use effectcraft_project::Layer;
 use rayon::prelude::*;
@@ -22,6 +23,7 @@ use rayon::prelude::*;
 pub use dof::depth_of_field;
 pub use raster::Target;
 pub use scene::{EnvInfo, Light, Material, Scene, ShadowMap, TexInfo, Vertex};
+pub use texels::Texels;
 
 use super::compose::camera_for;
 use crate::{EvalCtx, Image, Renderer};

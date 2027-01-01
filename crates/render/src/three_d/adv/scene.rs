@@ -15,12 +15,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use super::texels::{Shared, Texels};
 use craft_texture::srgb_to_linear;
 use effectcraft_effects::Buf;
 use effectcraft_geom::{Mat4, Vec3, vec3};
 use effectcraft_model::{self as model, Primitive};
 use effectcraft_project::{ItemKind, Layer, LayerSource, LightKind, PrimitiveKind, Property};
 use effectcraft_time::Tick;
+use rayon::prelude::*;
 
 use crate::three_d::camera::{CameraState, NEAR};
 use crate::three_d::compose::camera_for;
@@ -112,9 +114,15 @@ impl Material {
     }
 }
 
-/// A texture in [`Scene::texels`]: linear straight RGBA.
+/// A straight sRGB-encoded colour in linear light.
+fn linear(p: [f32; 4]) -> [f32; 4] {
+    [srgb_to_linear(p[0]), srgb_to_linear(p[1]), srgb_to_linear(p[2]), p[3]]
+}
+
+/// A texture: its pixels are the entry of [`Scene::texels`] at the same index.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TexInfo {
+    /// First pixel when the [`Scene::texels`] are laid out one after the other.
     pub offset: u32,
     pub width: u32,
     pub height: u32,
@@ -213,7 +221,8 @@ pub struct Scene {
     pub opaque_count: u32,
     pub materials: Vec<Material>,
     pub textures: Vec<TexInfo>,
-    pub texels: Vec<[f32; 4]>,
+    /// The pixels of each of `textures`: linear straight RGBA.
+    pub texels: Vec<Texels>,
     pub lights: Vec<Light>,
     pub shadows: Vec<ShadowMap>,
     pub shadow_texels: Vec<f32>,
@@ -241,9 +250,9 @@ pub(crate) struct Builder {
 }
 
 impl Builder {
-    fn texture_from(&mut self, w: u32, h: u32, wrap: [u32; 2], data: impl Iterator<Item = [f32; 4]>) -> i32 {
-        let offset = self.s.texels.len() as u32;
-        self.s.texels.extend(data);
+    fn texture_from(&mut self, w: u32, h: u32, wrap: [u32; 2], data: Texels) -> i32 {
+        let offset = self.s.textures.last().map_or(0, |t| t.offset) + self.s.texels.last().map_or(0, |d| d.len() as u32);
+        self.s.texels.push(data);
         self.s.textures.push(TexInfo { offset, width: w, height: h, wrap_u: wrap[0], wrap_v: wrap[1] });
         (self.s.textures.len() - 1) as i32
     }
@@ -260,37 +269,32 @@ impl Builder {
             model::Wrap::Clamp => 1,
             model::Wrap::Mirror => 2,
         });
-        let i = self.texture_from(
-            t.width,
-            t.height,
-            wrap,
-            t.data.iter().map(|p| if lin { [srgb_to_linear(p[0]), srgb_to_linear(p[1]), srgb_to_linear(p[2]), p[3]] } else { *p }),
-        );
+        // The sources are shared, so their conversions are too, between sub-samples and frames.
+        static MODEL: Shared<model::Texture, bool, Texels> = Shared::new();
+        let data = MODEL.get(t, lin, || if lin { t.data.par_iter().map(|p| linear(*p)).collect::<Vec<_>>().into() } else { Texels::model(t) });
+        let i = self.texture_from(t.width, t.height, wrap, data);
         self.tex_keys.insert(key, i);
         i
     }
 
     /// Upload a premultiplied layer buffer as a linear straight-alpha texture (clamped edges).
-    fn buf_texture(&mut self, b: &Buf) -> (i32, bool) {
+    /// Also returns whether it is opaque.
+    fn buf_texture(&mut self, b: &Arc<Buf>) -> (i32, bool) {
+        static LAYER: Shared<Buf, bool, (Texels, bool)> = Shared::new();
         let lin = !self.s.linear_io;
-        let mut opaque = true;
-        let data: Vec<[f32; 4]> = b
-            .img
-            .data
-            .iter()
-            .map(|p| {
+        let (data, opaque) = LAYER.get(b, lin, || {
+            let opaque = b.img.data.par_iter().all(|p| p[3] >= 0.999);
+            let straight = |p: &[f32; 4]| {
                 let a = p[3];
-                if a < 0.999 {
-                    opaque = false;
-                }
                 if a <= 1e-6 {
                     return [0.0; 4];
                 }
-                let s = [p[0] / a, p[1] / a, p[2] / a];
-                if lin { [srgb_to_linear(s[0]), srgb_to_linear(s[1]), srgb_to_linear(s[2]), a] } else { [s[0], s[1], s[2], a] }
-            })
-            .collect();
-        (self.texture_from(b.img.width, b.img.height, [1, 1], data.into_iter()), opaque)
+                let s = [p[0] / a, p[1] / a, p[2] / a, a];
+                if lin { linear(s) } else { s }
+            };
+            (b.img.data.par_iter().map(straight).collect::<Vec<_>>().into(), opaque)
+        });
+        (self.texture_from(b.img.width, b.img.height, [1, 1], data), opaque)
     }
 
     fn material(&mut self, m: Material) -> u32 {
@@ -676,7 +680,7 @@ fn extruded_layer(r: &Renderer, ctx: &EvalCtx, layer: &Layer, p: &model::extrude
     }
 }
 
-fn card(b: &mut Builder, buf: &Buf, world: Mat4, mut mat: Material) {
+fn card(b: &mut Builder, buf: &Arc<Buf>, world: Mat4, mut mat: Material) {
     if buf.img.width == 0 || buf.img.height == 0 {
         return;
     }
@@ -884,29 +888,43 @@ pub(crate) fn dominant_direction(w: u32, h: u32, d: &[[f32; 4]], tint: [f32; 3],
     ([x / len, y / len, z / len], (len / weight).clamp(0.0, 1.0))
 }
 
-/// Prefilter an environment image into the scene's textures.
-pub(crate) fn add_environment(b: &mut Builder, env: &EnvLight, w: u32, h: u32, data: Vec<[f32; 4]>) {
-    // Intensity × colour folded into the radiance (one scalar on the GPU): tint the texels.
-    // A white (or off) light leaves them as they are.
+/// An environment image prefiltered for image-based lighting.
+#[derive(Clone)]
+pub(crate) struct EnvMaps {
+    /// Radiance mip levels: (width, height, pixels).
+    radiance: Vec<(u32, u32, Texels)>,
+    /// 32 × 16.
+    irradiance: Texels,
+    /// [`dominant_direction`] of the unrotated image.
+    sun: [f32; 3],
+    key: f32,
+}
+
+/// The light's intensity and the tint of its radiance: Intensity × colour folds into the
+/// radiance (one scalar on the GPU). A white (or off) light leaves the texels as they are.
+fn env_tint(env: &EnvLight) -> (f32, [f32; 3]) {
     let k = (env.color[0] + env.color[1] + env.color[2]) / 3.0;
-    let tint = if k > 0.0 && (env.color[0] != env.color[1] || env.color[1] != env.color[2]) { env.color.map(|c| c / k) } else { [1.0, 1.0, 1.0] };
+    (k, if k > 0.0 && (env.color[0] != env.color[1] || env.color[1] != env.color[2]) { env.color.map(|c| c / k) } else { [1.0, 1.0, 1.0] })
+}
+
+/// Prefilter an environment image, tinted.
+fn prefilter(w: u32, h: u32, data: Vec<[f32; 4]>, tint: [f32; 3], casts_shadows: bool) -> EnvMaps {
     // The shadow direction and key strength from the full-resolution image, before the mip
     // chain averages it — only a shadow-casting light reads them, so only one pays for the
     // pass — and weighted by the tint, so the shadow follows the radiance the light emits:
     // opposing chromatic regions that cancel untinted need not cancel once the colour removes
     // one of them (a red light over equally bright red and blue sides shadows from the red).
-    let (sun, key) = if env.casts_shadows { dominant_direction(w, h, &data, tint, env.rot) } else { ([0.0; 3], 0.0) };
+    let (sun, key) = if casts_shadows { dominant_direction(w, h, &data, tint, 0.0) } else { ([0.0; 3], 0.0) };
+    let tinted = |d: &[[f32; 4]]| -> Texels { d.iter().map(|p| [p[0] * tint[0], p[1] * tint[1], p[2] * tint[2], p[3]]).collect::<Vec<_>>().into() };
     // Radiance level 0 at most 1024 wide.
     let (mut w, mut h, mut d) = (w, h, data);
     while w > 1024 {
         (w, h, d) = half(w, h, &d);
     }
-    let first = b.s.textures.len() as u32;
-    let mut levels = 0;
+    let mut radiance = vec![];
     let mut small: Option<(u32, u32, Vec<[f32; 4]>)> = None;
     loop {
-        b.texture_from(w, h, [0, 1], d.iter().copied());
-        levels += 1;
+        radiance.push((w, h, tinted(&d)));
         if w <= 64 && small.is_none() {
             small = Some((w, h, d.clone()));
         }
@@ -916,26 +934,27 @@ pub(crate) fn add_environment(b: &mut Builder, env: &EnvLight, w: u32, h: u32, d
         (w, h, d) = half(w, h, &d);
     }
     let (sw, sh, sd) = small.unwrap_or((w, h, d));
-    let irr = irradiance_map(sw, sh, &sd, 32, 16);
-    let ii = b.texture_from(32, 16, [0, 1], irr.into_iter()) as u32;
-    if tint != [1.0, 1.0, 1.0] {
-        for t in first..=ii {
-            let ti = b.s.textures[t as usize];
-            for p in &mut b.s.texels[ti.offset as usize..(ti.offset + ti.width * ti.height) as usize] {
-                for c in 0..3 {
-                    p[c] *= tint[c];
-                }
-            }
-        }
+    EnvMaps { radiance, irradiance: tinted(&irradiance_map(sw, sh, &sd, 32, 16)), sun, key }
+}
+
+/// Add a prefiltered environment to the scene's textures, turned by the light's Rotation.
+fn add_environment(b: &mut Builder, env: &EnvLight, maps: EnvMaps) {
+    let radiance = b.s.textures.len() as u32;
+    let mips = maps.radiance.len() as u32;
+    for (w, h, d) in maps.radiance {
+        b.texture_from(w, h, [0, 1], d);
     }
+    let irradiance = b.texture_from(32, 16, [0, 1], maps.irradiance) as u32;
+    // `equirect_dir` subtracts the rotation from each texel's longitude.
+    let ((sin, cos), [x, y, z]) = (env.rot.sin_cos(), maps.sun);
     b.s.env = Some(EnvInfo {
-        radiance: first,
-        mips: levels,
-        irradiance: ii,
-        intensity: k,
+        radiance,
+        mips,
+        irradiance,
+        intensity: env_tint(env).0,
         rotation: env.rot,
-        sun,
-        key,
+        sun: [x * cos - z * sin, y, z * cos + x * sin],
+        key: maps.key,
         // Marked; `raster::shadow_maps` assigns the map (a directionless image casts none).
         shadow: if env.casts_shadows { 0 } else { -1 },
         shadow_darkness: env.shadow_darkness as f32,
@@ -952,11 +971,13 @@ pub(crate) fn add_environment(b: &mut Builder, env: &EnvLight, w: u32, h: u32, d
 /// source fails renders nothing, it contributes nothing (#2436).
 enum EnvPixels {
     Absent,
-    Image((u32, u32, Vec<[f32; 4]>)),
+    Maps(EnvMaps),
     Failed,
 }
 
-fn env_pixels(r: &Renderer, ctx: &EvalCtx, src: Option<u64>, lin: bool) -> EnvPixels {
+fn env_maps(r: &Renderer, ctx: &EvalCtx, env: &EnvLight, lin: bool) -> EnvPixels {
+    let (_, tint) = env_tint(env);
+    let src = env.src;
     let layer = match src {
         Some(id) => ctx.comp.layer(effectcraft_project::LayerId(id)),
         None => ctx.comp.layers.iter().find(|l| l.environment && l.is_active_at(ctx.time)),
@@ -967,20 +988,25 @@ fn env_pixels(r: &Renderer, ctx: &EvalCtx, src: Option<u64>, lin: bool) -> EnvPi
         return if src.is_some() { EnvPixels::Failed } else { EnvPixels::Absent };
     };
     let Some(buf) = r.blend_layer_buf(ctx, layer) else { return EnvPixels::Failed };
-    let img = &buf.img;
-    let data = img
-        .data
-        .iter()
-        .map(|p| {
-            let a = p[3];
-            if a <= 1e-6 {
-                return [0.0, 0.0, 0.0, 1.0];
-            }
-            let s = [p[0] / a, p[1] / a, p[2] / a];
-            if lin { [s[0], s[1], s[2], 1.0] } else { [srgb_to_linear(s[0]), srgb_to_linear(s[1]), srgb_to_linear(s[2]), 1.0] }
-        })
-        .collect();
-    EnvPixels::Image((img.width, img.height, data))
+    // The image rarely changes while its light turns, so its maps are kept with it.
+    type Key = ([u32; 3], bool, bool);
+    static MAPS: Shared<Buf, Key, EnvMaps> = Shared::new();
+    EnvPixels::Maps(MAPS.get(&buf, (tint.map(f32::to_bits), env.casts_shadows, lin), || {
+        let img = &buf.img;
+        let data = img
+            .data
+            .par_iter()
+            .map(|p| {
+                let a = p[3];
+                if a <= 1e-6 {
+                    return [0.0, 0.0, 0.0, 1.0];
+                }
+                let s = [p[0] / a, p[1] / a, p[2] / a, 1.0];
+                if lin { s } else { linear(s) }
+            })
+            .collect();
+        prefilter(img.width, img.height, data, tint, env.casts_shadows)
+    }))
 }
 
 /// The default environment when the light has no Source and no Environment Layer: a dim studio
@@ -1111,15 +1137,15 @@ pub(crate) fn build_at(r: &Renderer, ctx: &EvalCtx, sub: Option<&EvalCtx>, run: 
         b.s.lights = ls;
         b.s.ambient = amb;
         if let Some(env) = env {
-            match env_pixels(r, ctx, env.src, lin) {
-                EnvPixels::Image((w, h, d)) => add_environment(&mut b, &env, w, h, d),
+            match env_maps(r, ctx, &env, lin) {
+                EnvPixels::Maps(m) => add_environment(&mut b, &env, m),
                 // No Source and no Environment Layer: the default environment, a soft studio
                 // gradient of the light's colour × intensity — After Effects "uses a default
                 // environment map" for an Environment light — so the light always lights the
                 // scene per its parameters, and its dominant region casts shadows (#2436).
                 EnvPixels::Absent => {
                     let (w, h, d) = default_environment();
-                    add_environment(&mut b, &env, w, h, d)
+                    add_environment(&mut b, &env, prefilter(w, h, d, env_tint(&env).1, env.casts_shadows))
                 }
                 // A selected or found source that produced no pixels (deleted layer, missing
                 // footage, failed decode): no environment at all — the light contributes
