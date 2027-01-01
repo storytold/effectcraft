@@ -156,3 +156,44 @@ fn an_edit_during_the_first_analysis_ends_with_what_the_edited_layer_gets() {
         assert!(!running(&s) && s.project.same_content(&edited.project), "{}: {}", case.effect, case.edit.0);
     }
 }
+
+#[test]
+fn undo_past_the_first_analysis_preserves_both_redo_steps() {
+    for case in cases() {
+        for started in [true, false] {
+            let (mut s, clip) = analysed(&case);
+            let analysed = s.project.clone();
+            edit(&mut s, clip, &case);
+            if started {
+                poll(&mut s);
+                assert!(running(&s));
+            }
+            assert!(s.undo() && s.undo());
+            let unanalysed = s.project.clone();
+            finish(&mut s);
+            assert!(!running(&s), "{} {} started={started}", case.effect, case.edit.0);
+            assert!(s.project.same_content(&unanalysed));
+            assert!(s.redo() && s.project.same_content(&analysed));
+            assert!(s.redo());
+        }
+    }
+}
+
+#[test]
+fn a_solve_without_its_tracks_needs_a_full_analysis() {
+    let [_, _, settings] = cases();
+    let (mut s, clip) = analysed(&settings);
+    edit(&mut s, clip, &settings);
+    poll(&mut s);
+    assert!(s.camera_progress().unwrap().solve_only);
+    assert!(s.undo() && s.undo());
+    // Return to the job's solve settings, this time without its tracks.
+    edit(&mut s, clip, &settings);
+    let before = s.project.clone();
+    finish(&mut s);
+    assert!(s.project.same_content(&before), "the old solve must not add an edit");
+    assert!(!s.camera_progress().unwrap().solve_only);
+    finish(&mut s);
+    assert!(!running(&s));
+    assert!(s.undo() && s.project.same_content(&before));
+}

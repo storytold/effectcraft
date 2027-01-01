@@ -135,12 +135,16 @@ fn tracks_match(before: &Project, project: &Project, cid: ItemId, l: &Layer, g: 
     frames_key::analysis_key_matches(before, project, cid, l, g.uid, &str_of(g, TRACKS_KEY), |k| tracks_key_of(k, g))
 }
 
+fn has_tracks(g: &PropGroup) -> bool {
+    matches!(g.prop(TRACKS).map(|p| &p.value), Some(Value::Str(s)) if !s.is_empty())
+}
+
 /// Whether the instance has tracks of its input, and their solve (or a failed one), with its
 /// settings as they are now.
 pub(crate) fn is_solved(p: &Project, (comp, layer, effect): (ItemId, LayerId, Uid)) -> bool {
     let Some(l) = p.comp(comp).and_then(|c| c.layer(layer)) else { return false };
     let Some(g) = l.props.find_group(effect) else { return false };
-    !str_of(g, TRACKS).is_empty() && tracks_match(p, p, comp, l, g) && str_of(g, SOLVE_KEY) == ct::solve_key(&ct::settings(&static_params(g)))
+    has_tracks(g) && tracks_match(p, p, comp, l, g) && str_of(g, SOLVE_KEY) == ct::solve_key(&ct::settings(&static_params(g)))
 }
 
 /// A full job can supply tracks for a new solve, unless undo restored a current solve of its own.
@@ -148,7 +152,10 @@ fn is_outdated(p: &Project, target: (ItemId, LayerId, Uid), key: &str, solve_key
     let (comp, layer, effect) = target;
     let Some(l) = p.comp(comp).and_then(|c| c.layer(layer)) else { return false };
     let Some(g) = l.props.find_group(effect) else { return false };
-    tracks_key(p, comp, l, g) != key || (ct::solve_key(&ct::settings(&static_params(g))) != solve_key && (solve_only || is_solved(p, target)))
+    // A solve-only job cannot put back tracks removed by an edit or undo.
+    (solve_only && !has_tracks(g))
+        || tracks_key(p, comp, l, g) != key
+        || (ct::solve_key(&ct::settings(&static_params(g))) != solve_key && (solve_only || is_solved(p, target)))
 }
 
 /// Parameters of an instance from static values (the tracker's settings are not animated).
@@ -187,7 +194,7 @@ pub(crate) fn invalidate(before: &Project, after: &mut Project) -> Vec<(ItemId, 
             }
             let old_layer = before.comp(*cid).and_then(|bc| bc.layer(l.id));
             for g in fx.groups().filter(|g| is_tracker(g)) {
-                let tracked = !str_of(g, TRACKS).is_empty();
+                let tracked = has_tracks(g);
                 if tracked && !tracks_match(before, after, *cid, l, g) {
                     clears.push((*cid, l.id, g.uid, true));
                     todo.push((*cid, l.id, g.uid));
@@ -467,8 +474,7 @@ impl Session {
         if auto && self.camera_job.is_none() && self.offloaded(JobKind::Camera).is_none() {
             while let Some((c, l, e)) = self.camera_pending.first().copied() {
                 self.camera_pending.remove(0);
-                // Undo may have brought its tracks and solve back since it was queued.
-                if !is_solved(&self.project, (c, l, e)) && self.start_camera(c, l, e, false).is_ok() {
+                if super::needs_analysis(self, |p| is_solved(p, (c, l, e))) && self.start_camera(c, l, e, false).is_ok() {
                     return true;
                 }
             }

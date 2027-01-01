@@ -368,8 +368,7 @@ impl Session {
         if auto && self.warp_job.is_none() && self.offloaded(JobKind::Warp).is_none() {
             while let Some((c, l, e)) = self.warp_pending.first().copied() {
                 self.warp_pending.remove(0);
-                // Undo may have brought its analysis back since it was queued.
-                if !is_analysed(&self.project, (c, l, e)) && self.start_warp(c, l, e, false).is_ok() {
+                if super::needs_analysis(self, |p| is_analysed(p, (c, l, e))) && self.start_warp(c, l, e, false).is_ok() {
                     return true;
                 }
             }
