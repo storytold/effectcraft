@@ -312,3 +312,37 @@ fn an_open_item_that_failed_without_a_failed_output_says_why() {
     click(&mut h, "renderQueue.item.1.twirl");
     assert_eq!(last_render_lines(&h), vec!["Last Render: Failed: the render worker stopped".to_string(), "Last Render: Not run".to_string()]);
 }
+
+/// Every part of a split output is numbered, the first one too; an output in one piece is not.
+#[test]
+fn an_open_item_numbers_every_part_of_a_split_output() {
+    use effectcraft_engine::project::render_queue::{OutputOutcome, OutputState, RenderStatus};
+    let mut h = harness();
+    let item = &mut std::sync::Arc::make_mut(&mut h.state_mut().session.project).render_queue[0];
+    item.status = RenderStatus::UserStopped;
+    item.last_outputs = [(1, 1), (1, 2), (2, 1)]
+        .into_iter()
+        .map(|(module, segment)| OutputOutcome {
+            module,
+            segment,
+            path: "a.mp4".into(),
+            first_frame: None,
+            frames_total: 10,
+            frames_done: 0,
+            state: OutputState::NotRun,
+            seconds: 0.0,
+            file: None,
+            bytes: None,
+        })
+        .collect();
+    h.run_steps(2);
+    click(&mut h, "renderQueue.item.1.twirl");
+    assert_eq!(
+        last_render_lines(&h),
+        vec![
+            "Last Render: Output 1, part 1: Not run".to_string(),
+            "Last Render: Output 1, part 2: Not run".to_string(),
+            "Last Render: Output 2: Not run".to_string(),
+        ]
+    );
+}

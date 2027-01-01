@@ -195,10 +195,11 @@ fn outcome_lines(it: &RenderQueueItem, rendering: bool) -> Vec<(String, bool)> {
                 OutputState::NotRun => (tr("Not run").to_string(), false),
                 OutputState::Rendering | OutputState::Paused => return None,
             };
-            let text = match (outputs.len(), o.segment) {
+            let parts = outputs.iter().filter(|p| p.module == o.module).count();
+            let text = match (outputs.len(), parts) {
                 (1, _) => text,
-                (_, ..=1) => tr_args("Output {}: {}", &[&o.module, &text]),
-                (_, part) => tr_args("Output {}, part {}: {}", &[&o.module, &part, &text]),
+                (_, 1) => tr_args("Output {}: {}", &[&o.module, &text]),
+                _ => tr_args("Output {}, part {}: {}", &[&o.module, &o.segment, &text]),
             };
             Some((text, failed))
         }))
