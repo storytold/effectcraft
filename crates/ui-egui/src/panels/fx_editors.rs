@@ -67,8 +67,12 @@ fn register_points(app: &mut EffectcraftApp, prefix: &str, gr: Rect, pts: &[[f32
     }
 }
 
+/// Height of a tab of [`tabs`].
+const TAB_H: f32 = 18.0;
 /// Height of one row of [`tabs`], with the gap under it.
 const TAB_ROW: f32 = 20.0;
+/// Size of a colour swatch tab.
+const SWATCH_TAB: egui::Vec2 = vec2(20.0, TAB_H);
 
 /// Where the text tabs `names` go in `width`, from the first tab's top left: a tab that doesn't
 /// fit starts a new row.
@@ -82,7 +86,7 @@ fn text_tab_rects(names: &[&str], width: f32) -> Vec<Rect> {
                 x = 0.0;
                 y += TAB_ROW;
             }
-            let r = Rect::from_min_size(pos2(x, y), vec2(w, 18.0));
+            let r = Rect::from_min_size(pos2(x, y), vec2(w, TAB_H));
             x += w + 4.0;
             r
         })
@@ -98,7 +102,7 @@ fn huesat_tab_rects(width: f32) -> (Vec<Rect>, f32) {
 
 /// Where `n` colour swatch tabs go, from the first one's top left.
 fn swatch_tab_rects(n: usize) -> Vec<Rect> {
-    (0..n).map(|i| Rect::from_min_size(pos2(i as f32 * 24.0, 0.0), vec2(20.0, 18.0))).collect()
+    (0..n).map(|i| Rect::from_min_size(pos2(i as f32 * 24.0, 0.0), SWATCH_TAB)).collect()
 }
 
 /// Small tabs (`names[i]`, or the swatch `cols[i]`) at `rects` from `at`; returns the clicked one.
