@@ -407,7 +407,7 @@ pub(crate) fn mix(cx: &Cx, start: effectcraft_time::Tick, n: usize, sr: u32) -> 
 }
 
 /// PCM bytes of samples in `fmt` (little or big endian). Integers stop at full scale; float keeps
-/// what is over it.
+/// finite values over it and writes an infinite sample as full scale.
 pub(crate) fn pcm_bytes(buf: &[f32], fmt: AudioFormat, big_endian: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(buf.len() * 4);
     for &s in buf {
@@ -426,7 +426,10 @@ pub(crate) fn pcm_bytes(buf: &[f32], fmt: AudioFormat, big_endian: bool) -> Vec<
                     out.extend_from_slice(&b[..3]);
                 }
             }
-            AudioFormat::F32 => out.extend_from_slice(&if big_endian { s.to_be_bytes() } else { s.to_le_bytes() }),
+            AudioFormat::F32 => {
+                let v = if s.is_infinite() { full } else { s };
+                out.extend_from_slice(&if big_endian { v.to_be_bytes() } else { v.to_le_bytes() });
+            }
         }
     }
     out
@@ -785,6 +788,16 @@ mod tests {
     use effectcraft_raster::yuv::{UNIT8, round_pos};
 
     use super::*;
+
+    #[test]
+    fn float_pcm_writes_an_infinite_sample_as_full_scale() {
+        for big in [false, true] {
+            let bytes = pcm_bytes(&[f32::INFINITY, f32::NEG_INFINITY, 1.5, -1.5], AudioFormat::F32, big);
+            let read = |b: &[u8; 4]| if big { f32::from_be_bytes(*b) } else { f32::from_le_bytes(*b) };
+            let samples: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(read).collect();
+            assert_eq!(samples, [1.0, -1.0, 1.5, -1.5], "big endian {big}");
+        }
+    }
 
     #[test]
     fn h264_presets_preserve_rate_control_and_only_speed_removes_reordering() {
