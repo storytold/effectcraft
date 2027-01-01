@@ -236,18 +236,22 @@ impl CleanupDir {
         let dir = &self.handle;
         if let Err(e) = rename_new(self.exclusive, CWD, path.as_os_str(), dir.as_fd(), slot.as_ref()) {
             // A full disk can refuse the rename, and removing the file is what makes room:
-            // look once more at what has the name, and remove it under that name.
+            // look once more at what has the name, and remove it from where it is.
             if !matches!(e.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded) {
                 return Err(e);
             }
             // Only a part file still in this job's private cleanup directory: anything at a
             // public name could be replaced between the check and the removal.
-            if path.parent() != Some(self.path.as_path()) {
+            let Some(name) = path.file_name().filter(|_| path.parent() == Some(self.path.as_path())) else {
                 return Err(e);
-            }
-            let ours = id.matches(path)?;
+            };
+            // Opening and unlinking need no new disk space. Both go through the open handle,
+            // so the cleanup directory's name is not looked up again.
+            let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::RDONLY;
+            let file = File::from(at::openat(dir, name, flags, Mode::empty())?);
+            let ours = Identity::capture(&file)? == *id;
             if ours {
-                fs::remove_file(path)?;
+                at::unlinkat(dir, name, AtFlags::empty())?;
             }
             return Ok(ours);
         }
