@@ -671,3 +671,88 @@ fn a_point_of_a_layer_scaled_to_nothing_has_no_tangent_to_drag() {
     assert_eq!(drags(Mat3::IDENTITY), [true, true]);
     assert_eq!(drags(Mat3::scale(gv2(0.0, 1.0))), [false, false], "no pointer position maps back to the path");
 }
+
+/// Gives every expression its keyframed value and counts the runs.
+#[derive(Default)]
+struct CountingExpr(std::sync::atomic::AtomicUsize);
+
+impl CountingExpr {
+    fn runs(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl effectcraft_engine::render::ExprHost for CountingExpr {
+    fn eval(
+        &self,
+        _: &EvalCtx,
+        _: &Layer,
+        _: &effectcraft_engine::project::Property,
+        value: &effectcraft_engine::keyframe::Value,
+    ) -> Result<effectcraft_engine::keyframe::Value, String> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(value.clone())
+    }
+}
+
+/// The viewer and each side pane ask every frame whether a selected layer's path is edited: the
+/// answer must not cost a run of the paths' expressions.
+#[test]
+fn asking_whether_a_path_is_edited_runs_no_expression() {
+    let mut s = effectcraft_engine::Session::default();
+    s.execute("comp.new", json!({"width": 320, "height": 180, "duration": 1})).unwrap();
+    let solid = s.execute("layer.newSolid", json!({"name": "Masked", "color": "#000000", "width": 100, "height": 100})).unwrap()["layer"].as_u64().unwrap();
+    let points = json!([[10.0, 10.0], [60.0, 10.0], [60.0, 60.0]]);
+    s.execute("mask.new", json!({"layer": solid, "vertices": points})).unwrap();
+    let mask = s.active_comp().unwrap().layer(LayerId(solid)).unwrap().masks().unwrap().groups().next().unwrap().uid;
+    let shape = s.execute("shape.newPath", json!({"vertices": points})).unwrap();
+    let (shape, path) = (shape["layer"].as_u64().unwrap(), shape["path"].as_u64().unwrap());
+    let paths = [(LayerId(solid), mask), (LayerId(shape), path)];
+    for (layer, uid) in paths {
+        let l = s.active_comp().unwrap().layer(layer).unwrap();
+        let prop = l.props.find_group(uid).unwrap().get("path").unwrap().uid;
+        s.execute("prop.setExpression", json!({"layer": layer.0, "prop": prop, "expression": "value"})).unwrap();
+    }
+
+    let mut app = EffectcraftApp::new(s);
+    app.ui.viewer.show_masks = true;
+    let expr = CountingExpr::default();
+    for (layer, uid) in paths {
+        let cid = app.session.active_comp_id().unwrap();
+        let ask = |app: &EffectcraftApp| {
+            let comp = app.session.active_comp().unwrap();
+            let mut ctx = EvalCtx::new(&app.session.project, cid, comp, Tick::ZERO);
+            ctx.expr = Some(&expr);
+            ov::editing_path(app, &ctx, comp.layer(layer).unwrap())
+        };
+        let point = |mask| effectcraft_engine::VertexRef { layer, mask, index: 0 };
+
+        app.ui.tool = Tool::Selection;
+        app.session.state.selected_vertices.clear();
+        assert!(!ask(&app), "no selected point");
+        app.session.state.selected_vertices = vec![point(uid + 1_000_000)];
+        assert!(!ask(&app), "a selected point of no shown path");
+        app.session.state.selected_vertices = vec![point(uid)];
+        assert!(ask(&app), "a selected point of the path");
+        app.ui.viewer.show_masks = false;
+        assert!(!ask(&app), "paths are not shown");
+        app.ui.viewer.show_masks = true;
+        app.ui.tool = Tool::Pen;
+        app.session.state.selected_vertices.clear();
+        assert!(ask(&app), "a Pen tool edits any shown path");
+    }
+
+    // A locked mask that Hide Locked Masks hides is not edited.
+    app.session.execute("layer.mask.lock", json!({"layer": solid, "mask": mask, "value": true})).unwrap();
+    app.session.state.hide_locked_masks = true;
+    let comp = app.session.active_comp().unwrap();
+    let mut ctx = EvalCtx::new(&app.session.project, app.session.active_comp_id().unwrap(), comp, Tick::ZERO);
+    ctx.expr = Some(&expr);
+    let layer = comp.layer(LayerId(solid)).unwrap();
+    assert!(!ov::editing_path(&app, &ctx, layer), "the only mask is hidden");
+    assert_eq!(expr.runs(), 0, "no path was evaluated");
+    // The paths do run their expressions when their value is asked for.
+    let prop = layer.masks().unwrap().groups().next().unwrap().get("path").unwrap();
+    ctx.value(layer, prop);
+    assert_ne!(expr.runs(), 0);
+}

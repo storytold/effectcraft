@@ -315,20 +315,26 @@ pub fn layer_vertices(ctx: &EvalCtx, layer: &Layer) -> Vec<[f64; 2]> {
 
 /// Shape-layer Path items (uid, evaluated path in the item's group space).
 pub fn shape_paths(ctx: &EvalCtx, layer: &Layer) -> Vec<(u64, effectcraft_keyframe::ShapePath)> {
-    let mut out = vec![];
-    let Some(c) = layer.props.sub("contents") else { return out };
-    fn walk(ctx: &EvalCtx, layer: &Layer, g: &effectcraft_project::PropGroup, out: &mut Vec<(u64, effectcraft_keyframe::ShapePath)>) {
+    shape_path_props(layer).into_iter().filter_map(|(uid, pr)| Some((uid, ctx.value(layer, pr).as_path()?.clone()))).collect()
+}
+
+/// Shape-layer Path items (uid, path property), unevaluated: no expression runs.
+pub fn shape_path_props(layer: &Layer) -> Vec<(u64, &Property)> {
+    fn walk<'a>(g: &'a effectcraft_project::PropGroup, out: &mut Vec<(u64, &'a Property)>) {
         for sub in g.groups() {
             if sub.match_id == "path"
-                && let Some(sp) = sub.get("path").map(|pr| ctx.value(layer, pr)).and_then(|v| v.as_path().cloned())
+                && let Some(pr) = sub.get("path")
             {
-                out.push((sub.uid, sp));
+                out.push((sub.uid, pr));
             } else if sub.match_id == "group" || sub.match_id == "contents" {
-                walk(ctx, layer, sub, out);
+                walk(sub, out);
             }
         }
     }
-    walk(ctx, layer, c, &mut out);
+    let mut out = vec![];
+    if let Some(c) = layer.props.sub("contents") {
+        walk(c, &mut out);
+    }
     out
 }
 
