@@ -95,6 +95,27 @@ fn undo_during_a_new_analysis_keeps_the_analysis_it_brings_back() {
 }
 
 #[test]
+fn undo_restores_a_solve_while_a_full_job_tracks_the_same_frames() {
+    let [_, mask, settings] = cases();
+    let (mut s, clip) = analysed(&settings);
+    let before = s.project.clone();
+    edit(&mut s, clip, &settings);
+    // Adding a mask drops the tracks. Removing it restores the input, but not the tracks.
+    edit(&mut s, clip, &mask);
+    s.execute_checked("mask.removeAll", json!({"layer": clip.0})).unwrap();
+    poll(&mut s);
+    assert!(!s.camera_progress().unwrap().solve_only);
+    for _ in 0..3 {
+        assert!(s.undo());
+    }
+    assert!(s.project.same_content(&before));
+    finish(&mut s);
+    assert!(s.project.same_content(&before));
+    assert!(!running(&s));
+    assert!(s.redo());
+}
+
+#[test]
 fn an_analysis_that_undo_brings_back_is_not_made_again() {
     for case in cases() {
         let (mut s, clip) = analysed(&case);
@@ -117,6 +138,16 @@ fn an_edit_during_the_first_analysis_ends_with_what_the_edited_layer_gets() {
             assert_eq!(p.solve_only, case.edit.0 == "prop.set", "new tracks are kept when only the solve settings changed");
         }
         finish(&mut s);
+
+        let comp = s.active_comp_id().unwrap();
+        let layer = s.project.comp(comp).unwrap().layer(clip).unwrap();
+        let effect = layer.effects().unwrap().groups().next().unwrap();
+        let target = (comp, clip, effect.uid);
+        if case.effect == "Warp Stabilizer" {
+            assert!(crate::analysis::warp::is_analysed(&s.project, target));
+        } else {
+            assert!(crate::analysis::camera_track::is_solved(&s.project, target));
+        }
 
         let (mut edited, clip) = applied(&case);
         edit(&mut edited, clip, &case);

@@ -101,7 +101,7 @@ fn is_warp(g: &PropGroup) -> bool {
 }
 
 /// Whether the instance has an analysis of its input as it is now.
-fn is_analysed(p: &Project, (comp, layer, effect): (ItemId, LayerId, Uid)) -> bool {
+pub(crate) fn is_analysed(p: &Project, (comp, layer, effect): (ItemId, LayerId, Uid)) -> bool {
     let Some(l) = p.comp(comp).and_then(|c| c.layer(layer)) else { return false };
     let Some(g) = l.props.find_group(effect) else { return false };
     !str_of(g, ANALYSIS).is_empty() && frames_key::analysis_key_matches(p, p, comp, l, effect, &str_of(g, ANALYSIS_KEY), |k| k)

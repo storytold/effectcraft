@@ -137,18 +137,18 @@ fn tracks_match(before: &Project, project: &Project, cid: ItemId, l: &Layer, g: 
 
 /// Whether the instance has tracks of its input, and their solve (or a failed one), with its
 /// settings as they are now.
-fn is_solved(p: &Project, (comp, layer, effect): (ItemId, LayerId, Uid)) -> bool {
+pub(crate) fn is_solved(p: &Project, (comp, layer, effect): (ItemId, LayerId, Uid)) -> bool {
     let Some(l) = p.comp(comp).and_then(|c| c.layer(layer)) else { return false };
     let Some(g) = l.props.find_group(effect) else { return false };
     !str_of(g, TRACKS).is_empty() && tracks_match(p, p, comp, l, g) && str_of(g, SOLVE_KEY) == ct::solve_key(&ct::settings(&static_params(g)))
 }
 
-/// Whether the instance is there with other frames to track than the ones that `key` is for or,
-/// for a job that only solved, with other solve settings. (New tracks of the right frames are kept
-/// whatever the settings: only their solve is made again.)
-fn is_outdated(p: &Project, (comp, layer, effect): (ItemId, LayerId, Uid), key: &str, only_solved: Option<&str>) -> bool {
-    let at = p.comp(comp).and_then(|c| c.layer(layer)).and_then(|l| Some((l, l.props.find_group(effect)?)));
-    at.is_some_and(|(l, g)| tracks_key(p, comp, l, g) != key || only_solved.is_some_and(|k| ct::solve_key(&ct::settings(&static_params(g))) != k))
+/// A full job can supply tracks for a new solve, unless undo restored a current solve of its own.
+fn is_outdated(p: &Project, target: (ItemId, LayerId, Uid), key: &str, solve_key: &str, solve_only: bool) -> bool {
+    let (comp, layer, effect) = target;
+    let Some(l) = p.comp(comp).and_then(|c| c.layer(layer)) else { return false };
+    let Some(g) = l.props.find_group(effect) else { return false };
+    tracks_key(p, comp, l, g) != key || (ct::solve_key(&ct::settings(&static_params(g))) != solve_key && (solve_only || is_solved(p, target)))
 }
 
 /// Parameters of an instance from static values (the tracker's settings are not animated).
@@ -395,12 +395,12 @@ impl Session {
                 let (cid, lid, uid) = (job.comp, job.layer, job.effect);
                 let (key, skey) = (job.key.clone(), job.solve_key.clone());
                 // Written, they would take the place of the tracks or the solve that undo brought back.
-                if is_outdated(&self.project, (cid, lid, uid), &key, res.tracks.is_none().then_some(&skey)) {
+                if is_outdated(&self.project, (cid, lid, uid), &key, &skey, res.tracks.is_none()) {
                     if !self.camera_pending.contains(&(cid, lid, uid)) {
                         self.camera_pending.push((cid, lid, uid));
                     }
-                    let what = if st.solve_only { "the input or the settings" } else { "the input" };
-                    self.events.push(Event::Toast { message: format!("3D Camera Tracker: {what} changed while analysing"), error: false });
+
+                    self.events.push(Event::Toast { message: "3D Camera Tracker: the input or the settings changed while analysing".into(), error: false });
                     self.bump();
                     return true;
                 }
