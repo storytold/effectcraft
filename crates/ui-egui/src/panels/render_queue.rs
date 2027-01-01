@@ -168,18 +168,22 @@ fn status_color(t: &Tokens, s: &RenderStatus) -> Color32 {
 }
 
 /// How each output of an item's last render ended, one line per output: the text and whether it
-/// failed. An item refused before it started has no outputs and says why.
-fn outcome_lines(it: &RenderQueueItem) -> Vec<(String, bool)> {
-    let outputs = &it.last_outputs;
-    if outputs.is_empty() {
-        return match &it.status {
-            RenderStatus::Failed(why) => vec![(tr_args("Failed: {}", &[why]), true)],
-            _ => vec![],
-        };
+/// failed. An item refused before it started has no outputs and says why, and so does an item that
+/// failed without one of its outputs failing (its worker crashed). While a render runs (`rendering`),
+/// an item that is queued or being rendered has no lines: its outputs are this run's plan, not how a
+/// render ended.
+fn outcome_lines(it: &RenderQueueItem, rendering: bool) -> Vec<(String, bool)> {
+    if rendering && matches!(it.status, RenderStatus::Queued | RenderStatus::Rendering) {
+        return vec![];
     }
-    outputs
-        .iter()
-        .filter_map(|o| {
+    let outputs = &it.last_outputs;
+    let reason = match &it.status {
+        RenderStatus::Failed(why) if !outputs.iter().any(|o| matches!(o.state, OutputState::Failed(_))) => Some((tr_args("Failed: {}", &[why]), true)),
+        _ => None,
+    };
+    reason
+        .into_iter()
+        .chain(outputs.iter().filter_map(|o| {
             let (text, failed) = match &o.state {
                 OutputState::Done => {
                     let file = o.file.as_deref().unwrap_or(&o.path);
@@ -197,7 +201,7 @@ fn outcome_lines(it: &RenderQueueItem) -> Vec<(String, bool)> {
                 (_, part) => tr_args("Output {}, part {}: {}", &[&o.module, &part, &text]),
             };
             Some((text, failed))
-        })
+        }))
         .collect()
 }
 
@@ -1074,10 +1078,10 @@ fn open_forms(app: &mut EffectcraftApp, forms: Vec<(RenderQueueItem, String)>, p
 /// The lines of [`outcome_lines`] under an open item, the first at `row`, with the label at
 /// `columns.0` and the text beside the drop-downs at `columns.1`. Returns where the next row starts.
 fn outcome_rows(app: &mut EffectcraftApp, ui: &mut egui::Ui, row: &ItemRow, it: &RenderQueueItem, columns: (f32, f32)) -> f32 {
-    let ItemRow { lp, list, r: first, n, .. } = *row;
+    let ItemRow { lp, list, r: first, n, rendering, .. } = *row;
     let t = app.tokens;
     let mut y = first.min.y;
-    for (k, (text, failed)) in outcome_lines(it).into_iter().enumerate() {
+    for (k, (text, failed)) in outcome_lines(it, rendering).into_iter().enumerate() {
         let r = Rect::from_min_size(pos2(list.min.x, y), vec2(list.width(), ROW_H));
         y += ROW_H;
         lp.rect_filled(r, 0.0, t.panel_bg);

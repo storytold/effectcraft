@@ -236,3 +236,79 @@ fn an_open_item_says_how_its_render_ended() {
     let said = h.root().children_recursive().any(|n| n.accesskit_node().label().is_some_and(|l| l == "Last Render: Failed: the encoder gave up"));
     assert!(said, "the failure is in the open item, with its reason");
 }
+
+/// Holds every output until the test lets one go.
+struct Held {
+    entered: std::sync::mpsc::Sender<()>,
+    advance: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl effectcraft_engine::Exporter for Held {
+    fn formats(&self) -> Vec<effectcraft_engine::project::render_queue::OutputFormat> {
+        effectcraft_engine::project::render_queue::OutputFormat::ALL.to_vec()
+    }
+    fn export(&self, job: &effectcraft_engine::ExportJob, _: &mut dyn FnMut(u64, u64) -> bool) -> Result<effectcraft_engine::ExportResult, String> {
+        self.entered.send(()).unwrap();
+        self.advance.lock().unwrap().recv().map_err(|e| e.to_string())?;
+        Ok(effectcraft_engine::ExportResult { path: job.path.to_string(), frames: 2, ..Default::default() })
+    }
+}
+
+fn last_render_lines(h: &Harness<'_, EffectcraftApp>) -> Vec<String> {
+    h.root().children_recursive().filter_map(|n| n.accesskit_node().label()).filter(|l| l.starts_with("Last Render:")).map(|l| l.to_string()).collect()
+}
+
+/// While a render runs, an open item that waits its turn or is being rendered holds this run's
+/// plan, not a finished render: it does not say "Not run".
+#[test]
+fn an_open_item_does_not_say_not_run_while_a_render_is_held() {
+    let mut h = harness();
+    let (entered, ready) = std::sync::mpsc::channel();
+    let (advance, gate) = std::sync::mpsc::channel();
+    let ids: Vec<u64> = h.state().session.project.render_queue.iter().map(|i| i.id).collect();
+    let session = &mut h.state_mut().session;
+    session.exporter = Some(std::sync::Arc::new(Held { entered, advance: std::sync::Mutex::new(gate) }));
+    for (k, id) in ids.iter().enumerate() {
+        let out = std::env::temp_dir().join(format!("effectcraft-rq-held-{k}.mp4"));
+        session.execute("renderQueue.setOutput", json!({"item": id, "path": out.to_string_lossy()})).unwrap();
+    }
+    session.execute("renderQueue.render", json!({"wait": false})).unwrap();
+    ready.recv().unwrap();
+    assert!(h.state().session.is_rendering());
+    click(&mut h, "renderQueue.item.1.twirl");
+    click(&mut h, "renderQueue.item.2.twirl");
+    h.run_steps(3);
+    assert_eq!(last_render_lines(&h), Vec::<String>::new(), "the rendering item and the waiting one say nothing about a finished render");
+    for _ in 0..ids.len() {
+        advance.send(()).unwrap();
+    }
+    while h.state().session.is_rendering() {
+        std::thread::yield_now();
+    }
+    h.run_steps(4);
+    assert_eq!(last_render_lines(&h).len(), 2, "after the render each open item says how it ended");
+}
+
+/// An item that failed without one of its outputs failing (its worker crashed) still says why.
+#[test]
+fn an_open_item_that_failed_without_a_failed_output_says_why() {
+    use effectcraft_engine::project::render_queue::{OutputOutcome, OutputState, RenderStatus};
+    let mut h = harness();
+    let item = &mut std::sync::Arc::make_mut(&mut h.state_mut().session.project).render_queue[0];
+    item.status = RenderStatus::Failed("the render worker stopped".into());
+    item.last_outputs = vec![OutputOutcome {
+        module: 1,
+        segment: 1,
+        path: "a.mp4".into(),
+        first_frame: None,
+        frames_total: 10,
+        frames_done: 0,
+        state: OutputState::NotRun,
+        seconds: 0.0,
+        file: None,
+        bytes: None,
+    }];
+    h.run_steps(2);
+    click(&mut h, "renderQueue.item.1.twirl");
+    assert_eq!(last_render_lines(&h), vec!["Last Render: Failed: the render worker stopped".to_string(), "Last Render: Not run".to_string()]);
+}
