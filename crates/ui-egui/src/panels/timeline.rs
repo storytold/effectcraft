@@ -5491,26 +5491,29 @@ fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: 
         controls.swap(0, 1);
     }
 
-    let mut width = None;
+    let mut rest_width = None;
+    let value_tokens = g.tl.t.for_value(prop.has_expression());
     for control in controls.into_iter().flatten() {
         let next_x = control.max.x + PROPERTY_VALUE_GAP;
         if vx < next_x {
-            // The width with the typing field: a click that opens it must not move the editor.
-            let width = *width.get_or_insert_with(|| property_value_width(ui, layer, prop, &value, &g.tl.t.for_value(prop.has_expression()), Some(true)));
+            // Check collision against the at-rest footprint so a value that fits left of the
+            // pick whip (such as a 1080p Camera's default Position `[960, 540, -2666.7]`) stays
+            // aligned with its siblings instead of jumping into the narrow Parent & Link column,
+            // and stays anchored when clicked to type.
+            let width = *rest_width.get_or_insert_with(|| property_value_width(ui, layer, prop, &value, &value_tokens, Some(false)));
             if vx + width > control.min.x {
                 vx = next_x;
             }
         }
     }
     let mut room = 0.0;
-    if let Some(width) = width
-        && vx > start_x
-    {
-        let right = vx + width + PROPERTY_VALUE_GAP;
+    if vx > start_x {
+        let typing_width = property_value_width(ui, layer, prop, &value, &value_tokens, Some(true));
+        let right = vx + typing_width + PROPERTY_VALUE_GAP;
         room = (right - g.tl.outline_end).max(0.0);
         // Typed into, an editor moved past a control scrolls the outline until it is in view.
-        let t = g.tl.t.for_value(prop.has_expression());
-        let (now, rest) = (property_value_width(ui, layer, prop, &value, &t, None), property_value_width(ui, layer, prop, &value, &t, Some(false)));
+        let now = property_value_width(ui, layer, prop, &value, &value_tokens, None);
+        let rest = rest_width.unwrap_or_else(|| property_value_width(ui, layer, prop, &value, &value_tokens, Some(false)));
         let out = vx + now + PROPERTY_VALUE_GAP - (g.tl.graph_x0 - 1.0);
         if now > rest && out > 0.0 {
             app.ui.timeline.outline_scroll += out;
@@ -5518,6 +5521,24 @@ fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: 
         }
     }
     g.value_rooms.push((*uid, room));
+
+    // Draw the property pick whip (Parent & Link column, AE CC 2018 and later) before the value
+    // editor so an active typing field that temporarily extends past the at-rest footprint paints
+    // cleanly on top instead of having the spiral icon cut across it.
+    if let Some(whip) = whip {
+        pick_whip(
+            app,
+            ui,
+            &lp,
+            whip,
+            (WHIP_PROP, layer.id.0, *uid),
+            WhipText {
+                auto: &format!("timeline.prop.{uid}.propertyPickWhip"),
+                label: "Property pick whip",
+                hint: crate::i18n::tr("Property pick whip: drag onto a property"),
+            },
+        );
+    }
 
     let mut ve = ValueEdit::new(ui, &lp, layer, prop, pos2(vx, cy), ectx.time);
     let dims = if global.is_some() {
@@ -5538,22 +5559,6 @@ fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: 
     };
     if !dims.is_empty() {
         dim_hits.push((*uid, dims));
-    }
-    // The property pick whip (Parent & Link column, AE CC 2018 and later): dropped on
-    // a property it links this one to it, adding the expression if there is none.
-    if let Some(whip) = whip {
-        pick_whip(
-            app,
-            ui,
-            &lp,
-            whip,
-            (WHIP_PROP, layer.id.0, *uid),
-            WhipText {
-                auto: &format!("timeline.prop.{uid}.propertyPickWhip"),
-                label: "Property pick whip",
-                hint: crate::i18n::tr("Property pick whip: drag onto a property"),
-            },
-        );
     }
 }
 
