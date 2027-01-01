@@ -175,89 +175,25 @@ impl Tidy {
     }
 }
 
-/// Maximum number of segment pairs whose bounds overlap on both axes.
-const MAX_SEGMENT_PAIRS: usize = 64_000_000;
-
-/// Counts of active endpoints at compressed y coordinates, as a Fenwick tree.
-struct Endpoints(Vec<usize>);
-
-impl Endpoints {
-    fn change(&mut self, index: usize, add: bool) {
-        let mut i = index + 1;
-        while let Some(count) = self.0.get_mut(i) {
-            if add {
-                *count += 1;
-            } else {
-                *count -= 1;
-            }
-            i += i & i.wrapping_neg();
-        }
-    }
-
-    fn before(&self, mut end: usize) -> usize {
-        let mut count = 0;
-        while end != 0 {
-            count += self.0[end];
-            end &= end - 1;
-        }
-        count
-    }
-}
-
-/// Sweep the x events and count active intervals that start at or below the new
-/// upper bound, excluding those that end strictly below its lower bound. Counting
-/// is logarithmic even for thousands of vertically separated contours.
-fn crossings_bounded<'a>(paths: impl IntoIterator<Item = &'a BezPath>) -> bool {
-    let mut events = Vec::new();
-    let mut ys = Vec::new();
-    for b in paths.into_iter().flat_map(|p| p.segments().map(|s| s.bounding_box())) {
-        if !b.is_finite() || b.x0 > b.x1 || b.y0 > b.y1 {
-            return false;
-        }
-        ys.extend([b.y0, b.y1]);
-        events.push((b.x0, true, b.y0, b.y1));
-        events.push((b.x1, false, b.y0, b.y1));
-    }
-    ys.sort_unstable_by(f64::total_cmp);
-    ys.dedup();
-    // Equal coordinates touch. Start events precede ends, even at signed zero.
-    events.sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal).then_with(|| b.1.cmp(&a.1)));
-    let mut starts = Endpoints(vec![0; ys.len() + 1]);
-    let mut ends = Endpoints(vec![0; ys.len() + 1]);
-    let mut pairs = 0usize;
-    for (_, add, bottom, top) in events {
-        let lo = ys.partition_point(|&y| y < bottom);
-        let hi = ys.partition_point(|&y| y < top);
-        if add {
-            pairs = pairs.saturating_add(starts.before(hi + 1) - ends.before(lo));
-            if pairs > MAX_SEGMENT_PAIRS {
-                return false;
-            }
-        }
-        starts.change(lo, add);
-        ends.change(hi, add);
-    }
-    true
-}
-
 #[cfg(test)]
 #[test]
 fn vertically_disjoint_contours_do_not_exhaust_the_crossing_limit() {
-    let paths: Vec<_> = (0..3100)
-        .map(|i| {
-            let y = f64::from(i) * 3.0;
-            kurbo::Rect::new(0.0, y, 10.0, y + 1.0).to_path(0.1)
-        })
-        .collect();
-    assert!(crossings_bounded(&paths));
-    assert!(!crossings_bounded(std::iter::repeat_n(&paths[0], 6000)));
+    // Thousands of contours stacked in one x-range never touch, so none of them counts as a
+    // crossing and every one comes back.
+    let mut stack = BezPath::new();
+    for i in 0..3100 {
+        let y = f64::from(i) * 3.0;
+        stack.extend(kurbo::Rect::new(0.0, y, 10.0, y + 1.0).to_path(0.1));
+    }
+    let out = normalize(&stack, FillRule::NonZero);
+    assert_eq!(out.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count(), 3100);
 }
 
 /// The most work the sweep may do (segment comparisons, position checks, searches of the sweep
 /// line and visits of horizontal segments; a release build makes about 17 million a second)
-/// before the input counts as too tangled. The box scan bounds candidate pairs, not actual
-/// crossings: thousands of long segments in general position pass it while crossing each other
-/// tens of millions of times.
+/// before the input counts as too tangled. The work counts real sweep activity, so input without
+/// crossings stays cheap however its segments' boxes overlap, and thousands of long segments in
+/// general position that cross each other millions of times are stopped.
 const MAX_SWEEP_WORK: u64 = 100_000_000;
 
 /// The most output the sweep may hold, in units: each output segment takes one unit plus one for
@@ -291,10 +227,6 @@ impl Arrangement {
         if !closed.iter().all(finite) {
             return None;
         }
-        if !crossings_bounded(&closed) {
-            log::warn!("path boolean: the paths cross each other in too many places; not combined");
-            return None;
-        }
         let eps = eps_for(&closed);
         let tagged = closed.iter().enumerate().map(|(i, p)| (p, i));
         let top: Topology<Multi> = sweep(tagged, eps, "the paths cross each other in too many places; not combined")?;
@@ -315,10 +247,6 @@ impl Arrangement {
 pub(crate) fn normalize_contours(p: &BezPath, rule: FillRule) -> Option<Contours> {
     let bp = close_subpaths(p);
     if !finite(&bp) {
-        return None;
-    }
-    if !crossings_bounded([&bp]) {
-        log::warn!("path boolean: the path crosses itself in too many places; not normalized");
         return None;
     }
     let top: Topology<i32> = sweep([(&bp, ())], eps_for([&bp]), "the path crosses itself in too many places; not normalized")?;
@@ -530,32 +458,48 @@ mod tests {
 
     #[test]
     fn a_tangle_of_long_segments_is_refused_before_the_sweep() {
-        // 12,000 long lines, all of whose boxes overlap: 72 million pairs, and the sweep would
-        // keep a record for each crossing. The scan stops long before that.
+        // 4,000 long lines in general position (the crossing points differ, none is shared by
+        // all): every pair crosses once, 8 million crossings, more than the output budget.
         let mut tangle = BezPath::new();
-        for i in 0..12_000 {
-            let y = f64::from(i) * 0.005;
+        for i in 0..4_000u32 {
+            let y = f64::from(i) * 0.01;
+            let jitter = f64::from(i * i % 101) * 1e-3;
             tangle.move_to((0.0, y));
-            tangle.line_to((100.0, 60.0 - y));
+            tangle.line_to((100.0, 60.0 - y + jitter));
         }
-        assert!(!crossings_bounded([&tangle]));
         assert!(normalize(&tangle, FillRule::NonZero).elements().is_empty());
         assert!(boolean_n(&[(tangle, FillRule::NonZero)], |m| m[0]).elements().is_empty());
-        // A plain shape is not affected.
-        let mut square = BezPath::new();
-        square.move_to((0.0, 0.0));
-        square.line_to((10.0, 0.0));
-        square.line_to((10.0, 10.0));
-        square.line_to((0.0, 10.0));
-        square.close_path();
-        assert!(crossings_bounded([&square]));
+    }
+
+    #[test]
+    fn a_large_grid_of_disjoint_shapes_still_combines() {
+        // Boxes stacked in one column overlap in x but are far apart in y, and nothing crosses.
+        let n = 30;
+        let dots: Vec<(BezPath, FillRule)> = (0..n * n)
+            .map(|i| {
+                let (col, row) = (f64::from(i % n), f64::from(i / n));
+                (kurbo::Circle::new((col * 10.0, row * 10.0), 3.0).to_path(0.1), FillRule::NonZero)
+            })
+            .collect();
+        let merged = boolean_n(&dots, |m| m.iter().any(|&b| b));
+        assert_eq!(merged.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count(), dots.len());
+    }
+
+    #[test]
+    fn nested_shapes_that_never_cross_are_not_refused() {
+        // 500 nested rectangles: every segment box overlaps most others, and nothing crosses.
+        let rects: Vec<(BezPath, FillRule)> = (0..500)
+            .map(|i| (kurbo::Rect::new(f64::from(i), f64::from(i), 10_000.0 - f64::from(i), 10_000.0 - f64::from(i)).to_path(0.1), FillRule::NonZero))
+            .collect();
+        let merged = boolean_n(&rects, |m| m.iter().any(|&b| b));
+        assert!(!merged.elements().is_empty());
     }
 
     #[test]
     fn crossings_past_the_sweep_budget_are_refused() {
-        // 200 squares, each one unit down and right of the one before: 800 segments pass the box
-        // scan with room to spare, but the windings of the output segments hold an entry for every
-        // square that covers them, which passes MAX_TOPOLOGY_UNITS. The sweep's own limit refuses it.
+        // 200 squares, each one unit down and right of the one before: 800 segments are few, but
+        // the windings of the output segments hold an entry for every square that covers them,
+        // which passes MAX_TOPOLOGY_UNITS. The sweep's own limit refuses it.
         let k = 200;
         let squares: Vec<(BezPath, FillRule)> = (0..k)
             .map(|i| {
@@ -563,7 +507,6 @@ mod tests {
                 (kurbo::Rect::new(i, i, f64::from(k) + i, f64::from(k) + i).to_path(0.1), FillRule::NonZero)
             })
             .collect();
-        assert!(crossings_bounded(squares.iter().map(|(p, _)| p)));
         assert!(Arrangement::new(&squares).is_none());
     }
 
