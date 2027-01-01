@@ -59,6 +59,8 @@ struct State {
     /// Held by the thread reading a file, so the others asking for it wait instead of reading it
     /// too.
     loading: HashMap<String, Arc<Mutex<()>>>,
+    /// How many times a file was forgotten (or all were): what was being read meanwhile isn't kept.
+    forgets: u64,
 }
 
 impl State {
@@ -153,6 +155,7 @@ impl PsdDocs {
 
     fn load(&self, path: &str, read: impl FnOnce() -> (Result<Arc<[u8]>>, ReadFile), cap: usize) -> (Result<Loaded>, ReadFile) {
         let started = tick();
+        let forgets = self.state().forgets;
         let (bytes, file) = read();
         let bytes = match bytes {
             Ok(b) => b,
@@ -171,20 +174,38 @@ impl PsdDocs {
             let used = tick();
             let doc = Doc { psd: psd.clone(), source, file: file.clone(), bytes: size, used, cost_us: used.saturating_sub(started) };
             let mut s = self.state();
-            s.docs.insert(path.to_string(), doc);
-            s.trim(cap);
+            let keep = s.forgets == forgets;
+            if keep {
+                s.docs.insert(path.to_string(), doc);
+                s.trim(cap);
+            }
             drop(s);
-            Accountant::global().note_growth(size);
+            if keep {
+                Accountant::global().note_growth(size);
+            }
         }
         (Ok(Loaded::Psd(psd)), file)
     }
 
+    /// What `draw` makes of `psd`, a document from [`PsdDocs::get`]. One that is being drawn from
+    /// can't be dropped, so the documents are brought within `cap` bytes afterwards.
+    pub(crate) fn draw<T>(&self, psd: Arc<Psd>, cap: impl FnOnce() -> usize, draw: impl FnOnce(&Psd) -> T) -> T {
+        let drawn = draw(&psd);
+        drop(psd);
+        self.trim(cap());
+        drawn
+    }
+
     pub(crate) fn forget(&self, path: &str) {
-        self.state().docs.remove(path);
+        let mut s = self.state();
+        s.docs.remove(path);
+        s.forgets = s.forgets.wrapping_add(1);
     }
 
     pub(crate) fn clear(&self) {
-        self.state().docs.clear();
+        let mut s = self.state();
+        s.docs.clear();
+        s.forgets = s.forgets.wrapping_add(1);
     }
 
     /// [`State::trim`].
@@ -205,5 +226,52 @@ impl MemoryHolder for PsdDocs {
     }
     fn drop_oldest(&self) -> usize {
         self.state().drop_oldest()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(size: u32) -> Arc<[u8]> {
+        use effectcraft_psd::write::{WDoc, WLayer, write};
+        let mut doc = WDoc::new(size, size);
+        doc.layers = vec![WLayer::solid("L", effectcraft_psd::Rect::new(0, 0, size as i32, size as i32), [1.0, 0.0, 0.0, 1.0])];
+        write(&doc).into()
+    }
+
+    /// The document of `bytes` at `path`, with `meanwhile` happening while it is read.
+    fn open(docs: &PsdDocs, path: &str, bytes: &Arc<[u8]>, cap: usize, meanwhile: impl FnOnce()) -> Arc<Psd> {
+        let read = || {
+            meanwhile();
+            (Ok(bytes.clone()), ReadFile::new(path, FileStamp::Virtual))
+        };
+        match docs.get(path, || Some(Source::Memory(bytes.clone())), read, cap).0.unwrap() {
+            Loaded::Psd(psd) => psd,
+            Loaded::Other(_) => panic!("a Photoshop file"),
+        }
+    }
+
+    #[test]
+    fn a_file_reloaded_or_purged_while_it_is_read_is_not_kept() {
+        let (docs, bytes) = (PsdDocs::default(), file(8));
+        open(&docs, "a.psd", &bytes, usize::MAX, || docs.forget("a.psd"));
+        assert_eq!(docs.bytes(), 0, "reloaded");
+        open(&docs, "a.psd", &bytes, usize::MAX, || docs.clear());
+        assert_eq!(docs.bytes(), 0, "purged");
+        open(&docs, "a.psd", &bytes, usize::MAX, || ());
+        assert!(docs.bytes() > 0);
+    }
+
+    #[test]
+    fn files_drawn_at_once_are_within_the_cap_afterwards() {
+        let (docs, bytes) = (PsdDocs::default(), file(8));
+        let cap = bytes.len();
+        let all = ["a.psd", "b.psd", "c.psd"].map(|p| open(&docs, p, &bytes, cap, || ()));
+        assert!(docs.bytes() > cap, "each is in use");
+        for psd in all {
+            docs.draw(psd, || cap, |_| ());
+        }
+        assert!(docs.bytes() <= cap);
     }
 }

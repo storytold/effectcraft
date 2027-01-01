@@ -2278,7 +2278,8 @@ impl Inner {
             let (loaded, file) = self.psds.get(path, || self.psd_source(path), || self.read_file(path), Self::psd_cap(self.budget()));
             reads::note(file);
             match loaded? {
-                Loaded::Psd(psd) => return crate::layered::decode_psd(path, &psd, footage, op),
+                // (the cap as it is once drawn: the budget can change meanwhile)
+                Loaded::Psd(psd) => return self.psds.draw(psd, || Self::psd_cap(self.budget()), |psd| crate::layered::decode_psd(path, psd, footage, op)),
                 Loaded::Other(bytes) => bytes,
             }
         } else {
