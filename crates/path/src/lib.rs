@@ -530,6 +530,54 @@ mod tests {
         }
     }
 
+    /// A 20 × 10 picture of `d`, and the same with a contour far off to the right that sends the
+    /// fill through the clipping route without showing. `on` follows `d` with no move between them,
+    /// which the SVG reader would put in.
+    fn near_and_with_a_far_contour(d: &str, on: &[PathEl], far: f64) -> [Mask; 2] {
+        let mut near = BezPath::from_svg(d).unwrap();
+        near.extend(on.iter().copied());
+        let far = BezPath::from_svg(&format!("M{far},0 L{far},5 L{},5 Z", far * 2.0)).unwrap();
+        let fill = |paths: &[BezPath]| fill_coverage(paths, &Mat3::IDENTITY, 20, 10, FillRule::NonZero);
+        [fill(std::slice::from_ref(&near)), fill(&[near, far])]
+    }
+
+    #[test]
+    fn a_far_contour_leaves_the_visible_ones_alone() {
+        let p = Point::new;
+        let line_on = [PathEl::LineTo(p(0.0, 10.0)), PathEl::ClosePath];
+        let curve_on = [PathEl::QuadTo(p(20.0, 2.0), p(16.0, 9.0)), PathEl::ClosePath];
+        for (what, d, on) in [
+            ("a curve", "M2,8 Q10,-8 18,8 Z", &[][..]),
+            ("a cubic", "M2,9 C2,-4 18,-4 18,9 Z", &[][..]),
+            ("a line right after a close", "M0,0 L10,0 L10,10 Z", &line_on[..]),
+            ("a curve right after a close", "M4,2 L8,2 L8,6 Z", &curve_on[..]),
+        ] {
+            for far in [5e6, 1e12, 1e18] {
+                let [alone, with_far] = near_and_with_a_far_contour(d, on, far);
+                let worst = alone.data.iter().zip(&with_far.data).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+                // The rasteriser's own curves are up to 0.17 from the exact coverage, this route 0.09.
+                assert!(worst < 0.3, "{what}, other contour at {far}: a pixel is {worst} off");
+            }
+        }
+    }
+
+    #[test]
+    fn a_far_larger_shape_keeps_its_slanted_and_round_edges_in_place() {
+        for size in [1e7, 1e12, 1e18] {
+            let below = BezPath::from_svg(&format!("M-{size},-{size} L{size},{size} L{size},-{size} Z")).unwrap();
+            let m = fill_coverage(&[below], &Mat3::IDENTITY, 20, 10, FillRule::NonZero);
+            assert!(m.data[9 * 20 + 5] < 0.01 && m.data[5 * 20 + 9] > 0.99, "{size}: the edge runs along y = x");
+        }
+        // A circle so large that its left edge is a straight line through x = 10.
+        for r in [1e7, 1e10, 1e12] {
+            let m = fill_coverage(&[ellipse([2.0 * r, 2.0 * r], [10.0 + r, 5.0])], &Mat3::IDENTITY, 20, 10, FillRule::NonZero);
+            assert!(
+                m.data.chunks(20).all(|row| row[..9].iter().all(|&v| v < 0.01) && row[11..].iter().all(|&v| v > 0.99)),
+                "radius {r}: the edge is at x = 10"
+            );
+        }
+    }
+
     #[test]
     fn rect_coverage_area() {
         let r = rect([20.0, 10.0], [50.0, 50.0], 0.0);
