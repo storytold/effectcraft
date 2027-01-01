@@ -73,9 +73,10 @@ EffectCraft is an open-source, Rust-native motion-graphics and compositing app (
 - Progress docs: [`ROADMAP.md`](ROADMAP.md), [`docs/gaps.md`](docs/gaps.md) (ranked work list), [`docs/target-app-parity.md`](docs/target-app-parity.md). Other docs: [`CONTRIBUTING.md`](CONTRIBUTING.md), [`docs/testing.md`](docs/testing.md), [`docs/agents.md`](docs/agents.md) (driving the app over MCP and the control channel), [`docs/control-protocol.md`](docs/control-protocol.md), [`docs/contributors.md`](docs/contributors.md).
 
 ### Checks
-For the crates you changed: `cargo fmt`, `cargo clippy -p <crate> --all-targets`, `cargo test -p <crate>`, or `cargo xtask ci --affected` (the gates scoped to the crates a change can affect). Full `cargo xtask ci`: audio backend, fmt, clippy, tests, pdf-deps, lock-patches, layers, budget file, assets, test-binaries, wasm.
+For the crates you changed: `cargo fmt`, `cargo clippy -p <crate> --all-targets`, `cargo test -p <crate>`, or `cargo xtask ci --affected` (the gates scoped to the crates a change can affect). Full `cargo xtask ci`: audio backend, fmt, clippy, tests, pdf-deps, lock-patches, layers, widgets, budget file, assets, test-binaries, wasm.
 Run `cargo xtask ci --affected` before the first push: every push reruns the CI gate. A cold test build takes 5-10 minutes, so run builds and tests in the background and scoped to the crates you changed; leave the full workspace run to CI.
 A pull request titled `fix(`, `fix:` or `fix!:`, or labelled `bug`, also runs red-check in CI: "not proven" fails the gate, and a maintainer can add `red-check-exempt` ([`docs/testing.md`](docs/testing.md#a-bug-fixs-test-fails-without-the-fix)).
+`cargo xtask widgets` reads the UI sources named in `design-lint.toml` with the suite's design lint and holds each file's literal sizes, named colour constants, style changes and stock tooltips at the counts in `design-lint.baseline.toml`, which may fall and never rise (`--list` prints them, `--write` records a lower count). Take sizes and colours from theme tokens and tooltips from craft-ui; content that is not chrome keeps its value with a `// design: allow(<reason>)` marker.
 A craft-libs `rev` move is its own PR, opened before the change that needs it; before pushing it, run `cargo xtask pdf-deps`, `cargo xtask lock-patches` and `cargo check --workspace`.
 
 ### Paths and conventions

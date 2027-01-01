@@ -2,7 +2,7 @@
 
 ```sh
 cargo test --workspace     # everything
-cargo xtask ci             # audio backend, fmt, clippy -D warnings, tests, pdf-deps, lock-patches, layers, budget file, assets, test-binaries, wasm
+cargo xtask ci             # audio backend, fmt, clippy -D warnings, tests, pdf-deps, lock-patches, layers, widgets, budget file, assets, test-binaries, wasm
 cargo xtask ci --affected  # the same gates, scoped to crates your change can affect
 cargo xtask ci --lint      # every check except running the tests (CI's `lint` leg); --tests: the tests
 ```
