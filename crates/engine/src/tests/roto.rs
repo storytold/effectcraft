@@ -586,6 +586,30 @@ fn a_failed_tracker_is_not_reported_as_dropped_tracking() {
     assert!(!said.iter().any(|(m, _)| m.contains("changed while propagating")), "nothing was tracked, so nothing was dropped: {said:?}");
 }
 
+/// A correction painted while Propagate runs keeps the frames it leaves alone only when the input held: the
+/// frames' own keys do not cover the input, so a change of it as well still drops all of the tracking.
+#[test]
+fn a_correction_painted_while_the_input_changes_saves_no_tracking() {
+    hold_roto_cache_test_lock();
+    let (mut s, clip, uid) = painted(center, "disk-corrected-late-input.mov");
+    s.execute("roto.span", json!({"layer": clip.0, "end": 3})).unwrap();
+    as_hlg(&mut s, clip);
+    let gate = Gate::install(&mut s);
+    effectcraft_effects::roto::set_model(Some(Arc::new(Exact)));
+    let _model = ClearModel;
+    s.execute_checked("roto.propagate", json!({"layer": clip.0, "direction": "both"})).unwrap();
+    gate.wait_running();
+    tone_map_off(&mut s, clip);
+    correct(&mut s, clip, 3);
+    gate.release();
+    finish_job(&mut s);
+    let said = toasts(&mut s);
+    assert!(said.iter().any(|(m, _)| m.contains("changed while propagating")), "the job did not say why it dropped its tracking: {said:?}");
+    assert!(!said.iter().any(|(m, _)| m.contains("tracked frame(s) kept")), "frames made from the superseded input were kept: {said:?}");
+    let g = s.active_comp().unwrap().layer(clip).unwrap().props.find_group(uid).unwrap();
+    assert!(crate::roto::str_of(g, effectcraft_effects::roto::TRACKED).is_empty(), "tracking made from the superseded input was saved");
+}
+
 /// An instance saved with strokes and no Input Key (an older release's, say): the first edit during
 /// the job fills the key in for the same frames, which must not drop the job's result.
 #[test]
@@ -593,17 +617,16 @@ fn propagate_is_kept_when_an_edit_only_fills_in_an_empty_key() {
     let (mut s, clip, uid) = painted(center, "disk-empty-key.mov");
     s.execute("roto.span", json!({"layer": clip.0, "end": 3})).unwrap();
     let cid = s.active_comp_id().unwrap();
-    s.edit("forget the input key", None, |p, _| {
-        let g = p.comp_mut(cid).unwrap().layer_mut(clip).unwrap().props.find_group_mut(uid).unwrap();
-        g.get_mut(effectcraft_effects::roto::INPUT_KEY).unwrap().value = effectcraft_keyframe::Value::Str(String::new());
-        Ok(())
-    })
-    .unwrap();
+    // Not through an edit: an edit's sync would fill the key in again at once.
+    let g = Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().layer_mut(clip).unwrap().props.find_group_mut(uid).unwrap();
+    g.get_mut(effectcraft_effects::roto::INPUT_KEY).unwrap().value = effectcraft_keyframe::Value::Str(String::new());
     let gate = Gate::install(&mut s);
     effectcraft_effects::roto::set_model(Some(Arc::new(Exact)));
     let _model = ClearModel;
     s.execute_checked("roto.propagate", json!({"layer": clip.0, "direction": "both"})).unwrap();
     gate.wait_running();
+    let g = s.active_comp().unwrap().layer(clip).unwrap().props.find_group(uid).unwrap();
+    assert!(crate::roto::str_of(g, effectcraft_effects::roto::INPUT_KEY).is_empty(), "the job did not start with an empty key");
     // An edit that leaves the frames as they are: the next sync saves the key they give.
     s.edit("an unrelated edit", None, |_, _| Ok(())).unwrap();
     gate.release();
@@ -1373,6 +1396,159 @@ fn saved_project(name: &str) -> (Session, LayerId, u64, String) {
     let saved = std::fs::read_to_string(&path).unwrap();
     assert!(saved.contains("sam2.1-hiera-tiny"), "the project file carries the tracking and the model that made it");
     (s, clip, uid, path)
+}
+
+/// A stand-in tracker that follows the disc like [`Exact`], recording the frames it is asked for, and that starts
+/// only once `go` lets it (when it has one).
+#[derive(Default)]
+struct Watched {
+    asked: std::sync::Mutex<Vec<i64>>,
+    go: Option<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl effectcraft_segment::MaskModel for Watched {
+    fn info(&self) -> &'static effectcraft_segment::ModelInfo {
+        &effectcraft_segment::SAM2_TINY
+    }
+    fn segment(&self, _: &[[f32; 3]], _: usize, _: usize, _: &effectcraft_segment::Prompt) -> effectcraft_segment::Result<Vec<f32>> {
+        Err("no weights".into())
+    }
+    fn tracker(&self) -> Option<&dyn effectcraft_segment::ObjectTracker> {
+        Some(self)
+    }
+}
+
+impl effectcraft_segment::ObjectTracker for Watched {
+    fn track(
+        &self,
+        req: &effectcraft_segment::TrackRequest,
+        frame: &mut dyn FnMut(i64) -> Option<std::sync::Arc<effectcraft_segment::ClipFrame>>,
+        cancel: &dyn Fn() -> bool,
+        out: &mut dyn FnMut(usize, i64, effectcraft_segment::TrackedFrame),
+    ) -> effectcraft_segment::Result<()> {
+        if let Some(go) = &self.go {
+            let _ = go.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recv();
+        }
+        self.asked.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(req.first..req.first + req.count as i64);
+        effectcraft_segment::ObjectTracker::track(&Exact, req, frame, cancel, out)
+    }
+}
+
+/// A foreground stroke across the disc on frame `f`.
+fn correct(s: &mut Session, clip: LayerId, f: u32) {
+    let c = center(f);
+    s.execute_checked("roto.stroke", json!({"layer": clip.0, "frame": f, "points": line([c[0] - 10.0, c[1]], [c[0] + 10.0, c[1]]), "radius": 4})).unwrap();
+}
+
+/// The frames that have a matte without computing one (after `forget`: those the saved tracking gives).
+fn computed(s: &mut Session, clip: LayerId) -> Vec<i64> {
+    let st = s.execute("roto.status", json!({"layer": clip.0})).unwrap();
+    serde_json::from_value(st["computed"].clone()).unwrap()
+}
+
+/// After reopening, a correction on frame 15 tracks only frames 15 to 20 again: the saved tracking of the
+/// frames it does not change still applies.
+#[test]
+fn a_correction_after_reopening_tracks_again_only_the_frames_it_changes() {
+    // An absolute footage path: opening a project resolves a relative one, which is another input.
+    let dir = std::env::temp_dir().join(format!("ec-roto-corrected-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (mut s, clip, uid) = painted(center, &dir.join("disk-corrected.mov").to_string_lossy());
+    effectcraft_effects::roto::set_model(Some(std::sync::Arc::new(Exact)));
+    let r = s.execute_checked("roto.propagate", json!({"layer": clip.0, "direction": "both", "wait": true}));
+    effectcraft_effects::roto::set_model(None);
+    assert_eq!(r.unwrap()["frames"], 21);
+    let path = dir.join("tracked.ecproj").to_string_lossy().to_string();
+    s.execute_checked("file.saveAs", json!({"path": path})).unwrap();
+    forget(&s, clip, uid);
+    let mut s2 = Session::default();
+    s2.execute_checked("file.open", json!({"path": path})).unwrap();
+    s2.footage = s.footage.clone();
+    correct(&mut s2, clip, 15);
+    assert_eq!(computed(&mut s2, clip), (0..15).collect::<Vec<i64>>(), "the frames before the correction keep their tracking");
+    let tracker = std::sync::Arc::new(Watched::default());
+    effectcraft_effects::roto::set_model(Some(tracker.clone() as std::sync::Arc<dyn effectcraft_segment::MaskModel>));
+    let r = s2.execute_checked("roto.propagate", json!({"layer": clip.0, "direction": "both", "wait": true}));
+    effectcraft_effects::roto::set_model(None);
+    r.unwrap();
+    let asked = tracker.asked.lock().unwrap().clone();
+    assert!(!asked.is_empty() && asked.iter().all(|f| *f >= 15), "only the changed frames are tracked again: {asked:?}");
+    forget(&s2, clip, uid);
+    assert_eq!(computed(&mut s2, clip), (0..=20).collect::<Vec<i64>>(), "and every frame is saved");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A correction painted while Propagate runs: the frames it leaves alone are saved, and the message says how
+/// many of the tracked frames were kept.
+#[test]
+fn a_correction_painted_while_propagate_runs_keeps_the_frames_it_leaves_alone() {
+    let (mut s, clip, uid) = painted(center, "disk-corrected-mid-run.mov");
+    let (go, gate) = std::sync::mpsc::channel();
+    let tracker = Watched { go: Some(std::sync::Mutex::new(gate)), ..Default::default() };
+    effectcraft_effects::roto::set_model(Some(std::sync::Arc::new(tracker)));
+    s.execute_checked("roto.propagate", json!({"layer": clip.0, "direction": "both"})).unwrap();
+    correct(&mut s, clip, 15);
+    go.send(()).unwrap();
+    let t0 = std::time::Instant::now();
+    while s.roto_job.is_some() {
+        assert!(t0.elapsed().as_secs() < 300);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        s.poll_roto(false);
+    }
+    effectcraft_effects::roto::set_model(None);
+    forget(&s, clip, uid);
+    assert_eq!(computed(&mut s, clip), (0..15).collect::<Vec<i64>>(), "the frames before the correction are saved");
+    let told = s.events.iter().any(|e| matches!(e, crate::Event::Toast { message, error: false } if message.contains("15 of 21")));
+    assert!(told, "{:?}", s.events);
+}
+
+/// The same with Search Radius animated: the frames are kept under the value Propagate used, not the one stored
+/// under the keyframes.
+#[test]
+fn a_correction_painted_while_propagate_runs_keeps_its_frames_with_an_animated_setting() {
+    let (mut s, clip, uid) = painted(center, "disk-corrected-mid-run-animated.mov");
+    for (time, value) in [(0.0, 30.0), (1.0, 40.0)] {
+        s.execute_checked("prop.addKey", json!({"layer": clip.0, "path": "effects/#1/rotoBrushPropagation/searchRadius", "time": time, "value": value}))
+            .unwrap();
+    }
+    let (go, gate) = std::sync::mpsc::channel();
+    let tracker = Watched { go: Some(std::sync::Mutex::new(gate)), ..Default::default() };
+    effectcraft_effects::roto::set_model(Some(std::sync::Arc::new(tracker)));
+    s.execute_checked("roto.propagate", json!({"layer": clip.0, "direction": "both"})).unwrap();
+    correct(&mut s, clip, 15);
+    go.send(()).unwrap();
+    let t0 = std::time::Instant::now();
+    while s.roto_job.is_some() {
+        assert!(t0.elapsed().as_secs() < 300);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        s.poll_roto(false);
+    }
+    effectcraft_effects::roto::set_model(None);
+    forget(&s, clip, uid);
+    let told = s.events.iter().any(|e| matches!(e, crate::Event::Toast { message, error: false } if message.contains("15 of 21")));
+    assert!(told, "{:?}", s.events);
+}
+
+/// A second object prompted on frame 15 in the same session leaves the chain keys of the frames before it alone, but
+/// the tracker follows it on those frames too: Propagate tracks them again, not only the frames from 15 on.
+#[test]
+fn a_new_object_in_the_same_session_is_tracked_on_every_frame() {
+    let (mut s, clip, _) = painted(center, "disk-new-object.mov");
+    correct(&mut s, clip, 10);
+    effectcraft_effects::roto::set_model(Some(std::sync::Arc::new(Exact)));
+    let r = s.execute_checked("roto.propagate", json!({"layer": clip.0, "direction": "both", "wait": true}));
+    effectcraft_effects::roto::set_model(None);
+    r.unwrap();
+    let c = center(15);
+    s.execute_checked("roto.stroke", json!({"layer": clip.0, "frame": 15, "object": 1, "points": line([c[0] - 5.0, c[1]], [c[0] + 5.0, c[1]]), "radius": 3}))
+        .unwrap();
+    let tracker = std::sync::Arc::new(Watched::default());
+    effectcraft_effects::roto::set_model(Some(tracker.clone() as std::sync::Arc<dyn effectcraft_segment::MaskModel>));
+    let r = s.execute_checked("roto.propagate", json!({"layer": clip.0, "direction": "both", "wait": true}));
+    effectcraft_effects::roto::set_model(None);
+    r.unwrap();
+    let asked = tracker.asked.lock().unwrap().clone();
+    assert!(asked.contains(&0), "the frames before the new object's prompt are tracked again: {asked:?}");
 }
 
 /// A tracker that emits a completed frame before failing.
