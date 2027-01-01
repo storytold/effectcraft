@@ -63,9 +63,13 @@ impl GatedFrames {
             h.state().request_frame(cid, f, scale);
         }
         while h.state().frames.dispatch_remote() != 0 {}
+        self.finish_pending(|frame| frames.contains(&frame));
+    }
+
+    fn finish_pending(&self, release: impl Fn(i64) -> bool) {
         let pending = std::mem::take(&mut *self.pending.lock().unwrap());
         for (frame, width, height, done) in pending {
-            if frames.contains(&frame) {
+            if release(frame) {
                 let rgba = vec![0; (width as usize).saturating_mul(height as usize).saturating_mul(4)];
                 done(Ok(RemoteFrame { width, height, pixels: RemotePixels::Rgba8(rgba), ms: 1.0 }));
             } else {
@@ -77,9 +81,7 @@ impl GatedFrames {
     /// Drop everything queued without caching it (the warm-up passes request viewer frames).
     fn discard(&self, h: &mut Harness<'_, EffectcraftApp>) {
         while h.state().frames.dispatch_remote() != 0 {}
-        for (_, _, _, done) in std::mem::take(&mut *self.pending.lock().unwrap()) {
-            done(Err("held back by the test renderer".into()));
-        }
+        self.finish_pending(|_| false);
     }
 }
 
@@ -392,6 +394,8 @@ fn no_device_plays_the_picture_and_stop_ends_the_wait() {
     let fake = Fake::default();
     let (mut app, cid) = setup_long(true, &fake, 10.0);
     app.hooks.audio_device = Some(Box::new(|_| None));
+    let gate = GatedFrames::default();
+    app.frames.set_remote(Some(Arc::new(gate.clone())));
     let mut h = Harness::builder()
         .with_size(egui::vec2(1400.0, 900.0))
         .with_step_dt(1.0 / 30.0)
@@ -399,19 +403,22 @@ fn no_device_plays_the_picture_and_stop_ends_the_wait() {
         .build_eframe(|_| app);
     h.state_mut().use_manual_clock();
     h.run_steps(2);
+    gate.discard(&mut h);
     let now = h.state().now();
     h.state_mut().play(now);
     assert!(h.state().playback.starting);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while h.state().playback.starting && std::time::Instant::now() < deadline {
-        step(&mut h);
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    step(&mut h);
+    assert!(h.state().playback.starting && h.state().playback.waiting && h.state().audio.is_none(), "waiting for the opening frames");
+    while h.state().frames.dispatch_remote() != 0 {}
+    gate.finish_pending(|_| true);
+    step(&mut h);
     assert!(!h.state().playback.starting && h.state().audio.is_none() && h.state().playback.playing, "no device: the picture plays alone");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while frame(&h, cid) == 0 && std::time::Instant::now() < deadline {
+    assert_eq!(frame(&h, cid), 0, "the picture starts on the first frame");
+    for _ in 0..30 {
         step(&mut h);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        if frame(&h, cid) > 0 {
+            break;
+        }
     }
     assert!(frame(&h, cid) > 0, "from the first frame on");
     // Stop while preparing.
@@ -419,16 +426,21 @@ fn no_device_plays_the_picture_and_stop_ends_the_wait() {
     let now = h.state().now();
     let device = fake.clone();
     h.state_mut().hooks.audio_device = Some(Box::new(move |_| Some(Box::new(device.clone()) as Box<dyn AudioDevice>)));
+    gate.discard(&mut h);
     h.state().frames.clear();
     h.state_mut().play(now);
     // One step into preparing: the frames ahead are requested and it waits for them.
     step(&mut h);
     assert!(h.state().playback.starting && h.state().playback.waiting && h.state().audio.is_none(), "preparing");
+    while h.state().frames.dispatch_remote() != 0 {}
+    let first = frame(&h, cid);
+    let series = h.state().shown_series(cid);
     h.state_mut().stop();
-    // The renders it queued finish after Stop: they must not start the sound.
+    // Finish only the requests already in flight at Stop.
+    gate.finish_pending(|_| true);
+    assert!(h.state().frames.cached_frames(&series).contains(&first), "the opening frame arrived after Stop");
     for _ in 0..30 {
         step(&mut h);
-        std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert!(!h.state().playback.playing && !h.state().playback.starting && h.state().audio.is_none(), "Stop while preparing: nothing plays");
     assert!(fake.0.lock().unwrap().0.is_none(), "the output never opened");

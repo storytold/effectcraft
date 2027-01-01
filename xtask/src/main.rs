@@ -1,7 +1,10 @@
-//! Workspace automation: `cargo xtask <layers|assets|test-binaries|pdf-deps|lock-patches|aep-corpus|wasm|web|ico|ci>`.
+//! Workspace automation: `cargo xtask <layers|widgets|assets|test-binaries|pdf-deps|lock-patches|aep-corpus|wasm|web|ico|ci>`.
 //!
 //! - `layers`: enforces the dependency layering of `docs/architecture.md` §1 (downward-only edges,
 //!   listed same-layer edges, no UI/OS crates below L5).
+//! - `widgets [--list|--write]`: the suite's design lint (craft-design-lint) over the sources `design-lint.toml`
+//!   names: literal sizes, named colour constants, style changes and stock tooltips, each file's count held at
+//!   `design-lint.baseline.toml`. `--list` prints every finding; `--write` records lower counts.
 //! - `wasm`: `cargo check --target wasm32-unknown-unknown` for every crate in L0–L4, the egui UI
 //!   and the web app.
 //! - `web [--dev] [--serve PORT]`: build the web app (`apps/effectcraft-web`) into
@@ -15,7 +18,7 @@
 //!   `crates/aep/tests/fixtures/corpus.lock`, verify every file's SHA-256, install into `corpus/aep`.
 //! - `ico <out.ico> <in.png>…`: pack PNGs into a Windows `.ico` (used by `packaging/icons.sh`).
 //! - `ci`: fmt check, clippy -D warnings, tests (`cargo nextest run` when installed) and doctests,
-//!   PDF dependency policy, lock patches, layers, assets, test binaries, wasm. Everything builds in the dev profile.
+//!   PDF dependency policy, lock patches, layers, widgets, assets, test binaries, wasm. Everything builds in the dev profile.
 //!   On CI (`CI` set) the tests run with `EFFECTCRAFT_REQUIRE_GPU=1`, so a runner without a GPU
 //!   adapter fails the GPU tests (effectcraft-gpu, ui-egui and sam2) instead of passing them as skips;
 //!   sam2's still skip on an adapter SAM 2 refuses, such as lavapipe (`ci_required_env`, docs/testing.md).
@@ -202,6 +205,38 @@ fn repo_files() -> Result<Vec<String>, String> {
 
 fn is_asset(path: &str) -> bool {
     std::path::Path::new(path).extension().and_then(std::ffi::OsStr::to_str).is_some_and(|e| ASSET_EXT.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// The design-lint counts each checked file had when the check was added. A count may fall, never rise.
+const DESIGN_BASELINE: &str = "design-lint.baseline.toml";
+
+/// Holds the UI's literal sizes, named colour constants, style changes and stock tooltips at their baseline, with the
+/// suite's checker (craft-design-lint) over the sources `design-lint.toml` names. `--list` prints every finding.
+/// `--write` records the counts again: use it after removing findings, never to admit one.
+pub(crate) fn widgets(option: Option<&str>) -> Result<(), String> {
+    use craft_design_lint::{Baseline, Config, check};
+    let root = root();
+    let text = |e: craft_design_lint::Error| e.to_string();
+    let config = Config::load(&root.join("design-lint.toml")).map_err(text)?;
+    let baseline = root.join(DESIGN_BASELINE);
+    match option {
+        Some("--write") => {
+            let report = check(&config, &root).map_err(text)?;
+            std::fs::write(&baseline, Baseline::from_report(&report).to_toml()).map_err(|e| format!("{DESIGN_BASELINE}: {e}"))?;
+            println!("Wrote {DESIGN_BASELINE}: {}", report.summary_line());
+            Ok(())
+        }
+        Some("--list") => {
+            print!("{}", check(&config, &root).map_err(text)?.render_with_table());
+            Ok(())
+        }
+        Some(other) => Err(format!("unknown option {other}; usage: cargo xtask widgets [--list|--write]")),
+        None => {
+            let result = Baseline::load(&baseline).map_err(text)?.check(&check(&config, &root).map_err(text)?);
+            print!("{}", result.render());
+            if result.exit_code() == 0 { Ok(()) } else { Err("design-lint findings above the baseline (cargo xtask widgets --list)".into()) }
+        }
+    }
 }
 
 fn assets() -> Result<(), String> {
@@ -927,7 +962,7 @@ pub enum Leg {
 /// Every stage runs even when an earlier one fails, so one run reports all the problems.
 fn ci(part: Part, shard: Option<Shard>) -> Result<(), String> {
     let tests = move || tests(shard);
-    let stages: [(&str, Leg, &dyn Fn() -> Result<(), String>); 10] = [
+    let stages: [(&str, Leg, &dyn Fn() -> Result<(), String>); 11] = [
         ("audio backend", Leg::Both, &audio_backend),
         ("fmt", Leg::Lint, &|| run(Command::new(env!("CARGO")).args(["fmt", "--check"]))),
         ("clippy", Leg::Lint, &|| run(Command::new(env!("CARGO")).args(["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]))),
@@ -935,6 +970,7 @@ fn ci(part: Part, shard: Option<Shard>) -> Result<(), String> {
         ("pdf-deps", Leg::Lint, &|| pdf_deps::run(&root())),
         ("lock-patches", Leg::Lint, &|| lock_patches::run(&root())),
         ("layers", Leg::Lint, &layers),
+        ("widgets", Leg::Lint, &|| widgets(None)),
         ("assets", Leg::Lint, &assets),
         ("test-binaries", Leg::Lint, &test_binaries::run),
         ("wasm", Leg::Lint, &wasm),
@@ -951,6 +987,7 @@ fn main() -> ExitCode {
     let task = std::env::args().nth(1).unwrap_or_default();
     let r = match task.as_str() {
         "layers" => layers(),
+        "widgets" => widgets(std::env::args().nth(2).as_deref()),
         "wasm" => wasm(),
         "assets" => assets(),
         "test-binaries" => test_binaries::run(),
@@ -981,7 +1018,7 @@ fn main() -> ExitCode {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             version::run(&root(), &rest.iter().map(String::as_str).collect::<Vec<_>>())
         }
-        _ => Err("usage: cargo xtask <layers|assets|test-binaries|pdf-deps|lock-patches|aep-corpus [--dir DIR]|wasm|web [--dev] [--serve PORT]|ico OUT.ico IN.png…|version [set X.Y.Z]|ci [--lint|--tests [--shard K/N|--shard=K/N]] [--affected [--base REV] [--dry-run]]|audio-backend|red-check [--base REV] [--dry-run] [--share-target]|bench [--bin CLI] [--quick] [--project F --comp C] [--compare OLD.jsonl] (--help)>".into()),
+        _ => Err("usage: cargo xtask <layers|widgets [--list|--write]|assets|test-binaries|pdf-deps|lock-patches|aep-corpus [--dir DIR]|wasm|web [--dev] [--serve PORT]|ico OUT.ico IN.png…|version [set X.Y.Z]|ci [--lint|--tests [--shard K/N|--shard=K/N]] [--affected [--base REV] [--dry-run]]|audio-backend|red-check [--base REV] [--dry-run] [--share-target]|bench [--bin CLI] [--quick] [--project F --comp C] [--compare OLD.jsonl] (--help)>".into()),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,

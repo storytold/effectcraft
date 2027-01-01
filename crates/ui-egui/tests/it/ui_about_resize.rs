@@ -43,6 +43,57 @@ fn dragging_the_grip_keeps_the_corner_under_the_pointer() {
 }
 
 #[test]
+fn title_drag_can_start_in_the_same_frame_as_a_release() {
+    let mut h = about(vec2(1600.0, 1000.0));
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let title = |h: &Harness<'_, EffectcraftApp>| h.get_by_role_and_label(Role::Label, "About EffectCraft").rect().center();
+    let corner = grip(&h);
+    h.event(Event::PointerMoved(corner));
+    h.step();
+    h.event(button(corner, true));
+    h.step();
+    let start = title(&h);
+    let first = start - vec2(24.0, 16.0);
+    h.input_mut().events.extend([button(corner, false), button(start, true), Event::PointerMoved(first)]);
+    h.step();
+    // Craft UI delivers the press first, then the held movement on the next frame.
+    assert!(title(&h).distance(start) < 2.0);
+    h.step();
+    assert!(title(&h).distance(first) < 2.0);
+    let second = first - vec2(12.0, 8.0);
+    h.event(Event::PointerMoved(second));
+    h.step();
+    assert!(title(&h).distance(second) < 2.0);
+
+    h.event(Event::PointerGone);
+    h.run_steps(2);
+    let returned = second + vec2(28.0, 4.0);
+    h.event(Event::PointerMoved(returned));
+    h.step();
+    assert!(title(&h).distance(returned) < 2.0);
+
+    // Finish this drag and grab the same title further right, all before the next paint.
+    let up = returned - vec2(4.0, 0.0);
+    let down = returned + vec2(40.0, 0.0);
+    let movement = vec2(8.0, 12.0);
+    // Pressing a second button during that movement must not reset its origin.
+    let midway = down + movement * 0.5;
+    h.input_mut().events.extend([
+        button(up, false),
+        button(down, true),
+        Event::PointerMoved(midway),
+        Event::PointerButton { pos: midway, button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE },
+        Event::PointerMoved(down + movement),
+    ]);
+    h.step();
+    assert!(title(&h).distance(up) < 2.0);
+    h.step();
+    assert!(title(&h).distance(up + movement * 0.5) < 2.0);
+    h.step();
+    assert!(title(&h).distance(up + movement) < 2.0);
+}
+
+#[test]
 fn arrow_keys_keep_resizing_the_focused_grip() {
     let mut h = about(vec2(1600.0, 1000.0));
     h.get_by_role_and_label(Role::Button, "Resize dialog").focus();

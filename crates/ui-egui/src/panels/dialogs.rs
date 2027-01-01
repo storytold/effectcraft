@@ -255,6 +255,47 @@ pub(crate) fn modal_fit(ctx: &egui::Context, title: &str, size: egui::Vec2, t: &
     modal_fit_placed(ctx, title, size, t, Placement::default(), body);
 }
 
+/// Read the title drag before anchoring the modal so it follows the pointer in this pass.
+/// egui resolves the interaction at the start of the pass using the previous title row.
+fn modal_offset(ctx: &egui::Context, id: egui::Id, size: egui::Vec2, start: egui::Vec2) -> egui::Vec2 {
+    let offset_id = id.with("offset");
+    let room = ((ctx.content_rect().size() - size) * 0.5).max(vec2(0.0, 0.0));
+    let mut offset = ctx.data(|d| d.get_temp::<egui::Vec2>(offset_id)).unwrap_or(room * start).clamp(-room, room);
+    let grip = id.with("grip");
+    // A release anywhere in the event batch clears Response::dragged(), even when a
+    // subsequent press has already given the title a new drag.
+    let dragging = ctx.is_being_dragged(grip);
+    if !dragging && ctx.drag_stopped_id() != Some(grip) {
+        return offset;
+    }
+    let pointer_id = id.with("drag_pointer");
+    let (release, current) = ctx.input(|i| {
+        let release = i.raw.events.iter().find_map(|event| match event {
+            egui::Event::PointerButton { pos, pressed: false, .. } => Some(*pos),
+            _ => None,
+        });
+        (release, i.pointer.interact_pos())
+    });
+    // A held pointer can leave the viewport for several passes. Preserve the last sample.
+    if dragging && current.is_none() {
+        return offset;
+    }
+    let last = ctx.data_mut(|d| d.remove_temp::<egui::Pos2>(pointer_id));
+    // Craft UI ends a pass at the first press. On a re-grab, finish the old movement
+    // at the release and store the new press as the origin, skipping the gap between them.
+    let end = release.or(current.filter(|_| dragging));
+    if ctx.drag_started_id() != Some(grip)
+        && let (Some(from), Some(to)) = (last, end)
+    {
+        offset = (offset + (to - from)).clamp(-room, room);
+        ctx.data_mut(|d| d.insert_temp(offset_id, offset));
+    }
+    if dragging && let Some(pos) = current {
+        ctx.data_mut(|d| d.insert_temp(pointer_id, pos));
+    }
+    offset
+}
+
 /// [`modal_fit`] that remembers a user-dragged size (clamped to `[min_size, modal_space]`) via a
 /// bottom-right resize grip.
 fn modal_resizable(ctx: &egui::Context, title: &str, default_size: egui::Vec2, min_size: egui::Vec2, t: &Tokens, body: impl FnOnce(&mut egui::Ui, f32)) {
@@ -267,8 +308,7 @@ fn modal_resizable(ctx: &egui::Context, title: &str, default_size: egui::Vec2, m
     let pass = ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT);
     ctx.data_mut(|d| d.insert_temp(modal_pass_id(), pass));
     let offset_id = id.with("offset");
-    let room = ((ctx.content_rect().size() - size) * 0.5).max(vec2(0.0, 0.0));
-    let offset = ctx.data(|d| d.get_temp::<egui::Vec2>(offset_id)).unwrap_or(vec2(0.0, 0.0)).clamp(-room, room);
+    let offset = modal_offset(ctx, id, size, egui::Vec2::ZERO);
     let mut outer_rect = Rect::NOTHING;
     egui::Modal::new(id)
         .area(egui::Modal::default_area(id).anchor(Align2::CENTER_CENTER, offset))
@@ -279,11 +319,7 @@ fn modal_resizable(ctx: &egui::Context, title: &str, default_size: egui::Vec2, m
             ui.set_min_height((size.y - 36.0).max(120.0));
             let head = ui.caption(egui::RichText::new(tr(title)).font(Tokens::semibold(15.0)).color(t.tab_text_active));
             let row = Rect::from_x_y_ranges(ui.max_rect().x_range(), head.rect.y_range());
-            let grip = ui.interact(row, id.with("grip"), Sense::DRAG).on_hover_cursor(egui::CursorIcon::Grab);
-            if grip.dragged() {
-                let moved = (offset + grip.drag_delta()).clamp(-room, room);
-                ui.ctx().data_mut(|d| d.insert_temp(offset_id, moved));
-            }
+            ui.interact(row, id.with("grip"), Sense::DRAG).on_hover_cursor(egui::CursorIcon::Grab);
             ui.add_space(10.0);
             let title_h = ui.cursor().top() - ui.min_rect().top();
             body(ui, (size.y - 36.0 - title_h).max(40.0));
@@ -343,11 +379,7 @@ pub(crate) fn modal_fit_placed(ctx: &egui::Context, title: &str, size: egui::Vec
     ctx.data_mut(|d| d.insert_temp(modal_pass_id(), pass));
     let size = size.min(modal_space(ctx));
     let id = egui::Id::unique(("modal", title));
-    // Dragging the title row moves the dialog off what it edits. The offset is kept within the
-    // window, so dragging back never has to undo a part the dialog could not follow.
-    let offset_id = id.with("offset");
-    let room = ((ctx.content_rect().size() - size) * 0.5).max(vec2(0.0, 0.0));
-    let offset = ctx.data(|d| d.get_temp::<egui::Vec2>(offset_id)).unwrap_or(room * place.start).clamp(-room, room);
+    let offset = modal_offset(ctx, id, size, place.start);
     egui::Modal::new(id)
         .area(egui::Modal::default_area(id).anchor(Align2::CENTER_CENTER, offset))
         .backdrop_color(Color32::from_black_alpha(if place.dim { 120 } else { 0 }))
@@ -358,11 +390,7 @@ pub(crate) fn modal_fit_placed(ctx: &egui::Context, title: &str, size: egui::Vec
             // The id stays keyed on the untranslated source, so switching language cannot move it.
             let head = ui.caption(egui::RichText::new(tr(title)).font(Tokens::semibold(15.0)).color(t.tab_text_active));
             let row = Rect::from_x_y_ranges(ui.max_rect().x_range(), head.rect.y_range());
-            let grip = ui.interact(row, id.with("grip"), Sense::DRAG).on_hover_cursor(egui::CursorIcon::Grab);
-            if grip.dragged() {
-                let moved = (offset + grip.drag_delta()).clamp(-room, room);
-                ui.ctx().data_mut(|d| d.insert_temp(offset_id, moved));
-            }
+            ui.interact(row, id.with("grip"), Sense::DRAG).on_hover_cursor(egui::CursorIcon::Grab);
             ui.add_space(10.0);
             let title_h = ui.cursor().top() - ui.min_rect().top();
             body(ui, (size.y - 36.0 - title_h).max(40.0));
