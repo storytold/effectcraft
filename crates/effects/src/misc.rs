@@ -141,10 +141,20 @@ fn unsharp_core(img: &Image, amount: f32, sigma: f64, threshold: f32) -> Image {
     let blurred = gaussian_blur(img, sigma, sigma, true);
     let mut out = img.clone();
     out.data.par_iter_mut().zip(blurred.data.par_iter()).for_each(|(o, bl)| {
+        // Use the same alpha floor as the straight-colour conversions.
+        if !(o[3] > 1e-6 && bl[3] > 1e-6 && o[3].is_finite() && bl[3].is_finite()) {
+            return;
+        }
+        // Compare colours at the same coverage. A blur of constant straight RGB must
+        // not turn an alpha boundary into colour contrast.
+        let coverage = o[3] / bl[3];
         for c in 0..3 {
-            let d = o[c] - bl[c];
+            let d = o[c] - bl[c] * coverage;
             if d.abs() * 255.0 >= threshold {
-                o[c] = (o[c] + d * amount).max(0.0);
+                let sharpened = (o[c] + d * amount).max(0.0);
+                if sharpened.is_finite() {
+                    o[c] = sharpened;
+                }
             }
         }
     });
@@ -1175,6 +1185,48 @@ mod tests {
                 for p in &out.img.data {
                     assert!(p[..3].iter().all(|v| (v - 0.5).abs() < 0.01) && (p[3] - 1.0).abs() < 1e-4, "{p:?}");
                 }
+            }
+        }
+    }
+
+    /// A synthetic alpha edge with constant straight RGB has no colour contrast to sharpen.
+    #[test]
+    fn sharpen_and_unsharp_preserve_colour_at_alpha_edges() {
+        // SDR, HDR and a nearly transparent HDR boundary. No alpha or HDR clipping.
+        for rgba in [[0.5, 0.25, 0.125, 0.5], [2.0, 1.0, 0.5, 0.5], [0.02, 0.01, 0.005, 1e-8]] {
+            let mut img = Image::new(40, 8);
+            for y in 0..8 {
+                for x in 0..20 {
+                    img.set(x, y, rgba);
+                }
+            }
+            for (id, params) in [("ec.blur.sharpen", vec![("amount", num(500.0))]), ("ec.blur.unsharp", vec![("amount", num(500.0)), ("radius", num(3.0))])] {
+                let result = run_fx(id, &params, img.clone(), 0.0, EffectEnv::default());
+                for (actual, want) in result.img.data.iter().zip(&img.data) {
+                    assert_eq!(actual[3], want[3], "{id} changed alpha");
+                    for channel in 0..3 {
+                        assert!((actual[channel] - want[channel]).abs() < 1e-5, "{id}: {actual:?} vs {want:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A synthetic colour step at fixed coverage is still sharpened, not treated as a matte.
+    #[test]
+    fn sharpen_and_unsharp_increase_contrast_at_a_real_colour_edge() {
+        let mut img = Image::filled(40, 8, [0.35, 0.2, 0.1, 0.5]);
+        for y in 0..8 {
+            for x in 0..20 {
+                img.set(x, y, [0.4, 0.2, 0.1, 0.5]);
+            }
+        }
+        for (id, params) in [("ec.blur.sharpen", vec![("amount", num(100.0))]), ("ec.blur.unsharp", vec![("amount", num(100.0)), ("radius", num(3.0))])] {
+            let actual = run_fx(id, &params, img.clone(), 0.0, EffectEnv::default()).img;
+            for (x, brighter) in [(19, true), (20, false)] {
+                let (p, before) = (actual.get(x, 4), img.get(x, 4));
+                assert_eq!(p[3], before[3], "{id}: alpha at {x}");
+                assert!(if brighter { p[0] > before[0] } else { p[0] < before[0] }, "{id}: no colour sharpening at {x}");
             }
         }
     }

@@ -8,7 +8,7 @@ use effectcraft_project::{BitDepth, Comp, ItemKind, LayerSource};
 use effectcraft_render::RenderOpts;
 use effectcraft_time::{FrameRate, Tick};
 
-use crate::tests::{Scene, c, check, compare_at, direct_renders, effect_case, n, opts, set};
+use crate::tests::{Scene, c, check, compare_at, direct_renders, effect_case, effect_direct_on, n, opts, set};
 
 fn e(v: u32) -> Value {
     Value::Enum(v)
@@ -74,6 +74,32 @@ fn sharpen_and_unsharp_mask() {
     effect_case("ec.blur.sharpen", &[("amount", n(4000.0))]);
     effect_case("ec.blur.unsharp", &[("amount", n(120.0)), ("radius", n(4.0))]);
     effect_case("ec.blur.unsharp", &[("amount", n(80.0)), ("radius", n(2.5)), ("threshold", n(12.0))]);
+}
+
+/// An original synthetic alpha boundary should not become a bright rim.
+#[test]
+fn sharpen_and_unsharp_mask_keep_constant_colour_at_alpha_edges() {
+    use effectcraft_raster::Image;
+
+    let source = |w, h| {
+        let mut img = Image::new(w, h);
+        for y in 0..h {
+            for x in 0..w / 2 {
+                img.set(x, y, [0.5, 0.25, 0.125, 0.5]);
+            }
+        }
+        img
+    };
+    for (id, params) in [("ec.blur.sharpen", vec![("amount", n(500.0))]), ("ec.blur.unsharp", vec![("amount", n(500.0)), ("radius", n(3.0))])] {
+        for gpu in effect_direct_on(id, &params, false, source) {
+            let want = source(gpu.width, gpu.height);
+            for (actual, expected) in gpu.data.iter().zip(want.data) {
+                for channel in 0..4 {
+                    assert!((actual[channel] - expected[channel]).abs() < 1e-3, "{id}: {actual:?} vs {expected:?}");
+                }
+            }
+        }
+    }
 }
 
 #[test]
