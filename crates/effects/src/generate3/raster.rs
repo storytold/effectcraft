@@ -93,6 +93,12 @@ pub(crate) fn trim_poly(pts: &[[f64; 2]], closed: bool, s0: f64, s1: f64) -> Vec
             continue;
         }
         let at = |s: f64| {
+            if s == e0 {
+                return a;
+            }
+            if s == e1 {
+                return b;
+            }
             let t = ((s - e0) / l).clamp(0.0, 1.0);
             [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
         };
