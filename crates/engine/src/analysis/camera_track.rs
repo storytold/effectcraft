@@ -403,12 +403,7 @@ impl Session {
                 let (key, skey) = (job.key.clone(), job.solve_key.clone());
                 // Written, they would take the place of the tracks or the solve that undo brought back.
                 if is_outdated(&self.project, (cid, lid, uid), &key, &skey, res.tracks.is_none()) {
-                    if !self.camera_pending.contains(&(cid, lid, uid)) {
-                        self.camera_pending.push((cid, lid, uid));
-                    }
-
-                    self.events.push(Event::Toast { message: "3D Camera Tracker: the input or the settings changed while analysing".into(), error: false });
-                    self.bump();
+                    self.drop_camera_result((cid, lid, uid));
                     return true;
                 }
                 let tracks_json = res.tracks.as_ref().map(CameraTracks::to_json);
@@ -465,6 +460,28 @@ impl Session {
             }
         }
         true
+    }
+
+    /// Queue the tracker again in place of writing a result that no longer fits it.
+    fn drop_camera_result(&mut self, target: (ItemId, LayerId, Uid)) {
+        if !self.camera_pending.contains(&target) {
+            self.camera_pending.push(target);
+        }
+        self.events.push(Event::Toast { message: "3D Camera Tracker: the input or the settings changed while analysing".into(), error: false });
+        self.bump();
+    }
+
+    /// For a worker's result, before it is merged into the effect: drop it when the tracks the
+    /// job started from (in `base`, the effect as it was then) are gone, as its solve would be
+    /// left without them. Returns whether it was dropped.
+    pub(crate) fn drop_solve_without_tracks(&mut self, target: (ItemId, LayerId, Uid), base: &PropGroup) -> bool {
+        let (comp, layer, effect) = target;
+        let live = self.project.comp(comp).and_then(|c| c.layer(layer)).and_then(|l| l.props.find_group(effect));
+        let gone = has_tracks(base) && live.is_some_and(|g| !has_tracks(g));
+        if gone {
+            self.drop_camera_result(target);
+        }
+        gone
     }
 
     /// Frontends call this every frame: finishes analyses and (with `auto`) starts queued

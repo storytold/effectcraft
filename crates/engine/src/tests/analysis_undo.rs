@@ -6,6 +6,7 @@ use effectcraft_project::LayerId;
 use serde_json::{Value, json};
 
 use super::mask_warp::shaky;
+use super::offload::Deferred;
 use super::track::{frame_time, setup};
 use crate::Session;
 use crate::analysis::job::HOLD;
@@ -196,4 +197,37 @@ fn a_solve_without_its_tracks_needs_a_full_analysis() {
     finish(&mut s);
     assert!(!running(&s));
     assert!(s.undo() && s.project.same_content(&before));
+}
+
+/// In the browser a worker's result is merged into the effect: a solve must not land there
+/// once its tracks are gone.
+#[test]
+fn a_workers_solve_is_dropped_when_its_tracks_are_gone() {
+    let [_, _, settings] = cases();
+    // Whether the job's solve settings are set again before it ends.
+    for again in [false, true] {
+        let (mut s, clip) = analysed(&settings);
+        let off = Arc::new(Deferred::default());
+        s.offload = Some(off.clone());
+        edit(&mut s, clip, &settings);
+        s.poll_camera(true);
+        assert!(s.undo() && s.undo());
+        if again {
+            edit(&mut s, clip, &settings);
+        }
+        let before = s.project.clone();
+        off.run(s.footage.clone());
+        assert!(s.poll_offload());
+        assert!(s.project.same_content(&before), "again={again}: the old solve must not add an edit");
+        s.poll_camera(true);
+        if again {
+            let target = s.camera_target().unwrap();
+            off.run(s.footage.clone());
+            assert!(s.poll_offload());
+            assert!(crate::analysis::camera_track::is_solved(&s.project, target));
+        } else {
+            assert!(off.kinds().is_empty(), "redo brings the analysis back");
+            assert!(s.redo() && s.redo());
+        }
+    }
 }
