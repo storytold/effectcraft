@@ -162,13 +162,27 @@ pub fn are_chars_joined(chars: &[char], a: usize, b: usize) -> bool {
     prev.is_some_and(JoiningType::joins_left) && next.is_some_and(JoiningType::joins_right)
 }
 
+/// Whether two distinct adjacent clusters at byte offsets `c1` and `c2` in `text` are cursively
+/// joined across their logical boundary (skipping transparent combining marks).
+pub fn are_str_clusters_joined(text: &str, c1: usize, c2: usize) -> bool {
+    if c1 == c2 || c1 >= text.len() || c2 >= text.len() {
+        return false;
+    }
+    let (lo, hi) = if c1 < c2 { (c1, c2) } else { (c2, c1) };
+    let Some(before) = text.get(lo..hi) else { return false };
+    let Some(after) = text.get(hi..) else { return false };
+    let prev = before.chars().rev().map(joining_type).find(|&jt| jt != JoiningType::Transparent);
+    let next = after.chars().map(joining_type).find(|&jt| jt != JoiningType::Transparent);
+    prev.is_some_and(JoiningType::joins_left) && next.is_some_and(JoiningType::joins_right)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn arabic_extended_c_joining_and_marks() {
-        // Unicode 17 ArabicShaping.txt (aligned with #5850):
+        // Unicode 17 ArabicShaping.txt:
         // U+10EC2 is Right_Joining (DAL), U+10EC3/U+10EC4 are Dual_Joining, U+10EFC..=U+10EFF are Transparent.
         assert!(are_chars_joined(&['ب', '\u{10EC2}'], 0, 1));
         assert!(!are_chars_joined(&['\u{10EC2}', 'ب'], 0, 1));
@@ -178,5 +192,18 @@ mod tests {
         assert!(are_chars_joined(&['\u{10EC4}', 'ب'], 0, 1));
         assert!(are_chars_joined(&['ب', '\u{10EFC}', 'ب'], 0, 2));
         assert!(!are_chars_joined(&['ب', '\u{200C}', 'ب'], 0, 2));
+
+        let beh_dal = "ب\u{10EC2}";
+        assert!(are_str_clusters_joined(beh_dal, 0, 'ب'.len_utf8()));
+        let dal_beh = "\u{10EC2}ب";
+        assert!(!are_str_clusters_joined(dal_beh, 0, '\u{10EC2}'.len_utf8()));
+        let beh_kaf = "ب\u{10EC3}";
+        assert!(are_str_clusters_joined(beh_kaf, 0, 'ب'.len_utf8()));
+        let kaf_beh = "\u{10EC3}ب";
+        assert!(are_str_clusters_joined(kaf_beh, 0, '\u{10EC3}'.len_utf8()));
+        let beh_mark_beh = "ب\u{10EFC}ب";
+        assert!(are_str_clusters_joined(beh_mark_beh, 0, 'ب'.len_utf8() + '\u{10EFC}'.len_utf8()));
+        let beh_zwnj_beh = "ب\u{200C}ب";
+        assert!(!are_str_clusters_joined(beh_zwnj_beh, 0, 'ب'.len_utf8() + '\u{200C}'.len_utf8()));
     }
 }
