@@ -435,6 +435,29 @@ fn rtl_hanging_punctuation_overhangs_the_visual_edges() {
 }
 
 #[test]
+fn rtl_hanging_punctuation_wrapping_does_not_reorder_candidates() {
+    // Regression: greedy and every-line wrapping over a long punctuation-rich RTL paragraph must
+    // resolve candidate hanging edges in O(1) without calling visual_line per wrap candidate.
+    let text = "«مرحبا، »".repeat(40);
+    let s = st(24.0);
+    for every_line in [false, true] {
+        let runs = vec![(0..text.len(), s.clone())];
+        let primaries = vec![fonts::resolve(&s.family, &s.style)];
+        let variation_ids = vec![crate::variable::intern(&s.variations)];
+        let para = ParagraphStyle { width: Some(360.0), hanging: true, every_line, align: Align::Right, rtl: Some(true), ..Default::default() };
+        let p = Para::new(&text, 0, Runs { list: &runs, ordered: true }, &primaries, &variation_ids, &para, Some(360.0));
+        let ranges = p.break_ranges();
+        assert!(ranges.len() > 2, "expected multi-line wrapping (every_line={every_line})");
+        assert_eq!(p.visual_line_calls.get(), 0, "break_ranges must not call visual_line per wrap candidate (every_line={every_line})");
+        let nlines = ranges.len();
+        for (li, r) in ranges.into_iter().enumerate() {
+            let _ = p.place_line(li, r, li + 1 == nlines);
+        }
+        assert_eq!(p.visual_line_calls.get(), nlines, "expected exactly one visual_line call per final placed line (every_line={every_line})");
+    }
+}
+
+#[test]
 fn oversized_layout_requests_are_bounded_without_caching() {
     let text = "a".repeat(MAX_LAYOUT_BYTES + 1);
     let layout = layout(&text, &TextStyle::default(), &ParagraphStyle::default());
