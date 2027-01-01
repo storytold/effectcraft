@@ -96,7 +96,8 @@ pub fn joining_type(c: char) -> JoiningType {
         | 0x08AA..=0x08AC
         | 0x08AE
         | 0x08B1..=0x08B2
-        | 0x08B9 => JoiningType::Right,
+        | 0x08B9
+        | 0x10EC2 => JoiningType::Right,
         // Dual-joining letters (connect on both sides).
         0x0620
         | 0x0626
@@ -141,7 +142,7 @@ pub fn joining_type(c: char) -> JoiningType {
         | 0x08AF..=0x08B0
         | 0x08B3..=0x08B8
         | 0x08BA..=0x08C8
-        | 0x10EC2..=0x10EC4 => JoiningType::Dual,
+        | 0x10EC3..=0x10EC4 => JoiningType::Dual,
         _ => JoiningType::NonJoining,
     }
 }
@@ -167,7 +168,14 @@ mod tests {
 
     #[test]
     fn arabic_extended_c_joining_and_marks() {
+        // Unicode 17 ArabicShaping.txt (aligned with #5850):
+        // U+10EC2 is Right_Joining (DAL), U+10EC3/U+10EC4 are Dual_Joining, U+10EFC..=U+10EFF are Transparent.
+        assert!(are_chars_joined(&['ب', '\u{10EC2}'], 0, 1));
+        assert!(!are_chars_joined(&['\u{10EC2}', 'ب'], 0, 1));
         assert!(are_chars_joined(&['ب', '\u{10EC3}'], 0, 1));
+        assert!(are_chars_joined(&['\u{10EC3}', 'ب'], 0, 1));
+        assert!(are_chars_joined(&['ب', '\u{10EC4}'], 0, 1));
+        assert!(are_chars_joined(&['\u{10EC4}', 'ب'], 0, 1));
         assert!(are_chars_joined(&['ب', '\u{10EFC}', 'ب'], 0, 2));
         assert!(!are_chars_joined(&['ب', '\u{200C}', 'ب'], 0, 2));
     }
