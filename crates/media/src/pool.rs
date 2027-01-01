@@ -18,6 +18,7 @@ use crate::convert::{AlphaOp, dynamic_to_image, frame_to_image_in, frame_to_imag
 use crate::downmix::Order;
 use crate::gif_anim::{self, Anim};
 use crate::layered::VectorProblem;
+use crate::psd_docs::{self, Loaded, PsdDocs};
 use crate::reads;
 use crate::stream::MediaSource;
 use crate::{MediaError, Result};
@@ -893,6 +894,8 @@ struct Inner {
     /// Decoded animated GIFs and WebPs by path, loaded by the first caller while the others wait (an
     /// `Err` is not retried until `forget`).
     gifs: Mutex<HashMap<Arc<str>, GifSlot>>,
+    /// Photoshop files kept parsed for their other layers, in the common memory budget too.
+    psds: Arc<PsdDocs>,
     cache: Mutex<CacheState>,
     budget: AtomicU64,
     read_ahead: AtomicBool,
@@ -1067,6 +1070,8 @@ impl MediaPool {
         let pool = Self::unregistered(bytes);
         let holder: Arc<dyn effectcraft_render::memory::MemoryHolder> = pool.inner.clone();
         effectcraft_render::memory::Accountant::global().register(&holder);
+        let psds: Arc<dyn effectcraft_render::memory::MemoryHolder> = pool.inner.psds.clone();
+        effectcraft_render::memory::Accountant::global().register(&psds);
         pool
     }
 
@@ -1077,6 +1082,7 @@ impl MediaPool {
                 files: Mutex::default(),
                 models: Mutex::default(),
                 gifs: Mutex::default(),
+                psds: Arc::default(),
                 cache: Mutex::default(),
                 budget: AtomicU64::new(bytes as u64),
                 read_ahead: AtomicBool::new(cfg!(not(target_arch = "wasm32"))),
@@ -1130,6 +1136,8 @@ impl MediaPool {
         let mut c = lock(&self.inner.cache);
         c.lru.evict(bytes);
         c.trim_recent(bytes);
+        drop(c);
+        self.inner.psds.trim(Inner::psd_cap(bytes));
     }
 
     /// Enable or disable reading one frame ahead during sequential playback (on by default on
@@ -1166,6 +1174,7 @@ impl MediaPool {
         drop(c);
         // Decoded GIFs sit outside the frame budget; Purge frees them too.
         lock(&self.inner.gifs).clear();
+        self.inner.psds.clear();
     }
 
     /// Drop every cached frame and decoder, and what was found of them.
@@ -1185,6 +1194,7 @@ impl MediaPool {
         lock(&self.inner.sources).forget(path);
         lock(&self.inner.models).remove(path);
         lock(&self.inner.gifs).remove(path);
+        self.inner.psds.forget(path);
         let mut c = lock(&self.inner.cache);
         let keys: Vec<Key> = c.lru.map.keys().filter(|k| &*k.path == path).cloned().collect();
         for k in keys {
@@ -1604,6 +1614,17 @@ impl Inner {
             Ok((bytes, stamp)) => (Ok(bytes.into()), ReadFile::new(path, stamp)),
             Err(e) => (Err(MediaError::Io(format!("{path}: {e}"))), ReadFile::new(path, FileStamp::Missing)),
         }
+    }
+
+    /// What the Photoshop file at `path` is now (`None`: it can't be read).
+    fn psd_source(&self, path: &str) -> Option<psd_docs::Source> {
+        let in_memory = lock(&self.files).get(path).cloned();
+        in_memory.map(psd_docs::Source::Memory).or_else(|| FileStamp::native(path).map(psd_docs::Source::File))
+    }
+
+    /// The most bytes of parsed Photoshop files kept with the frame cache's `budget`.
+    fn psd_cap(budget: usize) -> usize {
+        budget / 2
     }
 
     /// The opened movie/audio source for `path` ([`Opened`]). The first caller opens it, outside
@@ -2253,9 +2274,18 @@ impl Inner {
                 Picture::Legacy => {}
             }
         }
-        let (bytes, file) = self.read_file(path);
-        reads::note(file);
-        let bytes = bytes?;
+        let bytes = if PsdDocs::is_named_psd(path) {
+            let (loaded, file) = self.psds.get(path, || self.psd_source(path), || self.read_file(path), Self::psd_cap(self.budget()));
+            reads::note(file);
+            match loaded? {
+                Loaded::Psd(psd) => return crate::layered::decode_psd(path, &psd, footage, op),
+                Loaded::Other(bytes) => bytes,
+            }
+        } else {
+            let (bytes, file) = self.read_file(path);
+            reads::note(file);
+            bytes?
+        };
         if let Some(img) = crate::dpx::decode(path, &bytes)? {
             return Ok(dynamic_to_image(&img, op));
         }
@@ -3518,6 +3548,47 @@ mod tests {
         c.insert(k(true), Pixels::Q8(Arc::new(Frame8 { width: 16, height: 16, rgba: vec![0; 16 * 16 * 4] })), Arc::default(), usize::MAX);
         assert!(matches!(c.get(&k(false)), Some((Pixels::F32(_), _))) && matches!(c.get(&k(true)), Some((Pixels::Q8(_), _))));
         assert_eq!(c.bytes, (16 * 16 * 16 + 64) + (16 * 16 * 4 + 64));
+    }
+
+    /// Each layer of a Photoshop file is footage of its own: decoding them, also at once and again
+    /// after their frames were evicted, reads the file once (#4036), and anew once it changed.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_photoshop_file_is_read_once_for_all_its_layers() {
+        use effectcraft_psd::write::{WDoc, WLayer, write};
+        let dir = std::env::temp_dir().join(format!("effectcraft-psd-once-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("layers.psd");
+        let save = |size: u32, colours: [[f32; 4]; 4]| {
+            let mut doc = WDoc::new(size, size);
+            doc.layers = colours.iter().map(|&c| WLayer::solid("L", effectcraft_psd::Rect::new(0, 0, size as i32, size as i32), c)).collect();
+            std::fs::write(&path, write(&doc)).unwrap();
+        };
+        let colours = [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0]];
+        save(64, colours);
+        let file = crate::probe(&path).unwrap();
+        // (two frames fit, and the file's own bytes)
+        let pool = MediaPool::unregistered(2 * 64 * 64 * 16 + 1024);
+        let colour = |layer: u32| {
+            let layer = Some(effectcraft_project::SourceLayer { index: layer, name: "L".into(), layer_size: false, embedded: None, placed: false });
+            pool.frame_at(&Footage { layer, ..file.clone() }, Tick::ZERO).unwrap().data[0]
+        };
+        let opened = crate::opens_under(&dir);
+        std::thread::scope(|s| {
+            for layer in 0..4 {
+                s.spawn(move || assert_eq!(colour(layer), colours[layer as usize]));
+            }
+        });
+        for layer in (0..4).chain(0..4) {
+            assert_eq!(colour(layer), colours[layer as usize]);
+        }
+        assert!(pool.stats().decodes > 4, "the frames that did not fit were decoded again");
+        assert_eq!(crate::opens_under(&dir) - opened, 1);
+        let swapped = [colours[3], colours[2], colours[1], colours[0]];
+        save(65, swapped);
+        assert_eq!(colour(0), swapped[0], "the file as it is now");
+        assert_eq!(crate::opens_under(&dir) - opened, 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The shared decoder's real messages read without their wrappers or the H.264 syntax-field

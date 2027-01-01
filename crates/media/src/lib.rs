@@ -32,6 +32,7 @@ mod pcraft;
 pub use layered::vector_doc;
 mod pool;
 mod probe;
+mod psd_docs;
 mod reads;
 mod stream;
 mod wav_markers;
