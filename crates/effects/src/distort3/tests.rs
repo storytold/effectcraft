@@ -192,18 +192,92 @@ fn every_warp_style_runs_and_bends() {
     for s in 0..WARP_STYLES.len() as u32 {
         for axis in 0..2 {
             let o = run("ec.distort.warp", &[("warpStyle", Value::Enum(s)), ("warpAxis", Value::Enum(axis)), ("bend", num(50.0))], im.clone(), &[]);
-            let pad = o.offset[0] as u32;
             // The layer centre's neighbourhood is still made of source pixels.
-            assert!(o.img.get(pad as i64 + 20, pad as i64 + 15)[3] > 0.5, "style {s}");
+            assert!(o.img.get(o.offset[0] as i64 + 20, o.offset[1] as i64 + 15)[3] > 0.5, "style {s}");
             assert!(o.img.width > im.width);
         }
     }
-    // Arch with positive bend raises the middle of the layer: the top edge in the middle
-    // moves up (opaque pixels above the original top).
-    let o = run("ec.distort.warp", &[("warpStyle", Value::Enum(3)), ("bend", num(50.0))], im.clone(), &[]);
-    let pad = o.offset[1] as i64;
-    assert!(o.img.get(o.offset[0] as i64 + 20, pad - 3)[3] > 0.5);
-    assert!(o.img.get(o.offset[0] as i64 + 1, pad - 3)[3] < 0.5);
+}
+
+/// Warp (style, axis, Bend, Horizontal and Vertical Distortion) on a white `w` × `h` layer.
+fn warped([style, axis]: [u32; 2], [bend, hd, vd]: [f64; 3], [w, h]: [u32; 2]) -> Buf {
+    let set = [
+        ("warpStyle", Value::Enum(style)),
+        ("warpAxis", Value::Enum(axis)),
+        ("bend", num(bend)),
+        ("horizontalDistortion", num(hd)),
+        ("verticalDistortion", num(vd)),
+    ];
+    run("ec.distort.warp", &set, crate::util::gen_image(w, h, |_, _| [1.0; 4]), &[])
+}
+
+/// The first and last covered pixel of every row, in layer pixels.
+fn rows(o: &Buf) -> Vec<(f64, [f64; 2])> {
+    (0..o.img.height)
+        .filter_map(|y| {
+            let on = |x: &u32| o.img.get(*x as i64, y as i64)[3] > 0.5;
+            let (a, b) = ((0..o.img.width).find(on)?, (0..o.img.width).rfind(on)?);
+            Some((y as f64 - o.offset[1], [a as f64 - o.offset[0], b as f64 - o.offset[0]]))
+        })
+        .collect()
+}
+
+/// The box of the covered pixels: left, top, right, bottom, in layer pixels.
+fn covered(o: &Buf) -> [f64; 4] {
+    let r = rows(o);
+    let (l, rt) = r.iter().fold((f64::MAX, f64::MIN), |(l, rt), (_, [a, b])| (l.min(*a), rt.max(b + 1.0)));
+    [l, r[0].0, rt, r[r.len() - 1].0 + 1.0]
+}
+
+fn near(got: [f64; 4], want: [f64; 4]) {
+    assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() <= 1.5), "{got:?}, not {want:?}");
+}
+
+#[test]
+fn warp_arcs_are_circles_through_the_corners() {
+    // Bend 50 is a quarter circle over the 200 px side: it rises by 100 · tan(22.5°).
+    let rise = 100.0 * 22.5f64.to_radians().tan();
+    near(covered(&warped([3, 0], [50.0, 0.0, 0.0], [200, 100])), [0.0, -rise, 200.0, 100.0]);
+    // Arc's far edge lies on the same centre, a layer height further out.
+    let side = 100.0 * std::f64::consts::FRAC_1_SQRT_2;
+    near(covered(&warped([0, 0], [50.0, 0.0, 0.0], [200, 100])), [-side, -rise, 200.0 + side, 100.0]);
+}
+
+#[test]
+fn warp_distortions_move_the_corners_by_their_full_amount() {
+    near(covered(&warped([0, 0], [0.0, 0.0, 100.0], [200, 100])), [-100.0, 0.0, 300.0, 100.0]);
+    near(covered(&warped([0, 0], [0.0, -50.0, 0.0], [200, 100])), [0.0, -25.0, 200.0, 125.0]);
+}
+
+#[test]
+fn warp_closes_an_end_in_one_point() {
+    // Squeeze, Bend 100, Vertical Distortion -100 (#3930): a V, and nothing mirrored past its tip.
+    for axis in 0..2 {
+        let o = warped([13, axis], [100.0, 0.0, -100.0], [200, 100]);
+        let r = rows(&o);
+        let widest = (0..r.len()).max_by(|&a, &b| (r[a].1[1] - r[a].1[0]).total_cmp(&(r[b].1[1] - r[b].1[0]))).unwrap();
+        for p in r[widest..].windows(2) {
+            assert!(p[1].1[0] >= p[0].1[0] && p[1].1[1] <= p[0].1[1], "axis {axis}: wider again below {:?}: {:?}", p[0], p[1]);
+        }
+        let (_, [a, b]) = r[r.len() - 1];
+        assert!(b - a <= 6.0 && (a + b + 1.0 - 200.0).abs() <= 2.0, "axis {axis}: the tip is {a}..{b}");
+    }
+}
+
+#[test]
+fn warp_fisheye_bent_right_in_has_no_hole() {
+    let o = warped([11, 0], [-100.0, 0.0, 0.0], [200, 100]);
+    let holes = (0..200 * 100).filter(|i| o.img.get(i % 200 + o.offset[0] as i64, i / 200 + o.offset[1] as i64)[3] < 0.5).count();
+    assert_eq!(holes, 0);
+}
+
+#[test]
+fn warp_grows_only_the_sides_it_needs() {
+    // The same margin on all four sides would pass the pixel budget here and cut both ends off.
+    let o = warped([0, 0], [0.0, 0.0, 100.0], [4000, 100]);
+    // (The middle of the last row, half a pixel above the full 8000.)
+    near(covered(&o), [-1980.0, 0.0, 5980.0, 100.0]);
+    assert!(o.img.height <= 104, "{} rows", o.img.height);
 }
 
 #[test]

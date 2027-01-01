@@ -1,4 +1,4 @@
-// GPU effects (warp family): see src/fx_warp.rs. Warp, CC Bend It, CC Page Turn, Smear, Reshape,
+// GPU effects (warp family): see src/fx_warp.rs. CC Bend It, CC Page Turn, Smear, Reshape,
 // Color Emboss and Cartoon, each mirroring the CPU effect in effectcraft-effects operation for
 // operation. Coordinates are pixel centres (x + 0.5, y + 0.5) in buffer pixels, as in
 // util::remap; scalar set-up (radii, angles, outlines, correspondence) is computed on the CPU in
@@ -29,136 +29,6 @@ fn fxw_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     }
     let t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
     return t * t * (3.0 - 2.0 * t);
-}
-
-// ---------------------------------------------------------------- Warp (distort3::warp)
-// u[0] = (_, style, vertical); f[0] = (cx, cy, hx, hy); f[1] = (bend, horizontal, vertical
-// distortion). Positions are relative to the centre.
-
-fn fxw_style(style: u32, k: f32, u: f32, v: f32) -> vec2<f32> {
-    let bell = 1.0 - u * u;
-    switch style {
-        case 0u: {
-            return vec2<f32>(u * (1.0 - 0.3 * k * v), v - k * bell);
-        }
-        case 1u: {
-            return vec2<f32>(u, v - k * bell * (v + 1.0) * 0.5);
-        }
-        case 2u: {
-            return vec2<f32>(u, v - k * bell * (1.0 - v) * 0.5);
-        }
-        case 3u: {
-            return vec2<f32>(u, v - k * bell);
-        }
-        case 4u: {
-            return vec2<f32>(u, v * (1.0 + k * bell));
-        }
-        case 5u: {
-            return vec2<f32>(u, v + k * bell * bell * (v + 1.0) * 0.5);
-        }
-        case 6u: {
-            return vec2<f32>(u, v - k * bell * bell * (1.0 - v) * 0.5);
-        }
-        case 7u: {
-            return vec2<f32>(u, v - 0.5 * k * sin(FXW_PI * u));
-        }
-        case 8u: {
-            return vec2<f32>(u, v - 0.5 * k * sin(FXW_PI * u + 0.5 * FXW_PI * v));
-        }
-        case 9u: {
-            return vec2<f32>(u, v * (1.0 + 0.5 * k * sin(FXW_PI * u)));
-        }
-        case 10u: {
-            return vec2<f32>(u, v - 0.5 * k * sin(0.5 * FXW_PI * u));
-        }
-        case 11u: {
-            let r2 = u * u + v * v;
-            if (r2 >= 1.0) {
-                return vec2<f32>(u, v);
-            }
-            let f = 1.0 + k * (1.0 - r2);
-            return vec2<f32>(u * f, v * f);
-        }
-        case 12u: {
-            return vec2<f32>(u * (1.0 + 0.5 * k * (1.0 - v * v)), v * (1.0 + 0.5 * k * bell));
-        }
-        case 13u: {
-            return vec2<f32>(u * (1.0 - 0.5 * k * (1.0 - v * v)), v * (1.0 + 0.5 * k * bell));
-        }
-        default: {
-            let r = sqrt(u * u + v * v);
-            if (r >= 1.0) {
-                return vec2<f32>(u, v);
-            }
-            let a = k * FXW_PI * (1.0 - r);
-            let s = sin(a);
-            let c = cos(a);
-            return vec2<f32>(u * c - v * s, u * s + v * c);
-        }
-    }
-    // FXC wants a return on every path it can see (X3507); the switch above returns in all.
-    return vec2<f32>(u, v);
-}
-
-fn fxw_warp_fwd(q: vec2<f32>) -> vec2<f32> {
-    let h = P.f[0].zw;
-    let k = P.f[1].x;
-    let hd = P.f[1].y;
-    let vd = P.f[1].z;
-    let vertical = P.u[0].z != 0u;
-    let n = q / h;
-    var uv = n;
-    if (vertical) {
-        uv = n.yx;
-    }
-    let w = fxw_style(P.u[0].y, k, uv.x, uv.y);
-    var o = w;
-    if (vertical) {
-        o = w.yx;
-    }
-    o.y *= 1.0 + 0.5 * hd * o.x;
-    o.x *= 1.0 + 0.5 * vd * o.y;
-    return o * h;
-}
-
-@compute @workgroup_size(16, 16)
-fn fxw_warp(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let p = vec2<i32>(gid.xy);
-    if (!fxw_inside(p)) {
-        return;
-    }
-    let c = P.f[0].xy;
-    let t = fxw_centre(p) - c;
-    var s = t;
-    for (var i = 0; i < 12; i++) {
-        let f = fxw_warp_fwd(s);
-        let r = f - t;
-        // The CPU stops at 1e-7 px in f64; f32 cannot get there, and iterating on past
-        // convergence can hop across a fold (Twist, Fisheye edges), so stop at 1e-4 px.
-        if (abs(r.x) + abs(r.y) < 1e-4) {
-            break;
-        }
-        let e = 0.01;
-        let a = fxw_warp_fwd(s + vec2<f32>(e, 0.0));
-        let b = fxw_warp_fwd(s + vec2<f32>(0.0, e));
-        let j00 = (a.x - f.x) / e;
-        let j10 = (a.y - f.y) / e;
-        let j01 = (b.x - f.x) / e;
-        let j11 = (b.y - f.y) / e;
-        let det = j00 * j11 - j01 * j10;
-        if (abs(det) < 1e-9) {
-            textureStore(out, p, vec4<f32>(0.0));
-            return;
-        }
-        s.x -= (j11 * r.x - j01 * r.y) / det;
-        s.y -= (-j10 * r.x + j00 * r.y) / det;
-    }
-    let f = fxw_warp_fwd(s);
-    if (abs(f.x - t.x) + abs(f.y - t.y) > 0.5) {
-        textureStore(out, p, vec4<f32>(0.0));
-        return;
-    }
-    textureStore(out, p, sample_bilinear(src, s.x + c.x, s.y + c.y));
 }
 
 // ---------------------------------------------------------------- CC Bend It (distort2::bend_it)
@@ -533,21 +403,4 @@ fn fxw_cartoon(@builtin(global_invocation_id) gid: vec3<u32>) {
         o = fill * g;
     }
     textureStore(out, p, vec4<f32>(o * a, a));
-}
-
-// Warp along an inverse map solved on the CPU (aux: source x, y, valid), util::remap without
-// edge clamping.
-@compute @workgroup_size(16, 16)
-fn fxw_remap(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let dims = out_dims();
-    let p = vec2<i32>(gid.xy);
-    if (p.x >= dims.x || p.y >= dims.y) {
-        return;
-    }
-    let m = textureLoad(aux, p, 0);
-    var o = vec4<f32>(0.0);
-    if (m.z > 0.0) {
-        o = sample_bilinear(src, m.x, m.y);
-    }
-    textureStore(out, p, o);
 }

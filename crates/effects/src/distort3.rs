@@ -19,6 +19,9 @@ use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, pt, slider};
 
 mod power_pin;
 pub use power_pin::{POWER_PIN_SHEET_EPSILON, power_pin_domain, power_pin_pad, power_pin_partial_padding};
+mod warp;
+pub use warp::warp_grid;
+use warp::{WARP_STYLES, warp};
 
 /// Mask choices for mask popups ("None", "Mask 1" … "Mask 8").
 const MASK_CHOICES: [&str; 9] = ["None", "Mask 1", "Mask 2", "Mask 3", "Mask 4", "Mask 5", "Mask 6", "Mask 7", "Mask 8"];
@@ -727,127 +730,6 @@ fn twirl_legacy(ctx: &EffectCtx, mut b: Buf) -> Buf {
         Some((c.0 + dx * co - dy * s, c.1 + dx * s + dy * co))
     });
     b
-}
-
-const WARP_STYLES: [&str; 15] =
-    ["Arc", "Arc Lower", "Arc Upper", "Arch", "Bulge", "Shell Lower", "Shell Upper", "Flag", "Wave", "Fish", "Rise", "Fisheye", "Inflate", "Squeeze", "Twist"];
-
-/// Forward warp in normalised coordinates (u across the warp axis' length, v across it, both
-/// −1…1); `k` is Bend (−1…1). Returns the warped point.
-fn warp_style(style: u32, k: f64, u: f64, v: f64) -> (f64, f64) {
-    let bell = 1.0 - u * u;
-    match style {
-        0 => (u * (1.0 - 0.3 * k * v), v - k * bell),          // Arc
-        1 => (u, v - k * bell * (v + 1.0) * 0.5),              // Arc Lower
-        2 => (u, v - k * bell * (1.0 - v) * 0.5),              // Arc Upper
-        3 => (u, v - k * bell),                                // Arch
-        4 => (u, v * (1.0 + k * bell)),                        // Bulge
-        5 => (u, v + k * bell * bell * (v + 1.0) * 0.5),       // Shell Lower
-        6 => (u, v - k * bell * bell * (1.0 - v) * 0.5),       // Shell Upper
-        7 => (u, v - 0.5 * k * (PI * u).sin()),                // Flag
-        8 => (u, v - 0.5 * k * (PI * u + 0.5 * PI * v).sin()), // Wave
-        9 => (u, v * (1.0 + 0.5 * k * (PI * u).sin())),        // Fish
-        10 => (u, v - 0.5 * k * (0.5 * PI * u).sin()),         // Rise
-        11 => {
-            // Fisheye: radial bulge inside the unit circle.
-            let r2 = u * u + v * v;
-            if r2 >= 1.0 {
-                (u, v)
-            } else {
-                let f = 1.0 + k * (1.0 - r2);
-                (u * f, v * f)
-            }
-        }
-        12 => (u * (1.0 + 0.5 * k * (1.0 - v * v)), v * (1.0 + 0.5 * k * bell)), // Inflate
-        13 => (u * (1.0 - 0.5 * k * (1.0 - v * v)), v * (1.0 + 0.5 * k * bell)), // Squeeze
-        _ => {
-            // Twist: rotation decreasing towards the edge of the unit circle.
-            let r = (u * u + v * v).sqrt();
-            if r >= 1.0 {
-                (u, v)
-            } else {
-                let a = k * PI * (1.0 - r);
-                let (s, c) = a.sin_cos();
-                (u * c - v * s, u * s + v * c)
-            }
-        }
-    }
-}
-
-fn warp(ctx: &EffectCtx, mut b: Buf) -> Buf {
-    let k = ctx.params.f("bend") / 100.0;
-    let hd = ctx.params.f("horizontalDistortion") / 100.0;
-    let vd = ctx.params.f("verticalDistortion") / 100.0;
-    if k == 0.0 && hd == 0.0 && vd == 0.0 {
-        return b;
-    }
-    let (hx, hy) = (ctx.layer_size[0] * b.scale * 0.5, ctx.layer_size[1] * b.scale * 0.5);
-    if !ctx.adjustment {
-        let pad = ((k.abs() + hd.abs() + vd.abs()) * 0.6 * hx.max(hy)).ceil().min(4096.0);
-        b.pad(pad as u32 + 1);
-    }
-    b.img = remap(&b.img, false, warp_inverse(ctx, &b));
-    b
-}
-
-/// Warp's inverse map for buffer geometry `b` (padded): the source point of an output point
-/// (buffer px), by Newton iterations on the forward warp; `None` = transparent.
-fn warp_inverse(ctx: &EffectCtx, b: &Buf) -> impl Fn(f64, f64) -> Option<(f64, f64)> + Sync + use<> {
-    let k = ctx.params.f("bend") / 100.0;
-    let hd = ctx.params.f("horizontalDistortion") / 100.0;
-    let vd = ctx.params.f("verticalDistortion") / 100.0;
-    let style = ctx.params.e("warpStyle");
-    let vertical = ctx.params.e("warpAxis") == 1;
-    let (hx, hy) = (ctx.layer_size[0] * b.scale * 0.5, ctx.layer_size[1] * b.scale * 0.5);
-    let c = b.to_px([ctx.layer_size[0] * 0.5, ctx.layer_size[1] * 0.5]);
-    let (hx, hy) = (hx.max(1e-6), hy.max(1e-6));
-    let fwd = move |x: f64, y: f64| -> (f64, f64) {
-        let (u0, v0) = ((x - c.0) / hx, (y - c.1) / hy);
-        let (u, v) = if vertical { (v0, u0) } else { (u0, v0) };
-        let (wu, wv) = warp_style(style, k, u, v);
-        let (mut x1, mut y1) = if vertical { (wv, wu) } else { (wu, wv) };
-        // Horizontal / vertical distortion: perspective-like size change across the layer.
-        y1 *= 1.0 + 0.5 * hd * x1;
-        x1 *= 1.0 + 0.5 * vd * y1;
-        (c.0 + x1 * hx, c.1 + y1 * hy)
-    };
-    move |x, y| {
-        let (mut sx, mut sy) = (x, y);
-        for _ in 0..12 {
-            let (fx, fy) = fwd(sx, sy);
-            let (rx, ry) = (fx - x, fy - y);
-            if rx.abs() + ry.abs() < 1e-7 {
-                break;
-            }
-            let e = 0.01;
-            let (ax, ay) = fwd(sx + e, sy);
-            let (bx, by) = fwd(sx, sy + e);
-            let (j00, j10, j01, j11) = ((ax - fx) / e, (ay - fy) / e, (bx - fx) / e, (by - fy) / e);
-            let det = j00 * j11 - j01 * j10;
-            if det.abs() < 1e-9 {
-                return None;
-            }
-            sx -= (j11 * rx - j01 * ry) / det;
-            sy -= (-j10 * rx + j00 * ry) / det;
-        }
-        let (fx, fy) = fwd(sx, sy);
-        if (fx - x).abs() + (fy - y).abs() > 0.5 {
-            return None;
-        }
-        Some((sx, sy))
-    }
-}
-
-/// Warp's inverse map over a `w` × `h` buffer with geometry `b` (its pixels are not read), as
-/// an image of (source x, source y, 1, 0) per pixel centre, transparent where the warp leaves
-/// the pixel empty: the plan of the GPU compositor's Warp where the Newton iterations must run
-/// in f64 to land on the CPU's pixels (strong Fisheye / Twist bends).
-pub fn warp_inverse_map(ctx: &EffectCtx, b: &Buf, w: u32, h: u32) -> Image {
-    let f = warp_inverse(ctx, b);
-    crate::util::gen_image(w, h, |x, y| match f(x as f64 + 0.5, y as f64 + 0.5) {
-        Some((sx, sy)) => [sx as f32, sy as f32, 1.0, 0.0],
-        None => [0.0; 4],
-    })
 }
 
 // Detail-preserving Upscale

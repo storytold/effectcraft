@@ -270,7 +270,7 @@ fn mesh_warp(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
 }
 
 /// distort2::grid_warp: grid point `i` of the (nx+1)×(ny+1) grid at `dest[i]` shows the source at
-/// `srcp[i]` (Mesh Warp, Bezier Warp). Triangles in order, bucketed per output row.
+/// `srcp[i]` (Mesh Warp, Bezier Warp, Warp). Triangles in order, bucketed per output row.
 pub(crate) fn grid_warp(e: &mut Enc, b: GBuf, nx: usize, ny: usize, dest: &[(f64, f64)], srcp: &[(f64, f64)]) -> Option<GBuf> {
     let idx = |i: usize, j: usize| j * (nx + 1) + i;
     let hh = b.img.height as usize;
