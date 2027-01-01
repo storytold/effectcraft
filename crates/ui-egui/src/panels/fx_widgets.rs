@@ -8,6 +8,7 @@
 use effectcraft_engine::geom::{Mat3, vec2 as gv2};
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 
+use super::viewer::drag_inverse;
 use crate::num_math::Step;
 use crate::theme::Tokens;
 use crate::widgets;
@@ -190,9 +191,10 @@ pub fn eyedropper_button(ui: &mut egui::Ui, rect: Rect, active: bool, id: egui::
 // Viewer mapping
 
 /// A comp-space point (viewer click) in the layer space of a layer whose layer→comp matrix is
-/// `l2c` (effect point parameters are layer coordinates).
+/// `l2c` (effect point parameters are layer coordinates). `None` (no pick, no move) for a layer
+/// scaled to nothing or seen edge-on (see [`drag_inverse`]).
 pub fn comp_to_layer(l2c: &Mat3, comp: [f64; 2]) -> Option<[f64; 2]> {
-    let v = l2c.inverse()?.apply(gv2(comp[0], comp[1]));
+    let v = drag_inverse(l2c)?.apply(gv2(comp[0], comp[1]));
     Some([v.x, v.y])
 }
 

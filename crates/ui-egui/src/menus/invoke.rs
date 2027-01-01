@@ -202,8 +202,9 @@ fn vertex_delta(app: &EffectcraftApp, v: effectcraft_engine::VertexRef, d: [f64;
         Some(cam) if layer.is_3d() => three_d::layer_to_view(&ectx, layer, &cam),
         _ => ectx.layer_to_comp(layer).0,
     };
+    // As a drag: a layer seen edge-on keeps its points.
     if l2c.is_affine() {
-        return crate::panels::viewer::path_vertex_delta(&l2c.inverse()?, [0.0; 2], d);
+        return crate::panels::viewer::path_vertex_delta(&crate::panels::viewer::drag_inverse(&l2c)?, [0.0; 2], d);
     }
     let path_group = layer.props.find_group(v.mask)?;
     let value = ectx.value(layer, path_group.get("path")?);
@@ -212,7 +213,7 @@ fn vertex_delta(app: &EffectcraftApp, v: effectcraft_engine::VertexRef, d: [f64;
         l2c = l2c * item;
     }
     let position = l2c.apply(vec2(point[0], point[1]));
-    crate::panels::viewer::path_vertex_delta(&l2c.inverse()?, [position.x, position.y], d)
+    crate::panels::viewer::path_vertex_delta(&crate::panels::viewer::drag_inverse(&l2c)?, [position.x, position.y], d)
 }
 
 pub(super) fn no_params(p: &Value) -> bool {
