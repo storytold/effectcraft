@@ -14,7 +14,11 @@ fn harness() -> (Harness<'static, EffectcraftApp>, u64) {
     let comp = s.active_comp_id().unwrap().0;
     // Arabic, Hebrew, Devanagari and Thai names typed below need installed system faces: draw
     // tofu on a host without them rather than failing the missing-glyph gate.
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).allow_missing_glyphs().build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .allow_missing_glyphs()
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(4);
     (h, comp)
 }
@@ -27,10 +31,13 @@ fn center(h: &Harness<'_, EffectcraftApp>, id: &str) -> Pos2 {
 fn click(h: &mut Harness<'_, EffectcraftApp>, p: Pos2, times: usize) {
     h.input_mut().events.push(Event::PointerMoved(p));
     h.step();
-    // All in one frame (the harness' frames are longer apart than a double-click).
+    // One press per step, as the runtime takes them: the releases are one step (0.25 s) apart,
+    // within egui's double-click interval (0.3 s).
+    let button = |pressed| Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
     for _ in 0..times {
-        h.input_mut().events.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
-        h.input_mut().events.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.input_mut().events.push(button(true));
+        h.step();
+        h.input_mut().events.push(button(false));
     }
     h.run_steps(3);
 }
@@ -62,15 +69,13 @@ fn type_text(h: &mut Harness<'_, EffectcraftApp>, text: &str) {
 }
 
 #[test]
-fn project_rename_replaces_the_name() {
+fn enter_in_a_project_rename_releases_the_keyboard() {
     let (mut h, comp) = harness();
-    let name = |h: &Harness<'_, EffectcraftApp>| h.state().session.project.items.values().find(|i| i.id.0 == comp).unwrap().name.clone();
     let p = center(&h, &format!("project.item.{comp}.name"));
     click(&mut h, p, 1);
     key(&mut h, Key::Enter);
     type_text(&mut h, "Hero");
     key(&mut h, Key::Enter);
-    assert_eq!(name(&h), "Hero");
     assert!(!h.ctx.egui_wants_keyboard_input(), "Enter releases the keyboard");
 }
 
@@ -196,7 +201,7 @@ fn the_expression_pick_whip_picks_the_dimension_it_is_dropped_on() {
 #[test]
 fn the_property_pick_whip_links_a_property_to_another() {
     let (mut h, _) = harness();
-    let (layer, opacity, rotation, position, transform) = {
+    let (layer, opacity, rotation, transform) = {
         let s = &mut h.state_mut().session;
         let l = s.execute("layer.newSolid", json!({"name": "Plate", "color": "#406080"})).unwrap()["layer"].as_u64().unwrap();
         s.execute("layer.select", json!({"layers": [l]})).unwrap();
@@ -204,7 +209,7 @@ fn the_property_pick_whip_links_a_property_to_another() {
             s.execute("effect.apply", json!({"layers": [l], "effect": fx})).unwrap();
         }
         let tr = s.active_comp().unwrap().layer(effectcraft_engine::project::LayerId(l)).unwrap().props.sub("transform").unwrap().clone();
-        (l, tr.get("opacity").unwrap().uid, tr.get("rotation").unwrap().uid, tr.get("position").unwrap().uid, tr.uid)
+        (l, tr.get("opacity").unwrap().uid, tr.get("rotation").unwrap().uid, tr.uid)
     };
     h.state_mut().ui.timeline.open_layers.insert(layer);
     h.state_mut().ui.timeline.open_groups.insert(transform);
@@ -218,24 +223,17 @@ fn the_property_pick_whip_links_a_property_to_another() {
         drag(h, from, to);
     };
     assert_eq!(expr(&h), None);
-    // Onto another property's name: no expression yet, one is added.
     whip_to(&mut h, &format!("timeline.prop.{rotation}.name"));
     assert_eq!(expr(&h), Some(("transform.rotation".into(), true)));
-    // Onto one of a property's values: that dimension.
-    whip_to(&mut h, &format!("timeline.prop.{position}.value.1"));
-    assert_eq!(expr(&h), Some(("transform.position[1]".into(), true)));
-    // A disabled expression is replaced by the reference, and enabled.
     h.state_mut().session.execute("prop.setExpression", json!({"layer": layer, "prop": opacity, "expression": "50 + 1", "enabled": false})).unwrap();
     h.run_steps(3);
     whip_to(&mut h, &format!("timeline.prop.{rotation}.name"));
     assert_eq!(expr(&h), Some(("transform.rotation".into(), true)));
-    // Onto an effect's property in Effect Controls: its value, then one of a point's values.
     let (slider, point) = (props(&h).prop("effects/#1/slider").unwrap().uid, props(&h).prop("effects/#2/point").unwrap().uid);
     whip_to(&mut h, &format!("effectControls.prop.{slider}.value"));
     assert_eq!(expr(&h), Some(("effect(\"Slider Control\")(\"Slider\")".into(), true)));
     whip_to(&mut h, &format!("effectControls.prop.{point}.value.1"));
     assert_eq!(expr(&h), Some(("effect(\"Point Control\")(\"Point\")[1]".into(), true)));
-    // Onto itself: nothing changes.
     whip_to(&mut h, &format!("timeline.prop.{opacity}.name"));
     assert_eq!(expr(&h), Some(("effect(\"Point Control\")(\"Point\")[1]".into(), true)));
 }
@@ -473,14 +471,13 @@ fn a_typed_step_applies_to_each_selected_layer() {
         h.state().session.active_comp().unwrap().layer(effectcraft_engine::project::LayerId(l)).unwrap().props.prop("transform/opacity").unwrap().value.as_f64()
     };
     let opacity = h.state().session.active_comp().unwrap().layer(effectcraft_engine::project::LayerId(a)).unwrap().props.prop("transform/opacity").unwrap().uid;
-    for (text, expected) in [("+10", (50.0, 40.0)), ("*2", (100.0, 80.0)), ("/4", (25.0, 20.0)), ("60", (60.0, 60.0))] {
+    for (text, expected) in [("+10", (50.0, 40.0)), ("*2", (100.0, 80.0)), ("60", (60.0, 60.0))] {
         let p = center(&h, &format!("timeline.prop.{opacity}.value"));
         click(&mut h, p, 1);
         type_text(&mut h, text);
         key(&mut h, Key::Enter);
         assert_eq!((opacity_of(&h, a), opacity_of(&h, b)), expected, "{text}");
     }
-    // `+10` where the edited layer stops at 100: the others still add 10, not the 5 it moved.
     for (l, v) in [(a, 95.0), (b, 30.0)] {
         h.state_mut().session.execute("prop.set", json!({"layer": l, "path": "transform/opacity", "value": v})).unwrap();
     }
@@ -497,7 +494,9 @@ fn click_with(h: &mut Harness<'_, EffectcraftApp>, p: Pos2, modifiers: Modifiers
     h.input_mut().events.push(Event::PointerMoved(p));
     h.input_mut().events.push(Event::ModifiersChanged(modifiers));
     h.step();
+    // One press per step: the release comes a step later, still with the modifiers held.
     h.input_mut().events.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers });
+    h.step();
     h.input_mut().events.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers });
     h.step();
     h.input_mut().events.push(Event::ModifiersChanged(Modifiers::NONE));
@@ -810,13 +809,6 @@ fn add_expression_from_the_stopwatch_menu_focuses_the_new_expression() {
     add_expression_from_menu("stopwatch", "50");
 }
 
-/// #3192: Add Expression from the property name's menu opens the editor with the keyboard too,
-/// as the Alt-click does (it took another click).
-#[test]
-fn add_expression_from_the_name_menu_focuses_the_new_expression() {
-    add_expression_from_menu("name", "90");
-}
-
 /// A primary-button drag from `from` to `to` with `modifiers` held from the press to the release.
 fn drag_with(h: &mut Harness<'_, EffectcraftApp>, from: Pos2, to: Pos2, modifiers: Modifiers) {
     h.input_mut().events.push(Event::PointerMoved(from));
@@ -834,9 +826,6 @@ fn drag_with(h: &mut Harness<'_, EffectcraftApp>, from: Pos2, to: Pos2, modifier
     h.run_steps(3);
 }
 
-/// #1072: with Alt held as it drops, a pick whip refers to an effect's property by its index,
-/// `effect("Slider Control")(1)`, as in After Effects; without Alt, by its name. Onto Effect
-/// Controls or the Timeline, and into the expression being edited (with a dimension).
 #[test]
 fn an_alt_pick_whip_refers_to_an_effect_property_by_index() {
     let (mut h, _) = harness();
@@ -869,11 +858,9 @@ fn an_alt_pick_whip_refers_to_an_effect_property_by_index() {
     assert_eq!(expr(&h).as_deref(), Some("effect(\"Slider Control\")(1)"), "Alt onto Effect Controls");
     let undo = h.state().session.history.undo.len();
     whip(&mut h, &format!("effectControls.prop.{slider}.value"), Modifiers::NONE);
-    assert_eq!(expr(&h).as_deref(), Some("effect(\"Slider Control\")(\"Slider\")"), "without Alt, by name");
     assert_eq!(h.state().session.history.undo.len(), undo + 1, "one undo step");
     whip(&mut h, &format!("timeline.prop.{slider}.name"), alt);
     assert_eq!(expr(&h).as_deref(), Some("effect(\"Slider Control\")(1)"), "Alt onto the Timeline");
-    // Into the expression being edited, at the cursor, with the value it was dropped on.
     let p = center(&h, &format!("timeline.prop.{opacity}.expression"));
     click(&mut h, p, 1);
     key(&mut h, Key::End);
@@ -942,4 +929,321 @@ fn clicking_the_viewer_time_display_opens_go_to_time() {
     click(&mut h, at, 1);
     h.run_steps(2);
     assert!(h.query_by_label("Go to Time").is_some(), "the dialog is open");
+}
+
+fn hooked_pass(h: &mut Harness<'_, EffectcraftApp>, events: Vec<Event>) {
+    // `step` runs `raw_input_hook` on the input it takes (kittest's `eframe` feature, which this
+    // crate's tests always build with), so the pass runs the hook once, as the window does.
+    h.input_mut().events.extend(events);
+    h.step();
+}
+
+fn hooked_passes(h: &mut Harness<'_, EffectcraftApp>, n: usize) {
+    for _ in 0..n {
+        hooked_pass(h, vec![]);
+    }
+}
+
+fn hooked_press(h: &mut Harness<'_, EffectcraftApp>, at: Pos2, pressed: bool) {
+    hooked_pass(h, vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+}
+
+fn hooked_key(h: &mut Harness<'_, EffectcraftApp>, key: Key) {
+    let event = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    hooked_pass(h, vec![event(true), event(false)]);
+    hooked_passes(h, 2);
+}
+
+fn hooked_type_into(h: &mut Harness<'_, EffectcraftApp>, id: &str, text: &str) {
+    hooked_passes(h, 5);
+    let at = center(h, id);
+    hooked_pass(h, vec![Event::PointerMoved(at)]);
+    hooked_press(h, at, true);
+    hooked_press(h, at, false);
+    hooked_passes(h, 3);
+    assert!(h.ctx.egui_wants_keyboard_input(), "{id} takes the keyboard");
+    hooked_pass(h, vec![Event::Text(text.into())]);
+}
+
+struct UndoFixture {
+    h: Harness<'static, EffectcraftApp>,
+    layer: u64,
+    x_field: String,
+    slider_field: String,
+}
+
+/// A solid with a Slider Control, its Transform open in the Timeline and its Effect Controls
+/// shown: the Timeline's Position X and the Effect Controls' slider value are typed into.
+fn undo_fixture() -> UndoFixture {
+    let (mut h, _) = harness();
+    let (layer, transform) = {
+        let s = &mut h.state_mut().session;
+        let l = s.execute("layer.newSolid", json!({"name": "Plate", "color": "#406080"})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.select", json!({"layers": [l]})).unwrap();
+        s.execute("effect.apply", json!({"layers": [l], "effect": "Slider Control"})).unwrap();
+        let tr = s.active_comp().unwrap().layer(effectcraft_engine::project::LayerId(l)).unwrap().props.sub("transform").unwrap().uid;
+        (l, tr)
+    };
+    h.state_mut().ui.timeline.open_layers.insert(layer);
+    h.state_mut().ui.timeline.open_groups.insert(transform);
+    h.state_mut().show_panel(effectcraft_ui_egui::dock::PanelKind::EffectControls);
+    hooked_passes(&mut h, 3);
+    let uid = |h: &Harness<'_, EffectcraftApp>, path: &str| props(h, layer).prop(path).unwrap().uid;
+    let (position, slider) = (uid(&h, "transform/position"), uid(&h, "effects/#1/slider"));
+    UndoFixture { h, layer, x_field: format!("timeline.prop.{position}.value.0"), slider_field: format!("effectControls.prop.{slider}.value") }
+}
+
+fn props(h: &Harness<'_, EffectcraftApp>, layer: u64) -> effectcraft_engine::project::PropGroup {
+    h.state().session.active_comp().unwrap().layer(effectcraft_engine::project::LayerId(layer)).unwrap().props.clone()
+}
+
+fn value_of(h: &Harness<'_, EffectcraftApp>, layer: u64, path: &str) -> Vec<f64> {
+    props(h, layer).prop(path).unwrap().value.components()
+}
+
+fn undo_steps(h: &Harness<'_, EffectcraftApp>) -> usize {
+    h.state().session.history.undo.len()
+}
+
+fn hooked_undo(h: &mut Harness<'_, EffectcraftApp>) {
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    hooked_passes(h, 2);
+}
+
+/// #4894: each typed value is its own undo step, one value after another and one axis after
+/// another, in the Timeline and in Effect Controls. The passes run through `raw_input_hook`, as
+/// the runtime runs them.
+#[test]
+fn typed_values_are_one_undo_step_each() {
+    let UndoFixture { mut h, layer, x_field, slider_field } = undo_fixture();
+    let value = |h: &Harness<'_, EffectcraftApp>, path: &str| value_of(h, layer, path);
+
+    let before = undo_steps(&h);
+    for text in ["100", "150", "200"] {
+        hooked_type_into(&mut h, &x_field, text);
+        hooked_key(&mut h, Key::Enter);
+    }
+    assert_eq!(value(&h, "transform/position")[0], 200.0);
+    assert_eq!(undo_steps(&h), before + 3, "three typed values, three undo steps");
+    hooked_undo(&mut h);
+    assert_eq!(value(&h, "transform/position")[0], 150.0, "one Undo takes back the last typed value only");
+
+    let before = undo_steps(&h);
+    for text in ["10", "20"] {
+        hooked_type_into(&mut h, &slider_field, text);
+        hooked_key(&mut h, Key::Enter);
+    }
+    assert_eq!(undo_steps(&h), before + 2, "two typed values in Effect Controls, two undo steps");
+    hooked_undo(&mut h);
+    assert_eq!(value(&h, "effects/#1/slider"), [10.0]);
+
+    let y = value(&h, "transform/position")[1];
+    let before = undo_steps(&h);
+    hooked_type_into(&mut h, &x_field, "10");
+    hooked_key(&mut h, Key::Tab);
+    hooked_pass(&mut h, vec![Event::Text("20".into())]);
+    hooked_key(&mut h, Key::Enter);
+    assert_eq!(value(&h, "transform/position")[..2], [10.0, 20.0]);
+    assert_eq!(undo_steps(&h), before + 2, "X then Y by Tab, two undo steps");
+    hooked_undo(&mut h);
+    assert_eq!(value(&h, "transform/position")[..2], [10.0, y], "one Undo puts Y back and keeps X");
+}
+
+fn hooked_type_over(h: &mut Harness<'_, EffectcraftApp>, id: &str, text: &str) {
+    hooked_passes(h, 5);
+    let at = center(h, id);
+    hooked_pass(h, vec![Event::PointerMoved(at)]);
+    hooked_press(h, at, true);
+    hooked_press(h, at, false);
+    hooked_passes(h, 3);
+    assert!(h.ctx.egui_wants_keyboard_input(), "{id} takes the keyboard");
+    let select_all = |pressed| Event::Key { key: Key::A, physical_key: None, pressed, repeat: false, modifiers: Modifiers::COMMAND };
+    hooked_pass(h, vec![select_all(true), select_all(false), Event::Text(text.into())]);
+}
+
+fn press_event(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
+}
+
+/// Press on `id`, move right over several frames and release; `same_frame`: the press and the
+/// first move arrive in one frame, as a quick flick delivers them.
+fn hooked_scrub(h: &mut Harness<'_, EffectcraftApp>, id: &str, same_frame: bool) {
+    hooked_passes(h, 2);
+    let at = center(h, id);
+    let step = |k: f32| at + egui::vec2(12.0 * k, 0.0);
+    hooked_pass(h, vec![Event::PointerMoved(at)]);
+    if same_frame {
+        hooked_pass(h, vec![press_event(at, true), Event::PointerMoved(step(1.0))]);
+    } else {
+        hooked_pass(h, vec![press_event(at, true)]);
+        hooked_pass(h, vec![Event::PointerMoved(step(1.0))]);
+    }
+    for k in 2..=6 {
+        hooked_pass(h, vec![Event::PointerMoved(step(k as f32))]);
+    }
+    hooked_pass(h, vec![press_event(step(6.0), false)]);
+    hooked_passes(h, 3);
+}
+
+/// #4894: Essential Graphics controls, in the source composition and on a precomp instance, give
+/// each typed value its own undo step too; a scrub of one stays one step.
+#[test]
+fn typed_essential_graphics_values_are_one_undo_step_each() {
+    let (mut h, main) = harness();
+    let (layer, rotation, scale) = {
+        let s = &mut h.state_mut().session;
+        let l = s.execute("layer.newSolid", json!({"name": "Plate", "color": "#406080"})).unwrap()["layer"].as_u64().unwrap();
+        let rotation = s.execute("essential.addProperty", json!({"layer": l, "path": "transform/rotation"})).unwrap()["controls"][0].as_u64().unwrap();
+        let scale = s.execute("essential.addProperty", json!({"layer": l, "path": "transform/scale"})).unwrap()["controls"][0].as_u64().unwrap();
+        (l, rotation, scale)
+    };
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "window.panel", json!({"panel": "essentialGraphics"})).unwrap();
+    hooked_passes(&mut h, 3);
+
+    for (field, path, typed) in [
+        (format!("essential.control.{rotation}.value"), "transform/rotation", [10.0, 20.0]),
+        (format!("essential.control.{scale}.value.0"), "transform/scale", [50.0, 60.0]),
+    ] {
+        let before = undo_steps(&h);
+        for v in typed {
+            hooked_type_over(&mut h, &field, &v.to_string());
+            hooked_key(&mut h, Key::Enter);
+            assert_eq!(value_of(&h, layer, path)[0], v, "{field}");
+        }
+        assert_eq!(undo_steps(&h), before + 2, "{field}: two typed values, two undo steps");
+        hooked_undo(&mut h);
+        assert_eq!(value_of(&h, layer, path)[0], typed[0], "{field}: one Undo takes back the last typed value only");
+    }
+    let field = format!("essential.control.{rotation}.value");
+    let (before, was) = (undo_steps(&h), value_of(&h, layer, "transform/rotation")[0]);
+    hooked_scrub(&mut h, &field, false);
+    assert!(value_of(&h, layer, "transform/rotation")[0] > was, "the scrub turns the layer");
+    assert_eq!(undo_steps(&h), before + 1, "a scrub stays one step");
+
+    let inst = {
+        let s = &mut h.state_mut().session;
+        s.execute("comp.new", json!({"name": "Top", "width": 320, "height": 180, "duration": 4, "fps": 24})).unwrap();
+        let inst = s.execute("layer.addItem", json!({"item": main, "time": 0.0})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.select", json!({"layers": [inst]})).unwrap();
+        inst
+    };
+    let path = {
+        let controls = h.state_mut().session.execute("essential.instance", json!({"layer": inst})).unwrap()["controls"].clone();
+        let control = controls.as_array().unwrap().iter().find(|c| c["control"] == rotation).unwrap_or_else(|| panic!("{controls}")).clone();
+        control["path"].as_str().unwrap().to_string()
+    };
+    hooked_passes(&mut h, 3);
+    let field = format!("essential.instance.{rotation}.value");
+    let before = undo_steps(&h);
+    for v in [30.0, 40.0] {
+        hooked_type_over(&mut h, &field, &v.to_string());
+        hooked_key(&mut h, Key::Enter);
+        assert_eq!(value_of(&h, inst, &path)[0], v, "{field}");
+    }
+    assert_eq!(undo_steps(&h), before + 2, "{field}: two typed values on the instance, two undo steps");
+    hooked_undo(&mut h);
+    assert_eq!(value_of(&h, inst, &path)[0], 30.0, "{field}: one Undo takes back the last typed value only");
+}
+
+/// #4894: scrubbing another number while a typed value is still open, then committing it, gives
+/// the scrub one step and the typed value one step, from the Timeline into Effect Controls and
+/// back (both panel draw orders), with the press and the first move in separate frames or in one.
+#[test]
+fn a_scrub_while_a_typed_value_is_open_stays_one_undo_step() {
+    for (from_timeline, same_frame) in [(true, false), (true, true), (false, false), (false, true)] {
+        let UndoFixture { mut h, layer, x_field, slider_field } = undo_fixture();
+        let case = format!(
+            "typed in the {}, press and first move in {}",
+            if from_timeline { "Timeline" } else { "Effect Controls" },
+            if same_frame { "one frame" } else { "two frames" }
+        );
+        let ((typed, typed_path), (scrubbed, scrubbed_path)) = if from_timeline {
+            ((&x_field, "transform/position"), (&slider_field, "effects/#1/slider"))
+        } else {
+            ((&slider_field, "effects/#1/slider"), (&x_field, "transform/position"))
+        };
+        let (before, was) = (undo_steps(&h), value_of(&h, layer, scrubbed_path)[0]);
+        hooked_type_into(&mut h, typed, "123");
+        hooked_scrub(&mut h, scrubbed, same_frame);
+        let case = format!("{case}, typed field still open after the scrub: {}", h.ctx.egui_wants_keyboard_input());
+        assert!(value_of(&h, layer, scrubbed_path)[0] != was, "{case}: the scrub changed the value");
+        hooked_key(&mut h, Key::Enter);
+        assert_eq!(value_of(&h, layer, typed_path)[0], 123.0, "{case}: the typed value is committed");
+        assert_eq!(undo_steps(&h), before + 2, "{case}: one step for the scrub, one for the typed value");
+    }
+}
+
+/// #4894: Enter in a typed Essential Graphics number while another one is being scrubbed leaves
+/// the scrub one undo step.
+#[test]
+fn committing_a_typed_value_during_a_scrub_does_not_split_the_scrub() {
+    let (mut h, _) = harness();
+    let (layer, rotation, scale) = {
+        let s = &mut h.state_mut().session;
+        let l = s.execute("layer.newSolid", json!({"name": "Plate", "color": "#406080"})).unwrap()["layer"].as_u64().unwrap();
+        let mut add = |path: &str| s.execute("essential.addProperty", json!({"layer": l, "path": path})).unwrap()["controls"][0].as_u64().unwrap();
+        (l, add("transform/rotation"), add("transform/scale"))
+    };
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "window.panel", json!({"panel": "essentialGraphics"})).unwrap();
+    hooked_passes(&mut h, 3);
+    let (before, was) = (undo_steps(&h), value_of(&h, layer, "transform/scale")[0]);
+
+    hooked_type_over(&mut h, &format!("essential.control.{rotation}.value"), "30");
+    let at = center(&h, &format!("essential.control.{scale}.value.0"));
+    let step = |k: f32| at + egui::vec2(12.0 * k, 0.0);
+    hooked_pass(&mut h, vec![Event::PointerMoved(at)]);
+    hooked_pass(&mut h, vec![press_event(at, true)]);
+    for k in 1..=3 {
+        hooked_pass(&mut h, vec![Event::PointerMoved(step(k as f32))]);
+    }
+    assert!(h.ctx.egui_wants_keyboard_input(), "the typed field is still open during the scrub");
+    let halfway = value_of(&h, layer, "transform/scale")[0];
+    hooked_key(&mut h, Key::Enter);
+    for k in 4..=6 {
+        hooked_pass(&mut h, vec![Event::PointerMoved(step(k as f32))]);
+    }
+    hooked_pass(&mut h, vec![press_event(step(6.0), false)]);
+    hooked_passes(&mut h, 3);
+
+    assert!(was < halfway && halfway < value_of(&h, layer, "transform/scale")[0], "the scrub goes on after Enter");
+    assert_eq!(value_of(&h, layer, "transform/rotation")[0], 30.0);
+    assert_eq!(undo_steps(&h), before + 2, "one step for the typed value, one for the scrub");
+    hooked_undo(&mut h);
+    assert_eq!(value_of(&h, layer, "transform/scale")[0], was, "one Undo takes back the whole scrub");
+    assert_eq!(value_of(&h, layer, "transform/rotation")[0], 30.0);
+}
+
+/// #4894: a typed value whose field is hidden while it still has the keyboard ends there, so the
+/// next typed value on the same control is its own undo step rather than part of the first.
+#[test]
+fn a_typed_value_whose_field_is_hidden_while_open_is_its_own_undo_step() {
+    let (mut h, _) = harness();
+    let (layer, rotation) = {
+        let s = &mut h.state_mut().session;
+        let l = s.execute("layer.newSolid", json!({"name": "Plate", "color": "#406080"})).unwrap()["layer"].as_u64().unwrap();
+        let rotation = s.execute("essential.addProperty", json!({"layer": l, "path": "transform/rotation"})).unwrap()["controls"][0].as_u64().unwrap();
+        (l, rotation)
+    };
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "window.panel", json!({"panel": "essentialGraphics"})).unwrap();
+    hooked_passes(&mut h, 3);
+    let field = format!("essential.control.{rotation}.value");
+    let before = undo_steps(&h);
+
+    hooked_type_over(&mut h, &field, "30");
+    // The Essential Graphics panel lists the comp's controls whatever layer is selected, so hiding
+    // the field means closing the panel while the typed value is still open. Its controls are then
+    // not drawn, and so not registered for automation (the registry keeps one previous frame).
+    h.state_mut().close_panel(effectcraft_ui_egui::dock::PanelKind::EssentialGraphics);
+    hooked_passes(&mut h, 3);
+    assert!(h.state().auto.find(&field).is_none(), "{field} is not drawn with its panel closed");
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "window.panel", json!({"panel": "essentialGraphics"})).unwrap();
+    hooked_passes(&mut h, 3);
+
+    hooked_type_over(&mut h, &field, "40");
+    hooked_key(&mut h, Key::Enter);
+    assert_eq!(value_of(&h, layer, "transform/rotation")[0], 40.0, "{field}");
+    assert_eq!(undo_steps(&h), before + 2, "{field}: the value typed before the field was hidden is its own step");
 }

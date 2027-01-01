@@ -12,7 +12,7 @@ use effectcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, b_p, bad, f_p, has_comp, layer_mut, layer_p, str_p};
+use super::{CommandSpec, always, b_p, bad, f_p, has_comp, layer_mut, layer_p, str_p, uint_fit, uint_of, whole_u64};
 use crate::{EngineError, Result, Session, cmd};
 
 /// Paint and Brushes panel state (serde: agents read and set it with `paint.options`).
@@ -114,9 +114,9 @@ fn norm(s: &str) -> String {
 fn pick(v: Option<&Value>, names: &[&str], cmd: &str, what: &str) -> Result<Option<u32>> {
     match v {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => {
-            let i = n.as_u64().unwrap_or(u64::MAX);
-            if (i as usize) < names.len() { Ok(Some(i as u32)) } else { Err(bad(cmd, format!("`{what}` index out of range"))) }
+        Some(v @ Value::Number(_)) => {
+            let i = uint_of(Some(v), what)?.and_then(|i| usize::try_from(i).ok()).filter(|i| *i < names.len());
+            i.map(|i| Some(i as u32)).ok_or_else(|| bad(cmd, format!("`{what}` index out of range")))
         }
         Some(Value::String(s)) => {
             let k = norm(s);
@@ -140,7 +140,7 @@ fn color_p(v: Option<&Value>) -> Option<[f64; 4]> {
     Some([g(0, 0.0), g(1, 0.0), g(2, 0.0), g(3, 1.0)])
 }
 
-fn pt(v: Option<&Value>) -> Option<[f64; 2]> {
+pub(crate) fn pt(v: Option<&Value>) -> Option<[f64; 2]> {
     let a = v?.as_array()?;
     Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?])
 }
@@ -201,20 +201,20 @@ fn apply_options(o: &mut PaintOptions, p: &Value, cmd: &str) -> Result<()> {
     if let Some(i) = pick(p.get("durationMode"), &DURATIONS, cmd, "durationMode").or_else(|_| pick(p.get("durationMode"), &durs, cmd, "durationMode"))? {
         o.duration = i;
     }
-    if let Some(n) = p.get("customFrames").and_then(Value::as_u64) {
-        o.custom_frames = (n as u32).max(1);
+    if let Some(n) = uint_fit::<u32>(p, "customFrames")? {
+        o.custom_frames = n.max(1);
     }
     let erase = ["layerSourceAndPaint", "paintOnly", "lastStrokeOnly"];
     if let Some(i) = pick(p.get("eraseMode"), &ERASE_MODES, cmd, "eraseMode").or_else(|_| pick(p.get("eraseMode"), &erase, cmd, "eraseMode"))? {
         o.erase = i;
     }
-    if let Some(n) = p.get("clonePreset").and_then(Value::as_u64) {
-        o.clone_preset = (n as u32).clamp(1, 5);
+    if let Some(n) = uint_fit::<u32>(p, "clonePreset")? {
+        o.clone_preset = n.clamp(1, 5);
     }
     match p.get("cloneSource") {
+        None => {}
         Some(Value::Null) => o.clone_source = None,
-        Some(Value::Number(n)) => o.clone_source = n.as_u64(),
-        _ => {}
+        Some(v) => o.clone_source = Some(whole_u64(v).ok_or_else(|| bad(cmd, format!("`cloneSource` is a layer id (a whole number) or null, not {v}")))?),
     }
     if let Some(v) = p.get("clonePoint") {
         o.clone_point = pt(Some(v));
@@ -223,8 +223,8 @@ fn apply_options(o: &mut PaintOptions, p: &Value, cmd: &str) -> Result<()> {
     if let Some(v) = p.get("cloneOffset") {
         o.clone_offset = pt(Some(v));
     }
-    if let Some(i) = p.get("preset").and_then(Value::as_u64) {
-        set_preset(o, i as usize, cmd)?;
+    if let Some(i) = uint_fit::<usize>(p, "preset")? {
+        set_preset(o, i, cmd)?;
     }
     Ok(())
 }
@@ -257,7 +257,10 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn preset(s: &mut Session, p: &Value) -> Result<Value> {
     let i = match p.get("preset").or_else(|| p.get("name")) {
-        Some(Value::Number(n)) => n.as_u64().unwrap_or(u64::MAX) as usize,
+        Some(v @ Value::Number(_)) => {
+            let key = if p.get("preset").is_some() { "preset" } else { "name" };
+            uint_of(Some(v), key)?.map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX))
+        }
         Some(Value::String(name)) => {
             BRUSH_PRESETS.iter().position(|t| norm(t.name) == norm(name)).ok_or_else(|| bad("paint.brushPreset", format!("no preset `{name}`")))?
         }
@@ -322,7 +325,7 @@ fn stroke(s: &mut Session, p: &Value) -> Result<Value> {
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let fr = comp.frame_rate;
     let fd = fr.frame_duration();
-    let t = fr.snap_nearest(super::time_p(s, p, Some(comp)));
+    let t = fr.snap_nearest(super::time_p(s, p, Some(comp))?);
     let layer = comp.layer(lid).ok_or_else(|| bad(cmd, "no layer"))?;
     let lt = layer.layer_time(t);
     let size = effectcraft_render::effect_bounds(&s.project, comp, layer).0;
@@ -350,9 +353,9 @@ fn stroke(s: &mut Session, p: &Value) -> Result<Value> {
         });
     }
     let clone_source = match p.get("cloneSource") {
-        Some(Value::Number(n)) => n.as_u64(),
         Some(Value::Null) => None,
-        _ => o.clone_source.filter(|id| *id != lid.0),
+        Some(v) => Some(whole_u64(v).ok_or_else(|| bad(cmd, format!("`cloneSource` is a layer id (a whole number) or null, not {v}")))?),
+        None => o.clone_source.filter(|id| *id != lid.0),
     };
     let spec = StrokeSpec {
         kind,

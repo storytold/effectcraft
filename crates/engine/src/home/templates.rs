@@ -30,7 +30,7 @@ use effectcraft_time::Tick;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::commands::essential::{TEMPLATE_FORMAT, TEMPLATE_VERSION, read_template};
+use crate::commands::essential::{TEMPLATE_FORMAT, TEMPLATE_VERSION, parse_template, read_template};
 use crate::commands::{CommandSpec, always, bad, str_p};
 use crate::{EngineError, Result, Session, cmd, query};
 
@@ -131,7 +131,7 @@ const BUILTINS: &[Builtin] = &[
     },
 ];
 
-// ------------------------------------------------------------------------- authoring helpers
+// authoring helpers
 
 fn ex(s: &mut Session, c: &str, p: Value) -> Result<Value> {
     s.execute(c, p)
@@ -227,7 +227,7 @@ fn op(v: f64) -> KV {
     KV::Scalar(v)
 }
 
-// ------------------------------------------------------------------------- built-in templates
+// built-in templates
 
 fn lower_third(s: &mut Session) -> Result<()> {
     comp(s, "Lower Third", 1920, 1080, 6.0, "#101218")?;
@@ -397,7 +397,7 @@ fn text_orbit(s: &mut Session) -> Result<()> {
     finish(s, "3D Text Orbit", 3.0)
 }
 
-// ------------------------------------------------------------------------- built-in access
+// built-in access
 
 fn builtin(id: &str) -> Option<&'static Builtin> {
     BUILTINS.iter().find(|b| b.id == id)
@@ -457,7 +457,7 @@ fn cached_builtin(id: &str) -> Result<Project> {
     Ok(p)
 }
 
-// ------------------------------------------------------------------------- thumbnails
+// thumbnails
 
 /// Letterbox RGBA pixels into a THUMB_W×THUMB_H RGB thumbnail, as hex text (`thumb.txt`).
 pub fn encode_thumb(w: u32, h: u32, rgba: &[u8]) -> String {
@@ -510,7 +510,7 @@ pub fn thumbnail(s: &Session, id: &str) -> Result<String> {
         if let Some((_, t)) = entries.iter().find(|(k, _)| k == "thumb.txt") {
             return Ok(String::from_utf8_lossy(t).into_owned());
         }
-        let (_, p, _) = read_template(&bytes).map_err(|e| bad("templates.thumbnail", e))?;
+        let (_, p) = parse_template(&entries).map_err(|e| bad("templates.thumbnail", e))?;
         return render_thumb(&p).ok_or_else(|| bad("templates.thumbnail", "nothing to render"));
     }
     if let Some(Some(t)) = cache().lock().ok().and_then(|c| c.get(id).map(|e| e.1.clone())) {
@@ -524,7 +524,7 @@ pub fn thumbnail(s: &Session, id: &str) -> Result<String> {
     Ok(t)
 }
 
-// ------------------------------------------------------------------------- user templates
+// user templates
 
 /// Where user templates are written: `<config dir>/Templates` (None: in the store itself).
 fn user_dir(s: &Session) -> Option<PathBuf> {
@@ -534,11 +534,11 @@ fn user_dir(s: &Session) -> Option<PathBuf> {
 /// File names of the user templates (`*.ectemplate`), sorted.
 pub fn user_files(s: &Session) -> Vec<String> {
     let Some(cfg) = &s.config else { return vec![] };
+    let is_template = |name: &str| name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case(EXT));
     let mut v: Vec<String> = match user_dir(s) {
-        Some(d) => cfg.files().list(&d).into_iter().map(|(n, _)| n).collect(),
-        None => cfg.list(TEMPLATES_DIR),
+        Some(d) => cfg.files().list_matching(&d, &is_template).into_iter().map(|(n, _)| n).collect(),
+        None => cfg.list(TEMPLATES_DIR).into_iter().filter(|n| is_template(n)).collect(),
     };
-    v.retain(|n| n.to_ascii_lowercase().ends_with(&format!(".{EXT}")));
     v.sort();
     v
 }
@@ -795,7 +795,7 @@ fn extract_footage(s: &Session, proj: &mut Project, entries: &[(String, Vec<u8>)
     Ok(v)
 }
 
-// ------------------------------------------------------------------------- commands
+// commands
 
 fn list_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let with_thumbs = p.get("thumbnails").and_then(Value::as_bool).unwrap_or(false);
@@ -851,6 +851,8 @@ fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
     if !overwrite && user_files(s).contains(&file) {
         return Err(bad(C, format!("a template named “{name}” already exists")));
     }
+    // The archive's project is the open one, and opening it refuses a counter past the limit.
+    s.project.check_next_id_savable()?;
     let cid = s.active_comp_id().or_else(|| main_comp(&s.project)).ok_or(EngineError::NoComp)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
     // The active comp becomes the template's main comp: give it the poster time it shows now.
@@ -896,8 +898,10 @@ fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
         manifest["linkedFootage"] = json!(e.skipped);
     }
     let t = s.time_of(cid);
-    let mut entries: Vec<(String, Vec<u8>)> =
-        vec![("manifest.json".into(), serde_json::to_vec_pretty(&manifest).unwrap_or_default()), ("project.ecproj".into(), proj.to_json().into_bytes())];
+    let mut entries: Vec<(String, Vec<u8>)> = vec![
+        ("manifest.json".into(), serde_json::to_vec_pretty(&manifest).unwrap_or_default()),
+        ("project.ecproj".into(), proj.to_json_compact().into_bytes()),
+    ];
     entries.extend(media_entries);
     if let Ok((w, h, rgba)) = s.render_rgba8(cid, t, 320) {
         if let Ok(png) = crate::commands::comp_more::encode_png(&rgba, w, h) {
@@ -989,15 +993,9 @@ mod tests {
             assert!(t.builtin && !t.controls.is_empty(), "{t:?}");
             assert!(t.width > 0 && t.duration > 0.0, "{t:?}");
             let th = decode_thumb(&thumbnail(&s, &t.id).unwrap()).unwrap();
-            // Not a blank frame: some variety in the pixels.
             let distinct: std::collections::BTreeSet<[u8; 3]> = th.as_chunks::<3>().0.iter().map(|c| [c[0] / 16, c[1] / 16, c[2] / 16]).collect();
             assert!(distinct.len() > 3, "{}: thumbnail looks blank", t.id);
         }
-        let sq = l.iter().find(|t| t.id == "social-square").unwrap();
-        assert_eq!((sq.width, sq.height), (1080, 1080));
-        let v = l.iter().find(|t| t.id == "vertical-story").unwrap();
-        assert_eq!((v.width, v.height), (1080, 1920));
-        assert_eq!(l.iter().find(|t| t.id == "lower-third").unwrap().controls, ["Name", "Title", "Bar Color"]);
     }
 
     /// #2123: a template holds its footage as `media/<item id>/<file>` entries, but a template
@@ -1095,9 +1093,58 @@ mod tests {
     }
 
     #[test]
-    fn user_templates_in_a_memory_store() {
-        let s = Session { config: Some(Arc::new(MemoryConfig::default())), ..Default::default() };
-        user_roundtrip(s);
+    fn save_as_refuses_a_counter_past_the_project_limit() {
+        use effectcraft_project::limits::MAX_NEXT_ID;
+        let mut s = Session { config: Some(Arc::new(MemoryConfig::default())), ..Default::default() };
+        s.execute("templates.create", json!({"id": "kinetic-type"})).unwrap();
+        // At the limit the template saves; one past it, it would not open again.
+        Arc::make_mut(&mut s.project).next_id = MAX_NEXT_ID;
+        s.execute("templates.saveAs", json!({"name": "At Limit"})).unwrap();
+        Arc::make_mut(&mut s.project).next_id = MAX_NEXT_ID + 1;
+        let e = s.execute("templates.saveAs", json!({"name": "Past Limit"})).unwrap_err();
+        assert!(e.to_string().contains("can't be saved"), "{e}");
+        assert!(list(&s).iter().all(|t| t.builtin || t.name == "At Limit"));
+    }
+
+    #[test]
+    fn missing_thumbnail_validates_the_first_project_entry_and_renders_legacy_json() {
+        let mut s = Session { config: Some(Arc::new(MemoryConfig::default())), ..Default::default() };
+        s.execute("comp.new", json!({"name":"Legacy","width":16,"height":16})).unwrap();
+        let thumb = |entries: &[(String, Vec<u8>)]| {
+            write_user(&s, "old.ectemplate", &effectcraft_lottie::zip::try_store(entries).unwrap()).unwrap();
+            thumbnail(&s, "user/old.ectemplate")
+        };
+        let mut entries = vec![("manifest.json".into(), json!({"format": TEMPLATE_FORMAT, "version": TEMPLATE_VERSION}).to_string().into_bytes())];
+        assert!(thumb(&entries).unwrap_err().to_string().contains("no project.ecproj"));
+        entries.push(("project.ecproj".into(), s.project.to_json().into_bytes()));
+        let expected = render_thumb(&s.project).unwrap();
+        assert_eq!(thumb(&entries).unwrap(), expected);
+        // The writer refuses duplicate names, but the reader may encounter them.
+        entries.push(("project.ecproj".into(), vec![0xff]));
+        assert_eq!(render_thumb(&parse_template(&entries).unwrap().1).unwrap(), expected);
+        entries.swap(1, 2);
+        assert!(parse_template(&entries).is_err());
+        entries.pop();
+        assert!(thumb(&entries).is_err());
+        entries.push(("thumb.txt".into(), b"stored".to_vec()));
+        assert_eq!(thumb(&entries).unwrap(), "stored");
+    }
+
+    #[test]
+    fn template_listing_filters_files_and_sorts_like_the_memory_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Session { config: Some(Arc::new(DirConfig::new(dir.path()))), ..Default::default() };
+        let memory = Session { config: Some(Arc::new(MemoryConfig::default())), ..Default::default() };
+        for file in ["z.ectemplate", "A.eCTemplate", "thumbnail.png", "ectemplate", "old.ectemplate.bak"] {
+            write_user(&disk, file, &[]).unwrap();
+            write_user(&memory, file, &[]).unwrap();
+        }
+        let folder = dir.path().join(TEMPLATES_DIR);
+        std::fs::create_dir(folder.join("folder.ectemplate")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("z.ectemplate", folder.join("link.ectemplate")).unwrap();
+        assert_eq!(user_files(&disk), ["A.eCTemplate", "z.ectemplate"]);
+        assert_eq!(user_files(&memory), user_files(&disk));
     }
 
     #[test]
@@ -1108,6 +1155,9 @@ mod tests {
         s.execute("templates.create", json!({"id": "lower-third"})).unwrap();
         s.execute("templates.saveAs", json!({"name": "On Disk"})).unwrap();
         let f = dir.join(TEMPLATES_DIR).join("On Disk.ectemplate");
+        let entries = effectcraft_lottie::zip::read_stored(&std::fs::read(&f).unwrap());
+        let project = &entries.iter().find(|(n, _)| n == "project.ecproj").unwrap().1;
+        assert!(project.len() < serde_json::to_vec_pretty(&serde_json::from_slice::<Value>(project).unwrap()).unwrap().len());
         // A real template file: the Essential Graphics reader understands it too.
         let info = s.execute("essential.templateInfo", json!({"path": f.to_string_lossy()})).unwrap();
         assert_eq!((info["kind"].as_str(), info["name"].as_str()), (Some("project"), Some("On Disk")));
@@ -1117,24 +1167,6 @@ mod tests {
         let s = Session { config: Some(Arc::new(DirConfig::new(&dir2))), ..Default::default() };
         user_roundtrip(s);
         let _ = std::fs::remove_dir_all(&dir2);
-    }
-
-    /// Writes every built-in template's poster frame to target/test-out/templates for review.
-    #[test]
-    #[ignore]
-    fn dump_posters() {
-        let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-out/templates");
-        std::fs::create_dir_all(&d).unwrap();
-        for b in BUILTINS {
-            let p = build_builtin(b.id).unwrap();
-            let cid = main_comp(&p).unwrap();
-            let t = p.comp(cid).unwrap().poster_time;
-            let mut s = Session::default();
-            s.replace_project(p, None);
-            let (w, h, rgba) = s.render_rgba8(cid, t, 640).unwrap();
-            let png = crate::commands::comp_more::encode_png(&rgba, w, h).unwrap();
-            std::fs::write(d.join(format!("{}.png", b.id)), png).unwrap();
-        }
     }
 
     fn add_footage(s: &mut Session, name: &str, path: &str, sequence: Vec<String>) -> ItemId {

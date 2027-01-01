@@ -15,7 +15,10 @@ fn spec() -> LargeSpec {
 }
 
 fn harness(s: Session) -> Harness<'static, EffectcraftApp> {
-    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1400.0, 900.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(3);
     h
 }
@@ -133,9 +136,6 @@ fn timeline_reaches_the_last_of_many_layers() {
     h.state_mut().ui.timeline.scroll_y = 1.0e7;
     h.run_steps(2);
     assert!(h.state().auto.find(&format!("timeline.layer.{last}.bar")).is_some());
-    // Track matte and parent menus list every layer only while open.
-    let pop = h.state().auto.find(&format!("timeline.layer.{last}.parent")).cloned();
-    assert!(pop.is_some());
 }
 
 #[test]

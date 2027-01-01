@@ -13,6 +13,19 @@ pub enum FileDialog {
     OpenProject,
     /// A folder.
     Folder,
+    /// A file (several when `many`) a script asks for (`File.openDialog`, #2778): the script's
+    /// filter named `label` with these extensions (none: every file), and `any`: every file
+    /// besides (the filter's `*.*`).
+    /// `prompt` is the dialog's title (empty: the system's) and `start` the file or folder it
+    /// opens at (empty: the system's).
+    Script { label: String, exts: Vec<String>, any: bool, many: bool, prompt: String, start: String },
+    /// A folder a script asks for (`Folder.selectDialog`, `folder.selectDlg`) with its `prompt`
+    /// (the dialog's title) and the folder it starts in (`start`); both empty when not given.
+    ScriptFolder { prompt: String, start: String },
+    /// Where a script wants to save (`File.saveDialog`, `file.saveDlg`): `default` (a file name
+    /// or path) with the script's filter (`label`, `exts`, `any` as in [`FileDialog::Script`]; no
+    /// extensions: the default's extension) and the script's `prompt` as the title.
+    ScriptSave { default: String, prompt: String, label: String, exts: Vec<String>, any: bool },
     /// Where to save `default` (a file name or path) with extension `ext` (empty: no filter);
     /// `project`: the project save dialog, given the file name.
     Save { default: String, ext: String, project: bool },
@@ -31,6 +44,18 @@ impl FileDialog {
 /// macOS AppKit can fail to make the panel at all (`+[NSOpenPanel openPanel]` returned nil,
 /// #3084); the host catches that and answers with the error instead of taking the app down.
 pub type DialogDone = Box<dyn FnOnce(Result<Vec<String>, String>) + Send>;
+
+/// Artwork and plain text captured by a native clipboard read.
+#[derive(Default)]
+pub struct ClipboardSvgOffer {
+    pub svg: Option<String>,
+    pub text: Option<String>,
+    pub error: Option<String>,
+    pub changed: bool,
+}
+
+/// Starts a native SVG clipboard transfer with the paste event's text or bitmap.
+pub type ClipboardSvgRead = Box<dyn FnMut(Option<String>, Option<std::sync::Arc<egui::ColorImage>>) -> Option<std::sync::mpsc::Receiver<ClipboardSvgOffer>>>;
 
 /// Host hooks provided by the native app (file pickers etc.).
 #[derive(Default)]
@@ -52,6 +77,10 @@ pub struct Hooks {
     pub pick_save_file: Option<Box<dyn Fn(&str, &str) -> Option<String>>>,
     /// The system clipboard's text (native menu Edit ▸ Paste into a text field).
     pub clipboard_text: Option<Box<dyn Fn() -> Option<String>>>,
+    /// Starts reading the system clipboard's native SVG flavor.
+    pub clipboard_svg: Option<ClipboardSvgRead>,
+    /// Whether the native clipboard currently advertises SVG artwork.
+    pub clipboard_svg_offered: bool,
     /// Application actions the OS performs (`app.hide`, `app.hideOthers`, `app.showAll` on
     /// macOS). Returns false when the host doesn't handle the id.
     pub app_action: Option<Box<dyn Fn(&str) -> bool>>,
@@ -62,6 +91,14 @@ pub struct Hooks {
     /// a drag over the window (#511), and on Linux a blocking desktop-portal dialog never pumps
     /// events, so the compositor marks the window as not responding (#1275).
     pub file_dialog_async: Option<Box<dyn Fn(FileDialog, DialogDone)>>,
+    /// File ▸ Import ▸ File… and Multiple Files… open EffectCraft's import file browser
+    /// (`panels::import_dialog`) instead of the pickers above, unless Settings ▸ Import ▸ Use
+    /// System File Dialog for Import is on. Set by the desktop app, which browses the local disk.
+    pub import_browser: bool,
+    /// Shows a [`FileDialog`] and blocks until it closes: the picked paths (empty: cancelled).
+    /// Scripts' file dialogs use it where [`Hooks::file_dialog_async`] isn't set (Windows); without
+    /// it they fall back to the pickers above.
+    pub pick_file_dialog: Option<Box<dyn Fn(FileDialog) -> Vec<String>>>,
     /// Tells the user the graphics device was lost and the window is closing, once. `saved` is
     /// the auto-save of unsaved changes (`None`: nothing was unsaved), its path or why it failed.
     pub device_lost: Option<Box<dyn Fn(Option<Result<String, String>>)>>,

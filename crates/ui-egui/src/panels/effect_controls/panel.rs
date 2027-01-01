@@ -2,7 +2,9 @@ use super::common::{Actions, PARAM_NAME_X, ROW, effect_active, prune_lock, shown
 use super::editors::{curves_editor, editor_height, histogram_only, levels_editor, object_matte_editor, roto_editor, warp_editor};
 use super::rows::{FxScope, group_rows, toggle_closed};
 use super::{Align2, Color32, EffectcraftApp, EvalCtx, GroupKind, Icon, Layer, PropGroup, Rect, Sense, Stroke, Tokens, json, pos2, vec2, widgets};
+use crate::controls::EditorUi as _;
 use crate::dock::{PanelKind, WorkspaceExt as _};
+use crate::panels::dialogs::{Field, form};
 
 /// Plain arrows in Effect Controls, as in After Effects, before their layer nudge runs: Right /
 /// Left expand / collapse the selected effects, and Down / Up select the next / previous effect
@@ -34,8 +36,12 @@ pub(crate) fn handle_arrow_key(app: &mut EffectcraftApp, ctx: &egui::Context, ke
             // Clamped at the ends, where the key still doesn't nudge the layer.
             let to = if key == ArrowUp { top.saturating_sub(1) } else { bottom.saturating_add(1).min(headers.len().saturating_sub(1)) };
             if let Some(&uid) = headers.get(to) {
-                // A selection, as a click on the header makes it: no undo step.
-                app.session.state.selected_props = vec![(layer_id, uid)];
+                // A selection, as a click on the header makes it: no undo step, and the mask
+                // points and keyframes picked before it go, so Delete acts on this effect (#5240).
+                let st = &mut app.session.state;
+                st.selected_props = vec![(layer_id, uid)];
+                st.selected_vertices.clear();
+                st.selected_keys.clear();
                 reveal_effect(ctx, uid);
             }
         }
@@ -63,8 +69,6 @@ fn reveal_effect(ctx: &egui::Context, uid: u64) {
     ctx.request_repaint();
 }
 
-// ---------------------------------------------------------------------------------------------
-
 /// Open the rename field on effect `uid` (Enter with the effect selected). It takes the keyboard,
 /// its whole name selected, the pass it is first drawn.
 pub fn start_rename(ctx: &egui::Context, uid: u64, name: &str) {
@@ -79,6 +83,7 @@ pub fn start_rename(ctx: &egui::Context, uid: u64, name: &str) {
 struct EffectHdr<'a> {
     g: &'a PropGroup,
     shown: &'a str,
+    missing: bool,
     r: Rect,
     tw: Rect,
     reset: Rect,
@@ -86,9 +91,37 @@ struct EffectHdr<'a> {
     layer_id: u64,
 }
 
+fn paint_header_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, bp: &egui::Painter, h: &EffectHdr, effect: &str, name_area: Rect) {
+    let painter = bp.with_clip_rect(name_area);
+    let mut at = pos2(h.tw.max.x + 6.0, h.r.center().y);
+    if h.missing {
+        let mark = painter.text(at, Align2::LEFT_CENTER, "⚠", Tokens::semibold(12.0), app.tokens.warning);
+        app.auto.add(&format!("effectControls.effect.{}.missing", h.g.uid), mark, crate::i18n::tr("Effect not installed"));
+        at.x = mark.max.x + 4.0;
+    }
+    let name = painter.text(at, Align2::LEFT_CENTER, h.shown, Tokens::semibold(12.0), app.tokens.text);
+    let visible = name.intersect(name_area);
+    if visible.is_positive() {
+        app.auto.add(&format!("effectControls.effect.{}.name", h.g.uid), visible, &h.g.name);
+    }
+    if !h.missing {
+        render_error_mark(app, ui, bp, effect, h.g, pos2(name.max.x + 8.0, h.r.center().y));
+    }
+}
+
+fn describe_header(response: &egui::Response, header: &EffectHdr<'_>, active: bool) {
+    response.widget_info(|| {
+        let label = if header.missing { crate::i18n::tr_args("{} (effect not installed)", &[&header.shown]) } else { header.shown.to_owned() };
+        egui::WidgetInfo::selected(egui::Role::Button, true, active, label)
+    });
+    if header.missing {
+        response.clone().on_hover_text(crate::i18n::tr("Effect not installed"));
+    }
+}
+
 /// The effect header's name field while renaming: Enter or blur commits, Escape cancels.
 fn rename_field(app: &mut EffectcraftApp, ui: &mut egui::Ui, h: &EffectHdr, mut value: String, actions: &mut Actions) {
-    let EffectHdr { g, shown, r, tw, reset, rename_id, layer_id } = *h;
+    let EffectHdr { g, shown, r, tw, reset, rename_id, layer_id, .. } = *h;
     let ctx = ui.ctx().clone();
     let name_rect = Rect::from_min_max(pos2(tw.max.x + 6.0, r.min.y + 2.0), pos2(reset.min.x - 6.0, r.max.y - 2.0));
     // The field opens with the name the header draws (in the interface language), however it
@@ -97,25 +130,19 @@ fn rename_field(app: &mut EffectcraftApp, ui: &mut egui::Ui, h: &EffectHdr, mut 
     if opening {
         value = shown.to_string();
     }
-    let response = ui.put(name_rect, egui::TextEdit::singleline(&mut value).id(rename_id.with("field")).font(Tokens::semibold(12.0)));
+    let edit = crate::controls::Input::new(&mut value).at(ui, rename_id.with("field"), name_rect, opening);
     app.auto.add(&format!("effectControls.effect.{}.nameEdit", g.uid), name_rect, "Effect name");
     // Focus the field the frame it first exists, its whole name selected so typing replaces it:
     // focusing an id not yet on screen leaves the accessibility tree with a focus it doesn't
     // contain. The Enter that opened it (it is drawn in that pass) doesn't also commit it.
     if opening {
-        widgets::select_all(&ctx, response.id, &value);
-        response.request_focus();
         ctx.data_mut(|d| d.insert_temp(rename_id, value));
         return;
     }
-    // Escape cancels. egui drops the field's focus on Escape in the same frame, so the
-    // key is checked on the focus being lost as well as held.
-    let escape = (response.has_focus() || response.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape));
-    let commit = response.lost_focus() || (response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-    if escape || commit {
+    if edit.finished {
         ctx.data_mut(|d| d.remove::<String>(rename_id));
         // The field opens with the drawn name, so committing it unchanged is not a rename.
-        if !escape && !value.trim().is_empty() && value != shown {
+        if !edit.escaped && !value.trim().is_empty() && value != shown {
             actions.push(("prop.renameGroup".into(), json!({"layer": layer_id, "prop": g.uid, "name": value})));
         }
     } else {
@@ -137,7 +164,7 @@ fn effect_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &EditorCx, g: 
         effectcraft_engine::effects::warp_stab::ID => warp_editor(app, ui, cx.bp, cx.layer, g, er, actions),
         effectcraft_engine::effects::camera_tracker::ID => crate::panels::camera_tracker_ui::editor(app, ui, cx.bp, cx.layer, g, er, actions),
         effectcraft_engine::effects::roto::ID => roto_editor(app, ui, cx.bp, cx.layer, g, er, actions),
-        effectcraft_engine::effects::object_matte::ID => object_matte_editor(app, ui, cx.bp, cx.layer, g, er, actions),
+        effectcraft_engine::effects::object_matte::ID => object_matte_editor(app, ui, cx.ectx, cx.layer, g, er, actions),
         "ec.color.levels" | "ec.color.levelsic" => levels_editor(app, ui, cx.bp, cx.layer, g, effect, cx.ectx, er, actions),
         crate::panels::fx_editors::GLOW | crate::panels::fx_editors::RESHAPE | crate::panels::fx_editors::EXTRACTOR => {
             crate::panels::fx_editors::header_editor(app, ui, cx.bp, cx.layer, g, effect, cx.ectx, er, actions)
@@ -206,6 +233,46 @@ fn render_error_mark(app: &mut EffectcraftApp, ui: &mut egui::Ui, bp: &egui::Pai
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
 }
 
+/// Reserve the Edit button in a Dropdown Menu Control header and open a draft for its own
+/// Menu property. Other effects keep the usual space for Reset and the effect name.
+fn dropdown_edit_button(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &EditorCx, g: &PropGroup, r: Rect, tw: Rect, y: &mut f32) -> (Rect, Rect) {
+    let mut reset = Rect::from_min_size(pos2(r.max.x - 96.0, r.center().y - 9.0), vec2(40.0, 18.0));
+    let mut name_area = Rect::EVERYTHING;
+    if matches!(&g.kind, GroupKind::Effect { effect } if effect == "ec.control.dropdown")
+        && let Some(menu) = g.get("menu")
+        && let super::ParamUi::Popup { options } = &menu.ui
+    {
+        // A narrow dock has room for the usual Reset/About pair only.
+        let edit = if r.width() < 220.0 {
+            let edit = Rect::from_min_size(pos2(tw.max.x, *y), reset.size());
+            *y += ROW;
+            edit
+        } else {
+            let edit = reset;
+            reset = reset.translate(vec2(-46.0, 0.0));
+            edit
+        };
+        name_area = Rect::from_min_max(r.min, pos2(reset.min.x - 4.0, r.max.y));
+        let response = ui.interact(edit, egui::Id::unique(("ec-edit-dropdown", g.uid)), Sense::click());
+        let label = crate::i18n::tr("Edit…");
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
+        let t = &app.tokens;
+        cx.bp.text(edit.center(), Align2::CENTER_CENTER, label, Tokens::ui(11.5), if response.hovered() { t.hot_text } else { t.text_dim });
+        widgets::focus_outline(ui, &response, t);
+        app.auto.add_response(&format!("effectControls.effect.{}.edit", g.uid), &response, "Edit Dropdown Menu");
+        if response.clicked() {
+            form(
+                app,
+                "Edit Dropdown Menu",
+                "effect.editDropdown",
+                json!({"comp": cx.ectx.comp_id.0, "layer": cx.layer.id.0, "prop": menu.uid}),
+                vec![Field::string_list("items", "Items", options.clone())],
+            );
+        }
+    }
+    (reset, name_area)
+}
+
 fn about_button(app: &mut EffectcraftApp, ui: &mut egui::Ui, bp: &egui::Painter, t: &Tokens, effect: &str, g: &PropGroup, r: Rect) {
     // About…: the effect's name and category (AE's About dialog).
     let about = Rect::from_min_size(pos2(r.max.x - 50.0, r.center().y - 9.0), vec2(44.0, 18.0));
@@ -247,13 +314,13 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let comp = app.session.project.comp_arc(cid).unwrap_or_else(|| effectcraft_engine::project::Comp::new(1, 1, Default::default(), Default::default()).into());
     let comp_name = app.session.project.item(cid).map(|i| i.name.clone()).unwrap_or_default();
     let snap_project = app.session.project.clone();
-    let snap_expr = app.session.expr.clone();
+    let display = crate::property_display::PropertyDisplay::new(app, ui, rect, app.session.time());
     let ectx = EvalCtx {
         project: &snap_project,
         comp_id: cid,
         comp: &comp,
-        time: app.session.time(),
-        expr: snap_expr.as_deref(),
+        time: display.time,
+        expr: display.expr(),
         footage: None,
         property_overrides: &[],
         media_overrides: &[],
@@ -268,6 +335,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let mut y = body.min.y + 4.0 - scroll.offset;
     let mut actions: Actions = vec![];
     let bp = p.with_clip_rect(body);
+    let editor_cx = EditorCx { bp: &bp, layer: &layer, ectx: &ectx };
     let fx: Vec<PropGroup> = layer.effects().map(|f| f.groups().cloned().collect()).unwrap_or_default();
     if fx.is_empty() {
         bp.text(
@@ -322,14 +390,13 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         app.auto.add(&format!("effectControls.effect.{}.twirl", g.uid), tw, &g.name);
         let rename_id = egui::Id::unique(("ec-rename", g.uid));
         let editing: Option<String> = ctx.data(|d| d.get_temp(rename_id));
-        let reset = Rect::from_min_size(pos2(r.max.x - 96.0, r.center().y - 9.0), vec2(40.0, 18.0));
-        let hdr_cx = EffectHdr { g, shown: &shown, r, tw, reset, rename_id, layer_id: layer.id.0 };
+        let (reset, name_area) = dropdown_edit_button(app, ui, &editor_cx, g, r, tw, &mut y);
+        let missing = effectcraft_engine::effects::find(effect).is_none();
+        let hdr_cx = EffectHdr { g, shown: &shown, missing, r, tw, reset, rename_id, layer_id: layer.id.0 };
         if let Some(value) = editing.as_ref().cloned() {
             rename_field(app, ui, &hdr_cx, value, &mut actions);
         } else {
-            let name = bp.text(pos2(tw.max.x + 6.0, r.center().y), Align2::LEFT_CENTER, &shown, Tokens::semibold(12.0), t.text);
-            app.auto.add(&format!("effectControls.effect.{}.name", g.uid), name, &g.name);
-            render_error_mark(app, ui, &bp, effect, g, pos2(name.max.x + 8.0, r.center().y));
+            paint_header_name(app, ui, &bp, &hdr_cx, effect, name_area);
         }
         let rresp = ui.interact(reset, egui::Id::unique(("ec-reset", g.uid)), Sense::click());
         bp.text(reset.center(), Align2::CENTER_CENTER, crate::i18n::tr("Reset"), Tokens::ui(11.5), if rresp.hovered() { t.hot_text } else { t.text_dim });
@@ -347,7 +414,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             ctx.data_mut(|d| d.insert_temp(rename_id, shown.clone()));
             ctx.data_mut(|d| d.insert_temp(rename_id.with("start"), true));
         }
-        hresp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, &shown));
+        describe_header(&hresp, &hdr_cx, active);
         app.auto.add(&format!("effectControls.effect.{}", g.uid), r, &g.name);
         if hresp.clicked() || hresp.drag_started() || hresp.secondary_clicked() {
             let (shift, command) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
@@ -358,15 +425,28 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 let range = fx.iter().enumerate().filter(|(i, _)| (from.min(fi)..=from.max(fi)).contains(i));
                 let mut picked: Vec<_> = range.filter(|(i, _)| *i != from).map(|(_, f)| (layer.id, f.uid)).collect();
                 picked.extend(fx.get(from).map(|f| (layer.id, f.uid)));
-                app.session.state.selected_props = picked;
+                // The range replaces the whole selection, as a plain click does: the mask points
+                // and keyframes picked before it go too, so Delete removes these effects (#5240).
+                let st = &mut app.session.state;
+                st.selected_props = picked;
+                st.selected_vertices.clear();
+                st.selected_keys.clear();
             } else if command && hresp.clicked() {
+                // In or out of the effect selection, which keeps its order; the mask points and
+                // keyframes picked before go either way, as on a plain click or a Shift-click, so
+                // Delete removes the selected effects (#5240).
+                let st = &mut app.session.state;
                 if selected {
-                    app.session.state.selected_props.retain(|(l, u)| !(*l == layer.id && *u == g.uid));
+                    st.selected_props.retain(|(l, u)| !(*l == layer.id && *u == g.uid));
                 } else {
-                    app.session.state.selected_props.push((layer.id, g.uid));
+                    st.selected_props.push((layer.id, g.uid));
                 }
+                st.selected_vertices.clear();
+                st.selected_keys.clear();
             } else if !selected || hresp.clicked() {
-                app.session.state.selected_props = vec![(layer.id, g.uid)];
+                // As `prop.select` does: drop the earlier mask points and keyframes too, so
+                // Delete and the arrows act on this effect, not on them (#3828).
+                actions.push(("prop.select".into(), json!({"layer": layer.id.0, "prop": g.uid})));
             }
         }
         if hresp.drag_started() {
@@ -376,7 +456,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             let lid = layer.id.0;
             let mut picked_label: Option<usize> = None;
             let mut item = |ui: &mut egui::Ui, label: &str, enabled: bool, cmd: &str, params: serde_json::Value| {
-                if ui.add_enabled(enabled, egui::Button::new(crate::i18n::context_item(cmd, &params, label))).clicked() {
+                if ui.add_enabled_control(enabled, crate::controls::Action::new(crate::i18n::context_item(cmd, &params, label))).clicked() {
                     actions.push((cmd.into(), params));
                     ui.close();
                 }
@@ -384,12 +464,12 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             item(ui, "Copy", true, "effect.copy", json!({"layer": lid, "effect": g.uid}));
             item(ui, "Paste", has_clip, "effect.paste", json!({"layers": [lid]}));
             item(ui, "Duplicate", true, "effect.duplicate", json!({"layer": lid, "effect": g.uid}));
-            if ui.button(crate::i18n::tr("Rename")).clicked() {
+            if ui.action(crate::i18n::tr("Rename")).clicked() {
                 ctx.data_mut(|d| d.insert_temp(rename_id, shown.clone()));
                 ctx.data_mut(|d| d.insert_temp(rename_id.with("start"), true));
                 ui.close();
             }
-            ui.separator();
+            ui.rule();
             ui.menu_button(crate::i18n::tr("Label"), |ui| {
                 let cur = g.label.unwrap_or(effectcraft_engine::color::Label::None);
                 for (i, l) in effectcraft_engine::color::Label::ALL.into_iter().enumerate() {
@@ -401,7 +481,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             });
             item(ui, "Reset", true, "effect.reset", json!({"layer": lid, "effect": g.uid}));
             item(ui, "Remove", true, "effect.remove", json!({"layer": lid, "effect": g.uid}));
-            ui.separator();
+            ui.rule();
             item(ui, "Move Up", fi > 0, "effect.reorder", json!({"layer": lid, "effect": g.uid, "index": fi.max(1)}));
             item(ui, "Move Down", fi + 1 < fx.len(), "effect.reorder", json!({"layer": lid, "effect": g.uid, "index": fi + 2}));
             if let Some(i) = picked_label {
@@ -409,7 +489,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             }
         });
         // What the effect can't render as asked (an OCIO config it can't read, transforms it
-        // passes through), under its name.
+        // passes through, a Particle Playground grid drawn coarser), under its name.
         if let Some(w) = effectcraft_engine::effects::warning(g, &mut |pr| ectx.value(&layer, pr)) {
             let galley = bp.layout(format!("⚠ {w}"), Tokens::ui(11.0), t.warning, (body.width() - 20.0).max(60.0));
             let wr = Rect::from_min_size(pos2(body.min.x + 10.0, y + 3.0), galley.size());
@@ -428,7 +508,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     if ui.input(|i| i.pointer.primary_pressed()) && ui.rect_contains_pointer(er) {
                         actions.push(("prop.select".into(), json!({"layer":layer.id.0,"prop":g.uid})));
                     }
-                    effect_editor(app, ui, &EditorCx { bp: &bp, layer: &layer, ectx: &ectx }, g, er, &mut actions);
+                    effect_editor(app, ui, &editor_cx, g, er, &mut actions);
                 }
             }
             let scope = FxScope { effect: effect.as_str(), root: g, path: String::new() };

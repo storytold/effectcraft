@@ -245,9 +245,27 @@ impl RenderTemplates {
             TemplateKind::OutputModule => self.output_modules.retain(|t| !same(&t.name, name)),
         }
         if before != (self.render_settings.len(), self.output_modules.len()) {
+            // A default that named it goes back to its own (not where the built-in of the same
+            // name is there again).
+            if !Self::is_builtin(kind, name) {
+                self.restore_defaults(kind, name);
+            }
             return Ok(());
         }
         if Self::is_builtin(kind, name) { Err(format!("“{name}” is a built-in template")) } else { Err(format!("no template “{name}”")) }
+    }
+    /// Put every slot whose default is `name` back to its built-in default.
+    fn restore_defaults(&mut self, kind: TemplateKind, name: &str) {
+        let built_in = TemplateDefaults::default();
+        let (list, built_in) = match kind {
+            TemplateKind::RenderSettings => (&mut self.defaults.render_settings, built_in.render_settings),
+            TemplateKind::OutputModule => (&mut self.defaults.output_modules, built_in.output_modules),
+        };
+        for (slot, held) in list.iter_mut().filter(|(_, held)| same(held, name)) {
+            if let Some((_, own)) = built_in.iter().find(|(s, _)| s == slot) {
+                held.clone_from(own);
+            }
+        }
     }
     /// The default template name of a slot.
     pub fn default_name(&self, kind: TemplateKind, slot: TemplateSlot) -> String {
@@ -337,5 +355,25 @@ mod tests {
         let back: RenderTemplates = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
         let m = back.output_module("exr half piz").unwrap();
         assert_eq!((m.format, m.exr_compression, m.exr_bit_depth), (OutputFormat::ExrSequence, ExrCompression::Piz, ExrBitDepth::Half));
+    }
+
+    #[test]
+    fn deleting_a_default_template_puts_the_slot_back() {
+        let mut t = RenderTemplates::default();
+        for (kind, slot) in [(TemplateKind::RenderSettings, TemplateSlot::Movie), (TemplateKind::OutputModule, TemplateSlot::PreRender)] {
+            let own = t.default_name(kind, slot);
+            match kind {
+                TemplateKind::RenderSettings => t.save_render_settings("Mine", RenderSettings::default()),
+                TemplateKind::OutputModule => t.save_output_module("Mine", OutputModule::default()),
+            }
+            t.set_default(kind, slot, "Mine").unwrap();
+            t.delete(kind, "mine").unwrap();
+            assert_eq!(t.default_name(kind, slot), own);
+        }
+        // A built-in saved over comes back under the same name, and stays the default.
+        t.save_output_module("High Quality", OutputModule::for_format(OutputFormat::Gif));
+        t.set_default(TemplateKind::OutputModule, TemplateSlot::Movie, "High Quality").unwrap();
+        t.delete(TemplateKind::OutputModule, "High Quality").unwrap();
+        assert_eq!(t.default_name(TemplateKind::OutputModule, TemplateSlot::Movie), "High Quality");
     }
 }

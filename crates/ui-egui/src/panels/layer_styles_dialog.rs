@@ -4,17 +4,22 @@
 //! `layerStyles/<style>/<property>` property, so the viewer previews live; Cancel rolls the
 //! edits made in the dialog back, OK keeps them (one undo step per control drag).
 
+use crate::controls::EditorUi as _;
 use crate::i18n::tr;
+use effectcraft_engine::commands::expr_tools::eval_ctx;
 use effectcraft_engine::commands::text_edit::active_editor_snapshot;
 use effectcraft_engine::keyframe::Value as KV;
 use effectcraft_engine::project::build::Ids;
-use effectcraft_engine::project::styles::{BLENDING, GROUP, STYLES, blending_options};
+use effectcraft_engine::project::styles::{BLENDING, GROUP, STYLES, USE_GLOBAL_LIGHT, blending_options};
 use effectcraft_engine::project::{Layer, LayerId, ParamUi, Property};
+use effectcraft_engine::render::styles::global_light_value;
 use egui::vec2;
 use serde_json::{Value, json};
 
 use crate::theme::Tokens;
 use crate::{Dialog, EffectcraftApp};
+
+pub(crate) const FOLLOWS_GLOBAL_LIGHT: &str = "Set by Global Light in Blending Options. Turn off Use Global Light to set it here.";
 
 /// Dialog state: layer, selected list entry and the undo depth when it opened.
 #[derive(Clone, Debug, Default)]
@@ -87,49 +92,50 @@ fn layer(app: &EffectcraftApp) -> Option<Layer> {
     app.session.active_comp()?.layer(LayerId(app.dialog_state.layer_style.layer)).cloned()
 }
 
-/// One control row for a property. Returns the new value when it changed.
-fn control(ui: &mut egui::Ui, p: &Property, v: &KV) -> Option<Value> {
+/// One control row for a property: the control, and the new value when it changed.
+fn control(ui: &mut egui::Ui, p: &Property, v: &KV) -> (egui::Response, Option<Value>) {
     match (v, &p.ui) {
         (KV::Bool(b), _) => {
             let mut on = *b;
-            crate::widgets::labelled_checkbox(ui, &mut on, "").changed().then(|| json!(on))
+            let r = crate::widgets::labelled_checkbox(ui, &mut on, "");
+            let changed = r.changed();
+            (r, changed.then(|| json!(on)))
         }
         (KV::Enum(i), ParamUi::Popup { options }) => {
             let mut sel = *i as usize;
-            craft_ui::ComboBox::from_id_salt(("ls-popup", p.uid)).selected_text(options.get(sel).cloned().unwrap_or_default()).show_ui(ui, |ui| {
+            let r = crate::controls::Picker::new(("ls-popup", p.uid)).selected_text(options.get(sel).cloned().unwrap_or_default()).show_ui(ui, |ui| {
                 for (k, o) in options.iter().enumerate() {
-                    ui.selectable_value(&mut sel, k, o);
+                    ui.choose(&mut sel, k, o);
                 }
             });
-            (sel != *i as usize).then(|| json!(sel))
+            (r.response, (sel != *i as usize).then(|| json!(sel)))
         }
         (KV::Scalar(x), ui_kind) => {
             let mut y = *x;
             let r = match ui_kind {
                 ParamUi::Slider { slider_min, slider_max, decimals, .. } => {
-                    ui.add(egui::Slider::new(&mut y, *slider_min..=*slider_max).clamping(egui::SliderClamping::Never).max_decimals(*decimals as usize))
+                    crate::controls::slider(ui, &mut y, *slider_min..=*slider_max, *decimals as usize, "", &p.name, false)
                 }
-                ParamUi::Percent => ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut y).speed(0.5).suffix("%"))),
-                ParamUi::Angle => ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut y).speed(0.5).suffix("°"))),
-                ParamUi::Pixels => ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut y).speed(0.25).suffix(" px"))),
-                _ => ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut y).speed(0.1))),
+                ParamUi::Percent => ui.add(crate::controls::Number::new(&mut y).step(0.5).unit("%")),
+                ParamUi::Angle => ui.add(crate::controls::Number::new(&mut y).step(0.5).unit("°")),
+                ParamUi::Pixels => ui.add(crate::controls::Number::new(&mut y).step(0.25).unit(" px")),
+                _ => ui.add(crate::controls::Number::new(&mut y).step(0.1)),
             };
-            (r.changed() && y != *x).then(|| json!(y))
+            let changed = r.changed() && y != *x;
+            (r, changed.then(|| json!(y)))
         }
         (KV::Color(c), _) => {
             let mut rgb = [c[0] as f32, c[1] as f32, c[2] as f32];
-            let changed = crate::widgets::srgb_color_button(ui, &mut rgb).changed();
-            changed.then(|| json!(rgb))
+            let r = crate::widgets::srgb_color_button(ui, &mut rgb);
+            let changed = r.changed();
+            (r, changed.then(|| json!(rgb)))
         }
-        _ => {
-            ui.label(egui::RichText::new(format!("{v:?}").chars().take(24).collect::<String>()).weak());
-            None
-        }
+        _ => (ui.caption(egui::RichText::new(format!("{v:?}").chars().take(24).collect::<String>()).weak()), None),
     }
 }
 
 pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
-    let Some(l) = layer(app) else {
+    let (Some(cid), Some(comp), Some(l)) = (app.session.active_comp_id(), app.session.active_comp_arc(), layer(app)) else {
         app.dialog = None;
         return;
     };
@@ -142,6 +148,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     let sel = app.dialog_state.layer_style.selected.clone();
     let time = app.session.time();
     let lt = l.layer_time(time);
+    let ectx = eval_ctx(&app.session, cid, &comp, time);
     let mut actions: Vec<(String, Value)> = Vec::new();
     let mut close: Option<bool> = None;
     super::dialogs::modal_fit(ctx, &format!("Layer Style — {}", l.name), vec2(720.0, 520.0), t, |ui, height| {
@@ -150,12 +157,12 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         let (mut body, body_h) = super::dialogs::above_footer(ui, height, |foot| {
             foot.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let ok = ui.button(tr("OK"));
+                    let ok = ui.action(tr("OK"));
                     app.auto.add("dialog.layerStyle.ok", ok.rect, "OK");
                     if ok.clicked() {
                         close = Some(true);
                     }
-                    let cancel = ui.button(tr("Cancel"));
+                    let cancel = ui.action(tr("Cancel"));
                     app.auto.add("dialog.layerStyle.cancel", cancel.rect, "Cancel");
                     if cancel.clicked() {
                         close = Some(false);
@@ -186,7 +193,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                             } else {
                                 ui.add_space(24.0);
                             }
-                            let r = ui.selectable_label(sel == id, name);
+                            let r = ui.choice(sel == id, name);
                             if r.clicked() {
                                 app.dialog_state.layer_style.selected = id.to_string();
                             }
@@ -196,18 +203,18 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                     }
                 });
             });
-            ui.separator();
+            ui.rule();
             // Controls of the selected style.
             ui.vertical(|ui| {
                 let name = if sel == BLENDING { "Blending Options" } else { STYLES.iter().find(|s| s.0 == sel).map(|s| s.1).unwrap_or("") };
-                let head = ui.label(egui::RichText::new(name).font(Tokens::semibold(13.0)));
+                let head = ui.caption(egui::RichText::new(name).font(Tokens::semibold(13.0)));
                 app.auto.add("dialog.layerStyle.page", head.rect, &sel);
                 ui.add_space(6.0);
                 // A layer with no styles still shows Blending Options, with the values the Layer
                 // Styles group would start from; the first change creates the group (#1389).
                 let missing = blending_template.as_ref().filter(|_| sel == BLENDING && styles.is_none());
                 let Some(g) = styles.as_ref().and_then(|s| s.sub(&sel)).or(missing) else {
-                    ui.label(egui::RichText::new(tr("Not applied: tick it in the list to add it.")).weak());
+                    ui.caption(egui::RichText::new(tr("Not applied: tick it in the list to add it.")).weak());
                     return;
                 };
                 // Both ways, in the room left under the heading: in a narrow window (or at a high UI
@@ -225,13 +232,16 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                                 if matches!(p.ui, ParamUi::Hidden) {
                                     return;
                                 }
-                                let lbl = ui.label(&p.name);
-                                let v = p.value_at(lt);
+                                let lbl = ui.caption(&p.name);
+                                // The Global Light switch and its Blending Options values are read where
+                                // the linked rows read them: an expression on them shows its result here
+                                // too, not the stored value.
+                                let v = if sel == BLENDING || p.match_id == USE_GLOBAL_LIGHT { ectx.value(&l, p) } else { p.value_at(lt) };
                                 if matches!(v, KV::Gradient(_)) {
                                     // The Gradient Editor, over this dialog (a style the dialog
                                     // only shows has no property to edit yet).
                                     let path = g.match_path_of(p.uid).unwrap_or_default();
-                                    let r = ui.add_enabled(missing.is_none(), egui::Button::new(tr("Edit Gradient…")));
+                                    let r = ui.add_enabled_control(missing.is_none(), crate::controls::Action::new(tr("Edit Gradient…")));
                                     if r.clicked() {
                                         actions.push(("prop.editGradient".into(), json!({"layer": lid, "prop": p.uid})));
                                         app.dialog_state.layer_style.gradient_open = true;
@@ -240,7 +250,22 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                                     ui.end_row();
                                     return;
                                 }
-                                let edit = ui.scope(|ui| control(ui, p, &v));
+                                let global = global_light_value(&ectx, &l, p.uid);
+                                // Global Light disables only the angles it sets (`GLOBAL_LIGHT_LINKS`, each a number
+                                // field). A number field, a slider and a picker are Craft controls that ink themselves
+                                // disabled, so they take no egui fade on top; a box and a swatch are egui's and keep it.
+                                let craft = !matches!(global.as_ref().unwrap_or(&v), KV::Bool(_) | KV::Color(_));
+                                let body = |ui: &mut egui::Ui| {
+                                    let (r, nv) = control(ui, p, global.as_ref().unwrap_or(&v));
+                                    let r = r.labelled_by(lbl.id);
+                                    if global.is_some() {
+                                        let why = tr(FOLLOWS_GLOBAL_LIGHT);
+                                        r.describe_for_accessibility(why);
+                                        r.on_disabled_hover_text(why);
+                                    }
+                                    nv
+                                };
+                                let edit = if craft { ui.enabled_ui(global.is_none(), body) } else { ui.add_enabled_ui(global.is_none(), body) };
                                 let path = g.match_path_of(p.uid).unwrap_or_default();
                                 if let Some(nv) = edit.inner {
                                     // Keyed by path, not uid: the group created by the first

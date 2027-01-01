@@ -45,8 +45,7 @@ fn every_generated_case_reads_like_craft_psd() {
 
 #[test]
 fn a_damaged_layer_section_keeps_the_merged_image() {
-    let case = craft_psd::testgen::all_cases().into_iter().find(|c| c.file.layer_info.as_ref().is_some_and(|l| !l.layers.is_empty())).expect("a layered case");
-    let mut bytes = case.file.to_bytes().expect("write");
+    let mut bytes = layered(|_| true);
     let head = craft_psd::head::HeadView::from_bytes(&bytes).expect("head");
     // Overwrite the first layer record's signature.
     let at = head.layer_section_offset as usize + if head.header.version.is_psb() { 16 } else { 8 } + 2 + 16;
@@ -62,11 +61,24 @@ fn a_damaged_layer_section_keeps_the_merged_image() {
 
 /// The first generated case that is layered and passes `keep`, with its bytes.
 fn layered(keep: impl Fn(&craft_psd::PsdFile) -> bool) -> Vec<u8> {
-    let case = craft_psd::testgen::all_cases()
+    [craft_psd::header::Version::Psd, craft_psd::header::Version::Psb]
         .into_iter()
-        .find(|c| c.file.layer_info.as_ref().is_some_and(|l| !l.layers.is_empty()) && keep(&c.file))
-        .expect("a layered case");
-    case.file.to_bytes().expect("write")
+        .flat_map(|v| {
+            [craft_psd::header::ColorMode::Grayscale, craft_psd::header::ColorMode::Rgb, craft_psd::header::ColorMode::Cmyk, craft_psd::header::ColorMode::Lab]
+                .into_iter()
+                .map(move |m| (v, m))
+        })
+        .flat_map(|(v, m)| {
+            craft_psd::testgen::mode_depths(m)
+                .iter()
+                .copied()
+                .filter(|&d| d >= 8)
+                .flat_map(move |d| craft_psd::compression::Compression::ALL.into_iter().map(move |c| craft_psd::testgen::layered(v, m, d, c)))
+        })
+        .find(|f| f.layer_info.as_ref().is_some_and(|l| !l.layers.is_empty()) && keep(f))
+        .expect("a layered case")
+        .to_bytes()
+        .expect("write")
 }
 
 #[test]

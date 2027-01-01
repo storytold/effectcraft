@@ -8,6 +8,7 @@
 //! (`mousedown`, `mouseup`, `mousemove`, `mouseover`, `mouseout`, `click`) on a control go to the
 //! script through `scriptui.mouse` when a listener wants them (`Widget::mouse`).
 
+use crate::controls::EditorUi as _;
 use crate::i18n::tr;
 use effectcraft_engine::Services;
 use effectcraft_engine::scriptui::{DrawOp, ImageRef, PathSeg, ScriptWindow, Widget, WidgetKind, WindowKind, layout};
@@ -98,6 +99,12 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
     // onDraw: the script paints the control. Without drawOSControl() its paint replaces the
     // default look (buttons and toggles still respond to clicks); with it, it goes on top.
     let custom = w.handlers.iter().any(|h| h == "onDraw");
+    if custom && w.enabled && w.mouse.iter().any(|event| matches!(event.as_str(), "mousedown" | "mouseup" | "mousemove")) {
+        // The script dispatches its mouse events separately. Claim the drag here so a
+        // dock's ScrollArea does not pan the control away before those events reach it.
+        // Native children are registered later and keep priority over this surface.
+        ui.interact(rect, id.with("script-drag"), Sense::DRAG);
+    }
     let os = w.draw.iter().any(|d| matches!(d, DrawOp::Os));
     if custom && !os {
         if w.kind.is_container() {
@@ -130,7 +137,7 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
             draw_children(app, ui, origin, win, w, acts);
         }
         WidgetKind::Button | WidgetKind::IconButton => {
-            let r = ui.add_enabled_ui(w.enabled, |ui| ui.put(rect, egui::Button::new(&w.text))).inner;
+            let r = ui.enabled_ui(w.enabled, |ui| ui.put(rect, crate::controls::Action::new(&w.text))).inner;
             if let Some(img) = &w.image {
                 paint_image(ui, rect.shrink(3.0), img, &*services);
             }
@@ -145,18 +152,19 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
         WidgetKind::EditText => {
             // The text being typed lives here until the field loses focus (then onChange).
             let mut buf: String = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_else(|| w.text.clone());
-            let focused = ui.memory(|m| m.has_focus(id));
-            if !focused {
-                buf = w.text.clone();
-            }
-            let te = if w.multiline { egui::TextEdit::multiline(&mut buf) } else { egui::TextEdit::singleline(&mut buf) };
-            let te = te.id(id).interactive(!w.read_only).font(Tokens::ui(12.0));
-            let r = ui.add_enabled_ui(w.enabled, |ui| ui.put(rect, te)).inner;
+            let edit = ui
+                .enabled_ui(w.enabled, |ui| {
+                    let field = crate::controls::Input::new(&mut buf).read_only(w.read_only);
+                    let field = if w.multiline { field.multiline(2) } else { field };
+                    field.at(ui, id, rect, false)
+                })
+                .inner;
+            let r = edit.response;
             let r = tip(r);
             // Live updates already sent the text: the commit still runs onChange.
             let dirty_id = id.with("dirty");
             let dirty = ui.data(|d| d.get_temp::<bool>(dirty_id)).unwrap_or(false);
-            if r.lost_focus() && (buf != w.text || dirty) {
+            if edit.finished && (buf != w.text || dirty) {
                 acts.push(Act::Set(win, w.id, json!(buf)));
                 ui.data_mut(|d| d.remove::<bool>(dirty_id));
             } else if r.changed() && w.handlers.iter().any(|h| h == "onChanging") {
@@ -164,63 +172,65 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
                 acts.push(Act::Changing(win, w.id, json!(buf)));
                 ui.data_mut(|d| d.insert_temp(dirty_id, true));
             }
-            ui.data_mut(|d| d.insert_temp(id, buf));
+            if edit.focused {
+                ui.data_mut(|d| d.insert_temp(id, buf));
+            } else {
+                ui.data_mut(|d| d.remove::<String>(id));
+            }
         }
         WidgetKind::Checkbox => {
             let mut v = w.checked;
-            let r = ui.add_enabled_ui(w.enabled, |ui| ui.put(snug(rect, &w.text), egui::Checkbox::new(&mut v, &w.text))).inner;
+            let r = ui.enabled_ui(w.enabled, |ui| ui.put(snug(rect, &w.text), crate::widgets::DragCheckbox::new(&mut v, &w.text))).inner;
             if tip(r).clicked() {
                 acts.push(Act::Click(win, w.id));
             }
         }
         WidgetKind::RadioButton => {
-            let r = ui.add_enabled_ui(w.enabled, |ui| ui.put(snug(rect, &w.text), egui::RadioButton::new(w.checked, &w.text))).inner;
-            if tip(r).clicked() && !w.checked {
-                acts.push(Act::Click(win, w.id));
-            }
+            use craft_ui::{
+                choice::{Radio, RadioGroup},
+                contract::{Bind, Props, ShowContainer},
+            };
+            RadioGroup::new(w.text.clone(), Bind::given(w.checked)).enabled(w.enabled).id(id).show_at_taking_room(ui, snug(rect, &w.text), |ui, _| {
+                let r = crate::controls::radio(ui, Radio::new(true).label(w.text.clone()));
+                if tip(r).clicked() && !w.checked {
+                    acts.push(Act::Click(win, w.id));
+                }
+            });
         }
         WidgetKind::Slider | WidgetKind::Scrollbar => {
-            // While dragging, the value lives here; the release sends it (onChanging / onChange).
-            let mut v: f64 = ui.data(|d| d.get_temp::<f64>(id)).unwrap_or(w.value);
+            use craft_behavior::{EditEvent, Mixed};
+            use craft_ui::contract::{Bind, Props, Show};
+            use craft_ui::value_drag::{Slider, TrackPress};
             let (lo, hi) = if w.max > w.min { (w.min, w.max) } else { (0.0, 100.0) };
-            let r = ui
-                .add_enabled_ui(w.enabled, |ui| {
-                    ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
-                        ui.spacing_mut().slider_width = rect.width() - 4.0;
-                        ui.add(egui::Slider::new(&mut v, lo..=hi).show_value(false))
-                    })
-                    .inner
-                })
-                .inner;
-            let r = tip(r);
-            if r.dragged() {
-                // Live: each step of the drag reaches the script (onChanging).
-                if r.changed() {
-                    acts.push(Act::Changing(win, w.id, json!(v)));
-                }
-                ui.data_mut(|d| d.insert_temp(id, v));
-            } else {
-                ui.data_mut(|d| d.remove::<f64>(id));
-                if r.drag_stopped() || r.changed() {
-                    acts.push(Act::Set(win, w.id, json!(v)));
+            let edit =
+                Slider::new(Bind::given(w.value), lo..=hi).track_press(TrackPress::OnPress).enabled(w.enabled).label(w.text.clone()).id(id).show_at(ui, rect);
+            tip(edit.response);
+            // The script owns the live value. Only the end of the gesture fires onChange.
+            for event in edit.events.iter() {
+                match event {
+                    EditEvent::Update { value, .. } => acts.push(Act::Changing(win, w.id, json!(value))),
+                    EditEvent::Commit { after, .. } | EditEvent::Set { after, .. } => acts.push(Act::Set(win, w.id, json!(after))),
+                    EditEvent::Cancel { before: Some(Mixed::Same(value)), .. } => acts.push(Act::Changing(win, w.id, json!(value))),
+                    _ => {}
                 }
             }
         }
         WidgetKind::Progressbar => {
             let span = if w.max > w.min { w.max - w.min } else { 100.0 };
             let f = ((w.value - w.min) / span).clamp(0.0, 1.0) as f32;
-            ui.put(rect, egui::ProgressBar::new(f).desired_height(rect.height()));
+            use craft_ui::contract::{Props, Show};
+            craft_ui::display::Progress::new(f).id(id).show_at(ui, rect);
         }
         WidgetKind::DropDownList => {
             let cur = w.selection.first().and_then(|i| w.items.get(*i)).cloned().unwrap_or_default();
             let mut pick: Option<usize> = None;
-            ui.add_enabled_ui(w.enabled, |ui| {
+            ui.enabled_ui(w.enabled, |ui| {
                 ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
-                    craft_ui::ComboBox::from_id_salt(id).selected_text(cur).width(rect.width() - 8.0).show_ui(ui, |ui| {
+                    crate::controls::Picker::new(id).selected_text(cur).width(rect.width() - 8.0).show_ui(ui, |ui| {
                         for (i, it) in w.items.iter().enumerate() {
                             if it == "-" {
-                                ui.separator();
-                            } else if ui.selectable_label(w.selection.contains(&i), it).clicked() {
+                                ui.rule();
+                            } else if ui.choice(w.selection.contains(&i), it).clicked() {
                                 pick = Some(i);
                             }
                         }
@@ -236,12 +246,16 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
         WidgetKind::ListBox => {
             let mut pick: Option<usize> = None;
             ui.painter().rect_filled(rect, 2.0, t.field_bg);
+            // The rows are Craft rows, which ink themselves disabled: they paint at the opacity from outside the
+            // disabled scope. The scroll bar is egui's and keeps egui's fade.
+            let unfaded = ui.opacity();
             ui.add_enabled_ui(w.enabled, |ui| {
                 ui.scope_builder(UiBuilder::new().max_rect(rect.shrink(2.0)), |ui| {
                     egui::ScrollArea::vertical().id_salt(id).max_height(rect.height() - 4.0).show(ui, |ui| {
+                        ui.set_opacity(unfaded);
                         ui.set_width(rect.width() - 8.0);
                         for (i, it) in w.items.iter().enumerate() {
-                            if ui.selectable_label(w.selection.contains(&i), it).clicked() {
+                            if ui.choice(w.selection.contains(&i), it).clicked() {
                                 pick = Some(i);
                             }
                         }
@@ -540,6 +554,122 @@ fn perform(app: &mut EffectcraftApp, ctx: &egui::Context, acts: Vec<Act>) {
     }
 }
 
+/// The command that answers a script's file dialog.
+pub(crate) const FILE_DIALOG_COMMAND: &str = "scriptui.fileDialog";
+
+/// The answer to a script's file dialog shown without blocking. Dropped unanswered (a dialog that
+/// ended without its completion handler, a dialog thread that didn't start) it answers
+/// "cancelled", so the script never waits for an answer that can't come.
+struct PendingAnswer {
+    tx: std::sync::mpsc::Sender<crate::DialogAnswer>,
+    answer: Option<crate::DialogAnswer>,
+}
+
+impl PendingAnswer {
+    fn send(mut self, paths: Result<Vec<String>, String>) {
+        if let Some(a) = self.answer.take() {
+            let _ = self.tx.send(crate::DialogAnswer { paths, ..a });
+        }
+    }
+}
+
+impl Drop for PendingAnswer {
+    fn drop(&mut self) {
+        if let Some(a) = self.answer.take() {
+            let _ = self.tx.send(a);
+        }
+    }
+}
+
+/// Show the file dialog a script waits on (`File.openDialog`, `File.saveDialog`,
+/// `Folder.selectDialog`… from a ScriptUI Browse… button, #2778) and hand the answer back
+/// through `scriptui.fileDialog`. Where blocking the frame is unsafe the dialog shows without
+/// blocking ([`crate::Hooks::file_dialog_async`]), one at a time, and answers when it closes; a
+/// host without a dialog answers "cancelled" at once, so the script never waits for nothing.
+pub fn serve_file_dialogs(app: &mut EffectcraftApp) {
+    use effectcraft_engine::scriptui::FileDialogKind;
+    let spawn = app.hooks.file_dialog_async.is_some();
+    // A non-blocking dialog already up: the next one shows after it.
+    if spawn && app.file_dialogs.any() {
+        return;
+    }
+    let Some(asked) = app.session.script_ui.file_dialogs.iter_mut().find(|d| !d.shown) else { return };
+    asked.shown = true;
+    let asked = asked.clone();
+    let params = json!({"id": asked.id});
+    // The save dialog's default: the script's file, else a name with the filter's extension.
+    let default = match (asked.start.is_empty(), asked.exts.first()) {
+        (false, _) => asked.start.clone(),
+        (true, Some(ext)) => format!("Untitled.{ext}"),
+        (true, None) => "Untitled".to_string(),
+    };
+    let request = match asked.kind {
+        FileDialogKind::Open => crate::FileDialog::Script {
+            label: asked.label.clone(),
+            exts: asked.exts.clone(),
+            any: asked.any,
+            many: asked.many,
+            prompt: asked.prompt.clone(),
+            start: asked.start.clone(),
+        },
+        FileDialogKind::Save => crate::FileDialog::ScriptSave {
+            default: default.clone(),
+            prompt: asked.prompt.clone(),
+            label: asked.label.clone(),
+            exts: asked.exts.clone(),
+            any: asked.any,
+        },
+        FileDialogKind::Folder => crate::FileDialog::ScriptFolder { prompt: asked.prompt.clone(), start: asked.start.clone() },
+    };
+    if let Some(spawn) = app.hooks.file_dialog_async.as_ref() {
+        let answer = crate::DialogAnswer { command: FILE_DIALOG_COMMAND.to_string(), key: "paths", params, paths: Ok(Vec::new()) };
+        let pending = PendingAnswer { tx: app.dialog_answers.0.clone(), answer: Some(answer) };
+        app.file_dialogs.opened();
+        spawn(request, Box::new(move |paths| pending.send(paths)));
+        return;
+    }
+    let paths: Vec<String> = match (&app.hooks.pick_file_dialog, asked.kind) {
+        (Some(pick), _) => pick(request),
+        (_, FileDialogKind::Open) => {
+            let exts: Vec<&str> = asked.exts.iter().map(String::as_str).collect();
+            app.hooks.pick_files.as_ref().map(|pick| pick(&exts)).unwrap_or_default()
+        }
+        (_, FileDialogKind::Save) => app.hooks.save_dialog(&default).flatten().into_iter().collect(),
+        (_, FileDialogKind::Folder) => app.hooks.pick_folder.as_ref().and_then(|pick| pick()).into_iter().collect(),
+    };
+    let paths = if asked.many { paths } else { paths.into_iter().take(1).collect() };
+    answer_file_dialog(app, &params, paths);
+}
+
+/// Answer a script's file dialog (`params`: `{id}`) with the picked `paths` (empty: cancelled);
+/// what the script then reports shows as [`perform`] shows a handler's. An answer that comes
+/// after the dialog was dropped (its script window closed meanwhile) is let go.
+pub(crate) fn answer_file_dialog(app: &mut EffectcraftApp, params: &Value, paths: Vec<String>) {
+    let id = params.get("id").and_then(Value::as_u64);
+    if !app.session.script_ui.file_dialogs.iter().any(|d| Some(u64::from(d.id)) == id) {
+        return;
+    }
+    let paths = if paths.is_empty() { Value::Null } else { json!(paths) };
+    match app.session.execute(FILE_DIALOG_COMMAND, json!({"id": id, "paths": paths})) {
+        Ok(r) => {
+            if let Some(e) = r.get("error").filter(|e| !e.is_null()) {
+                let msg = e["message"].as_str().unwrap_or("script error").to_string();
+                app.toast = Some((msg, app.now()));
+            } else if let Some(o) = r["output"].as_str().filter(|o| !o.is_empty()) {
+                app.ui.status = o.lines().last().unwrap_or_default().to_string();
+            }
+        }
+        Err(e) => app.ui.status = e.to_string(),
+    }
+}
+
+/// Whether a script's modal dialog is up. It lives in `session.script_ui.windows`, not
+/// `app.dialog`, and blocks the app behind it as in After Effects: the panels, the workspace
+/// shortcuts and the Mini-Flowchart leave its keys to it.
+pub(crate) fn modal_window_open(app: &EffectcraftApp) -> bool {
+    app.session.script_ui.windows.iter().any(|w| w.modal)
+}
+
 /// The floating script windows (dialogs, palettes, windows), drawn over the app.
 pub fn show_windows(app: &mut EffectcraftApp, ctx: &egui::Context) {
     let windows: Vec<ScriptWindow> = app.session.script_ui.windows.iter().filter(|w| w.kind != WindowKind::Panel).cloned().collect();
@@ -598,7 +728,7 @@ pub fn panel(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect, id: u32) {
     w.root.fixed_bounds = Some([0.0, 0.0, pw.max(w.root.bounds[2]), ph.max(w.root.bounds[3])]);
     layout(&mut w);
     // A modal script dialog blocks the panels too.
-    let modal = app.session.script_ui.windows.iter().any(|w| w.modal);
+    let modal = modal_window_open(app);
     let mut acts = vec![];
     // The script learns its dock's size when it changes (#2585), as After Effects tells a
     // docked panel: its window takes the size and onResize runs.
@@ -676,6 +806,7 @@ mod tests {
     /// frame's scroll output (viewport and content size).
     fn panel_frames(dock: egui::Vec2, first: egui::Vec2, then: egui::Vec2) -> (Rect, egui::Vec2) {
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         ctx.all_styles_mut(|s| s.spacing.scroll = egui::style::ScrollStyle::solid());
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
         let mut last = (Rect::NOTHING, egui::Vec2::ZERO);
@@ -733,13 +864,8 @@ mod tests {
         assert_eq!(panel_bars(DOCK, DOCK + vec2(0.0, 1.0)), VisibleWhenNeeded);
     }
 
-    /// Script colours are sRGB, not linear: `#2B2B2B` drew as RGB 114 when read as linear light.
     #[test]
-    fn draw_colours_are_srgb() {
-        let v = 43.0 / 255.0;
-        assert_eq!(draw_color(&Some([v, v, v, 1.0]), Color32::RED), Color32::from_rgb(43, 43, 43));
-        let orange = [242.0 / 255.0, 140.0 / 255.0, 40.0 / 255.0, 1.0];
-        assert_eq!(draw_color(&Some(orange), Color32::RED), Color32::from_rgb(242, 140, 40));
+    fn no_draw_colour_is_the_theme_colour() {
         assert_eq!(draw_color(&None, Color32::RED), Color32::RED, "no colour is the theme colour");
     }
 

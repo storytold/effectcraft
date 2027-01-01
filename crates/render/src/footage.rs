@@ -1,4 +1,4 @@
-use super::{Arc, AtomicBool, Footage, Image, ItemId, ItemKind, Ordering, Tick};
+use super::{Arc, AtomicBool, Footage, Image, ItemId, ItemKind, Layer, Ordering, Tick};
 use crate::reads::ReadLog;
 
 /// How a [`FootageSource`] hands over float footage (OpenEXR, float TIFF), whose values are
@@ -14,6 +14,25 @@ pub enum FloatCurve {
     Gamma24,
     /// The linear values as stored (Interpret As Linear Light encodes them afterwards).
     Linear,
+    /// Light decoded from an HLG or PQ picture (10- to 16-bit RGB) encoded back into that
+    /// signal, for a pipeline that decodes the footage's Rec. 2100 profile. Other float footage
+    /// has no such signal and is encoded as the project encodes float footage otherwise:
+    /// [`FloatCurve::Gamma24`] with `gamma24`, else [`FloatCurve::Srgb`].
+    Signal { gamma24: bool },
+}
+
+/// How a queued layer uses a file. A proxy selected for a continuously
+/// rasterized vector is only decoded if drawing the original fails.
+#[derive(Clone, Copy, PartialEq)]
+pub enum RenderRead {
+    Ordinary,
+    /// Only a known matching scale can reuse a drawing limit. A document parse
+    /// error matters at any scale when the ordinary fallback already failed.
+    Continuous {
+        scale: Option<f64>,
+        fallback_failed: bool,
+    },
+    Fallback,
 }
 
 /// Supplies decoded footage frames (implemented by the media layer).
@@ -52,12 +71,12 @@ pub trait FootageSource: Send + Sync {
         let _ = (footage, t);
         false
     }
-    /// [`FootageSource::frame_with`]'s full-size frame as 8-bit levels: each pixel is
-    /// [`effectcraft_raster::quantize_px_u8`] of the float pixel `frame_with` would give, so
-    /// [`effectcraft_raster::expand_u8`] makes that frame quantised to 8 bpc, bit for bit, from a
-    /// quarter of the memory (an 8 bpc render of 8-bit footage). `None` when the source has no
-    /// cheaper way than the float frame; the renderer then takes that.
-    fn frame8(&self, _item: ItemId, _footage: &Footage, _t: Tick, _float: FloatCurve) -> Option<Arc<crate::disk_cache::Frame8>> {
+    /// [`FootageSource::frame_with`]'s frame (full size, or resampled to `size`) as 8-bit levels:
+    /// each pixel is [`effectcraft_raster::quantize_px_u8`] of the float pixel `frame_with` would
+    /// give, so [`effectcraft_raster::expand_u8`] makes that frame quantised to 8 bpc, bit for bit,
+    /// from a quarter of the memory (an 8 bpc render of 8-bit footage). `None` when the source has
+    /// no cheaper way than the float frame; the renderer then takes that.
+    fn frame8(&self, _item: ItemId, _footage: &Footage, _t: Tick, _size: Option<(u32, u32)>, _float: FloatCurve) -> Option<Arc<crate::disk_cache::Frame8>> {
         None
     }
     /// `frames` interleaved stereo sample frames of `item`'s audio from source time `t` at
@@ -65,6 +84,11 @@ pub trait FootageSource: Send + Sync {
     /// a sample boundary uses the earliest representable tick that selects that sample.
     fn audio(&self, _item: ItemId, _footage: &Footage, _t: Tick, _frames: usize, _rate: u32) -> Option<Vec<f32>> {
         None
+    }
+    /// [`FootageSource::audio`], failing where the source can't be read instead of answering
+    /// silence. Sources that can't fail keep the default.
+    fn try_audio(&self, item: ItemId, footage: &Footage, t: Tick, frames: usize, rate: u32) -> Result<Option<Vec<f32>>, String> {
+        Ok(self.audio(item, footage, t, frames, rate))
     }
     /// Auxiliary 3D channels of `item` at source time `t` (multi-layer OpenEXR: depth, IDs,
     /// Cryptomatte, any named channel), with `scale` relative to the file's pixels. `None` when
@@ -161,12 +185,22 @@ pub trait FootageSource: Send + Sync {
         reads.mark_incomplete();
         f()
     }
+    /// Check the stored movie clock before strict export, including when only sound
+    /// is needed. Unlike the passive status query this may open a source.
+    fn clock_problem(&self, _footage: &Footage) -> Option<String> {
+        None
+    }
     /// Why `footage` shows no picture although its file is there: a read of it failed because
     /// no decoder handles its codec, profile, chroma format or bit depth, or the stream is damaged
     /// (e.g. "H.264 (High 4:2:2) isn't supported by the built-in decoder: ..."). `None` while it
     /// decodes, and for sources that don't track failures. Stays set until the file is forgotten.
     fn problem(&self, _footage: &Footage) -> Option<String> {
         None
+    }
+    /// A failure relevant to this layer's draw. An ordinary frame can be a
+    /// fallback for failed continuous rasterization, so the two can disagree.
+    fn render_problem(&self, footage: &Footage, _usage: RenderRead) -> Option<String> {
+        self.problem(footage)
     }
     /// Missing files and [`Self::problem`] of what `item` shows: its proxy's while Use Proxy shows the proxy
     /// instead (the reason then says it is the proxy's), else the footage item's own. A
@@ -207,6 +241,10 @@ pub fn missing_item_problem(item: &effectcraft_project::Item) -> Option<String> 
 pub struct CancellableFootage<'a> {
     pub inner: &'a dyn FootageSource,
     pub cancel: Arc<AtomicBool>,
+    /// Set once a read of a frame's picture comes back with one (`None`: not noted). A read that
+    /// fails leaves its layer out of the render, so the rendered frame can't tell it from footage
+    /// that reads as transparent.
+    pub pictured: Option<&'a AtomicBool>,
 }
 
 impl CancellableFootage<'_> {
@@ -218,17 +256,31 @@ impl CancellableFootage<'_> {
         self.inner.cancellable(&self.cancel, &mut || out = f.take().and_then(|f| f()));
         out
     }
+
+    /// [`Self::read`] of a frame's picture, noted in [`Self::pictured`] when it gives one.
+    fn picture<P>(&self, f: impl FnOnce() -> Option<P>) -> Option<P> {
+        let out = self.read(f);
+        if out.is_some()
+            && let Some(pictured) = self.pictured
+        {
+            pictured.store(true, Ordering::Relaxed);
+        }
+        out
+    }
 }
 
 impl FootageSource for CancellableFootage<'_> {
     fn frame(&self, item: ItemId, footage: &Footage, t: Tick) -> Option<Arc<Image>> {
-        self.read(|| self.inner.frame(item, footage, t))
+        self.picture(|| self.inner.frame(item, footage, t))
     }
     fn frame_at_size(&self, item: ItemId, footage: &Footage, t: Tick, width: u32, height: u32) -> Option<Arc<Image>> {
-        self.read(|| self.inner.frame_at_size(item, footage, t, width, height))
+        self.picture(|| self.inner.frame_at_size(item, footage, t, width, height))
     }
     fn audio(&self, item: ItemId, footage: &Footage, t: Tick, frames: usize, rate: u32) -> Option<Vec<f32>> {
         self.inner.audio(item, footage, t, frames, rate)
+    }
+    fn try_audio(&self, item: ItemId, footage: &Footage, t: Tick, frames: usize, rate: u32) -> Result<Option<Vec<f32>>, String> {
+        self.inner.try_audio(item, footage, t, frames, rate)
     }
     // (decoding channels is a read like a frame's: called off with the render, between batches)
     fn aux(&self, item: ItemId, footage: &Footage, t: Tick) -> Option<Arc<effectcraft_raster::AuxChannels>> {
@@ -280,7 +332,7 @@ impl FootageSource for CancellableFootage<'_> {
         self.inner.cache_budget()
     }
     fn vector_frame(&self, item: ItemId, footage: &Footage, scale: f64) -> Option<Arc<Image>> {
-        self.read(|| self.inner.vector_frame(item, footage, scale))
+        self.picture(|| self.inner.vector_frame(item, footage, scale))
     }
     fn cancellable(&self, cancel: &Arc<AtomicBool>, f: &mut dyn FnMut()) {
         self.inner.cancellable(cancel, f)
@@ -292,20 +344,29 @@ impl FootageSource for CancellableFootage<'_> {
     fn recording(&self, reads: &ReadLog, f: &mut dyn FnMut()) {
         self.inner.recording(reads, f)
     }
+    fn clock_problem(&self, footage: &Footage) -> Option<String> {
+        self.inner.clock_problem(footage)
+    }
     fn problem(&self, footage: &Footage) -> Option<String> {
         self.inner.problem(footage)
     }
+    fn render_problem(&self, footage: &Footage, usage: RenderRead) -> Option<String> {
+        self.inner.render_problem(footage, usage)
+    }
+    fn item_problem(&self, item: &effectcraft_project::Item) -> Option<String> {
+        self.inner.item_problem(item)
+    }
     fn frame_with(&self, item: ItemId, footage: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve) -> Option<Arc<Image>> {
-        self.read(|| self.inner.frame_with(item, footage, t, size, float))
+        self.picture(|| self.inner.frame_with(item, footage, t, size, float))
     }
     fn frame_rows(&self, item: ItemId, footage: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve, rows: (i64, i64)) -> Option<Arc<Image>> {
-        self.read(|| self.inner.frame_rows(item, footage, t, size, float, rows))
+        self.picture(|| self.inner.frame_rows(item, footage, t, size, float, rows))
     }
     fn reads_rows(&self, footage: &Footage, t: Tick) -> bool {
         self.inner.reads_rows(footage, t)
     }
-    fn frame8(&self, item: ItemId, footage: &Footage, t: Tick, float: FloatCurve) -> Option<Arc<crate::disk_cache::Frame8>> {
-        self.read(|| self.inner.frame8(item, footage, t, float))
+    fn frame8(&self, item: ItemId, footage: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve) -> Option<Arc<crate::disk_cache::Frame8>> {
+        self.picture(|| self.inner.frame8(item, footage, t, size, float))
     }
 }
 
@@ -313,6 +374,14 @@ impl FootageSource for CancellableFootage<'_> {
 /// placed page of an After Effects project (its codec is not stored there).
 pub fn is_vector_footage(f: &Footage) -> bool {
     matches!(f.codec.as_str(), "SVG" | "PDF" | "AI" | "EPS" | "VectorCraft") || f.placed_page
+}
+
+/// `layer` draws its footage `f` continuously rasterised (the Continuously Rasterize switch on
+/// vector footage): from the document at the layer's on-screen scale where the source rasterises
+/// it ([`FootageSource::vector_frame`]), not from decoded frames, so without the interpretation
+/// those get (Invert Alpha, Interpret As Linear Light).
+pub fn continuously_rasterised(layer: &Layer, f: &Footage) -> bool {
+    layer.switches.collapse && is_vector_footage(f)
 }
 
 /// How vector footage `f` is drawn at `scale` × its size: the image size, and the x and y scale

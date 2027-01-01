@@ -27,7 +27,7 @@ fn crop(s: &mut Session, cid: effectcraft_project::ItemId, r: [f64; 4], label: &
         c.height = h;
         for l in c.layers.iter_mut_where(|l| l.parent.is_none()) {
             if let Some(tr) = l.transform_mut() {
-                super::layer::offset_position(tr, -x, -y);
+                super::layer::offset_position(tr, [-x, -y, 0.0]);
             }
         }
         for g in &mut c.guides {
@@ -242,12 +242,18 @@ pub(crate) fn encode_png(rgba: &[u8], w: u32, h: u32) -> std::result::Result<Vec
 fn queue_frame(s: &mut Session, p: &Value) -> Result<Value> {
     use effectcraft_project::render_queue::{Channels, RenderQueueItem, TimeSpan};
     use effectcraft_project::render_templates::TemplateSlot;
+    // A script may not queue a render to a path of its choice (or to the project's folder)
+    // without the permission to write files, as `file.createProxy` checks.
+    s.refuse_script_write(str_p(p, "path").unwrap_or("the frame file"))?;
     let cid = comp_id(s, p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let t = f_p(p, "time").map(Tick::from_seconds_f64).unwrap_or(s.time());
     let mut it = RenderQueueItem::new(0, cid);
     it.settings = s.project.render_templates.default_render_settings(TemplateSlot::Still);
     it.settings.time_span = TimeSpan::Custom { start: t, end: t + comp.frame_duration() };
+    // One composition frame is one output frame: a Frame Rate saved in the template (a project
+    // can hold any) would otherwise count that interval in its own, finer, steps.
+    it.settings.frame_rate = None;
     it.output = s.project.render_templates.default_output_module(TemplateSlot::Still);
     if b_p(p, "transparent") == Some(false) {
         it.output.channels = Channels::Rgb;
@@ -266,7 +272,7 @@ fn queue_frame(s: &mut Session, p: &Value) -> Result<Value> {
         proj.render_queue.push(it);
         Ok(id)
     })?;
-    let path = s.project.render_queue.last().and_then(|i| s.resolve_output(i));
+    let path = s.project.render_queue.last().and_then(|i| s.render_output_path(i, &i.output));
     Ok(json!({"item": id, "queued": true, "output": path, "time": t.seconds()}))
 }
 
@@ -281,7 +287,7 @@ fn save_frame(s: &mut Session, p: &Value) -> Result<Value> {
     let t = f_p(p, "time").map(Tick::from_seconds_f64).unwrap_or(s.time());
     let scale = f_p(p, "scale").unwrap_or(1.0).clamp(0.01, 4.0);
     let bg = comp.background;
-    let img = s.render(cid, t, effectcraft_render::RenderOpts { scale, backend: effectcraft_render::Backend::Auto, ..Default::default() });
+    let img = s.render_reporting(cid, t, effectcraft_render::RenderOpts { scale, backend: effectcraft_render::Backend::Auto, ..Default::default() });
     let rgba = if b_p(p, "transparent") == Some(false) { img.to_rgba8_over(bg) } else { img.to_rgba8() };
     let png = encode_png(&rgba, img.width, img.height).map_err(|e| EngineError::Other(format!("PNG encoding failed: {e}")))?;
     s.write_output(&path, &png)?;
@@ -297,7 +303,7 @@ fn copy_frame(s: &mut Session, p: &Value) -> Result<Value> {
     let t = f_p(p, "time").map(Tick::from_seconds_f64).unwrap_or(s.time());
     let scale = f_p(p, "scale").unwrap_or(1.0).clamp(0.01, 4.0);
     let bg = comp.background;
-    let img = s.render(cid, t, effectcraft_render::RenderOpts { scale, backend: effectcraft_render::Backend::Auto, ..Default::default() });
+    let img = s.render_reporting(cid, t, effectcraft_render::RenderOpts { scale, backend: effectcraft_render::Backend::Auto, ..Default::default() });
     let (width, height) = (img.width, img.height);
     let rgba = img.to_rgba8_over(bg);
     let expected = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4));

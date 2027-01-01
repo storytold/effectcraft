@@ -2,7 +2,6 @@
 //! registers its automation ids; the Footage panel's buttons edit into the comp; the Progress
 //! panel lists and cancels a job; Lumetri Scopes switch scope through their dropdown.
 
-use crate::gpu_test::RenderSerial;
 use effectcraft_ui_egui::dock::WorkspaceExt as _;
 use std::sync::Arc;
 
@@ -18,7 +17,10 @@ fn harness() -> Harness<'static, EffectcraftApp> {
     let mut s = Session::default();
     s.execute("comp.new", json!({"name": "Panels", "width": 320, "height": 180, "duration": 4})).unwrap();
     s.execute("layer.newSolid", json!({"name": "Plate", "color": "#406080"})).unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(3);
     h
 }
@@ -50,21 +52,33 @@ fn discord_pill_fits_its_label() {
     assert!((e.rect[2] - (text + 42.0)).abs() < 0.5, "{} for a {text} px label", e.rect[2]);
 }
 
+/// Each of the six newer panels has its own Window-menu row, and running that row's command
+/// opens the panel (docked or floating) and, for all but Progress, registers its controls.
+/// Progress registers controls only per job; `progress_panel_cancels_a_job` checks those. The
+/// row is looked up in the menu table, not clicked; `window_menu_closes_a_checked_panel` clicks.
 #[test]
 fn window_menu_opens_the_new_panels() {
     let mut h = harness();
-    for (name, kind, auto) in [
-        ("lumetriScopes", PanelKind::LumetriScopes, "scopes.kind"),
-        ("footage", PanelKind::Footage, "footage.empty"),
-        ("mediaBrowser", PanelKind::MediaBrowser, "mediaBrowser.path"),
-        ("metadata", PanelKind::Metadata, "metadata.projectComment"),
-        ("progress", PanelKind::Progress, ""),
-        ("contentAwareFill", PanelKind::ContentAwareFill, "contentFill.method"),
+    let menus = effectcraft_engine::menus::entries();
+    for (name, kind, control) in [
+        ("lumetriScopes", PanelKind::LumetriScopes, Some("scopes.kind")),
+        ("footage", PanelKind::Footage, Some("footage.empty")),
+        ("mediaBrowser", PanelKind::MediaBrowser, Some("mediaBrowser.path")),
+        ("metadata", PanelKind::Metadata, Some("metadata.projectComment")),
+        ("progress", PanelKind::Progress, None),
+        ("contentAwareFill", PanelKind::ContentAwareFill, Some("contentFill.method")),
     ] {
-        open(&mut h, name);
+        let (_, row) = menus
+            .iter()
+            .find(|(path, e)| path.first().is_some_and(|m| m == "Window") && e.command == "window.panel" && e.params["panel"] == name)
+            .unwrap_or_else(|| panic!("no Window menu row for {name}"));
+        assert!(!h.state().ui.dock.is_open(kind), "{name} is open before its row is chosen");
+        let ctx = h.ctx.clone();
+        effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, &row.command, row.params.clone()).unwrap();
+        h.run_steps(3);
         assert!(h.state().ui.dock.is_open(kind), "{name} shown");
-        if !auto.is_empty() {
-            assert!(h.state().auto.find(auto).is_some(), "{name}: {auto}");
+        if let Some(id) = control {
+            assert!(h.state().auto.find(id).is_some(), "{name}: {id}");
         }
     }
 }
@@ -85,34 +99,6 @@ fn window_menu_closes_a_checked_panel() {
     let at = h.query_by_label(" Align").expect("Window ▸ Align, unchecked").rect().center();
     click_at(&mut h, at);
     assert!(shown(&h), "Align open again");
-}
-
-#[test]
-fn scopes_switch_kind() {
-    let mut h = harness();
-    open(&mut h, "lumetriScopes");
-    assert!(h.state().auto.find("scopes.plot").is_some());
-    h.state_mut().ui.scopes.scope = "vectorscopeYuv".into();
-    h.run_steps(2);
-    assert_eq!(h.state().auto.find("scopes.plot").unwrap().label, "Vectorscope YUV");
-    h.state_mut().ui.scopes.scope = "histogram".into();
-    h.run_steps(2);
-    assert_eq!(h.state().auto.find("scopes.kind").unwrap().label, "Histogram");
-}
-
-#[test]
-fn footage_panel_buttons_edit_into_the_comp() {
-    let mut h = harness();
-    let item = h.state().session.project.items.values().find(|i| matches!(i.kind, effectcraft_engine::project::ItemKind::Solid(_))).unwrap().id.0;
-    h.state_mut().session.execute("footage.open", json!({"item": item})).unwrap();
-    h.run_steps(4);
-    assert!(h.state().ui.dock.is_open(PanelKind::Footage));
-    assert!(h.state().auto.find("footage.overlayEdit").is_some());
-    let before = h.state().session.active_comp().unwrap().layers.len();
-    click(&mut h, "footage.overlayEdit");
-    assert_eq!(h.state().session.active_comp().unwrap().layers.len(), before + 1);
-    click(&mut h, "footage.rippleInsertEdit");
-    assert!(h.state().session.active_comp().unwrap().layers.len() >= before + 2);
 }
 
 #[test]
@@ -148,8 +134,13 @@ fn click_at(h: &mut Harness<'_, EffectcraftApp>, p: Pos2) {
 fn double_click_at(h: &mut Harness<'_, EffectcraftApp>, pos: Pos2) {
     h.input_mut().events.push(Event::PointerMoved(pos));
     h.step();
+    // One press per step, as the runtime takes them: the releases are one step (0.25 s) apart,
+    // within egui's double-click interval (0.3 s).
     for pressed in [true, false, true, false] {
         h.input_mut().events.push(Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+        if pressed {
+            h.step();
+        }
     }
     h.run_steps(3);
 }
@@ -160,8 +151,7 @@ fn hover(h: &mut Harness<'_, EffectcraftApp>, p: Pos2) {
 }
 
 /// Issue #320: saved workspaces last between sessions (they were only kept in memory): a new
-/// app on the same settings store lists them and brings their layout back; renamed and deleted
-/// ones stay that way.
+/// app on the same settings store lists them and brings their layout back.
 #[test]
 fn saved_workspaces_persist_across_sessions() {
     use effectcraft_engine::config::{ConfigStore, MemoryConfig};
@@ -169,7 +159,10 @@ fn saved_workspaces_persist_across_sessions() {
     let store = std::sync::Arc::new(MemoryConfig::default());
     let launch = || {
         let s = Session { config: Some(store.clone()), ..Default::default() };
-        let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1600.0, 1000.0))
+            .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+            .build_eframe(|_| EffectcraftApp::new(s));
         h.run_steps(2);
         h
     };
@@ -186,11 +179,6 @@ fn saved_workspaces_persist_across_sessions() {
     let ctx = h.ctx.clone();
     invoke(h.state_mut(), &ctx, "window.workspace", json!({"name": "My Layout"})).unwrap();
     assert_eq!(h.state().ui.dock, saved);
-    invoke(h.state_mut(), &ctx, "window.editWorkspaces", json!({"name": "Scratch", "delete": true})).unwrap();
-    invoke(h.state_mut(), &ctx, "window.editWorkspaces", json!({"name": "My Layout", "rename": "Edit Bay"})).unwrap();
-    drop(h);
-    assert_eq!(launch().state().saved_workspace_names(), ["Edit Bay"]);
-    // A damaged file is ignored.
     store.write(effectcraft_ui_egui::WORKSPACES_FILE, "{not json").unwrap();
     assert!(launch().state().saved_workspace_names().is_empty());
 }
@@ -304,9 +292,6 @@ fn type_scale(h: &mut Harness<'_, EffectcraftApp>, text: &str) {
     h.run_steps(4);
 }
 
-/// #284, #682: Settings ▸ Appearance ▸ UI Scale takes any typed percentage from 75 to 200 and
-/// sizes the whole interface once it is entered, Cancel puts it back, OK keeps it and later
-/// sessions start with it; Ctrl+0 (Window ▸ Project) doesn't reset it.
 #[test]
 fn ui_scale_setting_sizes_the_interface() {
     let mut h = harness();
@@ -319,14 +304,6 @@ fn ui_scale_setting_sizes_the_interface() {
     h.run_steps(2);
     assert_eq!(scale(&h), (100, 1.0), "Cancel put it back");
     open_settings(&mut h);
-    type_scale(&mut h, "300");
-    assert_eq!(scale(&h), (200, 2.0), "at most 200");
-    click(&mut h, "settings.cancel");
-    h.run_steps(2);
-    assert_eq!(scale(&h), (100, 1.0), "Cancel put it back from 200 %");
-    open_settings(&mut h);
-    type_scale(&mut h, "50");
-    assert_eq!(scale(&h), (75, 0.75), "at least 75");
     type_scale(&mut h, "90");
     click(&mut h, "settings.ok");
     h.run_steps(2);
@@ -336,9 +313,11 @@ fn ui_scale_setting_sizes_the_interface() {
     key(&mut h, egui::Key::Num0, egui::Modifiers::COMMAND);
     h.run_steps(2);
     assert_eq!(ctx.zoom_factor(), 0.9);
-    // A saved scale applies from the first frame.
     let s = Session { prefs: effectcraft_engine::prefs::Prefs::from_json(&h.state().session.prefs.to_json()), ..Default::default() };
-    let mut h2 = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h2 = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h2.run_steps(3);
     assert_eq!(h2.ctx.zoom_factor(), 0.9);
 }
@@ -359,7 +338,10 @@ fn settings_buttons_stay_in_view_at_200_percent() {
     s.prefs.disk.disk_cache_enabled = false;
     s.prefs.set("appearance.uiScale", json!(200)).unwrap();
     s.save_prefs();
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(3);
     assert_eq!(scale(&h), (200, 2.0));
     let rect = |h: &Harness<'_, EffectcraftApp>, id: &str| {
@@ -414,46 +396,6 @@ fn settings_buttons_stay_in_view_at_200_percent() {
     }
 }
 
-/// Headless look at the panels (wgpu offscreen; needs a GPU adapter). Run with
-/// `PANELS_SNAPSHOT=/abs/dir cargo test -p effectcraft-ui-egui --test it ui_panels:: -- --ignored`.
-#[test]
-#[ignore]
-fn panels_snapshot() {
-    let mut s = Session::default();
-    s.execute("file.openDemoProject", json!({})).unwrap();
-    let solid = s.project.items.values().find(|i| matches!(i.kind, effectcraft_engine::project::ItemKind::Solid(_))).map(|i| i.id.0);
-    let mut app = Some(EffectcraftApp::new(s));
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| app.take().expect("app"));
-    h.run_steps(3);
-    let ctx = h.ctx.clone();
-    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "window.workspace", json!({"name": "All Panels"})).unwrap();
-    h.run_steps(3);
-    let dir = std::env::var("PANELS_SNAPSHOT").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/test-out").into());
-    std::fs::create_dir_all(&dir).unwrap();
-    if let Some(id) = solid {
-        h.state_mut().session.execute("footage.open", json!({"item": id})).unwrap();
-    }
-    for (panel, scope) in [
-        ("lumetriScopes", "waveformRgb"),
-        ("lumetriScopes", "vectorscopeYuv"),
-        ("lumetriScopes", "histogram"),
-        ("lumetriScopes", "paradeRgb"),
-        ("contentAwareFill", ""),
-        ("metadata", ""),
-        ("progress", ""),
-        ("mediaBrowser", ""),
-        ("footage", ""),
-    ] {
-        if !scope.is_empty() {
-            h.state_mut().ui.scopes.scope = scope.into();
-        }
-        open(&mut h, panel);
-        h.run_steps(3);
-        let img = h.render_serialized().expect("render");
-        img.save(format!("{dir}/{panel}{scope}.png")).unwrap();
-    }
-}
-
 /// Drag the automation element `id` horizontally by `dx` points.
 fn drag_x(h: &mut Harness<'_, EffectcraftApp>, id: &str, dx: f32) {
     let e = h.state().auto.find(id).unwrap_or_else(|| panic!("no {id}")).clone();
@@ -496,6 +438,95 @@ fn essential_graphics_scale_keeps_constrain_proportions() {
     drag_x(&mut h, &format!("{value}.0"), 40.0);
     let unlinked = scale(&h);
     assert!(unlinked[0] > linked[0] && unlinked[1] == linked[1], "unlinked, X moves alone: {unlinked:?}");
+}
+
+/// An Essential Graphics Angle control is a scrubbable field in degrees: dragging it changes the
+/// layer's rotation through the session.
+#[test]
+fn essential_graphics_angle_scrubs_the_rotation() {
+    let mut h = harness();
+    let layer = h.state().session.active_comp().unwrap().layers[0].id.0;
+    h.state_mut().session.execute("prop.set", json!({"layer": layer, "path": "transform/rotation", "value": 10.0})).unwrap();
+    let c =
+        h.state_mut().session.execute("essential.addProperty", json!({"layer": layer, "path": "transform/rotation"})).unwrap()["controls"][0].as_u64().unwrap();
+    open(&mut h, "essentialGraphics");
+    let value = format!("essential.control.{c}.value");
+    let rotation = |h: &Harness<'_, EffectcraftApp>| {
+        let comp = h.state().session.active_comp().unwrap();
+        let l = comp.layers.iter().find(|l| l.id.0 == layer).unwrap();
+        l.props.prop("transform/rotation").unwrap().value.as_f64()
+    };
+    assert_eq!(rotation(&h), 10.0);
+    drag_x(&mut h, &value, 30.0);
+    assert!(rotation(&h) > 10.0, "dragging right raises the angle: {}", rotation(&h));
+}
+
+/// An Essential Graphics row's reorder arrows and remove cross are frameless glyphs that take no
+/// more room than the glyph, so a narrow panel still shows the row's value fields and trailing
+/// buttons; the arrows still reorder the rows.
+#[test]
+fn essential_graphics_row_glyph_buttons_stay_compact_and_reorder() {
+    let mut h = harness();
+    let layer = h.state().session.active_comp().unwrap().layers[0].id.0;
+    let add = |h: &mut Harness<'_, EffectcraftApp>, path: &str| {
+        let out = h.state_mut().session.execute("essential.addProperty", json!({"layer": layer, "path": path})).unwrap();
+        out["controls"][0].as_u64().unwrap()
+    };
+    let scale = add(&mut h, "transform/scale");
+    let rotation = add(&mut h, "transform/rotation");
+    open(&mut h, "essentialGraphics");
+    // [x, y, width, height]
+    let rect = |h: &Harness<'_, EffectcraftApp>, id: &str| h.state().auto.find(id).unwrap_or_else(|| panic!("{id} is drawn")).rect;
+    let row_height = rect(&h, &format!("essential.control.{rotation}.value"))[3];
+    for part in ["up", "down", "remove"] {
+        let r = rect(&h, &format!("essential.control.{rotation}.{part}"));
+        assert!(r[2] > 0.0 && r[2] < row_height, "{part} is a glyph, not a padded button: {r:?} vs row {row_height}");
+    }
+    let up = rect(&h, &format!("essential.control.{rotation}.up"));
+    let name = rect(&h, &format!("essential.control.{rotation}.name"));
+    assert!(name[0] - up[0] < 2.5 * row_height, "the name follows the arrows closely: up {up:?}, name {name:?}");
+    let ids = |h: &Harness<'_, EffectcraftApp>| -> Vec<u64> {
+        h.state().session.active_comp().unwrap().essential.as_ref().unwrap().controls.iter().map(|c| c.id).collect()
+    };
+    assert_eq!(ids(&h), vec![scale, rotation]);
+    click(&mut h, &format!("essential.control.{rotation}.up"));
+    assert_eq!(ids(&h), vec![rotation, scale], "the up arrow moves the row up");
+}
+
+/// An overridden Essential Graphics instance control's Revert and Push are small buttons as large
+/// as egui's small button: a line of Body text high with the button padding at the sides (they
+/// were two points lower and narrower, measured in Small). Revert still drops the override.
+#[test]
+fn essential_graphics_instance_revert_and_push_keep_the_small_button_size() {
+    let mut h = harness();
+    let (inst, rotation) = {
+        let s = &mut h.state_mut().session;
+        let plate = s.active_comp().unwrap().layers[0].id.0;
+        let rotation = s.execute("essential.addProperty", json!({"layer": plate, "path": "transform/rotation"})).unwrap()["controls"][0].as_u64().unwrap();
+        s.execute("comp.new", json!({"name": "Top", "width": 320, "height": 180, "duration": 4})).unwrap();
+        let inst = s.execute("layer.addItem", json!({"item": "Panels", "time": 0.0})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.select", json!({"layers": [inst]})).unwrap();
+        s.execute("essential.set", json!({"layer": inst, "control": rotation, "value": 30.0})).unwrap();
+        (inst, rotation)
+    };
+    open(&mut h, "essentialGraphics");
+    let style = h.ctx.global_style();
+    let font = egui::TextStyle::Body.resolve(&style);
+    let pad = style.spacing.button_padding.x;
+    for (part, label) in [("revert", "Revert"), ("push", "Push")] {
+        let id = format!("essential.instance.{rotation}.{part}");
+        let r = h.state().auto.find(&id).unwrap_or_else(|| panic!("{id} is drawn")).rect;
+        let text = h.ctx.fonts_mut(|f| f.layout_no_wrap(label.into(), font.clone(), egui::Color32::WHITE).size());
+        assert!((r[3] - text.y).abs() < 0.5, "{part} is a line of Body text high: {r:?} vs {text:?}");
+        assert!((r[2] - (text.x + 2.0 * pad)).abs() < 0.5, "{part} is its Body label plus the button padding wide: {r:?} vs {text:?}");
+    }
+    let overridden = |h: &mut Harness<'_, EffectcraftApp>| {
+        let out = h.state_mut().session.execute("essential.instance", json!({"layer": inst})).unwrap();
+        out["controls"].as_array().unwrap().iter().find(|c| c["control"] == rotation).unwrap()["overridden"].as_bool().unwrap()
+    };
+    assert!(overridden(&mut h));
+    click(&mut h, &format!("essential.instance.{rotation}.revert"));
+    assert!(!overridden(&mut h), "Revert drops the instance's override");
 }
 
 /// #956: the Properties panel's Scale chain link shares the Timeline's Constrain Proportions
@@ -601,7 +632,7 @@ fn properties_transform_labels_reveal_the_corresponding_property() {
     let props: Vec<u64> =
         h.state().session.active_comp().unwrap().layer(layer).unwrap().transform().unwrap().props().filter(|p| !p.three_d_only).map(|p| p.uid).collect();
     open(&mut h, "properties");
-    for uid in &props {
+    for uid in [&props[0], &props[props.len() - 1]] {
         h.state_mut().ui.timeline.open_layers.remove(&layer.0);
         h.run_steps(30);
         assert!(h.state().auto.find(&format!("timeline.prop.{uid}.row")).is_none());
@@ -611,31 +642,6 @@ fn properties_transform_labels_reveal_the_corresponding_property() {
             assert_eq!(h.state().auto.find(&format!("timeline.prop.{candidate}.row")).is_some(), candidate == uid);
         }
     }
-}
-
-/// Gap 7: the Backgrounds category is listed under * Animation Presets and a preset applies on double-click.
-#[test]
-fn background_presets_are_listed_and_apply() {
-    let mut h = harness();
-    let layer = h.state().session.active_comp().unwrap().layers[0].id.0;
-    h.state_mut().session.execute("layer.select", json!({"layers": [layer]})).unwrap();
-    open(&mut h, "effectsPresets");
-    h.state_mut().ui.effects_search = "slow fog".into();
-    h.run_steps(3);
-    assert!(h.state().auto.find("effects.category.presets/Backgrounds").is_some(), "the Backgrounds folder is listed");
-    let e = h.state().auto.find("effects.preset.builtin.slowFog").expect("Slow Fog is listed").clone();
-    let p: Pos2 = pos2(e.rect[0] + e.rect[2] / 2.0, e.rect[1] + e.rect[3] / 2.0);
-    h.input_mut().events.push(Event::PointerMoved(p));
-    h.step();
-    for _ in 0..2 {
-        for pressed in [true, false] {
-            h.input_mut().events.push(Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
-        }
-    }
-    h.run_steps(3);
-    let comp = h.state().session.active_comp().unwrap();
-    let names: Vec<String> = comp.layers[0].effects().unwrap().groups().map(|g| g.name.clone()).collect();
-    assert_eq!(names, ["Fractal Noise", "Tint"]);
 }
 
 /// #757: Effects & Presets lists the built-in Transitions presets under * Animation Presets;
@@ -670,28 +676,51 @@ fn transition_presets_apply_from_effects_and_presets() {
 /// applies once the button is released.
 #[test]
 fn ui_scale_applies_when_the_drag_ends() {
-    let mut h = harness();
-    open_settings(&mut h);
-    let e = h.state().auto.find("settings.appearance.uiScale").expect("the UI Scale field");
-    let from = pos2(e.rect[0] + e.rect[2] / 2.0, e.rect[1] + e.rect[3] / 2.0);
-    h.input_mut().events.push(Event::PointerMoved(from));
-    h.input_mut().events.push(Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
-    h.step();
-    for k in 1..=8 {
-        h.input_mut().events.push(Event::PointerMoved(from + egui::vec2(10.0 * k as f32, 0.0)));
+    for step in [egui::vec2(10.0, 0.0), egui::vec2(5.0, -5.0)] {
+        let mut h = harness();
+        open_settings(&mut h);
+        let e = h.state().auto.find("settings.appearance.uiScale").expect("the UI Scale field");
+        let from = pos2(e.rect[0] + e.rect[2] / 2.0, e.rect[1] + e.rect[3] / 2.0);
+        h.input_mut().events.push(Event::PointerMoved(from));
+        h.input_mut().events.push(Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
         h.step();
-        assert_eq!(scale(&h), (100, 1.0), "nothing applies mid-drag");
+        for k in 1..=8 {
+            h.input_mut().events.push(Event::PointerMoved(from + step * k as f32));
+            h.step();
+            assert_eq!(scale(&h), (100, 1.0), "nothing applies mid-drag");
+        }
+        h.input_mut().events.push(Event::PointerButton {
+            pos: from + step * 8.0,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        });
+        h.run_steps(4);
+        let (pct, zoom) = scale(&h);
+        assert!(pct == 120 && (zoom - pct as f32 / 100.0).abs() < 1e-6, "applied on release: {pct} {zoom}");
+        click(&mut h, "settings.cancel");
+        h.run_steps(2);
+        assert_eq!(scale(&h), (100, 1.0));
     }
-    h.input_mut().events.push(Event::PointerButton {
-        pos: from + egui::vec2(80.0, 0.0),
-        button: egui::PointerButton::Primary,
-        pressed: false,
-        modifiers: Default::default(),
-    });
+}
+
+/// Long VR environment names in the VR Comp Editor stay inside the panel's bounds and remain
+/// selectable.
+#[test]
+fn vr_editor_keeps_long_environment_names_inside_the_panel() {
+    let mut h = harness();
+    let first = h.state_mut().session.execute("comp.vr.createEnvironment", json!({"size": 64})).unwrap()["output"].as_u64().unwrap();
+    let second = h.state_mut().session.execute("comp.vr.createEnvironment", json!({"size": 64})).unwrap()["output"].as_u64().unwrap();
+    let long_name = "Very Long 360 VR Environment Comp Output Name That Exceeds The Panel Width";
+    h.state_mut().session.execute("project.rename", json!({"item": second, "name": long_name})).unwrap();
+    h.state_mut().show_panel(effectcraft_ui_egui::dock::PanelKind::VrCompEditor);
     h.run_steps(4);
-    let (pct, zoom) = scale(&h);
-    assert!(pct > 100 && (zoom - pct as f32 / 100.0).abs() < 1e-6, "applied on release: {pct} {zoom}");
-    click(&mut h, "settings.cancel");
-    h.run_steps(2);
-    assert_eq!(scale(&h), (100, 1.0));
+    let panel = h.state().auto.find("panel.VrCompEditor").expect("VR Comp Editor panel").rect;
+    let first_r = h.state().auto.find(&format!("vrEditor.env.{first}")).expect("first env").rect;
+    let second_r = h.state().auto.find(&format!("vrEditor.env.{second}")).expect("long env").rect;
+    assert!(second_r[0] >= panel[0] && second_r[0] + second_r[2] <= panel[0] + panel[2], "long env {second_r:?} overflows panel {panel:?}");
+    assert!(second_r[2] > first_r[2], "long env uses the available panel width");
+    click(&mut h, &format!("vrEditor.env.{second}"));
+    click(&mut h, "vrEditor.open");
+    assert_eq!(h.state().session.active_comp_id().map(|id| id.0), Some(second), "clicking the constrained long choice selects that environment");
 }

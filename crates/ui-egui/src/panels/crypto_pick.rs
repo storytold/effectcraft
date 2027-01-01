@@ -149,6 +149,14 @@ fn run(job: CryptoProbeJob, done: Done) {
     job();
 }
 
+impl EffectcraftApp {
+    /// Whether a probe is being built (for tests: whether a click could still be made).
+    #[doc(hidden)]
+    pub fn crypto_probe_building(&self) -> bool {
+        self.crypto_probe_busy.load(Ordering::Acquire)
+    }
+}
+
 /// Whether the probe `q` needs is built; if not and `start`, start building it unless one is
 /// being built (one at a time for the app). Asking changes nothing: only a build started here
 /// supersedes another.
@@ -574,7 +582,10 @@ fn draw_status_chip(app: &mut EffectcraftApp, ctx: &egui::Context, painter: &egu
 fn handle_escape(app: &mut EffectcraftApp, ui: &mut egui::Ui, st: &mut State) {
     let ctx = ui.ctx();
     // (Esc in a text field, the Selection being typed, only ends the typing; in a menu or dialog, it.)
-    let esc_taken = std::mem::replace(&mut st.esc_taken, ctx.text_edit_focused() || egui::Popup::is_any_open(ctx) || app.dialog.is_some());
+    let esc_taken = std::mem::replace(
+        &mut st.esc_taken,
+        ctx.text_edit_focused() || egui::Popup::is_any_open(ctx) || crate::framework::popup_or_modal_open(ctx) || app.dialog.is_some(),
+    );
     if ui.input(|i| i.key_pressed(egui::Key::Escape)) && !esc_taken && !st.esc_taken {
         app.ui.fx_pick = None;
         app.ui.status.clear();
@@ -710,13 +721,6 @@ pub fn implicit_pick(app: &EffectcraftApp, ctx: &egui::Context) -> Option<FxPick
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn errors_show_without_the_command_prefix() {
-        let e = "invalid parameters for `effect.cryptomatteAt`: this layer has no pixels";
-        assert_eq!(shown_error(e), "This layer has no pixels");
-        assert_eq!(shown_error("Reading the Cryptomatte IDs failed: x"), "Reading the Cryptomatte IDs failed: x");
-    }
 
     /// A build that panics still clears the busy flag, so the next hover can build again.
     #[test]

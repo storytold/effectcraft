@@ -18,7 +18,7 @@ fn fixtures() -> PathBuf {
 /// with `codec_args`. `None` when ffmpeg is missing or cannot make it.
 fn fixture(name: &str, layout: &str, names: &[&str], freqs: &[u32], codec_args: &[&str]) -> Option<PathBuf> {
     if !Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success()) {
-        eprintln!("ffmpeg not found: skipping");
+        crate::ffmpeg_skip("ffmpeg not found: skipping");
         return None;
     }
     let out = fixtures().join(name);
@@ -42,7 +42,7 @@ fn fixture(name: &str, layout: &str, names: &[&str], freqs: &[u32], codec_args: 
     cmd.args(codec_args).arg(&tmp);
     let ok = cmd.status().ok()?.success();
     if !ok {
-        eprintln!("ffmpeg could not make {name}");
+        crate::ffmpeg_skip(&format!("ffmpeg could not make {name}"));
         return None;
     }
     std::fs::rename(&tmp, &out).ok()?;
@@ -247,6 +247,7 @@ fn hostile_channel_counts_do_not_panic() {
         let file = format!("dmn{n}.wav");
         let args = ["-f", "lavfi", "-i", &format!("sine=frequency=440:sample_rate={RATE}:duration=1")];
         if !Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success()) {
+            crate::ffmpeg_skip("ffmpeg not found: skipping");
             return;
         }
         let out = fixtures().join(&file);
@@ -257,7 +258,7 @@ fn hostile_channel_counts_do_not_panic() {
             let ok =
                 Command::new("ffmpeg").args(["-hide_banner", "-loglevel", "error", "-y"]).args(args).args(["-af", &af, "-c:a", "pcm_s16le"]).arg(&tmp).status();
             if !ok.is_ok_and(|s| s.success()) {
-                eprintln!("ffmpeg cannot make {n} channels: skipping");
+                crate::ffmpeg_skip(&format!("ffmpeg cannot make {n} channels: skipping"));
                 continue;
             }
             std::fs::rename(&tmp, &out).expect("rename");

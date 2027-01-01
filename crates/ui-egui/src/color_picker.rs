@@ -6,10 +6,15 @@
 //! Colours are sRGB components (0–1), as the project stores them. Changes apply as they are made
 //! (After Effects' Preview); Cancel or Escape goes back to the colour the picker opened with.
 
+use crate::controls::EditorUi as _;
+use craft_ui::{
+    choice::{Radio, RadioGroup},
+    contract::{Bind, Props, ShowContainer},
+};
 use egui::{Color32, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
 use crate::i18n::tr;
-use crate::widgets::{open_popup, popup_is_open, pressed_outside, select_all};
+use crate::widgets::{open_popup, popup_is_open, pressed_outside};
 
 /// A colour button for egui-laid-out rows and dialogs: a swatch that opens [`color_popup`]. Don't
 /// use egui's `color_edit_button_rgb(a)` for project colours: they read linear values, so the
@@ -17,7 +22,14 @@ use crate::widgets::{open_popup, popup_is_open, pressed_outside, select_all};
 /// user picks a colour.
 pub fn srgb_color_button(ui: &mut Ui, c: &mut [f32; 3]) -> Response {
     let (rect, mut resp) = ui.allocate_exact_size(ui.spacing().interact_size, Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ColorWell, ui.is_enabled(), srgb_hex(*c)));
+    resp.widget_info(|| {
+        // The hex is the name, and the value too: a row that labels the well (`labelled_by`)
+        // replaces the name, and the colour must still be read from the value.
+        let hex = srgb_hex(*c);
+        let mut info = egui::WidgetInfo::labeled(egui::Role::ColorWell, ui.is_enabled(), hex.clone());
+        info.current_text_value = Some(hex);
+        info
+    });
     let stroke = if resp.hovered() { ui.visuals().widgets.hovered.fg_stroke } else { ui.visuals().widgets.inactive.bg_stroke };
     ui.painter().rect_filled(rect, 2.0, srgb32(*c));
     ui.painter().rect_stroke(rect, 2.0, stroke, StrokeKind::Inside);
@@ -55,7 +67,8 @@ pub fn color_popup(ui: &mut Ui, id: egui::Id, pos: egui::Pos2, c: &mut [f32; 3])
     });
     // Escape is the picker's: consume it, so nothing later this pass takes it too. While the
     // eyedropper is armed, Escape cancels it and the picker stays open.
-    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+    // With the hex editor focused, Craft routes Escape to that field before drawing the popup.
+    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) || craft_ui::runtime::keys::escape_mods(ui.ctx()).is_some() {
         if armed {
             disarm(ui.ctx(), id);
         } else {
@@ -389,6 +402,27 @@ impl Pick {
 const SQUARE: f32 = 200.0;
 const SLIDER_W: f32 = 16.0;
 
+fn channel_clicked(ui: &Ui, radio: &egui::Response) -> bool {
+    // Standalone colour wells also run without the window's
+    // command dispatcher. In that host the group has no activation queue.
+    // egui clears press_origin on release. Remember where the primary
+    // press landed, including when both events arrive in one frame.
+    let key = radio.id.with("channel_press");
+    let (press, released, click) = ui.input(|i| {
+        let press = i.raw.events.iter().rev().find_map(|event| match event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some(*pos),
+            _ => None,
+        });
+        (press, i.pointer.primary_released(), i.pointer.primary_clicked())
+    });
+    if let Some(pos) = press {
+        let inside = radio.enabled() && radio.interact_rect.contains(pos);
+        ui.data_mut(|d| d.insert_temp(key, inside));
+    }
+    let started_here = released && ui.data_mut(|d| d.remove_temp::<bool>(key)).unwrap_or(false);
+    radio.clicked() || (click && started_here && radio.enabled() && ui.rect_contains_pointer(radio.interact_rect))
+}
+
 /// The colour picker popup's contents: saturation/value square, channel slider, number fields for
 /// H/S/B and R/G/B, a hex field and an original-colour swatch, plus OK and Cancel. `*c` is updated
 /// as the UI changes and `original` is what Cancel (or the swatch) restores. The chosen channel
@@ -419,10 +453,10 @@ fn color_picker(ui: &mut Ui, id: egui::Id, c: &mut [f32; 3], original: [f32; 3])
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                if ui.add_sized(vec2(72.0, 20.0), egui::Button::new(tr("OK"))).clicked() {
+                if ui.add_sized(vec2(72.0, 20.0), crate::controls::Action::new(tr("OK"))).clicked() {
                     out.close = Some(true);
                 }
-                if ui.add_sized(vec2(72.0, 20.0), egui::Button::new(tr("Cancel"))).clicked() {
+                if ui.add_sized(vec2(72.0, 20.0), crate::controls::Action::new(tr("Cancel"))).clicked() {
                     out.close = Some(false);
                 }
             });
@@ -433,38 +467,13 @@ fn color_picker(ui: &mut Ui, id: egui::Id, c: &mut [f32; 3], original: [f32; 3])
                 pick = Pick { hsv: keep_hue(rgb_to_hsv(original), pick.hsv), rgb: original };
             }
             ui.add_space(4.0);
-            let mut field = |ui: &mut Ui, ch: Chan, name: &str, scale: f32, suffix: &str| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    let radio = ui.radio(chan == ch, format!("{name}:"));
-                    // Line the fields up whatever each label's width.
-                    ui.add_space((40.0 - radio.rect.width()).max(0.0));
-                    if radio.clicked() {
-                        chan = ch;
-                    }
-                    // Rounded as the hex code rounds, and 360° shows as 0°.
-                    let mut v = (pick.get(ch) * scale).round();
-                    if ch == Chan::H && v >= 360.0 {
-                        v = 0.0;
-                    }
-                    let drag = egui::DragValue::new(&mut v)
-                        .range(0.0..=scale)
-                        .fixed_decimals(0)
-                        .suffix(suffix)
-                        .speed(scale / 255.0)
-                        .custom_parser(|text| crate::num_math::calc(text, None));
-                    if ui.add_sized(vec2(56.0, 18.0), drag).labelled_by(radio.id).changed() {
-                        pick = pick.set(ch, v.round() / scale);
-                    }
-                });
-            };
-            field(ui, Chan::H, "H", 360.0, "°");
-            field(ui, Chan::S, "S", 100.0, "%");
-            field(ui, Chan::V, "B", 100.0, "%");
-            ui.add_space(4.0);
-            field(ui, Chan::R, "R", 255.0, "");
-            field(ui, Chan::G, "G", 255.0, "");
-            field(ui, Chan::B, "B", 255.0, "");
+            // The number editors have their own focus and gesture state. Give the
+            // channel group its six rows up front so it runs them only once.
+            // The group keeps a 24-point radio hit target even in the compact
+            // dialog. The last row must be fully inside the group's clip rect.
+            let row_height = ui.spacing().interact_size.y.max(24.0);
+            let size = vec2(98., 6. * row_height + 5. * ui.spacing().item_spacing.y + 4.);
+            channel_fields(ui, id, size, &mut pick, &mut chan);
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -486,6 +495,76 @@ fn color_picker(ui: &mut Ui, id: egui::Id, c: &mut [f32; 3], original: [f32; 3])
     }
     ui.data_mut(|d| d.insert_temp(state_id, (pick.hsv, pick.rgb)));
     out
+}
+
+/// The six radios and their fields share one focus group. Replay them together
+/// when the color is idle, and hand back only actual edits.
+fn channel_fields(ui: &mut Ui, id: egui::Id, size: egui::Vec2, pick: &mut Pick, chan: &mut Chan) {
+    use craft_ui::contract::{MemoView, Outbox};
+    let active = CHANS.iter().position(|(c, _)| c == chan).unwrap_or_default();
+    let typing = crate::pointer_wrap::number_edit_pass(ui.ctx());
+    let mut changes = Vec::new();
+    let props = ((pick.hsv, pick.rgb), active, size, typing, Outbox::new(&mut changes));
+    ui.scope(|ui| {
+        let _ = MemoView::new(id.with("channels"), props, |((hsv, rgb), active, size, _, edits), ui| {
+            let mut pick = Pick { hsv: *hsv, rgb: *rgb };
+            let mut chan = CHANS[*active].0;
+            let before = (pick, chan);
+            let channels = Rect::from_min_size(ui.next_widget_position(), *size);
+            let mut clicked = None;
+            RadioGroup::new(tr("Channel"), Bind::bound(&mut chan)).show_at_taking_room(ui, channels, |ui, _| {
+                if craft_ui::runtime::measure::active(ui.ctx()) {
+                    ui.allocate_space(channels.size());
+                    return;
+                }
+                // The group's own row spacing can differ from the surrounding panel's.
+                // Keep the last channel above the hex field.
+                ui.spacing_mut().item_spacing.y = 4.0;
+                let mut field = |ui: &mut Ui, ch: Chan, name: &str, scale: f32, suffix: &str| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        let label = format!("{name}:");
+                        let radio = crate::controls::radio(ui, Radio::new(ch).label(label.clone()).size(craft_theme::ControlSize::Sm));
+                        if channel_clicked(ui, &radio) {
+                            clicked = Some(ch);
+                        }
+                        // Line the fields up whatever each label's width.
+                        ui.add_space((40.0 - radio.rect.width()).max(0.0));
+
+                        // Rounded as the hex code rounds, and 360° shows as 0°.
+                        let mut v = (pick.get(ch) * scale).round();
+                        if ch == Chan::H && v >= 360.0 {
+                            v = 0.0;
+                        }
+                        let number =
+                            crate::controls::Number::new(&mut v).color_channel().name(&label).step(scale / 255.0).precision(0).range(0.0..=scale).unit(suffix);
+                        if ui.add_sized(vec2(56., 18.), number).changed() {
+                            pick = pick.set(ch, v.round() / scale);
+                        }
+                    });
+                };
+                field(ui, Chan::H, "H", 360.0, "°");
+                field(ui, Chan::S, "S", 100.0, "%");
+                field(ui, Chan::V, "B", 100.0, "%");
+                ui.add_space(4.0);
+                field(ui, Chan::R, "R", 255.0, "");
+                field(ui, Chan::G, "G", 255.0, "");
+                field(ui, Chan::B, "B", 255.0, "");
+            });
+            if let Some(channel) = clicked {
+                chan = channel;
+            }
+            if (pick, chan) != before {
+                edits.send((pick, chan));
+            }
+        })
+        .shown_out_of_view()
+        .show(ui);
+    });
+    if let Some((next, selected)) = changes.pop() {
+        *pick = next;
+        *chan = selected;
+    }
 }
 
 /// The channels in the order of their buttons.
@@ -586,13 +665,9 @@ fn keep_hue(mut hsv: [f32; 3], old: [f32; 3]) -> [f32; 3] {
 fn hex_field(ui: &mut Ui, id: egui::Id, c: &mut [f32; 3]) -> bool {
     let mut text = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_else(|| srgb_hex(*c).trim_start_matches('#').to_string());
     let mut changed = false;
-    let label = ui.label("#");
-    let resp = ui
-        .add(egui::TextEdit::singleline(&mut text).id(id.with("edit")).desired_width(62.0).char_limit(7).font(egui::TextStyle::Monospace))
-        .labelled_by(label.id);
-    if resp.gained_focus() {
-        select_all(ui.ctx(), resp.id, &text);
-    }
+    let label = ui.caption("#");
+    let edit = crate::controls::Input::new(&mut text).id(id.with("edit")).desired_width(62.0).hex().render(ui, false);
+    let resp = edit.response.labelled_by(label.id);
     if resp.changed()
         && let Some(rgb) = hex_rgb(&text)
     {
@@ -602,7 +677,7 @@ fn hex_field(ui: &mut Ui, id: egui::Id, c: &mut [f32; 3]) -> bool {
             changed = true;
         }
     }
-    if resp.has_focus() {
+    if edit.focused {
         ui.data_mut(|d| d.insert_temp(id, text.clone()));
     } else {
         ui.data_mut(|d| d.remove::<String>(id));
@@ -670,11 +745,42 @@ pub fn hsv_to_rgb([h, s, v]: [f32; 3]) -> [f32; 3] {
 mod tests {
     use super::*;
 
+    #[test]
+    fn standalone_channel_click_must_start_and_end_on_the_same_radio() {
+        let ctx = egui::Context::default();
+        let button = |x, pressed| egui::Event::PointerButton {
+            button: egui::PointerButton::Primary,
+            pos: egui::pos2(x, 25.),
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let frame = |events| {
+            let mut clicked = false;
+            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                let rect = Rect::from_min_max(egui::pos2(20., 20.), egui::pos2(60., 40.));
+                // Hover sense leaves activation entirely to the standalone fallback.
+                let radio = ui.interact(rect, ui.make_persistent_id("channel"), egui::Sense::hover());
+                clicked |= channel_clicked(ui, &radio);
+            });
+            output.textures_delta.clear();
+            clicked
+        };
+        frame(vec![]);
+        for (start, end, expected) in [(19., 21., false), (21., 21., true), (21., 19., false)] {
+            assert!(!frame(vec![button(start, true)]));
+            assert_eq!(frame(vec![button(end, false)]), expected);
+            assert_eq!(frame(vec![button(start, true), button(end, false)]), expected);
+        }
+    }
+
     fn sampling_viewer() -> egui_kittest::Harness<'static, crate::EffectcraftApp> {
         let mut session = effectcraft_engine::Session::default();
         session.execute("comp.new", serde_json::json!({"width": 320, "height": 180, "duration": 2})).unwrap();
         session.execute("layer.newSolid", serde_json::json!({"color": "#204060"})).unwrap();
-        let mut harness = egui_kittest::Harness::builder().with_size(vec2(1200.0, 800.0)).build_eframe(|_| crate::EffectcraftApp::new(session));
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(vec2(1200.0, 800.0))
+            .with_context_setup(crate::framework::install_headless)
+            .build_eframe(|_| crate::EffectcraftApp::new(session));
         settle_sampling_viewer(&mut harness);
         harness
     }
@@ -751,7 +857,10 @@ mod tests {
         let lid = s.execute("layer.newSolid", serde_json::json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
         s.execute("effect.apply", serde_json::json!({"layers": [lid], "effect": "Exposure"})).unwrap();
         s.execute("prop.set", serde_json::json!({"layer": lid, "path": "effects/#1/master/exposure", "value": 2.0})).unwrap();
-        let mut harness = egui_kittest::Harness::builder().with_size(vec2(1200.0, 800.0)).build_eframe(|_| crate::EffectcraftApp::new(s));
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(vec2(1200.0, 800.0))
+            .with_context_setup(crate::framework::install_headless)
+            .build_eframe(|_| crate::EffectcraftApp::new(s));
         for _ in 0..400 {
             harness.step();
             if harness.state().frames.inflight() == 0 && harness.state().viewer_f16.is_some() {
@@ -840,6 +949,7 @@ mod tests {
     #[test]
     fn a_picker_can_sample_behind_its_own_dialog_but_not_a_new_modal() {
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         let point = pos2(20.0, 20.0);
         let mut output = ctx.run_ui(egui::RawInput { events: vec![egui::Event::PointerMoved(point)], ..Default::default() }, |ui| {
             let ctx = ui.ctx();

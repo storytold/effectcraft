@@ -1,0 +1,531 @@
+# craft-design-lint baseline: finding counts per file and rule.
+# `check --baseline` fails when a count rises; regenerate with `check --write-baseline`.
+
+["apps/effectcraft-web/src/files.rs"]
+"tooltip/stock" = 1
+
+["crates/ui-egui/src/app/frame.rs"]
+"literal-size/add-space" = 1
+"literal-size/corner-radius" = 2
+"literal-size/stroke" = 1
+"literal-size/vec2" = 3
+"tooltip/stock" = 1
+
+["crates/ui-egui/src/bench.rs"]
+"literal-size/vec2" = 1
+
+["crates/ui-egui/src/color_picker.rs"]
+"literal-size/add-space" = 4
+"literal-size/corner-radius" = 3
+"literal-size/stroke" = 4
+"literal-size/vec2" = 10
+"raw-colour/const" = 2
+style-mutation = 6
+"tooltip/stock" = 2
+
+["crates/ui-egui/src/controls.rs"]
+"literal-size/vec2" = 2
+style-mutation = 5
+
+["crates/ui-egui/src/controls/palette.rs"]
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/credits.rs"]
+"tooltip/stock" = 4
+
+["crates/ui-egui/src/dock_ui.rs"]
+"literal-size/stroke" = 1
+"literal-size/vec2" = 4
+
+["crates/ui-egui/src/header.rs"]
+"literal-size/corner-radius" = 7
+"literal-size/stroke" = 11
+"literal-size/vec2" = 21
+"raw-colour/const" = 10
+style-mutation = 1
+"tooltip/stock" = 13
+
+["crates/ui-egui/src/icons.rs"]
+"literal-size/corner-radius" = 25
+"literal-size/stroke" = 1
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/menus/bar.rs"]
+"literal-size/add-space" = 1
+"literal-size/vec2" = 1
+style-mutation = 2
+"tooltip/stock" = 1
+
+["crates/ui-egui/src/panels.rs"]
+style-mutation = 1
+
+["crates/ui-egui/src/panels/aep_losses.rs"]
+"literal-size/add-space" = 2
+"literal-size/font-id" = 1
+"literal-size/vec2" = 1
+
+["crates/ui-egui/src/panels/anim_tools.rs"]
+"literal-size/stroke" = 2
+"literal-size/vec2" = 13
+"raw-colour/const" = 3
+
+["crates/ui-egui/src/panels/camera_tracker_ui.rs"]
+"literal-size/corner-radius" = 1
+"literal-size/stroke" = 6
+"literal-size/vec2" = 7
+"raw-colour/const" = 3
+
+["crates/ui-egui/src/panels/comp_settings.rs"]
+"literal-size/add-space" = 4
+"literal-size/vec2" = 3
+"raw-colour/const" = 7
+"tooltip/stock" = 2
+
+["crates/ui-egui/src/panels/content_fill_panel.rs"]
+"literal-size/corner-radius" = 2
+"literal-size/vec2" = 10
+
+["crates/ui-egui/src/panels/crypto_pick.rs"]
+"literal-size/corner-radius" = 2
+"literal-size/stroke" = 1
+"literal-size/vec2" = 2
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/panels/delete_items.rs"]
+"literal-size/add-space" = 2
+"literal-size/font-id" = 1
+"literal-size/vec2" = 1
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/panels/dialogs.rs"]
+"literal-size/add-space" = 12
+"literal-size/corner-radius" = 4
+"literal-size/font-id" = 1
+"literal-size/margin" = 3
+"literal-size/stroke" = 1
+"literal-size/vec2" = 23
+"raw-colour/const" = 4
+"tooltip/stock" = 1
+
+["crates/ui-egui/src/panels/dialogs_3d.rs"]
+"literal-size/add-space" = 3
+"literal-size/vec2" = 2
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/panels/effect_controls/editors.rs"]
+"literal-size/vec2" = 16
+"raw-colour/const" = 4
+"tooltip/stock" = 2
+
+["crates/ui-egui/src/panels/effect_controls/panel.rs"]
+"literal-size/stroke" = 3
+"literal-size/vec2" = 9
+"tooltip/stock" = 2
+
+["crates/ui-egui/src/panels/effect_controls/rows.rs"]
+"literal-size/corner-radius" = 3
+"literal-size/stroke" = 2
+"literal-size/vec2" = 21
+"tooltip/stock" = 5
+
+["crates/ui-egui/src/panels/effect_controls/viewer.rs"]
+"literal-size/corner-radius" = 6
+"literal-size/stroke" = 3
+"literal-size/vec2" = 9
+"raw-colour/const" = 3
+"tooltip/stock" = 1
+
+["crates/ui-egui/src/panels/effects_presets.rs"]
+"literal-size/corner-radius" = 3
+"literal-size/stroke" = 3
+"literal-size/vec2" = 16
+"tooltip/stock" = 1
+
+["crates/ui-egui/src/panels/essential.rs"]
+"literal-size/corner-radius" = 1
+"literal-size/font-id" = 4
+"literal-size/stroke" = 1
+"literal-size/vec2" = 2
+"tooltip/stock" = 4
+
+["crates/ui-egui/src/panels/expr_bar.rs"]
+"literal-size/vec2" = 3
+"raw-colour/const" = 2
+"tooltip/stock" = 1
+
+["crates/ui-egui/src/panels/expr_editor.rs"]
+"literal-size/stroke" = 1
+"literal-size/vec2" = 1
+
+["crates/ui-egui/src/panels/flowchart.rs"]
+"literal-size/corner-radius" = 3
+"literal-size/stroke" = 2
+"literal-size/vec2" = 8
+"raw-colour/const" = 2
+"tooltip/stock" = 1
+
+["crates/ui-egui/src/panels/footage_panel.rs"]
+"literal-size/corner-radius" = 1
+"literal-size/stroke" = 2
+"literal-size/vec2" = 6
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/panels/forms.rs"]
+"literal-size/add-space" = 3
+"literal-size/vec2" = 3
+"raw-colour/const" = 3
+"tooltip/stock" = 1
+
+["crates/ui-egui/src/panels/fx_editors.rs"]
+"literal-size/corner-radius" = 2
+"literal-size/stroke" = 13
+"literal-size/vec2" = 18
+"raw-colour/const" = 7
+"tooltip/stock" = 2
+
+["crates/ui-egui/src/panels/fx_widgets.rs"]
+"literal-size/corner-radius" = 4
+"literal-size/stroke" = 12
+"literal-size/vec2" = 2
+"raw-colour/const" = 2
+
+["crates/ui-egui/src/panels/gradient_editor.rs"]
+"literal-size/add-space" = 3
+"literal-size/corner-radius" = 2
+"literal-size/font-id" = 1
+"literal-size/stroke" = 1
+"literal-size/vec2" = 2
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/panels/gradient_handles.rs"]
+"literal-size/stroke" = 1
+"literal-size/vec2" = 1
+"raw-colour/const" = 1
+"tooltip/stock" = 1
+
+["crates/ui-egui/src/panels/graph.rs"]
+"literal-size/corner-radius" = 2
+"literal-size/stroke" = 6
+"literal-size/vec2" = 7
+"raw-colour/const" = 2
+"tooltip/stock" = 3
+
+["crates/ui-egui/src/panels/graph_tools.rs"]
+"literal-size/stroke" = 3
+"literal-size/vec2" = 1
+
+["crates/ui-egui/src/panels/home.rs"]
+"literal-size/corner-radius" = 10
+"literal-size/stroke" = 6
+"literal-size/vec2" = 15
+"raw-colour/const" = 2
+"tooltip/stock" = 1
+
+["crates/ui-egui/src/panels/import_dialog.rs"]
+"literal-size/add-space" = 5
+"literal-size/corner-radius" = 4
+"literal-size/stroke" = 1
+"literal-size/vec2" = 2
+"raw-colour/const" = 1
+"tooltip/stock" = 1
+
+["crates/ui-egui/src/panels/info.rs"]
+"literal-size/corner-radius" = 1
+"literal-size/stroke" = 1
+"literal-size/vec2" = 3
+
+["crates/ui-egui/src/panels/key_dialogs.rs"]
+"literal-size/add-space" = 4
+"literal-size/vec2" = 3
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/panels/layer_panel.rs"]
+"literal-size/stroke" = 4
+"literal-size/vec2" = 7
+"raw-colour/const" = 3
+
+["crates/ui-egui/src/panels/layer_styles_dialog.rs"]
+"literal-size/add-space" = 2
+"literal-size/vec2" = 2
+"tooltip/stock" = 1
+
+["crates/ui-egui/src/panels/learn.rs"]
+"literal-size/add-space" = 3
+"literal-size/corner-radius" = 3
+"literal-size/margin" = 1
+"literal-size/stroke" = 3
+"literal-size/vec2" = 6
+"raw-colour/const" = 7
+"tooltip/stock" = 1
+
+["crates/ui-egui/src/panels/markers_ui.rs"]
+"literal-size/add-space" = 4
+"literal-size/corner-radius" = 1
+"literal-size/stroke" = 6
+"literal-size/vec2" = 1
+"raw-colour/const" = 1
+"tooltip/stock" = 3
+
+["crates/ui-egui/src/panels/media_panels.rs"]
+"literal-size/corner-radius" = 6
+"literal-size/stroke" = 3
+"literal-size/vec2" = 16
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/panels/misc.rs"]
+"literal-size/corner-radius" = 4
+"literal-size/stroke" = 4
+"literal-size/vec2" = 10
+"tooltip/stock" = 1
+
+["crates/ui-egui/src/panels/object_matte_tool.rs"]
+"literal-size/stroke" = 4
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/panels/paint_panels.rs"]
+"literal-size/corner-radius" = 3
+"literal-size/stroke" = 4
+"literal-size/vec2" = 15
+"raw-colour/const" = 2
+"tooltip/stock" = 3
+
+["crates/ui-egui/src/panels/panel_kit.rs"]
+"literal-size/vec2" = 1
+
+["crates/ui-egui/src/panels/path_vr_panels.rs"]
+"literal-size/add-space" = 1
+"literal-size/vec2" = 1
+style-mutation = 1
+"tooltip/stock" = 1
+
+["crates/ui-egui/src/panels/precomp.rs"]
+"literal-size/add-space" = 5
+"literal-size/corner-radius" = 2
+"literal-size/font-id" = 2
+"literal-size/margin" = 1
+"literal-size/stroke" = 5
+"literal-size/vec2" = 6
+"raw-colour/const" = 1
+"tooltip/stock" = 3
+
+["crates/ui-egui/src/panels/primitive_dialog.rs"]
+"literal-size/add-space" = 1
+"literal-size/vec2" = 1
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/panels/project.rs"]
+"literal-size/corner-radius" = 8
+"literal-size/stroke" = 10
+"literal-size/vec2" = 24
+"raw-colour/const" = 4
+"tooltip/stock" = 6
+
+["crates/ui-egui/src/panels/properties.rs"]
+"literal-size/corner-radius" = 4
+"literal-size/stroke" = 5
+"literal-size/vec2" = 18
+"tooltip/stock" = 1
+
+["crates/ui-egui/src/panels/puppet_tool.rs"]
+"literal-size/stroke" = 7
+"literal-size/vec2" = 2
+"raw-colour/const" = 3
+
+["crates/ui-egui/src/panels/purge_confirm.rs"]
+"literal-size/add-space" = 1
+"literal-size/font-id" = 1
+"literal-size/vec2" = 2
+
+["crates/ui-egui/src/panels/render_queue.rs"]
+"literal-size/corner-radius" = 4
+"literal-size/stroke" = 6
+"literal-size/vec2" = 15
+"tooltip/stock" = 2
+
+["crates/ui-egui/src/panels/roto_tool.rs"]
+"literal-size/corner-radius" = 4
+"literal-size/stroke" = 6
+"literal-size/vec2" = 8
+"raw-colour/const" = 2
+"tooltip/stock" = 1
+
+["crates/ui-egui/src/panels/rq_templates.rs"]
+"literal-size/add-space" = 3
+"literal-size/font-id" = 3
+"literal-size/margin" = 1
+"literal-size/vec2" = 3
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/panels/scopes_panel.rs"]
+"literal-size/corner-radius" = 1
+"literal-size/stroke" = 3
+"literal-size/vec2" = 7
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/panels/script_console.rs"]
+"literal-size/corner-radius" = 2
+"literal-size/stroke" = 1
+"literal-size/vec2" = 2
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/panels/scriptui_view.rs"]
+"literal-size/corner-radius" = 5
+"literal-size/stroke" = 4
+"literal-size/vec2" = 3
+"raw-colour/const" = 2
+"tooltip/stock" = 1
+
+["crates/ui-egui/src/panels/settings.rs"]
+"literal-size/add-space" = 16
+"literal-size/corner-radius" = 22
+"literal-size/font-id" = 1
+"literal-size/margin" = 3
+"literal-size/stroke" = 5
+"literal-size/vec2" = 36
+"raw-colour/const" = 9
+style-mutation = 1
+"tooltip/stock" = 4
+
+["crates/ui-egui/src/panels/shortcut_editor.rs"]
+"literal-size/add-space" = 13
+"literal-size/corner-radius" = 8
+"literal-size/font-id" = 1
+"literal-size/vec2" = 6
+"raw-colour/const" = 4
+"tooltip/stock" = 1
+
+["crates/ui-egui/src/panels/templates.rs"]
+"literal-size/add-space" = 2
+"literal-size/corner-radius" = 4
+"literal-size/font-id" = 1
+"literal-size/stroke" = 1
+"literal-size/vec2" = 7
+"raw-colour/const" = 7
+"tooltip/stock" = 2
+
+["crates/ui-egui/src/panels/text_panels.rs"]
+"literal-size/corner-radius" = 9
+"literal-size/stroke" = 3
+"literal-size/vec2" = 30
+"raw-colour/const" = 2
+"tooltip/stock" = 5
+
+["crates/ui-egui/src/panels/text_range_handles.rs"]
+"literal-size/stroke" = 1
+"raw-colour/const" = 1
+"tooltip/stock" = 1
+
+["crates/ui-egui/src/panels/timeline.rs"]
+"literal-size/corner-radius" = 14
+"literal-size/stroke" = 30
+"literal-size/vec2" = 64
+"raw-colour/const" = 4
+"tooltip/stock" = 26
+
+["crates/ui-egui/src/panels/timeline/marquee.rs"]
+"literal-size/stroke" = 1
+
+["crates/ui-egui/src/panels/tracker.rs"]
+"literal-size/add-space" = 5
+"literal-size/corner-radius" = 9
+"literal-size/stroke" = 9
+"literal-size/vec2" = 30
+"raw-colour/const" = 2
+"tooltip/stock" = 2
+
+["crates/ui-egui/src/panels/unprecompose.rs"]
+"literal-size/add-space" = 3
+"literal-size/font-id" = 1
+"literal-size/vec2" = 1
+
+["crates/ui-egui/src/panels/unsaved.rs"]
+"literal-size/add-space" = 2
+"literal-size/font-id" = 1
+"literal-size/vec2" = 1
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/panels/viewer.rs"]
+"literal-size/corner-radius" = 6
+"literal-size/stroke" = 25
+"literal-size/vec2" = 26
+"raw-colour/const" = 11
+
+["crates/ui-egui/src/panels/viewer/frame.rs"]
+"literal-size/stroke" = 1
+"literal-size/vec2" = 4
+
+["crates/ui-egui/src/panels/viewer/multiview.rs"]
+"literal-size/stroke" = 7
+"literal-size/vec2" = 6
+"raw-colour/const" = 3
+
+["crates/ui-egui/src/panels/viewer/shapes.rs"]
+"literal-size/corner-radius" = 1
+"literal-size/stroke" = 1
+
+["crates/ui-egui/src/panels/viewer/tools.rs"]
+"literal-size/corner-radius" = 1
+"literal-size/stroke" = 3
+"literal-size/vec2" = 8
+"raw-colour/const" = 2
+
+["crates/ui-egui/src/panels/viewer/view.rs"]
+"literal-size/stroke" = 3
+"literal-size/vec2" = 6
+"raw-colour/const" = 3
+
+["crates/ui-egui/src/panels/viewer_drop.rs"]
+"literal-size/stroke" = 2
+
+["crates/ui-egui/src/panels/viewer_overlays.rs"]
+"literal-size/stroke" = 16
+"literal-size/vec2" = 6
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/panels/viewer_text.rs"]
+"literal-size/corner-radius" = 1
+"literal-size/stroke" = 6
+"literal-size/vec2" = 1
+"raw-colour/const" = 6
+"tooltip/stock" = 1
+
+["crates/ui-egui/src/panels/viewer_tools.rs"]
+"literal-size/corner-radius" = 1
+"literal-size/stroke" = 15
+"literal-size/vec2" = 20
+"raw-colour/const" = 5
+style-mutation = 1
+"tooltip/stock" = 7
+
+["crates/ui-egui/src/panels/viewers.rs"]
+"literal-size/stroke" = 1
+"raw-colour/const" = 1
+"tooltip/stock" = 1
+
+["crates/ui-egui/src/panels/waveform.rs"]
+"literal-size/stroke" = 2
+
+["crates/ui-egui/src/prefs_live.rs"]
+"literal-size/corner-radius" = 2
+"literal-size/stroke" = 1
+"literal-size/vec2" = 1
+"raw-colour/const" = 2
+
+["crates/ui-egui/src/theme.rs"]
+"literal-size/corner-radius" = 2
+"literal-size/font-id" = 5
+"literal-size/margin" = 1
+"literal-size/stroke" = 9
+"literal-size/vec2" = 2
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/updates_ui.rs"]
+"literal-size/add-space" = 1
+
+["crates/ui-egui/src/widgets.rs"]
+"literal-size/corner-radius" = 12
+"literal-size/margin" = 1
+"literal-size/stroke" = 11
+"literal-size/vec2" = 9
+"raw-colour/const" = 3
+"tooltip/stock" = 2

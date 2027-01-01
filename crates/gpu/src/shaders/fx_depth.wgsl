@@ -5,7 +5,7 @@
 
 fn fxd_unpremul(p: vec4<f32>) -> vec4<f32> {
     if (p.w > 1e-6) {
-        return vec4<f32>(p.xyz / p.w, p.w);
+        return vec4<f32>(unpremul_rgb(p.xyz, p.w), p.w);
     }
     return vec4<f32>(0.0, 0.0, 0.0, max(p.w, 0.0));
 }
@@ -215,12 +215,15 @@ fn fxd_point(@builtin(global_invocation_id) gid: vec3<u32>) {
                 o = vec4<f32>(px.x * (1.0 - 0.5 * m) + 0.5 * m * px.w, px.y * (1.0 - 0.5 * m) + 0.5 * m * px.w, px.z * (1.0 - 0.5 * m), px.w);
             }
         }
-        // EXtractoR. u[0] = (op, unmult, clip); u[1] = per-channel source (0..3 own, 4 aux, 5 default);
+        // EXtractoR. u[0] = (op, unmult, clip, auxiliary RGB transfer curve);
+        // u[1] = per-channel source (0..3 own, 4 aux, 5 default); u[2] = source is linear color;
         // f[0] = (black, white).
         case 8u: {
             let s = fxd_unpremul(px);
             let straight = vec4<f32>(s.xyz, s.w);
-            var v = vec4<f32>(0.0);
+            // An array, not a vec4: FXC (DirectX 12) aborts on a vector component written
+            // through a loop index inside a switch case (#613).
+            var v = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
             for (var k = 0; k < 4; k++) {
                 let kind = P.u[1][k];
                 var x: f32;
@@ -241,10 +244,20 @@ fn fxd_point(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
                 v[k] = x;
             }
-            let al = clamp(v.w, 0.0, 1.0);
-            var c = v.xyz;
+            let vv = vec4<f32>(v[0], v[1], v[2], v[3]);
+            let al = clamp(vv.w, 0.0, 1.0);
+            var c = vv.xyz;
             if (P.u[0].y != 0u && al > 1e-6) {
-                c = v.xyz / al;
+                c = unpremul_rgb(vv.xyz, al);
+            }
+            if (P.u[0].w != 0u) {
+                var ca = array<f32, 3>(c.x, c.y, c.z);
+                for (var k = 0; k < 3; k++) {
+                    if (P.u[2][k] != 0u) {
+                        ca[k] = curve_encode(P.u[0].w, ca[k]);
+                    }
+                }
+                c = vec3<f32>(ca[0], ca[1], ca[2]);
             }
             o = vec4<f32>(c * al, al);
         }

@@ -8,6 +8,7 @@
 //! `dialog.unsaved.cancel`. Enter answers Save, Cmd+Backspace (Ctrl elsewhere) Don't Save and, in
 //! the Revert prompt, Cmd+R Revert.
 
+use crate::controls::EditorUi as _;
 use crate::i18n::tr;
 use egui::{Color32, vec2};
 use serde_json::{Value, json};
@@ -55,25 +56,24 @@ fn ask(app: &mut EffectcraftApp, id: &str, params: &Value) -> bool {
     true
 }
 
-/// The window's close button (and Quit, which closes it): keep the window open and ask.
-pub fn on_close_requested(app: &mut EffectcraftApp, ctx: &egui::Context) {
-    if !ctx.input(|i| i.viewport().close_requested()) || app.dialog_state.unsaved.quitting {
-        return;
+/// The root window's close decision, which the runtime's close path (`crate::framework`, `close_path`) asks when the
+/// window's close button, Quit or `app.quit` closes the window. A lost graphics device and an answered Quit prompt
+/// close; a running script render holds the window (a close is no permission to abandon the script, and once Stop
+/// finishes it a new close is asked about as usual); a modified project holds it while the Unsaved Changes prompt
+/// asks. On macOS a close that nothing holds quits through the platform (the runtime's close path).
+pub fn close_decision(app: &mut EffectcraftApp) -> craft_ui::shell::embed::CloseDecision {
+    if app.device_lost_close.is_some() {
+        return crate::framework::decide(true);
+    }
+    if app.session.script_ui.render_host.is_some() {
+        return crate::framework::decide(false);
+    }
+    if app.dialog_state.unsaved.quitting {
+        return crate::framework::decide(true);
     }
     // Logged, so a window that closes on its own shows it (#234).
     log::info!("the window was asked to close");
-    if ask(app, "app.quit", &json!({})) {
-        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-    }
-}
-
-/// On macOS a close that nothing held open quits through `-[NSApplication terminate:]` instead:
-/// closing the window while AppKit's run loop is running crashes on a Mac with a Touch Bar
-/// (#341). `on_exit` still runs. A desktop host calls it last in `logic`, after
-/// `EffectcraftApp::tick` (which runs [`on_close_requested`]) and its own work. Returns whether
-/// that quit was scheduled; other platforms close the window as before.
-pub fn quit_on_close(ctx: &egui::Context) -> bool {
-    craft_quit::on_close_request(ctx)
+    crate::framework::decide(!ask(app, "app.quit", &json!({})))
 }
 
 /// The project's display name: its file name, or `Untitled Project.ecproj`.
@@ -86,10 +86,17 @@ pub fn project_name(app: &EffectcraftApp) -> String {
         .unwrap_or_else(|| "Untitled Project.ecproj".into())
 }
 
-/// The window title: the project's path (or name) and `*` while it has unsaved changes.
+/// The window title: the project's path (or name) and `*` while it has unsaved changes, under the
+/// channel's own product name (`EffectCraft`, or `EffectCraft Nightly`).
 pub fn window_title(app: &EffectcraftApp) -> String {
     let doc = app.session.path.clone().unwrap_or_else(|| project_name(app));
-    format!("EffectCraft - {doc}{}", if app.session.is_dirty() { " *" } else { "" })
+    title_for(crate::channel::name_for(crate::channel::identity()), &doc, app.session.is_dirty())
+}
+
+/// The title rule, as text: the channel's name, the document and ` *` while it has unsaved
+/// changes. Kept separate from the process-global identity so both channels' titles are testable.
+fn title_for(app_name: &str, document: &str, dirty: bool) -> String {
+    format!("{app_name} - {document}{}", if dirty { " *" } else { "" })
 }
 
 /// Whether the prompt is Revert Project (Revert / Cancel) instead of Unsaved Changes.
@@ -118,21 +125,21 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         } else {
             format!("Save changes to “{name}” before closing?")
         };
-        ui.label(egui::RichText::new(text).color(t.tab_text_active));
+        ui.caption(egui::RichText::new(text).color(t.tab_text_active));
         if !revert {
             ui.add_space(4.0);
-            ui.label(egui::RichText::new(tr("Your changes will be lost if you don't save them.")).color(t.text_dim).size(11.0));
+            ui.caption(egui::RichText::new(tr("Your changes will be lost if you don't save them.")).color(t.text_dim).size(11.0));
         }
         ui.add_space(18.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let (label, key) = if revert { ("  Revert  ", "dialog.unsaved.revert") } else { ("   Save   ", "dialog.unsaved.save") };
             // Revert discards work: red, like Delete.
-            let r = ui.add(egui::Button::new(egui::RichText::new(label).color(Color32::WHITE)).fill(if revert { t.danger } else { t.accent }));
+            let r = ui.add(crate::controls::Action::new(egui::RichText::new(label).color(Color32::WHITE)).fill(if revert { t.danger } else { t.accent }));
             app.auto.add(key, r.rect, label.trim());
             if r.clicked() {
                 answer = Some(if revert { Answer::Discard } else { Answer::Save });
             }
-            let r = ui.button(tr("Cancel"));
+            let r = ui.action(tr("Cancel"));
             app.auto.add("dialog.unsaved.cancel", r.rect, "Cancel");
             if r.clicked() {
                 answer = Some(Answer::Cancel);
@@ -140,7 +147,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             if !revert {
                 // Set apart from Save, as is customary.
                 ui.add_space(ui.available_width() - 90.0);
-                let r = ui.button(tr("Don't Save"));
+                let r = ui.action(tr("Don't Save"));
                 app.auto.add("dialog.unsaved.dontSave", r.rect, "Don't Save");
                 if r.clicked() {
                     answer = Some(Answer::Discard);
@@ -204,6 +211,7 @@ mod tests {
 
     fn app() -> (EffectcraftApp, egui::Context) {
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         let app = EffectcraftApp::new(effectcraft_engine::Session::default());
         crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
         (app, ctx)
@@ -218,29 +226,17 @@ mod tests {
         }
         let mut out = ctx.run_ui(raw, |ui| {
             app.auto.begin_frame();
-            on_close_requested(app, ui.ctx());
+            app.close_path(ui.ctx());
             crate::panels::dialogs::show(app, ui.ctx());
         });
         out.textures_delta.clear();
         out.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| v.commands.contains(&egui::ViewportCommand::CancelClose))
     }
 
-    /// One frame of the dialogs with the window's close button pressed, through
-    /// [`on_close_requested`] and then [`quit_on_close`] as the app runs them; returns whether the
-    /// close was canceled and whether the platform quit was scheduled.
-    fn close_frame(app: &mut EffectcraftApp, ctx: &egui::Context) -> (bool, bool) {
-        let mut raw = egui::RawInput::default();
-        raw.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
-        let mut quits = false;
-        let mut out = ctx.run_ui(raw, |ui| {
-            app.auto.begin_frame();
-            on_close_requested(app, ui.ctx());
-            quits = quit_on_close(ui.ctx());
-            crate::panels::dialogs::show(app, ui.ctx());
-        });
-        out.textures_delta.clear();
-        let canceled = out.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| v.commands.contains(&egui::ViewportCommand::CancelClose));
-        (canceled, quits)
+    /// One frame of the dialogs with the window's close button pressed, through the runtime's close path as the app
+    /// runs it; returns whether the close was canceled (held, or taken by the platform quit on macOS).
+    fn close_frame(app: &mut EffectcraftApp, ctx: &egui::Context) -> bool {
+        frame(app, ctx, true)
     }
 
     fn modified(app: &mut EffectcraftApp) {
@@ -273,6 +269,10 @@ mod tests {
         assert!(app.dialog.is_none());
         modified(&mut app);
         assert!(window_title(&app).ends_with("Untitled Project.ecproj *"), "{}", window_title(&app));
+        // The channel's own name leads the title, in both its clean and dirty form.
+        assert_eq!(title_for("EffectCraft Nightly", "Shot.ecproj", false), "EffectCraft Nightly - Shot.ecproj");
+        assert_eq!(title_for("EffectCraft Nightly", "Shot.ecproj", true), "EffectCraft Nightly - Shot.ecproj *");
+        assert_eq!(title_for("EffectCraft", "Shot.ecproj", false), "EffectCraft - Shot.ecproj");
         let r = crate::menus::invoke(&mut app, &ctx, "file.newProject", json!({})).unwrap();
         assert_eq!(r, json!({"dialog": "unsavedChanges"}));
         assert_eq!(app.dialog, Some(Dialog::UnsavedChanges));
@@ -379,44 +379,33 @@ mod tests {
     #[test]
     fn the_window_stays_open_until_the_quit_prompt_is_answered() {
         let (mut app, ctx) = app();
-        assert!(!frame(&mut app, &ctx, true), "an unmodified project quits at once");
+        assert_eq!(frame(&mut app, &ctx, true), cfg!(target_os = "macos"), "a saved project uses the platform quit path");
         modified(&mut app);
         assert!(frame(&mut app, &ctx, true), "the close is cancelled");
         assert_eq!(app.dialog, Some(Dialog::UnsavedChanges));
         answer_with(&mut app, &ctx, Answer::Discard);
         assert!(app.dialog_state.unsaved.quitting);
-        assert!(!frame(&mut app, &ctx, true), "Don't Save lets the window close");
+        assert_eq!(frame(&mut app, &ctx, true), cfg!(target_os = "macos"), "Don't Save uses the platform quit path");
         // Undoing back to the saved state needs no prompt.
         let (mut app, ctx) = self::app();
         modified(&mut app);
         app.session.execute("edit.undo", json!({})).unwrap();
         assert!(!app.session.is_dirty());
-        assert!(!frame(&mut app, &ctx, true));
-    }
-
-    /// Closing the window while AppKit's run loop is running crashes on a Mac with a Touch Bar
-    /// (#341). On macOS the close is canceled and the app quits through
-    /// `-[NSApplication terminate:]`. Other platforms close the window.
-    #[test]
-    fn closing_a_saved_project_quits_through_the_platform_on_macos() {
-        let (mut app, ctx) = app();
-        let macos = cfg!(target_os = "macos");
-        assert_eq!(close_frame(&mut app, &ctx), (macos, macos));
-        assert!(app.dialog.is_none(), "nothing to ask");
+        assert_eq!(frame(&mut app, &ctx, true), cfg!(target_os = "macos"));
     }
 
     #[test]
     fn closing_a_modified_project_asks_before_the_platform_quit() {
         let (mut app, ctx) = app();
         modified(&mut app);
-        assert_eq!(close_frame(&mut app, &ctx), (true, false), "the prompt holds the window and nothing quits");
+        assert!(close_frame(&mut app, &ctx), "the prompt holds the window");
         assert_eq!(app.dialog, Some(Dialog::UnsavedChanges));
         answer_with(&mut app, &ctx, Answer::Cancel);
         assert!(app.session.is_dirty() && !app.dialog_state.unsaved.quitting);
-        assert_eq!(close_frame(&mut app, &ctx), (true, false), "asked again after Cancel");
+        assert!(close_frame(&mut app, &ctx), "asked again after Cancel");
         answer_with(&mut app, &ctx, Answer::Discard);
         let macos = cfg!(target_os = "macos");
-        assert_eq!(close_frame(&mut app, &ctx), (macos, macos), "Don't Save quits");
+        assert_eq!(close_frame(&mut app, &ctx), macos, "Don't Save closes");
     }
 
     /// While the window is minimized or hidden, eframe runs `App::logic` without `App::ui` and
