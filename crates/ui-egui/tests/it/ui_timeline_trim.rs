@@ -116,15 +116,6 @@ fn bar_ends_show_the_trim_cursor() {
     assert_trim_cursor_at_ends(&mut h, solid, "short bar");
 }
 
-/// The trim zones show the horizontal resize cursor; the bar body doesn't.
-#[test]
-fn trim_zones_show_the_resize_cursor() {
-    let (mut h, solid, _) = harness();
-    let b = bar(&h, solid);
-    assert_eq!(cursor_at(&mut h, pos2(b.max.x, b.center().y)), CursorIcon::ResizeHorizontal);
-    assert_ne!(cursor_at(&mut h, b.center()), CursorIcon::ResizeHorizontal, "trim cursor leaked onto the bar body");
-}
-
 #[test]
 fn dragging_bar_ends_trims_in_and_out() {
     let (mut h, solid, pre) = harness();

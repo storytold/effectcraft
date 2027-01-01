@@ -111,7 +111,7 @@ pub fn find_helpers(paths: &[PathBuf]) -> Vec<PathBuf> {
             }
         }
     }
-    // The video helper is started by hardware video only (`video::find_video_helper`), never as an
+    // The video helper is started by hardware video only (`video::find_video_helper_in`), never as an
     // effect helper, even when a folder or an explicit path names it.
     out.retain(|p| !video::is_video_program(p));
     out.sort();

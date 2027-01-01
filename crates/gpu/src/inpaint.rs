@@ -138,8 +138,6 @@ fn over(e: &mut Enc, entry: &str, p: &Params, pass: Pass<'_>) {
     e.dispatch(entry, &p, KernelImages { src: pass.src, aux: pass.aux, out: pass.out }, pass.data, groups);
 }
 
-// ------------------------------------------------------------------ membrane
-
 /// Relax `fine`'s unknown pixels — the harmonic interpolation of their border — with the CPU's
 /// coarse-to-fine schedule (`membrane_core`). `spare` is a free texture of the same size; the
 /// result is returned (it may be `fine`, `spare` or one of the coarse levels).
@@ -342,8 +340,6 @@ impl FillBackend for Gpu {
     }
 }
 
-// ------------------------------------------------------------------ block flow
-
 /// `effectcraft_raster::flow::block_flow(a, b, 8, 6)` on the device: the two frames' luma
 /// pyramids, the coarse-to-fine search, the sub-pixel fit and the 3×3 median, returning the raw
 /// field ([`complete_flow`] does the hole completion). `None` where the device cannot run it and
@@ -427,8 +423,6 @@ pub(crate) fn flow_image(g: &GpuContext, a: &Image, b: &Image) -> Option<Flow> {
     }
     Some(Flow { width: w, height: h, block: tile, cols, rows, v })
 }
-
-// ------------------------------------------------------------------ PatchMatch
 
 /// One PatchMatch level's plan.
 struct Lv {

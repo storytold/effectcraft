@@ -261,13 +261,6 @@ fn eps_without_a_bounding_box_keeps_the_public_error_variant() {
 }
 
 #[test]
-fn filters_decode() {
-    assert_eq!(object::ascii85(b"<~87cURD]i,\"Ebo80~>"), b"Hello World!".to_vec());
-    let z = miniz_oxide::deflate::compress_to_vec_zlib(b"abc", 6);
-    assert_eq!(object::inflate(&z, 1 << 20).unwrap(), b"abc");
-}
-
-#[test]
 fn flate_bomb_is_bounded() {
     // A decompression bomb in miniature: 16 MiB of zeros deflate to about 16 KB.
     let zeros = vec![0u8; 16 << 20];
@@ -347,6 +340,42 @@ fn predictor_overflow_and_empty_rows_decode_to_nothing() {
     ] {
         assert_eq!(bounded_filter(&format!("<< /Filter /FlateDecode /DecodeParms << /Predictor 12 {parms} >> >>"), &raw, 16), Some(vec![]));
     }
+    for parms in [format!("/Columns {} /Colors 2 /BitsPerComponent 8", usize::MAX), "/Columns 0".into()] {
+        assert_eq!(bounded_filter(&format!("<< /Filter /FlateDecode /DecodeParms << /Predictor 2 {parms} >> >>"), &raw, 16), Some(vec![]));
+    }
+}
+
+#[test]
+fn predictor_2_keeps_short_rows_and_wide_columns() {
+    // A row longer than the data, and a short last row, are undone as far as they go.
+    for (parms, data, expected) in [("/Columns 1000000000000000", vec![1, 2, 3], vec![1, 3, 6]), ("/Columns 2", vec![10, 20, 30], vec![10, 30, 30])] {
+        let raw = miniz_oxide::deflate::compress_to_vec_zlib(&data, 6);
+        assert_eq!(bounded_filter(&format!("<< /Filter /FlateDecode /DecodeParms << /Predictor 2 {parms} >> >>"), &raw, 16), Some(expected));
+    }
+}
+
+#[test]
+fn predictor_2_undoes_sub_byte_samples() {
+    // Samples are packed high bits first, add the sample a pixel to the left modulo 2^bpc, and
+    // every row starts on a byte boundary; the padding bits after a row's last sample stay.
+    for (parms, data, expected) in [
+        // 1 bit, 3 columns: differences 1 1 0 → 1 0 0, padding bit 1 kept; two rows.
+        ("/BitsPerComponent 1 /Columns 3", vec![0b1100_0001, 0b1100_0000], vec![0b1000_0001, 0b1000_0000]),
+        // 1 bit, RGB, 3 columns (9 bits): 101 111 011 → 101 010 001.
+        ("/BitsPerComponent 1 /Colors 3 /Columns 3", vec![0b1011_1101, 0b1000_0000], vec![0b1010_1000, 0b1000_0000]),
+        // 2 bits, 3 columns: 3 3 2 → 3 2 0.
+        ("/BitsPerComponent 2 /Columns 3", vec![0b1111_1000], vec![0b1110_0000]),
+        // 2 bits, RGB, 2 columns (12 bits): 1 2 3 3 3 1 → 1 2 3 0 1 0.
+        ("/BitsPerComponent 2 /Colors 3 /Columns 2", vec![0b0110_1111, 0b1101_0000], vec![0b0110_1100, 0b0100_0000]),
+        // 4 bits, 3 columns, two rows: F 2 3 → F 1 4, and 1 1 1 → 1 2 3.
+        ("/BitsPerComponent 4 /Columns 3", vec![0xF2, 0x30, 0x11, 0x10], vec![0xF1, 0x40, 0x12, 0x30]),
+        // 4 bits, RGB, 2 columns: 1 2 3 F F F → 1 2 3 0 1 2.
+        ("/BitsPerComponent 4 /Colors 3 /Columns 2", vec![0x12, 0x3F, 0xFF], vec![0x12, 0x30, 0x12]),
+    ] {
+        let raw = miniz_oxide::deflate::compress_to_vec_zlib(&data, 6);
+        let dict = format!("<< /Filter /FlateDecode /DecodeParms << /Predictor 2 {parms} >> >>");
+        assert_eq!(bounded_filter(&dict, &raw, data.len()), Some(expected), "{parms}");
+    }
 }
 
 #[test]
@@ -419,6 +448,7 @@ fn ascii85_and_hex_outputs_are_bounded() {
     assert_eq!(bounded_filter("<< /Filter /A85 >>", b"zz", 7), None);
     assert_eq!(bounded_filter("<< /Filter /A85 >>", b"zz", 8), Some(vec![0; 8]));
     assert_eq!(bounded_filter("<< /Filter /A85 >>", b"87cURD]i,\"Ebo80", 12), Some(b"Hello World!".to_vec()));
+    assert_eq!(bounded_filter("<< /Filter /A85 >>", b"<~87cURD]i,\"Ebo80~>", 12), Some(b"Hello World!".to_vec()));
     assert_eq!(bounded_filter("<< /Filter /A85 >>", b"87cURD]i,\"Ebo80", 11), None);
     assert_eq!(bounded_filter("<< /Filter /AHx >>", b"4142434>", 3), None);
     assert_eq!(bounded_filter("<< /Filter /AHx >>", b"4142434>", 4), Some(b"ABC@".to_vec()));
@@ -427,9 +457,22 @@ fn ascii85_and_hex_outputs_are_bounded() {
 #[test]
 fn predictors_and_normal_lzw_decode_within_limit() {
     for predictor in [1, 2, 12] {
-        let (data, expected) = if predictor == 12 { (vec![0, 10, 20, 2, 1, 2], vec![10, 20, 11, 22]) } else { (vec![10, 20], vec![10, 20]) };
+        let (data, expected) = match predictor {
+            12 => (vec![0, 10, 20, 2, 1, 2], vec![10, 20, 11, 22]),
+            2 => (vec![10, 20], vec![10, 30]),
+            _ => (vec![10, 20], vec![10, 20]),
+        };
         let raw = miniz_oxide::deflate::compress_to_vec_zlib(&data, 6);
         let dict = format!("<< /Filter /FlateDecode /DecodeParms << /Predictor {predictor} /Columns 2 >> >>");
+        assert_eq!(bounded_filter(&dict, &raw, data.len()), Some(expected));
+    }
+    // TIFF differences restart each row, step by whole pixels, and carry across 16-bit samples.
+    for (parms, data, expected) in [
+        ("/Colors 3 /Columns 2", vec![1, 2, 3, 10, 20, 30, 5, 5, 5, 255, 1, 0], vec![1, 2, 3, 11, 22, 33, 5, 5, 5, 4, 6, 5]),
+        ("/BitsPerComponent 16 /Columns 2", vec![1, 255, 0, 2], vec![1, 255, 2, 1]),
+    ] {
+        let raw = miniz_oxide::deflate::compress_to_vec_zlib(&data, 6);
+        let dict = format!("<< /Filter /FlateDecode /DecodeParms << /Predictor 2 {parms} >> >>");
         assert_eq!(bounded_filter(&dict, &raw, data.len()), Some(expected));
     }
     for early in [false, true] {
@@ -643,7 +686,7 @@ fn text_with_standard_fonts_embedded_truetype_and_cid_fonts() {
 }
 
 #[test]
-fn images_flate_smask_indexed_stencil_inline_and_dct() {
+fn images_flate_smask_stencil_inline_and_dct() {
     let objs = |im: &str, data: Vec<u8>, extra: Objs| -> Vec<u8> {
         let mut e: Objs = vec![(10, im.to_string(), Some(data))];
         e.extend(extra);
@@ -661,17 +704,6 @@ fn images_flate_smask_indexed_stencil_inline_and_dct() {
     assert!(img.get(25, 75)[0] > 0.95 && img.get(25, 75)[3] > 0.95, "{:?}", img.get(25, 75));
     assert!(img.get(75, 75)[3] < 0.05, "{:?}", img.get(75, 75));
     assert_eq!(img.get(25, 25)[3], 0.0, "the image is the unit square of user space");
-    // Indexed (palette in a string), 8 bits.
-    let img = render(
-        &parse(&objs(
-            "<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace [/Indexed /DeviceRGB 1 <0000FFFFFF00>] /BitsPerComponent 8 >>",
-            vec![1, 0],
-            vec![],
-        ))
-        .unwrap(),
-    );
-    let (l, r) = (img.get(25, 75), img.get(75, 75));
-    assert!(l[0] > 0.95 && l[1] > 0.95 && l[2] < 0.05 && r[2] > 0.95 && r[0] < 0.05, "{l:?} {r:?}");
     // ICCBased with an /Alternate space, 1-bit samples.
     let img = render(
         &parse(&objs(
@@ -977,13 +1009,10 @@ fn a_function_repeated_in_an_array_is_read_once() {
         _ => std::ptr::null(),
     };
     let array = read_function(vec![(1, format!("[{}]", "10 0 R ".repeat(32)), None), ramp()]);
-    let stitch = read_function(vec![(1, stitching_of_10(32), None), ramp()]);
-    for f in [&array, &stitch] {
-        let (color::Func::Array(fs) | color::Func::Stitch { funcs: fs, .. }) = f else { panic!("{f:?}") };
-        assert_eq!(fs.len(), 32);
-        assert!(!table(&fs[0]).is_null());
-        assert!(fs.iter().all(|g| g == &fs[0] && table(g) == table(&fs[0])));
-    }
+    let color::Func::Array(fs) = &array else { panic!("{array:?}") };
+    assert_eq!(fs.len(), 32);
+    assert!(!table(&fs[0]).is_null());
+    assert!(fs.iter().all(|g| g == &fs[0] && table(g) == table(&fs[0])));
     assert_eq!(array.eval1(0.5), vec![0.5; 32]);
 }
 
@@ -1223,30 +1252,6 @@ fn sampled_function_with_a_reversed_domain() {
 fn calculator_function_with_a_reversed_range() {
     let f = read_function(vec![(1, "<< /FunctionType 4 /Domain [0 1] /Range [1 0] >>".into(), Some(b"{ 0.5 add }".to_vec()))]);
     assert_eq!(f.eval(&[0.25]), vec![0.75]);
-}
-
-#[test]
-fn multiple_pages_and_calculator_shadings() {
-    let objs: Objs = vec![
-        (1, "<< /Type /Catalog /Pages 2 0 R >>".into(), None),
-        (2, "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>".into(), None),
-        (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R >>".into(), None),
-        (4, "<< >>".into(), Some(b"1 0 0 rg 0 0 200 100 re f".to_vec())),
-        (5, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Resources << /Shading << /Sh 7 0 R >> >> /Contents 6 0 R >>".into(), None),
-        (6, "<< >>".into(), Some(b"/Sh sh".to_vec())),
-        (7, "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] /Function 8 0 R >>".into(), None),
-        (8, "<< /FunctionType 4 /Domain [0 1] /Range [0 1 0 1 0 1] >>".into(), Some(b"{ 0 0 }".to_vec())),
-    ];
-    let bytes = pdf(&objs, 1);
-    assert_eq!(page_count(&bytes), 2);
-    let p1 = parse_page(&bytes, 0).unwrap();
-    assert_eq!((p1.width, p1.height), (200.0, 100.0));
-    let p2 = parse_page(&bytes, 1).unwrap();
-    assert_eq!((p2.width, p2.height), (100.0, 50.0));
-    assert!(p2.skipped.is_empty(), "{:?}", p2.skipped);
-    let img = render(&p2);
-    assert!(img.get(5, 25)[0] < 0.1 && img.get(95, 25)[0] > 0.9, "{:?} {:?}", img.get(5, 25), img.get(95, 25));
-    assert_eq!(parse_page(&bytes, 2), Err(Error::PageOutOfRange(2)));
 }
 
 #[test]

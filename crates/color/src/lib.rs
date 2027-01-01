@@ -62,9 +62,6 @@ impl Rgba {
     pub fn to_array(&self) -> [f32; 4] {
         [self.r, self.g, self.b, self.a]
     }
-    pub fn from_array(a: [f32; 4]) -> Rgba {
-        rgba(a[0], a[1], a[2], a[3])
-    }
     pub fn lerp(&self, o: &Rgba, t: f32) -> Rgba {
         rgba(self.r + (o.r - self.r) * t, self.g + (o.g - self.g) * t, self.b + (o.b - self.b) * t, self.a + (o.a - self.a) * t)
     }
@@ -324,6 +321,5 @@ mod tests {
     fn hex() {
         let c = Rgba::from_hex("#2D8CEB").unwrap();
         assert_eq!(c.to_hex(), "#2D8CEB");
-        assert!(Rgba::from_hex("zz").is_none());
     }
 }

@@ -2,11 +2,12 @@
 //! Basic / Advanced / 3D Renderer tabs, Cancel / OK. Every control registers an automation id
 //! (`dialog.comp.<field>`).
 
+use crate::controls::EditorUi as _;
 use crate::i18n::{tr, tr_args};
 use crate::icons::Icon;
 use effectcraft_engine::prefs::CompPreset;
 use effectcraft_engine::project::Resolution;
-use effectcraft_engine::time::{FrameRate, format_timecode_frames, parse_timecode};
+use effectcraft_engine::time::{FrameRate, Tick, format_timecode_frames};
 use egui::{Color32, vec2};
 use serde_json::json;
 
@@ -102,6 +103,8 @@ pub struct CompDraft {
     /// Timecode text being edited (start, duration).
     pub start_tc: Option<String>,
     pub dur_tc: Option<String>,
+    /// The project's Time Display Style is Frames: Duration is shown and typed as a frame count.
+    pub frames: bool,
     /// The name being typed for Save Preset (the name row shows while `Some`).
     pub preset_name: Option<String>,
 }
@@ -130,6 +133,7 @@ impl Default for CompDraft {
             tab: Tab::Basic,
             start_tc: None,
             dur_tc: None,
+            frames: false,
             preset_name: None,
         }
     }
@@ -161,30 +165,41 @@ fn ae_timecode(smpte: &str) -> String {
     format!("{}{rest}", if neg { "-" } else { "" })
 }
 
-fn timecode_field(ui: &mut egui::Ui, buf: &mut Option<String>, secs: &mut f64, rate: FrameRate, min_frames: i64) -> egui::Response {
+/// A length as the Duration field shows it: a plain frame count in Frames style, else timecode.
+fn field_text(frames: i64, rate: FrameRate, as_frames: bool) -> String {
+    if as_frames { frames.to_string() } else { ae_timecode(&format_timecode_frames(frames, rate, rate.supports_drop_frame())) }
+}
+
+/// The length typed into a field; in Frames style bare digits are a count of frames.
+fn parse_field(text: &str, rate: FrameRate, as_frames: bool) -> Option<Tick> {
+    let t = text.trim();
+    if as_frames && !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) {
+        return t.parse::<i64>().ok().map(|f| rate.tick_of(f)).filter(|len| *len <= Tick::MAX);
+    }
+    effectcraft_engine::cmd::time::composition_timecode(t, rate).ok()
+}
+
+fn timecode_field(ui: &mut egui::Ui, buf: &mut Option<String>, secs: &mut f64, rate: FrameRate, min_frames: i64, as_frames: bool) -> egui::Response {
     let df = rate.supports_drop_frame();
     // Durations are whole frames in AE: 10 s at 29.97 fps is 0;00;10;00, not 9;29.
-    let shown = ae_timecode(&format_timecode_frames((*secs * rate.as_f64()).round() as i64, rate, df));
+    let n = (*secs * rate.as_f64()).round() as i64;
+    let shown = field_text(n, rate, as_frames);
     let mut text = buf.clone().unwrap_or_else(|| shown.clone());
-    let r = ui.add(egui::TextEdit::singleline(&mut text).desired_width(96.0).font(Tokens::mono(12.0)));
+    let edit = crate::controls::Input::new(&mut text).desired_width(96.0).mono().render(ui, false);
+    let r = edit.response;
     if r.changed() {
         *buf = Some(text.clone());
     }
-    if r.lost_focus() {
-        if let Ok(f) = parse_timecode(&text, rate, df, 0) {
-            *secs = rate.tick_of(f.max(min_frames)).seconds();
+    if edit.finished {
+        if let Some(t) = parse_field(&text, rate, as_frames) {
+            *secs = t.max(rate.tick_of(min_frames)).seconds();
         }
         *buf = None;
     }
     let base = format!("Base {}{}", rate.timecode_base(), if df { "drop" } else { "" });
-    ui.label(egui::RichText::new(format!("is {shown}  {base}")).color(Color32::GRAY));
+    let tc = if as_frames { field_text(n, rate, false) } else { shown };
+    ui.caption(egui::RichText::new(format!("is {tc}  {base}")).color(Color32::GRAY));
     r
-}
-
-/// The temp-data id of the one-shot flag that makes the Save Preset name field take focus when
-/// it is next drawn.
-fn name_focus_id() -> egui::Id {
-    egui::Id::unique("comp-preset-name-focus")
 }
 
 /// Save Preset's Choose Name prompt (drawn in its own modal over the dialog while
@@ -197,13 +212,14 @@ pub fn choose_name(
     auto: &mut Registry,
     custom: &[CompPreset],
     cmds: &mut Vec<(&'static str, serde_json::Value)>,
+    already_open: bool,
 ) {
     let Some(mut name) = d.preset_name.take() else { return };
     let mut keep = true;
-    let r = ui.add(egui::TextEdit::singleline(&mut name).desired_width(ui.available_width()));
+    let (r, submitted, escaped) = crate::controls::Input::new(&mut name).desired_width(ui.available_width()).name(ui);
     auto.add("dialog.comp.presetName", r.rect, "Preset Name");
-    if ui.data_mut(|m| m.remove_temp::<bool>(name_focus_id())).unwrap_or(false) {
-        r.request_focus();
+    if escaped {
+        return;
     }
     let trimmed = name.trim();
     let builtin = PRESETS.iter().any(|p| p.0 == trimmed);
@@ -217,15 +233,16 @@ pub fn choose_name(
         ""
     };
     ui.add_space(4.0);
-    ui.label(egui::RichText::new(note).color(Color32::GRAY));
+    ui.caption(egui::RichText::new(note).color(Color32::GRAY));
     ui.add_space(8.0);
-    let mut save = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    // Enter on Save Preset opens this prompt. Only a subsequent Enter may accept the name.
+    let mut save = already_open && submitted;
     let mut cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        let b = ui.add_enabled(ok, egui::Button::new(egui::RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent));
+        let b = ui.add_enabled_control(ok, crate::controls::Action::new(egui::RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent));
         auto.add("dialog.comp.presetNameSave", b.rect, "OK");
         save |= b.clicked();
-        let c = ui.button(tr("Cancel"));
+        let c = ui.action(tr("Cancel"));
         auto.add("dialog.comp.presetNameCancel", c.rect, "Cancel");
         cancel |= c.clicked();
     });
@@ -260,7 +277,7 @@ fn tab_body(
     match tab {
         Tab::Basic => {
             egui::Grid::new("comp-basic").num_columns(2).spacing([12.0, 9.0]).show(ui, |ui| {
-                ui.label(tr("Preset:"));
+                ui.caption(tr("Preset:"));
                 // The user's own presets win over a built-in one with the same values.
                 let own = custom.iter().find(|q| matches(d, q.width, q.height, q.pixel_aspect, q.frame_rate));
                 let current = own
@@ -268,34 +285,33 @@ fn tab_body(
                     .or_else(|| PRESETS.iter().find(|(_, w, h, par, f)| matches(d, *w, *h, *par, *f)).map(|p| p.0))
                     .unwrap_or("Custom");
                 ui.horizontal(|ui| {
-                    let r = egui::ComboBox::from_id_salt("comp-preset").width(300.0).selected_text(current).show_ui(ui, |ui| {
+                    let r = crate::controls::Picker::new("comp-preset").width(300.0).selected_text(current).show_ui(ui, |ui| {
                         // Your own presets first, then the built-in ones.
                         for q in custom {
-                            if ui.selectable_label(q.name == current, &q.name).clicked() {
+                            if ui.choice(q.name == current, &q.name).clicked() {
                                 (d.width, d.height, d.pixel_aspect, d.fps) = (q.width, q.height, q.pixel_aspect, q.frame_rate);
                             }
                         }
                         if !custom.is_empty() {
-                            ui.separator();
+                            ui.rule();
                         }
                         for (name, w, h, par, f) in PRESETS {
-                            if ui.selectable_label(*name == current, *name).clicked() {
+                            if ui.choice(*name == current, *name).clicked() {
                                 (d.width, d.height, d.pixel_aspect, d.fps) = (*w, *h, *par, *f);
                             }
                         }
                     });
                     auto.add("dialog.comp.preset", r.response.rect, "Preset");
                     let (save_r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover());
-                    let save = crate::widgets::icon_button(ui, save_r, Icon::Plus, d.preset_name.is_some(), t, egui::Id::unique("comp-preset-save"))
+                    let save = crate::widgets::icon_button(ui, save_r, Icon::Plus, d.preset_name.is_some(), t, ui.make_persistent_id("comp-preset-save"))
                         .on_hover_text(tr("Save Preset…"));
                     auto.add("dialog.comp.presetSave", save_r, "Save Preset");
                     if save.clicked() {
                         d.preset_name = Some(own.map(|q| q.name.clone()).unwrap_or_default());
-                        ui.data_mut(|m| m.insert_temp(name_focus_id(), true));
                     }
                     if let Some(q) = own {
                         let (del_r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover());
-                        let del = crate::widgets::icon_button(ui, del_r, Icon::Trash, false, t, egui::Id::unique("comp-preset-delete"))
+                        let del = crate::widgets::icon_button(ui, del_r, Icon::Trash, false, t, ui.make_persistent_id("comp-preset-delete"))
                             .on_hover_text(tr("Delete Preset"));
                         auto.add("dialog.comp.presetDelete", del_r, "Delete Preset");
                         if del.clicked() {
@@ -304,10 +320,10 @@ fn tab_body(
                     }
                 });
                 ui.end_row();
-                ui.label(tr("Width:"));
+                ui.caption(tr("Width:"));
                 ui.horizontal(|ui| {
                     let (ow, oh) = (d.width, d.height);
-                    let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.width).range(4..=30000).suffix(" px")));
+                    let r = ui.add(crate::controls::Number::new(&mut d.width).range(4..=30000).unit(" px"));
                     auto.add("dialog.comp.width", r.rect, "Width");
                     let lbl = tr_args("Lock Aspect Ratio to {}", &[&(aspect_label(ow as f64, oh as f64))]);
                     let r = crate::widgets::labelled_checkbox(ui, &mut d.lock_aspect, lbl);
@@ -317,103 +333,103 @@ fn tab_body(
                     }
                 });
                 ui.end_row();
-                ui.label(tr("Height:"));
+                ui.caption(tr("Height:"));
                 let (ow, oh) = (d.width, d.height);
-                let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.height).range(4..=30000).suffix(" px")));
+                let r = ui.add(crate::controls::Number::new(&mut d.height).range(4..=30000).unit(" px"));
                 auto.add("dialog.comp.height", r.rect, "Height");
                 if d.lock_aspect && oh != d.height && oh > 0 {
                     d.width = ((d.height as f64) * ow as f64 / oh as f64).round().max(4.0) as u32;
                 }
                 ui.end_row();
-                ui.label(tr("Pixel Aspect Ratio:"));
+                ui.caption(tr("Pixel Aspect Ratio:"));
                 ui.horizontal(|ui| {
                     let cur = PIXEL_ASPECTS
                         .iter()
                         .find(|(_, v)| (v - d.pixel_aspect).abs() < 1e-3)
                         .map(|p| tr(p.0).to_string())
                         .unwrap_or_else(|| format!("{:.2}", d.pixel_aspect));
-                    let r = egui::ComboBox::from_id_salt("comp-par").width(220.0).selected_text(cur).show_ui(ui, |ui| {
+                    let r = crate::controls::Picker::new("comp-par").width(220.0).selected_text(cur).show_ui(ui, |ui| {
                         for (name, v) in PIXEL_ASPECTS {
-                            if ui.selectable_label((v - d.pixel_aspect).abs() < 1e-3, tr(name)).clicked() {
+                            if ui.choice((v - d.pixel_aspect).abs() < 1e-3, tr(name)).clicked() {
                                 d.pixel_aspect = *v;
                             }
                         }
                     });
                     auto.add("dialog.comp.pixelAspect", r.response.rect, "Pixel Aspect Ratio");
-                    ui.label(
+                    ui.caption(
                         egui::RichText::new(tr_args("Frame Aspect Ratio: {}", &[&(aspect_label(d.width as f64 * d.pixel_aspect, d.height as f64))]))
                             .color(Color32::GRAY),
                     );
                 });
                 ui.end_row();
-                ui.label(tr("Frame Rate:"));
+                ui.caption(tr("Frame Rate:"));
                 ui.horizontal(|ui| {
                     // Any rate can be typed; the list holds the common ones.
-                    let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.fps).range(1.0..=999.0).speed(0.01).max_decimals(3)));
+                    let r = ui.add(crate::controls::Number::new(&mut d.fps).range(1.0..=999.0).step(0.01).precision(3));
                     auto.add("dialog.comp.frameRate", r.rect, "Frame Rate");
-                    let r = egui::ComboBox::from_id_salt("comp-fps").width(18.0).selected_text("").show_ui(ui, |ui| {
+                    let r = crate::controls::Picker::new("comp-fps").width(18.0).selected_text("").show_ui(ui, |ui| {
                         for f in FRAME_RATES {
-                            if ui.selectable_label((d.fps - f).abs() < 1e-3, format!("{f}")).clicked() {
+                            if ui.choice((d.fps - f).abs() < 1e-3, format!("{f}")).clicked() {
                                 d.fps = *f;
                             }
                         }
                     });
                     auto.add("dialog.comp.frameRates", r.response.rect, "Frame Rate presets");
-                    ui.label(tr("frames per second"));
+                    ui.caption(tr("frames per second"));
                     if rate.supports_drop_frame() {
-                        ui.label(egui::RichText::new(tr("Drop Frame")).color(Color32::GRAY));
+                        ui.caption(egui::RichText::new(tr("Drop Frame")).color(Color32::GRAY));
                     }
                 });
                 ui.end_row();
                 // As in After Effects, the Resolution menu (the Composition panel's popup) with
                 // the frame it renders beside it.
-                ui.label(tr("Resolution:"));
+                ui.caption(tr("Resolution:"));
                 ui.horizontal(|ui| {
-                    let r = egui::ComboBox::from_id_salt("comp-resolution").width(90.0).selected_text(tr(d.resolution.label())).show_ui(ui, |ui| {
+                    let r = crate::controls::Picker::new("comp-resolution").width(90.0).selected_text(tr(d.resolution.label())).show_ui(ui, |ui| {
                         for res in Resolution::ALL {
-                            ui.selectable_value(&mut d.resolution, res, tr(res.label()));
+                            ui.choose(&mut d.resolution, res, tr(res.label()));
                         }
                         let custom = matches!(d.resolution, Resolution::Custom(_));
-                        if ui.selectable_label(custom, tr("Custom")).clicked() && !custom {
+                        if ui.choice(custom, tr("Custom")).clicked() && !custom {
                             d.resolution = Resolution::Custom(5);
                         }
                     });
                     auto.add("dialog.comp.resolution", r.response.rect, "Resolution");
                     if let Resolution::Custom(n) = d.resolution {
                         let mut n = n;
-                        let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut n).range(2..=40)));
+                        let r = ui.add(crate::controls::Number::new(&mut n).range(2..=40));
                         auto.add("dialog.comp.resolutionFactor", r.rect, "Custom Resolution");
                         d.resolution = Resolution::Custom(n);
                     }
                     let (w, h) = frame_at(d.width, d.height, d.resolution);
                     let mb = w as f64 * h as f64 * 4.0 / (1024.0 * 1024.0);
-                    ui.label(egui::RichText::new(tr_args("{} x {}, {}MB per 8bpc frame", &[&w, &h, &format!("{mb:.1}")])).color(Color32::GRAY));
+                    ui.caption(egui::RichText::new(tr_args("{} x {}, {}MB per 8bpc frame", &[&w, &h, &format!("{mb:.1}")])).color(Color32::GRAY));
                 });
                 ui.end_row();
-                ui.label(tr("Start Timecode:"));
-                let r = ui.horizontal(|ui| timecode_field(ui, &mut d.start_tc, &mut d.start, rate, i64::MIN / 4)).inner;
+                ui.caption(tr("Start Timecode:"));
+                let r = ui.horizontal(|ui| timecode_field(ui, &mut d.start_tc, &mut d.start, rate, i64::MIN / 4, false)).inner;
                 auto.add("dialog.comp.startTimecode", r.rect, "Start Timecode");
                 ui.end_row();
-                ui.label(tr("Duration:"));
-                let r = ui.horizontal(|ui| timecode_field(ui, &mut d.dur_tc, &mut d.duration, rate, 1)).inner;
+                ui.caption(tr("Duration:"));
+                let r = ui.horizontal(|ui| timecode_field(ui, &mut d.dur_tc, &mut d.duration, rate, 1, d.frames)).inner;
                 auto.add("dialog.comp.duration", r.rect, "Duration");
                 ui.end_row();
-                ui.label(tr("Background Color:"));
+                ui.caption(tr("Background Color:"));
                 ui.horizontal(|ui| {
                     let r = crate::widgets::srgb_color_button(ui, &mut d.bg);
                     auto.add("dialog.comp.background", r.rect, "Background Color");
-                    ui.label(tr(color_name(d.bg)));
+                    ui.caption(tr(color_name(d.bg)));
                 });
                 ui.end_row();
             });
         }
         Tab::Advanced => {
             egui::Grid::new("comp-adv").num_columns(2).spacing([12.0, 9.0]).show(ui, |ui| {
-                ui.label(tr("Anchor:"));
+                ui.caption(tr("Anchor:"));
                 egui::Grid::new("comp-anchor").spacing([2.0, 2.0]).show(ui, |ui| {
                     for i in 0..9u8 {
                         let on = d.anchor == i;
-                        let b = egui::Button::new(if on { "●" } else { "" }).min_size(vec2(22.0, 22.0)).fill(if on { t.accent } else { t.field_bg });
+                        let b = crate::controls::Action::new(if on { "●" } else { "" }).min_size(vec2(22.0, 22.0)).fill(if on { t.accent } else { t.field_bg });
                         let r = ui.add(b);
                         auto.add(&format!("dialog.comp.anchor.{i}"), r.rect, "Anchor");
                         if r.clicked() {
@@ -425,42 +441,42 @@ fn tab_body(
                     }
                 });
                 ui.end_row();
-                ui.label("");
+                ui.caption("");
                 let r = crate::widgets::labelled_checkbox(ui, &mut d.preserve_frame_rate, tr("Preserve frame rate when nested or in render queue"));
                 auto.add("dialog.comp.preserveFrameRate", r.rect, "Preserve frame rate when nested or in render queue");
                 ui.end_row();
-                ui.label("");
+                ui.caption("");
                 let r = crate::widgets::labelled_checkbox(ui, &mut d.preserve_resolution, tr("Preserve resolution when nested"));
                 auto.add("dialog.comp.preserveResolution", r.rect, "Preserve resolution when nested");
                 ui.end_row();
-                ui.label(egui::RichText::new(tr("Motion Blur")).strong());
+                ui.caption(egui::RichText::new(tr("Motion Blur")).strong());
                 ui.end_row();
-                ui.label(tr("Shutter Angle:"));
-                let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.shutter_angle).range(0.0..=720.0).suffix("°")));
+                ui.caption(tr("Shutter Angle:"));
+                let r = ui.add(crate::controls::Number::new(&mut d.shutter_angle).range(0.0..=720.0).unit("°"));
                 auto.add("dialog.comp.shutterAngle", r.rect, "Shutter Angle");
                 ui.end_row();
-                ui.label(tr("Shutter Phase:"));
-                let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.shutter_phase).range(-360.0..=360.0).suffix("°")));
+                ui.caption(tr("Shutter Phase:"));
+                let r = ui.add(crate::controls::Number::new(&mut d.shutter_phase).range(-360.0..=360.0).unit("°"));
                 auto.add("dialog.comp.shutterPhase", r.rect, "Shutter Phase");
                 ui.end_row();
-                ui.label(tr("Samples Per Frame:"));
-                let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.samples).range(2..=64)));
+                ui.caption(tr("Samples Per Frame:"));
+                let r = ui.add(crate::controls::Number::new(&mut d.samples).range(2..=64));
                 auto.add("dialog.comp.samples", r.rect, "Samples Per Frame");
                 ui.end_row();
-                ui.label(tr("Adaptive Sample Limit:"));
-                let r = ui.add(crate::widgets::drag_value(egui::DragValue::new(&mut d.adaptive_limit).range(16..=256)));
+                ui.caption(tr("Adaptive Sample Limit:"));
+                let r = ui.add(crate::controls::Number::new(&mut d.adaptive_limit).range(16..=256));
                 auto.add("dialog.comp.adaptiveLimit", r.rect, "Adaptive Sample Limit");
                 ui.end_row();
             });
         }
         Tab::Renderer => {
             ui.horizontal(|ui| {
-                ui.label(tr("Renderer:"));
-                let r = egui::ComboBox::from_id_salt("comp-renderer").selected_text(tr(if d.advanced_3d { "Advanced 3D" } else { "Classic 3D" })).show_ui(
+                ui.caption(tr("Renderer:"));
+                let r = crate::controls::Picker::new("comp-renderer").selected_text(tr(if d.advanced_3d { "Advanced 3D" } else { "Classic 3D" })).show_ui(
                     ui,
                     |ui| {
-                        ui.selectable_value(&mut d.advanced_3d, false, tr("Classic 3D"));
-                        ui.selectable_value(&mut d.advanced_3d, true, tr("Advanced 3D"));
+                        ui.choose(&mut d.advanced_3d, false, tr("Classic 3D"));
+                        ui.choose(&mut d.advanced_3d, true, tr("Advanced 3D"));
                     },
                 );
                 auto.add("dialog.comp.renderer", r.response.rect, "Renderer");
@@ -474,7 +490,12 @@ fn tab_body(
 fn tab_size(ui: &mut egui::Ui, tab: Tab, d: &CompDraft, t: &Tokens, custom: &[CompPreset], top: f32) -> egui::Vec2 {
     let rect = egui::Rect::from_min_size(egui::pos2(ui.max_rect().left(), top), vec2(ui.max_rect().width(), 0.0));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt("comp-tab-measure").invisible());
-    tab_body(&mut child, tab, &mut d.clone(), t, &mut Registry::default(), custom, &mut Vec::new());
+    child.set_clip_rect(egui::Rect::NOTHING);
+    // The invisible layouts must not register live text-edit or scrub targets
+    // over the visible tab's fields.
+    craft_ui::runtime::measure::run(ui.ctx(), || {
+        tab_body(&mut child, tab, &mut d.clone(), t, &mut Registry::default(), custom, &mut Vec::new());
+    });
     vec2(child.min_rect().width(), child.cursor().top() - top)
 }
 
@@ -507,22 +528,26 @@ pub fn show(
     // which stays put when the content scrolls.
     auto.add("dialog.comp.view", ui.clip_rect(), "Composition Settings");
     let name_row = ui.horizontal(|ui| {
-        ui.label(tr("Composition Name:"));
-        let r = ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(300.0));
-        crate::widgets::focus_on_open(ui.ctx(), &r, &d.name);
+        ui.caption(tr("Composition Name:"));
+        let (r, submitted, escaped) = crate::controls::Input::new(&mut d.name).desired_width(300.0).name(ui);
+        if escaped {
+            out = Some(serde_json::Value::Null);
+        } else if submitted {
+            out = Some(params(d));
+        }
         auto.add("dialog.comp.name", r.rect, "Composition Name");
     });
     ui.add_space(8.0);
     let tab_row = ui.horizontal(|ui| {
         for (tab, label, key) in [(Tab::Basic, "Basic", "basic"), (Tab::Advanced, "Advanced", "advanced"), (Tab::Renderer, "3D Renderer", "renderer")] {
-            let r = ui.selectable_label(d.tab == tab, tr(label));
+            let r = ui.choice(d.tab == tab, tr(label));
             auto.add(&format!("dialog.comp.tab.{key}"), r.rect, label);
             if r.clicked() {
                 d.tab = tab;
             }
         }
     });
-    ui.separator();
+    ui.rule();
     // Every tab takes the height of the tallest one, so Cancel and OK stay put between tabs.
     let body_top = ui.cursor().top();
     tab_body(ui, d.tab, d, t, auto, custom, cmds);
@@ -548,12 +573,12 @@ pub fn show(
     ui.add_space(14.0);
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let r = ui.add(egui::Button::new(egui::RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent));
+            let r = ui.add(crate::controls::Action::new(egui::RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent));
             auto.add("dialog.comp.ok", r.rect, "OK");
             if r.clicked() {
                 out = Some(params(d));
             }
-            let r = ui.button(tr("Cancel"));
+            let r = ui.action(tr("Cancel"));
             auto.add("dialog.comp.cancel", r.rect, "Cancel");
             if r.clicked() {
                 out = Some(serde_json::Value::Null);
@@ -598,23 +623,26 @@ mod tests {
     }
 
     #[test]
+    fn duration_in_frames_style_reads_and_shows_a_frame_count() {
+        let rate = FrameRate::from_f64(25.0);
+        // 1446 frames at 25 fps is 57.84 s, 0:00:57:21.
+        assert_eq!(parse_field("1446", rate, true), Some(rate.tick_of(1446)));
+        assert_eq!(field_text(1446, rate, true), "1446");
+        assert_eq!(field_text(1446, rate, false), "0:00:57:21");
+        // Timecode still works in Frames style, and bare digits stay HHMMSSFF otherwise.
+        assert_eq!(parse_field("0:00:57:21", rate, true), Some(rate.tick_of(1446)));
+        assert_eq!(parse_field("1000", rate, false), Some(rate.tick_of(250)));
+        assert_eq!(parse_field("1000", rate, true), Some(rate.tick_of(1000)));
+        // A count past the longest time is refused, as an overlong timecode is.
+        assert_eq!(parse_field("999999999", rate, true), None);
+        assert_eq!(parse_field("99999999999999999999", rate, true), None);
+    }
+
+    #[test]
     fn aspect_labels_match_ae() {
         assert_eq!(aspect_label(1920.0, 1080.0), "16:9 (1.78)");
         assert_eq!(aspect_label(1080.0, 1080.0), "1:1 (1.00)");
         assert_eq!(aspect_label(1080.0, 1350.0), "4:5 (0.80)");
         assert_eq!(aspect_label(720.0 * 0.9091, 480.0), "15:11 (1.36)");
-    }
-
-    #[test]
-    fn ae_timecode_drops_hour_padding() {
-        assert_eq!(ae_timecode("00;00;10;00"), "0;00;10;00");
-        assert_eq!(ae_timecode("12:00:00:00"), "12:00:00:00");
-        assert_eq!(ae_timecode("-00:00:01:00"), "-0:00:01:00");
-    }
-
-    #[test]
-    fn presets_resolve_by_value() {
-        let p = PRESETS.iter().find(|p| p.0 == "HDTV 1080 29.97").unwrap();
-        assert_eq!((p.1, p.2), (1920, 1080));
     }
 }

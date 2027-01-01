@@ -3,9 +3,9 @@
 //! Fog 3D, ID Matte and IDentifier.
 //!
 //! The layer's auxiliary channels ([`effectcraft_raster::AuxChannels`]) go to the GPU as an
-//! extra texture at the aux resolution: the planes an effect reads are packed into its four
-//! channels (alpha = 1 marks "inside the aux image"). `fxd_lookup` resamples it nearest-neighbour
-//! onto the buffer grid with the CPU's exact index arithmetic (layer position × aux scale,
+//! extra texture at the aux resolution. The depth effects share a single-channel Z texture.
+//! Other planes are packed into RGBA (alpha = 1 marks "inside the aux image"). `fxd_lookup`
+//! resamples onto the buffer grid with the CPU's nearest-neighbour index arithmetic (layer position × aux scale,
 //! floored), and the effect kernels work on that buffer-sized plane. Cryptomatte uploads its
 //! finished output instead of the raw ranks (#3334): the matte as one R32F plane (the Colors
 //! display: its RGBA pixels), made on the CPU from the unscaled channels at source resolution,
@@ -20,7 +20,7 @@ use effectcraft_raster::channels3d::BACKGROUND_DEPTH;
 use effectcraft_raster::{AuxChannels, Image};
 
 use crate::context::{Enc, GpuImage, Params};
-use crate::effects::{GBuf, gaussian_blur};
+use crate::effects::{GBuf, gaussian_blur, op};
 
 pub(crate) mod matte_cache;
 
@@ -28,16 +28,7 @@ pub(crate) mod matte_cache;
 pub(crate) const KERNELS: &[&str] = &["fxd_lookup", "fxd_point", "fxd_dof_f", "fxd_dof_level", "fxd_avg"];
 
 /// Effect ids implemented here.
-pub(crate) const IDS: &[&str] = &[
-    "ec.3d.channelextract",
-    "ec.3d.cryptomatte",
-    "ec.3d.depthmatte",
-    "ec.3d.depthoffield",
-    "ec.3d.extractor",
-    "ec.3d.fog3d",
-    "ec.3d.idmatte",
-    "ec.3d.identifier",
-];
+pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::DEPTH;
 
 /// Run effect `id` (one of [`IDS`]); `None` = this parameter combination runs on the CPU.
 pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
@@ -56,12 +47,6 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
         "ec.3d.identifier" => identifier(e, ctx, b, &a),
         _ => None,
     }
-}
-
-fn op(code: u32) -> Params {
-    let mut p = Params::default();
-    p.u[0][0] = code;
-    p
 }
 
 /// Pack up to four aux planes (aux resolution; `None` planes are 0, alpha defaults to 1 = inside)
@@ -97,7 +82,7 @@ fn point(e: &mut Enc, p: &Params, b: GBuf, plane: &GpuImage) -> Option<GBuf> {
     Some(GBuf { img: out, ..b })
 }
 
-// ---------------------------------------------------------------- 3D Channel Extract
+// 3D Channel Extract
 
 fn channel_extract(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: &AuxChannels) -> Option<GBuf> {
     let pr = ctx.params;
@@ -146,15 +131,24 @@ fn channel_extract(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: &AuxChannels) -> Op
     Some(GBuf { img: out, ..b })
 }
 
-// ---------------------------------------------------------------- Depth Matte / Fog 3D
+// Depth Matte / Fog 3D
 
-fn depth_plane(e: &mut Enc, b: &GBuf, a: &AuxChannels) -> Option<GpuImage> {
-    let z = a.depth()?;
-    let tex = aux_texture(e, a, [Some(z), None, None, None])?;
+fn depth_plane(e: &mut Enc, b: &GBuf, a: &Arc<AuxChannels>) -> Option<GpuImage> {
+    let tex = match &e.depth_source {
+        Some((source, tex)) if std::ptr::eq(source.as_ptr(), Arc::as_ptr(a)) => tex.clone(),
+        _ => {
+            let n = (a.width as usize).checked_mul(a.height as usize)?;
+            let z = a.depth()?.get(..n)?;
+            let tex = upload_texture(e, a.width, a.height, wgpu::TextureFormat::R32Float, z, "Z plane")?;
+            e.g.transfers.count(true, std::mem::size_of_val(z));
+            e.depth_source = Some((Arc::downgrade(a), tex.clone()));
+            tex
+        }
+    };
     Some(lookup(e, b, a.scale, &tex, [0.5, 0.5], [BACKGROUND_DEPTH, 0.0, 0.0, 0.0]))
 }
 
-fn depth_matte(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: &AuxChannels) -> Option<GBuf> {
+fn depth_matte(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: &Arc<AuxChannels>) -> Option<GBuf> {
     let Some(plane) = depth_plane(e, &b, a) else { return if a.depth().is_none() { Some(b) } else { None } };
     let mut p = op(1);
     p.u[0][1] = ctx.params.b("invert") as u32;
@@ -162,7 +156,7 @@ fn depth_matte(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: &AuxChannels) -> Option
     point(e, &p, b, &plane)
 }
 
-fn fog(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: &AuxChannels) -> Option<GBuf> {
+fn fog(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: &Arc<AuxChannels>) -> Option<GBuf> {
     let pr = ctx.params;
     let Some(plane) = depth_plane(e, &b, a) else { return if a.depth().is_none() { Some(b) } else { None } };
     let contrib = (pr.f("layerContribution") / 100.0) as f32;
@@ -193,9 +187,9 @@ fn fog(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: &AuxChannels) -> Option<GBuf> {
     point(e, &p, b, &merged)
 }
 
-// ---------------------------------------------------------------- Depth of Field
+// Depth of Field
 
-fn depth_of_field(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: &AuxChannels) -> Option<GBuf> {
+fn depth_of_field(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: &Arc<AuxChannels>) -> Option<GBuf> {
     let pr = ctx.params;
     if a.depth().is_none() {
         return Some(b);
@@ -230,7 +224,7 @@ fn depth_of_field(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: &AuxChannels) -> Opt
     Some(GBuf { img: out, ..b })
 }
 
-// ---------------------------------------------------------------- ID Matte / IDentifier
+// ID Matte / IDentifier
 
 fn id_plane(a: &AuxChannels, which: u32) -> Option<&[f32]> {
     if which == 1 { a.material_id() } else { a.object_id() }
@@ -269,8 +263,6 @@ fn identifier(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: &AuxChannels) -> Option<
     point(e, &p, b, &plane)
 }
 
-// ---------------------------------------------------------------- Cryptomatte
-
 fn cryptomatte(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: &Arc<AuxChannels>) -> Option<GBuf> {
     let pr = ctx.params;
     let Some(layer) = effectcraft_effects::crypto_layer_named(a, pr.s("layerName"), pr.e("layer") as usize) else { return Some(b) };
@@ -294,21 +286,30 @@ fn cryptomatte(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: &Arc<AuxChannels>) -> O
 /// the sixteen of a working image), the Colors display's pixels as RGBA. `None` when it does not
 /// fit the device (the effect then runs on the CPU).
 fn upload_plane(e: &Enc, p: &CryptoPlane) -> Option<GpuImage> {
-    let g = e.g;
-    if !g.fits(p.width, p.height) {
-        return None;
-    }
-    let (format, bpp) = match p.output {
-        CryptoOutput::Matte => (wgpu::TextureFormat::R32Float, 4),
-        CryptoOutput::Colors => (wgpu::TextureFormat::Rgba32Float, 16),
+    let format = match p.output {
+        CryptoOutput::Matte => wgpu::TextureFormat::R32Float,
+        CryptoOutput::Colors => wgpu::TextureFormat::Rgba32Float,
     };
     let n = (p.width as usize).checked_mul(p.height as usize)?.checked_mul(p.output.channels())?;
     if p.data.len() != n {
         return None;
     }
-    let size = wgpu::Extent3d { width: p.width, height: p.height, depth_or_array_layers: 1 };
+    let tex = upload_texture(e, p.width, p.height, format, &p.data, "Cryptomatte plane")?;
+    #[cfg(test)]
+    PLANE_UPLOADS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((p.output, p.width, p.height, p.bytes()));
+    Some(tex)
+}
+
+/// A sampled float texture at the source resolution, written directly from the decoded plane.
+fn upload_texture(e: &Enc, width: u32, height: u32, format: wgpu::TextureFormat, data: &[f32], label: &str) -> Option<GpuImage> {
+    let g = e.g;
+    if !g.fits(width, height) {
+        return None;
+    }
+    let bytes_per_row = width.checked_mul(format.block_copy_size(None)?)?;
+    let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
     let texture = g.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("Cryptomatte plane"),
+        label: Some(label),
         size,
         mip_level_count: 1,
         sample_count: 1,
@@ -317,22 +318,13 @@ fn upload_plane(e: &Enc, p: &CryptoPlane) -> Option<GpuImage> {
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    g.queue.write_texture(
-        wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-        bytemuck::cast_slice(&p.data),
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(p.width.checked_mul(bpp)?), rows_per_image: Some(p.height) },
-        size,
-    );
-    #[cfg(test)]
-    PLANE_UPLOADS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((p.output, p.width, p.height, p.bytes()));
-    Some(GpuImage::new(texture, p.width, p.height))
+    g.write_texture(&texture, bytemuck::cast_slice(data), bytes_per_row);
+    Some(GpuImage::new(texture, width, height))
 }
 
 /// The Cryptomatte planes uploaded so far (output, width, height, bytes; tests).
 #[cfg(test)]
 pub(crate) static PLANE_UPLOADS: std::sync::Mutex<Vec<(CryptoOutput, u32, u32, usize)>> = std::sync::Mutex::new(Vec::new());
-
-// ---------------------------------------------------------------- EXtractoR
 
 fn extractor(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: Option<&AuxChannels>) -> Option<GBuf> {
     let pr = ctx.params;
@@ -341,7 +333,7 @@ fn extractor(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: Option<&AuxChannels>) -> 
     let unmult = pr.b("unMult");
     // `(copy)`: the input's own channel of the same position, never an aux channel.
     let own = |k: usize, n: &str| effectcraft_effects::extractor_own_channel(k, n).and_then(|c| u32::try_from(c).ok());
-    let src_ch: Vec<Option<&[f32]>> = names.iter().map(|n| a.and_then(|a| effectcraft_effects::extractor_aux_channel(a, n))).collect();
+    let src_ch = names.map(|n| a.and_then(|a| effectcraft_effects::extractor_aux_channel(a, n)));
     if src_ch.iter().all(Option::is_none) && bp == 0.0 && wp == 1.0 && !unmult && names.iter().enumerate().all(|(k, n)| own(k, n) == Some(k as u32)) {
         return Some(b);
     }
@@ -349,14 +341,15 @@ fn extractor(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: Option<&AuxChannels>) -> 
     let sources: [u32; 4] = std::array::from_fn(|k| if src_ch[k].is_some() { 4 } else { own(k, names[k]).unwrap_or(5) });
     let plane = match a {
         Some(a) if src_ch.iter().any(Option::is_some) => {
-            let tex = aux_texture(e, a, [src_ch[0], src_ch[1], src_ch[2], src_ch[3]])?;
+            let tex = aux_texture(e, a, src_ch.map(|source| source.map(|(plane, _)| plane)))?;
             Some(lookup(e, &b, a.scale, &tex, [0.5, 0.5], [0.0; 4]))
         }
         _ => None,
     };
     let mut p = op(8);
-    p.u[0] = [8, unmult as u32, pr.b("clip") as u32, 0];
+    p.u[0] = [8, unmult as u32, pr.b("clip") as u32, crate::ops::curve_id(ctx.env.linear_aux_encoding)];
     p.u[1] = sources;
+    p.u[2] = src_ch.map(|source| source.is_some_and(|(_, is_color)| is_color) as u32);
     p.f[0] = [bp, wp, 0.0, 0.0];
     let out = e.scratch(b.img.width, b.img.height);
     e.pixels("fxd_point", &p, &b.img, plane.as_ref(), &out, None);

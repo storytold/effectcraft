@@ -7,7 +7,7 @@ use craft_frame::VideoFrame;
 use craft_media_source::{AudioStreamInfo, DEFAULT_MAX_MEDIA_BYTES, FrameRequest, MediaError, MediaInfo, MediaKind, MediaSource, Result, SharedSource};
 #[cfg(any(unix, windows))]
 use craft_media_source::{SharedBytes, read_range};
-use craft_time::Tick;
+use effectcraft_time::Tick;
 
 use super::{resample_audio_with_phase, resampling_origin};
 
@@ -109,7 +109,7 @@ mod tests {
 
     use craft_audio::{AudioBuffer, BitDepth, EncodeFormat, EncodeOptions};
     use craft_media_source::{MediaError, MediaKind, SharedSource};
-    use craft_time::Tick;
+    use effectcraft_time::Tick;
 
     use crate::stream::{self, MediaSource as OpenedSource};
 

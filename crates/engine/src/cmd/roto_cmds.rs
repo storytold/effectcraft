@@ -85,7 +85,7 @@ pub fn specs() -> Vec<CommandSpec> {
         query!(
             "objectMatte.status",
             "Object Matte Status",
-            "{layer?, effect?}: the job's progress, whether the instance is frozen, its frames and which are computed",
+            "{layer?, effect?}: the job's progress, freeze state (including mismatched animation at the current frame), its frames and which are computed",
             object_matte_status
         ),
         query!(
@@ -113,7 +113,7 @@ fn object_matte_p(s: &Session, p: &Value, cmd: &str) -> Result<(ItemId, LayerId,
 }
 
 /// The instance of a kind (`is`) targeted by `p`; `None` when there is none.
-fn instance_lookup(s: &Session, p: &Value, cmd: &str, is: fn(&PropGroup) -> bool) -> Result<Option<(ItemId, LayerId, Uid)>> {
+pub(super) fn instance_lookup(s: &Session, p: &Value, cmd: &str, is: fn(&PropGroup) -> bool) -> Result<Option<(ItemId, LayerId, Uid)>> {
     let cid = super::comp_id(s, p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let candidates: Vec<LayerId> = match p.get("layer") {
@@ -269,7 +269,7 @@ fn stroke(s: &mut Session, p: &Value) -> Result<Value> {
         Ok((uid, d))
     })?;
     if !s.state.selected_props.iter().any(|(l, u)| *l == lid && *u == uid) {
-        s.state.selected_layers = vec![lid];
+        super::layer::set_layers(&mut s.state, vec![lid]);
     }
     Ok(json!({
         "layer": lid.0, "effect": uid, "frame": frame, "kind": kind, "radius": radius, "object": object,
@@ -320,9 +320,7 @@ fn span(s: &mut Session, p: &Value) -> Result<Value> {
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let [lo, hi] = rt::frame_limits(comp, l);
     let mut d = data_of(g);
-    let base = d.base.ok_or_else(|| bad(cmd, "no strokes yet"))?;
-    let first = d.strokes.iter().map(|s| s.frame).min().unwrap_or(base);
-    let last = d.strokes.iter().map(|s| s.frame).max().unwrap_or(base);
+    let [first, last] = d.stroke_bounds().ok_or_else(|| bad(cmd, "no strokes yet"))?;
     // Trimming or shortening the comp can leave saved strokes outside the layer. No span
     // inside its new bounds can contain those strokes; keep them for undo or a later untrim.
     if first < lo || last > hi {
@@ -336,7 +334,7 @@ fn span(s: &mut Session, p: &Value) -> Result<Value> {
         *end = (b.round() as i64).clamp(last, hi);
     }
     write_data(s, "Segmentation Span", cid, lid, uid, &d)?;
-    Ok(json!({"layer": lid.0, "effect": uid, "span": d.span, "base": base}))
+    Ok(json!({"layer": lid.0, "effect": uid, "span": d.span, "base": d.base}))
 }
 
 fn freeze(s: &mut Session, p: &Value) -> Result<Value> {
@@ -631,7 +629,7 @@ fn object_matte_apply(s: &mut Session, p: &Value) -> Result<Value> {
         proj.next_id = proj.next_id.max(next);
         Ok(u)
     })?;
-    s.state.selected_layers = vec![lid];
+    super::layer::set_layers(&mut s.state, vec![lid]);
     let (track, before, after) = object_matte_reach(s, cid, lid, uid);
     Ok(json!({"layer": lid.0, "effect": uid, "frame": frame, "track": track, "updated": existing.is_some(), "span": [frame - before, frame + after]}))
 }
@@ -691,13 +689,22 @@ fn object_matte_status(s: &mut Session, p: &Value) -> Result<Value> {
     let running = s.is_roto_running();
     let mut out = json!({"running": running, "progress": s.roto_progress(), "banner": s.roto_progress().map(|p| p.banner())});
     let Ok((cid, lid, uid)) = object_matte_p(s, p, "objectMatte.status") else { return Ok(out) };
-    let (_, g) = group(s, cid, lid, uid)?;
+    let (l, g) = group(s, cid, lid, uid)?;
     let frozen = frozen_of(g);
+    let freeze_status = if frozen {
+        let time = s.time_of(cid);
+        let params = rt::params_at(&s.project, cid, l, g, time, s.expr.as_deref());
+        s.object_matte_freeze_status(cid, l, g, &params, time)
+    } else {
+        rt::ObjectMatteFreezeStatus::NoMismatch
+    };
     let (track, before, after) = object_matte_reach(s, cid, lid, uid);
     let computed = s.roto_computed(cid, lid, uid);
     out["layer"] = json!(lid.0);
     out["effect"] = json!(uid);
     out["frozen"] = json!(frozen);
+    out["needsRefreeze"] = json!(freeze_status == rt::ObjectMatteFreezeStatus::NeedsRefreeze);
+    out["animatedMismatch"] = json!(freeze_status == rt::ObjectMatteFreezeStatus::AnimatedMismatch);
     out["track"] = json!(track);
     out["reach"] = json!([before, after]);
     out["mine"] = json!(running && s.roto_target().is_some_and(|(c, l, u, _)| (c, l, u) == (cid, lid, uid)));

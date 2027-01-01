@@ -376,7 +376,6 @@ impl Font {
         if let Some(fd) = &fd {
             f.symbolic = file.get_num(fd, "Flags").is_some_and(|fl| (fl as u32) & 4 != 0);
         }
-        // Widths.
         if f.composite {
             f.load_cid_widths(file, &desc_dict);
             f.load_vertical_metrics(file, &desc_dict);

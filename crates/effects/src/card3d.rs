@@ -10,8 +10,7 @@
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 
-use crate::sim::pt;
-use crate::{Buf, EffectCtx, ParamSpec, col, num, p, popup, slider};
+use crate::{Buf, EffectCtx, ParamSpec, col, num, p, popup, pt, slider};
 
 pub(crate) type M3 = [[f64; 3]; 3];
 

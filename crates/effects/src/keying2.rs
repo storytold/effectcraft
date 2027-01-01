@@ -8,17 +8,11 @@ use effectcraft_raster::gaussian_blur;
 use rayon::prelude::*;
 
 use crate::util::{Plane, dist_to_poly, gauss_plane, layer_or_self, lerp4, morph_frac, point_in_poly, premul, smoothstep, unpremul};
-use crate::{Buf, EffectCtx, EffectSpec, num, p, popup, slider};
+use crate::{Buf, EffectCtx, EffectSpec, num, p, pct, popup, slider};
 
 fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
     EffectSpec { id, name, category: "Keying", params, render, gpu: false, float: true }
 }
-
-fn pct() -> ParamUi {
-    slider(0.0, 100.0, 0.0, 100.0, 1)
-}
-
-// ---------------------------------------------------------------- Difference Matte
 
 fn difference_matte(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let view = ctx.params.e("view");
@@ -55,7 +49,7 @@ fn difference_matte(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Inner/Outer Key
+// Inner/Outer Key
 
 fn mask_options() -> ParamUi {
     popup(&["None", "Mask 1", "Mask 2", "Mask 3", "Mask 4", "Mask 5", "Mask 6", "Mask 7", "Mask 8", "Mask 9", "Mask 10"])
@@ -66,6 +60,10 @@ fn mask_plane(ctx: &EffectCtx, b: &Buf, idx: &[u32]) -> Option<Plane> {
     let shapes: Vec<&crate::MaskShape> = idx.iter().filter(|&&i| i > 0).filter_map(|&i| ctx.env.masks.get(i as usize - 1)).collect();
     if shapes.is_empty() {
         return None;
+    }
+    if let [shape] = shapes.as_slice() {
+        // Inner/Outer Key uses the outline regardless of the mask's inversion flag.
+        return Some(crate::util::polygon_plane(b, &shape.points, false));
     }
     let (w, h) = (b.img.width as usize, b.img.height as usize);
     let mut pl = Plane::new(w, h);
@@ -275,8 +273,6 @@ fn inner_outer_key(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Unmult
-
 /// Turns a black (or white) background into transparency. Alpha ramps up from the level (Black
 /// Level: on the brightest channel; White Level: on the darkest channel, mirrored) over a
 /// transition whose width is Softness (0 % = hard cutoff at the level, 100 % = the whole
@@ -317,7 +313,7 @@ fn unmult(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Line Removal
+// Line Removal
 
 fn wire_removal(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let pa = ctx.params.v2("pointA");
@@ -508,6 +504,14 @@ mod tests {
         let out = run_fx("ec.key.innerouter", &[("foreground", Value::Enum(1))], img.clone(), 0.0, env);
         assert!((out.img.get(10, 10)[3] - 1.0).abs() < 1e-6);
         assert_eq!(out.img.get(1, 1)[3], 0.0);
+        let missing = run_fx("ec.key.innerouter", &[("foreground", Value::Enum(2))], img.clone(), 0.0, env);
+        assert_eq!(missing.img.data, img.data);
+        let inverted = [MaskShape { inverted: true, ..masks[0].clone() }];
+        let env = EffectEnv { masks: &inverted, ..Default::default() };
+        let vals = [("foreground", Value::Enum(1)), ("singleMaskHighlightRadius", num(0.0))];
+        let single = run_fx("ec.key.innerouter", &vals, img.clone(), 0.0, env);
+        assert_eq!(single.img.get(10, 10)[3], 1.0);
+        assert_eq!(single.img.get(1, 1)[3], 0.0);
         // Two masks: unknown band estimated from colour.
         let mut img2 = Image::filled(20, 20, [0.0, 0.0, 1.0, 1.0]);
         for y in 0..20 {

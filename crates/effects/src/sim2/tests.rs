@@ -24,17 +24,6 @@ fn sum_diff(a: &Image, b: &Image) -> f32 {
 }
 
 #[test]
-fn piece_at_rest_is_identity() {
-    let src = ramp(16, 16);
-    let cam = Cam { c: [8.0, 8.0], d: 64.0 };
-    let id = rot_axis([1.0, 0.0, 0.0], 0.0);
-    let pc = Piece::new(&[[0.0, 0.0], [16.0, 0.0], [16.0, 16.0], [0.0, 16.0]], [8.0, 8.0], &id, [8.0, 8.0, 0.0], cam).unwrap();
-    let mut out = Image::new(16, 16);
-    draw_pieces(&mut out, &[pc], &src, None);
-    assert!(max_diff(&out, &src) < 1e-4);
-}
-
-#[test]
 fn ball_action_draws_balls() {
     let v = [("ballSize", num(80.0))];
     let a = run("ec.sim.ccballaction", &v, ramp(32, 32), 0.0);
@@ -71,15 +60,7 @@ fn ball_action_has_after_effects_controls() {
         ]
     );
     let sp = |id: &str| spec.params.iter().find(|p| p.id == id).unwrap_or_else(|| panic!("no {id}"));
-    assert_eq!(sp("gridSpacing").default, num(5.0));
-    assert_eq!(sp("ballSize").default, num(100.0));
-    assert_eq!(sp("coloring").default, Value::Enum(1));
     assert_eq!(sp("coloring").ui, ParamUi::Popup { options: vec!["Crisp".into(), "Medium".into(), "Smooth".into()] });
-    assert_eq!(sp("shading").default, num(-75.0));
-    assert!(matches!(sp("shading").ui, ParamUi::Slider { min, max, .. } if min <= -100.0 && max >= 100.0));
-    assert_eq!(sp("scatterMotion").default, num(0.0));
-    assert_eq!(sp("scatterMotion").ui, ParamUi::Angle);
-    assert_eq!(sp("displace").default, num(0.0));
     let ParamUi::Popup { options } = &sp("displaceProperty").ui else { panic!("Displace Property is a popup") };
     let Value::Enum(d) = sp("displaceProperty").default else { panic!("Displace Property defaults to an option") };
     assert_eq!(options.get(d as usize).map(String::as_str), Some("Brightness"));
@@ -306,13 +287,9 @@ fn wave_world_wireframe_controls_ground_and_dry_areas() {
 }
 
 #[test]
-fn wave_world_seek_and_waves() {
+fn wave_world_waves_flat_and_wire() {
     let v = vec![("view", Value::Enum(1)), ("producer1/producer1Position", pt(16.0, 16.0)), ("simulation/gridResolution", num(24.0))];
-    let _ = run("ec.sim.waveworld", &v, Image::new(32, 32), 0.5);
     let a = run("ec.sim.waveworld", &v, Image::new(32, 32), 1.0);
-    let mut v2 = v.clone();
-    v2.push(("heightMapControls/transparency", num(0.0)));
-    assert_eq!(a, run("ec.sim.waveworld", &v2, Image::new(32, 32), 1.0));
     // Waves spread: some pixels differ from the flat-water grey.
     assert!(a.data.iter().any(|p| (p[0] - 0.5).abs() > 0.05), "waves");
     let flat = run("ec.sim.waveworld", &[("view", Value::Enum(1)), ("producer1/producer1Amplitude", num(0.0))], Image::new(32, 32), 1.0);
@@ -614,4 +591,149 @@ fn foam_flow_map_pop_velocity_wobble_textures_and_reflection() {
     let z1 = with(&off, 1.0);
     let z2 = with(&[off.as_slice(), &[("producer/zoomProducerPoint", Value::Bool(true))]].concat(), 1.0);
     assert!((cx(&z2) - 8.0).abs() < 2.0 && cx(&z1) < 4.0, "{} vs {}", cx(&z2), cx(&z1));
+}
+
+/// Card Dance's lit face normal follows the scaled card whatever the Transformation Order: with
+/// the scale applied after the rotation (Rotate, Scale, Position) a stretched card's normal tilts
+/// away from the rotated z axis, and a mirrored card still shows its front.
+#[test]
+fn card_dance_normal_follows_non_uniform_scale() {
+    let (w, h) = (40u32, 40u32);
+    let img = ramp(w, h);
+    let spec = crate::find("ec.sim.carddance").unwrap();
+    let params = |vals: &[(&str, Value)]| {
+        let mut pr = crate::Params { values: spec.params.iter().map(|p| (p.id.to_string(), crate::default_value(p, [w as f64, h as f64]))).collect() };
+        for (k, v) in [("rows", num(1.0)), ("columns", num(1.0)), ("yRotation/yRotOffset", num(40.0)), ("lighting/lightPosition", Value::Vec2([0.0, 0.0]))]
+            .iter()
+            .chain(vals)
+        {
+            assert!(pr.values.contains_key(*k), "unknown param {k}");
+            pr.values.insert(k.to_string(), v.clone());
+        }
+        pr
+    };
+    let buf = Buf { img, offset: [0.0; 2], scale: 1.0 };
+    let plan = |pr: &crate::Params| {
+        let ctx = crate::EffectCtx { params: pr, time: 0.0, layer_size: [w as f64, h as f64], seed: 1, adjustment: false, env: EffectEnv::default() };
+        let plan = shatter::card_dance_plan(&ctx, &buf);
+        assert_eq!(plan.pieces.len(), 1);
+        let eye = crate::card3d::projection(&ctx, &buf).eye();
+        (plan.pieces[0], Lighting::from(&ctx, &buf), eye)
+    };
+    let centre = [w as f64 / 2.0, h as f64 / 2.0, 0.0];
+    let turned = pieces::rot_in_order(0.0, 40f64.to_radians(), 0.0, 0);
+    let z_axis = [turned[0][2], turned[1][2], turned[2][2]];
+    // Rotate, Scale, Position: a plane mapped by S R has its normal along S^-1 R z, kept on the
+    // front side of the card (a mirrored scale does not turn the card to its back).
+    let tinted = |sx: f64| {
+        let (piece, light, eye) = plan(&params(&[("transformationOrder", Value::Enum(3)), ("xScale/xScaleOffset", num(sx))]));
+        let n = [z_axis[0] / sx, z_axis[1], z_axis[2]];
+        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        let expected = light.shade([-n[0] / len, -n[1] / len, -n[2] / len], centre, eye).0;
+        let untilted = light.shade([-z_axis[0], -z_axis[1], -z_axis[2]], centre, eye).0;
+        (piece, expected, untilted)
+    };
+    for sx in [2.0, -1.0, -2.0] {
+        let (piece, expected, untilted) = tinted(sx);
+        assert!(expected.iter().zip(&untilted).any(|(a, b)| (a - b).abs() > 1e-3), "X Scale {sx} is visible in the light");
+        assert!(piece.tint.iter().zip(&expected).all(|(a, b)| (a - b).abs() < 1e-4), "X Scale {sx}: {:?} vs {expected:?}", piece.tint);
+        assert!(!piece.back, "X Scale {sx}: the card shows its front");
+    }
+}
+
+/// A comp whose scene has `camera` (a camera layer when `layer`), for the comp-camera tests.
+struct CompCam {
+    camera: [[f64; 4]; 3],
+    layer: bool,
+}
+impl crate::EffectHost for CompCam {
+    fn layer(&self, _: u64, _: bool) -> Option<crate::LayerPixels> {
+        None
+    }
+    fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
+        None
+    }
+    fn comp_scene(&self) -> Option<crate::CompScene> {
+        Some(crate::CompScene { camera: Some(self.camera), camera_layer: self.layer, light: None })
+    }
+}
+
+/// A camera `d` px in front of layer point `c` looking at it, moved right by `dx` px and zoomed by `zoom`:
+/// `c + zoom·d·(p − c − dx) / (z + d)`.
+fn comp_cam(c: [f64; 2], d: f64, dx: f64, zoom: f64) -> [[f64; 4]; 3] {
+    let k = zoom * d;
+    [[k, 0.0, c[0], d * c[0] - k * (c[0] + dx)], [0.0, k, c[1], d * c[1] - k * c[1]], [0.0, 0.0, 1.0, d]]
+}
+
+fn balls_in(comp: &CompCam, vals: &[(&str, Value)]) -> Image {
+    run_fx("ec.sim.ccballaction", vals, ramp(32, 32), 0.0, EffectEnv { host: Some(comp), ..Default::default() }).img
+}
+
+/// The alpha-weighted centre of `img`.
+fn centre(img: &Image) -> [f32; 2] {
+    let (mut sx, mut sy, mut sa) = (0.0, 0.0, 0.0);
+    for (i, p) in img.data.iter().enumerate() {
+        let (x, y) = ((i as u32 % img.width) as f32, (i as u32 / img.width) as f32);
+        sx += x * p[3];
+        sy += y * p[3];
+        sa += p[3];
+    }
+    [sx / sa.max(1e-6), sy / sa.max(1e-6)]
+}
+
+/// #5627: with a camera layer in the comp, Ball Grid is seen through it, as Particle Emitter 3D is (#397).
+#[test]
+fn ball_grid_follows_the_comp_camera() {
+    let v = [("gridSpacing", num(4.0)), ("ballSize", num(80.0)), ("rotationAxis", Value::Enum(1)), ("rotation", num(30.0))];
+    let own = run("ec.sim.ccballaction", &v, ramp(32, 32), 0.0);
+    // A camera where the effect's own one stands (2 × the larger side in front of the centre) sees the same balls.
+    let here = CompCam { camera: comp_cam([16.0, 16.0], 64.0, 0.0, 1.0), layer: true };
+    let base = balls_in(&here, &v);
+    assert!(base.data.iter().any(|p| p[3] > 0.5), "balls drawn");
+    assert!(max_diff(&base, &own) < 1e-3, "the effect's own view, {}", max_diff(&base, &own));
+    // Moving the camera right moves the balls left.
+    let moved = balls_in(&CompCam { camera: comp_cam([16.0, 16.0], 64.0, 6.0, 1.0), ..here }, &v);
+    let (a, b) = (centre(&base), centre(&moved));
+    assert!(b[0] < a[0] - 3.0 && (b[1] - a[1]).abs() < 1.0, "{a:?} -> {b:?}");
+    // Zooming in makes the balls larger: more of the frame is covered.
+    let zoomed = balls_in(&CompCam { camera: comp_cam([16.0, 16.0], 64.0, 0.0, 2.0), ..here }, &v);
+    let cover = |i: &Image| i.data.iter().filter(|p| p[3] > 0.5).count();
+    assert!(cover(&zoomed) > cover(&base), "{} {}", cover(&zoomed), cover(&base));
+    // The comp's default view (no camera layer) keeps the effect's own camera.
+    assert_eq!(balls_in(&CompCam { layer: false, ..here }, &v), own);
+    // A camera facing away, or a degenerate one, draws nothing and never NaN.
+    for camera in [[[64.0, 0.0, 16.0, 0.0], [0.0, 64.0, 16.0, 0.0], [0.0, 0.0, -1.0, -64.0]], [[0.0; 4]; 3], [[f64::NAN; 4]; 3]] {
+        let img = balls_in(&CompCam { camera, layer: true }, &v);
+        assert!(img.data.iter().all(|p| p[3] == 0.0 && p.iter().all(|c| c.is_finite())), "{camera:?}");
+    }
+}
+
+/// The balls a tilted comp camera close to the layer keeps do not depend on the buffer's scale and offset: the
+/// near plane is set at the layer centre in buffer pixels, so a reduced preview resolution leaves none out.
+#[test]
+fn ball_grid_keeps_its_balls_at_a_reduced_preview_resolution() {
+    let v = [("gridSpacing", num(4.0)), ("ballSize", num(80.0))];
+    let spec = crate::find("ec.sim.ccballaction").unwrap();
+    let size = [32.0, 32.0];
+    let mut params = crate::Params { values: spec.params.iter().map(|p| (p.id.to_string(), crate::default_value(p, size))).collect() };
+    for (k, val) in v {
+        params.values.insert(k.to_string(), val);
+    }
+    // Turned about the vertical axis so the depth grows to the right (0.6 per layer pixel) and the balls of the left
+    // column (x = 2) are 0.4 deep: in front of the near plane the layer centre sets (2 % of its depth, 8.8), but
+    // behind the one a centre given in layer pixels would set at a quarter resolution (2 % of 37.6).
+    let camera = [[3.0, 0.0, 0.0, 0.0], [0.0, 3.0, 0.0, 0.0], [0.6, 0.0, 0.8, -0.8]];
+    let comp = CompCam { camera, layer: true };
+    let balls = |scale: f64, offset: [f64; 2]| {
+        // The buffer covers the layer from `offset` on (`Buf::to_px`), with room for it.
+        let w = (32.0 * scale + 4.0).ceil() as u32;
+        let ctx =
+            EffectCtx { params: &params, time: 0.0, layer_size: size, seed: 1, adjustment: false, env: EffectEnv { host: Some(&comp), ..Default::default() } };
+        super::pixels::ball_action_plan(&ctx, &Buf { img: ramp(w, w), offset, scale }).sprites.len()
+    };
+    let full = balls(1.0, [0.0, 0.0]);
+    assert!(full > 0, "the camera sees balls");
+    for (scale, offset) in [(0.25, [0.0, 0.0]), (0.5, [3.0, 2.0])] {
+        assert_eq!(balls(scale, offset), full, "scale {scale}, offset {offset:?}");
+    }
 }

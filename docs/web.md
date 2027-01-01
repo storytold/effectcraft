@@ -26,9 +26,10 @@ cargo xtask web --serve 8765    # build, then serve dist on http://127.0.0.1:876
 `audio-worklet.js`, `sw.js` (its precache list and version filled in by the build),
 `manifest.webmanifest`, `favicon.svg` and `icon-256.png` / `icon-512.png` (copied from
 `assets/app-icon`). `--serve` is a tiny localhost-only static server that sends
-`Cross-Origin-Opener-Policy` / `Cross-Origin-Embedder-Policy`, so the page is cross-origin
-isolated like a production deployment should be. Any static server works
-(`python3 -m http.server -d target/web/dist 8765`); it must serve `.wasm` as `application/wasm`.
+`Cross-Origin-Opener-Policy` / `Cross-Origin-Embedder-Policy` for cross-origin isolation
+during development. These headers are optional for the shipped build, which uses
+independent workers. Any static server works (`python3 -m http.server -d target/web/dist 8765`);
+serve `.wasm` as `application/wasm`. See [hosting requirements](../packaging/web/README.md).
 Service workers need a secure context: `https://`, or `http://localhost` / `127.0.0.1`.
 
 The release `.wasm` is about 58 MB before `wasm-opt` (v0.3.1; code: the effects, codecs, the
@@ -62,7 +63,7 @@ device of their own), `?nosw` (don't register the service worker).
 | auto-save folder | `/EffectCraft Auto-Save/` in browser storage (`ConfigStore::files`) |
 | media reads (`MediaPool`, `probe`) | `files::WebImporter`: bytes from the file table, handed to `MediaPool::add_bytes` / `probe_bytes` |
 | One cache budget from the system's RAM | the page's memory, at most 4 GiB (wasm32), which the caches share with the decoders' own decoded frames (FilmCraft keeps up to 384 MB per open movie): the installed RAM is unknown, so the caches share 3.5 GB, and within that the RAM preview stays within 3 GB, the layer cache within 512 MB and the footage frames within 256 MB (`Prefs::memory_budget`, `MemoryBudget::caps`) |
-| export writes (`effectcraft-export`) | the job's `sink` (`effectcraft_host::FileExporter { sink }`): files land in the table and download after the render; several files (an image sequence) download as one stored `.zip` |
+| export writes (`effectcraft-export`) | the job's `sink` (`effectcraft_host::FileExporter { sink }`): files land in the table and download after the render; several files download as one stored ZIP archive with ZIP64 for long sequences, or as parts of up to 64 MiB (below). Paths below the shared folder preserve frame numbers. Ambiguous paths get separate numbered folders |
 | rfd file dialogs | `<input type=file>` for File ▸ Open / Import; drop files anywhere on the page (`.ecproj` opens, everything else imports); "Save As" / "Output To" pick a download name |
 | Media Browser on the file system | browser storage and folders opened with the File System Access API (below) |
 | system fonts | not scanned; the bundled fonts (Inter, Noto Serif, JetBrains Mono) are always there |
@@ -96,7 +97,38 @@ On the next visit the app reopens the snapshot (unsaved changes stay unsaved: th
 modified until saved, `Session::mark_unsaved`, so File ▸ New, Open, Close Project and Revert still
 ask to save it first), registers every stored media file with the media pool so its footage decodes, and File ▸
 Open Recent reopens saved projects from storage. Without a snapshot (first visit) it opens the
-demo project. Render outputs are not stored: they download.
+demo project. Render outputs download and stay in the page's file table for the current
+session so you can import them. They do not persist across visits.
+
+### Render downloads
+
+Strict renders hold each output segment until it succeeds. Without Segment
+Sequences or Segment Movie Files, the whole output module is one segment. The
+browser limits each segment to 256 MiB of encoded media, including all of its
+frames. If a segment is too large, it fails before sending any media, and earlier
+segments of the same item that already succeeded remain in **Render Downloads**.
+A diagnostic log can still download. Shorten the range, reduce the frame size, use
+a more compressed format or use a smaller segment size. The worker sends each
+completed segment separately, as its own download batch.
+
+A single file downloads directly. The page groups multiple files into a ZIP.
+When the estimated ZIP size exceeds 64 MiB, choose each numbered part from
+**Render Downloads**. A file larger than the limit gets its own part. Extract
+all parts to the same folder to restore the sequence.
+
+If packaging or download setup fails, use **Retry** in that window. The page
+keeps pending parts in memory even if you render to the same path again.
+Pending downloads can hold up to 512 MiB per tab, including files awaiting
+packaging. If a strict segment would exceed that limit, the render item fails
+before the page accepts any of its files. With **Allow Missing**, files already
+accepted remain available. Download or dismiss earlier parts and retry.
+Save Current Preview still writes to this tab’s file table if the preview cannot fit
+in the queue. In that case it reports that no download was offered.
+**Dismiss** discards one batch's pending parts. Stop does not discard segments
+the page already received, even if the item then shows User Stopped: dismiss
+them in **Render Downloads**. Reloading the page clears all of them.
+An automatic download stays available for **Retry** until you request it manually
+or dismiss it. Check the browser’s downloads before dismissing a batch.
 
 ### Background jobs: Web Workers
 
@@ -149,7 +181,11 @@ of the project:
    when their length is unchanged; a slider drag sends a few hundred bytes, not the project).
 2. Then the render request (`FrameMsg::Render`: revision, comp, time, render options). The worker
    renders on its CPU renderer and posts the frame back as premultiplied RGBA8 in a transferred
-   buffer (`FrameReply::Frame`); the page puts it in the frame cache.
+   buffer (`FrameReply::Frame`); the page puts it in the frame cache. A request with
+   `skip_hdr_step` (a 32 bpc project while the viewer is not drawn plainly: exposure, a channel
+   view, a region of interest or the Extended Viewer) comes back as premultiplied half floats
+   instead (`half` set in the reply, `remote::f16_premultiplied`), without the HDR step, which
+   the page's display pass applies after the exposure.
 3. One frame per worker at a time, so the page always picks what renders next (the viewer's frame
    before prefetch); a request for a revision the worker does not hold is refused, a worker that
    lost its replica asks for the whole project again (`FrameReply::Resync`).
@@ -221,10 +257,9 @@ with their own memory: job workers (renders, analyses), frame workers (viewer fr
 its own GPU device) and the page. What crosses between them is explicit: project diffs, footage
 bytes, frames, Roto Brush segmentations, cache keys. The cost is memory per worker (a project
 replica, the footage it reads, a layer cache) and serial loops inside one frame (rayon's pool
-falls back to the calling thread). The page is still cross-origin isolated (`--serve` and the
-service worker send COOP / COEP), so a threaded build (`build-std` with `+atomics,+bulk-memory`,
-`wasm-bindgen-rayon`) could be added later without changing the deployment; it would parallelise
-the loops inside a frame, not replace the workers.
+falls back to the calling thread). A future shared-memory build could parallelise the loops
+inside a frame using `build-std` with `+atomics,+bulk-memory` and `wasm-bindgen-rayon`. It
+would require cross-origin isolation on every deployment that serves it.
 
 ### Media Browser
 
@@ -281,7 +316,9 @@ eframe starts on WebGPU where the browser has it (WebGL2 otherwise), and the GPU
 (`effectcraft-gpu`) runs on the same device: viewer frames are composited by compute shaders and
 drawn straight from their texture, with no readback. The Info panel's pixel readout and the
 eyedroppers read GPU frames back asynchronously (`Gpu::read_display_async`: the pixels arrive a
-frame later). On WebGL2, or without a usable adapter, everything renders on the CPU.
+frame later). Half-float frames from the workers (see above) go through the display pass on the
+page's device, on WebGPU or as a render pass on WebGL2; 8-bit frames and snapshots take the CPU
+pass. Without a usable adapter, everything renders on the CPU.
 `effectcraft.info().gpu` reports `{compositor, viewerOnGpu}`.
 
 If the page's WebGPU device is lost (a driver reset, the browser reclaiming the GPU), the canvas
@@ -333,7 +370,8 @@ pixels.
 Settings ▸ Disk ▸ Disk Cache works in the browser, backed by the **Origin Private File System**
 (`src/diskcache.rs`): viewer frames are kept under `effectcraft-cache/v1/frames/<32 hex>.ecc`
 between visits, in the desktop cache's format (`disk_cache::frame_entry`: the source files the
-frame read with their size and content hash, then 8-bit premultiplied RGBA, LZ4, a checksum),
+frame read with their size and content hash, then 8-bit premultiplied RGBA, or half floats
+(`frame_entry_f16`) for the half-float frames above, LZ4, a checksum),
 keyed by the same content hash (from memory: the comp, everything it can draw and what its
 expressions can read, frame, scale, view, render options; see
 [architecture.md](architecture.md)). The page reads an entry only while the files it lists are
@@ -397,8 +435,8 @@ and `.clear.<what>`.
 
 `manifest.webmanifest` (name, icons, standalone display) makes the app installable; `sw.js`
 precaches every file of the build into a cache named after the build's hash, serves them
-cache-first (the cached responses keep the server's COOP/COEP headers, so the page stays
-cross-origin isolated offline), and drops older caches when a new build activates. After the
+cache-first, and drops older caches when a new build activates. Cached responses preserve
+any isolation headers the server supplied. After the
 first visit the app loads without a network.
 
 ## `window.effectcraft`: the agent / test API

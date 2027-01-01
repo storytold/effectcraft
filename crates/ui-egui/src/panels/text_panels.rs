@@ -1,7 +1,8 @@
 //! Character, Paragraph and Align panels. While a text layer is edited in the viewer the
 //! Character and Paragraph panels show and change the selected text (creating style runs);
-//! otherwise they apply to the whole selected text layer.
+//! otherwise they show the first selected text layer and apply to every selected text layer.
 
+use crate::controls::EditorUi as _;
 use crate::i18n::tr;
 use effectcraft_engine::keyframe::{BaselineOption, Composer, Direction, FigureStyle, FigureWidth, Justify, Kerning, LineJoin, TextDoc};
 use effectcraft_engine::render::EvalCtx;
@@ -22,17 +23,20 @@ pub struct TextTarget {
 }
 
 impl TextTarget {
-    /// `layer.setText` params for this target.
+    /// `layer.setText` params for this target: the edited characters, else every selected text
+    /// layer.
     pub fn params(&self, mut v: serde_json::Value) -> serde_json::Value {
         v["layer"] = json!(self.layer);
-        if let Some(r) = self.range {
-            v["range"] = json!(r);
+        match self.range {
+            Some(r) => v["range"] = json!(r),
+            None => v["selected"] = json!(true),
         }
         v
     }
 }
 
-/// The edited text layer's selection, else the selected text layer's Source Text at the CTI.
+/// The edited text layer's selection, else the Source Text at the CTI of the first selected text
+/// layer that isn't locked (the first one a change reaches), or of the first when all are.
 pub fn text_target(app: &EffectcraftApp) -> Option<TextTarget> {
     let comp = app.session.active_comp()?;
     let cid = app.session.active_comp_id()?;
@@ -56,7 +60,8 @@ pub fn text_target(app: &EffectcraftApp) -> Option<TextTarget> {
         .selected_layers
         .iter()
         .filter_map(|id| comp.layer(*id))
-        .find(|l| matches!(l.source, effectcraft_engine::project::LayerSource::Text))?;
+        .filter(|l| matches!(l.source, effectcraft_engine::project::LayerSource::Text))
+        .min_by_key(|l| l.switches.locked)?;
     let ectx = EvalCtx {
         project: &app.session.project,
         comp_id: cid,
@@ -69,6 +74,23 @@ pub fn text_target(app: &EffectcraftApp) -> Option<TextTarget> {
         reads: None,
     };
     effectcraft_engine::render::text::source_text(&ectx, layer).map(|d| TextTarget { layer: layer.id.0, doc: d, range: None })
+}
+
+/// The layers an eyedropper armed on `tt` samples into: none past the edited one with a character
+/// range, else the selected text layers, in selection order, as a whole-layer change reaches them
+/// (`layer.setText` leaves the locked ones alone).
+fn pick_layers(app: &EffectcraftApp, tt: &TextTarget) -> Vec<u64> {
+    let Some(comp) = app.session.active_comp().filter(|_| tt.range.is_none()) else {
+        return Vec::new();
+    };
+    app.session
+        .state
+        .selected_layers
+        .iter()
+        .filter_map(|id| comp.layer(*id))
+        .filter(|l| matches!(l.source, effectcraft_engine::project::LayerSource::Text))
+        .map(|l| l.id.0)
+        .collect()
 }
 
 /// A small toggle button at `r` showing `label` (semibold 13 when `bold`, else 12), filled with
@@ -231,9 +253,9 @@ fn stroke_order_field(
         Some(i @ (3 | 4)) => Some(i as u32 - 2),
         Some(i) => {
             actions.push(json!({"strokeOverFill": i == 1}));
-            // A per-character order puts the layer back on the Per Character Palette, or it
-            // would have no visible effect.
-            (fill_stroke != 0).then_some(0)
+            // A per-character order puts the layers back on the Per Character Palette, or it
+            // would have no visible effect (on another selected layer too, whatever this one's).
+            Some(0)
         }
         None => None,
     }
@@ -256,7 +278,16 @@ fn line_join_field(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painte
 /// Sets the layer's More Options > Fill & Stroke to `v` together with the per-character order
 /// it changes, as one undo step.
 fn apply_layer_fill_stroke(app: &mut EffectcraftApp, ctx: &egui::Context, tt: &TextTarget, v: u32, actions: Vec<serde_json::Value>) {
-    let set = json!({"command": "prop.set", "params": {"layer": tt.layer, "path": "text/moreOptions/fillStroke", "value": v}});
+    let mut params = json!({"layer": tt.layer, "path": "text/moreOptions/fillStroke", "value": v});
+    if tt.range.is_none() {
+        params["selected"] = json!(true);
+        // `prop.set` writes the layer it names, locked or not: name one `selected` may change.
+        let comp = app.session.active_comp();
+        let mut selected = app.session.state.selected_layers.iter().filter_map(|id| comp?.layer(*id));
+        let Some(l) = selected.find(|l| matches!(l.source, effectcraft_engine::project::LayerSource::Text) && !l.switches.locked) else { return };
+        params["layer"] = json!(l.id.0);
+    }
+    let set = json!({"command": "prop.set", "params": params});
     let steps: Vec<serde_json::Value> =
         std::iter::once(set).chain(actions.into_iter().map(|a| json!({"command": "layer.setText", "params": tt.params(a)}))).collect();
     if let Err(e) = crate::menus::invoke(app, ctx, "engine.batch", json!({"steps": steps, "label": "Stroke Order"})) {
@@ -349,7 +380,7 @@ pub fn character(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 app.ui.status.clear();
             } else if let Some(tt) = &target {
                 app.ui.fx_pick = None;
-                app.ui.text_color_pick = Some(TextColorPick { layer: tt.layer, field: key.into(), range: tt.range });
+                app.ui.text_color_pick = Some(TextColorPick { layer: tt.layer, field: key.into(), range: tt.range, layers: pick_layers(app, tt) });
                 app.ui.status = crate::i18n::tr_args("Click in the Composition panel to sample text {}", &[&label]);
             }
         }
@@ -377,11 +408,13 @@ pub fn character(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     y += 32.0;
     // Ligatures.
     let lr = Rect::from_min_size(pos2(x0, y), vec2(14.0, 14.0));
-    if ui.add_enabled_ui(enabled, |ui| widgets::checkbox(ui, lr, doc.ligatures, &t, egui::Id::unique("char-ligatures"))).inner.changed() && enabled {
+    let label = p.text(pos2(x0 + 20.0, y + 7.0), Align2::LEFT_CENTER, tr("Ligatures"), Tokens::ui(11.5), t.text_dim);
+    if ui.add_enabled_ui(enabled, |ui| widgets::checkbox_labelled(ui, lr, label, doc.ligatures, &t, egui::Id::unique("char-ligatures"))).inner.changed()
+        && enabled
+    {
         actions.push(json!({"ligatures": !doc.ligatures}));
     }
     app.auto.add("character.ligatures", lr, "Ligatures");
-    p.text(pos2(x0 + 20.0, y + 7.0), Align2::LEFT_CENTER, tr("Ligatures"), Tokens::ui(11.5), t.text_dim);
     // OpenType: a popup with the font's layout features (like the Character panel's OpenType menu).
     let or = Rect::from_min_size(pos2(sr.max.x + 6.0, sr.min.y), vec2(78.0, 22.0));
     let opop = egui::Id::unique("char-opentype-pop");
@@ -401,11 +434,17 @@ pub fn character(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 .enumerate()
         {
             let cr = Rect::from_min_size(pos2(x0 + i as f32 * 120.0, y), vec2(14.0, 14.0));
-            if ui.add_enabled_ui(enabled, |ui| widgets::checkbox(ui, cr, on, &t, egui::Id::unique(("char-vert", key)))).inner.changed() && enabled {
+            let right = widgets::column_right(i, cr.min.x, 116.0);
+            let text = widgets::label_painter(&p, right).text(pos2(cr.max.x + 6.0, y + 7.0), Align2::LEFT_CENTER, label, Tokens::ui(11.0), t.text_dim);
+            if ui
+                .add_enabled_ui(enabled, |ui| widgets::checkbox_labelled_within(ui, cr, text, right, on, &t, egui::Id::unique(("char-vert", key))))
+                .inner
+                .changed()
+                && enabled
+            {
                 actions.push(json!({key: !on}));
             }
             app.auto.add(&format!("character.{key}"), cr, label);
-            p.text(pos2(cr.max.x + 6.0, y + 7.0), Align2::LEFT_CENTER, label, Tokens::ui(11.0), t.text_dim);
         }
     }
     // Variable Font Axes: one value per axis of a variable font (`character.axis.<tag>`).
@@ -441,16 +480,16 @@ pub fn character(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         }
         y += 20.0 + axes.len().div_ceil(2) as f32 * 24.0;
     }
-    // (Room for the status line at the bottom.)
+    // The status follows the final control and scrolls with the content.
     scroll.end(ui, &mut app.auto, "character.scroll", y + 44.0 - top, &t);
     match &target {
         None => {
-            p.text(pos2(rect.center().x, rect.max.y - 20.0), Align2::CENTER_CENTER, tr("Select a text layer"), Tokens::ui(11.0), t.text_faint);
+            p.text(pos2(rect.center().x, y + 26.0), Align2::CENTER_CENTER, tr("Select a text layer"), Tokens::ui(11.0), t.text_faint);
         }
         Some(tt) if tt.range.is_some() => {
             let [a, b] = tt.range.unwrap_or_default();
             let msg = if a == b { "Editing: caret (applies to typed text)".to_string() } else { format!("Editing: {} characters selected", b - a) };
-            p.text(pos2(x0, rect.max.y - 14.0), Align2::LEFT_CENTER, msg, Tokens::ui(10.5), t.text_faint);
+            p.text(pos2(x0, y + 26.0), Align2::LEFT_CENTER, msg, Tokens::ui(10.5), t.text_faint);
         }
         _ => {}
     }
@@ -481,7 +520,7 @@ fn opentype_popup(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui::Id, pos
     let area = egui::Area::new(id.with("area")).order(egui::Order::Foreground).fixed_pos(pos).show(ui.ctx(), |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             ui.set_min_width(230.0);
-            ui.label(egui::RichText::new(format!("{} {}", doc.font, doc.style)).small().color(t.text_dim));
+            ui.caption(egui::RichText::new(format!("{} {}", doc.font, doc.style)).small().color(t.text_dim));
             let toggles: [(&str, &str, bool, &[&str]); 12] = [
                 ("ligatures", "Standard Ligatures", doc.ligatures, &["liga", "clig"]),
                 ("discretionaryLigatures", "Discretionary Ligatures", o.discretionary_ligatures, &["dlig"]),
@@ -505,14 +544,14 @@ fn opentype_popup(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui::Id, pos
                     (false, true) => format!("{label}  (synthesized)"),
                     (false, false) => format!("{label}  (not in font)"),
                 };
-                let r = ui.selectable_label(on, egui::RichText::new(text).color(if avail { t.text } else { t.text_faint }));
+                let r = ui.add(crate::controls::Action::choice(on, text).ink(if avail { t.text } else { t.text_faint }));
                 rects.push((format!("character.opentype.{key}"), r.rect, label.to_string()));
                 if r.clicked() {
                     actions.push(json!({key: !on}));
                 }
             }
-            ui.separator();
-            ui.label(egui::RichText::new(tr("Figures")).small().color(t.text_dim));
+            ui.rule();
+            ui.caption(egui::RichText::new(tr("Figures")).small().color(t.text_dim));
             let figs = [
                 ("default", "Default Figure Style", FigureStyle::Default, FigureWidth::Default),
                 ("tabularLining", "Tabular Lining", FigureStyle::Lining, FigureWidth::Tabular),
@@ -522,23 +561,22 @@ fn opentype_popup(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui::Id, pos
             ];
             for (key, label, st, fw) in figs {
                 let on = o.figure_style == st && o.figure_width == fw;
-                let r = ui.selectable_label(on, label);
+                // egui's selectable label in the text ink where egui put it, as the feature rows above (`Action::ink`).
+                let r = ui.add(crate::controls::Action::choice(on, label).ink(t.text));
                 rects.push((format!("character.opentype.figures.{key}"), r.rect, label.to_string()));
                 if r.clicked() {
                     actions.push(json!({"figures": key}));
                 }
             }
-            ui.separator();
-            ui.label(egui::RichText::new(tr("Stylistic Sets")).small().color(t.text_dim));
+            ui.rule();
+            ui.caption(egui::RichText::new(tr("Stylistic Sets")).small().color(t.text_dim));
             egui::Grid::new(id.with("sets")).spacing(vec2(3.0, 3.0)).show(ui, |ui| {
                 for n in 1..=20u32 {
                     let key = format!("ss{n:02}");
                     let on = o.stylistic_set(n);
                     let avail = has(&key);
-                    let r = ui.add_sized(
-                        vec2(38.0, 20.0),
-                        egui::Button::selectable(on, egui::RichText::new(format!("{n}")).color(if avail || on { t.text } else { t.text_faint })),
-                    );
+                    let r = ui
+                        .add_sized(vec2(38.0, 20.0), crate::controls::Action::choice(on, format!("{n}")).ink(if avail || on { t.text } else { t.text_faint }));
                     rects.push((format!("character.opentype.{key}"), r.rect, format!("Stylistic Set {n}")));
                     if r.clicked() {
                         actions.push(json!({key: !on}));
@@ -705,15 +743,17 @@ pub fn paragraph(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     y += 30.0;
     let hr = Rect::from_min_size(pos2(x0, y), vec2(14.0, 14.0));
-    if ui.add_enabled_ui(enabled, |ui| widgets::checkbox(ui, hr, doc.hanging_punctuation, &t, egui::Id::unique("para-hanging"))).inner.changed() && enabled {
+    let label = p.text(pos2(x0 + 20.0, y + 7.0), Align2::LEFT_CENTER, tr("Roman Hanging Punctuation"), Tokens::ui(11.5), t.text_dim);
+    if ui.add_enabled_ui(enabled, |ui| widgets::checkbox_labelled(ui, hr, label, doc.hanging_punctuation, &t, egui::Id::unique("para-hanging"))).inner.changed()
+        && enabled
+    {
         actions.push(json!({"hangingPunctuation": !doc.hanging_punctuation}));
     }
     app.auto.add("paragraph.hangingPunctuation", hr, "Roman Hanging Punctuation");
-    p.text(pos2(x0 + 20.0, y + 7.0), Align2::LEFT_CENTER, tr("Roman Hanging Punctuation"), Tokens::ui(11.5), t.text_dim);
-    // (Room for the status line at the bottom.)
+    // The hint follows the final control and scrolls with the content.
     scroll.end(ui, &mut app.auto, "paragraph.scroll", y + 44.0 - top, &t);
     if !enabled {
-        p.text(pos2(rect.center().x, rect.max.y - 20.0), Align2::CENTER_CENTER, tr("Select a text layer"), Tokens::ui(11.0), t.text_faint);
+        p.text(pos2(rect.center().x, y + 26.0), Align2::CENTER_CENTER, tr("Select a text layer"), Tokens::ui(11.0), t.text_faint);
     }
     let Some(tt) = target else { return };
     for a in actions {
@@ -773,12 +813,14 @@ pub(super) fn font_picker(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui:
     // The font field itself becomes editable. The popup contains only results.
     let arrow = Rect::from_min_max(pos2(rect.max.x - 22.0, rect.min.y), rect.max);
     let edit_rect = Rect::from_min_max(rect.min, pos2(arrow.min.x, rect.max.y));
-    let search = ui.put(edit_rect, egui::TextEdit::singleline(&mut state.query).id(search_id).hint_text(current).font(Tokens::ui(12.0)));
+    let escape = escape || crate::framework::field_escape(ui.ctx());
+    let edit = crate::controls::Input::new(&mut state.query).hint_text(current).up_down_reports().at(ui, search_id, edit_rect, fresh);
+    let search = edit.response;
+    let up = up || edit.up_down == Some(true);
+    let down = down || edit.up_down == Some(false);
+    let enter = enter || edit.submitted;
+    let escape = escape || edit.escaped;
     app.auto.add(&format!("{auto}.search"), search.rect, "Search fonts");
-    if fresh {
-        search.request_focus();
-    }
-    ui.memory_mut(|m| m.set_focus_lock_filter(search_id, egui::EventFilter { vertical_arrows: true, escape: true, ..Default::default() }));
     if widgets::icon_button(ui, arrow, crate::icons::Icon::ChevronDown, false, &t, id.with("arrow"))
         .on_hover_text(crate::i18n::tr("Close font search"))
         .clicked()
@@ -787,7 +829,7 @@ pub(super) fn font_picker(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui:
             d.insert_temp(id.with("open"), false);
             d.remove::<FontSearch>(state_id);
         });
-        ui.memory_mut(|m| m.surrender_focus(search_id));
+        crate::controls::release_input(ui.ctx(), search_id);
         return None;
     }
     app.auto.add(&format!("{auto}.toggle"), arrow, "Close font list");
@@ -818,7 +860,7 @@ pub(super) fn font_picker(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui:
         // The native checkbox can take focus on release after changing on press.
         // Typing goes on into the search field after either event.
         if toggled || row.clicked() {
-            ui.memory_mut(|m| m.request_focus(search_id));
+            craft_ui::runtime::focus::request(ui.ctx(), craft_ui::runtime::focus::FocusTarget::Id(search_id));
         }
         let query = state.query.trim().to_lowercase();
         let mut seen = std::collections::HashSet::new();
@@ -861,18 +903,18 @@ pub(super) fn font_picker(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui:
         }
         let mut chosen = entered;
         if filtered.is_empty() {
-            let r = ui.label(tr("No matching fonts"));
+            let r = ui.caption(tr("No matching fonts"));
             app.auto.add(&format!("{auto}.empty"), r.rect, "No matching fonts");
         }
         let mut was_recent = false;
         for (index, r) in filtered.iter().enumerate() {
             if all && was_recent && !r.recent {
-                ui.separator();
+                ui.rule();
             }
             was_recent = r.recent;
             let row_width = ui.available_width();
             let label_width = if preview { (row_width - 100.0).max(40.0) } else { row_width };
-            let resp = ui.add_sized([row_width, 24.0], egui::Button::selectable(index == selected, ""));
+            let resp = ui.add_sized([row_width, 24.0], crate::controls::Action::choice(index == selected, "").plate());
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), index == selected, &r.display));
             let label_rect = Rect::from_min_size(resp.rect.min + vec2(5.0, 0.0), vec2(label_width - 5.0, resp.rect.height()));
             let name = drawn_font_name(ui.ctx(), r);
@@ -923,7 +965,7 @@ pub(super) fn font_picker(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui:
             d.insert_temp(id.with("open"), false);
             d.remove::<FontSearch>(state_id);
         });
-        ui.memory_mut(|m| m.surrender_focus(search_id));
+        crate::controls::release_input(ui.ctx(), search_id);
     } else {
         ui.data_mut(|d| d.insert_temp(state_id, state));
     }
@@ -933,7 +975,7 @@ pub(super) fn font_picker(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: egui:
 /// Align panel: Align Layers to Selection / Composition, the six align buttons and the six
 /// Distribute Layers buttons. Buttons run `layer.align {edge, to}` and `layer.distribute
 /// {mode}` on the selected layers.
-pub fn align(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
+pub fn align(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -> f32 {
     let t = app.tokens;
     let p = ui.painter().with_clip_rect(rect);
     let x0 = rect.min.x + 10.0;
@@ -983,6 +1025,7 @@ pub fn align(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             app.ui.status = e.to_string();
         }
     }
+    y
 }
 
 fn align_tip(kind: &str, op: &str) -> String {
@@ -1121,6 +1164,55 @@ fn header_menu<H, R>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_text_panels_keep_hints_and_editing_status_clear_of_controls() {
+        for (panel, editing) in [("character", false), ("character", true), ("paragraph", false)] {
+            let mut session = effectcraft_engine::Session::default();
+            if editing {
+                session.execute("comp.new", json!({"name": "Type", "width": 640, "height": 360, "duration": 2})).unwrap();
+                let layer = session.execute("layer.newText", json!({"text": "Text"})).unwrap()["layer"].as_u64().unwrap();
+                session.execute("text.edit", json!({"layer": layer, "caret": 1})).unwrap();
+            }
+            let mut app = EffectcraftApp::new(session);
+            let ctx = egui::Context::default();
+            crate::framework::install_headless(&ctx);
+            crate::theme::install(&ctx, &app.tokens, "en");
+            for height in [100.0, 150.0, 190.0, 200.0, 250.0, 300.0, 380.0, 500.0] {
+                app.auto.elements.clear();
+                let area = Rect::from_min_size(pos2(20.0, 20.0), vec2(300.0, height));
+                let mut output =
+                    ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 800.0))), ..Default::default() }, |ui| {
+                        if panel == "character" { character(&mut app, ui, area) } else { paragraph(&mut app, ui, area) }
+                    });
+                output.textures_delta.clear();
+                let mut status_visible = false;
+                for shape in &output.shapes {
+                    let egui::Shape::Text(text) = &shape.shape else { continue };
+                    if text.galley.text() != "Select a text layer" && !text.galley.text().starts_with("Editing:") {
+                        continue;
+                    }
+                    let visible = Rect::from_min_size(text.pos, text.galley.size()).intersect(shape.clip_rect);
+                    if !visible.is_positive() {
+                        continue;
+                    }
+                    status_visible = true;
+                    for control in app.auto.elements.iter().filter(|e| e.id.starts_with(panel) && !e.id.ends_with(".scroll")) {
+                        let [x, y, w, h] = control.rect;
+                        let control_rect = Rect::from_min_size(pos2(x, y), vec2(w, h)).intersect(area);
+                        assert!(
+                            !control_rect.is_positive() || !visible.intersects(control_rect),
+                            "{panel}, editing={editing}, height={height}: status {visible:?} overlaps {} {control_rect:?}",
+                            control.id
+                        );
+                    }
+                }
+                if height == 500.0 {
+                    assert!(status_visible, "{panel}, editing={editing}: the status remains available below the controls");
+                }
+            }
+        }
+    }
 
     /// #577: every font's "Sample" preview lands inside its row's preview box: at its natural size
     /// when it fits, else scaled down; nothing for no outlines.

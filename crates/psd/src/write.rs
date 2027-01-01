@@ -331,7 +331,7 @@ fn linked_block(files: &[(String, String, [u8; 4], Vec<u8>)]) -> Vec<u8> {
     out
 }
 
-// ---------------------------------------------------------------- block helpers
+// block helpers
 
 /// `SoLd`: a placed layer showing linked file `uuid` (content `size` pixels) with its corners at
 /// `quad` (top-left, top-right, bottom-right, bottom-left).

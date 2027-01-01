@@ -355,7 +355,7 @@ impl Doc {
     }
 }
 
-// ---------------------------------------------------------------- styles
+// styles
 
 #[cfg(test)]
 use craft_svg::simple_css::{MAX_CSS_DECLARATIONS, MAX_CSS_SELECTORS};

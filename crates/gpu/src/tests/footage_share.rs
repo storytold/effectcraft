@@ -125,6 +125,37 @@ fn three_layers_of_one_footage_frame_upload_once() {
     check_cpu("shared picture with an effect input", &s, &src, opts(), t, &on);
 }
 
+#[test]
+fn converted_footage_uploads_once_and_reinterpreting_the_source_replaces_it() {
+    let Some(g) = gpu() else { return };
+    let src = Kept::default();
+    let (mut s, fid) = shared_scene(BitDepth::Bpc32, 3);
+    s.p.settings.working_space = Some(ColorSpace::Rec2020);
+    let t = Tick::from_seconds_f64(0.2);
+    let (first, copies, uploads, copied) = render_both(g, &s, &src, opts(), t);
+    assert_eq!((uploads, copied), (1, 3), "the three managed layers share one converted upload");
+    assert!(first.data == copies.data, "sharing changed the converted pixels");
+    check_cpu("shared managed picture", &s, &src, opts(), t, &first);
+
+    // Kept still returns the same decoded Arc. A different interpretation needs a different
+    // conversion and must not hit the texture uploaded for the one before: another profile, and
+    // HLG without and with the tone map, which differ in nothing but the tone map.
+    let mut before = first;
+    for (what, profile, tone_map) in
+        [("profile", ColorSpace::DisplayP3, false), ("HLG profile", ColorSpace::Rec2100Hlg, false), ("tone map", ColorSpace::Rec2100Hlg, true)]
+    {
+        let ItemKind::Footage(f) = &mut s.p.item_mut(fid).unwrap().kind else { panic!("footage") };
+        f.color_profile = Some(profile);
+        f.tone_map_hdr = tone_map;
+        let (now, copies, uploads, _) = render_both(g, &s, &src, opts(), t);
+        assert_eq!(uploads, 1, "{what}: the new conversion uploads once");
+        assert!(now.data != before.data, "{what}: the edit must change the colours");
+        assert!(now.data == copies.data, "{what}: sharing reused stale colours");
+        check_cpu(&format!("shared picture after a {what} change"), &s, &src, opts(), t, &now);
+        before = now;
+    }
+}
+
 /// The frame is bit-identical with shared pictures on and off wherever they apply or not: every
 /// bit depth, colour management and linear blending, half resolution, a track matte, Preserve
 /// Transparency, motion blur, masks, layer styles and a proxy.
@@ -187,8 +218,8 @@ fn picture_cache_drops_textures_of_dropped_pictures() {
     let before = g.ctx.picture_entries();
     for i in 0..6 {
         let img = Arc::new(pattern(i, 64, 64));
-        let up = g.ctx.upload_picture(&img).expect("upload");
-        let again = g.ctx.upload_picture(&img).expect("upload");
+        let up = g.ctx.upload_picture(&img, None).expect("upload");
+        let again = g.ctx.upload_picture(&img, None).expect("upload");
         assert!(up.texture == again.texture, "the same picture uploaded twice");
         drop((up, again, img));
     }

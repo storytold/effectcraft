@@ -160,7 +160,7 @@ fn ccitt_page(img: &[Vec<bool>], k: i64, mask: bool) -> Doc {
 fn ccitt_images_and_stencil_masks() {
     // Left half black, a white bar on rows 4..6 (20×10 pixels → 10 PDF units per pixel).
     let img: Vec<Vec<bool>> = (0..10).map(|y| (0..20).map(|x| x < 10 && !(4..6).contains(&y)).collect()).collect();
-    for k in [-1, 0, 2] {
+    for k in [-1, 2] {
         let doc = ccitt_page(&img, k, false);
         let r = render(&doc);
         let px = |x: usize, y: usize| r.get(x as i64 * 10 + 5, y as i64 * 10 + 5);

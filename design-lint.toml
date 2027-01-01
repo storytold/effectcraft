@@ -1,0 +1,7 @@
+# What `cargo xtask widgets` reads with the suite's checker (craft-design-lint): literal sizes, named colour
+# constants, style changes and stock tooltips in the UI sources. A finding that must stay carries a
+# `// design: allow(<reason>)` marker; the rest are held at the counts in `design-lint.baseline.toml`.
+[lint]
+paths = ["crates/ui-egui/src", "apps/effectcraft-web/src"]
+include-tests = false
+deny-unused = true

@@ -45,9 +45,13 @@ fn small_mp4() -> Option<PathBuf> {
         return Some(out);
     }
     if !Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success()) {
+        crate::ffmpeg_skip("ffmpeg not found: skipping");
         return None;
     }
-    let enc = h264_encoder()?;
+    let Some(enc) = h264_encoder() else {
+        crate::ffmpeg_skip("ffmpeg has no H.264 encoder: skipping");
+        return None;
+    };
     std::fs::create_dir_all(fixtures()).unwrap();
     let tmp = fixtures().join(format!("in_place_tmp_{}.mp4", std::process::id()));
     let st = Command::new("ffmpeg")
@@ -59,7 +63,7 @@ fn small_mp4() -> Option<PathBuf> {
         .unwrap();
     if !st.success() {
         let _ = std::fs::remove_file(&tmp);
-        eprintln!("this ffmpeg build cannot make in_place_small.mp4: skipping");
+        crate::ffmpeg_skip("this ffmpeg build cannot make in_place_small.mp4: skipping");
         return None;
     }
     std::fs::rename(&tmp, &out).unwrap();
@@ -102,8 +106,8 @@ fn a_long_movie_is_read_in_place_not_whole() {
         eprintln!("{log}");
         return;
     }
+    // `small_mp4` has printed why it made no movie.
     let Some(small) = small_mp4() else {
-        eprintln!("ffmpeg not found: skipping");
         return;
     };
     // The same movie with 256 MiB of padding after its boxes.
