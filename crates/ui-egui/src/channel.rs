@@ -68,6 +68,7 @@ pub fn stable_services_allowed() -> bool {
 static PROFILE_PRESETS: OnceLock<PathBuf> = OnceLock::new();
 
 pub fn set_profile_presets(dir: PathBuf) {
+    effectcraft_engine::launcher::set_profile_presets(dir.clone());
     let _ = PROFILE_PRESETS.set(dir);
 }
 

@@ -4,7 +4,7 @@ use super::*;
 /// Put `width` × `height` straight-alpha RGBA8 pixels on the system clipboard (Composition ▸ Copy
 /// Frame to Clipboard). The pixel count is checked first: egui's image constructor panics on a
 /// size that doesn't match its buffer.
-pub(super) fn copy_image(ctx: &egui::Context, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+pub(crate) fn copy_image(ctx: &egui::Context, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
     let (w, h) = (width as usize, height as usize);
     if w == 0 || h == 0 || w.checked_mul(h).and_then(|n| n.checked_mul(4)) != Some(rgba.len()) {
         return Err(format!("cannot copy a malformed {width}×{height} image to the clipboard"));

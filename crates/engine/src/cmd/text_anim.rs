@@ -490,6 +490,12 @@ fn carry_cursor_paint(animator: &mut PropGroup, prior: &[(&str, Property)]) {
 }
 
 fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
+    apply_with_merge(s, p, None)
+}
+
+/// `layer.applyTextPreset` with an optional undo merge key: Quick Launcher applies one preset
+/// to several text layers under one key so one Undo reverts all of them.
+pub(crate) fn apply_with_merge(s: &mut Session, p: &Value, merge: Option<&str>) -> Result<Value> {
     const C: &str = "layer.applyTextPreset";
     let (cid, lid) = layer_p(s, p, C)?;
     let want = str_p(p, "preset").ok_or_else(|| bad(C, "`preset` id or name required"))?.to_string();
@@ -532,7 +538,7 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
     let prior_paint = prior_cursor_paint(layer, cursor_bindings.as_ref());
     let preserve_disabled_source_expr = source_expr.as_ref().is_some_and(|expr| !expr.enabled);
     let now = s.time();
-    let uids = s.edit(&format!("Apply Text Preset {name}"), None, |proj, _| {
+    let uids = s.edit(&format!("Apply Text Preset {name}"), merge, |proj, _| {
         let mut next = proj.next_id;
         let mut ids = Ids(&mut next);
         let l = layer_mut(proj, cid, lid)?;

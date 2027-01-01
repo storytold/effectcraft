@@ -9,7 +9,13 @@ impl Session {
     /// commands it runs in turn are part of it and aren't checked again.
     pub fn execute(&mut self, id: &str, params: Value) -> Result<Value> {
         if let Some(gate) = self.command_gate.take() {
-            let r = gate(self, id, &params).map_err(EngineError::Other).and_then(|()| self.execute(id, params));
+            let checked = gate(self, id, &params).map_err(EngineError::Other);
+            let r = checked.and_then(|()| {
+                self.active_gate = Some(gate.clone());
+                let r = self.execute(id, params);
+                self.active_gate = None;
+                r
+            });
             self.command_gate = Some(gate);
             return r;
         }
@@ -91,9 +97,16 @@ impl Session {
     }
 
     /// Runs the [`Session::command_gate`] on a command that doesn't go through
-    /// [`Session::execute`] (the UI's own ids); `Ok` without a gate.
+    /// [`Session::execute`] (the UI's own ids), or the gate of the command currently running
+    /// on a file it resolves itself (a favorite's preset path); `Ok` without a gate.
     pub fn check_gate(&mut self, id: &str, params: &Value) -> std::result::Result<(), String> {
-        let Some(gate) = self.command_gate.take() else { return Ok(()) };
+        let gate = match self.command_gate.take() {
+            Some(gate) => gate,
+            None => match self.active_gate.clone() {
+                Some(gate) => return gate(self, id, params),
+                None => return Ok(()),
+            },
+        };
         let r = gate(self, id, params);
         self.command_gate = Some(gate);
         r
