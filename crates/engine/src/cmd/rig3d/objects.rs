@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use effectcraft_model::Model;
 use effectcraft_project::Node;
 
-use super::from_model::{Played, Pose, key};
+use super::from_model::{Played, Pose, key, key_all};
 use super::{
     AutoOrient, Comp, EngineError, Env, Ids, ItemKind, KV, Layer, LayerId, LayerSource, Mat4, Project, Result, Session, Value, arr, bad, build, comp_id, json,
     model_layers, set, vec3,
@@ -15,7 +15,9 @@ use crate::cmd::layer::insert_layer_at;
 
 /// The most layers one command makes.
 const MAX_LAYERS: usize = 1000;
-/// The most layers a layer is parented through: positions are worked out through 64 parents.
+/// The most parents a layer's place is worked out through.
+const MAX_PARENTS: usize = 64;
+/// The most of them that are parts of the model.
 const MAX_DEPTH: usize = 32;
 
 /// A layer to make: an object, or a group (an empty) that objects hang from.
@@ -37,8 +39,15 @@ struct Whole {
     parts: Vec<(Part, Vec<Pose>)>,
 }
 
-/// The parts of a model, parents before children, and the names of its objects.
-fn parts(m: &Model) -> (Vec<Part>, Vec<String>) {
+/// How many layers `layer` hangs from, counted to just past [`MAX_PARENTS`].
+fn parents(comp: &Comp, layer: &Layer) -> usize {
+    let above = |l: &&Layer| l.parent.and_then(|p| comp.layer(p));
+    std::iter::successors(above(&layer), above).take(MAX_PARENTS + 1).count()
+}
+
+/// The parts of a model, parents before children and at most `max_depth` in a row, and the names
+/// of its objects.
+fn parts(m: &Model, max_depth: usize) -> (Vec<Part>, Vec<String>) {
     let reached = m.reached();
     let objects = m.objects();
     let number: HashMap<usize, u32> = objects.iter().zip(1..).map(|((n, _), k)| (*n, k)).collect();
@@ -60,13 +69,13 @@ fn parts(m: &Model) -> (Vec<Part>, Vec<String>) {
         let object = number.get(&n).copied();
         let skinned = m.is_skinned(n);
         // Bones stay in the file; what hangs from one is keyed along with it.
-        let group = groups.contains(&n) && !bones.contains(&n) && depth < MAX_DEPTH;
+        let group = groups.contains(&n) && !bones.contains(&n) && depth < max_depth;
         if object.is_some() || group {
             let name = object.map_or(&node.name, |k| &objects[k as usize - 1].1);
             let name = if name.trim().is_empty() { format!("Group {}", n + 1) } else { name.clone() };
             out.push(Part { node: n, name, object, parent: above.filter(|_| !skinned), skinned });
             // What hangs deeper is keyed relative to the last parent.
-            if !skinned && depth < MAX_DEPTH {
+            if !skinned && depth < max_depth {
                 above = Some(out.len() - 1);
                 depth += 1;
             }
@@ -94,9 +103,9 @@ fn square(m: &Mat4) -> bool {
 }
 
 fn place(l: &mut Layer, poses: &[Pose]) {
-    key(l, "transform/position", poses, |p| KV::Vec3(arr(p.eye)));
+    key_all(l, "transform/position", poses, |p| KV::Vec3(arr(p.eye)));
     key(l, "transform/orientation", poses, |p| KV::Vec3(p.orientation()));
-    key(l, "transform/scale", poses, |p| KV::Vec3(arr(p.scale * 100.0)));
+    key_all(l, "transform/scale", poses, |p| KV::Vec3(arr(p.scale * 100.0)));
 }
 
 /// A copy of model layer `whole` that shows object `shown`, with a Transform of its own.
@@ -149,13 +158,18 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let mut found: Vec<Whole> = vec![];
     let (mut layers, mut count) = (0usize, 0usize);
     let (mut boned, mut left_out) = (false, false);
+    let mut own_clip: Vec<String> = vec![];
     let skewed = std::cell::RefCell::new(Vec::<String>::new());
     for id in &ids {
         let l = comp.layer(*id).ok_or(EngineError::NoComp)?;
         let LayerSource::Model { item } = l.source else { continue };
         let Some(ItemKind::Footage(f)) = s.project.item(item).map(|i| &i.kind) else { continue };
         let Some(m) = s.footage.model(item, f) else { return Err(bad(CMD, format!("can't read the model of `{}`", l.name))) };
-        let (parts, objects) = parts(&m);
+        // Each part hangs from the model layer, and so from all that one hangs from.
+        let Some(room) = MAX_PARENTS.checked_sub(parents(&comp, l) + 1) else {
+            return Err(bad(CMD, format!("`{}` hangs from too many layers (at most {}): parent it to fewer first", l.name, MAX_PARENTS - 1)));
+        };
+        let (parts, objects) = parts(&m, room.min(MAX_DEPTH));
         boned |= parts.iter().any(|p| p.skinned);
         left_out |= m.nodes.iter().any(|n| n.camera.is_some() || n.light.is_some());
         layers += parts.len();
@@ -178,6 +192,9 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
                     to_parent_layer(m, l.props.sub("geometryOptions").map_or(1.0, |g| ctx.f(l, g, "unitScale", 1.0)))
                 })?
             };
+            if !part.skinned && played.moves_by_another(part.node) {
+                own_clip.push(part.name.clone());
+            }
             posed.push((part, poses));
         }
         if !posed.is_empty() {
@@ -217,6 +234,9 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let mut warnings = vec![];
     if let Some(first) = skewed.first() {
         warnings.push(format!("{} object(s) lean in a way a layer can't, so they look different (first: {first})", skewed.len()));
+    }
+    if let Some(first) = own_clip.first() {
+        warnings.push(format!("{} object(s) move by an animation of their own, which the whole model didn't play (first: {first})", own_clip.len()));
     }
     if boned {
         warnings.push("bones don't become layers (geometryOptions/animation plays them)".into());

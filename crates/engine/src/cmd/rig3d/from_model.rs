@@ -52,11 +52,14 @@ impl Pose {
         let axis = |x, y, z| w.apply_vec(vec3(x, y, z));
         let (right, up, back) = (axis(1.0, 0.0, 0.0), axis(0.0, 1.0, 0.0), axis(0.0, 0.0, 1.0));
         let mirrored = right.cross(up).dot(back) < 0.0;
+        // What is flat along one axis still turns: the other two say which way that one goes.
+        let or = |v: Vec3, others: Vec3| if v.length() > 0.0 { v.normalize() } else { others.normalize() };
+        let (to_back, to_up) = (or(back, right.cross(up)), or(up, back.cross(right)));
         Pose {
             time,
             eye: w.apply(Vec3::ZERO),
-            fwd: (back * -1.0).normalize(),
-            down: (up * -1.0).normalize(),
+            fwd: to_back * -1.0,
+            down: to_up * -1.0,
             scale: vec3(if mirrored { -right.length() } else { right.length() }, up.length(), back.length()),
             cut,
         }
@@ -145,6 +148,11 @@ impl<'a> Played<'a> {
         self.motions.iter().filter_map(|(_, all)| all.get(&node)).any(|m| self.switches || m.clips().next().is_some())
     }
 
+    /// Whether another animation than the one the layer plays moves the node: a clip of its own.
+    pub fn moves_by_another(&self, node: usize) -> bool {
+        self.motions.iter().filter_map(|(playing, all)| Some((playing, all.get(&node)?))).any(|(playing, m)| m.clips().any(|c| Some(c) != *playing))
+    }
+
     /// Where `place` puts the node, given its matrix: on every frame when `every`, else at the
     /// current time. `count` adds up the positions.
     pub fn poses(&self, node: usize, every: bool, count: &mut usize, cmd: &str, place: impl Fn(&EvalCtx, Mat4) -> Mat4) -> Result<Vec<Pose>> {
@@ -174,7 +182,8 @@ impl<'a> Played<'a> {
             poses.push(Pose::new(self.ctx.time, w, false));
         }
         poses.retain(Pose::finite);
-        // What has no size has no direction: it keeps the one it had, or the first it gets.
+        // What has no size has no direction (see [`Pose::new`]): it keeps the one it had, or the
+        // first it gets.
         let flat = |p: &Pose| p.fwd.length() < 0.5 || p.down.length() < 0.5;
         let mut last = poses.iter().find(|p| !flat(p)).map(|p| (p.fwd, p.down));
         for p in &mut poses {
@@ -191,7 +200,19 @@ impl<'a> Played<'a> {
 /// goes straight from one to the other; before a cut it holds. Keys inside a still stretch are
 /// left out.
 pub(super) fn key(l: &mut Layer, path: &str, poses: &[Pose], value: impl Fn(&Pose) -> KV) {
-    let same = |a: &KV, b: &KV| a.components().iter().zip(b.components()).all(|(x, y)| (x - y).abs() < 1e-6);
+    key_beyond(l, path, poses, 1e-6, value);
+}
+
+/// [`key`] for a value that what the layer is parented to can enlarge: every change but rounding
+/// counts.
+pub(super) fn key_all(l: &mut Layer, path: &str, poses: &[Pose], value: impl Fn(&Pose) -> KV) {
+    let most = poses.iter().flat_map(|p| value(p).components()).fold(0.0f64, |m, v| m.max(v.abs()));
+    key_beyond(l, path, poses, (most * 1e-12).min(1e-6), value);
+}
+
+/// [`key`]: values no further apart than `rounding` are the same.
+fn key_beyond(l: &mut Layer, path: &str, poses: &[Pose], rounding: f64, value: impl Fn(&Pose) -> KV) {
+    let same = |a: &KV, b: &KV| a.components().iter().zip(b.components()).all(|(x, y)| (x - y).abs() <= rounding);
     let values: Vec<KV> = poses.iter().map(value).collect();
     let Some(first) = values.first() else { return };
     set(l, path, first.clone());
