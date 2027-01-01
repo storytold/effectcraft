@@ -30,9 +30,10 @@ pub(super) fn nearest_unit(time: Tick, timescale: u32) -> Tick {
 /// rounded to the nearest clock unit (the track is constant rate and a unit is short against a
 /// frame, so a grid point between two units is found).
 ///
-/// The grid steps by the nominal frame duration and starts where most stamps agree it lies (the
-/// most common distance, at whole-unit grid points, from the first picture), so a first picture that
-/// is itself a unit off moves with the others' grid, not the other way round. A track is moved
+/// The grid steps by the nominal frame duration and starts at the first picture, or earlier where
+/// most stamps agree it lies earlier (the most common distance, at whole-unit grid points, from the
+/// first picture), so a first picture that is itself a unit late does not move the others' grid. It
+/// never starts after the first picture: stamps that are mostly late are not the grid. A track is moved
 /// only when every picture is less than a quarter of a frame from its own grid point and no two
 /// land on the same one; else it is variable rate and keeps all its times. One unit late on a fine
 /// clock is moved onto the grid, and so is every late stamp of a track whose stamps are all one
@@ -63,17 +64,19 @@ pub(super) fn snap_to_frame_grid(track: &mut isobmff::Track) -> bool {
             .collect()
     };
     let Some(from_first) = place_all(first) else { return false };
-    // The first picture may itself be the one off, which would shift every other one. Where the
+    // The first picture may itself be the late one, which would shift every other one. Where the
     // stamps agree the grid lies is the most common distance, at whole-unit grid points, from a
     // grid that starts at the first picture; a tie keeps the grid where it is, or else moves it
-    // the least.
+    // the least. Only a move earlier is taken: a grid moved later reads late stamps as on time,
+    // and the picture before each is then shown in its place.
     let mut distances: Vec<i128> = track.samples.iter().zip(&from_first).filter(|(_, p)| !p.2).map(|(s, p)| i128::from(s.pts) - p.1).collect();
     distances.sort_unstable();
     let correction = distances
         .chunk_by(|a, b| a == b)
         .max_by_key(|c| (c.len(), c.first() == Some(&0), -c.first().map_or(0, |d| d.abs())))
         .and_then(|c| c.first().copied())
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .min(0);
     let anchor = i64::try_from(i128::from(first) + correction).unwrap_or(first);
     let Some(placed) = place_all(anchor).or(Some(from_first)) else { return false };
     // the offsets at whole-unit grid points, in grid order, each with how many points in a row hold it

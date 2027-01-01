@@ -74,6 +74,19 @@ fn a_first_picture_alone_a_unit_late_shifts_no_frame() {
     }
 }
 
+/// Most stamps a unit late, the first on time: they are the late ones, not where the grid lies.
+#[test]
+fn mostly_late_stamps_after_an_on_time_first_picture_show_every_frame_once() {
+    // only the first on time, then three late in every five
+    let patterns: [fn(usize) -> bool; 2] = [|k| k > 0, |k| matches!(k % 5, 1..=3)];
+    for (pattern, late) in patterns.into_iter().enumerate() {
+        let source = movie_offset_by(25_000, &[1000; 60], |k| i32::from(late(k)));
+        for k in 0..60 {
+            assert_eq!(shown_at(&source, Tick::from_units(k, 25)), Tick::from_units(k * 1000, 25_000), "frame {k}, pattern {pattern}");
+        }
+    }
+}
+
 /// Times rounded twice: in every five frames one starts a unit late and one a unit early.
 #[test]
 fn frames_a_unit_off_a_fine_clock_show_every_frame_once() {
