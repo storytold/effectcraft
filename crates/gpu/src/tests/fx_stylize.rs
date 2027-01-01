@@ -354,7 +354,7 @@ fn adjustment_motion_tile_output_then_transform() {
 /// grown frame goes back onto the canvas as on the CPU (#3923).
 #[test]
 fn adjustment_repetile_then_transform() {
-    for (expand, scale, sw, sh) in [(100.0, 40.0, 97, 61), (60.0, 70.0, 97, 61), (40.0, 70.0, 40, 25)] {
+    for (expand, scale, sw, sh) in [(100.0, 40.0, 97, 61), (60.0, 70.0, 97, 61), (40.0, 70.0, 40, 25), (33.0, 70.0, 97, 61)] {
         for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
             let mut s = Scene::new(depth);
             let bg = s.footage(97, 61);

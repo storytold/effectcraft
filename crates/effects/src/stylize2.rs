@@ -398,6 +398,9 @@ fn repetile(ctx: &EffectCtx, b: Buf) -> Buf {
         return b;
     }
     let (nw, nh) = ((w + l + r).round().max(1.0) as u32, (h + u + d).round().max(1.0) as u32);
+    // An adjustment result goes back onto the canvas on whole pixels: a fractional margin (an odd
+    // Expand in a half-resolution preview) would resample the frame below and soften it.
+    let (l, u) = if ctx.adjustment { (l.round(), u.round()) } else { (l, u) };
     let mut out = Image::new(nw, nh);
     let src = &b.img;
     out.rows_mut().for_each(|(y, row)| {

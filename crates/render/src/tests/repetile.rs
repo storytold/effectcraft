@@ -185,3 +185,18 @@ fn wave_warp_without_repetile_leaves_edges_clear() {
     let clear = [(0i64, 0i64), (199, 0), (0, 99), (199, 99)].iter().filter(|&&(x, y)| img.get(x, y) == CLEAR).count();
     assert!(clear > 0, "the warp should leave at least one corner transparent without RepeTile");
 }
+
+/// The tiles only lie beyond the frame: with nothing after it, RepeTile leaves the comp below
+/// as it was, also where the expansion isn't a whole number of pixels (an odd Expand in a
+/// half-resolution preview).
+#[test]
+fn adjustment_repetile_alone_keeps_the_frame_below() {
+    for (scale, expand) in [(1.0, 33.0), (0.5, 33.0), (1.0, 33.4)] {
+        let (p, cid) = adjustment_scene(expand, 100.0);
+        let (mut q, qid) = adjustment_scene(0.0, 100.0);
+        q.comp_mut(qid).unwrap().layers.remove(0);
+        let (got, want) = (render_frame(&p, cid, Tick::ZERO, scale), render_frame(&q, qid, Tick::ZERO, scale));
+        let off = got.data.iter().zip(&want.data).filter(|(a, b)| a.iter().zip(*b).any(|(x, y)| (x - y).abs() > 1e-3)).count();
+        assert_eq!(off, 0, "Expand {expand} at scale {scale} changed {off} pixels of the frame");
+    }
+}
