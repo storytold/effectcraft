@@ -619,7 +619,8 @@ fn cursive_joining_type(c: char) -> JoiningType {
         | 0x0897..=0x089F
         | 0x08CA..=0x08E1
         | 0x08E3..=0x08FF
-        | 0xFE00..=0xFE0F => JoiningType::Transparent,
+        | 0xFE00..=0xFE0F
+        | 0x10EFC..=0x10EFF => JoiningType::Transparent,
         // Right-joining letters (connect to the preceding letter on the right, not the next).
         0x0622..=0x0625
         | 0x0627
@@ -661,7 +662,8 @@ fn cursive_joining_type(c: char) -> JoiningType {
         | 0x08AA..=0x08AC
         | 0x08AE
         | 0x08B1..=0x08B2
-        | 0x08B9 => JoiningType::Right,
+        | 0x08B9
+        | 0x10EC2 => JoiningType::Right,
         // Dual-joining letters (connect on both sides).
         0x0620
         | 0x0626
@@ -705,7 +707,8 @@ fn cursive_joining_type(c: char) -> JoiningType {
         | 0x08A0..=0x08A9
         | 0x08AF..=0x08B0
         | 0x08B3..=0x08B8
-        | 0x08BA..=0x08C8 => JoiningType::Dual,
+        | 0x08BA..=0x08C8
+        | 0x10EC3..=0x10EC4 => JoiningType::Dual,
         _ => JoiningType::NonJoining,
     }
 }

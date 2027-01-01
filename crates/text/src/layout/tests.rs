@@ -125,6 +125,16 @@ fn arabic_cursive_joins_stay_intact_under_tracking_and_optical_kerning() {
     assert!(are_cursively_joined("\u{0860}\u{0867}", 0, 3));
     assert!(are_cursively_joined("\u{0712}\u{070F}\u{0710}", 0, 4));
     assert!(!are_cursively_joined("\u{0860}\u{0861}", 0, 3));
+
+    // Unicode 17 Arabic Extended-C (aligned with #5853):
+    // U+10EC2 is Right_Joining (DAL), U+10EC3/U+10EC4 are Dual_Joining, U+10EFC..=U+10EFF are Transparent.
+    assert!(are_cursively_joined("\u{0628}\u{10EC2}", 0, 2)); // BEH + U+10EC2 joins
+    assert!(!are_cursively_joined("\u{10EC2}\u{0628}", 0, 4)); // U+10EC2 + BEH does not join
+    assert!(are_cursively_joined("\u{0628}\u{10EC3}", 0, 2)); // BEH + U+10EC3 joins
+    assert!(are_cursively_joined("\u{10EC3}\u{0628}", 0, 4)); // U+10EC3 + BEH joins
+    assert!(are_cursively_joined("\u{0628}\u{10EC4}", 0, 2)); // BEH + U+10EC4 joins
+    assert!(are_cursively_joined("\u{10EC4}\u{0628}", 0, 4)); // U+10EC4 + BEH joins
+    assert!(are_cursively_joined("\u{0628}\u{10EFC}\u{10EC3}", 0, 6)); // transparent mark
 }
 
 #[test]
