@@ -2138,8 +2138,8 @@ fn upload_budget_bounds_the_layer_textures_kept() {
 /// #3731: layers of footage at 8 bpc (a layer buffer each, uploaded through the upload cache)
 /// upload once while they fit the budget and again every frame when they do not. The budget comes
 /// from the memory rule, so a child process sets `EFFECTCRAFT_GPU_UPLOAD_MB=1` (smaller than the
-/// layers) and must see the uploads repeat, the default must not. (At 32 bpc the layers share
-/// the footage picture, which the budget does not bound.)
+/// layers) and must see the uploads repeat, the default must not. (At 32 bpc layers of one
+/// picture share its texture.)
 #[test]
 fn upload_budget_comes_from_the_memory_rule() {
     const ENV: &str = "EFFECTCRAFT_GPU_UPLOAD_TEST_CHILD";

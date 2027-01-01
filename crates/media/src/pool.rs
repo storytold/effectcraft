@@ -120,6 +120,8 @@ struct Entry {
     used: u64,
     /// What decoding it took, in microseconds (a typical cost when not timed).
     cost_us: u64,
+    /// A still's picture, drawn again every frame (see [`Lru::stills_to`]).
+    still: bool,
 }
 
 /// Conformed audio files written by builds before this version are ignored (and written again):
@@ -159,6 +161,16 @@ fn sample_time(at: usize, rate: u32) -> Tick {
     Tick::from_units(i64::try_from(at).unwrap_or(i64::MAX), i64::from(rate))
 }
 
+/// [`Lru::stills_to`]: half of the caches' common budget; nothing beyond the frame cache's own
+/// budget where there is no common one, or in the browser, whose cap is for the whole page.
+fn stills_budget() -> usize {
+    match effectcraft_render::memory::Accountant::global().budget() {
+        usize::MAX => 0,
+        _ if cfg!(target_arch = "wasm32") => 0,
+        common => common / 2,
+    }
+}
+
 /// At most this many recycled pixel buffers are kept (outside the budget).
 const MAX_SPARE: usize = 4;
 
@@ -169,6 +181,13 @@ struct Lru {
     order: BTreeMap<u64, Key>,
     clock: u64,
     bytes: usize,
+    /// The part of `bytes` that is stills'.
+    still_bytes: usize,
+    /// With its stills the cache may hold this much, where that is more than its budget. A
+    /// headless render's budget is small because it reads each frame of a movie or sequence about
+    /// once (#4157); a still is read for every frame it shows in, and stills that together exceed
+    /// that budget pushed each other out and were all decoded again for each frame.
+    stills_to: usize,
     /// Pixel buffers of evicted frames nobody else holds, reused for new frames: playback then
     /// writes into memory that is already mapped instead of faulting in fresh pages every frame.
     spare: Vec<Vec<Px>>,
@@ -186,36 +205,47 @@ impl Lru {
         Some((e.img.clone(), e.files.clone()))
     }
     /// Stores a frame with its read files under `k` and evicts the least recently used entries until the cache fits `budget` bytes.
+    #[cfg(test)]
     fn insert(&mut self, k: Key, img: Pixels, files: Arc<ReadFiles>, budget: usize) {
-        self.insert_took(k, img, files, budget, None);
+        self.insert_as(k, img, files, budget, None, false);
     }
-    /// [`Lru::insert`] with what decoding the frame took in microseconds (`None`: not timed, a
-    /// typical cost).
-    fn insert_took(&mut self, k: Key, img: Pixels, files: Arc<ReadFiles>, budget: usize, took: Option<u64>) {
+    /// Stores a frame with its read files under `k` and evicts others for `budget` ([`Lru::over`]).
+    /// `took`: what decoding it took in microseconds (`None`: not timed, a typical cost).
+    /// `still`: it is a still's picture.
+    fn insert_as(&mut self, k: Key, img: Pixels, files: Arc<ReadFiles>, budget: usize, took: Option<u64>, still: bool) {
         let bytes = img.bytes() + 64;
         let cost_us = took.map_or_else(|| effectcraft_render::memory::default_cost(bytes, effectcraft_render::memory::DEFAULT_FRAME_US_PER_MB), |t| t.max(1));
         self.clock += 1;
         let used = effectcraft_render::memory::tick();
-        if let Some(old) = self.map.insert(k.clone(), Entry { img, files, stamp: self.clock, bytes, used, cost_us }) {
-            self.order.remove(&old.stamp);
-            self.bytes -= old.bytes;
-        }
+        self.remove(&k);
+        self.map.insert(k.clone(), Entry { img, files, stamp: self.clock, bytes, used, cost_us, still });
         self.order.insert(self.clock, k);
         self.bytes += bytes;
+        self.still_bytes += if still { bytes } else { 0 };
         self.evict(budget);
     }
-    fn remove(&mut self, k: &Key) {
-        if let Some(e) = self.map.remove(k) {
-            self.order.remove(&e.stamp);
-            self.bytes -= e.bytes;
-        }
+    fn remove(&mut self, k: &Key) -> Option<Entry> {
+        let e = self.map.remove(k)?;
+        self.order.remove(&e.stamp);
+        self.bytes -= e.bytes;
+        self.still_bytes -= if e.still { e.bytes } else { 0 };
+        Some(e)
     }
-    /// Evict least-recently-used frames until within `budget` (the newest frame always stays).
+    /// The frame to let go for `budget`: the least recently used one past [`Lru::stills_to`], else
+    /// the least recently used one of a movie or sequence while those are over the budget.
+    /// `None`: it fits, or only the newest frame is left to drop (it always stays).
+    fn over(&self, budget: usize) -> Option<Key> {
+        let full = self.bytes > budget.max(self.stills_to);
+        if !full && self.bytes - self.still_bytes <= budget {
+            return None;
+        }
+        let older = self.order.values().take(self.map.len().saturating_sub(1));
+        older.into_iter().find(|k| full || self.map.get(k).is_some_and(|e| !e.still)).cloned()
+    }
+    /// Evict frames until within `budget` (see [`Lru::over`]).
     fn evict(&mut self, budget: usize) {
-        while self.bytes > budget && self.map.len() > 1 {
-            let Some((_, k)) = self.order.pop_first() else { break };
-            if let Some(e) = self.map.remove(&k) {
-                self.bytes -= e.bytes;
+        while let Some(k) = self.over(budget) {
+            if let Some(e) = self.remove(&k) {
                 // ponytail: float buffers only; add 8-bit spares if their allocation shows up in a profile
                 if self.spare.len() < MAX_SPARE
                     && let Pixels::F32(img) = e.img
@@ -1001,6 +1031,8 @@ struct Owner<'a> {
     flight: Arc<Flight>,
     /// The picture is the one asked for (else a still's whole picture, resampled for the request).
     as_asked: bool,
+    /// The footage is a still ([`Lru::stills_to`]).
+    still: bool,
     /// [`CacheState::generation`] when the decode started.
     generation: u64,
     outcome: Option<Outcome>,
@@ -1032,7 +1064,8 @@ impl Drop for Owner<'_> {
                     }
                     key.q8 = false;
                 }
-                c.lru.insert_took(key, img.clone(), files.clone(), budget, Some(took));
+                c.lru.stills_to = stills_budget();
+                c.lru.insert_as(key, img.clone(), files.clone(), budget, Some(took), self.still);
             } else if let Pixels::F32(whole) = img {
                 c.keep_recent(self.key.clone(), whole.clone(), files.clone(), budget);
             }
@@ -1128,6 +1161,7 @@ impl MediaPool {
     pub fn set_budget(&self, bytes: usize) {
         self.inner.budget.store(bytes as u64, Ordering::Relaxed);
         let mut c = lock(&self.inner.cache);
+        c.lru.stills_to = stills_budget();
         c.lru.evict(bytes);
         c.trim_recent(bytes);
     }
@@ -1876,6 +1910,7 @@ impl Inner {
         let mut loc = Self::locate(footage, t, float);
         loc.key.q8 = q8;
         let movie = loc.media_t.is_some();
+        let still = footage.kind == FootageKind::Still;
         loc.key.rows = rows.filter(|_| self.reads_rows(footage, t));
         // A still asked for at its own size is the unsized frame (one decode, one entry).
         if let Some(size) = size.filter(|s| movie || *s != (footage.width, footage.height)) {
@@ -1956,7 +1991,7 @@ impl Inner {
                     drop(c);
                     self.hits.fetch_add(1, Ordering::Relaxed);
                     reads::note_all(&files);
-                    return Ok(self.keep(&loc.key, shape(whole), files, generation));
+                    return Ok(self.keep(&loc.key, shape(whole), files, generation, still));
                 }
             }
             // (one started before the file was forgotten is left to its own requests)
@@ -1979,7 +2014,7 @@ impl Inner {
                     if loc.key.q8 && matches!(whole, Pixels::F32(_)) {
                         return Ok(whole);
                     }
-                    return Ok(self.keep(&loc.key, shape(whole), files, generation));
+                    return Ok(self.keep(&loc.key, shape(whole), files, generation, still));
                 }
                 // The other request was called off (#329), not this one: ask again (and decode
                 // it here if nobody else does by now).
@@ -2009,7 +2044,7 @@ impl Inner {
         c.inflight.insert(source.key.clone(), flight.clone());
         drop(c);
         let mut owner =
-            Owner { inner: self, started: effectcraft_render::memory::tick(), key: source.key.clone(), flight, as_asked, generation, outcome: None };
+            Owner { inner: self, started: effectcraft_render::memory::tick(), key: source.key.clone(), flight, as_asked, still, generation, outcome: None };
         let (decoded, files) = self.run_decode(&source, footage);
         record(&decoded);
         let files = Arc::new(files);
@@ -2018,7 +2053,7 @@ impl Inner {
         // (keeps the picture and hands it to the waiting requests)
         drop(owner);
         let whole = decoded?;
-        Ok(if as_asked { whole } else { self.keep(&loc.key, shape(whole), files, generation) })
+        Ok(if as_asked { whole } else { self.keep(&loc.key, shape(whole), files, generation, still) })
     }
 
     /// [`Inner::frame_at_rows`] of a request for rows (`loc.key.rows`): the whole frame at that
@@ -2052,11 +2087,12 @@ impl Inner {
 
     /// Keep `img`, made of `files`, in the frame cache as `key` (unless its file was forgotten
     /// since `generation`, see [`CacheState::stale`]), and return it.
-    fn keep(&self, key: &Key, img: Pixels, files: Arc<ReadFiles>, generation: u64) -> Pixels {
+    fn keep(&self, key: &Key, img: Pixels, files: Arc<ReadFiles>, generation: u64, still: bool) -> Pixels {
         let mut c = lock(&self.cache);
         let had = c.held_bytes();
         if !c.stale(&key.path, generation) {
-            c.lru.insert(key.clone(), img.clone(), files, self.budget());
+            c.lru.stills_to = stills_budget();
+            c.lru.insert_as(key.clone(), img.clone(), files, self.budget(), None, still);
         }
         let grown = c.held_bytes().saturating_sub(had);
         drop(c);
@@ -3418,6 +3454,35 @@ mod tests {
         assert_eq!(c.spare.len(), MAX_SPARE);
         assert_eq!(c.take_spare(256).len(), 256);
         assert!(c.take_spare(17).is_empty());
+    }
+
+    /// Stills over a headless render's small budget stay while the frames of a sequence are still
+    /// held to it, in any order, and all of them to the larger one.
+    #[test]
+    fn stills_stay_beyond_the_budget_of_frames_read_once() {
+        let k = |path: &str, frame| Key { path: path.into(), frame, interp: 0, matte: [0; 3], size: (0, 0), nominal: (0, 0), rows: None, q8: false };
+        let one = 4096 + 64;
+        let (budget, stills_to) = (3 * one, 12 * one);
+        let mut c = Lru { stills_to, ..Lru::default() };
+        let add = |c: &mut Lru, k, still| c.insert_as(k, Pixels::F32(Arc::new(Image::new(16, 16))), Arc::default(), budget, None, still);
+        let frames = |c: &Lru| c.map.values().filter(|e| !e.still).count();
+        for i in 0..8 {
+            add(&mut c, k("still", i), true);
+            add(&mut c, k("sequence", i), false);
+            assert!(frames(&c) * one <= budget, "the sequence's frames keep to the budget");
+        }
+        assert!((0..8).all(|i| c.get(&k("still", i)).is_some()), "every still is kept");
+        assert!(c.get(&k("sequence", 7)).is_some() && c.get(&k("sequence", 0)).is_none(), "the newest frame stays, the oldest went");
+        for i in 8..40 {
+            add(&mut c, k("still", i), true);
+            assert!(c.bytes <= stills_to, "stills keep to the larger budget");
+        }
+        // (a smaller budget, no larger one)
+        c.stills_to = 0;
+        c.evict(budget);
+        assert!(c.bytes <= budget);
+        assert_eq!(c.bytes, c.map.values().map(|e| e.bytes).sum::<usize>());
+        assert_eq!(c.still_bytes, c.map.values().filter(|e| e.still).map(|e| e.bytes).sum::<usize>());
     }
 
     /// #3301 review: the recycled buffers are in the memory budget: counted, and the first the

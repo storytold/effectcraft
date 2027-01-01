@@ -32,6 +32,8 @@ pub(crate) struct EffectStack {
 #[derive(Clone, Debug)]
 pub struct FootagePicture {
     pub img: Arc<Image>,
+    /// The footage shows this picture at every time (a still image, a layer of a layered file).
+    pub still: bool,
     /// Colour conversion to apply to the decoded premultiplied pixels before effects.
     pub conversion: Option<effectcraft_color::Conversion>,
     pub scale: f64,
@@ -1533,7 +1535,7 @@ impl<'a> Renderer<'a> {
         // `layer_input`'s rebase into effect space (`Buf::rebase` of a buffer at the origin).
         let mut at = Buf { img: Image { width: 0, height: 0, data: Vec::new() }, offset: [0.0; 2], scale };
         at.rebase(ctx.effect_bounds(layer).1);
-        Some(FootagePicture { img, conversion: self.pipe.media_in(pf), scale, effect_offset: at.offset })
+        Some(FootagePicture { img, still: pf.kind == FootageKind::Still, conversion: self.pipe.media_in(pf), scale, effect_offset: at.offset })
     }
 
     /// The size of `w` × `h` layer pixels in this render when it is reduced enough that footage

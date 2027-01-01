@@ -387,7 +387,7 @@ fn draw_resident_fx(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, can
             if p.img.is_empty() {
                 return Some(Some(()));
             }
-            let Some(src) = e.g.upload_picture(&p.img, p.conversion) else { return Some(None) };
+            let Some(src) = e.g.upload_picture(&p.img, p.conversion, p.still) else { return Some(None) };
             (src, p.effect_offset, p.scale)
         }
         None => {
@@ -454,7 +454,7 @@ fn draw_picture(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas:
     if p.img.is_empty() {
         return Some(Some(()));
     }
-    let Some(src) = e.g.upload_picture(&p.img, p.conversion) else { return Some(None) };
+    let Some(src) = e.g.upload_picture(&p.img, p.conversion, p.still) else { return Some(None) };
     // The placement only reads the buffer's size, offset and scale.
     let shape = Buf { img: Image { width: p.img.width, height: p.img.height, data: Vec::new() }, offset: [0.0; 2], scale: p.scale };
     Some(composite_src(e, r, ctx, layer, &shape, src, canvas, opacity))
