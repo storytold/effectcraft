@@ -1530,7 +1530,9 @@ impl<'a> Renderer<'a> {
         if self.proxy_for(item).is_none() && self.footage_rows(ctx, layer, f).is_some() {
             return None;
         }
-        let (img, pf) = self.footage_picture_of(ctx, layer, item, f)?;
+        // (what `footage_picture_of` reads: nothing above applies, and no rows alone)
+        let size = self.reduced_size(f.width, f.height).filter(|_| self.proxy_for(item).is_none());
+        let img = self.read(|| self.footage.frame_again(item, pf, ctx.source_time(layer), size, self.pipe.float_curve(pf)))?;
         let FootageLayout::Native { scale } = self.footage_layout(&img, f.width, f.height) else { return None };
         // `layer_input`'s rebase into effect space (`Buf::rebase` of a buffer at the origin).
         let mut at = Buf { img: Image { width: 0, height: 0, data: Vec::new() }, offset: [0.0; 2], scale };

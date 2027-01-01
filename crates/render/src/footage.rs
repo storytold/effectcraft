@@ -56,6 +56,12 @@ pub trait FootageSource: Send + Sync {
             None => self.frame(item, footage, t),
         }
     }
+    /// [`FootageSource::frame_with`] of a picture the renderer keeps nothing of, so that it asks
+    /// again for every frame it draws (the GPU compositor at 32 bpc, where other renders keep the
+    /// layer made of it): a source may keep a still longer for it. Others can leave the default.
+    fn frame_again(&self, item: ItemId, footage: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve) -> Option<Arc<Image>> {
+        self.frame_with(item, footage, t, size, float)
+    }
     /// [`FootageSource::frame_with`] where only the rows `rows` (of the footage's frame, at
     /// full resolution) are shown (#3271: a viewer region of interest mapped back through the
     /// layer): a source may leave the other rows empty (any value) and read only those. Sources
@@ -358,6 +364,9 @@ impl FootageSource for CancellableFootage<'_> {
     }
     fn frame_with(&self, item: ItemId, footage: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve) -> Option<Arc<Image>> {
         self.picture(|| self.inner.frame_with(item, footage, t, size, float))
+    }
+    fn frame_again(&self, item: ItemId, footage: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve) -> Option<Arc<Image>> {
+        self.picture(|| self.inner.frame_again(item, footage, t, size, float))
     }
     fn frame_rows(&self, item: ItemId, footage: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve, rows: (i64, i64)) -> Option<Arc<Image>> {
         self.picture(|| self.inner.frame_rows(item, footage, t, size, float, rows))

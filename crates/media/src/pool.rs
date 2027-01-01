@@ -120,7 +120,7 @@ struct Entry {
     used: u64,
     /// What decoding it took, in microseconds (a typical cost when not timed).
     cost_us: u64,
-    /// A still's picture, drawn again every frame (see [`Lru::stills_to`]).
+    /// A still's picture that is asked for again every frame (see [`Lru::stills_to`]).
     still: bool,
 }
 
@@ -185,8 +185,9 @@ struct Lru {
     still_bytes: usize,
     /// With its stills the cache may hold this much, where that is more than its budget. A
     /// headless render's budget is small because it reads each frame of a movie or sequence about
-    /// once (#4157); a still is read for every frame it shows in, and stills that together exceed
-    /// that budget pushed each other out and were all decoded again for each frame.
+    /// once (#4157), and a still too where the renderer keeps the layer it makes of it. Where it
+    /// doesn't ([`FootageSource::frame_again`]: the GPU compositor at 32 bpc), stills that together
+    /// exceed that budget pushed each other out and were all decoded again for each frame.
     stills_to: usize,
     /// Pixel buffers of evicted frames nobody else holds, reused for new frames: playback then
     /// writes into memory that is already mapped instead of faulting in fresh pages every frame.
@@ -204,6 +205,13 @@ impl Lru {
         self.order.insert(e.stamp, k.clone());
         Some((e.img.clone(), e.files.clone()))
     }
+    /// The still under `k`, if it is here, is one that is asked for again every frame.
+    fn mark_still(&mut self, k: &Key) {
+        if let Some(e) = self.map.get_mut(k).filter(|e| !e.still) {
+            e.still = true;
+            self.still_bytes += e.bytes;
+        }
+    }
     /// Stores a frame with its read files under `k` and evicts the least recently used entries until the cache fits `budget` bytes.
     #[cfg(test)]
     fn insert(&mut self, k: Key, img: Pixels, files: Arc<ReadFiles>, budget: usize) {
@@ -211,7 +219,7 @@ impl Lru {
     }
     /// Stores a frame with its read files under `k` and evicts others for `budget` ([`Lru::over`]).
     /// `took`: what decoding it took in microseconds (`None`: not timed, a typical cost).
-    /// `still`: it is a still's picture.
+    /// `still`: it is a still's picture that is asked for again every frame.
     fn insert_as(&mut self, k: Key, img: Pixels, files: Arc<ReadFiles>, budget: usize, took: Option<u64>, still: bool) {
         let bytes = img.bytes() + 64;
         let cost_us = took.map_or_else(|| effectcraft_render::memory::default_cost(bytes, effectcraft_render::memory::DEFAULT_FRAME_US_PER_MB), |t| t.max(1));
@@ -1031,7 +1039,7 @@ struct Owner<'a> {
     flight: Arc<Flight>,
     /// The picture is the one asked for (else a still's whole picture, resampled for the request).
     as_asked: bool,
-    /// The footage is a still ([`Lru::stills_to`]).
+    /// A still asked for again every frame ([`Lru::stills_to`]).
     still: bool,
     /// [`CacheState::generation`] when the decode started.
     generation: u64,
@@ -1262,18 +1270,19 @@ impl MediaPool {
         if lock(&self.inner.cache).wide.contains(footage.path.as_str()) {
             return None;
         }
-        match Inner::frame_px(&self.inner, footage, t, true, size, float, true, None, None) {
+        match Inner::frame_px(&self.inner, footage, t, true, size, float, true, None, None, false) {
             Ok(Pixels::Q8(f)) => Some(f),
             _ => None,
         }
     }
 
     /// [`FootageSource::frame`] / [`FootageSource::frame_at_size`]: `None` (logged) on errors.
-    fn frame_sized(&self, _item: ItemId, footage: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve) -> Option<Arc<Image>> {
+    /// `again`: [`FootageSource::frame_again`].
+    fn frame_sized(&self, footage: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve, again: bool) -> Option<Arc<Image>> {
         if footage.missing {
             return None;
         }
-        match Inner::frame_at(&self.inner, footage, t, true, size, float) {
+        match Inner::frame_at_rows(&self.inner, footage, t, true, size, float, None, again) {
             Ok(img) => Some(img),
             // nobody wants the frame any more (`cancellable`): not an error
             Err(MediaError::Cancelled) => None,
@@ -1859,7 +1868,7 @@ impl Inner {
     /// thumbnail beside a reduced viewer) comes from the same decode, the frame cache's whole
     /// picture or a recent one ([`CacheState::recent`]), and is the same as decoded on its own.
     fn frame_at(self: &Arc<Self>, footage: &Footage, t: Tick, playback: bool, size: Option<(u32, u32)>, float: FloatCurve) -> Result<Arc<Image>> {
-        self.frame_at_rows(footage, t, playback, size, float, None)
+        self.frame_at_rows(footage, t, playback, size, float, None, false)
     }
 
     /// Whether a request for some rows of `footage` at `t` reads only those: an OpenEXR frame
@@ -1870,7 +1879,8 @@ impl Inner {
     }
 
     /// [`Inner::frame_at`] of only the rows `rows` of an OpenEXR frame whose channels no effect
-    /// reads (#3271; others are read whole).
+    /// reads (#3271; others are read whole). `again`: [`FootageSource::frame_again`].
+    #[allow(clippy::too_many_arguments)]
     fn frame_at_rows(
         self: &Arc<Self>,
         footage: &Footage,
@@ -1879,8 +1889,9 @@ impl Inner {
         size: Option<(u32, u32)>,
         float: FloatCurve,
         rows: Option<(i64, i64)>,
+        again: bool,
     ) -> Result<Arc<Image>> {
-        match Self::frame_px(self, footage, t, playback, size, float, false, rows, None)? {
+        match Self::frame_px(self, footage, t, playback, size, float, false, rows, None, again)? {
             Pixels::F32(img) => Ok(img),
             // (a float request's key never holds 8-bit levels)
             Pixels::Q8(_) => Err(MediaError::Decode(format!("{}: 8-bit frame for a float request", footage.path))),
@@ -1891,7 +1902,7 @@ impl Inner {
     /// float frame under the float key otherwise, and the movie is remembered as `wide`).
     /// `since`: the [`CacheState::forgets`] count the read was asked at (a read-ahead's, when it
     /// was queued); a read that missed is not decoded once a forget came after it, and a frame
-    /// decoded while one came is not kept.
+    /// decoded while one came is not kept. `again`: [`FootageSource::frame_again`].
     #[allow(clippy::too_many_arguments)]
     fn frame_px(
         self: &Arc<Self>,
@@ -1903,6 +1914,7 @@ impl Inner {
         q8: bool,
         rows: Option<(i64, i64)>,
         since: Option<u64>,
+        again: bool,
     ) -> Result<Pixels> {
         if !footage.has_video {
             return Err(MediaError::Unsupported(format!("{}: no video", footage.path)));
@@ -1910,7 +1922,7 @@ impl Inner {
         let mut loc = Self::locate(footage, t, float);
         loc.key.q8 = q8;
         let movie = loc.media_t.is_some();
-        let still = footage.kind == FootageKind::Still;
+        let still = again && footage.kind == FootageKind::Still;
         loc.key.rows = rows.filter(|_| self.reads_rows(footage, t));
         // A still asked for at its own size is the unsized frame (one decode, one entry).
         if let Some(size) = size.filter(|s| movie || *s != (footage.width, footage.height)) {
@@ -1965,6 +1977,9 @@ impl Inner {
                     c.vector_result(footage, generation, false, None);
                 }
                 self.hits.fetch_add(1, Ordering::Relaxed);
+                if still {
+                    c.lru.mark_still(&loc.key);
+                }
                 drop(c);
                 reads::note_all(&files);
                 return Ok(img);
@@ -2169,7 +2184,7 @@ impl Inner {
         self.prefetched.fetch_add(1, Ordering::Relaxed);
         // A plain thread, not a rayon job: it waits for the decode.
         std::thread::spawn(move || {
-            let _ = me.frame_px(&f, t, false, size, float, q8, None, Some(since));
+            let _ = me.frame_px(&f, t, false, size, float, q8, None, Some(since), false);
         });
     }
 
@@ -2480,20 +2495,23 @@ impl FootageSource for MediaPool {
     fn recording(&self, reads: &ReadLog, f: &mut dyn FnMut()) {
         reads::recording(reads, f)
     }
-    fn frame(&self, item: ItemId, footage: &Footage, t: Tick) -> Option<Arc<Image>> {
-        self.frame_sized(item, footage, t, None, FloatCurve::Srgb)
+    fn frame(&self, _item: ItemId, footage: &Footage, t: Tick) -> Option<Arc<Image>> {
+        self.frame_sized(footage, t, None, FloatCurve::Srgb, false)
     }
-    fn frame_at_size(&self, item: ItemId, footage: &Footage, t: Tick, width: u32, height: u32) -> Option<Arc<Image>> {
-        self.frame_sized(item, footage, t, Some((width, height)), FloatCurve::Srgb)
+    fn frame_at_size(&self, _item: ItemId, footage: &Footage, t: Tick, width: u32, height: u32) -> Option<Arc<Image>> {
+        self.frame_sized(footage, t, Some((width, height)), FloatCurve::Srgb, false)
     }
-    fn frame_with(&self, item: ItemId, footage: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve) -> Option<Arc<Image>> {
-        self.frame_sized(item, footage, t, size, float)
+    fn frame_with(&self, _item: ItemId, footage: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve) -> Option<Arc<Image>> {
+        self.frame_sized(footage, t, size, float, false)
+    }
+    fn frame_again(&self, _item: ItemId, footage: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve) -> Option<Arc<Image>> {
+        self.frame_sized(footage, t, size, float, true)
     }
     fn frame_rows(&self, _item: ItemId, footage: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve, rows: (i64, i64)) -> Option<Arc<Image>> {
         if footage.missing {
             return None;
         }
-        Inner::frame_at_rows(&self.inner, footage, t, true, size, float, Some(rows)).ok()
+        Inner::frame_at_rows(&self.inner, footage, t, true, size, float, Some(rows), false).ok()
     }
     /// Only an OpenEXR frame whose channels no effect reads is read by rows (others whole, see
     /// [`Inner::frame_at_rows`]).
@@ -2878,7 +2896,7 @@ mod tests {
         let f = Footage { path: "/a.png".into(), kind: FootageKind::Still, width: 2, height: 2, has_video: true, ..Default::default() };
         let queued = lock(&pool.inner.cache).forgets;
         pool.forget("/a.png");
-        let read = Inner::frame_px(&pool.inner, &f, Tick::ZERO, false, None, FloatCurve::Srgb, false, None, Some(queued));
+        let read = Inner::frame_px(&pool.inner, &f, Tick::ZERO, false, None, FloatCurve::Srgb, false, None, Some(queued), false);
         assert!(matches!(read, Err(MediaError::Cancelled)), "{:?}", read.err());
         assert_eq!(pool.stats().frames, 0, "the forgotten file's frame came back");
         pool.frame_at(&f, Tick::ZERO).unwrap();
@@ -3483,6 +3501,28 @@ mod tests {
         assert!(c.bytes <= budget);
         assert_eq!(c.bytes, c.map.values().map(|e| e.bytes).sum::<usize>());
         assert_eq!(c.still_bytes, c.map.values().filter(|e| e.still).map(|e| e.bytes).sum::<usize>());
+    }
+
+    /// Only the stills asked for again every frame count towards the larger budget, also one that
+    /// was read in another way first.
+    #[test]
+    fn a_still_is_kept_longer_only_where_it_is_read_every_frame() {
+        let dir = std::env::temp_dir().join(format!("effectcraft-still-again-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.png");
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([9, 8, 7, 255])).save(&path).unwrap();
+        let f = crate::probe(&path).unwrap();
+        let pool = MediaPool::unregistered(usize::MAX);
+        let stills = || lock(&pool.inner.cache).lru.still_bytes;
+        pool.frame_with(ItemId(1), &f, Tick::ZERO, None, FloatCurve::Srgb).unwrap();
+        assert_eq!(stills(), 0, "the renderer keeps what it makes of it");
+        pool.frame_again(ItemId(1), &f, Tick::ZERO, None, FloatCurve::Srgb).unwrap();
+        pool.frame_again(ItemId(1), &f, Tick::ZERO, None, FloatCurve::Srgb).unwrap();
+        assert_eq!(stills(), lock(&pool.inner.cache).lru.bytes);
+        pool.clear();
+        pool.frame_again(ItemId(1), &f, Tick::ZERO, None, FloatCurve::Srgb).unwrap();
+        assert!(stills() > 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #3301 review: the recycled buffers are in the memory budget: counted, and the first the
