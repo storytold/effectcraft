@@ -524,6 +524,55 @@ fn save_current_preview_checks_sequence_frames_as_well_as_the_pattern() {
     assert!(f.exported().is_empty());
 }
 
+/// #5925: a script may not start a queued render or write a preview movie while
+/// Allow Scripts to Write Files is off, whoever queued the item.
+#[test]
+fn render_queue_and_preview_from_a_script_need_the_permission_to_write_files() {
+    let mut f = Fixture::new("script-render-gate");
+    f.comp("Main");
+    let user_out = f.text("user_queued.mp4");
+    let script_out = f.text("script_queued.mp4");
+    let preview_out = f.text("script_preview.mp4");
+    let user_preview = f.text("user_preview.mp4");
+
+    // User queues an item, and Save When Starting Render Queue is on.
+    f.s.execute("renderQueue.add", json!({"output": user_out})).unwrap();
+    f.s.prefs.auto_save.enabled = true;
+    f.s.prefs.auto_save.save_on_render_start = true;
+    assert!(!f.s.prefs.scripting.allow_scripts_write_files);
+
+    // Refused for user-queued items, leaving the item Queued and exporting nothing.
+    let err = f.s.execute_for_script("renderQueue.render", json!({})).unwrap_err().to_string();
+    assert!(err.contains("Allow Scripts to Write Files") && err.contains("user_queued.mp4"), "{err}");
+    assert!(!f.path("user_queued.mp4").exists());
+    assert!(!f.path("EffectCraft Auto-Save").exists());
+    assert!(f.exported().is_empty());
+    assert_eq!(f.s.project.render_queue[0].status, RenderStatus::Queued);
+    assert!(!f.s.running_for_script());
+
+    // Refused for script-queued items and direct preview exports too.
+    f.s.execute_for_script("renderQueue.add", json!({"output": script_out})).unwrap();
+    let err = f.s.execute_for_script("renderQueue.render", json!({})).unwrap_err().to_string();
+    assert!(err.contains("Allow Scripts to Write Files"), "{err}");
+    assert!(!f.path("script_queued.mp4").exists());
+    let err = f.s.execute_for_script("render.saveCurrentPreview", json!({"path": preview_out})).unwrap_err().to_string();
+    assert!(err.contains("Allow Scripts to Write Files") && err.contains("script_preview.mp4"), "{err}");
+    assert!(!f.path("script_preview.mp4").exists());
+    assert!(f.exported().is_empty());
+
+    // The user's own command is not gated.
+    f.s.execute("render.saveCurrentPreview", json!({"path": user_preview})).unwrap();
+    assert_eq!(f.read("user_preview.mp4"), RENDERED);
+
+    // With the preference on, scripts can render both the queue and a preview.
+    f.s.prefs.scripting.allow_scripts_write_files = true;
+    f.s.execute_for_script("renderQueue.render", json!({})).unwrap();
+    assert_eq!(f.read("user_queued.mp4"), RENDERED);
+    assert_eq!(f.read("script_queued.mp4"), RENDERED);
+    f.s.execute_for_script("render.saveCurrentPreview", json!({"path": preview_out})).unwrap();
+    assert_eq!(f.read("script_preview.mp4"), RENDERED);
+}
+
 /// A watched folder renders unattended; delete the status file to render a project again.
 #[test]
 fn a_watched_folder_still_renders_a_project_again_over_its_outputs() {

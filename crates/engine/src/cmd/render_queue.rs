@@ -1016,7 +1016,21 @@ fn preflight(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"ready": !outputs.is_empty() && problems.is_empty(), "allowMissing": allow_missing, "outputs": outputs, "problems": problems}))
 }
 
+fn first_queued_output(s: &Session) -> String {
+    s.project
+        .render_queue
+        .iter()
+        .filter(|it| it.is_queued())
+        .find_map(|it| std::iter::once(&it.output).chain(&it.extra_outputs).find_map(|om| s.render_output_path(it, om)))
+        .unwrap_or_else(|| "the render queue".into())
+}
+
 fn render(s: &mut Session, p: &Value) -> Result<Value> {
+    if s.running_for_script() {
+        // Rendering writes output files (and may trigger save-on-render-start auto-save), so a
+        // script needs Allow Scripts to Write Files before starting any queued render.
+        s.refuse_script_write(&first_queued_output(s))?;
+    }
     let wait = b_p(p, "wait").unwrap_or(true);
     // Absent: the engine renders anyway. A value that is not true or false is refused: it must
     // not read as "allowed".
@@ -1224,6 +1238,7 @@ fn pre_render(s: &mut Session, p: &Value) -> Result<Value> {
 /// Composition ▸ Save Current Preview…: render the work area of the comp straight to a movie file.
 fn save_current_preview(s: &mut Session, p: &Value) -> Result<Value> {
     let path = str_p(p, "path").ok_or_else(|| bad("render.saveCurrentPreview", "missing `path`"))?.to_string();
+    s.refuse_script_write(&path)?;
     let cid = comp_id(s, p)?;
     let format = OutputFormat::from_path(&path).unwrap_or(OutputFormat::H264);
     let exporter = s.exporter.clone().ok_or_else(|| EngineError::Other("export is not available in this build".into()))?;
