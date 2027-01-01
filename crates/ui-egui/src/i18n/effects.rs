@@ -2591,7 +2591,7 @@ mod tests {
 
     #[test]
     fn legacy_effect_names_draw_current_labels_without_changing_custom_names() {
-            for language in ["en", "ja", "zh-hans", "zh-hant", "fr", "sv", "ka", "bs", "cs", "de", "es", "pl", "pt-br", "ru", "uk"] {
+        for language in ["en", "ja", "zh-hans", "zh-hant", "fr", "sv", "ka", "bs", "cs", "de", "es", "pl", "pt-br", "ru", "uk"] {
             set_current(language);
             for spec in effects::registry() {
                 let translated = name(spec.id, spec.name);
