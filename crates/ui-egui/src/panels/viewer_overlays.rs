@@ -15,7 +15,7 @@ use effectcraft_engine::{KeyRef, VertexRef};
 use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, vec2};
 use serde_json::json;
 
-use super::viewer::ViewerMap;
+use super::viewer::{ViewerMap, drag_inverse};
 use crate::EffectcraftApp;
 use crate::state::Tool;
 
@@ -699,6 +699,28 @@ impl FtBox {
     pub fn center(&self) -> [f64; 2] {
         [(self.b[0] + self.b[2]) / 2.0, (self.b[1] + self.b[3]) / 2.0]
     }
+    /// What of the box is at screen point `at`, if anything.
+    pub fn hit(&self, at: Pos2) -> Option<FtHit> {
+        if let Some(i) = (0..8).find(|i| self.handles[*i].distance(at) < 7.0) {
+            Some(FtHit::Handle(i))
+        } else if point_in_quad(at, &self.quad) {
+            Some(FtHit::Inside)
+        } else {
+            self.quad.iter().any(|q| q.distance(at) < 24.0).then_some(FtHit::Rotate)
+        }
+    }
+    /// The box of a layer seen edge-on (see [`drag_inverse`]) keeps its presses and does nothing.
+    pub fn is_dead(&self) -> bool {
+        drag_inverse(&self.m).is_none()
+    }
+}
+
+/// A part of the free-transform box under the pointer.
+pub(crate) enum FtHit {
+    Handle(usize),
+    Inside,
+    /// Just outside a corner.
+    Rotate,
 }
 
 /// Draw the free-transform box of the target path (if any) and return it for hit tests.
@@ -762,7 +784,8 @@ pub(super) fn point_in_quad(p: Pos2, q: &[Pos2; 4]) -> bool {
             return false;
         }
     }
-    true
+    // Scaled to a line or a point the quad has no side to be on: only what lies on it counts.
+    sign != 0.0 || Rect::from_points(q).expand(0.5).contains(p)
 }
 
 /// Overlay drags owned by this module.
@@ -954,26 +977,25 @@ pub(crate) fn begin_key_drag(app: &mut EffectcraftApp, ectx: &EvalCtx, hits: &[K
 /// Start a free-transform drag on the box: a handle scales about the opposite one (corners both
 /// axes, edges one), inside moves, just outside a corner rotates about the centre.
 pub(crate) fn begin_ft_drag(f: &FtBox, press: Pos2, map: &ViewerMap) -> Option<Drag> {
-    let inv = f.m.inverse()?;
+    let hit = f.hit(press)?;
+    let inv = drag_inverse(&f.m)?;
     let c = map.to_comp(press);
     let lp = inv.apply(gv2(c[0], c[1]));
     let lp = [lp.x, lp.y];
-    if let Some(i) = (0..8).find(|i| f.handles[*i].distance(press) < 7.0) {
-        let opp = [2, 3, 0, 1, 6, 7, 4, 5][i];
-        let axes = match i {
-            4 | 6 => [false, true],
-            5 | 7 => [true, false],
-            _ => [true, true],
-        };
-        return Some(Drag::Ft { layer: f.layer, path: f.uid, mode: 1, anchor: f.handle_local(opp), last: lp, inv, axes });
-    }
-    if point_in_quad(press, &f.quad) {
-        return Some(Drag::Ft { layer: f.layer, path: f.uid, mode: 0, anchor: f.center(), last: lp, inv, axes: [true, true] });
-    }
-    if f.quad.iter().any(|q| q.distance(press) < 24.0) {
-        return Some(Drag::Ft { layer: f.layer, path: f.uid, mode: 2, anchor: f.center(), last: lp, inv, axes: [true, true] });
-    }
-    None
+    let (mode, anchor, axes) = match hit {
+        FtHit::Handle(i) => {
+            let opp = [2, 3, 0, 1, 6, 7, 4, 5][i];
+            let axes = match i {
+                4 | 6 => [false, true],
+                5 | 7 => [true, false],
+                _ => [true, true],
+            };
+            (1, f.handle_local(opp), axes)
+        }
+        FtHit::Inside => (0, f.center(), [true, true]),
+        FtHit::Rotate => (2, f.center(), [true, true]),
+    };
+    Some(Drag::Ft { layer: f.layer, path: f.uid, mode, anchor, last: lp, inv, axes })
 }
 
 /// Mask Feather tool: press on a feather point's handle to drag it, or on a mask path to add a
@@ -982,12 +1004,12 @@ pub(crate) fn begin_feather(app: &mut EffectcraftApp, ectx: &EvalCtx, paths: &[P
     let _ = ectx;
     for p in paths.iter().filter(|p| p.is_mask) {
         if let Some((i, _)) = p.feather.iter().find(|(_, h)| h.distance(press) < 7.0) {
-            return Some(Drag::Feather { layer: p.layer, mask: p.uid, index: *i, inv: p.m.inverse()? });
+            return Some(Drag::Feather { layer: p.layer, mask: p.uid, index: *i, inv: drag_inverse(&p.m)? });
         }
     }
     let masks: Vec<PathInfo> = paths.iter().filter(|p| p.is_mask).cloned().collect();
     let (layer, uid, seg, t) = segment_at(&masks, map, press, 10.0)?;
-    let inv = masks.iter().find(|p| p.layer == layer && p.uid == uid)?.m.inverse()?;
+    let inv = drag_inverse(&masks.iter().find(|p| p.layer == layer && p.uid == uid)?.m)?;
     let r = app.session.execute("mask.featherPoint.add", json!({"layer": layer.0, "mask": uid, "segment": seg, "t": t, "radius": 0}));
     match r {
         Ok(v) => Some(Drag::Feather { layer, mask: uid, index: v["index"].as_u64()? as usize, inv }),
@@ -1088,6 +1110,28 @@ pub(crate) fn update(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::pos2;
+
+    /// The free-transform box of a layer scaled to nothing took a press anywhere, and that of one seen edge-on a press
+    /// anywhere in line with it.
+    #[test]
+    fn a_free_transform_box_drawn_as_a_point_or_a_line_is_hit_only_there() {
+        let hit = |quad: [Pos2; 4], at: Pos2| {
+            let middle = |i: usize| quad[i].lerp(quad[(i + 1) % 4], 0.5);
+            let handles = [quad[0], quad[1], quad[2], quad[3], middle(0), middle(1), middle(2), middle(3)];
+            FtBox { layer: LayerId(1), uid: 1, b: [0.0, 0.0, 1.0, 1.0], m: Mat3::IDENTITY, handles, quad }.hit(at).is_some()
+        };
+        let (a, b) = (pos2(100.0, 100.0), pos2(100.0, 300.0));
+        assert!(hit([a; 4], a));
+        assert!(!hit([a; 4], pos2(400.0, 250.0)), "a point");
+        let line = [a, a, b, b];
+        assert!(hit(line, pos2(100.0, 150.0)));
+        assert!(!hit(line, pos2(100.0, 400.0)), "past the end of the line");
+        assert!(!hit(line, pos2(400.0, 150.0)), "beside the line");
+        let square = [a, pos2(300.0, 100.0), pos2(300.0, 300.0), b];
+        assert!(hit(square, pos2(170.0, 230.0)));
+        assert!(!hit(square, pos2(400.0, 150.0)));
+    }
 
     #[test]
     fn long_3d_motion_path_samples_reach_the_last_key_within_the_budget() {

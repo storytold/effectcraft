@@ -18,7 +18,7 @@ use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde_json::json;
 
 use super::camera_tracker_ui::run;
-use super::viewer::ViewerMap;
+use super::viewer::{ViewerMap, drag_inverse};
 use crate::theme::Tokens;
 use crate::{Dialog, EffectcraftApp, widgets};
 
@@ -802,7 +802,7 @@ pub fn begin_drag(layer: &Layer, tracker: Uid, comp_time: Tick, l2c: &Mat3, hit:
     let (g, _) = layer.tracker(tracker)?;
     let tp = g.track_points().nth(hit.point - 1)?;
     let v = point_values(tp, layer.layer_time(comp_time));
-    let inv = l2c.inverse()?;
+    let inv = drag_inverse(l2c)?;
     let s = inv.apply(gv2(cpt[0], cpt[1]));
     Some(Drag {
         point: hit.point,
