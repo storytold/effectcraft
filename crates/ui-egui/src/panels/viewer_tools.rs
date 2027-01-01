@@ -1032,7 +1032,7 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
     if tog(ui, &mut app.auto, &mut x, Icon::Snapshot, false, "snapshot", "Take Snapshot").0 {
         let scale = app.viewer_scale(zoom, ppp);
         match app.session.execute("view.takeSnapshot", json!({"scale": scale.clamp(0.05, 1.0)})) {
-            Ok(_) => app.ui.status = "Snapshot taken".into(),
+            Ok(_) => app.ui.status = crate::i18n::tr("Snapshot taken").into(),
             Err(e) => app.ui.status = e.to_string(),
         }
     }

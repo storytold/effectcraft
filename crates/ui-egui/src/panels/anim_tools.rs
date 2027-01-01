@@ -61,7 +61,10 @@ fn status_line(app: &EffectcraftApp, ui: &egui::Ui, rect: Rect, y: f32, need: us
 
 fn apply(app: &mut EffectcraftApp, cmd: &str, params: serde_json::Value) {
     match app.session.execute(cmd, params) {
-        Ok(r) => app.ui.status = format!("{}: {} → {} keyframes", if cmd == "keys.wiggle" { "Wiggler" } else { "Smoother" }, r["before"], r["after"]),
+        Ok(r) => {
+            app.ui.status =
+                tr_args(if cmd == "keys.wiggle" { "Wiggler: {} → {} keyframes" } else { "Smoother: {} → {} keyframes" }, &[&r["before"], &r["after"]])
+        }
         Err(e) => app.ui.status = e.to_string(),
     }
 }
@@ -332,7 +335,7 @@ pub fn sketch_overlay(app: &mut EffectcraftApp, ui: &mut egui::Ui) {
         let st = &app.ui.anim_tools;
         let params = json!({"points": c.points, "start": c.start.seconds(), "captureSpeed": st.sketch_speed, "smoothing": st.sketch_smoothing});
         match app.session.execute("motion.sketch", params) {
-            Ok(r) => app.ui.status = format!("Motion Sketch: {} Position keyframes", r["keys"]),
+            Ok(r) => app.ui.status = tr_args("Motion Sketch: {} Position keyframes", &[&r["keys"]]),
             Err(e) => app.ui.status = e.to_string(),
         }
         app.session.set_time(c.start);
@@ -464,7 +467,7 @@ pub fn mask_interpolation(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rec
     let enabled = app.session.state.selected_keys.len() >= 2;
     if widgets::text_button(ui, b, crate::i18n::tr("Apply"), enabled, &t, egui::Id::unique("mi-apply")).clicked() {
         match app.session.execute("mask.interpolate", json!({})) {
-            Ok(r) => app.ui.status = format!("Mask Interpolation: {} keyframes added ({} vertices)", r["keys"], r["vertices"]),
+            Ok(r) => app.ui.status = tr_args("Mask Interpolation: {} keyframes added ({} vertices)", &[&r["keys"], &r["vertices"]]),
             Err(e) => app.ui.status = e.to_string(),
         }
     }

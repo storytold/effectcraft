@@ -851,7 +851,7 @@ impl EffectcraftApp {
                 match self.session.without_gate(|s| s.execute("file.watchFolder.poll", serde_json::json!({}))) {
                     Ok(r) => {
                         if let Some(n) = r["rendered"].as_array().map(Vec::len).filter(|n| *n > 0) {
-                            self.ui.status = format!("Watch Folder: rendered {n} project(s)");
+                            self.ui.status = crate::i18n::tr_args("Watch Folder: rendered {} project(s)", &[&n]);
                         }
                     }
                     Err(e) => self.ui.status = e.to_string(),
@@ -964,7 +964,7 @@ impl EffectcraftApp {
         // own project keeps the agent's footage limits (`Session::reverting`).
         match self.session.without_gate(|s| s.execute("file.revert", serde_json::json!({}))) {
             Ok(_) => {
-                self.ui.status = format!("Reloaded {path} changed on disk");
+                self.ui.status = crate::i18n::tr_args("Reloaded {} changed on disk", &[&path]);
                 watcher.acknowledge(self.session.project_stamp);
                 self.project_reload_pending = None;
             }

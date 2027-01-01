@@ -539,8 +539,9 @@ fn chosen_binding(
     match effective_binding(app, binds, key, mods, physical_key) {
         Ok(c) => c,
         Err(scopes) => {
-            let panels: Vec<String> = scopes.iter().map(|s| effectcraft_engine::shortcuts::scope_label(s)).collect();
-            app.ui.status = format!("This shortcut belongs to {}: focus one of them", panels.join(" and "));
+            let panels: Vec<String> =
+                scopes.iter().map(|s| crate::i18n::command_label("window.panel", &effectcraft_engine::shortcuts::scope_label(s)).to_string()).collect();
+            app.ui.status = crate::i18n::tr_args("This shortcut belongs to {}: focus one of them", &[&panels.join(crate::i18n::tr(" and "))]);
             None
         }
     }

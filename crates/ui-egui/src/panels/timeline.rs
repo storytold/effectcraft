@@ -6190,7 +6190,7 @@ fn key_drag_follow(app: &mut EffectcraftApp, g: &mut Rw) {
                     None => format!("{}   {:+} f", super::timecode(&app.session, &comp, at), kd.applied),
                 };
                 drag_tip(&ctx, &t, ptr, note);
-                app.ui.status = format!("Keyframe at {}", super::timecode(&app.session, &comp, at));
+                app.ui.status = tr_args("Keyframe at {}", &[&super::timecode(&app.session, &comp, at)]);
             }
             None => {
                 ctx.data_mut(|d| d.remove::<KeyDrag>(key_drag_id()));

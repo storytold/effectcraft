@@ -904,7 +904,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     let Some(apply) = apply else { return };
     if app.session.state.selected_layers.is_empty() {
-        app.ui.status = "Select a layer to apply to".into();
+        app.ui.status = crate::i18n::tr("Select a layer to apply to").into();
         return;
     }
     let (cmd, params) = match &apply {

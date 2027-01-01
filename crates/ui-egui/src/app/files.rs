@@ -19,7 +19,7 @@ impl EffectcraftApp {
         match errors.as_slice() {
             [] => {}
             [one] => self.ui.status = (*one).into(),
-            [first, rest @ ..] => self.ui.status = format!("{first} (and {} more)", rest.len()),
+            [first, rest @ ..] => self.ui.status = crate::i18n::tr_args("{} (and {} more)", &[first, &rest.len()]),
         }
         if !errors.is_empty() {
             self.ui.status = crate::ErrorToast::bounded_text([self.ui.status.as_str()]);

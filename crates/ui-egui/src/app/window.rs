@@ -122,7 +122,7 @@ impl EffectcraftApp {
             match opened {
                 Ok(()) => self.ui.dock = workspace,
                 Err(e) => {
-                    self.ui.status = format!("can't open {}: {e}", p.title());
+                    self.ui.status = crate::i18n::tr_args("can't open {}: {}", &[&crate::i18n::command_label("window.panel", p.title()), &e]);
                     return;
                 }
             }
