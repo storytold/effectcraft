@@ -9201,7 +9201,7 @@ const BOSNIAN: &[(&str, &str, &str)] = &[
     ("layer.arrange", "Bring Layer to Front", "Postavi sloj na vrh"),
     ("layer.arrange", "Bring Layer Forward", "Pomjeri sloj naprijed"),
     ("layer.arrange", "Send Layer Backward", "Pomjeri sloj nazad"),
-    ("layer.arrange", "Send Layer to Back", "Donesi sloj nazad"),
+    ("layer.arrange", "Send Layer to Back", "Postavi sloj na dno"),
     ("", "Reveal", "Prikaži"),
     ("layer.revealSource", "Reveal Layer Source in Project", "Prikaži izvor sloja u projektu"),
     ("comp.flowchart", "Reveal Layer in Project Flowchart", "Prikaži sloj u strukturi projekta"),

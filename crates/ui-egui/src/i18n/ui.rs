@@ -61,18 +61,18 @@ const ROWS: &[(&str, &[(&str, &str)])] = &[
 /// The catalog for `language`, indexed by English source (built on first use: panels translate
 /// hundreds of strings a frame); `None` for English and any language that has no rows yet.
 fn catalog(language: &str) -> Option<&'static Index> {
-static JA: OnceLock<Index> = OnceLock::new();
-static HANS: OnceLock<Index> = OnceLock::new();
-static HANT: OnceLock<Index> = OnceLock::new();
-static UK: OnceLock<Index> = OnceLock::new();
-static PT_BR: OnceLock<Index> = OnceLock::new();
-static CS: OnceLock<Index> = OnceLock::new();
-static ES: OnceLock<Index> = OnceLock::new();
-static PL: OnceLock<Index> = OnceLock::new();
-static KA: OnceLock<Index> = OnceLock::new();
-static SV: OnceLock<Index> = OnceLock::new();
-static FR: OnceLock<Index> = OnceLock::new();
-static BS: OnceLock<Index> = OnceLock::new();
+    static JA: OnceLock<Index> = OnceLock::new();
+    static HANS: OnceLock<Index> = OnceLock::new();
+    static HANT: OnceLock<Index> = OnceLock::new();
+    static UK: OnceLock<Index> = OnceLock::new();
+    static PT_BR: OnceLock<Index> = OnceLock::new();
+    static CS: OnceLock<Index> = OnceLock::new();
+    static ES: OnceLock<Index> = OnceLock::new();
+    static PL: OnceLock<Index> = OnceLock::new();
+    static KA: OnceLock<Index> = OnceLock::new();
+    static SV: OnceLock<Index> = OnceLock::new();
+    static FR: OnceLock<Index> = OnceLock::new();
+    static BS: OnceLock<Index> = OnceLock::new();
     let (index, rows) = match language {
         "ja" => (&JA, JAPANESE),
         "zh-hans" => (&HANS, SIMPLIFIED_CHINESE),
@@ -11037,10 +11037,7 @@ const BOSNIAN_PANELS: &[(&str, &str)] = &[
     ("Add to Favorites", "Dodaj u favorite"),
     ("Add:", "Dodaj:"),
     ("Adjust Exposure (stops)", "Prilagodi ekspoziciju (stopovi)"),
-    (
-        "Adjust composition duration to the time span of the selected layers",
-        "Prilagodi trajanje kompozicije vremenskom rasponu odabranih slojeva",
-    ),
+    ("Adjust composition duration to the time span of the selected layers", "Prilagodi trajanje kompozicije vremenskom rasponu odabranih slojeva"),
     ("Advanced 3D", "Napredni 3D"),
     ("Align Layers to:", "Poravnaj slojeve prema:"),
     ("All six face cameras turn together; the scene is not changed.", "Svih šest kamera strana rotira se zajedno; scena se ne mijenja."),
@@ -11076,10 +11073,7 @@ const BOSNIAN_PANELS: &[(&str, &str)] = &[
     ("… and {} more", "… i još {}"),
     ("Casts Shadows", "Baca sjene"),
     ("Change Renderer…", "Promijeni renderer…"),
-    (
-        "Changing a shortcut creates a custom preset; the default stays as it is.",
-        "Promjena prečice kreira prilagođeni preset; zadani ostaje nepromijenjen.",
-    ),
+    ("Changing a shortcut creates a custom preset; the default stays as it is.", "Promjena prečice kreira prilagođeni preset; zadani ostaje nepromijenjen."),
     ("Channel", "Kanal"),
     ("Channel:", "Kanal:"),
     ("Chapter:", "Poglavlje:"),
@@ -11277,10 +11271,7 @@ const BOSNIAN_PANELS: &[(&str, &str)] = &[
     ("New from Render Queue item:", "Novo iz stavke reda za renderovanje:"),
     ("New from Template", "Novo iz šablona"),
     ("Next", "Sljedeće"),
-    (
-        "Nice work. Pick another tutorial on the Home screen's Learn tab.",
-        "Odlično! Odaberi drugi vodič na kartici Učenje na početnom ekranu.",
-    ),
+    ("Nice work. Pick another tutorial on the Home screen's Learn tab.", "Odlično! Odaberi drugi vodič na kartici Učenje na početnom ekranu."),
     (
         "No VR environments yet. Create one with Composition ▸ VR ▸ Create VR Environment…",
         "Još nema VR okruženja. Kreiraj ga preko Kompozicija ▸ VR ▸ Kreiraj VR okruženje…",
@@ -11289,10 +11280,7 @@ const BOSNIAN_PANELS: &[(&str, &str)] = &[
     ("No background jobs running", "Nema zadataka koji se izvršavaju u pozadini"),
     ("No composition markers", "Nema markera kompozicije"),
     ("No contributor data was built into this copy.", "Ova kopija ne sadrži podatke o doprinosiocima."),
-    (
-        "No device list from this host; the system default output is used.",
-        "Nema liste uređaja s ovog hosta; koristi se zadani izlaz sistema.",
-    ),
+    ("No device list from this host; the system default output is used.", "Nema liste uređaja s ovog hosta; koristi se zadani izlaz sistema."),
     ("No layer selected", "Nije odabran nijedan sloj"),
     ("No matching effects or presets", "Nema odgovarajućih efekata ni presetova"),
     ("No matching fonts", "Nema odgovarajućih fontova"),
@@ -11304,10 +11292,7 @@ const BOSNIAN_PANELS: &[(&str, &str)] = &[
     ("None", "Ništa"),
     ("Not applied: tick it in the list to add it.", "Nije primijenjeno: označi ga na listi da ga dodaš."),
     ("Not assigned", "Nije dodijeljeno"),
-    (
-        "Note: Shadows are only cast from layers with Cast Shadows enabled.",
-        "Napomena: sjene bacaju samo slojevi kod kojih je uključena opcija Casts Shadows.",
-    ),
+    ("Note: Shadows are only cast from layers with Cast Shadows enabled.", "Napomena: sjene bacaju samo slojevi kod kojih je uključena opcija Casts Shadows."),
     ("Notify", "Obavijesti"),
     ("OK", "OK"),
     ("Offset:", "Pomak:"),
@@ -11448,7 +11433,8 @@ const BOSNIAN_PANELS: &[(&str, &str)] = &[
     ("The render queue is empty.", "Red za renderovanje je prazan."),
     (
         "These adjacent keyframes cannot interpolate because their stop counts differ.",
-        "Ovi susjedni ključni frejmovi ne mogu se interpolirati jer se broj stopova razlikuje."),
+        "Ovi susjedni ključni frejmovi ne mogu se interpolirati jer se broj stopova razlikuje.",
+    ),
     ("This ScriptUI panel has closed", "Ovaj ScriptUI panel je zatvoren"),
     ("This change will create a new solid for this layer.", "Ova promjena će kreirati novi solid za ovaj sloj."),
     ("Time", "Vrijeme"),
@@ -11461,7 +11447,8 @@ const BOSNIAN_PANELS: &[(&str, &str)] = &[
     ("Track Name:", "Naziv traga:"),
     (
         "Trained models are available in the desktop app; the browser uses the classic engine.",
-        "Obučeni modeli dostupni su u desktop aplikaciji; preglednik koristi klasični engine."),
+        "Obučeni modeli dostupni su u desktop aplikaciji; preglednik koristi klasični engine.",
+    ),
     ("Transform", "Transformacija"),
     ("Transparency grid", "Mreža prozirnosti"),
     ("Tutorial complete", "Vodič završen"),
@@ -11476,7 +11463,8 @@ const BOSNIAN_PANELS: &[(&str, &str)] = &[
     ("Unlink {}", "Prekini vezu {}"),
     (
         "Use this option to place the currently selected layers together into a new intermediate composition.",
-        "Koristi ovu opciju da trenutno odabrane slojeve smjestiš zajedno u novu međukompoziciju."),
+        "Koristi ovu opciju da trenutno odabrane slojeve smjestiš zajedno u novu međukompoziciju.",
+    ),
     ("VR Environments", "VR okruženja"),
     ("Value:", "Vrijednost:"),
     ("Variable Font Axes", "Osi varijabilnog fonta"),
@@ -11596,7 +11584,8 @@ const BOSNIAN_PANELS: &[(&str, &str)] = &[
     ("Use System Color Picker", "Koristi sistemski birač boja"),
     (
         "EffectCraft always uses its own colour picker (the same on every platform and the web).",
-        "EffectCraft uvijek koristi vlastiti birač boja (isti na svakoj platformi i na webu)."),
+        "EffectCraft uvijek koristi vlastiti birač boja (isti na svakoj platformi i na webu).",
+    ),
     ("Startup & Repair", "Pokretanje i popravak"),
     ("Show Home Screen When Launching", "Prikaži početni ekran pri pokretanju"),
     ("Show Home Screen When Opening a Project", "Prikaži početni ekran pri otvaranju projekta"),
@@ -11605,7 +11594,8 @@ const BOSNIAN_PANELS: &[(&str, &str)] = &[
     ("Automatic", "Automatski"),
     (
         "Window Graphics applies from the next launch. When the graphics driver stops EffectCraft as its window opens, the next launch switches to OpenGL.",
-        "Grafika prozora primjenjuje se od sljedećeg pokretanja. Ako grafički drajver zaustavi EffectCraft dok se otvara njegov prozor, sljedeće pokretanje prelazi na OpenGL."),
+        "Grafika prozora primjenjuje se od sljedećeg pokretanja. Ako grafički drajver zaustavi EffectCraft dok se otvara njegov prozor, sljedeće pokretanje prelazi na OpenGL.",
+    ),
     ("Repair", "Popravi"),
     ("Reset Settings", "Resetuj postavke"),
     ("Reset Keyboard Shortcuts", "Resetuj prečice na tastaturi"),
@@ -11716,7 +11706,7 @@ const BOSNIAN_PANELS: &[(&str, &str)] = &[
     ("Local Copies Folder", "Folder lokalnih kopija"),
     ("Network Footage Locations", "Lokacije mrežnog footagea"),
     ("Local copies: {} files, {} of {} GB; {} queued, {} skipped", "Lokalne kopije — datoteka: {}, {} od {} GB; u redu: {}, preskočeno: {}"),
-  ("Copying {}", "Kopiranje: {}"),
+    ("Copying {}", "Kopiranje: {}"),
     ("UNC paths (\\\\server\\share)", "UNC putanje (\\\\server\\share)"),
     ("Network footage: {}", "Mrežni footage: {}"),
     ("Limited by free disk space", "Ograničeno slobodnim prostorom na disku"),
@@ -11753,17 +11743,20 @@ const BOSNIAN_PANELS: &[(&str, &str)] = &[
     ("Show Expression Error Banner", "Prikaži banner s greškom izraza"),
     (
         "Expressions use the JavaScript engine. Script errors report their file and line in the Script Console; there is no step debugger.",
-        "Izrazi koriste JavaScript engine. Greške skripti prijavljuju svoju datoteku i red u Script Consoleu; step debugger ne postoji."),
+        "Izrazi koriste JavaScript engine. Greške skripti prijavljuju svoju datoteku i red u Script Consoleu; step debugger ne postoji.",
+    ),
     ("Roto Brush", "Roto Brush"),
     ("Segmentation Model", "Model segmentacije"),
     (
         "Roto Brush 2.0 and 3.0 use the model chosen here (Version 1.0 always uses the classic engine). Models are open source, downloaded only when you ask, and checked against their published SHA-256.",
-        "Roto Brush 2.0 i 3.0 koriste model odabran ovdje (verzija 1.0 uvijek koristi klasični engine). Modeli su otvorenog koda, preuzimaju se tek kada to zatražiš i provjeravaju se prema objavljenom SHA-256."),
+        "Roto Brush 2.0 i 3.0 koriste model odabran ovdje (verzija 1.0 uvijek koristi klasični engine). Modeli su otvorenog koda, preuzimaju se tek kada to zatražiš i provjeravaju se prema objavljenom SHA-256.",
+    ),
     ("Face Tracking", "Praćenje lica"),
     ("Face Model", "Model lica"),
     (
         "Face tracking in the Tracker panel (Outline Only and Detailed Features) uses the model chosen here. Models are open source, downloaded only when you ask, and checked against their published SHA-256.",
-        "Praćenje lica u panelu Tracker (Outline Only i Detailed Features) koristi model odabran ovdje. Modeli su otvorenog koda, preuzimaju se tek kada to zatražiš i provjeravaju se prema objavljenom SHA-256."),
+        "Praćenje lica u panelu Tracker (Outline Only i Detailed Features) koristi model odabran ovdje. Modeli su otvorenog koda, preuzimaju se tek kada to zatražiš i provjeravaju se prema objavljenom SHA-256.",
+    ),
     ("Match System", "Prema sistemu"),
     ("Total Offset", "Ukupni pomak"),
     ("Per Layer", "Po sloju"),
@@ -11803,15 +11796,18 @@ const BOSNIAN_PANELS: &[(&str, &str)] = &[
     ("Drop {} files to import", "Ispusti datoteke za uvoz ({})"),
     (
         "Skipped {} dropped file(s) without a local path. Use File ▸ Import ▸ File…",
-        "Preskočene ispuštene datoteke bez lokalne putanje: {}. Koristi Datoteka ▸ Uvoz ▸ Datoteka…"),
+        "Preskočene ispuštene datoteke bez lokalne putanje: {}. Koristi Datoteka ▸ Uvoz ▸ Datoteka…",
+    ),
     ("Only one project can be opened per drop; skipped {} more", "Pri jednom ispuštanju može se otvoriti samo jedan projekat; preskočeno još: {}"),
     ("Cannot open dropped project {}: {}", "Nije moguće otvoriti ispušteni projekat {}: {}"),
     (
         "Imported footage has an unlabeled alpha channel: choose how to interpret it in File ▸ Interpret Footage ▸ Main…",
-        "Uvezeni footage ima neoznačeni alfa kanal: odaberi kako da se tumači u Datoteka ▸ Tumači footage ▸ Glavno…"),
+        "Uvezeni footage ima neoznačeni alfa kanal: odaberi kako da se tumači u Datoteka ▸ Tumači footage ▸ Glavno…",
+    ),
     (
         "Skipped {} more file(s) while a dialog is open; import them again after it",
-        "Preskočene dodatne datoteke dok je dijalog otvoren (još: {}); uvezi ih ponovo nakon toga"),
+        "Preskočene dodatne datoteke dok je dijalog otvoren (još: {}); uvezi ih ponovo nakon toga",
+    ),
     ("Cannot import dropped files: {}", "Nije moguće uvesti ispuštene datoteke: {}"),
     ("A built-in preset has this name", "Ugrađeni preset ima ovaj naziv"),
     ("Replaces your preset with this name", "Zamjenjuje tvoj preset s ovim nazivom"),
@@ -11823,7 +11819,8 @@ const BOSNIAN_PANELS: &[(&str, &str)] = &[
     ("Frame rate (fps)", "Brzina frejmova (fps)"),
     (
         "Change the frame rate, alpha and start frame later with File ▸ Interpret Footage.",
-        "Brzinu frejmova, alfu i početni frejm kasnije možeš promijeniti preko Datoteka ▸ Tumači footage."),
+        "Brzinu frejmova, alfu i početni frejm kasnije možeš promijeniti preko Datoteka ▸ Tumači footage.",
+    ),
     ("Import Kind", "Vrsta uvoza"),
     ("Page", "Stranica"),
     ("Delay (s)", "Kašnjenje (s)"),
@@ -11891,7 +11888,8 @@ const BOSNIAN_PANELS: &[(&str, &str)] = &[
     ("First sample at (comp seconds)", "Prvi uzorak na (sekunde kompozicije)"),
     (
         "Writes Final Cut Pro XML (.xml), which Premiere Pro opens with File ▸ Import. Native .prproj files are not written.",
-        "Piše Final Cut Pro XML (.xml), koji Premiere Pro otvara preko Datoteka ▸ Uvoz. Izvorne .prproj datoteke se ne pišu."),
+        "Piše Final Cut Pro XML (.xml), koji Premiere Pro otvara preko Datoteka ▸ Uvoz. Izvorne .prproj datoteke se ne pišu.",
+    ),
     ("File", "Datoteka"),
     ("Format", "Format"),
     ("Pre-render (ProRes 4444)", "Pre-render (ProRes 4444)"),
@@ -12085,7 +12083,7 @@ const BOSNIAN_PANELS: &[(&str, &str)] = &[
     ("Media Browser", "Media Browser"),
     ("Content-Aware Fill", "Content-Aware Fill"),
     ("Create Nulls From Paths", "Kreiraj null objekte iz putanja"),
-  ("VR Comp Editor", "VR Comp Editor"),
+    ("VR Comp Editor", "VR Comp Editor"),
     ("Resolution", "Rezolucija"),
     ("Overlays", "Preklapanja"),
     ("Layer Controls", "Kontrole sloja"),
@@ -12154,13 +12152,12 @@ const BOSNIAN_PANELS: &[(&str, &str)] = &[
     ("Show Reference Graph", "Prikaži referentni graf"),
     (
         "Auto-Select Graph Type (speed graph for spatial properties, else value graph)",
-        "Automatski odaberi vrstu grafa (graf brzine za prostorna svojstva, inače graf vrijednosti)"),
+        "Automatski odaberi vrstu grafa (graf brzine za prostorna svojstva, inače graf vrijednosti)",
+    ),
     ("Auto-zoom graph height", "Automatski zoom visine grafa"),
     ("Fit all graphs to view", "Prilagodi sve grafove prikazu"),
     ("Fit selection to view", "Prilagodi odabir prikazu"),
-    (
-        "Snap (key drags snap to the current time and other keys)",
-        "Snap (povlačenje ključnih frejmova hvata se za trenutno vrijeme i druge ključne frejmove)"),
+    ("Snap (key drags snap to the current time and other keys)", "Snap (povlačenje ključnih frejmova hvata se za trenutno vrijeme i druge ključne frejmove)"),
     ("Show Transform Box when multiple keys are selected", "Prikaži transform box kada je odabrano više ključnih frejmova"),
     ("Separate Dimensions (Position)", "Razdvoji dimenzije (pozicija)"),
     ("Convert selected keyframes to Hold", "Pretvori odabrane ključne frejmove u Hold"),
@@ -12216,10 +12213,9 @@ const BOSNIAN_PANELS: &[(&str, &str)] = &[
     ("No effects. Drag one from Effects & Presets.", "Nema efekata. Povuci jedan iz panela Efekti i presetovi."),
     (
         "Click the ring to add a colour; Alt-click a stop (or drag it off) to remove it",
-        "Klikni na prsten da dodaš boju; Alt-klikom na stop (ili povlačenjem van) ukloni ga"),
-    (
-        "Start from a ready-made project. Opening a template makes an untitled copy.",
-        "Počni od gotovog projekta. Otvaranje šablona pravi kopiju bez naslova."),
+        "Klikni na prsten da dodaš boju; Alt-klikom na stop (ili povlačenjem van) ukloni ga",
+    ),
+    ("Start from a ready-made project. Opening a template makes an untitled copy.", "Počni od gotovog projekta. Otvaranje šablona pravi kopiju bez naslova."),
     ("Square Pixels", "Kvadratni pikseli"),
     ("Alpha Expansion:", "Proširenje alfe:"),
     ("Fill Method:", "Metoda ispune:"),
@@ -12274,22 +12270,22 @@ const BOSNIAN_PANELS: &[(&str, &str)] = &[
     ("Preview", "Pregled"),
     (
         "Hands-on tutorials that run inside EffectCraft. Do each step yourself, or press Show me.",
-        "Praktični vodiči koji se pokreću unutar programa EffectCraft. Svaki korak uradi sam ili pritisni Pokaži mi."),
-    ("Remove this object's strokes", "Ukloni četkice ovog objekta"),
+        "Praktični vodiči koji se pokreću unutar programa EffectCraft. Svaki korak uradi sam ili pritisni Pokaži mi.",
+    ),
     ("Object {}", "Objekat {}"),
     ("Object {} ({})", "Objekat {} ({})"),
     ("Output file name template", "Šablon naziva izlazne datoteke"),
     ("Output file: {}", "Izlazna datoteka: {}"),
     (
         "JavaScript with the After Effects scripting object model — try app.project.numItems",
-        "JavaScript s objektnim modelom skriptiranja After Effects — pokušaj app.project.numItems"),
+        "JavaScript s objektnim modelom skriptiranja After Effects — pokušaj app.project.numItems",
+    ),
     ("Source", "Izvor"),
     ("Label {} color", "Boja oznake {}"),
     ("Label {} name", "Naziv oznake {}"),
     ("Stroke width presets", "Presetovi debljine konture"),
     ("Close font search", "Zatvori pretragu fontova"),
 ];
-
 
 #[cfg(test)]
 mod tests {
