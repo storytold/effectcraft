@@ -516,6 +516,287 @@ fn justify_all_balances_the_lines_with_the_every_line_composer() {
     assert!(hi - lo <= 1, "Justify All balances the lines: {wa:?} (left-justified: {wl:?})");
 }
 
+/// Build a minimal valid variable TrueType font in memory for deterministic Arabic kashida tests.
+/// - `upem = 1000`, `wght` axis `400..=900` (default `400`).
+/// - `gid 0`: `.notdef` (adv 500, empty)
+/// - `gid 1`: `' '` (adv 250, empty)
+/// - `gid 2`: `U+0640` tatweel (adv 250 & outline 0..250 at wght=400; adv 500 & outline 0..500 at wght=900)
+/// - `gid 3`: Arabic base letters (adv 600, outline 40..560)
+fn synthetic_kashida_variable_ttf(family: &str) -> Vec<u8> {
+    fn pad4(v: &mut Vec<u8>) {
+        while !v.len().is_multiple_of(4) {
+            v.push(0);
+        }
+    }
+    fn checksum(data: &[u8]) -> u32 {
+        let mut sum = 0u32;
+        for chunk in data.chunks(4) {
+            let mut b = [0u8; 4];
+            b[..chunk.len()].copy_from_slice(chunk);
+            sum = sum.wrapping_add(u32::from_be_bytes(b));
+        }
+        sum
+    }
+    fn push_rect_glyf(out: &mut Vec<u8>, x0: i16, y0: i16, x1: i16, y1: i16) {
+        out.extend_from_slice(&1i16.to_be_bytes()); // numberOfContours = 1
+        out.extend_from_slice(&x0.to_be_bytes());
+        out.extend_from_slice(&y0.to_be_bytes());
+        out.extend_from_slice(&x1.to_be_bytes());
+        out.extend_from_slice(&y1.to_be_bytes());
+        out.extend_from_slice(&3u16.to_be_bytes()); // endPtsOfContours[0] = 3
+        out.extend_from_slice(&0u16.to_be_bytes()); // instructionLength = 0
+        // flags: 4 on-curve points, all 16-bit deltas (0x01 = ON_CURVE_POINT)
+        out.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
+        // x deltas: p0=x0, p1=x1, p2=x1, p3=x0
+        for dx in [x0, x1 - x0, 0i16, x0 - x1] {
+            out.extend_from_slice(&dx.to_be_bytes());
+        }
+        // y deltas: p0=y0, p1=y0, p2=y1, p3=y1
+        for dy in [y0, 0i16, y1 - y0, y0 - y1] {
+            out.extend_from_slice(&dy.to_be_bytes());
+        }
+        pad4(out);
+    }
+
+    // 1. head (54 bytes, checkSumAdjustment patched at the end)
+    let mut head = vec![0u8; 54];
+    head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    head[4..8].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+    head[16..18].copy_from_slice(&0x000Bu16.to_be_bytes());
+    head[18..20].copy_from_slice(&1000u16.to_be_bytes()); // unitsPerEm
+    head[36..38].copy_from_slice(&0i16.to_be_bytes()); // xMin
+    head[38..40].copy_from_slice(&(-200i16).to_be_bytes()); // yMin
+    head[40..42].copy_from_slice(&600i16.to_be_bytes()); // xMax
+    head[42..44].copy_from_slice(&800i16.to_be_bytes()); // yMax
+    head[46..48].copy_from_slice(&8u16.to_be_bytes()); // lowestRecPPEM
+    head[48..50].copy_from_slice(&2i16.to_be_bytes()); // fontDirectionHint
+    head[50..52].copy_from_slice(&1i16.to_be_bytes()); // indexToLocFormat = long (u32)
+    head[52..54].copy_from_slice(&0i16.to_be_bytes()); // glyphDataFormat = 0
+
+    // 2. hhea (36 bytes)
+    let mut hhea = vec![0u8; 36];
+    hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    hhea[4..6].copy_from_slice(&800i16.to_be_bytes()); // ascender
+    hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes()); // descender
+    hhea[10..12].copy_from_slice(&600u16.to_be_bytes()); // advanceWidthMax
+    hhea[34..36].copy_from_slice(&4u16.to_be_bytes()); // numberOfHMetrics
+
+    // 3. hmtx (4 glyphs: 0=500, 1=250, 2=250, 3=600)
+    let mut hmtx = Vec::new();
+    for (adv, lsb) in [(500u16, 0i16), (250, 0), (250, 0), (600, 40)] {
+        hmtx.extend_from_slice(&adv.to_be_bytes());
+        hmtx.extend_from_slice(&lsb.to_be_bytes());
+    }
+
+    // 4. maxp (v1.0, 32 bytes)
+    let mut maxp = vec![0u8; 32];
+    maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    maxp[4..6].copy_from_slice(&4u16.to_be_bytes()); // numGlyphs
+    maxp[6..8].copy_from_slice(&4u16.to_be_bytes()); // maxPoints
+    maxp[8..10].copy_from_slice(&1u16.to_be_bytes()); // maxContours
+
+    // 5. OS/2 (v1, 86 bytes)
+    let mut os2 = vec![0u8; 86];
+    os2[0..2].copy_from_slice(&1u16.to_be_bytes());
+    os2[2..4].copy_from_slice(&500i16.to_be_bytes()); // xAvgCharWidth
+    os2[4..6].copy_from_slice(&400u16.to_be_bytes()); // usWeightClass
+    os2[6..8].copy_from_slice(&5u16.to_be_bytes()); // usWidthClass
+    os2[58..62].copy_from_slice(b"TEST");
+    os2[62..64].copy_from_slice(&0x0040u16.to_be_bytes()); // REGULAR
+    os2[64..66].copy_from_slice(&0x0020u16.to_be_bytes()); // usFirstCharIndex
+    os2[66..68].copy_from_slice(&0x064Au16.to_be_bytes()); // usLastCharIndex
+    os2[68..70].copy_from_slice(&800i16.to_be_bytes()); // sTypoAscender
+    os2[70..72].copy_from_slice(&(-200i16).to_be_bytes()); // sTypoDescender
+    os2[74..76].copy_from_slice(&800u16.to_be_bytes()); // usWinAscent
+    os2[76..78].copy_from_slice(&200u16.to_be_bytes()); // usWinDescent
+
+    // 6. name (family, Regular, full, PS, axis name "Weight" id=256)
+    let name_entries: &[(u16, &str)] = &[(1, family), (2, "Regular"), (4, family), (6, family), (256, "Weight")];
+    let mut name = Vec::new();
+    let mut strings = Vec::new();
+    name.extend_from_slice(&0u16.to_be_bytes()); // format
+    name.extend_from_slice(&(name_entries.len() as u16).to_be_bytes());
+    name.extend_from_slice(&((6 + name_entries.len() * 12) as u16).to_be_bytes());
+    for &(id, s) in name_entries {
+        let off = strings.len() as u16;
+        for u in s.encode_utf16() {
+            strings.extend_from_slice(&u.to_be_bytes());
+        }
+        let len = strings.len() as u16 - off;
+        name.extend_from_slice(&3u16.to_be_bytes()); // platformID Windows
+        name.extend_from_slice(&1u16.to_be_bytes()); // encodingID Unicode BMP
+        name.extend_from_slice(&0x0409u16.to_be_bytes()); // en-US
+        name.extend_from_slice(&id.to_be_bytes());
+        name.extend_from_slice(&len.to_be_bytes());
+        name.extend_from_slice(&off.to_be_bytes());
+    }
+    name.extend_from_slice(&strings);
+
+    // 7. cmap format 4: map ' ' -> 1, U+0640 -> 2, common Arabic letters -> 3, sentinel 0xFFFF -> 0.
+    let mut mappings: Vec<(u16, u16)> = vec![(0x0020, 1)];
+    for cp in [
+        0x0627u16, 0x0628, 0x0629, 0x062A, 0x062B, 0x062C, 0x062D, 0x062E, 0x062F, 0x0630, 0x0631, 0x0632, 0x0633, 0x0634, 0x0635, 0x0636, 0x0637, 0x0638,
+        0x0639, 0x063A, 0x0641, 0x0642, 0x0643, 0x0644, 0x0645, 0x0646, 0x0647, 0x0648, 0x0649, 0x064A,
+    ] {
+        mappings.push((cp, 3));
+    }
+    mappings.push((0x0640, 2));
+    mappings.sort_by_key(|&(cp, _)| cp);
+    let seg_count = mappings.len() + 1;
+    let mut sub = Vec::new();
+    let sub_len = (16 + seg_count * 8) as u16;
+    sub.extend_from_slice(&4u16.to_be_bytes()); // format
+    sub.extend_from_slice(&sub_len.to_be_bytes());
+    sub.extend_from_slice(&0u16.to_be_bytes()); // language
+    sub.extend_from_slice(&((seg_count * 2) as u16).to_be_bytes()); // segCountX2
+    let mut sr = 2u16;
+    let mut es = 0u16;
+    while sr * 2 <= seg_count as u16 {
+        sr *= 2;
+        es += 1;
+    }
+    sub.extend_from_slice(&sr.to_be_bytes()); // searchRange
+    sub.extend_from_slice(&es.to_be_bytes()); // entrySelector
+    sub.extend_from_slice(&((seg_count * 2 - sr as usize) as u16).to_be_bytes()); // rangeShift
+    for &(cp, _) in &mappings {
+        sub.extend_from_slice(&cp.to_be_bytes());
+    }
+    sub.extend_from_slice(&0xFFFFu16.to_be_bytes());
+    sub.extend_from_slice(&0u16.to_be_bytes()); // reservedPad
+    for &(cp, _) in &mappings {
+        sub.extend_from_slice(&cp.to_be_bytes());
+    }
+    sub.extend_from_slice(&0xFFFFu16.to_be_bytes());
+    for &(cp, gid) in &mappings {
+        sub.extend_from_slice(&(gid as i16 - cp as i16).to_be_bytes());
+    }
+    sub.extend_from_slice(&1i16.to_be_bytes());
+    for _ in 0..seg_count {
+        sub.extend_from_slice(&0u16.to_be_bytes());
+    }
+    let mut cmap = Vec::new();
+    cmap.extend_from_slice(&0u16.to_be_bytes()); // version
+    cmap.extend_from_slice(&1u16.to_be_bytes()); // numTables
+    cmap.extend_from_slice(&3u16.to_be_bytes()); // platformID Windows
+    cmap.extend_from_slice(&1u16.to_be_bytes()); // encodingID Unicode BMP
+    cmap.extend_from_slice(&12u32.to_be_bytes()); // subtable offset
+    cmap.extend_from_slice(&sub);
+
+    // 8. glyf + loca (long offsets)
+    let mut glyf = Vec::new();
+    let mut offsets = vec![0u32]; // start of gid 0
+    offsets.push(glyf.len() as u32); // end of gid 0 / start of gid 1 (empty)
+    offsets.push(glyf.len() as u32); // end of gid 1 / start of gid 2 (tatweel)
+    push_rect_glyf(&mut glyf, 0, 120, 250, 220);
+    offsets.push(glyf.len() as u32); // end of gid 2 / start of gid 3 (Arabic base)
+    push_rect_glyf(&mut glyf, 40, 0, 560, 420);
+    offsets.push(glyf.len() as u32); // end of gid 3
+    let mut loca = Vec::new();
+    for off in offsets {
+        loca.extend_from_slice(&off.to_be_bytes());
+    }
+
+    // 9. fvar (single axis wght: min=400, default=400, max=900)
+    let mut fvar = Vec::new();
+    fvar.extend_from_slice(&1u16.to_be_bytes()); // majorVersion
+    fvar.extend_from_slice(&0u16.to_be_bytes()); // minorVersion
+    fvar.extend_from_slice(&16u16.to_be_bytes()); // axesArrayOffset
+    fvar.extend_from_slice(&2u16.to_be_bytes()); // countSizePairs
+    fvar.extend_from_slice(&1u16.to_be_bytes()); // axisCount
+    fvar.extend_from_slice(&20u16.to_be_bytes()); // axisSize
+    fvar.extend_from_slice(&0u16.to_be_bytes()); // instanceCount
+    fvar.extend_from_slice(&8u16.to_be_bytes()); // instanceSize
+    fvar.extend_from_slice(b"wght");
+    fvar.extend_from_slice(&(400i32 << 16).to_be_bytes()); // min
+    fvar.extend_from_slice(&(400i32 << 16).to_be_bytes()); // default
+    fvar.extend_from_slice(&(900i32 << 16).to_be_bytes()); // max
+    fvar.extend_from_slice(&0u16.to_be_bytes()); // flags
+    fvar.extend_from_slice(&256u16.to_be_bytes()); // axisNameID ("Weight")
+
+    // 10. gvar (only gid 2 tatweel varies: at wght=900 (+1.0), p0/p3 stay at x=0 and p1/p2/p5 shift +250 in x,
+    // so both outline width and advance double from 250 to 500 units without IUP shifting p0/p3).
+    let mut td = Vec::new();
+    // packed point numbers: count=5, byte-run of 5 (0x04), deltas [0, 1, 1, 1, 2] => indices [0, 1, 2, 3, 5]
+    td.extend_from_slice(&[5, 0x04, 0, 1, 1, 1, 2]);
+    // packed x deltas: 5 i16 words (0x44) => [0, 250, 250, 0, 250]
+    td.push(0x44);
+    for dx in [0i16, 250, 250, 0, 250] {
+        td.extend_from_slice(&dx.to_be_bytes());
+    }
+    // packed y deltas: 5 zeros (0x84)
+    td.push(0x84);
+    let mut gvar_entry = Vec::new();
+    gvar_entry.extend_from_slice(&1u16.to_be_bytes()); // tupleVariationCount = 1
+    gvar_entry.extend_from_slice(&10u16.to_be_bytes()); // dataOffset = 4 (hdr) + 6 (tuple hdr)
+    gvar_entry.extend_from_slice(&(td.len() as u16).to_be_bytes()); // variationDataSize
+    gvar_entry.extend_from_slice(&0xA000u16.to_be_bytes()); // EMBEDDED_PEAK_TUPLE | PRIVATE_POINT_NUMBERS
+    gvar_entry.extend_from_slice(&0x4000i16.to_be_bytes()); // peak = +1.0 (F2Dot14)
+    gvar_entry.extend_from_slice(&td);
+    let mut gvar = Vec::new();
+    gvar.extend_from_slice(&1u16.to_be_bytes()); // majorVersion
+    gvar.extend_from_slice(&0u16.to_be_bytes()); // minorVersion
+    gvar.extend_from_slice(&1u16.to_be_bytes()); // axisCount
+    gvar.extend_from_slice(&0u16.to_be_bytes()); // sharedTupleCount
+    let data_arr_off = (20 + 5 * 4) as u32;
+    gvar.extend_from_slice(&data_arr_off.to_be_bytes()); // sharedTuplesOffset
+    gvar.extend_from_slice(&4u16.to_be_bytes()); // glyphCount
+    gvar.extend_from_slice(&1u16.to_be_bytes()); // flags = long offsets (u32)
+    gvar.extend_from_slice(&data_arr_off.to_be_bytes()); // glyphVariationDataArrayOffset
+    for off in [0u32, 0, 0, gvar_entry.len() as u32, gvar_entry.len() as u32] {
+        gvar.extend_from_slice(&off.to_be_bytes());
+    }
+    gvar.extend_from_slice(&gvar_entry);
+
+    // 11. Assemble SFNT container
+    let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
+        (b"OS/2", os2),
+        (b"cmap", cmap),
+        (b"fvar", fvar),
+        (b"glyf", glyf),
+        (b"gvar", gvar),
+        (b"head", head),
+        (b"hhea", hhea),
+        (b"hmtx", hmtx),
+        (b"loca", loca),
+        (b"maxp", maxp),
+        (b"name", name),
+    ];
+    tables.sort_by_key(|(tag, _)| **tag);
+    let n = tables.len() as u16;
+    let mut sr = 16u16;
+    let mut es = 0u16;
+    while sr * 2 <= n * 16 {
+        sr *= 2;
+        es += 1;
+    }
+    let dir_len = 12 + tables.len() * 16;
+    let mut sfnt = Vec::new();
+    sfnt.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    sfnt.extend_from_slice(&n.to_be_bytes());
+    sfnt.extend_from_slice(&sr.to_be_bytes());
+    sfnt.extend_from_slice(&es.to_be_bytes());
+    sfnt.extend_from_slice(&(n * 16 - sr).to_be_bytes());
+    let mut body = Vec::new();
+    let mut head_offset = 0usize;
+    for (tag, data) in tables {
+        let off = dir_len + body.len();
+        if tag == b"head" {
+            head_offset = off;
+        }
+        sfnt.extend_from_slice(tag);
+        sfnt.extend_from_slice(&checksum(&data).to_be_bytes());
+        sfnt.extend_from_slice(&(off as u32).to_be_bytes());
+        sfnt.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        body.extend_from_slice(&data);
+        pad4(&mut body);
+    }
+    sfnt.extend_from_slice(&body);
+    let adj = 0xB1B0_AFBAu32.wrapping_sub(checksum(&sfnt));
+    sfnt[head_offset + 8..head_offset + 12].copy_from_slice(&adj.to_be_bytes());
+    sfnt
+}
+
 #[test]
 fn arabic_kashida_justification_elongates_words_and_preserves_carets() {
     // Allah forms (including conjunction prefixes و / ف) are protected without matching words like خلله.
@@ -525,17 +806,11 @@ fn arabic_kashida_justification_elongates_words_and_preserves_carets() {
     assert!(!crate::kashida::is_allah_word("خلله"));
     assert!(!crate::kashida::is_allah_word("ظلله"));
 
-    // Skip font-dependent layout checks on machines without an installed Arabic face covering U+0640.
-    fonts::scan_system();
-    let inter = fonts::resolve("Inter", "Regular").face;
-    let fallback = fonts::fallback_for('\u{0640}', inter);
-    if !fonts::face(fallback).has_char('\u{0640}') || tatweel_metrics(fallback, 40.0, 1.0, 0).is_none() {
-        eprintln!("no installed font covers U+0640; skipping kashida layout assertions");
-        return;
-    }
-    eprintln!("kashida test using face {}", fonts::face(fallback).info.family);
-
-    let s = st(40.0);
+    // Register a deterministic in-memory Arabic font so assertions always execute on every platform.
+    let family = "TestKashidaBase";
+    let added = fonts::add_font_data(synthetic_kashida_variable_ttf(family));
+    assert!(!added.is_empty(), "expected synthetic Arabic font to register");
+    let s = TextStyle { family: family.into(), ..st(40.0) };
     let text = "السلام عليكم ورحمة الله وبركاته في عالم التصميم العربي الحديث";
     let make = |kashida: Kashida| {
         let p = ParagraphStyle { width: Some(520.0), align: Align::Justify, justify_last: Align::Right, rtl: Some(true), kashida, ..Default::default() };
@@ -579,52 +854,47 @@ fn arabic_kashida_justification_elongates_words_and_preserves_carets() {
 
 #[test]
 fn arabic_kashida_measures_tatweel_at_run_variation_coords() {
-    fonts::scan_system();
-    let mut found: Option<(String, String, fonts::FaceId, String, f32, f32, f32)> = None;
-    for (fam, styles) in fonts::families() {
-        for style in &styles {
-            let r = fonts::resolve(&fam, style);
-            if !fonts::face(r.face).has_char('\u{0640}') {
-                continue;
-            }
-            let Some((_, base_adv)) = tatweel_metrics(r.face, 40.0, 1.0, 0) else { continue };
-            for axis in crate::variable::font_axes(r.face) {
-                for probe in [axis.max, axis.min] {
-                    if (probe - axis.default).abs() < 1e-2 {
-                        continue;
-                    }
-                    let vid = crate::variable::intern(&[(axis.tag.clone(), probe)]);
-                    if let Some((_, v_adv)) = tatweel_metrics(r.face, 40.0, 1.0, vid)
-                        && (v_adv - base_adv).abs() > 0.25
-                    {
-                        found = Some((fam.clone(), style.clone(), r.face, axis.tag, probe, base_adv, v_adv));
-                        break;
-                    }
-                }
-                if found.is_some() {
-                    break;
-                }
-            }
-            if found.is_some() {
-                break;
-            }
-        }
-        if found.is_some() {
-            break;
-        }
-    }
-    let Some((family, style, face, tag, val, base_adv, v_adv)) = found else {
-        eprintln!("no installed variable Arabic face with varying U+0640 width; skipping variation kashida test");
-        return;
+    use kurbo::Shape;
+    use skrifa::MetadataProvider;
+
+    // Independent deterministic variable Arabic face: U+0640 advance and outline width double from
+    // 250 units (10.0 px at size 40) at wght=400 to 500 units (20.0 px at size 40) at wght=900.
+    let family = "TestKashidaVar";
+    let added = fonts::add_font_data(synthetic_kashida_variable_ttf(family));
+    let Some(&face) = added.first() else {
+        panic!("expected synthetic variable Arabic font to register");
     };
-    eprintln!("variable kashida test using {family} {style} ({tag}={val}: adv {base_adv:.2} -> {v_adv:.2})");
-    let text = "السلام";
-    let mut s = st(40.0);
-    s.family = family;
-    s.style = style;
-    s.variations = vec![(tag.clone(), val)];
+    let f = fonts::face(face);
+    let Some(font) = f.font() else {
+        panic!("expected FontRef for synthetic variable Arabic font");
+    };
+    let Some(tatweel_gid) = f.glyph('\u{0640}') else {
+        panic!("expected U+0640 glyph in synthetic variable Arabic font");
+    };
+    let resolved = fonts::resolve(family, "Regular");
+    assert_eq!(resolved.face, face, "resolve({family:?}) -> {:?} (our face={face})", resolved);
+    assert!(f.has_char('\u{0640}'), "synthetic font must draw U+0640");
+    assert!(f.has_char('\u{0628}'), "synthetic font must draw U+0628");
+    assert_eq!(fonts::fallback_for('\u{0628}', face), face, "fallback_for(BEH) deviated from synthetic face");
+    let Some(base_adv) =
+        font.glyph_metrics(skrifa::instance::Size::new(40.0), skrifa::instance::LocationRef::default()).advance_width(skrifa::GlyphId::new(tatweel_gid))
+    else {
+        panic!("expected default advance_width for U+0640");
+    };
+    let loc_900 = font.axes().location([("wght", 900.0)]);
+    let Some(varied_adv) =
+        font.glyph_metrics(skrifa::instance::Size::new(40.0), skrifa::instance::LocationRef::from(&loc_900)).advance_width(skrifa::GlyphId::new(tatweel_gid))
+    else {
+        panic!("expected wght=900 advance_width for U+0640");
+    };
+    assert!((base_adv - 10.0).abs() < 0.01, "independent skrifa check for default wght=400 advance: {base_adv}");
+    assert!((varied_adv - 20.0).abs() < 0.01, "independent skrifa check for wght=900 advance: {varied_adv}");
+
+    let text = "بب";
+    let s = TextStyle { family: family.into(), variations: vec![("wght".into(), 900.0)], ..st(40.0) };
+    let target_w = 120.0f32;
     let p = ParagraphStyle {
-        width: Some(320.0),
+        width: Some(target_w),
         align: Align::Justify,
         justify_last: Align::Justify,
         rtl: Some(true),
@@ -632,17 +902,36 @@ fn arabic_kashida_measures_tatweel_at_run_variation_coords() {
         ..Default::default()
     };
     let laid = layout_rich_uncached(text, &[(0..text.len(), s)], &[p]);
-    let inserted: Vec<_> = laid.glyphs.iter().filter(|g| g.inserted).collect();
-    assert!(!inserted.is_empty(), "expected inserted kashida glyphs for {tag}={val}");
-    let vid = crate::variable::intern(&[(tag, val)]);
-    for g in &inserted {
+    let vid = crate::variable::intern(&[("wght".into(), 900.0)]);
+    let inserted_indices: Vec<usize> = laid.glyphs.iter().enumerate().filter(|(_, g)| g.inserted).map(|(i, _)| i).collect();
+    // 2 * 24 px ('ب') = 48 px -> slack = 72 px. At varied_adv = 20 px: ceil(72 / 20) = 4 tatweels, 18 px slot each.
+    assert_eq!(
+        inserted_indices.len(),
+        4,
+        "expected 4 tatweel slots at varied_adv=20 px; got {} (line_w={}, glyphs={:?})",
+        inserted_indices.len(),
+        laid.lines[0].width,
+        laid.glyphs.iter().map(|g| (g.face, g.id, g.x, g.h_scale, g.variations, g.inserted)).collect::<Vec<_>>()
+    );
+    let mut total_outline_w = 0.0f64;
+    for &idx in &inserted_indices {
+        let g = &laid.glyphs[idx];
         assert_eq!(g.face, face);
         assert_eq!(g.variations, vid);
+        let next_x = laid.glyphs.get(idx + 1).map_or(laid.lines[0].x + laid.lines[0].width, |n| n.x);
+        let slot_w = (next_x - g.x) as f64;
+        assert!((slot_w - 18.0).abs() < 0.05, "expected 18.0 px slot width, got {slot_w:.3}");
+        let bbox = crate::glyph_outline(g).bounding_box();
+        let outline_w = bbox.width();
+        assert!(
+            (outline_w - slot_w).abs() < 0.1,
+            "rendered tatweel outline width {outline_w:.2} px must match allocated slot {slot_w:.2} px (h_scale={:.3})",
+            g.h_scale
+        );
+        total_outline_w += outline_w;
     }
-    // Check that the rendered box width still matches the target justified width (no gap/overlap from stale default advance).
-    assert!((laid.lines[0].width - 320.0).abs() < 1.0, "justified width mismatch: {}", laid.lines[0].width);
-    // Sanity: default vs varied advance truly differed.
-    assert!((v_adv - base_adv).abs() > 0.25);
+    assert!((total_outline_w - 72.0).abs() < 0.5, "total tatweel outline width {total_outline_w:.2} px must equal slack 72.0 px");
+    assert!((laid.lines[0].width - target_w).abs() < 0.5, "justified width mismatch: {}", laid.lines[0].width);
 }
 
 /// After Effects 2026 (EXPORTER read-back t7): right-to-left point text with any justified
