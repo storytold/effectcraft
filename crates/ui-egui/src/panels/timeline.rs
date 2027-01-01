@@ -5399,7 +5399,7 @@ fn prop_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCt
     let base = if is_tr_rot && prop.name == "Rotation" && layer.is_3d() { "Z Rotation".to_string() } else { prop.name.clone() };
     let shown = if base == prop.name { shown_name(prop) } else { tr(&base) };
     // The name ends 6 points before its value starts.
-    let name_end = prop_value_x(cw, indent) - PROPERTY_NAME_VALUE_GAP;
+    let name_end = prop_value_x(cw, rc, prop, navigator) - PROPERTY_NAME_VALUE_GAP;
     let name_right = navigator.map_or(name_end, |rect| name_end.min(rect.min.x - PROPERTY_VALUE_GAP)).max(name_x);
     let name_rect = Rect::from_min_max(pos2(name_x, r.min.y), pos2(name_right, r.max.y));
     let name_painter = lp.with_clip_rect(name_rect);
@@ -5460,10 +5460,26 @@ fn fit_prop_name(p: &egui::Painter, name: &str, mark: &str, width: f32) -> (Stri
     (format!("…{mark}"), true)
 }
 
-/// Where the value of a property row indented by `indent` starts: right of the value column, and at least 120 points
-/// right of its name's start in a deeply nested row. The name ends before it.
-fn prop_value_x(cw: &Cols, indent: f32) -> f32 {
-    (cw.value_x + PROPERTY_VALUE_GAP).max(indent + PROPERTY_NAME_OFFSET + 120.0)
+/// Let the Wave Units label elide if its usual name space would push the dropdown past the pick whip.
+fn prop_value_x(cw: &Cols, rc: &RowCtx<'_>, prop: &Property, navigator: Option<Rect>) -> f32 {
+    let column = cw.value_x + PROPERTY_VALUE_GAP;
+    let name_x = rc.indent + PROPERTY_NAME_OFFSET;
+    let preferred = column.max(name_x + 120.0);
+    if cw.vis.parent && !prop.static_only && prop.match_id == "units" && rc.layer.props.parent_of(prop.uid).is_some_and(|g| g.match_id == "wave") {
+        let whip_left = cw.parent + PROPERTY_WHIP_CENTER - PROPERTY_WHIP_SIZE / 2.0;
+        let mut compact = column.max(name_x + PROPERTY_NAME_MIN_WIDTH + PROPERTY_NAME_VALUE_GAP);
+        // The editor must also clear the key navigator. Keep the full name if moving
+        // past the keys would put the dropdown past the whip anyway.
+        if let Some(keys) = navigator
+            && compact + PROPERTY_POPUP_W > keys.min.x
+        {
+            compact = compact.max(keys.max.x + PROPERTY_VALUE_GAP);
+        }
+        if preferred + PROPERTY_POPUP_W > whip_left && compact + PROPERTY_POPUP_W <= whip_left {
+            return compact;
+        }
+    }
+    preferred
 }
 
 /// The value editors and the property pick whip.
@@ -5479,7 +5495,7 @@ fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: 
 
     let global = effectcraft_engine::render::styles::global_light_value(ectx, layer, *uid);
     let value = global.clone().unwrap_or_else(|| ectx.value(layer, prop));
-    let start_x = prop_value_x(cw, rc.indent);
+    let start_x = prop_value_x(cw, rc, prop, navigator);
     let mut vx = start_x;
     let whip = (vis.parent && !prop.static_only)
         .then(|| Rect::from_center_size(pos2(cw.parent + PROPERTY_WHIP_CENTER, cy), vec2(PROPERTY_WHIP_SIZE, PROPERTY_WHIP_SIZE)));

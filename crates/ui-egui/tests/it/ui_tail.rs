@@ -1053,6 +1053,72 @@ fn timeline_3d_position_with_default_columns_stays_before_the_pick_whip() {
     assert!(values.iter().all(|field| field.max.x <= whip.min.x && field.max.x <= outline.max.x), "{values:?} must lie left of {whip:?}, inside {outline:?}");
 }
 
+/// #5904: the nested Wave dropdown must fit between its name and the property pick whip.
+#[test]
+fn timeline_wave_units_stay_visible_and_select_cycles() {
+    use effectcraft_engine::project::LayerId;
+
+    let mut h = harness(1400.0);
+    let app = h.state_mut();
+    let shape = app.session.execute("layer.newShape", json!({"kind": "rect", "stroke": "#ffffff", "strokeWidth": 5})).unwrap();
+    let layer = LayerId(shape["layer"].as_u64().unwrap());
+    let path = "contents/group/contents/stroke/wave/units";
+    let units = app.session.active_comp().unwrap().layer(layer).unwrap().props.prop(path).unwrap();
+    assert_eq!(units.value.as_enum(), 0, "Wave starts in Pixels");
+    let uid = units.uid;
+    app.ui.timeline.search = "Units".into();
+    h.run_steps(4);
+
+    let name = rect(&h, &format!("timeline.prop.{uid}.name"));
+    let value = rect(&h, &format!("timeline.prop.{uid}.value"));
+    let whip = rect(&h, &format!("timeline.prop.{uid}.propertyPickWhip"));
+    let outline = rect(&h, "timeline.header");
+    assert!(outline.min.x <= name.min.x && name.width() > 0.0 && name.max.x <= value.min.x, "{outline:?} {name:?} {value:?}");
+    assert!(value.max.x <= whip.min.x && whip.max.x <= outline.max.x, "{value:?} {whip:?} {outline:?}");
+
+    click(&mut h, value.center());
+    let cycles = h.get_by_label("Cycles").rect().center();
+    click(&mut h, cycles);
+    let units = h.state().session.active_comp().unwrap().layer(layer).unwrap().props.prop(path).unwrap();
+    assert_eq!(units.value.as_enum(), 1, "the menu selects Cycles");
+}
+
+/// An animated Wave dropdown cannot move left through the key navigator. Widening the
+/// column before the keys should not shorten the name while the dropdown stays after the whip.
+#[test]
+fn timeline_wave_units_keep_their_name_space_when_keys_block_the_dropdown() {
+    use effectcraft_engine::project::LayerId;
+    use effectcraft_ui_egui::menus::invoke;
+
+    let mut h = harness(1400.0);
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    let shape = app.session.execute("layer.newShape", json!({"kind": "rect", "stroke": "#ffffff", "strokeWidth": 5})).unwrap();
+    let layer = LayerId(shape["layer"].as_u64().unwrap());
+    let path = "contents/group/contents/stroke/wave/units";
+    let uid = app.session.active_comp().unwrap().layer(layer).unwrap().props.prop(path).unwrap().uid;
+    app.session.execute("prop.addKey", json!({"layer": layer.0, "prop": uid, "time": 0.0, "value": 0})).unwrap();
+    app.ui.timeline.search = "Units".into();
+    for (column, visible) in [("in", true), ("keys", true), ("switches", false), ("comment", false), ("modes", false), ("parent", true)] {
+        invoke(app, &ctx, "timeline.column", json!({"column": column, "visible": visible})).unwrap();
+    }
+    for column in ["in", "keys"] {
+        invoke(app, &ctx, "timeline.moveColumn", json!({"column": column, "before": "parent"})).unwrap();
+    }
+    invoke(app, &ctx, "timeline.columnWidth", json!({"column": "name", "width": 120.0})).unwrap();
+    let [narrow, wide] = [90.0, 122.0].map(|width| {
+        invoke(h.state_mut(), &ctx, "timeline.columnWidth", json!({"column": "in", "width": width})).unwrap();
+        h.run_steps(4);
+        let name = rect(&h, &format!("timeline.prop.{uid}.name"));
+        let keys = rect(&h, &format!("timeline.prop.{uid}.addKey"));
+        let whip = rect(&h, &format!("timeline.prop.{uid}.propertyPickWhip"));
+        let value = rect(&h, &format!("timeline.prop.{uid}.value"));
+        assert!(name.max.x <= keys.min.x && keys.max.x <= whip.min.x && whip.max.x <= value.min.x, "{name:?} {keys:?} {whip:?} {value:?}");
+        name.width()
+    });
+    assert!(wide >= narrow, "widening In reduced the label from {narrow} to {wide}");
+}
+
 /// #2747, #3685: with the name column moved last, the Switches column hidden or moved last, the
 /// outline keeps room after it for the property values, which then sit inside the outline instead of
 /// under the time graph, clear of the Parent & Link column's property pick whip.
