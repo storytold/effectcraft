@@ -436,3 +436,17 @@ fn duplicated_comp_keeps_its_layer_property_targets() {
         assert_eq!(s.project, before);
     }
 }
+
+/// An empty layer name shows the name of the layer's project item again (After Effects).
+#[test]
+fn an_empty_layer_name_is_its_items_name() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "C", "width": 64, "height": 64, "duration": 1})).unwrap();
+    let l = s.execute("layer.newSolid", json!({"name": "Red", "color": [1, 0, 0]})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.rename", json!({"layer": l, "name": "Mine"})).unwrap();
+    s.execute("layer.rename", json!({"layer": l, "name": ""})).unwrap();
+    assert_eq!(s.active_comp().unwrap().layer(LayerId(l)).unwrap().name, "Red");
+    // A space is a name of its own.
+    s.execute("layer.rename", json!({"layer": l, "name": " "})).unwrap();
+    assert_eq!(s.active_comp().unwrap().layer(LayerId(l)).unwrap().name, " ");
+}

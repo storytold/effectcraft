@@ -12,6 +12,7 @@ var __itemCache = Object.create(null), __layerCache = Object.create(null);
 function __clearIdentityCache() {
   __itemCache = Object.create(null);
   __layerCache = Object.create(null);
+  __compTime = {};
 }
 function __call(id, p) {
   var r = __exec(id, JSON.stringify(p || {}));
@@ -76,6 +77,35 @@ var BlendingMode = __enum("BlendingMode", [
   "CLASSIC_DIFFERENCE", "EXCLUSION", "SUBTRACT", "DIVIDE", "HUE", "SATURATION", "COLOR", "LUMINOSITY", "STENCIL_ALPHA",
   "STENCIL_LUMA", "SILHOUETE_ALPHA", "SILHOUETTE_LUMA", "ALPHA_ADD", "LUMINESCENT_PREMUL"], 5212);
 BlendingMode.SILHOUETTE_ALPHA = BlendingMode.SILHOUETE_ALPHA;
+// app.preferences takes a PREFType; EffectCraft keeps no AE preference files, so it only has to exist.
+var PREFType = __enum("PREFType", [
+  "PREF_Type_MACHINE_SPECIFIC", "PREF_Type_MACHINE_INDEPENDENT", "PREF_Type_MACHINE_INDEPENDENT_RENDER",
+  "PREF_Type_MACHINE_INDEPENDENT_OUTPUT", "PREF_Type_MACHINE_INDEPENDENT_COMPOSITION",
+  "PREF_Type_MACHINE_SPECIFIC_TEXT", "PREF_Type_MACHINE_SPECIFIC_PAINT",
+], 0);
+var ViewerType = __enum("ViewerType", ["VIEWER_COMPOSITION", "VIEWER_LAYER", "VIEWER_FOOTAGE"], 7612);
+// A composition's viewer: setActive() opens the comp in it.
+// shortcut: views[].options are kept for the script's own use, so a toggle works; only zoom and the guide switches reach the viewer.
+var __viewOptions = { exposure: 0, checkerboards: false, channels: 0, fastPreview: 0 };
+[["guidesLocked", "view.lockGuides", false], ["guidesVisibility", "view.guides", true], ["guidesSnap", "view.snapToGuides", false]].forEach(function (o) {
+  var on = o[2];
+  Object.defineProperty(__viewOptions, o[0], { enumerable: true, get: function () { return on; }, set: function (v) { __call(o[1], { value: on = !!v }); } });
+});
+(function (zoom) {
+  Object.defineProperty(__viewOptions, "zoom", { enumerable: true, get: function () { return zoom; }, set: function (v) { __call("view.zoomIn", { zoom: zoom = __num(v, "zoom") }); } });
+})(1);
+function Viewer(comp) {
+  this.__comp = comp;
+  this.views = [{ options: __viewOptions, setActive: function () { return true; } }];
+}
+Viewer.prototype = {
+  get type() { return ViewerType.VIEWER_COMPOSITION; },
+  get active() { return true; },
+  activeViewIndex: 0,
+  maximized: false,
+  setActive: function () { __call("comp.open", { comp: this.__comp.__id }); return true; },
+  get [Symbol.toStringTag]() { return "Viewer"; },
+};
 var KeyframeInterpolationType = __enum("KeyframeInterpolationType", ["LINEAR", "BEZIER", "HOLD"], 6612);
 var TrackMatteType = __enum("TrackMatteType", ["NO_TRACK_MATTE", "ALPHA", "ALPHA_INVERTED", "LUMA", "LUMA_INVERTED"], 5012);
 var LightType = __enum("LightType", ["PARALLEL", "SPOT", "POINT", "AMBIENT", "ENVIRONMENT"], 4412);
@@ -448,8 +478,12 @@ Socket.prototype = {
   toString: function () { return "[object Socket]"; }
 };
 var system = { callSystem: function () { throw __err("scripts can't run system commands"); } };
+var Language = { ENGLISH: 0, FRENCH: 1, GERMAN: 2, ITALIAN: 3, JAPANESE: 4, KOREAN: 5, SPANISH: 6, PORTUGUESE: 7, RUSSIAN: 8, CHINESE: 9 };
 
 // ------------------------------------------------------------------ helpers
+
+// A comp time a script set past the viewer's last frame: comp id -> { want, got } (see CompItem.time).
+var __compTime = {};
 
 // Unknown attributes of property groups and layers resolve to child properties, like After
 // Effects (`layer.transform.position`, `layer.Effects`, `effect.blurriness`).
@@ -1549,6 +1583,8 @@ ItemCollection.prototype = {
   constructor: ItemCollection,
   __ids: function () {
     if (this.__folder === 0) return __get("project").items;
+    // The root folder holds only the items that are in no folder (app.project.items holds all).
+    if (this.__folder === "root") return __get("project").items.filter(function (id) { return !__get("item", { id: id }).parent; });
     return __get("item", { id: this.__folder }).children;
   },
   get length() { return this.__folder === 0 ? __get("items").count : this.__ids().length; },
@@ -1561,7 +1597,7 @@ ItemCollection.prototype = {
     return i >= 1 && i <= ids.length ? __item(ids[i - 1]) : undefined;
   },
   __place: function (id) {
-    if (this.__folder) __call("project.move", { items: [id], folder: this.__folder });
+    if (this.__folder && this.__folder !== "root") __call("project.move", { items: [id], folder: this.__folder });
     return __item(id);
   },
   addComp: function (name, width, height, pixelAspect, duration, frameRate) {
@@ -1689,7 +1725,19 @@ CompItem.prototype.constructor = CompItem;
     }
     return null;
   });
-  def("time", function () { return this.__info().time; }, function (v) { __call("time.set", { comp: this.__id, time: __num(v, "time") }); });
+  // After Effects takes any time from 0 to 10800 s, also past the comp's end (scripts step frame by
+  // frame until they pass it); the viewer stops at the last frame, so a script reads back what it set.
+  def("time", function () {
+    var t = this.__info().time, w = __compTime[this.__id];
+    if (w && w.got === t) return w.want;
+    delete __compTime[this.__id];
+    return t;
+  }, function (v) {
+    v = __num(v, "time");
+    if (!(v >= 0 && v <= 10800)) throw __err("Unable to set \"time\". Value " + v + " out of range 0 to 10800.");
+    __call("time.set", { comp: this.__id, time: v });
+    __compTime[this.__id] = { want: v, got: this.__info().time };
+  });
   def("workAreaStart", function () { return this.__info().workAreaStart; }, function (v) {
     var i = this.__info();
     __call("comp.workArea", { comp: this.__id, start: __num(v), end: __num(v) + i.workAreaDuration });
@@ -1734,7 +1782,7 @@ CompItem.prototype.constructor = CompItem;
     }
     return new LayerCollection(this.__id).byName(String(a));
   };
-  P.openInViewer = function () { __call("comp.open", { comp: this.__id }); return null; };
+  P.openInViewer = function () { __call("comp.open", { comp: this.__id }); return new Viewer(this); };
   P.duplicate = function () { return __item(__call("project.duplicate", { items: [this.__id] }).items[0]); };
   // Essential Graphics (templates are EffectCraft's open .ectemplate files).
   P.__eg = function () { return __call("essential.list", { comp: this.__id }); };
@@ -1857,14 +1905,15 @@ FolderItem.prototype.constructor = FolderItem;
     if (this.__id === 0) return { id: 0, name: "Root", typeName: "Folder", comment: "", label: 0, parent: null, selected: false, usedIn: [], children: [] };
     return __get("item", { id: this.__id });
   };
-  Object.defineProperty(P, "items", { get: function () { return new ItemCollection(this.__id); } });
-  Object.defineProperty(P, "numItems", { get: function () { return new ItemCollection(this.__id).length; } });
+  P.__coll = function () { return new ItemCollection(this.__id === 0 ? "root" : this.__id); };
+  Object.defineProperty(P, "items", { get: function () { return this.__coll(); } });
+  Object.defineProperty(P, "numItems", { get: function () { return this.__coll().length; } });
   Object.defineProperty(P, "parentFolder", {
     get: function () { return this.__id === 0 ? null : __item(this.__info().parent); },
     set: function (f) { __call("project.move", { items: [this.__id], folder: f?.__id ? f.__id : null }); },
   });
   P.item = function (i) {
-    var v = new ItemCollection(this.__id).__at(__num(i, "index"));
+    var v = this.__coll().__at(__num(i, "index"));
     if (v === undefined) throw __err("item index " + i + " is out of range");
     return v;
   };
@@ -1892,11 +1941,33 @@ OutputModule.prototype = {
     var f = n.indexOf("prores") >= 0 ? "prores" : n.indexOf("png") >= 0 || n.indexOf("lossless") >= 0 ? "png" : n.indexOf("jpeg") >= 0 || n.indexOf("jpg") >= 0 ? "jpeg"
       : n.indexOf("tiff") >= 0 ? "tiff" : n.indexOf("exr") >= 0 ? "exr" : n.indexOf("gif") >= 0 ? "gif" : n.indexOf("264") >= 0 ? "h264" : null;
     if (!f) throw __err("Unknown output module template \"" + name + "\"");
-    __call("renderQueue.setOutputModule", { item: this.__rq.__id, module: this.__n, format: f });
+    try {
+      __call("renderQueue.setOutputModule", { item: this.__rq.__id, module: this.__n, format: f });
+    } catch (e) {
+      // Applying the template the module already uses changes nothing, as in After Effects.
+      if (String(e.message).indexOf("nothing to change") < 0) throw e;
+    }
+  },
+  // The Output File Info part of After Effects' settings object (output path, folder and name).
+  getSettings: function () {
+    var f = this.file, path = f ? f.fsName.replace(/\\/g, "/") : "", cut = path.lastIndexOf("/");
+    return { "Output File Info": { "Full Flat Path": path, "Base Path": cut < 0 ? "" : path.slice(0, cut), "File Name": path.slice(cut + 1) } };
+  },
+  // shortcut: only Output File Info is applied (Format and the rest are left as they are).
+  setSettings: function (o) {
+    var i = o && o["Output File Info"];
+    if (!i) return;
+    var cur = this.getSettings()["Output File Info"];
+    var path = i["Full Flat Path"] || ((i["Base Path"] || cur["Base Path"]) + "/" + (i["File Name"] || cur["File Name"]));
+    this.file = new File(path);
   },
   remove: function () { throw __err("removing output modules is not supported"); },
   toString: function () { return "[object OutputModule]"; },
 };
+
+// The class of RenderQueueItem.outputModules in After Effects (scripts test collections with it).
+function OMCollection() {}
+Object.defineProperty(OMCollection, Symbol.hasInstance, { value: function (o) { return Array.isArray(o) && o.length > 0 && o[0] instanceof OutputModule; } });
 
 var __rqStatus = { "Unqueued": 3014, "Queued": 3015, "Needs Output": 3013, "Rendering": 3016, "Done": 3019, "User Stopped": 3017, "Failed": 3018 };
 
@@ -2026,6 +2097,10 @@ Project.prototype = {
   set workingSpace(v) { __call("file.projectSettings", { workingSpace: String(v) || "none" }); },
   get workingGamma() { return this.__info().workingGamma; },
   set workingGamma(v) { __call("file.projectSettings", { workingGamma: __num(v) }); },
+  get xmpPacket() {
+    return this.__info().xmpPacket || '<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>\n<x:xmpmeta xmlns:x="adobe:ns:meta/">\n <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">\n  <rdf:Description rdf:about=""/>\n </rdf:RDF>\n</x:xmpmeta>\n<?xpacket end="w"?>';
+  },
+  set xmpPacket(v) { __call("file.projectSettings", { xmp: String(v) }); },
   get timeDisplayType() { return this.__info().timeDisplayFrames ? TimeDisplayType.FRAMES : TimeDisplayType.TIMECODE; },
   set timeDisplayType(v) { __call("file.projectSettings", { timeDisplay: v === TimeDisplayType.FRAMES ? "frames" : "timecode" }); },
   get framesCountType() { return this.__info().displayStartFrame === 1 ? FramesCountType.FC_START_1 : FramesCountType.FC_START_0; },
@@ -2090,7 +2165,17 @@ Project.prototype = {
     __call("project.select", { items: items.map(function (i) { return i.__id; }) });
     return __call("file.reduceProject", {});
   },
-  autoFixExpressions: function () {},
+  // Replaces the quoted old name in the formulas that fail. Only formulas that contain it are evaluated.
+  autoFixExpressions: function (oldText, newText) {
+    var from = String(oldText), to = String(newText);
+    if (!from) return;
+    var quoted = function (q) { return q + to.split("\\").join("\\\\").split(q).join("\\" + q) + q; };
+    __get("expressionsWith", { texts: ['"' + from + '"', "'" + from + "'"] }).forEach(function (e) {
+      var p = __propOf(__layer(e.comp, e.layer), __get("node", e));
+      // Only the whole quoted name changes, and the new text stays even when something else still fails.
+      if (p.expressionError) p.expression = p.expression.split('"' + from + '"').join(quoted('"')).split("'" + from + "'").join(quoted("'"));
+    });
+  },
   showWindow: function () {},
   toString: function () { return "[object Project]"; },
 };
@@ -2104,10 +2189,10 @@ var app = {
   get isWatchFolder() { return false; },
   get isRenderEngine() { return false; },
   get isoLanguage() { return "en_US"; },
-  get language() { return 0; },
+  get language() { return Language.ENGLISH; },
   get memoryInUse() { return 0; },
   get effects() { return __get("effects").map(function (e) { return { displayName: e.name, matchName: e.matchName, category: e.category, version: "1.0" }; }); },
-  get activeViewer() { return null; },
+  get activeViewer() { var c = app.project.activeItem; return c instanceof CompItem ? new Viewer(c) : null; },
   get availableGPUAccelTypes() { return []; },
   exitAfterLaunchAndEval: false,
   exitCode: 0,
@@ -2153,6 +2238,8 @@ var app = {
     if (id === 16) return __call("edit.undo", {});
     var cmd = typeof id === "number" ? __get("commandAt", { index: id }) : String(id);
     if (!cmd) throw __err("Unknown command id " + id);
+    // A menu item: its command with the parameters it binds.
+    if (typeof cmd === "object") return __call(cmd.id, cmd.params || {});
     return __call(cmd, {});
   },
   scheduleTask: function (code, delay, repeat) { return __task("schedule", String(code), Number(delay), !!repeat); },

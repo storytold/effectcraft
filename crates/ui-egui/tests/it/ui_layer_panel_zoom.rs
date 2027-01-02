@@ -98,6 +98,10 @@ fn zoom_commands_act_on_the_focused_layer_panel() {
     command(&mut h, "view.zoomIn");
     assert!(h.state().ui.viewer.zoom.is_some());
     assert_eq!(h.state().ui.layer_zoom, None);
+    // A script asks for a magnification of its own.
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "view.zoomIn", json!({"zoom": 0.5})).unwrap();
+    assert!((h.state().ui.viewer.zoom.unwrap() * ctx.pixels_per_point() - 0.5).abs() < 1e-3);
 }
 
 #[test]

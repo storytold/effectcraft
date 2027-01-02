@@ -63,9 +63,13 @@ pub fn query(s: &mut Session, kind: &str, a: &J) -> R {
         "menuCommandId" => Ok(menu_command_id(a.get("name").and_then(J::as_str).unwrap_or(""))),
         "commandAt" => {
             let i = u(a, "index").unwrap_or(0) as usize;
-            Ok(effectcraft_engine::command_specs().get(i.wrapping_sub(1)).map(|c| json!(c.id)).unwrap_or(J::Null))
+            if let Some(e) = i.checked_sub(FIRST_MENU_ID).and_then(|k| effectcraft_engine::menus::entries().get(k).map(|e| e.1)) {
+                return Ok(json!({"id": e.command, "params": e.params_or_empty()}));
+            }
+            Ok(effectcraft_engine::command_specs().get(i.wrapping_sub(FIRST_COMMAND_ID)).map(|c| json!(c.id)).unwrap_or(J::Null))
         }
         "exprError" => expr_error(s, a),
+        "expressionsWith" => Ok(expressions_with(s, a)),
         "labels" => Ok(json!(Label::ALL.iter().map(|l| l.name()).collect::<Vec<_>>())),
         "effects" => Ok(json!(
             effectcraft_engine::effects::all()
@@ -97,6 +101,7 @@ fn project(s: &Session) -> J {
         "linearizeWorkingSpace": p.settings.linearize,
         "workingSpace": p.settings.working_space.map(|w| format!("{w:?}")).unwrap_or_default(),
         "workingGamma": if p.settings.working_gamma_24() { 2.4 } else { 2.2 },
+        "xmpPacket": p.settings.xmp,
         "timeDisplayFrames": p.settings.time_display == effectcraft_project::TimeDisplayStyle::Frames,
         "displayStartFrame": p.settings.frame_start,
         "renderQueue": p.render_queue.len(),
@@ -576,6 +581,23 @@ fn expr_error(s: &Session, a: &J) -> R {
     Ok(json!(effectcraft_engine::commands::expr_tools::property_error(&ctx, s.expr_check, l, p).unwrap_or_default()))
 }
 
+/// Every property in the project whose expression contains one of `texts`. Evaluates nothing.
+fn expressions_with(s: &Session, a: &J) -> J {
+    let texts: Vec<&str> = a["texts"].as_array().into_iter().flatten().filter_map(J::as_str).collect();
+    let mut out = vec![];
+    for item in s.project.items.values() {
+        let Some(c) = item.as_comp() else { continue };
+        for l in &c.layers {
+            l.props.walk("", &mut |_, p| {
+                if p.expr.as_ref().is_some_and(|e| texts.iter().any(|t| e.text.contains(t))) {
+                    out.push(json!({"comp": item.id.0, "layer": l.id.0, "uid": p.uid}));
+                }
+            });
+        }
+    }
+    json!(out)
+}
+
 fn interp(i: Interp) -> &'static str {
     match i {
         Interp::Linear => "LINEAR",
@@ -818,16 +840,26 @@ fn text_animator_property(name: &str) -> Option<&'static str> {
     table.iter().map(|(k, _)| *k).find(|k| loose(k) == n || (n == "anchorpoint" && *k == "anchor") || (n == "trackingamount" && *k == "tracking"))
 }
 
-/// `app.findMenuCommandId(name)`: 1-based index of the command whose label matches (menu items
-/// first), 0 when none does.
+/// EffectCraft's own command ids start here, above the menu numbers scripts hard-code, so a script's
+/// number never runs an unrelated command.
+const FIRST_COMMAND_ID: usize = 100_000;
+/// Menu items (some run a command with bound parameters, as Layer ▸ Create ▸ Create Shapes from Text)
+/// are numbered from here, in menu order.
+const FIRST_MENU_ID: usize = 200_000;
+
+/// `app.findMenuCommandId(name)`: [`FIRST_COMMAND_ID`] plus the index of the command whose label
+/// matches (menu items first), 0 when none does.
 fn menu_command_id(name: &str) -> J {
     let norm = |s: &str| s.trim().trim_end_matches("...").trim_end_matches('…').trim().to_ascii_lowercase();
     let n = norm(name);
+    if let Some(k) = effectcraft_engine::menus::entries().iter().position(|(_, e)| norm(&e.label) == n) {
+        return json!(k + FIRST_MENU_ID);
+    }
     let specs = effectcraft_engine::command_specs();
     let pick = specs
         .iter()
         .position(|c| !c.menu.is_empty() && norm(c.label) == n)
         .or_else(|| specs.iter().position(|c| norm(c.label) == n))
         .or_else(|| specs.iter().position(|c| c.id == name));
-    json!(pick.map(|i| i + 1).unwrap_or(0))
+    json!(pick.map(|i| i + FIRST_COMMAND_ID).unwrap_or(0))
 }
