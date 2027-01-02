@@ -1,4 +1,26 @@
 use super::{EngineError, Event, Result, Session, Value, commands, guard};
+use crate::{CommandGate, FootageWrap};
+
+/// A session while it runs something without its [`Session::command_gate`], and maybe without
+/// its [`Session::agent_footage`]. Dropping this puts them back, also when a panic unwinds: whoever
+/// catches it goes on with the session, which must not be unguarded then. A gate or wrapper set
+/// in the meantime stays.
+struct Ungated<'a> {
+    session: &'a mut Session,
+    gate: Option<CommandGate>,
+    footage: Option<FootageWrap>,
+}
+
+impl Drop for Ungated<'_> {
+    fn drop(&mut self) {
+        if self.session.command_gate.is_none() {
+            self.session.command_gate = self.gate.take();
+        }
+        if self.session.agent_footage.is_none() {
+            self.session.agent_footage = self.footage.take();
+        }
+    }
+}
 
 impl Session {
     pub fn new() -> Session {
@@ -9,9 +31,8 @@ impl Session {
     /// commands it runs in turn are part of it and aren't checked again.
     pub fn execute(&mut self, id: &str, params: Value) -> Result<Value> {
         if let Some(gate) = self.command_gate.take() {
-            let r = gate(self, id, &params).map_err(EngineError::Other).and_then(|()| self.execute(id, params));
-            self.command_gate = Some(gate);
-            return r;
+            let ungated = Ungated { session: self, gate: Some(gate.clone()), footage: None };
+            return gate(ungated.session, id, &params).map_err(EngineError::Other).and_then(|()| ungated.session.execute(id, params));
         }
         if self.script_ui.render_host.is_some() && !crate::scriptui::allowed_during_render(id) {
             return Err(EngineError::Other(crate::scriptui::RENDER_WAIT_MESSAGE.into()));
@@ -94,25 +115,17 @@ impl Session {
     /// [`Session::execute`] (the UI's own ids); `Ok` without a gate.
     pub fn check_gate(&mut self, id: &str, params: &Value) -> std::result::Result<(), String> {
         let Some(gate) = self.command_gate.take() else { return Ok(()) };
-        let r = gate(self, id, params);
-        self.command_gate = Some(gate);
-        r
+        let ungated = Ungated { session: self, gate: Some(gate.clone()), footage: None };
+        gate(ungated.session, id, params)
     }
 
     /// Runs `f` without the [`Session::command_gate`] and the agent's footage wrapper
     /// ([`Session::agent_footage`]): work the app does on its own (a Watch Folder's poll, the
     /// reload of a changed project), not for the agent whose request or input is being handled.
     pub fn without_gate<R>(&mut self, f: impl FnOnce(&mut Session) -> R) -> R {
-        let gate = self.command_gate.take();
-        let footage = self.agent_footage.take();
-        let r = f(self);
-        if self.command_gate.is_none() {
-            self.command_gate = gate;
-        }
-        if self.agent_footage.is_none() {
-            self.agent_footage = footage;
-        }
-        r
+        let (gate, footage) = (self.command_gate.take(), self.agent_footage.take());
+        let ungated = Ungated { session: self, gate, footage };
+        f(ungated.session)
     }
 
     /// Whether the command running was issued by a script ([`Session::execute_for_script`]).
