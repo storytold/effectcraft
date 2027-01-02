@@ -1379,29 +1379,47 @@ impl MediaPool {
         }
     }
 
-    /// Write `frames` sample frames of the audio of `opened` (a footage's source, `None` when it
-    /// can't be opened) at `rate` to `path` (raw interleaved stereo `f32`) a chunk at a time: the
-    /// whole track was held in memory before it was written. Fails when there is no source or any
-    /// chunk doesn't decode.
+    /// Write the audio of `opened` (a footage's source, `None` when it can't be opened) at `rate`
+    /// to `path` (raw interleaved stereo `f32`) a chunk at a time: the whole track was held in
+    /// memory before it was written. Of the footage's `frames` sample frames, only what the source
+    /// holds ([`MediaPool::conform_extent`]) is decoded and written: a saved duration far past the
+    /// file's own would otherwise write gigabytes of silence, and extending the file instead
+    /// would reserve them on file systems without holes (NTFS, FAT, HFS+). Readers expect that
+    /// same extent and answer silence past the end of the file. Fails when there is no source or
+    /// any chunk doesn't decode.
     #[cfg(not(target_arch = "wasm32"))]
     fn write_conformed(opened: Option<Opened>, path: &std::path::Path, frames: usize, rate: u32) -> std::io::Result<()> {
         use std::io::Write;
         let opened = opened.ok_or_else(|| std::io::Error::other("the file can't be opened"))?;
         let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+        let decode = Self::conform_extent(&opened.src, frames, rate);
         const BLOCK: usize = 1 << 16;
         // At most 512 KiB per writer. Keep the buffered scalar path under memory pressure.
         let mut scratch = Vec::new();
-        if scratch.try_reserve_exact(frames.min(BLOCK) * 8).is_ok() {
-            scratch.resize(frames.min(BLOCK) * 8, 0);
+        if scratch.try_reserve_exact(decode.min(BLOCK) * 8).is_ok() {
+            scratch.resize(decode.min(BLOCK) * 8, 0);
         }
         let mut at = 0usize;
-        while at < frames {
-            let n = (frames - at).min(BLOCK);
+        while at < decode {
+            let n = (decode - at).min(BLOCK);
             let samples = Self::read_audio(opened.clone(), sample_time(at, rate), n, rate).map_err(std::io::Error::other)?;
             Self::write_samples(&mut out, &samples, &mut scratch)?;
             at += n;
         }
         out.flush()
+    }
+
+    /// How many of `frames` sample frames of a conform are decoded from `src`: all of them, or
+    /// what the container's own length covers (with a tenth and two seconds to spare, for a
+    /// container that reports its length short). A container that reports none is decoded in full.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn conform_extent(src: &MediaSource, frames: usize, rate: u32) -> usize {
+        let reported = src.duration().to_units_floor(i64::from(rate));
+        if reported <= 0 {
+            return frames;
+        }
+        let covered = reported.saturating_add(reported / 10).saturating_add(i64::from(rate).saturating_mul(2));
+        usize::try_from(covered).map_or(frames, |c| c.min(frames))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1447,12 +1465,12 @@ impl MediaPool {
                 // name) plays none of it: the source is checked first, once per open, as the frames are.
                 let path: Arc<str> = footage.path.as_str().into();
                 let (opened, opened_as, _) = self.inner.opened(&path, footage.mpeg_picture_clock);
-                if opened.is_none() {
-                    // A failed open is an error here, as without a conform (`try_decode_audio`):
-                    // answering silence would let a waveform store it as the file's sound
-                    // instead of retrying. Playback's `audio_samples` still answers silence.
+                // A failed open is an error here, as without a conform (`try_decode_audio`):
+                // answering silence would let a waveform store it as the file's sound
+                // instead of retrying. Playback's `audio_samples` still answers silence.
+                let Some(opened) = opened else {
                     return Err("the file can't be opened".into());
-                }
+                };
                 // The conform is named after the file now at the path, but the pool may
                 // still hold the decoder of the file it replaced: that decoder is what a
                 // read without a conform decodes, until the path is invalidated, so its
@@ -1463,7 +1481,10 @@ impl MediaPool {
                     if skip >= frames {
                         return Ok(vec![0.0; frames * 2]);
                     }
-                    if let Some(v) = Self::read_conformed(&file, s0.max(0) as usize, frames - skip, conform) {
+                    // The file holds what the source covers (`write_conformed`); past its end
+                    // the read answers silence.
+                    let extent = Self::conform_extent(&opened.src, conform, rate);
+                    if let Some(v) = Self::read_conformed(&file, s0.max(0) as usize, frames - skip, extent) {
                         let mut out = vec![0.0; skip * 2];
                         out.extend(v);
                         return Ok(out);
@@ -2692,6 +2713,36 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_conform_decodes_no_more_than_the_source_holds() {
+        // A mono 1 s WAV at 8 kHz, conformed for a saved duration of an hour.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("short.wav");
+        let mut wav = Vec::new();
+        let data = vec![0u8; 8000 * 2];
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&[1, 0, 1, 0]);
+        wav.extend_from_slice(&8000u32.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&[2, 0, 16, 0]);
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+        std::fs::write(&path, &wav).unwrap();
+        let pool = MediaPool::new();
+        let path_str: Arc<str> = path.to_string_lossy().into_owned().into();
+        let (opened, _, _) = pool.inner.opened(&path_str, false);
+        let opened = opened.expect("the WAV opens");
+        let frames = 3600 * 8000;
+        let decode = MediaPool::conform_extent(&opened.src, frames, 8000);
+        assert!(decode >= 8000, "the sound itself is covered");
+        assert!(decode < frames / 100, "an hour of saved duration is not decoded: {decode}");
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
