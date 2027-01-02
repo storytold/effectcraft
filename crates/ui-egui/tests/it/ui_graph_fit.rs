@@ -5,6 +5,7 @@
 
 use effectcraft_engine::Session;
 use effectcraft_ui_egui::EffectcraftApp;
+use effectcraft_ui_egui::control::{self, ControlRequest};
 use egui_kittest::Harness;
 use serde_json::json;
 
@@ -151,4 +152,51 @@ fn an_unlocked_graph_keys_menu_edits_the_clicked_key() {
     let prop = h.state().session.active_comp().unwrap().layer(effectcraft_engine::project::LayerId(layer)).unwrap().props.find(uid).unwrap();
     assert_eq!(prop.keys[0].out_interp, effectcraft_engine::keyframe::Interp::Bezier);
     assert_eq!(prop.keys[1].out_interp, effectcraft_engine::keyframe::Interp::Linear);
+}
+
+/// Makes a comp whose graph is a speed graph (Position, with Auto-Select Graph Type), where
+/// [`harness`]'s is a value graph (Rotation). Returns its id.
+fn speed_graph_comp(s: &mut Session) -> u64 {
+    let comp = s.execute("comp.new", json!({"name": "Path", "width": 320, "height": 180, "frameRate": 30, "duration": 20})).unwrap()["comp"].as_u64().unwrap();
+    let layer = s.execute("layer.newSolid", json!({"name": "Dot", "color": "#fff", "width": 20, "height": 20})).unwrap()["layer"].as_u64().unwrap();
+    for (t, v) in [(1.0, [0.0, 0.0]), (3.0, [300.0, 100.0])] {
+        s.execute("prop.addKey", json!({"layer": layer, "path": "transform/position", "time": t, "value": v})).unwrap();
+    }
+    s.execute("layer.select", json!({"layers": [layer]})).unwrap();
+    comp
+}
+
+/// Switching between comps of different graph types fits the values, not the time.
+#[test]
+fn a_comp_of_the_other_graph_type_leaves_the_time_zoom_alone() {
+    let (mut h, _, uid) = harness(true);
+    let first = h.state().session.active_comp_id().unwrap().0;
+    open_graph(&mut h);
+    let tl = &mut h.state_mut().ui.timeline;
+    (tl.pps, tl.start) = (Some(100.0), 7.0);
+    (tl.graph_auto_zoom, tl.graph_range) = (false, Some((0.0, 1.0)));
+    h.run_steps(2);
+    speed_graph_comp(&mut h.state_mut().session);
+    h.run_steps(3);
+    h.state_mut().session.execute("comp.open", json!({"comp": first})).unwrap();
+    h.run_steps(3);
+    assert_eq!((h.state().ui.timeline.pps, h.state().ui.timeline.start), (Some(100.0), 7.0));
+    assert_framed(&h, uid, &[0, 1], 300.0, 720.0);
+}
+
+/// The same for the next project's comp, which has the id of the one shown before it: a zoom that an
+/// agent sets before the comp is drawn stays.
+#[test]
+fn the_other_graph_type_of_the_next_project_leaves_the_time_zoom_alone() {
+    let (mut h, ..) = harness(true);
+    let first = h.state().session.active_comp_id().unwrap().0;
+    open_graph(&mut h);
+    let s = &mut h.state_mut().session;
+    s.execute("file.newProject", json!({})).unwrap();
+    assert_eq!(speed_graph_comp(s), first, "the id is used again");
+    let (request, _reply) = ControlRequest::new("ui.set", json!({"timeline": {"pps": 100.0, "start": 7.0}}));
+    let (ctx, now) = (h.ctx.clone(), h.state().now());
+    control::handle(h.state_mut(), &ctx, &request, now);
+    h.run_steps(3);
+    assert_eq!((h.state().ui.timeline.pps, h.state().ui.timeline.start), (Some(100.0), 7.0));
 }
