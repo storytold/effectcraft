@@ -4,6 +4,7 @@ pub const LANGUAGES: &[(&str, &str)] = &[
     ("English", "en"),
     // Alphabetical by the language's own name after English; Cyrillic, Georgian, then CJK names
     // follow the Latin ones.
+    ("Bosanski", "bs"),
     ("Čeština", "cs"),
     ("Deutsch", "de"),
     ("Español", "es"),
