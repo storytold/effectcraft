@@ -372,3 +372,32 @@ fn failed_write_keeps_previous_snapshot_and_retries() {
     WorkspaceStore::load(Some(&config), &mut restored);
     assert_eq!(restored.focused, PanelKind::Timeline);
 }
+
+#[test]
+fn workspace_order_and_bar_count_persist_and_v2_without_them_loads() {
+    let config = MemoryConfig::default();
+    let mut ui = UiState::default();
+    let mut store = WorkspaceStore::load(Some(&config), &mut ui);
+    ui.saved_workspaces.insert("vfx".into(), minimal());
+    ui.workspace_order = vec!["vfx".into(), "Default".into(), "Standard".into()];
+    ui.workspace_bar_count = Some(2);
+    assert!(store.has_changes(&ui));
+    assert!(store.save(Some(&config), &ui).unwrap());
+
+    let mut restored = UiState::default();
+    let loaded = WorkspaceStore::load(Some(&config), &mut restored);
+    assert_eq!(loaded.error, None);
+    assert_eq!(restored.workspace_order, vec!["vfx", "Default", "Standard"]);
+    assert_eq!(restored.workspace_bar_count, Some(2));
+
+    let mut raw: serde_json::Value = serde_json::from_str(&config.read(FILE).unwrap()).unwrap();
+    raw.as_object_mut().unwrap().remove("workspace_order");
+    raw.as_object_mut().unwrap().remove("workspace_bar_count");
+    config.write(FILE, &raw.to_string()).unwrap();
+
+    let mut legacy_v2 = UiState::default();
+    let loaded = WorkspaceStore::load(Some(&config), &mut legacy_v2);
+    assert_eq!(loaded.error, None);
+    assert!(legacy_v2.workspace_order.is_empty());
+    assert_eq!(legacy_v2.workspace_bar_count, None);
+}

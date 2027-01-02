@@ -32,11 +32,40 @@ impl EffectcraftApp {
         self.ui.maximized = None;
     }
 
-    /// Built-in workspaces followed by the saved ones (Window ▸ Workspace ▸ Save as New Workspace).
+    /// All valid workspaces in effective display order (Bar items first, then Overflow).
     pub fn workspace_names(&self) -> Vec<String> {
-        let mut v: Vec<String> = dock::WORKSPACES.iter().map(|s| s.to_string()).collect();
-        v.extend(self.saved_workspace_names());
-        v
+        let valid = |name: &str| dock::WORKSPACES.contains(&name) || self.ui.saved_workspaces.contains_key(name);
+        let mut out: Vec<String> = Vec::new();
+        let mut push_unique = |name: &str| {
+            if valid(name) && !out.iter().any(|existing| existing == name) {
+                out.push(name.to_string());
+            }
+        };
+        for name in &self.ui.workspace_order {
+            push_unique(name);
+        }
+        for name in dock::DEFAULT_WORKSPACE_BAR {
+            push_unique(name);
+        }
+        for name in dock::WORKSPACES {
+            push_unique(name);
+        }
+        for name in self.saved_workspace_names() {
+            push_unique(&name);
+        }
+        out
+    }
+
+    /// Number of leading workspaces shown directly in the top-right workspace bar.
+    pub fn workspace_bar_count(&self) -> usize {
+        let total = self.workspace_names().len().max(1);
+        self.ui.workspace_bar_count.unwrap_or(dock::DEFAULT_WORKSPACE_BAR.len()).clamp(1, total)
+    }
+
+    /// Workspaces shown directly in the top-right workspace bar (left to right).
+    pub fn bar_workspaces(&self) -> Vec<String> {
+        let count = self.workspace_bar_count();
+        self.workspace_names().into_iter().take(count).collect()
     }
 
     /// The workspaces the user saved under a new name (built-ins whose changes were saved are

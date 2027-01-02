@@ -498,3 +498,58 @@ fn failed_save_or_delete_of_a_saved_workspace_keeps_the_file() {
     restarted.set_workspace("Kept");
     assert_eq!(restarted.ui.dock, saved);
 }
+
+#[test]
+fn workspace_order_and_bar_count_persist_and_survive_rename_and_reset() {
+    let dir = scratch_dir("ws-order");
+    let launch = || EffectcraftApp::new(Session { config: Some(Arc::new(DirConfig::new(&dir))), ..Default::default() });
+    let mut app = launch();
+    let ctx = egui::Context::default();
+    let invoke = |app: &mut EffectcraftApp, id: &str, params| effectcraft_ui_egui::menus::invoke(app, &ctx, id, params).unwrap();
+
+    invoke(&mut app, "window.saveWorkspaceAs", json!({"name": "vfx"}));
+    invoke(&mut app, "window.editWorkspaces", json!({"order": ["vfx", "Default", "Standard"], "barCount": 3}));
+    assert_eq!(app.bar_workspaces(), ["vfx", "Default", "Standard"]);
+
+    invoke(&mut app, "window.editWorkspaces", json!({"name": "vfx", "rename": "VFX Pro"}));
+    assert_eq!(app.bar_workspaces(), ["VFX Pro", "Default", "Standard"]);
+    drop(app);
+
+    let mut restarted = launch();
+    assert_eq!(restarted.bar_workspaces(), ["VFX Pro", "Default", "Standard"]);
+    invoke(&mut restarted, "window.editWorkspaces", json!({"resetOrder": true}));
+    assert_eq!(restarted.bar_workspaces(), ["Default", "Review", "Learn", "Small Screen", "Standard"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn invalid_bar_count_rejects_without_changing_workspace_order() {
+    let store = Arc::new(MemoryConfig::default());
+    let mut app = EffectcraftApp::new(Session { config: Some(store), ..Default::default() });
+    let ctx = egui::Context::default();
+    let before = app.workspace_names();
+    let before_bar = app.bar_workspaces();
+    let res = effectcraft_ui_egui::menus::invoke(&mut app, &ctx, "window.editWorkspaces", json!({"order": ["Review", "Default"], "barCount": -1}));
+    assert!(res.is_err(), "negative barCount must fail");
+    assert_eq!(app.workspace_names(), before);
+    assert_eq!(app.bar_workspaces(), before_bar);
+}
+
+#[test]
+fn renaming_workspace_with_empty_order_preserves_effective_position() {
+    let store = Arc::new(MemoryConfig::default());
+    let mut app = EffectcraftApp::new(Session { config: Some(store), ..Default::default() });
+    let ctx = egui::Context::default();
+    effectcraft_ui_egui::menus::invoke(&mut app, &ctx, "window.saveWorkspaceAs", json!({"name": "aaa"})).unwrap();
+    effectcraft_ui_egui::menus::invoke(&mut app, &ctx, "window.saveWorkspaceAs", json!({"name": "vfx"})).unwrap();
+    assert!(app.ui.workspace_order.is_empty());
+    let aaa_idx = app.workspace_names().iter().position(|w| w == "aaa").unwrap();
+    let vfx_idx = app.workspace_names().iter().position(|w| w == "vfx").unwrap();
+    assert!(aaa_idx < vfx_idx);
+
+    effectcraft_ui_egui::menus::invoke(&mut app, &ctx, "window.editWorkspaces", json!({"name": "vfx", "rename": "000"})).unwrap();
+    let names = app.workspace_names();
+    let aaa_after = names.iter().position(|w| w == "aaa").unwrap();
+    let renamed_after = names.iter().position(|w| w == "000").unwrap();
+    assert_eq!((aaa_after, renamed_after), (aaa_idx, vfx_idx));
+}

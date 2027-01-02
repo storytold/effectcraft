@@ -411,52 +411,14 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
                 return Ok(Value::Null);
             };
             app.ui.saved_workspaces.insert(name.clone(), app.ui.dock.clone());
+            if !app.ui.workspace_order.is_empty() && !app.ui.workspace_order.contains(&name) {
+                app.ui.workspace_order.push(name.clone());
+            }
             app.ui.workspace = name.clone();
             app.store_saved_workspaces()?;
             json!({"workspace": name})
         }
-        "window.editWorkspaces" => {
-            let Some(name) = p.get("name").and_then(Value::as_str).map(str::to_string) else {
-                let cur = app.ui.workspace.clone();
-                crate::panels::dialogs::form(
-                    app,
-                    "Edit Workspaces",
-                    "window.editWorkspaces",
-                    json!({}),
-                    vec![
-                        crate::panels::dialogs::Field::text("name", "Workspace", &cur),
-                        crate::panels::dialogs::Field::text("rename", "Rename to", &cur),
-                        crate::panels::dialogs::Field::bool("delete", "Delete", false),
-                    ],
-                );
-                return Ok(Value::Null);
-            };
-            let builtin = crate::dock::WORKSPACES.contains(&name.as_str());
-            if p.get("delete").and_then(Value::as_bool) == Some(true) {
-                if app.ui.saved_workspaces.remove(&name).is_none() && !builtin {
-                    return Err(format!("no workspace `{name}`"));
-                }
-                // Leave the deleted workspace first: a current workspace needs a definition.
-                if app.ui.workspace == name {
-                    app.set_workspace("Default");
-                }
-                app.store_saved_workspaces()?;
-                return Ok(json!({"deleted": name}));
-            }
-            if let Some(new) = p.get("rename").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty() && *n != name) {
-                if builtin {
-                    return Err(format!("`{name}` is a built-in workspace: save it as a new workspace instead"));
-                }
-                let dock = app.ui.saved_workspaces.remove(&name).ok_or_else(|| format!("no workspace `{name}`"))?;
-                app.ui.saved_workspaces.insert(new.to_string(), dock);
-                if app.ui.workspace == name {
-                    app.ui.workspace = new.to_string();
-                }
-                app.store_saved_workspaces()?;
-                return Ok(json!({"renamed": new}));
-            }
-            json!({"workspaces": app.workspace_names()})
-        }
+        "window.editWorkspaces" => edit_workspaces(app, &p)?,
         "view.lookAt" => {
             let r: Vec<f64> = p.get("rect").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
             if r.len() == 4 {
@@ -1045,4 +1007,118 @@ pub(super) fn zoom_step(cur: f32, ppp: f32, zoom_in: bool) -> f32 {
         STEPS.iter().rev().copied().find(|s| *s < shown - 1e-3).unwrap_or(0.015)
     };
     next / ppp
+}
+
+enum WorkspaceNameOp {
+    Delete(String),
+    Rename { from: String, to: String },
+    None,
+}
+
+fn parse_workspace_order(app: &EffectcraftApp, raw_order: &Value) -> Result<Vec<String>, String> {
+    let arr = raw_order.as_array().ok_or("`order` must be an array of workspace names")?;
+    let mut next = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let w = entry.as_str().ok_or("`order` entries must be strings")?;
+        let valid = crate::dock::WORKSPACES.contains(&w) || app.ui.saved_workspaces.contains_key(w);
+        if !valid {
+            return Err(format!("no workspace `{w}`"));
+        }
+        if !next.iter().any(|existing| existing == w) {
+            next.push(w.to_string());
+        }
+    }
+    Ok(next)
+}
+
+fn parse_workspace_name_op(app: &EffectcraftApp, p: &Value, name: String) -> Result<WorkspaceNameOp, String> {
+    let builtin = crate::dock::WORKSPACES.contains(&name.as_str());
+    if p.get("delete").and_then(Value::as_bool) == Some(true) {
+        if !app.ui.saved_workspaces.contains_key(&name) && !builtin {
+            return Err(format!("no workspace `{name}`"));
+        }
+        return Ok(WorkspaceNameOp::Delete(name));
+    }
+    if let Some(new) = p.get("rename").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty() && *n != name) {
+        if builtin {
+            return Err(format!("`{name}` is a built-in workspace: save it as a new workspace instead"));
+        }
+        if !app.ui.saved_workspaces.contains_key(&name) {
+            return Err(format!("no workspace `{name}`"));
+        }
+        return Ok(WorkspaceNameOp::Rename { from: name, to: new.to_string() });
+    }
+    Ok(WorkspaceNameOp::None)
+}
+
+fn edit_workspaces(app: &mut EffectcraftApp, p: &Value) -> Result<Value, String> {
+    let reset_order = p.get("resetOrder").and_then(Value::as_bool) == Some(true);
+    let order_param = p.get("order");
+    let bar_count_param = p.get("barCount");
+    let name_param = p.get("name").and_then(Value::as_str).map(str::to_string);
+    if !reset_order && order_param.is_none() && bar_count_param.is_none() && name_param.is_none() {
+        crate::panels::edit_workspaces::open(app);
+        return Ok(Value::Null);
+    }
+
+    // Validate the entire request into temporary values before mutating state or persisting.
+    let parsed_order = order_param.map(|raw| parse_workspace_order(app, raw)).transpose()?;
+    let parsed_bar_count = match bar_count_param {
+        Some(raw) => Some(raw.as_u64().ok_or("`barCount` must be a non-negative integer")? as usize),
+        None => None,
+    };
+    let name_op = match name_param {
+        Some(name) => parse_workspace_name_op(app, p, name)?,
+        None => WorkspaceNameOp::None,
+    };
+
+    if reset_order {
+        app.ui.workspace_order.clear();
+        app.ui.workspace_bar_count = None;
+    }
+    if let Some(order) = parsed_order {
+        app.ui.workspace_order = order;
+    }
+    if let Some(count) = parsed_bar_count {
+        let total = app.workspace_names().len().max(1);
+        app.ui.workspace_bar_count = Some(count.clamp(1, total));
+    }
+
+    let result = match name_op {
+        WorkspaceNameOp::Delete(name) => {
+            let removed_idx = app.workspace_names().iter().position(|w| w == &name);
+            app.ui.saved_workspaces.remove(&name);
+            if let (Some(idx), Some(count)) = (removed_idx, app.ui.workspace_bar_count)
+                && idx < count
+            {
+                app.ui.workspace_bar_count = Some(count.saturating_sub(1).max(1));
+            }
+            app.ui.workspace_order.retain(|w| w != &name);
+            if app.ui.workspace == name {
+                app.set_workspace("Default");
+            }
+            json!({"deleted": name})
+        }
+        WorkspaceNameOp::Rename { from, to } => {
+            // Preserve implicit alphabetical position if `from` isn't already in `workspace_order`.
+            let mut order = if app.ui.workspace_order.iter().any(|w| w == &from) { app.ui.workspace_order.clone() } else { app.workspace_names() };
+            if let Some(dock) = app.ui.saved_workspaces.remove(&from) {
+                app.ui.saved_workspaces.insert(to.clone(), dock);
+            }
+            for entry in &mut order {
+                if *entry == from {
+                    *entry = to.clone();
+                }
+            }
+            app.ui.workspace_order = order;
+            if app.ui.workspace == from {
+                app.ui.workspace = to.clone();
+            }
+            json!({"renamed": to})
+        }
+        WorkspaceNameOp::None => json!({"workspaces": app.workspace_names(), "barCount": app.workspace_bar_count()}),
+    };
+
+    app.store_saved_workspaces()?;
+    Ok(result)
 }

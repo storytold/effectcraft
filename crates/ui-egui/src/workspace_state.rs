@@ -28,6 +28,12 @@ struct Snapshot {
     focused: PanelKind,
     maximized: Option<PanelKind>,
     saved_workspaces: BTreeMap<String, Workspace>,
+    /// Custom workspace order (empty = default order).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    workspace_order: Vec<String>,
+    /// Number of leading items shown in the top workspace bar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_bar_count: Option<usize>,
     /// Lock Workspace. A file without it loads unlocked, unless its workspace carries the
     /// earlier format's own `locked` ([`WorkspaceStore::load`]).
     #[serde(default)]
@@ -46,6 +52,8 @@ impl Snapshot {
             focused: ui.focused,
             maximized: ui.maximized,
             saved_workspaces: ui.saved_workspaces.clone(),
+            workspace_order: ui.workspace_order.clone(),
+            workspace_bar_count: ui.workspace_bar_count,
             locked: ui.dock_locked,
             timeline_outline_width: ui.timeline.outline_width,
         }
@@ -57,6 +65,8 @@ impl Snapshot {
         ui.focused = self.focused;
         ui.maximized = self.maximized;
         ui.saved_workspaces = self.saved_workspaces;
+        ui.workspace_order = self.workspace_order;
+        ui.workspace_bar_count = self.workspace_bar_count;
         ui.dock_locked = self.locked;
         ui.timeline.outline_width = self.timeline_outline_width;
         // Reserve restored viewer slots without restoring any project-specific composition
@@ -75,7 +85,12 @@ impl Snapshot {
             return Err(format!("unsupported workspace version {}", self.version));
         }
         let name_ok = |name: &str| !name.trim().is_empty() && name.len() <= 256;
-        if !name_ok(&self.workspace) || self.saved_workspaces.len() > MAX_WORKSPACES || self.saved_workspaces.keys().any(|name| !name_ok(name)) {
+        if !name_ok(&self.workspace)
+            || self.saved_workspaces.len() > MAX_WORKSPACES
+            || self.saved_workspaces.keys().any(|name| !name_ok(name))
+            || self.workspace_order.len() > MAX_WORKSPACES + crate::dock::WORKSPACES.len()
+            || self.workspace_order.iter().any(|name| !name_ok(name))
+        {
             return Err("workspace names or count exceed supported limits".into());
         }
         if !crate::dock::WORKSPACES.contains(&self.workspace.as_str()) && !self.saved_workspaces.contains_key(&self.workspace) {
@@ -171,6 +186,8 @@ impl WorkspaceStore {
             || self.saved.focused != ui.focused
             || self.saved.maximized != ui.maximized
             || self.saved.saved_workspaces != ui.saved_workspaces
+            || self.saved.workspace_order != ui.workspace_order
+            || self.saved.workspace_bar_count != ui.workspace_bar_count
             || self.saved.locked != ui.dock_locked
             || self.saved.timeline_outline_width != ui.timeline.outline_width
     }
