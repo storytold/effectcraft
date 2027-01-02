@@ -2032,3 +2032,23 @@ fn same_caret_application_text_replacement_rejects_the_previous_context_fence() 
     h.run_steps(1);
     assert_eq!(edited(&h).1, "Aがbcd");
 }
+
+/// #1072: the keypad's Enter confirms the text on the canvas; the main Enter types a line break.
+#[test]
+fn keypad_enter_confirms_the_text() {
+    let mut h = harness(app());
+    h.state_mut().show_panel(PanelKind::Composition);
+    h.run_steps(3);
+    h.state_mut().ui.tool = effectcraft_ui_egui::state::Tool::Type;
+    h.run_steps(1);
+    let comp = rect(&h, "viewer.comp");
+    click(&mut h, comp.center(), Modifiers::NONE);
+    type_text(&mut h, "Hi");
+    key(&mut h, Key::Enter, Modifiers::NONE);
+    let (lid, typed, _, _) = edited(&h);
+    assert_eq!(typed.chars().count(), 3, "Enter types a line break: {typed:?}");
+    h.input_mut().events.push(Event::Key { key: Key::Enter, physical_key: Some(Key::NumpadEnter), pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    h.run_steps(2);
+    assert!(h.state().session.state.text_edit.is_none(), "the edit ended");
+    assert_eq!(layer_doc(&h.state().session, LayerId(lid)).unwrap().text, typed, "without another line break");
+}

@@ -1247,3 +1247,26 @@ fn a_typed_value_whose_field_is_hidden_while_open_is_its_own_undo_step() {
     assert_eq!(value_of(&h, layer, "transform/rotation")[0], 40.0, "{field}");
     assert_eq!(undo_steps(&h), before + 2, "{field}: the value typed before the field was hidden is its own step");
 }
+
+/// #1072: the keypad's Enter confirms an expression; the main Enter still types a line break.
+#[test]
+fn keypad_enter_confirms_an_expression() {
+    let (mut h, _) = harness();
+    let (layer, opacity, _) = open_transform(&mut h, "Plate");
+    let at = center(&h, &format!("timeline.prop.{opacity}.stopwatch"));
+    click_with(&mut h, at, Modifiers { alt: true, ..Modifiers::NONE });
+    type_text(&mut h, "20 +");
+    key(&mut h, Key::Enter);
+    assert!(h.ctx.egui_wants_keyboard_input(), "Enter keeps editing");
+    type_text(&mut h, "30");
+    h.input_mut().events.push(Event::Key { key: Key::Enter, physical_key: Some(Key::NumpadEnter), pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    h.run_steps(3);
+    assert_eq!(
+        expression(&h, layer, opacity).as_deref(),
+        Some(
+            "20 +
+30"
+        )
+    );
+    assert!(!h.ctx.egui_wants_keyboard_input(), "the edit ended");
+}
