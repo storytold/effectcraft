@@ -32,8 +32,7 @@ fn same_file(a: &str, b: &str) -> bool {
 /// The path this run saves over, when that is the file it opens. `--save-as` somewhere else replaces
 /// that file whatever it held, so there is no edit of its to lose.
 ///
-/// The lock goes by this path as written, not by where a symlink points: runs that name the
-/// project the same way share one lock.
+/// The lock goes by the file this path leads to ([`lock_name`]).
 ///
 /// A missing project is an error here, before anything else, the same one opening it would give.
 /// If the run went on, another one could create the project before it is read, and this run would
@@ -55,9 +54,28 @@ fn saved_in_place(a: &Args) -> Result<Option<&Path>, String> {
     }
 }
 
-/// Lock `project`, calling `waiting` first if another run holds the lock.
+/// The path whose lock a save of `project` takes. A run through a symlink and a run on the file it
+/// points to edit one file, so a link takes the lock of that file, and none of its own: since a save
+/// keeps the link (#2874), that lock keeps every run on the file apart. Other spellings already reach
+/// one lock file: a relative path or a linked folder lead to the same folder, and on a case-insensitive
+/// volume the lock names differ only in case.
+fn lock_name(project: &Path) -> PathBuf {
+    if std::fs::symlink_metadata(project).is_ok_and(|m| m.file_type().is_symlink())
+        && let Ok(target) = std::fs::canonicalize(project)
+    {
+        return target;
+    }
+    project.to_path_buf()
+}
+
+/// Lock `project`, calling `waiting` first if another run holds the lock. A lock file this user
+/// can't write, another user's, is opened to read: a lock taken through that still keeps runs apart.
 fn lock(project: &Path, waiting: impl FnOnce()) -> std::io::Result<File> {
-    let file = File::options().create(true).truncate(false).read(true).write(true).open(lock_path(project))?;
+    let path = lock_path(&lock_name(project));
+    let file = match File::options().create(true).truncate(false).read(true).write(true).open(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => File::open(&path).map_err(|_| e)?,
+        file => file?,
+    };
     match file.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => {
@@ -101,6 +119,25 @@ mod tests {
     fn the_lock_sits_next_to_the_project() {
         assert_eq!(lock_path(Path::new("/a/b/p.ecproj")), Path::new("/a/b/.p.ecproj.lock"));
         assert_eq!(lock_path(Path::new("p.ecproj")), Path::new(".p.ecproj.lock"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_takes_the_lock_of_the_file_it_points_to() {
+        let dir = std::env::temp_dir().join(format!("ec-cli-lock-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        let project = dir.join("p.ecproj");
+        std::fs::write(&project, b"{}").unwrap();
+        let link = dir.join("a/link.ecproj");
+        std::os::unix::fs::symlink("../p.ecproj", &link).unwrap();
+        let chained = dir.join("a/chained.ecproj");
+        std::os::unix::fs::symlink(&link, &chained).unwrap();
+        for path in [&project, &link, &chained] {
+            assert_eq!(lock_path(&lock_name(path)), dir.join(".p.ecproj.lock"), "{}", path.display());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
