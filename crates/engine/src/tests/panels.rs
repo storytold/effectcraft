@@ -287,6 +287,36 @@ fn footage_panel_overlay_and_ripple_insert() {
     assert_eq!(s.state.footage_panel.as_ref().unwrap().in_point, None, "an Out before the In clears the In");
 }
 
+/// Ripple Insert splits a layer and its track matte together; the layer's tail is matted by the
+/// matte's tail (as Split Layer does), so the picture after the insert is unchanged.
+#[test]
+fn ripple_insert_matte_tail_follows_the_split_matte() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Main", "width": 64, "height": 48, "duration": 2, "frameRate": 10})).unwrap();
+    let solid = |s: &mut Session, color: &str, w: u32, h: u32| {
+        s.execute("layer.newSolid", json!({"color": color, "width": w, "height": h})).unwrap()["layer"].as_u64().unwrap()
+    };
+    let fill = solid(&mut s, "#ff0000", 64, 48);
+    let matte = solid(&mut s, "#ffffff", 32, 24);
+    s.execute("layer.setTrackMatte", json!({"layer": fill, "matte": matte, "kind": "alpha"})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    let samples = |s: &Session| {
+        let img = s.render(cid, Tick::from_seconds_f64(1.5), crate::render::RenderOpts::default());
+        [img.get(32, 24), img.get(4, 24)]
+    };
+    let uncut = samples(&s);
+    assert!(uncut[0][3] > uncut[1][3], "matted before the insert");
+    let LayerSource::Solid { item } = s.active_comp().unwrap().layer(LayerId(fill)).unwrap().source else { panic!("a solid") };
+    s.execute("footage.rippleInsertEdit", json!({"item": item.0, "in": 0, "out": 0.3, "at": 0.5})).unwrap();
+    let comp = s.active_comp().unwrap();
+    let tail = |id: u64| {
+        let name = &comp.layer(LayerId(id)).unwrap().name;
+        comp.layers.iter().find(|l| &l.name == name && l.id != LayerId(id) && l.in_point > Tick::from_seconds_f64(0.5)).unwrap().id
+    };
+    assert_eq!(comp.layer(tail(fill)).unwrap().track_matte.map(|m| m.layer), Some(tail(matte)));
+    assert_eq!(samples(&s), uncut, "the tail renders as before the insert");
+}
+
 // ---------------------------------------------------------------- Content-Aware Fill
 
 fn bg(x: f32, y: f32) -> [f32; 4] {

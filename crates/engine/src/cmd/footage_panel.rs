@@ -180,9 +180,13 @@ fn edit_into_comp(s: &mut Session, p: &Value, ripple: bool) -> Result<Value> {
                     added.push((i, b));
                 }
             }
+            let tails: Vec<_> = added.iter().map(|(i, b)| (cm.layers[*i].id, b.id)).collect();
             for (i, b) in added.into_iter().rev() {
                 cm.layers.insert(i, b);
             }
+            // A tail whose matte or parent was split too follows that layer's tail, as Split
+            // Layer does.
+            super::edit::relink_copies(cm, &tails);
         }
         proj.next_id = next;
         let mut l = build::layer(proj, &comp, &it.name, src, size, Some(len));
