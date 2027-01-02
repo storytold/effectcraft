@@ -106,8 +106,9 @@ Copy-Item (Join-Path $Bin 'effectcraft.exe'), (Join-Path $Bin 'effectcraft-cli.e
 
 & (Join-Path $PSScriptRoot 'sign.ps1') (Join-Path $Stage 'effectcraft.exe') (Join-Path $Stage 'effectcraft-cli.exe')
 
-# Required embedded-font notices ship independently of optional font inputs.
-Copy-Item -LiteralPath (Join-Path $Root 'NOTICE') -Destination $Stage
+# Required embedded-font notices ship independently of optional font inputs, with the licence texts
+# NOTICE names.
+foreach ($f in 'NOTICE', 'LICENSE-MIT', 'LICENSE-APACHE') { Copy-Item -LiteralPath (Join-Path $Root $f) -Destination $Stage }
 
 # ---- MSI ---------------------------------------------------------------------------------------
 $Msi = Join-Path $Dist "effectcraft-$Version-windows-$Arch.msi"
