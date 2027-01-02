@@ -95,6 +95,9 @@ impl WindingNumber for Multi {
         let w = self.get(tag);
         Multi(if w == 0 { Vec::new() } else { vec![(tag, w)] })
     }
+    fn storage_units(&self) -> usize {
+        self.0.len().max(1)
+    }
 }
 
 /// Close every subpath with at least two points; drop single points and non-finite input.
@@ -172,6 +175,45 @@ impl Tidy {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn vertically_disjoint_contours_do_not_exhaust_the_crossing_limit() {
+    // Thousands of contours stacked in one x-range never touch, so none of them counts as a
+    // crossing and every one comes back.
+    let mut stack = BezPath::new();
+    for i in 0..3100 {
+        let y = f64::from(i) * 3.0;
+        stack.extend(kurbo::Rect::new(0.0, y, 10.0, y + 1.0).to_path(0.1));
+    }
+    let out = normalize(&stack, FillRule::NonZero);
+    assert_eq!(out.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count(), 3100);
+}
+
+/// The most work the sweep may do (segment comparisons, position checks, searches of the sweep
+/// line and visits of horizontal segments; a release build makes about 17 million a second)
+/// before the input counts as too tangled. The work counts real sweep activity, so input without
+/// crossings stays cheap however its segments' boxes overlap, and thousands of long segments in
+/// general position that cross each other millions of times are stopped.
+const MAX_SWEEP_WORK: u64 = 100_000_000;
+
+/// The most output the sweep may hold, in units: each output segment takes one unit plus one for
+/// each entry of its two winding numbers (at least one each), so 2,000,000 segments with
+/// single-entry windings fill it.
+const MAX_TOPOLOGY_UNITS: usize = 6_000_000;
+
+/// The sweep of `paths`, stopped with a warning once it passes [`MAX_SWEEP_WORK`] or its output
+/// passes [`MAX_TOPOLOGY_UNITS`]. Malformed input is refused silently, as before.
+fn sweep<'a, W: WindingNumber>(paths: impl IntoIterator<Item = (&'a BezPath, W::Tag)>, eps: f64, refused: &str) -> Option<Topology<W>> {
+    match Topology::<W>::from_paths_with_limits(paths, eps, MAX_SWEEP_WORK, MAX_TOPOLOGY_UNITS) {
+        Ok(top) => Some(top),
+        Err(linesweeper::Error::WorkLimitExceeded) => {
+            log::warn!("path boolean: {refused}");
+            None
+        }
+        Err(_) => None,
+    }
+}
+
 /// An arrangement (planar subdivision) of N filled paths.
 pub(crate) struct Arrangement {
     top: Topology<Multi>,
@@ -186,7 +228,8 @@ impl Arrangement {
             return None;
         }
         let eps = eps_for(&closed);
-        let top = Topology::<Multi>::from_paths(closed.iter().enumerate().map(|(i, p)| (p, i)), eps).ok()?;
+        let tagged = closed.iter().enumerate().map(|(i, p)| (p, i));
+        let top: Topology<Multi> = sweep(tagged, eps, "the paths cross each other in too many places; not combined")?;
         let tidy = Tidy::keeping(DEFAULT_PRECISION, &closed);
         Some(Self { top, rules: paths.iter().map(|p| p.1).collect(), tidy })
     }
@@ -206,7 +249,7 @@ pub(crate) fn normalize_contours(p: &BezPath, rule: FillRule) -> Option<Contours
     if !finite(&bp) {
         return None;
     }
-    let top = Topology::<i32>::from_path(&bp, eps_for([&bp])).ok()?;
+    let top: Topology<i32> = sweep([(&bp, ())], eps_for([&bp]), "the path crosses itself in too many places; not normalized")?;
     Some(top.contours(|w| inside(rule, *w)))
 }
 
@@ -430,6 +473,60 @@ pub fn filled_area(path: &BezPath, rule: FillRule) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tangle_of_long_segments_is_refused_before_the_sweep() {
+        // 4,000 long lines in general position (the crossing points differ, none is shared by
+        // all): every pair crosses once, 8 million crossings, more than the output budget.
+        let mut tangle = BezPath::new();
+        for i in 0..4_000u32 {
+            let y = f64::from(i) * 0.01;
+            let jitter = f64::from(i * i % 101) * 1e-3;
+            tangle.move_to((0.0, y));
+            tangle.line_to((100.0, 60.0 - y + jitter));
+        }
+        assert!(normalize(&tangle, FillRule::NonZero).elements().is_empty());
+        assert!(boolean_n(&[(tangle, FillRule::NonZero)], |m| m[0]).elements().is_empty());
+    }
+
+    #[test]
+    fn a_large_grid_of_disjoint_shapes_still_combines() {
+        // Boxes stacked in one column overlap in x but are far apart in y, and nothing crosses.
+        let n = 30;
+        let dots: Vec<(BezPath, FillRule)> = (0..n * n)
+            .map(|i| {
+                let (col, row) = (f64::from(i % n), f64::from(i / n));
+                (kurbo::Circle::new((col * 10.0, row * 10.0), 3.0).to_path(0.1), FillRule::NonZero)
+            })
+            .collect();
+        let merged = boolean_n(&dots, |m| m.iter().any(|&b| b));
+        assert_eq!(merged.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count(), dots.len());
+    }
+
+    #[test]
+    fn nested_shapes_that_never_cross_are_not_refused() {
+        // 500 nested rectangles: every segment box overlaps most others, and nothing crosses.
+        let rects: Vec<(BezPath, FillRule)> = (0..500)
+            .map(|i| (kurbo::Rect::new(f64::from(i), f64::from(i), 10_000.0 - f64::from(i), 10_000.0 - f64::from(i)).to_path(0.1), FillRule::NonZero))
+            .collect();
+        let merged = boolean_n(&rects, |m| m.iter().any(|&b| b));
+        assert!(!merged.elements().is_empty());
+    }
+
+    #[test]
+    fn crossings_past_the_sweep_budget_are_refused() {
+        // 200 squares, each one unit down and right of the one before: 800 segments are few, but
+        // the windings of the output segments hold an entry for every square that covers them,
+        // which passes MAX_TOPOLOGY_UNITS. The sweep's own limit refuses it.
+        let k = 200;
+        let squares: Vec<(BezPath, FillRule)> = (0..k)
+            .map(|i| {
+                let i = f64::from(i);
+                (kurbo::Rect::new(i, i, f64::from(k) + i, f64::from(k) + i).to_path(0.1), FillRule::NonZero)
+            })
+            .collect();
+        assert!(Arrangement::new(&squares).is_none());
+    }
 
     #[test]
     fn sparse_windings_add_and_restrict() {
