@@ -538,6 +538,35 @@ fn bottom_bar_in_after_effects_order() {
 }
 
 #[test]
+fn bottom_bar_scrolls_with_vertical_mouse_wheel() {
+    let mut h =
+        Harness::builder().with_size(egui::vec2(720.0, 600.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| app());
+    h.run_steps(3);
+    let bar = rect(&h, "viewer.controls");
+    let before = rect(&h, "viewer.magnification");
+    assert!(rect(&h, "viewer.timecode").max.x > bar.max.x, "viewer bar should overflow in a narrow window");
+    let z0 = h.state().ui.viewer.zoom;
+    h.input_mut().events.push(Event::PointerMoved(bar.center()));
+    h.step();
+    let wheel = |dy: f32| Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, dy),
+        modifiers: egui::Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+    };
+    h.input_mut().events.push(wheel(-3.0));
+    h.run_steps(20);
+    let scrolled = rect(&h, "viewer.magnification");
+    assert_eq!(h.state().ui.viewer.zoom, z0, "scrolling the bottom bar must not zoom the viewer");
+    assert!(scrolled.min.x < before.min.x, "wheel down should scroll the bar right ({before:?} -> {scrolled:?})");
+    h.input_mut().events.push(wheel(3.0));
+    h.run_steps(20);
+    let back = rect(&h, "viewer.magnification");
+    assert!(back.min.x > scrolled.min.x, "wheel up should scroll the bar back left ({scrolled:?} -> {back:?})");
+}
+
+#[test]
 fn bottom_bar_popups_open_above_their_buttons() {
     for (button_id, item_prefix) in [("viewer.channel", "viewer.channelItem."), ("viewer.grid", "viewer.gridItem.")] {
         let mut h = harness();
