@@ -1,7 +1,10 @@
 //! The effects of batch 5 (409-450, 511-516) and the expression controls and Fill of earlier
 //! batches import without losses with the values they were made with.
 
+use crate::import::fx_inject::{Default as Def, Fx, losses, other, popup, run};
 use crate::import::helpers::comp;
+use effectcraft_aep::ParamKind;
+use effectcraft_aep::import::LossCategory;
 use effectcraft_keyframe::Value;
 use effectcraft_project::{Project, PropGroup};
 use effectcraft_time::{TICKS_PER_SECOND, Tick};
@@ -193,4 +196,36 @@ fn an_expression_on_an_effect_parameter() {
     let g = skip!(only_effect("534-fx-slider-expression-time10.aep"));
     let e = g.prop("slider").and_then(|p| p.expr.clone()).expect("expression");
     assert_eq!((e.text.as_str(), e.enabled), ("time*10", true));
+}
+
+fn with_data(match_name: &'static str, data: Vec<u8>) -> Fx {
+    let defs = vec![popup("Channel", 1, &["Master"]), other(ParamKind::ArbitraryData, "Data", Def::None)];
+    Fx { match_name, name: match_name, defs, values: vec![(2, 0.0)], data: vec![(2, data)], keys: vec![] }
+}
+
+/// Levels applies the RGB values before the single channels, After Effects after them: both set is a loss.
+#[test]
+fn levels_with_rgb_and_channel_values_is_reported() {
+    for (gammas, lost) in [([2.0, 1.0], false), ([1.0, 2.0], false), ([2.0, 2.0], true)] {
+        let mut data = [0x000f_10a7u32, 1].iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<u8>>();
+        for c in 0..5 {
+            let gamma: f32 = gammas.get(c).copied().unwrap_or(1.0);
+            data.extend([0.0, 1.0, gamma, 0.0, 1.0].iter().flat_map(|v: &f32| v.to_be_bytes()));
+        }
+        let (_, r) = run(&with_data("ADBE Easy Levels2", data), "ec.color.levels");
+        let found = losses(&r, LossCategory::Effects, "ADBE Easy Levels2");
+        assert_eq!(found.iter().any(|d| d.contains("RGB values are applied before")), lost, "{gammas:?}: {found:?}");
+    }
+}
+
+/// A range value no control can hold is damaged data; the default stays.
+#[test]
+fn a_hue_range_beyond_the_limit_is_damaged() {
+    for (hue, want, lost) in [(30, 30.0, 0), (i32::MAX, 0.0, 1)] {
+        let mut data = vec![0u8; 180];
+        data[28..32].copy_from_slice(&i32::to_be_bytes(hue)); // Reds: four points from byte 12, then its hue
+        let (g, r) = run(&with_data("ADBE HUE SATURATION", data), "ec.color.huesaturation");
+        assert_eq!(v(&g.expect("imported"), "redsHue"), s(want));
+        assert_eq!(losses(&r, LossCategory::DamagedData, "ADBE HUE SATURATION").len(), lost, "{hue}");
+    }
 }

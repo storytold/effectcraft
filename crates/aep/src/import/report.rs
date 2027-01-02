@@ -26,7 +26,7 @@ pub enum LossCategory {
     /// Parts of shape layers that are not imported: contents items and properties outside the
     /// imported set, groups nested too deep, material options. (The layers are imported.)
     ShapeLayers,
-    /// Parts of text layers that are not imported: wiggly and expression selectors and the other
+    /// Parts of text layers that are not imported: the
     /// animator entries outside the imported set, Path Options and More Options
     /// with set values, Source Text keyframes and expressions, undecoded character and paragraph
     /// fields that differ from the default, unknown capitalisation or justification codes, control

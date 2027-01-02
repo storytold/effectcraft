@@ -383,6 +383,10 @@ fn a_popup_expression_with_the_same_items_is_not_a_loss() {
     assert!(r.report.is_lossless(), "{:?}", r.report.losses);
     assert!(effectcraft_aep::export::export(&p, &effectcraft_aep::export::ExportOptions { allow_losses: false }).is_ok());
     assert_eq!(r.report.exported.expressions, 1);
+    // And it comes back in.
+    let mut back = Project::default();
+    let i = effectcraft_aep::import::import(&mut back, &r.bytes, &effectcraft_aep::import::ImportOptions::new(&|_| false)).expect("import");
+    assert_eq!((i.report.count(effectcraft_aep::import::LossCategory::Effects), i.report.imported.expressions), (0, 1), "{:?}", i.report.losses);
 }
 
 #[test]

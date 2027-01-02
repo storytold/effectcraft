@@ -1289,10 +1289,20 @@ pub fn by_effect(effect: &str) -> Option<&'static EffectMap> {
 /// The EffectCraft parameters Hue/Saturation's master values (`Extra::HueSaturation`) go to,
 /// in the order of the data (hue, saturation, lightness: 444-446).
 pub const HUE_SATURATION_MASTER: [&str; 3] = ["hue", "saturation", "lightness"];
+/// The colour ranges that follow, 60 degrees apart from red on.
+pub const HUE_SATURATION_RANGES: [&str; 6] = ["reds", "yellows", "greens", "cyans", "blues", "magentas"];
 
-/// The EffectCraft parameters Levels' RGB channel values (`Extra::Levels`) go to, in the order of
-/// the data (input black, input white, gamma, output black, output white: 512-516).
-pub const LEVELS_RGB: [&str; 5] = ["inBlack", "inWhite", "gamma", "outBlack", "outWhite"];
+/// The EffectCraft parameters Levels' values (`Extra::Levels`) go to, in the order of the data:
+/// RGB, red, green, blue, alpha, each input black, input white, gamma, output black, output white
+/// (512-516).
+#[rustfmt::skip]
+pub const LEVELS_VALUES: [&str; 25] = [
+    "inBlack", "inWhite", "gamma", "outBlack", "outWhite",
+    "redInBlack", "redInWhite", "redGamma", "redOutBlack", "redOutWhite",
+    "greenInBlack", "greenInWhite", "greenGamma", "greenOutBlack", "greenOutWhite",
+    "blueInBlack", "blueInWhite", "blueGamma", "blueOutBlack", "blueOutWhite",
+    "alphaInBlack", "alphaInWhite", "alphaGamma", "alphaOutBlack", "alphaOutWhite",
+];
 
 #[cfg(test)]
 mod tests {
