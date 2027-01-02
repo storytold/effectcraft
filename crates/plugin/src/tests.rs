@@ -322,6 +322,13 @@ fn wasm_rendering_is_deterministic() {
     assert_eq!(bits(&render(twin, 0.37, true)), first);
 }
 
+#[test]
+fn unaligned_frame_survives_guest_memory_growth() {
+    let module = gain_module("org.test.unaligned", "i32.const 1 memory.grow drop").replace("i32.const 65536)", "i32.const 65537)");
+    let spec = load_wasm(module.as_bytes(), "unaligned.wat").unwrap();
+    assert_eq!(render(spec, 1.0, true).get(3, 0), [0.8, 0.6, 1.2, 1.0]);
+}
+
 /// An ABI 2 module whose `ec_render2` writes what it got from the host into each pixel: red is
 /// |next.red − prev.red|, green `flags / 8`, blue `prev_time`, alpha 1.
 fn neighbour_module(id: &str) -> String {
@@ -462,10 +469,18 @@ fn abi_v2_receives_neighbour_frames_and_times() {
     let host = Host { time: 0.5, fps: 4.0, prev: Some((0.25, neighbour_image(0.1))), next: Some((0.75, neighbour_image(0.6))) };
     let mut frame = effectcraft_effects::plugin::PluginFrame { width: 2, height: 1, pixels: &mut px, scale: 1.0, origin: [0.0; 2], layer_size: [2.0, 1.0] };
     p.render_v2(&mut frame, &params, 0.5, &host).unwrap();
-    assert!((px[0][0] - 0.5).abs() < 1e-6, "|next − prev|: {px:?}");
-    assert!((px[0][1] - 3.0 / 8.0).abs() < 1e-6, "both flags: {px:?}");
-    assert!((px[0][2] - 0.25).abs() < 1e-6, "previous frame's time: {px:?}");
-    assert_eq!(px[0][3], 1.0);
+    assert!((frame.pixels[0][0] - 0.5).abs() < 1e-6, "|next − prev|: {px:?}");
+    assert!((frame.pixels[0][1] - 3.0 / 8.0).abs() < 1e-6, "both flags: {px:?}");
+    assert!((frame.pixels[0][2] - 0.25).abs() < 1e-6, "previous frame's time: {px:?}");
+    assert_eq!(frame.pixels[0][3], 1.0);
+
+    // A pooled instance still has both images in memory. A missing neighbour must be
+    // cleared independently, including when the module reads it despite the absent flag.
+    for (prev, next, red) in [(None, host.next.clone(), 0.6), (host.prev.clone(), None, 0.1), (None, None, 0.0)] {
+        let partial = Host { prev, next, ..host };
+        p.render_v2(&mut frame, &params, 0.5, &partial).unwrap();
+        assert!(frame.pixels.iter().all(|pixel| (pixel[0] - red).abs() < 1e-6));
+    }
 }
 
 #[test]
