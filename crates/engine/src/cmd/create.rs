@@ -150,6 +150,16 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
             vectors.insert(item, crate::vector::fitted_to_footage(doc, f));
         }
     }
+    // Text is read from the project as it was before the command (a layer added for one selected
+    // layer moves the `index` of the next, which its expression may show), with its expressions
+    // and footage.
+    let shown = s.project.clone();
+    let (expr, frames) = (s.expr.clone(), s.footage.clone());
+    let text_ctx = effectcraft_render::EvalCtx {
+        expr: expr.as_deref(),
+        footage: Some(frames.as_ref()),
+        ..effectcraft_render::EvalCtx::new(&shown, cid, shown.comp(cid).ok_or(EngineError::NoComp)?, time)
+    };
     for lid in lids {
         let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
         let Some(src) = comp.layer(lid).cloned() else { continue };
@@ -235,10 +245,8 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
                     skipped.push(format!("{}: not a text layer", src.name));
                     continue;
                 }
-                let snapshot = s.project.clone();
                 let id = s.edit("Create Shapes from Text", None, |proj, st| {
-                    let l = crate::vector::shapes_from_text(proj, &comp, &snapshot, cid, &src, time)
-                        .ok_or_else(|| bad("layer.create", "the text layer has no glyphs"))?;
+                    let l = crate::vector::shapes_from_text(proj, &comp, &text_ctx, &src).ok_or_else(|| bad("layer.create", "the text layer has no glyphs"))?;
                     let id = l.id;
                     insert_above(proj, cid, lid, l, true)?;
                     super::layer::set_layers(st, vec![id]);
@@ -251,7 +259,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
                     skipped.push(format!("{}: not a text layer", src.name));
                     continue;
                 }
-                let outlines = crate::vector::text_outlines_in_comp(&s.project, cid, &comp, &src, time);
+                let outlines = crate::vector::text_outlines_in_comp(&text_ctx, &src);
                 if outlines.is_empty() {
                     skipped.push(format!("{}: no glyphs", src.name));
                     continue;
