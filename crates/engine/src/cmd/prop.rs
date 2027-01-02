@@ -1243,6 +1243,7 @@ fn edit_keys_inner(
             for (i, old) in idx.iter().rev() {
                 let Some(key) = pr.keys.get(*i) else { continue };
                 let mut t = key.time;
+                effectcraft_keyframe::store_auto_ease(&mut pr.keys, *i, pr.spatial);
                 if f(&mut pr.keys, *i, &mut t) {
                     if *i < pr.keys.len() {
                         let mut k = pr.keys.remove(*i);

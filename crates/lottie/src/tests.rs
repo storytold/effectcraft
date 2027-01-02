@@ -508,6 +508,29 @@ fn layers_parenting_timing_mattes_masks_and_blend_modes() {
     compare_renders(&p, cid, &q, nc, 2.0 / 255.0);
 }
 
+/// Automatic keys of paths and gradients, which move evenly, arrive with the same motion.
+#[test]
+fn automatic_path_and_gradient_keys_keep_their_motion() {
+    let (mut p, cid) = setup();
+    let auto = |t: f64, v: Value| {
+        let mut k = Keyframe::new(s(t), v);
+        (k.in_interp, k.out_interp, k.auto_bezier) = (Interp::Bezier, Interp::Bezier, true);
+        k
+    };
+    let l = shape_layer(&mut p, cid, |ids| {
+        let mut path = build::shape_path(ids, ShapePath::rect([60.0, 60.0], 40.0, 40.0));
+        path.get_mut("path").unwrap().keys =
+            [(0.0, 40.0), (0.5, 80.0), (2.0, 20.0)].map(|(t, w)| auto(t, Value::Path(ShapePath::rect([60.0, 60.0], w, 40.0)))).to_vec();
+        let grad = |g: f32| Gradient { colors: vec![(0.0, [1.0, g, 0.0, 1.0]), (1.0, [0.0, g, 1.0, 1.0])], opacities: vec![(0.0, 1.0), (1.0, 1.0)] };
+        let mut fill = build::shape_gradient_fill(ids, false, [40.0, 60.0], [80.0, 60.0], grad(0.0));
+        fill.get_mut("colors").unwrap().keys = [(0.0, 0.0), (0.5, 1.0), (2.0, 0.2)].map(|(t, g)| auto(t, Value::Gradient(grad(g)))).to_vec();
+        vec![build::shape_group(ids, "Group", vec![path, fill])]
+    });
+    push(&mut p, cid, l);
+    let (q, nc, ..) = roundtrip(&p, cid, &ExportOptions::default());
+    assert!(compare_comps(&p, cid, &q, nc) > 5);
+}
+
 /// #4871: keys listed out of time order, or twice at one time, come in sorted with one key per
 /// time, so the curve evaluates between them and the key commands find them in order.
 #[test]

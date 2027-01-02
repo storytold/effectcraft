@@ -2,7 +2,7 @@
 //! editor key edits, time remapping/stretch/reverse/freeze, separate dimensions, pick-whips,
 //! expressions and masks (pen tool). Every command is checked with undo/redo.
 
-use effectcraft_keyframe::{Interp, Value as KV};
+use effectcraft_keyframe::{Ease, Interp, Value as KV};
 use effectcraft_project::Property;
 use serde_json::{Value, json};
 
@@ -261,6 +261,28 @@ fn velocity_dialog_values_per_dimension_and_continuous() {
         assert!(k.continuous);
     };
     undo_redo_roundtrip(&mut s, after, |s| assert_eq!(prop(s, l, "transform/scale").keys[1].in_interp, Interp::Linear));
+}
+
+/// Editing one side of an automatic key's ease leaves the rest as it was shown: the speed under a
+/// new influence, and the other side.
+#[test]
+fn ease_edits_keep_what_an_automatic_key_showed() {
+    let edited = |time: f64, command: &str, params: Value| {
+        let (mut s, l) = setup();
+        animate(&mut s, l, "transform/scale", &[(0.0, json!([100, 100])), (1.0, json!([200, 50])), (2.0, json!([400, 100]))]);
+        select_prop_keys(&mut s, l, "transform/scale");
+        s.execute("keys.interpolation", json!({"interpolation": "autoBezier"})).unwrap();
+        s.execute("keys.select", json!({"keys": [{"layer": l, "prop": prop(&s, l, "transform/scale").uid, "time": time}]})).unwrap();
+        s.execute(command, params).unwrap();
+        prop(&s, l, "transform/scale").keys[time as usize].clone()
+    };
+    let speeds = |list: &[Ease]| list.iter().take(2).map(|e| e.speed.round()).collect::<Vec<_>>();
+    let k = edited(2.0, "keys.velocity", json!({"inInfluence": 50}));
+    assert_eq!((speeds(&k.in_ease), k.in_ease[0].influence), (vec![200.0, 50.0], 0.5), "the last key's speed");
+    let k = edited(1.0, "keys.velocity", json!({"inSpeed": 7}));
+    assert_eq!((speeds(&k.in_ease), speeds(&k.out_ease)), (vec![7.0, 7.0], vec![150.0, 0.0]), "the middle key's other side");
+    let k = edited(0.0, "keys.easyEaseIn", json!({}));
+    assert_eq!(speeds(&k.out_ease), [100.0, -50.0], "the first key's only visible side");
 }
 
 /// Spatial Bezier keeps the handles a key has and gives a straight linear path handles a third of
