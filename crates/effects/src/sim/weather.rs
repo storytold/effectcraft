@@ -1,6 +1,7 @@
 use super::common::{bd, fd, h, hs, pct};
 use super::light::SimLight;
-use super::sprites::{Acc, Post, Shape, Sprite, SpritePlan, Tint, aa, raster};
+use super::particle_fx::over_shutter;
+use super::sprites::{Acc, Post, Shape, Sprite, SpritePlan, Tint, aa, raster, splat};
 use super::{Buf, EffectCtx, Image, IntoParallelIterator, IntoParallelRefMutIterator, ParallelIterator, num, p, slider, unpremul, value_noise};
 use crate::util::layer_rect_at;
 
@@ -199,12 +200,24 @@ fn weather_post(mode: u32, with_orig: bool) -> Post {
 }
 
 pub(super) fn snowfall(ctx: &EffectCtx, b: Buf) -> Buf {
-    let mut plan = snowfall_plan(ctx, &b);
+    let (w, hgt) = (b.img.width, b.img.height);
     // Background Illumination reads the layer: the CPU only (`catalog::CPU_ONLY_CONTROLS`).
-    if let Some(bg) = Background::from(ctx.params, "backgroundIllumination", b.scale, false) {
-        bg.apply(&mut plan.sprites, &b.img);
-    }
-    plan.finish(b)
+    let bg = Background::from(ctx.params, "backgroundIllumination", b.scale, false);
+    let draw = |at: &EffectCtx| {
+        let mut plan = snowfall_plan(at, &b);
+        if let Some(bg) = &bg {
+            bg.apply(&mut plan.sprites, &b.img);
+        }
+        splat(w, hgt, &plan.sprites, plan.acc)
+    };
+    // With the comp's motion-blur shutter open, each flake draws as a trail along its path (#5220).
+    // Keyframes move the flakes too, so each sample takes the settings of its own time.
+    let fx = over_shutter(ctx, w, hgt, |at| {
+        let params = at.env.host.and_then(|host| host.params_at(at.time));
+        Some(draw(&EffectCtx { params: params.as_ref().unwrap_or(at.params), ..*at }))
+    })
+    .unwrap_or_else(|| draw(ctx));
+    weather_post(ctx.params.e("transferMode"), ctx.params.b("compositeWithOriginal")).apply(b, fx)
 }
 
 pub(super) fn snowfall_plan(ctx: &EffectCtx, b: &Buf) -> SpritePlan {

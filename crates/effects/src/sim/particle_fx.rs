@@ -135,27 +135,16 @@ pub(super) fn particle_world(ctx: &EffectCtx, b: Buf) -> Buf {
         }
         None => splat(w, h, &plan.plan.sprites, plan.plan.acc),
     };
-    // #1195: with the comp's motion-blur shutter open, particles draw as motion trails: the
-    // sprite fields of samples across the shutter are averaged, as Transform averages its
-    // matrix samples. (The GPU compositor runs this case on the CPU: catalog::gpu_supported.)
-    if let Some((angle, phase, n)) = ctx.env.shutter.filter(|(a, _, _)| *a > 0.0) {
-        let n = (n.clamp(2, 64) as usize).max(2);
-        let frame = 1.0 / ctx.fps().max(0.001);
-        let mut acc = Image::new(w, h);
-        let mut post: Option<Post> = None;
-        for k in 0..n {
-            let (t, sample_comp_time) = shutter_sample(ctx, (phase + angle * k as f64 / (n - 1) as f64) / 360.0 * frame);
-            let env = crate::EffectEnv { comp_time: sample_comp_time, ..ctx.env };
-            let sub = EffectCtx { params: ctx.params, time: t, layer_size: ctx.layer_size, seed: ctx.seed, adjustment: ctx.adjustment, env };
-            if let Some(plan) = particle_world_build(&sub, &b, at_birth) {
-                let fx = draw(&sub, &plan);
-                acc.data.iter_mut().zip(&fx.data).for_each(|(a, o)| (0..4).for_each(|c| a[c] += o[c]));
-                post.get_or_insert(plan.plan.post);
-            }
-        }
-        acc.data.iter_mut().for_each(|p| p.iter_mut().for_each(|v| *v /= n as f32));
+    // With the comp's motion-blur shutter open, particles draw as motion trails (#1195).
+    let mut post: Option<Post> = None;
+    let trails = over_shutter(ctx, w, h, |at| {
+        let plan = particle_world_build(at, &b, at_birth)?;
+        post.get_or_insert(plan.plan.post);
+        Some(draw(at, &plan))
+    });
+    if let Some(fx) = trails {
         return match post {
-            Some(p) => p.apply(b, acc),
+            Some(p) => p.apply(b, fx),
             None => b,
         };
     }
@@ -166,6 +155,26 @@ pub(super) fn particle_world(ctx: &EffectCtx, b: Buf) -> Buf {
         }
         None => b,
     }
+}
+
+/// The `w` x `h` sprite image of an effect while the comp's motion-blur shutter is open: `draw` at
+/// each sample across the shutter, averaged, as Transform averages its matrix samples. `None` with
+/// the shutter closed. (The GPU compositor runs this case on the CPU: `catalog::gpu_supported`.)
+pub(super) fn over_shutter(ctx: &EffectCtx, w: u32, h: u32, mut draw: impl FnMut(&EffectCtx) -> Option<Image>) -> Option<Image> {
+    let (angle, phase, n) = ctx.env.shutter.filter(|(a, _, _)| *a > 0.0)?;
+    let n = n.clamp(2, 64);
+    let frame = 1.0 / ctx.fps().max(0.001);
+    let mut acc = Image::new(w, h);
+    for k in 0..n {
+        let (time, comp_time) = shutter_sample(ctx, (phase + angle * f64::from(k) / f64::from(n - 1)) / 360.0 * frame);
+        let env = crate::EffectEnv { comp_time, ..ctx.env };
+        let at = EffectCtx { params: ctx.params, time, layer_size: ctx.layer_size, seed: ctx.seed, adjustment: ctx.adjustment, env };
+        if let Some(fx) = draw(&at) {
+            acc.data.iter_mut().zip(&fx.data).for_each(|(a, o)| (0..4).for_each(|c| a[c] += o[c]));
+        }
+    }
+    acc.data.iter_mut().for_each(|p| p.iter_mut().for_each(|v| *v /= n as f32));
+    Some(acc)
 }
 
 /// The emitter's layer time and the comp time of a shutter sample `offset` seconds of comp time
