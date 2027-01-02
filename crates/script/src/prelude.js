@@ -696,9 +696,19 @@ function __propOf(layer, info) {
   if (!info) return null;
   if (info.isLayer) return layer;
   if (info.marker) return layer.marker;
-  if (info.absent) return __absentGroup(layer, info);
+  if (info.absent) return info.kind === "prop" ? __absentProperty(layer, info) : __absentGroup(layer, info);
   if (info.kind === "group") return info.isMask ? new MaskPropertyGroup(layer, info.uid) : new PropertyGroup(layer, info.uid);
   return new Property(layer, info.uid);
+}
+
+// Time Remap while it is off: a property that can be read (0) and not set.
+function __absentProperty(layer, info) {
+  var p = new Property(layer, 0);
+  p.__info = function () { return info; };
+  p.__ref = function () { throw __err("\"" + info.name + "\" can not be changed while it is off"); };
+  p.__keys = function () { return []; };
+  p.valueAtTime = function () { return 0; };
+  return p;
 }
 
 // A top-level slot After Effects always has and this layer does not use yet (Layer Styles before
@@ -777,9 +787,11 @@ PropertyBase.prototype = {
     return false;
   },
   set selected(v) {
-    var ref = { comp: this.__layer.__comp, layer: this.__layer.__id, prop: this.__uid };
-    if (v) __call("prop.select", { comp: ref.comp, layer: ref.layer, prop: ref.prop, add: true });
-    else __call("prop.deselect", ref);
+    var ref = this.__ref();
+    if (v) {
+      ref.add = true;
+      __call("prop.select", ref);
+    } else __call("prop.deselect", ref);
   },
   propertyGroup: function (n) {
     var p = this;
@@ -895,8 +907,10 @@ Property.prototype.property = function () { return null; };
   def("value", function () { return this.valueAtTime(this.__layer.containingComp.time, false); });
   def("numKeys", function () { return this.__info().numKeys; });
   def("expression", function () { return this.__info().expression; }, function (v) {
+    var ref = this.__ref();
     if (!this.canSetExpression) throw __err("Can not set an expression on \"" + this.name + "\"");
-    __call("prop.setExpression", this.__ref({ expression: String(v) }));
+    ref.expression = String(v);
+    __call("prop.setExpression", ref);
   });
   def("expressionEnabled", function () { return !!this.__info().expressionEnabled; }, function (v) {
     __call("prop.setExpression", this.__ref({ enabled: !!v }));
@@ -915,7 +929,8 @@ Property.prototype.property = function () { return null; };
   def("minValue", function () { var i = this.__info(); if (i.min === undefined) throw __err("property has no minimum"); return i.min; });
   def("maxValue", function () { var i = this.__info(); if (i.max === undefined) throw __err("property has no maximum"); return i.max; });
   def("dimensionsSeparated", function () { return !!this.__info().separated; }, function (v) {
-    __call("prop.separateDimensions", { comp: this.__layer.__comp, layer: this.__layer.__id, value: !!v });
+    var ref = this.__ref();
+    __call("prop.separateDimensions", { comp: ref.comp, layer: ref.layer, value: !!v });
   });
   def("isSeparationFollower", function () { return !!this.__info().separationFollower; });
   def("isSeparationLeader", function () { return this.__info().matchId === "position" && this.__info().depth === 2; });
@@ -1009,10 +1024,12 @@ Property.prototype.property = function () { return null; };
     return this.__fromEngine(v, info);
   };
   P.setValue = function (v) {
+    var ref = this.__ref();
     var info = this.__info();
     if (info.numKeys > 0) throw __err("Can not use setValue on \"" + info.name + "\": it has keyframes (use setValueAtTime or setValueAtKey)");
     if (info.hidden) throw __err("\"" + info.name + "\" can not be set");
-    __call("prop.set", this.__ref({ value: this.__toEngine(v, info) }));
+    ref.value = this.__toEngine(v, info);
+    __call("prop.set", ref);
   };
   P.setValueAtTime = function (t, v) {
     var info = this.__info();

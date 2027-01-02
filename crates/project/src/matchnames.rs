@@ -26,6 +26,7 @@ const LAYER_GROUPS: &[(&str, &str)] = &[
     ("effects", "ADBE Effect Parade"),
     ("text", "ADBE Text Properties"),
     ("contents", "ADBE Root Vectors Group"),
+    ("geometryOptions", "ADBE Extrsn Options Group"),
     ("materialOptions", "ADBE Material Options Group"),
     ("cameraOptions", "ADBE Camera Options Group"),
     ("lightOptions", "ADBE Light Options Group"),
@@ -658,6 +659,17 @@ mod tests {
 
     fn ae_effects() -> Vec<(&'static str, &'static str)> {
         AE_EFFECTS.lines().filter(|l| !l.starts_with('#') && !l.is_empty()).map(|l| l.split_once('\t').unwrap_or((l, ""))).collect()
+    }
+
+    /// #3545: a top-level group has the match name that its slot shows while the layer doesn't use it.
+    #[test]
+    fn top_level_match_names_are_those_of_the_slots() {
+        use crate::{LayerSource, ae_order};
+        for source in [LayerSource::Null, LayerSource::Text, LayerSource::Shape, LayerSource::Camera] {
+            for slot in ae_order::ae_slots(&source).unwrap().iter().filter(|s| !s.match_id.is_empty() && **s != ae_order::MARKER) {
+                assert_eq!(find(LAYER_GROUPS, slot.match_id), Some(slot.match_name), "{source:?}");
+            }
+        }
     }
 
     /// #3113: every effect match name we emit is one After Effects lists (case matters: its

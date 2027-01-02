@@ -505,6 +505,11 @@ fn child(s: &Session, a: &J) -> R {
         return match ae_order::ae_child(l, i) {
             Some(AeChild::Node(n)) => node_json(c, l, n.uid()),
             Some(AeChild::Marker) => Ok(json!({"marker": true})),
+            // Time Remap is a property in After Effects while it is off too: the info of one (`node_json`).
+            Some(AeChild::Absent(s)) if s.match_id == "timeRemap" => Ok(json!({
+                "absent": true, "kind": "prop", "propertyType": "PROPERTY", "valueType": "OneD", "name": s.name, "matchName": s.match_name,
+                "matchId": s.match_id, "index": i, "depth": 1, "numKeys": 0, "expression": "", "hidden": true, "canVaryOverTime": true,
+            })),
             Some(AeChild::Absent(s)) => Ok(json!({"absent": true, "name": s.name, "matchName": s.match_name, "index": i})),
             None => Ok(J::Null),
         };
