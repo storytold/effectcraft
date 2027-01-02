@@ -179,6 +179,22 @@ fn presets_apply_render_and_round_trip() {
 }
 
 #[test]
+fn a_text_preset_leaves_a_locked_layer_unchanged() {
+    let (mut s, text) = session();
+    s.execute("layer.setSwitch", json!({"layer": text, "switch": "lock", "value": true})).unwrap();
+    let undo = s.history.undo.len();
+    let error = s.execute("layer.applyTextPreset", json!({"layer": text, "preset": "fadeUpCharacters"})).unwrap_err();
+    assert!(error.to_string().contains("locked"));
+    let layer = &s.active_comp().unwrap().layers[0];
+    assert!(layer.props.group("text/animators").unwrap().children.is_empty());
+    assert_eq!(s.history.undo.len(), undo);
+
+    s.execute("layer.setSwitch", json!({"layer": text, "switch": "lock", "value": false})).unwrap();
+    let applied = s.execute("layer.applyTextPreset", json!({"layer": text, "preset": "fadeUpCharacters"})).unwrap();
+    assert_eq!(applied["animators"].as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn disabled_source_expression_warning_is_limited_to_cursor_preset() {
     let (mut s, t) = session();
     let cid = s.active_comp_id().unwrap();
