@@ -480,6 +480,16 @@ fn image_key_sees_every_pixel() {
     }
 }
 
+/// A map whose rows trade places is another map.
+#[test]
+fn image_key_sees_the_order_of_rows() {
+    let mut map = Image::filled(16, 16, [0.5; 4]);
+    map.set(3, 0, [0.25; 4]);
+    let key = image_key(&map);
+    map.data.rotate_right(16);
+    assert_ne!(image_key(&map), key);
+}
+
 /// A grid over the particle budget is coarsened as a whole, never cut off at the bottom.
 #[test]
 fn oversized_grid_keeps_its_extent_with_coarser_spacing() {
