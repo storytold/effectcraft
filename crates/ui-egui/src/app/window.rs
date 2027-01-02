@@ -69,9 +69,10 @@ impl EffectcraftApp {
     }
 
     /// Show panel `p` (opening it in its usual place if it is closed), bring it to the front and
-    /// give it the focus: Window ▸ `<panel>`.
+    /// give it the focus: Window ▸ `<panel>`. A maximized frame that hides `p`, floating or
+    /// docked, goes back to its size.
     pub fn show_panel(&mut self, p: PanelKind) {
-        if !self.ui.dock.is_floating(p) && self.ui.maximized.is_some_and(|m| m != p) {
+        if self.ui.maximized != Some(p) && !crate::menus::panel_shown(self, p) {
             self.ui.maximized = None;
         }
         self.raise_panel(p);
