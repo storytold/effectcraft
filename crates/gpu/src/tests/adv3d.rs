@@ -191,6 +191,25 @@ fn gpu_matches_cpu_shadow_catcher() {
     compare(&s, g);
 }
 
+/// "Casts Shadows: Only": the layer isn't drawn and its shadow stays, for an opaque sphere, for a
+/// see-through card and with nothing left to draw.
+#[test]
+fn gpu_matches_cpu_shadow_only_layers() {
+    let Some(g) = gpu() else { return };
+    let (mut p, cid) = scene_project();
+    let casts_only = |l: &mut effectcraft_project::Layer| set(l, "materialOptions/castsShadows", Value::Enum(2));
+    let is_sphere = |l: &effectcraft_project::Layer| matches!(l.source, LayerSource::Primitive { kind: PrimitiveKind::Sphere });
+    let layers = &mut p.comp_mut(cid).unwrap().layers;
+    layers.iter_mut().filter(|l| is_sphere(l) || matches!(l.source, LayerSource::Solid { .. })).for_each(casts_only);
+    let s = scene(&p, cid);
+    assert!(s.materials.iter().any(|m| !m.visible) && s.materials.iter().any(|m| m.visible) && !s.shadows.is_empty());
+    compare(&s, g);
+    p.comp_mut(cid).unwrap().layers.retain(|l| is_sphere(l) || l.is_light());
+    let s = scene(&p, cid);
+    assert!(!s.indices.is_empty() && s.materials.iter().all(|m| !m.visible));
+    compare(&s, g);
+}
+
 /// A lit, double-sided 32×32 quad filling an orthographic frame, with a one-texel normal map
 /// tilted along the tangent; `back` reverses its winding so the back face shows.
 fn normal_mapped_quad(back: bool) -> Scene {

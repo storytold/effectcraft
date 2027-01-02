@@ -313,6 +313,22 @@ fn vertex_bytes(vertices: &[Vertex]) -> Vec<u8> {
     v
 }
 
+/// The indices of the triangles that are drawn and how many of them are opaque: without those of a
+/// layer that only casts shadows, as the CPU rasteriser has it (its shadow is in the shadow maps).
+fn drawn(s: &Scene) -> (Cow<'_, [u32]>, usize) {
+    let opaque = (s.opaque_count as usize).min(s.indices.len());
+    if s.materials.iter().all(|m| m.visible) {
+        return (Cow::Borrowed(&s.indices), opaque);
+    }
+    let shown = |t: &&[u32; 3]| s.vertices.get(t[0] as usize).and_then(|v| s.materials.get(v.material as usize)).is_some_and(|m| m.visible);
+    let of = |indices: &[u32]| indices.as_chunks::<3>().0.iter().filter(shown).flatten().copied().collect::<Vec<u32>>();
+    let (front, back) = s.indices.split_at(opaque);
+    let mut indices = of(front);
+    let opaque = indices.len();
+    indices.extend(of(back));
+    (Cow::Owned(indices), opaque)
+}
+
 /// Record the render pass of one scene into `e`: (colour `Rgba16Float`, camera depth `R32Uint`
 /// with −1 where nothing was drawn) at the scene's raster size. `None` when the device can't
 /// (render targets, size or buffer limits).
@@ -324,10 +340,11 @@ fn raster_into(e: &mut Enc, s: &Scene) -> Option<(wgpu::Texture, wgpu::Texture)>
     let limits = g.device.limits();
     buffer_bytes(u64::try_from(s.vertices.len()).ok()?, VERTEX_SIZE, limits.max_buffer_size)?;
     buffer_bytes(u64::try_from(s.indices.len()).ok()?, 4, limits.max_buffer_size)?;
-    let n = u32::try_from(s.indices.len()).ok()?;
-    if s.opaque_count > n {
+    if s.opaque_count as usize > s.indices.len() {
         return None;
     }
+    let (indices, opaque_count) = drawn(s);
+    let (n, opaque_count) = (u32::try_from(indices.len()).ok()?, u32::try_from(opaque_count).ok()?);
     let counts = [s.materials.len(), s.textures.len(), s.texels.len(), s.lights.len(), s.shadows.len(), s.shadow_texels.len()];
     let mut checked_counts = [0; 6];
     for (out, count) in checked_counts.iter_mut().zip(counts) {
@@ -343,7 +360,9 @@ fn raster_into(e: &mut Enc, s: &Scene) -> Option<(wgpu::Texture, wgpu::Texture)>
     let dev = &g.device;
     let vb = vertex_bytes(&s.vertices);
     let vbuf = g.buffer_init(Some("adv3d vertices"), &vb, wgpu::BufferUsages::VERTEX);
-    let ib: Vec<u8> = s.indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+    let mut ib: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+    // A buffer can't be empty: with nothing to draw it holds one index that no draw reads.
+    ib.resize(ib.len().max(4), 0);
     let ibuf = g.buffer_init(Some("adv3d indices"), &ib, wgpu::BufferUsages::INDEX);
     let ub = g.buffer_init(Some("adv3d globals"), &bufs[0], wgpu::BufferUsages::UNIFORM);
     let sbs: Vec<wgpu::Buffer> = bufs[1..].iter().map(|b| g.buffer_init(Some("adv3d data"), b, wgpu::BufferUsages::STORAGE)).collect();
@@ -399,13 +418,13 @@ fn raster_into(e: &mut Enc, s: &Scene) -> Option<(wgpu::Texture, wgpu::Texture)>
         pass.set_bind_group(0, &bg, &[]);
         pass.set_vertex_buffer(0, vbuf.slice(..));
         pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
-        if s.opaque_count > 0 {
+        if opaque_count > 0 {
             pass.set_pipeline(opaque);
-            pass.draw_indexed(0..s.opaque_count, 0, 0..1);
+            pass.draw_indexed(0..opaque_count, 0, 0..1);
         }
-        if n > s.opaque_count {
+        if n > opaque_count {
             pass.set_pipeline(transparent);
-            pass.draw_indexed(s.opaque_count..n, 0, 0..1);
+            pass.draw_indexed(opaque_count..n, 0, 0..1);
         }
     }
     Some((color, zout))
@@ -476,13 +495,14 @@ fn key_scene(k: &mut crate::deferred::Key, s: &Scene) {
     k.u64(s.width as u64);
     k.u64(s.height as u64);
     k.u64(s.ssaa as u64);
-    k.u64(s.opaque_count as u64);
+    let (indices, opaque_count) = drawn(s);
+    k.u64(opaque_count as u64);
     for b in pack(s) {
         k.u64(b.len() as u64);
         k.bytes(&b);
     }
     k.bytes(&vertex_bytes(&s.vertices));
-    k.bytes(&s.indices.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>());
+    k.bytes(&indices.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>());
 }
 
 // after the rasteriser
