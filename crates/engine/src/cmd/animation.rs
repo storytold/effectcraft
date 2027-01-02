@@ -13,7 +13,9 @@ use serde_json::{Value, json};
 
 use super::effect::{effect_time_error, retime_effect};
 use super::text_anim::{per_char_on, set_animator_3d};
-use super::{CommandSpec, bad, frontend, has_comp, has_keys, has_layers, layer_mut, layers_p, match_path_of, resolve_effect_path, selected_leaf_props, str_p};
+use super::{
+    CommandSpec, bad, frontend, has_comp, has_keys, has_layers, layer_mut, layers_p, match_path_of, resolve_effect_path, selected_leaf_props, str_p, uint_p,
+};
 use crate::{EngineError, KeyRef, Result, Session, cmd};
 
 /// Preset file format version tag (`*.ecpreset`, JSON).
@@ -185,12 +187,55 @@ fn preset_animators(doc: &Value) -> Result<Vec<PropGroup>> {
     }
 }
 
+/// The preset's value. Text saved from an empty text layer brings its style (font, size) and an
+/// expression but no words: the layer keeps its own.
+fn with_words(src: &Property, own: &KV) -> KV {
+    match (&src.value, own) {
+        (KV::Text(style), KV::Text(own)) if style.text.is_empty() && src.keys.is_empty() => {
+            let mut d = style.clone();
+            d.set_text(&own.text);
+            KV::Text(d)
+        }
+        (v, _) => v.clone(),
+    }
+}
+
+/// Set each path's expression, leaving its value: how many were set. The rest go to `skipped`.
+fn set_formulas(l: &mut Layer, formulas: &[(String, effectcraft_project::Expression)], skipped: &mut Vec<String>) -> usize {
+    let mut set = 0;
+    for (path, e) in formulas {
+        match l.props.prop_mut(&resolve_effect_path(l, path)) {
+            Some(pr) if !pr.static_only => {
+                pr.expr = Some(e.clone());
+                set += 1;
+            }
+            _ => skipped.push(path.clone()),
+        }
+    }
+    set
+}
+
 fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
+    // Set for a preset an effect helper reads: its path, and the layer size `doc` was read for.
+    let mut helper_preset = None;
     let doc: Value = match (p.get("preset"), str_p(p, "path")) {
         (Some(v), _) => v.clone(),
         (None, Some(path)) => {
-            let bytes = s.services.read_file(path).map_err(|e| EngineError::Other(format!("cannot read {path}: {e}")))?;
-            serde_json::from_slice(&bytes).map_err(|e| bad("anim.applyPreset", format!("not a preset: {e}")))?
+            let size = first_layer_size(s, p);
+            if let Some(found) = super::plugin_presets::read(path, str_p(p, "presetName"), size) {
+                // A preset an effect helper reads: the plug-in effects it was saved from, or a whole preset.
+                let found = found.map_err(|e| bad("anim.applyPreset", e))?;
+                // A whole preset keeps its points as saved: only bare effects are read again per layer size.
+                helper_preset = found.preset.is_none().then_some((path, size));
+                let mut doc = found.preset.unwrap_or_else(|| json!({ PRESET_TAG: PRESET_VERSION, "effects": found.effects }));
+                if let Some(o) = doc.as_object_mut() {
+                    o.insert("pluginSkipped".into(), json!(found.skipped));
+                }
+                doc
+            } else {
+                let bytes = s.services.read_file(path).map_err(|e| EngineError::Other(format!("cannot read {path}: {e}")))?;
+                serde_json::from_slice(&bytes).map_err(|e| bad("anim.applyPreset", format!("not a preset: {e}")))?
+            }
         }
         _ => return Err(bad("anim.applyPreset", "missing `path` (or inline `preset`)")),
     };
@@ -202,6 +247,14 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return Err(bad("anim.applyPreset", "select a layer"));
     }
+    // Shape contents: added to shape layers' Contents.
+    let shapes: Vec<PropGroup> =
+        doc["shapes"].as_array().map(|a| a.iter().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect()).unwrap_or_default();
+    // Masks: added to the layer's Masks. Their points count from the centre of a layer with a source.
+    let masks: Vec<PropGroup> = doc["masks"].as_array().map(|a| a.iter().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect()).unwrap_or_default();
+    // Layer styles: each takes the place of the layer's own of its kind.
+    let styles: Vec<PropGroup> =
+        doc["styles"].as_array().map(|a| a.iter().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect()).unwrap_or_default();
     let mut effects: Vec<PropGroup> =
         doc["effects"].as_array().map(|a| a.iter().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect()).unwrap_or_default();
     // A preset's links name another project's swatches.
@@ -244,6 +297,16 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
                 .collect()
         })
         .unwrap_or_default();
+    // An entry with an expression and no value sets the expression alone.
+    let formulas: Vec<(String, effectcraft_project::Expression)> = doc["properties"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|v| v.get("value").is_none())
+                .filter_map(|v| Some((upgrade_effect_path(v["path"].as_str()?), serde_json::from_value(v["expression"].clone()).ok()?)))
+                .collect()
+        })
+        .unwrap_or_default();
     // Per layer and property: the version of the Cineon Converter Gammas the property drives
     // through Essential Properties.
     let exposed: Vec<Vec<Option<f64>>> = ids
@@ -260,16 +323,32 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
                 .collect()
         })
         .collect();
+    // X and Y Rotation and Orientation work on 3D layers only.
+    let turns_3d = |path: &str| matches!(path, "transform/rotationX" | "transform/rotationY" | "transform/orientation");
+    let makes_3d = props.iter().any(|(path, ..)| turns_3d(path)) || formulas.iter().any(|(path, _)| turns_3d(path));
     let saved_3d = props.iter().any(|(path, src, _)| path == "text/perChar3d" && src.value.as_bool());
     let t = s.time();
     // Effect bounds per layer size the point defaults of parameters added since the preset was saved.
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let sizes: BTreeMap<LayerId, [f64; 2]> =
         ids.iter().filter_map(|lid| comp.layer(*lid).map(|l| (*lid, effectcraft_render::effect_bounds(&s.project, comp, l).0))).collect();
+    // A helper's preset holds points in layer pixels: it is read once for each other layer size.
+    let mut resized: Vec<([f64; 2], Vec<PropGroup>)> = vec![];
+    if let Some((path, first)) = helper_preset {
+        for &size in sizes.values() {
+            if size != first && !resized.iter().any(|(z, _)| *z == size) {
+                let found = super::plugin_presets::read(path, str_p(p, "presetName"), size).unwrap_or_else(|| Err("no effect helper reads it any more".into()));
+                resized.push((size, found.map_err(|e| bad("anim.applyPreset", e))?.effects));
+            }
+        }
+    }
+    let global_light = comp.global_light.clone();
     let mut applied = 0;
     let mut skipped = vec![];
     // Channel selections whose keys or expression the preset had: their first value is kept.
     let mut static_kept: Vec<String> = vec![];
+    // Effect Controls' Presets menu: the preset's effect takes the place of this one.
+    let replace = uint_p(p, "replaceEffect")?;
     s.edit("Apply Animation Preset", None, |proj, _| {
         let mut next = proj.next_id;
         for (li, lid) in ids.iter().enumerate() {
@@ -278,7 +357,9 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
             let lt = l.layer_time(t);
             let was_three_d = per_char_on(l);
             if let Some(fx) = l.props.sub_mut("effects") {
-                for g in &effects {
+                // Only the preset's first effect of that kind takes its place; the rest are added.
+                let mut replace = replace;
+                for g in resized.iter().find(|(z, _)| *z == size).map_or(&effects, |(_, e)| e) {
                     let mut g = g.clone();
                     // Effects saved by an earlier version get the upgrade a project gets on open.
                     let spec = match &g.kind {
@@ -296,9 +377,41 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
                     retime_effect(&mut g, 1.0, "anim.applyPreset", |t| Ok(Tick(t.0.checked_add(lt.0).ok_or_else(|| effect_time_error("anim.applyPreset"))?)))?;
                     g.reassign_uids(&mut next);
                     next += 1;
-                    fx.children.push(Node::Group(g));
+                    own_layer(&mut g, *lid);
+                    let at = replace.and_then(|u| fx.children.iter().position(|c| matches!(c, Node::Group(o) if o.uid == u && o.match_id == g.match_id)));
+                    match at.map(|i| &mut fx.children[i]) {
+                        Some(Node::Group(old)) => {
+                            // Same effect, name, switch and label; the preset's values.
+                            (g.uid, g.name, g.enabled, g.label) = (old.uid, old.name.clone(), old.enabled, old.label);
+                            *old = g;
+                            replace = None;
+                        }
+                        _ => {
+                            g.name = super::effect::unique_name(fx, &g.name);
+                            fx.children.push(Node::Group(g));
+                        }
+                    }
                     applied += 1;
                 }
+            }
+            for (slot, list) in [("contents", &shapes), ("masks", &masks)] {
+                match add_groups(l, slot, list, lt, size, &mut next)? {
+                    Some(n) => applied += n,
+                    None => skipped.push(slot.into()),
+                }
+            }
+            for g in &styles {
+                let uid = l.can_have_styles().then(|| effectcraft_project::styles::add_style(l, &mut Ids(&mut next), &g.match_id, &global_light, true)).flatten();
+                let Some(slot) = uid.and_then(|uid| l.props.find_group_mut(uid)) else {
+                    skipped.push(format!("layerStyles/{}", g.match_id));
+                    continue;
+                };
+                let mut g = g.clone();
+                retime_effect(&mut g, 1.0, "anim.applyPreset", |t| Ok(Tick(t.0.checked_add(lt.0).ok_or_else(|| effect_time_error("anim.applyPreset"))?)))?;
+                g.reassign_uids(&mut next);
+                next += 1;
+                *slot = g;
+                applied += 1;
             }
             for (pi, (path, src, version)) in props.iter().enumerate() {
                 // A Gamma of a Cineon Converter whose Version is keyframed is converted to that
@@ -347,7 +460,7 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
                         applied += 1;
                     }
                     Some(pr) if std::mem::discriminant(&pr.value) == std::mem::discriminant(&src.value) => {
-                        pr.value = src.value.clone();
+                        pr.value = with_words(src, &pr.value);
                         pr.keys = src
                             .keys
                             .iter()
@@ -376,6 +489,8 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
                     pr.value = KV::Scalar(*v);
                 }
             }
+            applied += set_formulas(l, &formulas, &mut skipped);
+            l.switches.three_d |= makes_3d;
             // After the properties, so a saved Per-character 3D setting counts: it needs a 3D layer
             // to draw, as `layer.enablePerChar3D` makes one. Without it the layer's setting stays.
             // Existing animators follow changes to the saved Per-character 3D setting too.
@@ -399,6 +514,7 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
                 retime_effect(&mut g, 1.0, "anim.applyPreset", |t| Ok(Tick(t.0.checked_add(lt.0).ok_or_else(|| effect_time_error("anim.applyPreset"))?)))?;
                 g.reassign_uids(&mut next);
                 next += 1;
+                g.name = super::effect::unique_name(list, &g.name);
                 list.children.push(Node::Group(g));
                 applied += 1;
             }
@@ -425,7 +541,59 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
         s.save_prefs();
         s.prefs_revision += 1;
     }
-    Ok(json!({"applied": applied, "skipped": skipped, "staticKept": static_kept}))
+    let mut out = json!({"applied": applied, "skipped": skipped, "staticKept": static_kept});
+    if let Some(v) = doc.get("pluginSkipped") {
+        // Preset values no parameter of the plug-in effect took.
+        out["notInEffect"] = v.clone();
+    }
+    Ok(out)
+}
+
+/// `anim.pluginPresets`: the plug-in presets of one effect, the ones whose name contains `query`,
+/// or the number per effect.
+fn plugin_presets(s: &mut Session, p: &Value) -> Result<Value> {
+    use super::plugin_preset_index as ix;
+    let store = super::plugin_preset_index::store(s);
+    Ok(match (str_p(p, "effect"), str_p(p, "query")) {
+        (Some(id), _) => json!({ "presets": ix::list(store.as_ref(), id) }),
+        (None, Some(q)) => json!({ "effects": ix::search(store.as_ref(), &q.to_lowercase()) }),
+        (None, None) => json!({ "counts": *ix::counts(&store) }),
+    })
+}
+
+/// `anim.refreshPluginPresets`: add `folders` (optional) to the plug-in preset folders and list
+/// their presets again; with `background`, in the background (Refresh List).
+fn refresh_plugin_presets(s: &mut Session, p: &Value) -> Result<Value> {
+    let store = super::plugin_preset_index::store(s);
+    if p.get("background").and_then(Value::as_bool) == Some(true) {
+        super::plugin_preset_index::refresh(&store);
+        return Ok(json!({ "started": true }));
+    }
+    let folders: Vec<String> =
+        p.get("folders").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    let n = super::plugin_preset_index::rebuild(store.as_ref(), &folders).map_err(EngineError::Other)?;
+    Ok(json!({ "presets": n }))
+}
+
+/// A helper's preset names the layer it is applied to `u64::MAX` (its layer settings hold ids).
+fn own_layer(g: &mut PropGroup, lid: LayerId) {
+    for n in &mut g.children {
+        match n {
+            Node::Group(g) => own_layer(g, lid),
+            Node::Prop(p) if p.value == KV::Layer(Some(u64::MAX)) => p.value = KV::Layer(Some(lid.0)),
+            Node::Prop(_) => {}
+        }
+    }
+}
+
+/// The size of the first layer `anim.applyPreset` applies to.
+fn first_layer_size(s: &Session, p: &Value) -> [f64; 2] {
+    let size = || {
+        let (cid, ids) = layers_p(s, p).ok()?;
+        let comp = s.project.comp(cid)?;
+        Some(effectcraft_render::effect_bounds(&s.project, comp, comp.layer(*ids.first()?)?).0)
+    };
+    size().unwrap_or([1920.0, 1080.0])
 }
 
 /// The preset path of the Version of the Cineon Converter whose Gamma is at preset path `path`
@@ -488,6 +656,39 @@ fn constant_version(pr: &Property) -> Option<f64> {
     let eases_between =
         keys.windows(2).any(|w| w[0].out_interp != Interp::Hold && (!still(w[0].out_interp, &w[0].out_ease) || !still(w[1].in_interp, &w[1].in_ease)));
     (keys.iter().all(|k| k.value.as_f64() == first) && !eases_between).then_some(first)
+}
+
+/// Adds a preset's shape contents or masks to group `slot` of `l`: how many, `None` when the layer has no such group.
+fn add_groups(l: &mut Layer, slot: &str, list: &[PropGroup], lt: Tick, size: [f64; 2], next: &mut u64) -> Result<Option<usize>> {
+    if list.is_empty() {
+        return Ok(Some(0));
+    }
+    let centred = slot == "masks" && l.source.is_av() && !matches!(l.source, LayerSource::Text | LayerSource::Shape);
+    let Some(target) = l.props.group_mut(slot) else { return Ok(None) };
+    for g in list {
+        let mut g = g.clone();
+        retime_effect(&mut g, 1.0, "anim.applyPreset", |t| Ok(Tick(t.0.checked_add(lt.0).ok_or_else(|| effect_time_error("anim.applyPreset"))?)))?;
+        if centred && let Some(path) = g.get_mut("path") {
+            from_centre(path, size);
+        }
+        g.reassign_uids(next);
+        *next += 1;
+        g.name = super::effect::unique_name(target, &g.name);
+        target.children.push(Node::Group(g));
+    }
+    Ok(Some(list.len()))
+}
+
+/// Moves a preset's mask path, stored from the layer's centre, to its corner.
+fn from_centre(path: &mut Property, size: [f64; 2]) {
+    for v in std::iter::once(&mut path.value).chain(path.keys.iter_mut().map(|k| &mut k.value)) {
+        if let KV::Path(p) = v {
+            for [x, y] in &mut p.vertices {
+                *x += size[0] / 2.0;
+                *y += size[1] / 2.0;
+            }
+        }
+    }
 }
 
 /// Multiplies a Gamma value, its keyframes and their speeds by `f`.
@@ -876,9 +1077,27 @@ pub fn specs() -> Vec<CommandSpec> {
             "Apply Animation Preset...",
             ["Animation"],
             None,
-            "{path | preset, layers?} — saved effects and text animators are added to each layer, with their keys at the CTI",
+            "{path | preset, layers?, presetName? (which preset of a plug-in preset file holding several; default the first), replaceEffect? (an effect uid: the preset's effect of the same kind takes its place)} — saved effects and text animators are added to each layer, with their keys at the CTI. path may also be a preset file an effect helper reads (its plug-in effect must be loaded) → {applied, skipped, staticKept, notInEffect? (preset values the plug-in effect has no setting for)}",
             has_layers,
             apply_preset
+        ),
+        cmd!(
+            "anim.pluginPresets",
+            "Plug-in Presets",
+            [],
+            None,
+            "{effect? | query?} — the presets the effect helpers find for a loaded plug-in effect → {presets: [{name, path, pick?}]}; with query, those whose name contains it → {effects: {id: [...]}}; with neither → {counts: {id: n}}. Apply one with anim.applyPreset {path, presetName: pick}",
+            super::always,
+            plugin_presets
+        ),
+        cmd!(
+            "anim.refreshPluginPresets",
+            "Refresh Plug-in Presets",
+            [],
+            None,
+            "{folders?, background?} — adds the folders to the plug-in preset folders, then lists their presets again → {presets}; with background: true (folders ignored) it lists them in the background → {started}",
+            super::always,
+            refresh_plugin_presets
         ),
         cmd!("anim.addKeyframe", "Add Keyframe", ["Animation"], None, "{} — keys the selected properties at the CTI", has_selected_props, add_keyframe),
         cmd!(

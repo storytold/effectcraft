@@ -215,3 +215,39 @@ fn reveal_labels_name_the_platform_file_browser() {
     }
     assert_eq!(platform_label("Reveal Layer Source in Project", false), "Reveal Layer Source in Project");
 }
+
+/// A helper registers its effects after the window opened: the Effect menu shows them then.
+#[test]
+fn effects_a_helper_adds_later_show_in_the_effect_menu() {
+    use std::sync::Arc;
+
+    use crate::effects::plugin::{EffectPlugin, PluginFrame, PluginManifest, PluginParams, register_plugin};
+
+    struct Late(PluginManifest);
+    impl EffectPlugin for Late {
+        fn manifest(&self) -> &PluginManifest {
+            &self.0
+        }
+        fn render(&self, _: &mut PluginFrame, _: &PluginParams, _: f64) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let shown = || {
+        let mut out = vec![];
+        all_entries(menu_bar(), &mut vec![], &mut out);
+        out.iter().any(|(p, e)| p == &["Effect", "Late Helper Plug-ins"] && e.label == "Late")
+    };
+    assert!(!shown());
+    let m = PluginManifest {
+        api: 2,
+        id: "org.test.menus.late".into(),
+        name: "Late".into(),
+        category: "Late Helper Plug-ins".into(),
+        version: "1".into(),
+        author: String::new(),
+        description: String::new(),
+        params: vec![],
+    };
+    register_plugin(Arc::new(Late(m))).unwrap();
+    assert!(shown());
+}

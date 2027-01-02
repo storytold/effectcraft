@@ -5,6 +5,7 @@ use super::{Arc, Comp, Image, ItemId, LayerId, Project, RenderOpts, Renderer, Se
 
 mod comps;
 mod dispatch;
+pub(crate) use dispatch::toast_later;
 mod edit;
 mod render;
 
