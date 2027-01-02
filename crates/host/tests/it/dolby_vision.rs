@@ -350,7 +350,10 @@ fn dolby_vision_8_4_shows_every_frame_as_the_plain_hevc_movie_does() {
     let recorded = iphone().map(|c| c.summary());
     for (name, bytes) in movies(iphone) {
         let (s, r) = import(&dir, &name, &bytes);
-        assert_eq!((&r["errors"], &r["warnings"]), (&json!([]), &json!([])), "{name}: {r}");
+        // The sound that sends a movie to FilmCraft's reader is the one thing to warn about.
+        let codec = if name.ends_with(".mkv") { " (A_APAC)" } else { "" };
+        let sound = name.starts_with("filmcraft").then(|| format!("{name}: its sound{codec} can't be played, so it stays silent"));
+        assert_eq!((&r["errors"], &r["warnings"]), (&json!([]), &json!(sound.as_slice())), "{name}: {r}");
         assert_eq!(footage(&s, &r).dolby_vision, recorded, "{name}");
         assert!(frames(&s) == plain, "{name} shows other frames than the plain hvc1 movie");
     }
