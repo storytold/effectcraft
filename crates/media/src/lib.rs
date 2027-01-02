@@ -157,7 +157,7 @@ pub(crate) fn read_regular_file(path: &std::path::Path) -> std::io::Result<Vec<u
 pub(crate) fn read_regular_file_stamped(path: &std::path::Path) -> std::io::Result<(Vec<u8>, effectcraft_render::reads::FileStamp)> {
     #[cfg(test)]
     count_open(path);
-    read_open_regular_file(path, std::fs::File::open(path)?)
+    read_open_regular_file(path, effectcraft_project::open_regular_file(path)?.0)
 }
 
 fn read_open_regular_file(path: &std::path::Path, mut file: std::fs::File) -> std::io::Result<(Vec<u8>, effectcraft_render::reads::FileStamp)> {
@@ -278,5 +278,21 @@ mod read_tests {
         std::fs::OpenOptions::new().write(true).open(&f).unwrap().set_len(4).unwrap();
         assert_eq!(super::read_regular_file(&f).unwrap(), b"PK\x03\x04");
         let _ = std::fs::remove_file(f);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod read_regular_file_tests {
+    #[test]
+    fn a_fifo_is_refused_before_it_is_opened() {
+        let dir = std::env::temp_dir().join(format!("ec-media-fifo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("clip.png");
+        let _ = std::fs::remove_file(&fifo);
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        // With no writer, opening it would block forever.
+        assert!(super::read_regular_file(&fifo).is_err());
+        assert!(super::stream::FileReader::open(&fifo).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

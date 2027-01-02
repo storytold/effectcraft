@@ -169,7 +169,7 @@ impl FileReader {
     pub(crate) fn open(path: &Path) -> std::io::Result<Self> {
         #[cfg(test)]
         crate::count_open(path);
-        Self::from_file(path, std::fs::File::open(path)?)
+        Self::from_file(path, effectcraft_project::open_regular_file(path)?.0)
     }
 
     fn from_file(path: &Path, file: std::fs::File) -> std::io::Result<Self> {
