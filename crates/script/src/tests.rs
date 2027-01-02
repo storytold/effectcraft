@@ -240,6 +240,23 @@ fn hue_saturation_parameters_use_after_effects_match_names() {
     );
 }
 
+/// #1943: the numbers of an effect's parameters run on through its groups. A script that set the
+/// white balance by number got the Vignette group.
+#[test]
+fn effect_parameters_in_groups_are_found_by_their_number() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"var c = app.project.items.addComp("G", 100, 100, 1, 1, 12); var l = c.layers.addSolid([1,1,1], "S", 100, 100, 1);
+           var fx = l.property("ADBE Effect Parade"), ex = fx.addProperty("ADBE Exposure2"), lu = fx.addProperty("ADBE Lumetri");
+           ex.property("ADBE Exposure2-0004").setValue(0.25);
+           lu.property("ADBE Lumetri-0007").setValue(20);
+           [ex.property("Master").property("Offset").value, ex.property("ADBE Exposure2-0002").name,
+            lu.property("Temperature").value, lu.property("Temperature").matchName]"#,
+    );
+    assert_eq!(o.result, json!([0.25, "Master", 20, "ADBE Lumetri-0007"]));
+}
+
 #[test]
 fn undo_steps_without_a_group() {
     let mut s = session();

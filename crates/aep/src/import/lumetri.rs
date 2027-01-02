@@ -801,3 +801,24 @@ fn import_wheels(d: Option<&[u8]>, (here, label): (&str, &str), group: &mut effe
         col.lose(LossCategory::Effects, format!("{here}: {label}: {} not imported (no counterpart)", lost.join(", ")));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::container::effect_map::script_names;
+
+    /// #1943: scripts find a parameter by the number recorded here. A group of ours has none of the
+    /// recorded numbers.
+    #[test]
+    fn scripts_number_lumetri_parameters_as_recorded() {
+        for r in ROWS {
+            let (Role::To(target, _) | Role::Data(Data::HueSatCurve(Some(target)))) = r.role else { continue };
+            let names = script_names("ec.color.lumetri", target);
+            let (name, groups) = names.split_last().unwrap();
+            assert_eq!(suffix(name), Some(r.suffix), "{target}");
+            for group in groups {
+                assert!(!ROWS.iter().any(|r| suffix(group) == Some(r.suffix)), "{target} is in {group}");
+            }
+        }
+    }
+}

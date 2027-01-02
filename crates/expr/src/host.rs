@@ -283,11 +283,13 @@ fn slot_resp(path: &str, s: &ae_order::AeSlot, index: usize) -> Resp {
 /// (`effectcraft_project::matchnames`). Rigs write match names so they work in any UI language.
 /// A legacy name (`("ADBE Noise")`, `("ADBE Noise-0001")`) is tried after the current ones, as in
 /// scripting, and a name that differs from a current one only in case (`("ADBE Ellipse")`) after
-/// that.
+/// that. The numbers of an effect's parameters run on through its groups, so the effect finds
+/// those in its groups too.
 fn by_ae_match_name<'l>(l: &'l Layer, g: &'l PropGroup, key: &Key) -> Option<&'l Node> {
     let Key::Name(name) = key else { return None };
     // The chain down to `g` is the same for every child, so find it once (empty at the layer's root).
     let mut chain = if std::ptr::eq(g, &l.props) { Vec::new() } else { l.props.node_chain(g.uid)? };
+    let in_effect = chain.len() > 1 && chain.first().is_some_and(|n| n.match_id() == "effects");
     let mut ae_name = |n: &'l Node| {
         chain.push(n);
         let m = matchnames::node(&chain);
@@ -300,6 +302,7 @@ fn by_ae_match_name<'l>(l: &'l Layer, g: &'l PropGroup, key: &Key) -> Option<&'l
         .or_else(|| matchnames::current_name(name).and_then(|m| g.children.iter().find(|n| ae_name(n) == m)))
         // Match names that changed only in case (`ADBE Ellipse` is now `ADBE ELLIPSE`), last, as in scripting.
         .or_else(|| g.children.iter().find(|n| ae_name(n).eq_ignore_ascii_case(name)))
+        .or_else(|| g.groups().filter(|_| in_effect).find_map(|sub| by_ae_match_name(l, sub, key)))
 }
 
 fn find_child<'g>(g: &'g PropGroup, key: &Key) -> Option<&'g Node> {
@@ -416,8 +419,12 @@ impl<'a> Resolver<'a> {
         }
         let g = if group.is_empty() { &l.props } else { l.props.group(group)? };
         let n = find_child(g, key).or_else(|| by_ae_match_name(l, g, key))?;
-        let index = if group.is_empty() { ae_order::ae_index(l, n.match_id()) } else { None }
-            .unwrap_or_else(|| g.children.iter().position(|c| c.uid() == n.uid()).unwrap_or(0) + 1);
+        let place = |g: &PropGroup| g.children.iter().position(|c| c.uid() == n.uid()).map(|i| i + 1);
+        let Some(index) = place(g) else {
+            // (in one of the effect's groups)
+            return Some(node_resp(l.props.path_of(n.uid())?, n, place(l.props.parent_of(n.uid())?)?));
+        };
+        let index = if group.is_empty() { ae_order::ae_index(l, n.match_id()) } else { None }.unwrap_or(index);
         let path = if group.is_empty() { format!("@{}", n.uid()) } else { format!("{group}/@{}", n.uid()) };
         Some(node_resp(path, n, index))
     }

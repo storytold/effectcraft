@@ -502,38 +502,122 @@ pub fn shape_kind(name: &str) -> Option<&'static str> {
     })
 }
 
-/// Effects whose documented parameter match names are not numbered in display order:
-/// (effect id, param match id, number). Fill lists All Masks second but it is `-0007`. Params of
-/// these effects that After Effects doesn't have are numbered after the listed ones (#1405).
-const PARAM_NUMBERS: &[(&str, &str, usize)] = &[
-    ("ec.generate.fill", "fillMask", 1),
-    ("ec.generate.fill", "color", 2),
-    ("ec.generate.fill", "horizontalFeather", 3),
-    ("ec.generate.fill", "verticalFeather", 4),
-    ("ec.generate.fill", "opacity", 5),
-    ("ec.generate.fill", "invert", 6),
-    ("ec.generate.fill", "allMasks", 7),
-    ("ec.generate.stroke", "path", 1),
-    ("ec.generate.stroke", "color", 2),
-    ("ec.generate.stroke", "brushSize", 3),
-    ("ec.generate.stroke", "brushHardness", 4),
-    ("ec.generate.stroke", "opacity", 5),
-    ("ec.generate.stroke", "spacing", 6),
-    ("ec.generate.stroke", "paintStyle", 7),
-    ("ec.generate.stroke", "start", 8),
-    ("ec.generate.stroke", "end", 9),
-    ("ec.generate.stroke", "allMasks", 10),
-    ("ec.generate.stroke", "strokeSequentially", 11),
+/// Effects whose parameters are not numbered in display order: the effect's id, its highest number,
+/// and the number of each parameter and group, by the path of ids from the effect to it. Fill lists
+/// All Masks second but it is `-0007`; Exposure's numbers run on through its groups (#1943). A
+/// parameter that only we have is numbered after the highest (#1405), or keeps its own id if it is
+/// in a group. The `.aep` tables hold the same numbers; the tests of `effectcraft-aep` compare them.
+#[rustfmt::skip]
+const PARAM_NUMBERS: &[(&str, usize, &[(&str, usize)])] = &[
+    ("ec.generate.fill", 7, &[
+        ("fillMask", 1), ("color", 2), ("horizontalFeather", 3), ("verticalFeather", 4), ("opacity", 5), ("invert", 6), ("allMasks", 7),
+    ]),
+    ("ec.generate.stroke", 11, &[
+        ("path", 1), ("color", 2), ("brushSize", 3), ("brushHardness", 4), ("opacity", 5), ("spacing", 6), ("paintStyle", 7),
+        ("start", 8), ("end", 9), ("allMasks", 10), ("strokeSequentially", 11),
+    ]),
     // -0001 is a hidden parameter and -0003 Channel Range, which we don't have; the per-channel
-    // controls are ours (After Effects edits the selected channel with the Master ones).
-    ("ec.color.huesaturation", "channelControl", 2),
-    ("ec.color.huesaturation", "hue", 4),
-    ("ec.color.huesaturation", "saturation", 5),
-    ("ec.color.huesaturation", "lightness", 6),
-    ("ec.color.huesaturation", "colorize", 7),
-    ("ec.color.huesaturation", "colorizeHue", 8),
-    ("ec.color.huesaturation", "colorizeSaturation", 9),
-    ("ec.color.huesaturation", "colorizeLightness", 10),
+    // controls are ours (the Master ones edit the selected channel in the original).
+    ("ec.color.huesaturation", 10, &[
+        ("channelControl", 2), ("hue", 4), ("saturation", 5), ("lightness", 6),
+        ("colorize", 7), ("colorizeHue", 8), ("colorizeSaturation", 9), ("colorizeLightness", 10),
+    ]),
+    ("ec.color.exposure", 22, &[
+        ("channels", 1),
+        ("master", 2), ("master/exposure", 3), ("master/offset", 4), ("master/gamma", 5),
+        ("red", 7), ("red/redExposure", 8), ("red/redOffset", 9), ("red/redGamma", 10),
+        ("green", 12), ("green/greenExposure", 13), ("green/greenOffset", 14), ("green/greenGamma", 15),
+        ("blue", 17), ("blue/blueExposure", 18), ("blue/blueOffset", 19), ("blue/blueGamma", 20),
+        ("bypassLinearLight", 22),
+    ]),
+    ("ec.stylize.glow", 14, &[
+        ("based", 1), ("threshold", 2), ("radius", 3), ("intensity", 4), ("operation", 5), ("glowOperation", 6), ("colors", 7),
+        ("colorLooping", 8), ("colorLoops", 9), ("colorPhase", 10), ("abMidpoint", 11), ("colorA", 12), ("colorB", 13), ("glowDimensions", 14),
+    ]),
+    // -0002 is the histogram; the per-channel controls are ours.
+    ("ec.color.levels", 9, &[
+        ("channel", 1), ("inBlack", 3), ("inWhite", 4), ("gamma", 5), ("outBlack", 6), ("outWhite", 7),
+        ("clipToOutputBlack", 8), ("clipToOutputWhite", 9),
+    ]),
+    // -0001 picks the channel of the histogram, -0002 is the histogram.
+    ("ec.color.levelsic", 39, &[
+        ("rgb", 3), ("rgb/rgbInBlack", 4), ("rgb/rgbInWhite", 5), ("rgb/rgbGamma", 6), ("rgb/rgbOutBlack", 7), ("rgb/rgbOutWhite", 8),
+        ("red", 10), ("red/redInBlack", 11), ("red/redInWhite", 12), ("red/redGamma", 13), ("red/redOutBlack", 14), ("red/redOutWhite", 15),
+        ("green", 17), ("green/greenInBlack", 18), ("green/greenInWhite", 19), ("green/greenGamma", 20), ("green/greenOutBlack", 21), ("green/greenOutWhite", 22),
+        ("blue", 24), ("blue/blueInBlack", 25), ("blue/blueInWhite", 26), ("blue/blueGamma", 27), ("blue/blueOutBlack", 28), ("blue/blueOutWhite", 29),
+        ("alpha", 31), ("alpha/alphaInBlack", 32), ("alpha/alphaInWhite", 33), ("alpha/alphaGamma", 34), ("alpha/alphaOutBlack", 35), ("alpha/alphaOutWhite", 36),
+        ("clipToOutputBlack", 38), ("clipToOutputWhite", 39),
+    ]),
+    ("ec.distort.meshwarp", 5, &[("rows", 1), ("columns", 2), ("mesh", 4), ("quality", 5)]),
+    ("ec.distort.transform", 12, &[
+        ("anchor", 1), ("position", 2), ("scaleHeight", 3), ("scaleWidth", 4), ("skew", 5), ("skewAxis", 6), ("rotation", 7), ("opacity", 8),
+        ("useCompositionShutterAngle", 9), ("shutterAngle", 10), ("uniform", 11), ("sampling", 12),
+    ]),
+    ("ec.distort.turbulentdisplace", 14, &[
+        ("displacement", 1), ("amount", 2), ("size", 3), ("offset", 4), ("complexity", 5), ("evolution", 6),
+        ("evolutionOptions", 7), ("evolutionOptions/cycleEvolution", 8), ("evolutionOptions/cycle", 9), ("evolutionOptions/randomSeed", 10),
+        ("pinning", 12), ("resizeLayer", 13), ("antialiasing", 14),
+    ]),
+    ("ec.noise.fractal", 31, &[
+        ("fractalType", 1), ("noiseType", 2), ("invert", 3), ("contrast", 4), ("brightness", 5), ("overflow", 6),
+        ("transform", 7), ("transform/rotation", 8), ("transform/uniformScaling", 9), ("transform/scale", 10), ("transform/scaleWidth", 11),
+        ("transform/scaleHeight", 12), ("transform/offset", 13), ("transform/perspectiveOffset", 31),
+        ("complexity", 15),
+        ("subSettings", 16), ("subSettings/subInfluence", 17), ("subSettings/subScaling", 18), ("subSettings/subRotation", 19),
+        ("subSettings/subOffset", 20), ("subSettings/centerSubscale", 21),
+        ("evolution", 23),
+        ("evolutionOptions", 24), ("evolutionOptions/cycleEvolution", 25), ("evolutionOptions/cycle", 26), ("evolutionOptions/seed", 27),
+        ("opacity", 29), ("blendingMode", 30),
+    ]),
+    ("ec.generate.grid", 14, &[
+        ("anchor", 1), ("sizeFrom", 2), ("corner", 3), ("width", 4), ("height", 5), ("border", 6),
+        ("feather", 7), ("feather/featherWidth", 8), ("feather/featherHeight", 9),
+        ("invertGrid", 11), ("color", 12), ("opacity", 13), ("blendingMode", 14),
+    ]),
+    ("ec.generate.fourcolor", 14, &[
+        ("positionsColors", 11), ("positionsColors/point1", 1), ("positionsColors/color1", 2), ("positionsColors/point2", 3), ("positionsColors/color2", 4),
+        ("positionsColors/point3", 5), ("positionsColors/color3", 6), ("positionsColors/point4", 7), ("positionsColors/color4", 8),
+        ("blend", 9), ("jitter", 10), ("opacity", 13), ("blendingMode", 14),
+    ]),
+    // -0001 holds the curves of all channels; each of ours is a parameter.
+    ("ec.color.curves", 2, &[("channel", 2)]),
+    // -0005 is a hidden parameter.
+    ("ec.blur.radial", 6, &[("amount", 1), ("center", 2), ("type", 3), ("antialiasing", 4), ("randomSeed", 6)]),
+    ("ec.time.timewarp", 38, &[
+        ("method", 1), ("adjustTimeBy", 2), ("speed", 3), ("sourceFrame", 4),
+        ("tuning", 5), ("tuning/vectorDetail", 6),
+        ("tuning/smoothing", 7), ("tuning/smoothing/globalSmoothness", 8), ("tuning/smoothing/localSmoothness", 9),
+        ("tuning/smoothing/smoothingIterations", 10),
+        ("tuning/buildFromOneImage", 12), ("tuning/correctLuminanceChanges", 13), ("tuning/filtering", 14), ("tuning/errorThreshold", 15),
+        ("tuning/blockSize", 16),
+        ("tuning/weighting", 17), ("tuning/weighting/redWeighting", 18), ("tuning/weighting/greenWeighting", 19), ("tuning/weighting/blueWeighting", 20),
+        ("motionBlur", 23), ("motionBlur/enableMotionBlur", 24), ("motionBlur/shutterControl", 25), ("motionBlur/shutterAngle", 26),
+        ("motionBlur/shutterSamples", 27),
+        ("matteLayer", 29), ("matteChannel", 30), ("warpLayer", 31), ("show", 32),
+        ("sourceCrops", 33), ("sourceCrops/leftCrop", 34), ("sourceCrops/rightCrop", 35), ("sourceCrops/bottomCrop", 36), ("sourceCrops/topCrop", 37),
+    ]),
+    // -0001 is the preview.
+    ("ec.key.linearcolor", 7, &[("view", 2), ("keyColor", 3), ("matchColors", 4), ("tolerance", 5), ("softness", 6), ("keyOperation", 7)]),
+    // -0001 is the histogram.
+    ("ec.key.extract", 7, &[("channel", 2), ("blackPoint", 3), ("whitePoint", 4), ("blackSoftness", 5), ("whiteSoftness", 6), ("invert", 7)]),
+    // The numbers of the groups are not known, so those come after the highest.
+    ("ec.color.lumetri", 130, &[
+        ("highDynamicRange", 62),
+        ("basicCorrection/tone/exposure", 11), ("basicCorrection/tone/contrast", 12), ("basicCorrection/tone/highlights", 13),
+        ("basicCorrection/tone/shadows", 14), ("basicCorrection/tone/whites", 15), ("basicCorrection/tone/blacks", 16),
+        ("basicCorrection/tone/hdrWhite", 63), ("basicCorrection/tone/hdrSpecular", 64),
+        ("basicCorrection/whiteBalance/temperature", 7), ("basicCorrection/whiteBalance/tint", 8),
+        ("basicCorrection/saturation", 20),
+        ("creative/lookIntensity", 26),
+        ("creative/adjustments/fadedFilm", 28), ("creative/adjustments/sharpen", 29), ("creative/adjustments/vibrance", 30),
+        ("creative/adjustments/creativeSaturation", 31), ("creative/adjustments/tintBalance", 33),
+        ("curves/hueSaturationCurves/hueVsSat", 42),
+        ("hslSecondary/key/showMask", 74), ("hslSecondary/key/maskStyle", 75), ("hslSecondary/key/invertMask", 76),
+        ("hslSecondary/refine/denoise", 81), ("hslSecondary/refine/blur", 82),
+        ("hslSecondary/correction/temperature", 86), ("hslSecondary/correction/tint", 87), ("hslSecondary/correction/contrast", 88),
+        ("hslSecondary/correction/sharpen", 89), ("hslSecondary/correction/saturation", 90),
+        ("vignette/vignetteAmount", 51), ("vignette/vignetteMidpoint", 52), ("vignette/vignetteRoundness", 53), ("vignette/vignetteFeather", 54),
+    ]),
 ];
 
 /// Whether `n` is the hidden Source choice (Source / Masks / Effects & Masks) that sits beside a
@@ -573,21 +657,32 @@ pub fn number_of(g: &PropGroup, uid: u64) -> Option<usize> {
     pos.map(|i| i + 1)
 }
 
-/// The `-NNNN` number of the param `id` at 0-based `pos` among `fx`'s `params`.
-fn param_number(fx: &str, params: &[&Node], id: &str, pos: usize) -> usize {
-    let listed = |p: &str| PARAM_NUMBERS.iter().find(|(f, q, _)| *f == fx && *q == p).map(|(_, _, n)| *n);
-    if let Some(n) = listed(id) {
-        return n;
-    }
-    let Some(last) = PARAM_NUMBERS.iter().filter(|(f, _, _)| *f == fx).map(|(_, _, n)| *n).max() else {
-        return pos + 1;
+/// The match name of a parameter or group of the effect `fx` at the end of `path`, the nodes from
+/// the effect's child down to it: `<effect match name>-0001`…. `None` for one inside a group
+/// whose number is not known.
+fn param(fx: &PropGroup, path: &[&Node]) -> Option<String> {
+    let table = PARAM_NUMBERS.iter().find(|(id, ..)| *id == fx.match_id);
+    let listed = |path: &[&Node]| {
+        let (.., params) = table?;
+        params.iter().find(|(p, _)| p.split('/').eq(path.iter().map(|n| n.match_id()))).map(|(_, n)| *n)
     };
-    let unlisted_before = params.iter().take(pos).filter(|c| listed(c.match_id()).is_none()).count();
-    last + unlisted_before + 1
+    let number = match (listed(path), path) {
+        (Some(n), _) => n,
+        (None, [last]) => {
+            let params = numbered(fx);
+            let before = params.iter().take_while(|n| n.uid() != last.uid());
+            match table {
+                Some((_, highest, _)) => highest + 1 + before.filter(|n| listed(&[n]).is_none()).count(),
+                None => 1 + before.count(),
+            }
+        }
+        (None, _) => return None,
+    };
+    Some(format!("{}-{number:04}", effect(&fx.match_id)))
 }
 
-/// Match name of the node at the end of `chain` (layer root's children → … → node). `effect`
-/// params are numbered `<effect match name>-0001…` in parameter order, like After Effects.
+/// Match name of the node at the end of `chain` (layer root's children → … → node). An effect's
+/// parameters are numbered `<effect match name>-0001…`, those in its groups too ([`PARAM_NUMBERS`]).
 pub fn node(chain: &[&Node]) -> String {
     let Some(last) = chain.last() else { return String::new() };
     let id = last.match_id();
@@ -604,18 +699,7 @@ pub fn node(chain: &[&Node]) -> String {
         "masks" if chain.len() == 2 => "ADBE Mask Atom".into(),
         "masks" if chain.len() == 3 => find(MASK, id).map(str::to_string).unwrap_or_else(own),
         "effects" if chain.len() == 2 => effect(id),
-        "effects" if chain.len() == 3 => {
-            let fx = parent.and_then(Node::as_group);
-            match fx {
-                Some(g) => {
-                    let params = numbered(g);
-                    let pos = params.iter().position(|c| c.uid() == last.uid()).unwrap_or(0);
-                    let i = param_number(&g.match_id, &params, id, pos);
-                    format!("{}-{i:04}", effect(&g.match_id))
-                }
-                None => own(),
-            }
-        }
+        "effects" => chain.get(1).and_then(|fx| param(fx.as_group()?, chain.get(2..)?)).unwrap_or_else(own),
         "text" if chain.len() == 2 => find(TEXT, id).map(str::to_string).unwrap_or_else(own),
         "text" if pid == "pathOptions" => find(TEXT_PATH_OPTIONS, id).map(str::to_string).unwrap_or_else(own),
         "text" if pid == "animators" => "ADBE Text Animator".into(),

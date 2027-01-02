@@ -1294,6 +1294,22 @@ pub const HUE_SATURATION_MASTER: [&str; 3] = ["hue", "saturation", "lightness"];
 /// the data (input black, input white, gamma, output black, output white: 512-516).
 pub const LEVELS_RGB: [&str; 5] = ["inBlack", "inWhite", "gamma", "outBlack", "outWhite"];
 
+/// The match names that scripts give the parameter `target` of `effect` and, before it, the groups
+/// that it is in.
+#[cfg(test)]
+pub(crate) fn script_names(effect: &str, target: &str) -> Vec<String> {
+    use effectcraft_project::{PropGroup, build::Ids, matchnames};
+    let spec = effectcraft_effects::find(effect).unwrap();
+    let mut uid = 2;
+    let mut effects = PropGroup::new(1, "effects", "Effects");
+    effects.children.push(effectcraft_effects::instantiate(spec, &mut Ids(&mut uid), spec.name, [16.0; 2]).into());
+    let mut layer = PropGroup::new(0, "layer", "Layer");
+    layer.children.push(effects.into());
+    let param = layer.prop(&format!("effects/#1/{target}")).unwrap();
+    let chain = layer.node_chain(param.uid).unwrap();
+    (3..=chain.len()).map(|n| matchnames::node(&chain[..n])).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
