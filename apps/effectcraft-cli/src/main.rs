@@ -601,18 +601,22 @@ fn expression_errors(r: Result<Value, impl std::fmt::Display>) -> ExpressionChec
 /// the whole project the script leaves behind, including expressions that were already broken: one
 /// expression evaluation per comp, no rendering.
 /// The first comp whose check can't run stops it: the rest would fail the same way, and one
-/// "could not check" warning is clearer than one per comp.
-fn project_expression_errors(b: &mut Backend) -> ExpressionCheck {
+/// "could not check" warning is clearer than one per comp. The failures found before it are kept,
+/// and returned with why the check stopped.
+fn project_expression_errors(b: &mut Backend) -> (Vec<String>, Option<String>) {
     let p = match tool(b, "get_project", json!({})) {
         Ok(p) => p,
-        Err(Failure::Usage(e) | Failure::Error(e)) => return Err(e),
+        Err(Failure::Usage(e) | Failure::Error(e)) => return (vec![], Some(e)),
     };
     let comps: Vec<u64> = p["items"].as_array().into_iter().flatten().filter(|i| i["type"] == "Composition").filter_map(|i| i["id"].as_u64()).collect();
     let mut errors = vec![];
     for id in comps {
-        errors.extend(expression_errors(b.exec("expr.errors", json!({"comp": id})))?);
+        match expression_errors(b.exec("expr.errors", json!({"comp": id}))) {
+            Ok(found) => errors.extend(found),
+            Err(e) => return (errors, Some(e)),
+        }
     }
-    Ok(errors)
+    (errors, None)
 }
 
 /// One stderr line per failing expression, or one line saying the check could not run; the exit
@@ -641,8 +645,7 @@ fn script_cmd(args: &Args, json_out: bool) -> Result<(), Failure> {
     let mut b = backend(args, false)?;
     let r = b.exec("script.run", json!({"code": code, "name": name}))?;
     let saved = maybe_save(&mut b, args)?;
-    let check = if r["error"].is_null() { project_expression_errors(&mut b) } else { Ok(vec![]) };
-    let errors = check.clone().unwrap_or_default();
+    let (errors, unchecked) = if r["error"].is_null() { project_expression_errors(&mut b) } else { (vec![], None) };
     if json_out {
         let mut o = r.clone();
         if let Some(p) = &saved {
@@ -664,7 +667,10 @@ fn script_cmd(args: &Args, json_out: bool) -> Result<(), Failure> {
         }
     }
     // After the script's own output, so a warning (or "could not check") doesn't land above it.
-    warn_expression_errors(&check, false);
+    warn_expression_errors(&Ok(errors), false);
+    if let Some(e) = unchecked {
+        warn_expression_errors(&Err(e), false);
+    }
     if let Some(e) = r.get("error").filter(|e| !e.is_null()) {
         let pos = match (e["line"].as_u64(), e["column"].as_u64()) {
             (Some(l), Some(c)) => format!(":{l}:{c}"),
@@ -2041,6 +2047,31 @@ mod tests {
         let args = [OsString::from("render-frame"), OsString::from("--out"), OsString::from_vec(b"caf\xe9.png".to_vec())];
         assert_eq!(utf8_args(args).unwrap_err(), "argument `caf\u{fffd}.png` is not valid Unicode");
         assert_eq!(utf8_args([OsString::from("info"), OsString::from("caf\u{e9}.png")]).unwrap(), ["info", "caf\u{e9}.png"]);
+    }
+
+    /// `script --bridge`: when the app stops answering partway, the failures already found are
+    /// still reported, along with why the check stopped.
+    #[test]
+    fn expression_errors_found_before_the_check_stops_are_kept() {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let app = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            for result in
+                [json!({"items": [{"id": 1, "type": "Composition"}, {"id": 2, "type": "Composition"}]}), json!({"text": ["Position of 'Red' in comp 'A'"]})]
+            {
+                let request: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+                writeln!(stream, "{}", json!({"id": request["id"], "ok": true, "result": result})).unwrap();
+            }
+            lines.next(); // the second comp's check: the connection closes without a reply
+        });
+        let client = effectcraft_automation::BridgeClient::new(&addr, effectcraft_automation::SignIn::None).unwrap();
+        let (errors, unchecked) = project_expression_errors(&mut Backend::window(client));
+        app.join().unwrap();
+        assert_eq!(errors, ["Position of 'Red' in comp 'A'"]);
+        assert!(unchecked.is_some());
     }
 
     /// Every `--option` the CLI reads is declared in VALUED or FLAGS, so none is refused.
