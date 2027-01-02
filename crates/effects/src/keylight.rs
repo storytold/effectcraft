@@ -202,7 +202,8 @@ fn crop_source(ctx: &EffectCtx, b: &Buf) -> Image {
             return Some(v);
         }
         match m {
-            1 => Some(v.clamp(lo, hi - 0.5)),
+            // (not `clamp`: crops that meet leave `hi` at `lo` or below it)
+            1 => Some(v.min(hi - 0.5).max(lo)),
             2 => {
                 let t = (v - lo).rem_euclid(2.0 * span);
                 Some(lo + if t >= span { 2.0 * span - t - 0.5 } else { t })
@@ -666,5 +667,26 @@ mod tests {
             &Buf { img: plate(), offset: [0.0; 2], scale: 1.0 },
         );
         assert_eq!(src.get(2, 15), plate().get(10, 15), "repeat");
+    }
+
+    #[test]
+    fn crops_that_meet_leave_the_line_where_they_meet() {
+        // A colour for each column and row, so that a pixel says where it comes from.
+        let mut im = Image::new(40, 30);
+        im.rows_mut().for_each(|(y, row)| row.iter_mut().enumerate().for_each(|(x, p)| *p = [x as f32 / 40.0, y as f32 / 30.0, 0.0, 1.0]));
+        let b = Buf { img: im.clone(), offset: [0.0; 2], scale: 1.0 };
+        // Left / Top and Right / Bottom in percent, and the line that is left of 40 and of 30.
+        for (first, second, column, row) in [(50.0, 50.0, 20, 15), (60.0, 50.0, 24, 18), (100.0, 0.0, 39, 29), (99.0, 0.0, 39, 29)] {
+            for method in 1..4 {
+                let values = [("cropLeft", num(first)), ("cropRight", num(second)), ("cropTop", num(first)), ("cropBottom", num(second))];
+                let methods = ["xMethod", "yMethod"].map(|m| (m, Value::Enum(method)));
+                let params = crate::Params { values: values.into_iter().chain(methods).map(|(k, v)| (format!("sourceCrops/{k}"), v)).collect() };
+                let ctx = crate::EffectCtx { params: &params, time: 0.0, layer_size: [40.0, 30.0], seed: 0, adjustment: false, env: Default::default() };
+                let out = crop_source(&ctx, &b);
+                for (x, y) in [(0, 0), (39, 0), (17, 11), (39, 29)] {
+                    assert_eq!(out.get(x, y), im.get(column, row), "{first} % and {second} %, method {method}, at {x}, {y}");
+                }
+            }
+        }
     }
 }
