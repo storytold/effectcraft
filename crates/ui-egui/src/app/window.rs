@@ -134,6 +134,75 @@ impl EffectcraftApp {
     }
 }
 
+/// Seconds a window manager has to maximize or restore the window before it counts as ignoring it.
+const MAXIMIZE_WAIT: f64 = 0.5;
+
+/// Maximize or Restore Application Window. Tiling window managers (i3, Sway, Hyprland) size the
+/// windows themselves and ignore both requests, but do honour full screen, so a request that
+/// changes nothing becomes full screen, and the next one leaves it (#2644).
+#[derive(Default)]
+pub(crate) enum MaximizeApp {
+    #[default]
+    Idle,
+    /// Asked for this maximized state; the window has until this time to report it. The first pass
+    /// after the request sets the time: a request made between passes (the menu bar, the control
+    /// channel) sees the clock of the last one, which may be long ago.
+    Asked { maximized: bool, until: Option<f64> },
+    /// Asked for full screen instead. `was`: the maximized state before; `shown`: the window has
+    /// reported full screen.
+    FullScreen { was: bool, shown: bool },
+}
+
+impl MaximizeApp {
+    /// Ask for the other state. Returns whether that is maximized.
+    pub(crate) fn toggle(&mut self, ctx: &egui::Context) -> bool {
+        let (reported, full) = ctx.input(|i| (i.viewport().maximized, i.viewport().fullscreen == Some(true)));
+        if let Self::FullScreen { was, shown } = *self
+            && (full || !shown)
+        {
+            *self = Self::Idle;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            // A slow window manager may have obeyed after all.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(was));
+            return was;
+        }
+        let maximized = !reported.unwrap_or(false);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(maximized));
+        *self = Self::Idle;
+        // Where the state isn't reported (the web) or the window is already full screen, nothing
+        // can tell whether the request was ignored.
+        if reported.is_some() && !full {
+            *self = Self::Asked { maximized, until: None };
+            ctx.request_repaint();
+        }
+        maximized
+    }
+
+    /// Per pass: whether the window manager did what was asked.
+    pub(super) fn follow(&mut self, ctx: &egui::Context) {
+        let (now, reported, full) = ctx.input(|i| (i.time, i.viewport().maximized, i.viewport().fullscreen == Some(true)));
+        match *self {
+            Self::Idle => {}
+            // Obeyed, or someone chose full screen meanwhile.
+            Self::Asked { maximized, .. } if full || reported == Some(maximized) => *self = Self::Idle,
+            Self::Asked { maximized, until } => {
+                let until = until.unwrap_or(now + MAXIMIZE_WAIT);
+                if now >= until {
+                    *self = Self::FullScreen { was: !maximized, shown: false };
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                } else {
+                    *self = Self::Asked { maximized, until: Some(until) };
+                    ctx.request_repaint_after_secs((until - now) as f32);
+                }
+            }
+            Self::FullScreen { was, shown: false } if full => *self = Self::FullScreen { was, shown: true },
+            // Left by other means: a later full screen isn't this one.
+            Self::FullScreen { shown: true, .. } if !full => *self = Self::Idle,
+            Self::FullScreen { .. } => {}
+        }
+    }
+}
+
 /// Maximize a first window that doesn't fit the screen, which fits it to the space beside the
 /// taskbar or dock. The 1680 × 1020 window on a smaller screen is only shrunk to the monitor's
 /// size, so with its title bar it ran under the taskbar and cut menus off at the bottom of the

@@ -19,6 +19,7 @@ mod prefs;
 mod screenshot;
 pub(crate) mod viewer_frames;
 mod window;
+pub(crate) use window::MaximizeApp;
 
 pub use gpu::{GPU_PREPARING, GpuBuild};
 #[cfg(test)]
@@ -150,6 +151,7 @@ impl EffectcraftApp {
             native_viewports: vec![],
             unpublished_viewports: vec![],
             pending_panel_raise: None,
+            maximize_app: Default::default(),
             live_dock: Default::default(),
             home_thumbs: Default::default(),
             home_thumb_saved: None,
