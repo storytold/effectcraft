@@ -30,7 +30,10 @@ fn a_host_session_bounds_the_caches() {
     assert_eq!(b.installed, Some(memory.total), "the budget of the installed RAM, not of unknown RAM");
     assert_eq!(b, effectcraft_engine::prefs::Prefs::default().memory_budget(Some(memory), b.reduced));
     assert_eq!(headless.layer_cache.budget(), b.bytes, "the caches follow it");
-    assert_eq!(headless.export_cache_budget(), b.bytes, "exports and Render Queue runs follow it");
+    // an export's caches hold at most 1/16 of the installed memory (at least 256 MB): an export
+    // renders each frame once, so per-frame results are never asked for again
+    let export_cap = usize::try_from((memory.total / 16).max(256 << 20)).unwrap();
+    assert_eq!(headless.export_cache_budget(), b.bytes.min(export_cap), "exports and Render Queue runs follow it, capped");
 
     // #4157: the footage frames keep at most HEADLESS_MEDIA_CACHE (or the budget, if smaller),
     // also once the budget changes (a new memory reading, then the settings)
