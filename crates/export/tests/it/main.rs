@@ -20,6 +20,8 @@ mod native_audio_sample_positions;
 mod opus_roundtrip;
 mod parallel_gops;
 mod prores_color;
+#[cfg(not(target_arch = "wasm32"))]
+mod publish;
 mod render_settings;
 mod roundtrip;
 mod support;
