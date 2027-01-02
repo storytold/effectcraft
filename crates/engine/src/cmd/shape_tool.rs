@@ -87,18 +87,51 @@ pub struct ShapeTool {
     pub stroke: ToolPaint,
     /// 0 draws no stroke.
     pub stroke_width: f64,
+    /// Corner roundness (px) the Rounded Rectangle tool gets; `None` is automatic (the tool's
+    /// fixed default). The Rectangle tool stays sharp — only an explicit `roundness` parameter
+    /// on a command rounds it.
+    pub roundness: Option<f64>,
 }
 
 impl Default for ShapeTool {
     fn default() -> Self {
-        ShapeTool { creates_mask: false, fill: ToolPaint { color: [0.25, 0.55, 1.0], ..ToolPaint::default() }, stroke: ToolPaint::default(), stroke_width: 0.0 }
+        ShapeTool {
+            creates_mask: false,
+            fill: ToolPaint { color: [0.25, 0.55, 1.0], ..ToolPaint::default() },
+            stroke: ToolPaint::default(),
+            stroke_width: 0.0,
+            roundness: None,
+        }
+    }
+}
+
+/// A `roundness` parameter (px): `Some` inside `p`, an error for anything that is not a finite,
+/// non-negative number (`null` clears it back to automatic).
+pub(crate) fn roundness_p(p: &Value, cmd: &str) -> Result<Option<Option<f64>>> {
+    match p.get("roundness") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(v) => match v.as_f64().filter(|v| v.is_finite() && *v >= 0.0) {
+            Some(r) => Ok(Some(Some(r))),
+            None => Err(bad(cmd, "`roundness`: pixels, not negative")),
+        },
+    }
+}
+
+/// The corner roundness (px) a `kind` rectangle gets: an explicit `roundness` wins, else a
+/// Rounded Rectangle takes the tool's fixed default and a Rectangle stays sharp.
+pub fn rect_roundness(kind: &str, _size: [f64; 2], roundness: Option<f64>) -> f64 {
+    match roundness.filter(|r| r.is_finite()) {
+        Some(r) => r.max(0.0),
+        None if matches!(kind, "rounded" | "roundedRect") => 20.0,
+        None => 0.0,
     }
 }
 
 /// `p`'s paint keys over `base`: `fill` / `stroke` (a colour, which makes a None paint Solid
 /// Color; `null` or `false` for None), `fillType` / `strokeType` (none|solid|linear|radial),
 /// `fillBlend` / `strokeBlend` (a blend mode), `fillOpacity` / `strokeOpacity` (%) and
-/// `strokeWidth` (0 draws no stroke).
+/// `strokeWidth` (0 draws no stroke) and `roundness` (px; `null` is automatic).
 pub(crate) fn paint_p(p: &Value, base: &ShapeTool, cmd: &str) -> Result<ShapeTool> {
     let mut o = base.clone();
     for (key, paint) in [("fill", &mut o.fill), ("stroke", &mut o.stroke)] {
@@ -124,6 +157,9 @@ pub(crate) fn paint_p(p: &Value, base: &ShapeTool, cmd: &str) -> Result<ShapeToo
     }
     if let Some(v) = p.get("strokeWidth") {
         o.stroke_width = v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, "`strokeWidth`: pixels"))?.max(0.0);
+    }
+    if let Some(r) = roundness_p(p, cmd)? {
+        o.roundness = r;
     }
     Ok(o)
 }
@@ -181,12 +217,6 @@ fn rgba(c: [f32; 3]) -> [f64; 4] {
     [c[0] as f64, c[1] as f64, c[2] as f64, 1.0]
 }
 
-/// The Rounded Rectangle tool's corner roundness: a fixed default, as in After Effects
-/// (it does not grow with the drawn size).
-fn roundness() -> f64 {
-    20.0
-}
-
 /// The Polygon and Star tools' Polystar for `size`: (star, points, outer radius, inner radius).
 fn polystar_of(kind: &str, size: [f64; 2]) -> Option<(bool, f64, f64, f64)> {
     match kind {
@@ -197,11 +227,14 @@ fn polystar_of(kind: &str, size: [f64; 2]) -> Option<(bool, f64, f64, f64)> {
 }
 
 /// A new shape group for a shape tool `kind` of `size`, centred on the group's origin, painted
-/// with `paint` ("Rectangle 1", "Ellipse 1" or "Polystar 1"). None for another kind.
-pub(crate) fn shape_group(ids: &mut Ids, kind: &str, size: [f64; 2], paint: &ShapeTool) -> Option<PropGroup> {
+/// with `paint` ("Rectangle 1", "Ellipse 1" or "Polystar 1"). None for another kind. `roundness`
+/// is a command's explicit corner radius (px): it rounds either rectangle kind and wins over
+/// the Tools bar's; without it, a Rectangle is sharp and a Rounded Rectangle uses the Tools
+/// bar's (or the automatic) roundness.
+pub(crate) fn shape_group(ids: &mut Ids, kind: &str, size: [f64; 2], paint: &ShapeTool, roundness: Option<f64>) -> Option<PropGroup> {
     let (path, gname) = match kind {
-        "rect" | "rectangle" => (build::shape_rect(ids, size, [0.0, 0.0], 0.0), "Rectangle 1"),
-        "rounded" | "roundedRect" => (build::shape_rect(ids, size, [0.0, 0.0], roundness()), "Rectangle 1"),
+        "rect" | "rectangle" => (build::shape_rect(ids, size, [0.0, 0.0], rect_roundness(kind, size, roundness)), "Rectangle 1"),
+        "rounded" | "roundedRect" => (build::shape_rect(ids, size, [0.0, 0.0], rect_roundness(kind, size, roundness.or(paint.roundness))), "Rectangle 1"),
         "ellipse" => (build::shape_ellipse(ids, size, [0.0, 0.0]), "Ellipse 1"),
         k => {
             let (star, points, outer, inner) = polystar_of(k, size)?;
@@ -217,16 +250,25 @@ pub(crate) fn shape_group(ids: &mut Ids, kind: &str, size: [f64; 2], paint: &Sha
 /// of every one of the five kinds, so a caller that only wants to draw it (the viewer's
 /// drag ghost) cannot drift from what `shape.newShape` / `layer.addMask` commit.
 pub fn mask_path(kind: &str, centre: [f64; 2], size: [f64; 2]) -> Option<ShapePath> {
-    mask_path_rounded(kind, centre, size, None)
+    mask_path_with_roundness(kind, centre, size, None)
 }
 
 /// [`mask_path`] with the rounded rectangle's corner radius (layer pixels) given; `None` keeps
 /// the tool's default. Other kinds ignore it.
 pub fn mask_path_rounded(kind: &str, centre: [f64; 2], size: [f64; 2], radius: Option<f64>) -> Option<ShapePath> {
+    mask_path_with_roundness(kind, centre, size, radius)
+}
+
+/// [`mask_path`] with an explicit corner `roundness` (px) for a rectangle kind; `None` is the
+/// automatic roundness (sharp for `rect`, the Rounded Rectangle tool's fixed default for
+/// `rounded`). Other kinds ignore it.
+pub fn mask_path_with_roundness(kind: &str, centre: [f64; 2], size: [f64; 2], roundness: Option<f64>) -> Option<ShapePath> {
     let bez = match kind {
-        "rect" | "rectangle" => return Some(ShapePath::rect(centre, size[0], size[1])),
+        "rect" | "rectangle" | "rounded" | "roundedRect" if rect_roundness(kind, size, roundness) <= 0.0 => {
+            return Some(ShapePath::rect(centre, size[0], size[1]));
+        }
+        "rect" | "rectangle" | "rounded" | "roundedRect" => effectcraft_path::rect(size, centre, rect_roundness(kind, size, roundness)),
         "ellipse" => return Some(ShapePath::ellipse(centre, size[0], size[1])),
-        "rounded" | "roundedRect" => effectcraft_path::rect(size, centre, radius.unwrap_or_else(roundness)),
         k => {
             let (star, points, outer, inner) = polystar_of(k, size)?;
             effectcraft_path::polystar(effectcraft_path::Polystar {
@@ -313,8 +355,8 @@ fn pair_p(p: &Value, k: &str) -> Option<[f64; 2]> {
 /// at `position`, painted with the Tools bar's Fill and Stroke unless given. With a shape layer
 /// given or selected it goes on top of that layer's Contents as a new group ("Rectangle 2"…)
 /// placed by the group's Transform, as After Effects draws into the selected shape layer;
-/// otherwise a new shape layer is centred on it. `position` and `size` are in comp pixels, or
-/// the layer's space with `space: "layer"`.
+/// otherwise a new shape layer is centred on it. `position`, `size` and `roundness` are in comp
+/// pixels, or the layer's space with `space: "layer"`.
 fn new_shape(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "shape.newShape";
     let cid = comp_id(s, p)?;
@@ -328,19 +370,26 @@ fn new_shape(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => pair_p(p, "size").filter(|s| s.iter().all(|v| *v >= 0.0)).ok_or_else(|| bad(c, "size: [w, h], not negative"))?,
     };
     let pos = position_p(p, c)?.unwrap_or([comp.width as f64 / 2.0, comp.height as f64 / 2.0]);
-    let paint = paint_p(p, &s.state.shape_tool, c)?;
+    let mut paint = paint_p(p, &s.state.shape_tool, c)?;
+    let explicit = roundness_p(p, c)?.flatten();
     let target = draw_target(s, &comp, p, c)?;
     // In the target layer's space: the centre maps through the layer's transform, the size by
-    // its scale.
-    let (centre, size) = match target.and_then(|l| comp.layer(l)) {
+    // its scale — and so does the roundness, which is in the same space as `size`/`position`.
+    // A corner radius stretched differently per axis takes the tighter (smaller) scale.
+    let (centre, size, explicit) = match target.and_then(|l| comp.layer(l)) {
         Some(l) if str_p(p, "space") != Some("layer") => {
             let ctx = effectcraft_render::EvalCtx::new(&s.project, cid, &comp, s.time_of(cid));
             let inv = ctx.layer_to_comp(l).0.inverse().ok_or_else(|| bad(c, "the layer is scaled to nothing"))?;
             let q = inv.apply(vec2(pos[0], pos[1]));
-            ([q.x, q.y], [inv.apply_vec(vec2(size[0], 0.0)).length(), inv.apply_vec(vec2(0.0, size[1])).length()])
+            let mapped = [inv.apply_vec(vec2(size[0], 0.0)).length(), inv.apply_vec(vec2(0.0, size[1])).length()];
+            let scale = inv.apply_vec(vec2(1.0, 0.0)).length().min(inv.apply_vec(vec2(0.0, 1.0)).length());
+            if let Some(r) = paint.roundness {
+                paint.roundness = Some(r * scale);
+            }
+            ([q.x, q.y], mapped, explicit.map(|r| r * scale))
         }
-        Some(_) => (pos, size),
-        None => ([0.0, 0.0], size),
+        Some(_) => (pos, size, explicit),
+        None => ([0.0, 0.0], size, explicit),
     };
     let label = match kind {
         "rounded" => "Rounded Rectangle Tool",
@@ -357,7 +406,7 @@ fn new_shape(s: &mut Session, p: &Value) -> Result<Value> {
             None => new_shape_layer(proj, st, &comp, cid, name, Some(pos), span)?,
         };
         let mut next = proj.next_id;
-        let g = shape_group(&mut Ids(&mut next), kind, size, &paint).ok_or_else(|| bad(c, "unknown kind"))?;
+        let g = shape_group(&mut Ids(&mut next), kind, size, &paint, explicit).ok_or_else(|| bad(c, "unknown kind"))?;
         proj.next_id = next;
         let group = add_to_contents(proj, cid, lid, g, centre, c)?;
         super::layer::set_layers(st, vec![lid]);
@@ -389,7 +438,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Shape Tool",
             [],
             None,
-            "{layer?, kind?: rect|rounded|ellipse|polygon|star, size? [w,h], position? [x,y] (the centre), space?: comp|layer, name? (a new layer's), fill?, fillType?, fillBlend?, fillOpacity?, stroke?, strokeType?, strokeBlend?, strokeOpacity?, strokeWidth? (default the Tools bar's, shape.toolOptions)} → {layer, group}",
+            "{layer?, kind?: rect|rounded|ellipse|polygon|star, size? [w,h], position? [x,y] (the centre), space?: comp|layer, name? (a new layer's), roundness? px (a rectangle's corner radius; for Rounded Rectangle default the Tools bar's, shape.toolOptions), fill?, fillType?, fillBlend?, fillOpacity?, stroke?, strokeType?, strokeBlend?, strokeOpacity?, strokeWidth? (default the Tools bar's, shape.toolOptions)} → {layer, group}",
             has_comp,
             new_shape
         ),
@@ -398,7 +447,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Shape Tool Options",
             [],
             None,
-            "{createsMask?: bool (Tool Creates Mask with a shape layer selected), fill?: [r,g,b]|#hex|false, fillType?: none|solid|linear|radial, fillBlend?: blend mode, fillOpacity? %, stroke?, strokeType?, strokeBlend?, strokeOpacity?, strokeWidth? px, reset?} → the options",
+            "{createsMask?: bool (Tool Creates Mask with a shape layer selected), fill?: [r,g,b]|#hex|false, fillType?: none|solid|linear|radial, fillBlend?: blend mode, fillOpacity? %, stroke?, strokeType?, strokeBlend?, strokeOpacity?, strokeWidth? px, roundness? px|null (the Rounded Rectangle tool's corner radius; null is automatic: the tool's fixed default), reset?} → the options",
             always,
             tool_options
         ),

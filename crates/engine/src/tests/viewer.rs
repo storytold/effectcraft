@@ -852,6 +852,69 @@ fn masks_of_every_shape_tool_kind() {
     assert!(s.execute("layer.addMask", json!({"layer": sol, "shape": "blob"})).is_err());
 }
 
+/// A rectangle's corner roundness can be set when the shape is made: the Tools bar's
+/// `roundness` defaults the Rounded Rectangle tool (a Rectangle stays sharp), a command's own
+/// explicit `roundness` rounds either kind, `null` is automatic again (sharp, or the tool's
+/// fixed default for Rounded Rectangle), and bad values are errors.
+#[test]
+fn rect_roundness_sets_new_shapes_and_masks() {
+    let mut s = comp_640x360();
+    let roundness_of = |s: &Session, lid: u64| {
+        let l = layer(s, lid);
+        let rect = l.props.sub("contents").unwrap().groups().next().unwrap().sub("contents").unwrap().groups().find(|g| g.match_id == "rect").unwrap();
+        Some(rect.get("roundness").unwrap().value.as_f64())
+    };
+    let lid = s.execute("layer.newShape", json!({"kind": "rect", "size": [100, 60], "roundness": 12})).unwrap()["layer"].as_u64().unwrap();
+    assert_eq!(roundness_of(&s, lid), Some(12.0), "layer.newShape takes roundness");
+    // The Tools bar's roundness is the Rounded Rectangle's: it does not leak into a sharp
+    // Rectangle, but a command's own explicit roundness rounds either kind.
+    let o = s.execute("shape.toolOptions", json!({"roundness": 8})).unwrap();
+    assert_eq!(o["roundness"], json!(8.0));
+    let r = s.execute("shape.newShape", json!({"kind": "rect", "size": [100, 60]})).unwrap();
+    assert_eq!(roundness_of(&s, r["layer"].as_u64().unwrap()), Some(0.0), "no leak into Rectangle");
+    let r = s.execute("shape.newShape", json!({"kind": "rounded", "size": [100, 60]})).unwrap();
+    assert_eq!(roundness_of(&s, r["layer"].as_u64().unwrap()), Some(8.0), "the tool option applies to Rounded");
+    let r = s.execute("shape.newShape", json!({"kind": "rect", "size": [100, 60], "roundness": 3})).unwrap();
+    assert_eq!(roundness_of(&s, r["layer"].as_u64().unwrap()), Some(3.0), "the command's own roundness wins, even for rect");
+    // Automatic again: sharp for a Rectangle, the tool's fixed default for a Rounded Rectangle.
+    s.execute("shape.toolOptions", json!({"roundness": null})).unwrap();
+    let r = s.execute("shape.newShape", json!({"kind": "rect", "size": [100, 60]})).unwrap();
+    assert_eq!(roundness_of(&s, r["layer"].as_u64().unwrap()), Some(0.0));
+    let r = s.execute("shape.newShape", json!({"kind": "rounded", "size": [100, 60]})).unwrap();
+    assert_eq!(roundness_of(&s, r["layer"].as_u64().unwrap()), Some(20.0), "the fixed default");
+    // Roundness is in the same space as size: into a scaled layer it follows the tighter axis.
+    s.execute("prop.set", json!({"layer": lid, "path": "transform/scale", "value": [200, 200, 100]})).unwrap();
+    let r = s.execute("shape.newShape", json!({"kind": "rect", "size": [100, 60], "roundness": 10})).unwrap();
+    assert_eq!(roundness_of(&s, r["layer"].as_u64().unwrap()), Some(5.0), "scaled like the size");
+    s.execute("prop.set", json!({"layer": lid, "path": "transform/scale", "value": [50, 200, 100]})).unwrap();
+    let r = s.execute("shape.newShape", json!({"kind": "rect", "size": [100, 60], "roundness": 10})).unwrap();
+    assert_eq!(roundness_of(&s, r["layer"].as_u64().unwrap()), Some(5.0), "the tighter axis (200% Y) limits it, not the 50% X");
+    // Bad values are errors that leave the options (and the document) unchanged.
+    let before = s.state.shape_tool.clone();
+    for bad in [json!({"roundness": -1}), json!({"roundness": "round"})] {
+        assert!(s.execute("shape.toolOptions", bad.clone()).is_err(), "{bad}");
+        assert!(s.execute("shape.newShape", json!({"kind": "rect", "roundness": bad["roundness"].clone()})).is_err(), "{bad}");
+    }
+    assert_eq!(s.state.shape_tool, before);
+    // A rounded mask's roundness bakes the corners into its path: more than the rectangle's
+    // four corners, and none of them left square; 0 stays sharp, and rect rejects roundness.
+    let sol = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+    let m =
+        s.execute("layer.addMask", json!({"layer": sol, "shape": "rounded", "rect": [100, 100, 80, 80], "roundness": 10})).unwrap()["mask"].as_u64().unwrap();
+    let path = layer(&s, sol).props.find_group(m).unwrap().get("path").unwrap().value.as_path().unwrap().clone();
+    assert!(path.vertices.len() > 4, "rounded mask: {} vertices", path.vertices.len());
+    assert!(!path.vertices.contains(&[100.0, 100.0]), "the corner is rounded off: {:?}", path.vertices);
+    let m =
+        s.execute("layer.addMask", json!({"layer": sol, "shape": "rounded", "rect": [100, 100, 80, 80], "roundness": 0})).unwrap()["mask"].as_u64().unwrap();
+    let path = layer(&s, sol).props.find_group(m).unwrap().get("path").unwrap().value.as_path().unwrap().clone();
+    assert_eq!(path.vertices.len(), 4, "roundness 0 stays sharp: {:?}", path.vertices);
+    assert!(
+        s.execute("layer.addMask", json!({"layer": sol, "shape": "rect", "rect": [100, 100, 80, 80], "roundness": 10})).is_err(),
+        "rect masks take no roundness"
+    );
+    assert!(s.execute("layer.addMask", json!({"layer": sol, "shape": "rounded", "roundness": -2})).is_err());
+}
+
 #[test]
 fn vertex_add_delete_convert_on_shape_paths_and_masks_undo() {
     let mut s = comp_640x360();
