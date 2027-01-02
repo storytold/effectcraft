@@ -184,7 +184,7 @@ fn item(s: &Session, a: &J) -> R {
                         "workAreaStart": c.work_area.0.seconds(), "workAreaDuration": (c.work_area.1 - c.work_area.0).seconds(),
                         "bgColor": c.background, "displayStartTime": c.display_start.seconds(),
                         "hideShyLayers": c.hide_shy, "motionBlur": c.enable_motion_blur, "frameBlending": c.enable_frame_blending,
-                        "draft3d": c.draft_3d, "shutterAngle": c.shutter_angle, "shutterPhase": c.shutter_phase,
+                        "draft3d": c.draft_3d, "guides": c.guides.iter().map(|g| json!({"orientationType": u8::from(g.vertical), "positionType": 0, "position": g.px(c.width, c.height)})).collect::<Vec<_>>(), "shutterAngle": c.shutter_angle, "shutterPhase": c.shutter_phase,
                         "motionBlurSamplesPerFrame": c.motion_blur_samples,
                         "motionBlurAdaptiveSampleLimit": c.motion_blur_adaptive_limit,
                         "preserveNestedFrameRate": c.preserve_frame_rate, "preserveNestedResolution": c.preserve_resolution,

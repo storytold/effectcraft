@@ -1773,6 +1773,33 @@ CompItem.prototype.constructor = CompItem;
     __file("checkWrite", f);
     __call("comp.saveFrameAs", { comp: this.__id, path: f, time: __num(time, "time") });
   };
+  // Guides: a position in pixels (`positionType` 0), and an index from 0.
+  function number(v, name) {
+    // `Number()` makes these 0, which is a guide.
+    if (v === null || (typeof v === "string" && !v.trim())) throw __err(name + " must be a number");
+    return __num(v, name);
+  }
+  function guidePosition(v) {
+    v = number(v, "position");
+    if (!isFinite(v)) throw __err("position must be a finite number");
+    return Math.max(-100000, Math.min(100000, v));
+  }
+  def("guides", function () { return this.__info().guides; });
+  P.addGuide = function (orientationType, position) {
+    var p = { orientation: orientationType === 1 ? "vertical" : "horizontal", position: guidePosition(position) };
+    p.comp = this.__id;
+    return __call("view.addGuide", p).guides - 1;
+  };
+  P.setGuide = function (position, guideIndex) {
+    var p = { position: guidePosition(position), index: number(guideIndex, "guideIndex") };
+    p.comp = this.__id;
+    __call("view.moveGuide", p);
+  };
+  P.removeGuide = function (guideIndex) {
+    var p = { index: number(guideIndex, "guideIndex") };
+    p.comp = this.__id;
+    __call("view.removeGuide", p);
+  };
   P.openInEssentialGraphics = function () { __call("comp.openInEssentialGraphics", { comp: this.__id }); };
   P.exportAsMotionGraphicsTemplate = function (overwrite, path) {
     var f = __str(path);
