@@ -78,6 +78,42 @@ pub(crate) fn probe(path: &str, bytes: &[u8]) -> Result<Option<Footage>> {
     Ok(None)
 }
 
+/// The picture `footage` shows of the Photoshop document `psd`: the merged image, a layer, or a
+/// smart object's embedded file.
+pub(crate) fn decode_psd(path: &str, psd: &effectcraft_psd::Psd, footage: &Footage, op: AlphaOp) -> Result<Image> {
+    // A smart object's embedded file: an embedded document's merged image, or an image.
+    if let Some(l) = footage.layer.as_ref()
+        && let Some(uuid) = l.embedded.as_deref()
+    {
+        let data = psd.linked_data(uuid).ok_or_else(|| MediaError::Decode(format!("{path}: no embedded file {uuid}")))?;
+        let px = if effectcraft_psd::is_psd(data) {
+            let inner = effectcraft_psd::Psd::parse(data.to_vec()).map_err(|e| MediaError::Decode(format!("{path} (smart object): {e}")))?;
+            inner.composite().map_err(|e| MediaError::Decode(format!("{path} (smart object): {e}")))?
+        } else {
+            let img = crate::probe::load_oriented(data, None).map_err(|e| MediaError::Decode(format!("{path} (smart object): {e}")))?;
+            let rgba = img.to_rgba32f();
+            effectcraft_psd::Pixels { width: rgba.width(), height: rgba.height(), data: rgba.pixels().map(|p| p.0).collect() }
+        };
+        // A perspective quad or a warp: baked as placed.
+        if l.placed
+            && let Some(so) = psd.layers.get(l.index as usize).and_then(|pl| pl.smart_object.as_ref())
+        {
+            let bb = so.placed_bounds(px.width as f64, px.height as f64);
+            let k = footage.width as f64 / (bb[2] - bb[0]).max(1e-9);
+            if let Some((baked, _)) = effectcraft_psd::placed::render_placed(so, &px, k, Some((footage.width, footage.height))) {
+                return Ok(straight_to_image(baked.width, baked.height, &baked.data, op));
+            }
+        }
+        return Ok(straight_to_image(px.width, px.height, &px.data, op));
+    }
+    let px = match &footage.layer {
+        Some(l) => psd.layer_pixels(l.index as usize, !l.layer_size),
+        None => psd.composite(),
+    }
+    .map_err(|e| MediaError::Decode(format!("{path}: {e}")))?;
+    Ok(straight_to_image(px.width, px.height, &px.data, op))
+}
+
 /// Decode a Photoshop or SVG still (`None` for other formats).
 pub(crate) fn decode(path: &str, bytes: &[u8], footage: &Footage, op: AlphaOp) -> Result<Option<Image>> {
     if crate::pcraft::sniff(path, bytes) {
@@ -85,37 +121,7 @@ pub(crate) fn decode(path: &str, bytes: &[u8], footage: &Footage, op: AlphaOp) -
     }
     if effectcraft_psd::is_psd(bytes) {
         let psd = effectcraft_psd::Psd::parse(bytes.to_vec()).map_err(|e| MediaError::Decode(format!("{path}: {e}")))?;
-        // A smart object's embedded file: an embedded document's merged image, or an image.
-        if let Some(l) = footage.layer.as_ref()
-            && let Some(uuid) = l.embedded.as_deref()
-        {
-            let data = psd.linked_data(uuid).ok_or_else(|| MediaError::Decode(format!("{path}: no embedded file {uuid}")))?;
-            let px = if effectcraft_psd::is_psd(data) {
-                let inner = effectcraft_psd::Psd::parse(data.to_vec()).map_err(|e| MediaError::Decode(format!("{path} (smart object): {e}")))?;
-                inner.composite().map_err(|e| MediaError::Decode(format!("{path} (smart object): {e}")))?
-            } else {
-                let img = crate::probe::load_oriented(data, None).map_err(|e| MediaError::Decode(format!("{path} (smart object): {e}")))?;
-                let rgba = img.to_rgba32f();
-                effectcraft_psd::Pixels { width: rgba.width(), height: rgba.height(), data: rgba.pixels().map(|p| p.0).collect() }
-            };
-            // A perspective quad or a warp: baked as placed.
-            if l.placed
-                && let Some(so) = psd.layers.get(l.index as usize).and_then(|pl| pl.smart_object.as_ref())
-            {
-                let bb = so.placed_bounds(px.width as f64, px.height as f64);
-                let k = footage.width as f64 / (bb[2] - bb[0]).max(1e-9);
-                if let Some((baked, _)) = effectcraft_psd::placed::render_placed(so, &px, k, Some((footage.width, footage.height))) {
-                    return Ok(Some(straight_to_image(baked.width, baked.height, &baked.data, op)));
-                }
-            }
-            return Ok(Some(straight_to_image(px.width, px.height, &px.data, op)));
-        }
-        let px = match &footage.layer {
-            Some(l) => psd.layer_pixels(l.index as usize, !l.layer_size),
-            None => psd.composite(),
-        }
-        .map_err(|e| MediaError::Decode(format!("{path}: {e}")))?;
-        return Ok(Some(straight_to_image(px.width, px.height, &px.data, op)));
+        return decode_psd(path, &psd, footage, op).map(Some);
     }
     if is_svg(path, bytes) || is_pdf_like(path, bytes) {
         let doc = footage_doc(path, bytes, footage).unwrap_or(Err(String::new())).map_err(MediaError::Decode)?;
