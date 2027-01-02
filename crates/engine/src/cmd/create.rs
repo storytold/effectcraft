@@ -96,7 +96,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
                         &name,
                         src.label,
                         Some(folder),
-                        ItemKind::Solid(Solid { color: [1.0, 1.0, 1.0], width: comp.width, height: comp.height, pixel_aspect: 1.0 }),
+                        ItemKind::Solid(Solid { color: [1.0, 1.0, 1.0], width: comp.width, height: comp.height, pixel_aspect: comp.pixel_aspect }),
                     );
                     let mut l = build::layer(proj, &comp, &name, LayerSource::Solid { item: sid }, (comp.width, comp.height), None);
                     // A soloed source keeps its Solo switch with video off, and any_solo hides
@@ -263,7 +263,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
                         &name,
                         Label::Red,
                         Some(folder),
-                        ItemKind::Solid(Solid { color: [1.0, 1.0, 1.0], width: comp.width, height: comp.height, pixel_aspect: 1.0 }),
+                        ItemKind::Solid(Solid { color: [1.0, 1.0, 1.0], width: comp.width, height: comp.height, pixel_aspect: comp.pixel_aspect }),
                     );
                     let mut l = crate::vector::masks_layer(proj, &comp, &name, outlines, sid);
                     l.in_point = src.in_point;
