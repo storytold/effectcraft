@@ -95,6 +95,14 @@ fn remap_prop(ids: &mut Ids) -> Property {
     p
 }
 
+/// A preset supplies its own keys, so it needs only the empty property, not the
+/// identity keys that Enable Time Remapping creates at the layer boundaries.
+pub(super) fn ensure_remap_for_preset(layer: &mut Layer, ids: &mut Ids) {
+    if remappable(layer) && layer.props.get("timeRemap").is_none() {
+        layer.props.children.insert(0, Node::Prop(remap_prop(ids)));
+    }
+}
+
 /// Source time (seconds) a layer shows at comp time `t` without remapping.
 fn source_secs(l: &Layer, t: Tick) -> f64 {
     l.layer_time(t).seconds()
