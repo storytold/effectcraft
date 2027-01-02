@@ -40,6 +40,23 @@ timing setting discard it when they save. If timestamps are missing or audio sta
 the first picture, your cuts can then land on different pictures and audio samples even when
 the duration looks the same. To recover the original edit, reopen the untouched copy in the version that imported it.
 
+## MP4 and MOV frame times
+
+Some files stamp frames a hair off their own frame grid (for example every fifth frame one unit
+late on a 1/25000 s clock), which used to show the frame before twice. A constant-rate track is put
+back on its grid when it is read, and a frame is then looked up to the nearest clock unit. One unit
+late on a fine clock is always moved, and so are the late stamps of a track whose times are all
+rounded up to the next unit. Otherwise one unit off on a coarse clock is moved only where the grid
+falls on a whole unit, and only when held over ten such places in a row (at 29.97 fps on a 600 Hz
+clock they are 50 frames apart). A variable-rate track keeps its times. The file itself is not
+changed.
+
+## Open groups of pictures
+
+Phone HEVC and some H.264 files are coded so that a few pictures shown before a key picture depend
+on the group before it. Each frame is now decoded from there. In a file cut at such a point, the
+first pictures cannot be decoded at all: the first picture that can be stands for them.
+
 ## Image sequences
 
 VFX plates, 3D renders and hand-drawn animation usually come as numbered stills:
