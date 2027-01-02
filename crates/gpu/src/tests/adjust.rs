@@ -123,6 +123,22 @@ fn adjustment_stacks_split_into_gpu_runs_and_cpu_steps() {
 }
 
 #[test]
+fn expression_controls_before_a_cpu_effect_stay_on_the_cpu() {
+    let Some(g) = gpu() else { return };
+    let mut stack = gpu_stack();
+    stack.insert(0, ("ec.generate.fractal", vec![]));
+    stack.insert(0, ("ec.control.slider", vec![]));
+    let s = adjustment_scene(BitDepth::Bpc32, &stack, false);
+    let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+    r.accel = Some(g);
+    let ctx = r.eval_ctx(s.cid, Tick::ZERO).unwrap();
+    let adj = ctx.comp.layers.iter().find(|l| l.switches.adjustment).unwrap();
+    let mut p = Probe::default();
+    r.run_effects_on(&ctx, adj, true, &mut p);
+    assert_eq!((p.gpu, p.cpu), (3, 2));
+}
+
+#[test]
 fn composite_reads_the_original_adjustment_input_on_gpu() {
     for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
         for mode in [0, 1, 2, 4, 15] {
