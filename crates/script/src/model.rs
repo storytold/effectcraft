@@ -491,10 +491,13 @@ fn child(s: &Session, a: &J) -> R {
     let g: &PropGroup = if uid == 0 || uid == l.props.uid { &l.props } else { l.props.find_group(uid).ok_or("not a property group")? };
     let key = a.get("key").cloned().unwrap_or(J::Null);
     // A layer's numbers and match names are After Effects' (Marker is 1, unused groups keep their
-    // slot and resolve to the same empty group by number or by match name).
+    // slot and resolve to the same empty group by number or by name). Try display-name slots
+    // after the existing property lookup, which can also find a nested property.
     let slot = match &key {
         J::Number(n) => Some(n.as_u64().and_then(|i| usize::try_from(i).ok())),
-        J::String(name) => ae_order::ae_index_of_match_name(l, name).map(Some),
+        J::String(name) => ae_order::ae_index_of_match_name(l, name)
+            .or_else(|| ae_order::ae_index_of_name(l, name).filter(|_| std::ptr::eq(g, &l.props) && find_child(l, g, name, NESTED_CHILD_DEPTH).is_none()))
+            .map(Some),
         _ => None,
     };
     if std::ptr::eq(g, &l.props)

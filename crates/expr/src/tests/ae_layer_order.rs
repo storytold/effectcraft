@@ -94,3 +94,14 @@ fn an_enabled_time_remap_is_number_two() {
     assert_close!(f.num("thisComp.layer('A')('Time Remap').propertyIndex", 0.0), 2.0);
     assert_close!(f.num("thisComp.layer('A')(2).propertyIndex", 0.0), 2.0);
 }
+
+/// #3546: a display name finds what the number and the match name find.
+#[test]
+fn top_level_groups_by_after_effects_display_name() {
+    let f = fx();
+    assert_close!(f.num("thisComp.layer('A')('Marker').numKeys", 0.0), 2.0);
+    assert_close!(f.num("thisComp.layer('A')('Effects').propertyIndex", 0.0), 5.0);
+    // Not used yet, and still there.
+    assert_close!(f.num("thisComp.layer('A')('Layer Styles').propertyIndex", 0.0), 7.0);
+    assert_close!(f.num("try { thisComp.layer('A')('No Such Group'); 1 } catch (e) { -1 }", 0.0), -1.0);
+}

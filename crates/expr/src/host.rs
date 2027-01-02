@@ -402,7 +402,9 @@ impl<'a> Resolver<'a> {
         // are its match names (`thisLayer("ADBE Effect Parade")`, as scripts such as Karton write).
         let slot = match key {
             Key::Index(i) => usize::try_from(*i).ok(),
-            Key::Name(name) => ae_order::ae_index_of_match_name(l, name),
+            // A display name comes after the layer's own groups, which the lookup below reads.
+            Key::Name(name) => ae_order::ae_index_of_match_name(l, name)
+                .or_else(|| ae_order::ae_index_of_name(l, name).filter(|_| group.is_empty() && find_child(&l.props, key).is_none())),
         };
         if group.is_empty()
             && ae_order::ae_slots(&l.source).is_some()

@@ -137,3 +137,9 @@ pub fn ae_count(layer: &Layer) -> Option<usize> {
 pub fn ae_index_of_match_name(layer: &Layer, match_name: &str) -> Option<usize> {
     ae_slots(&layer.source)?.iter().position(|s| s.match_name == match_name).map(|i| i + 1)
 }
+
+/// After Effects' 1-based number for the top-level slot with this display name (`Marker`, `Layer
+/// Styles`), when the layer kind has one: the first of two with the same name.
+pub fn ae_index_of_name(layer: &Layer, name: &str) -> Option<usize> {
+    ae_slots(&layer.source)?.iter().position(|s| s.name.eq_ignore_ascii_case(name)).map(|i| i + 1)
+}
