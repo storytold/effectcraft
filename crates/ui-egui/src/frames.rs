@@ -2396,8 +2396,15 @@ impl Worker {
         let t0 = web_time::Instant::now();
         // (the drop generation before the frame reads anything: File ▸ Reload Footage meanwhile
         // makes what it read from a reloaded file stale)
-        let disk =
-            job.src.disk.as_ref().map(|dc| (dc.clone(), frame_disk_key(content_keys, &job.src.project, &job.key, opts_hash(&job.opts)), dc.drop_generation()));
+        // (a refused preview is a display-only placeholder: it neither reads nor writes the disk
+        // cache, and is published without a file list, so `persist_missing` skips it too)
+        let refused = job.preview_too_large();
+        let disk = job
+            .src
+            .disk
+            .as_ref()
+            .filter(|_| !refused)
+            .map(|dc| (dc.clone(), frame_disk_key(content_keys, &job.src.project, &job.key, opts_hash(&job.opts)), dc.drop_generation()));
         let from_disk = disk.as_ref().and_then(|(dc, k, _)| self.disk_frame(dc, *k, &job));
         let disk_hit = from_disk.is_some();
         if disk_hit {
@@ -2429,7 +2436,7 @@ impl Worker {
         // Publish the shared frame and wake the viewer before optional RGBA conversion
         // and compression. Persistence still runs on this worker, using the same snapshot.
         let since = disk.as_ref().map(|(dc, _, since)| DiskSince::of(dc, *since));
-        self.finish(&job, ci.clone(), Some(files.clone()), since, t0);
+        self.finish(&job, ci.clone(), (!refused).then(|| files.clone()), since, t0);
         let took_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
         // The GPU's part is done; storing it on disk is the CPU's.
         drop(slot);
@@ -2777,13 +2784,18 @@ struct Job {
 }
 
 impl Job {
+    /// Whether this viewer frame's canvas is past [`MAX_PREVIEW_CANVAS_BYTES`].
+    fn preview_too_large(&self) -> bool {
+        self.src.project.comp(self.comp).is_some_and(|comp| preview_canvas_too_large(comp, self.opts.scale, self.opts.roi))
+    }
+
     /// Publish the same small placeholder on every viewer route. Export
     /// jobs run outside this queue and retain their existing limits.
     fn oversized_preview(&self) -> Option<FrameImage> {
-        let comp = self.src.project.comp(self.comp)?;
-        if !preview_canvas_too_large(comp, self.opts.scale, self.opts.roi) {
+        if !self.preview_too_large() {
             return None;
         }
+        let comp = self.src.project.comp(self.comp)?;
         log::error!(
             "the preview of {} x {} px at scale {} needs more memory than a preview may take; lower the resolution",
             comp.width,

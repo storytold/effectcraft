@@ -4871,3 +4871,23 @@ fn oversized_remote_preview_finishes_without_a_worker_slot() {
     assert_eq!(frames.inflight(), 0);
     assert!(frames.is_cached(&k));
 }
+
+#[test]
+fn oversized_local_preview_is_not_written_to_the_disk_cache() {
+    use effectcraft_engine::time::FrameRate;
+    let dir = tempfile::tempdir().unwrap();
+    let disk = DiskCache::open(dir.path(), 1 << 30).unwrap();
+    let mut src = RenderSource { disk: Some(disk.clone()), ..idle_source() };
+    let comp = Comp::new(30000, 30000, FrameRate::new(25, 1), Tick::from_seconds_f64(1.0));
+    let id = Arc::make_mut(&mut src.project).add_item("Large", effectcraft_engine::color::Label::None, None, ItemKind::Comp(comp.into()));
+    let k = FrameKey { comp: id.0, ..key(1, 0, 0) };
+    let mut frames = Frames::default();
+    // A remote renderer that never takes the job leaves it queued for the local worker.
+    frames.set_remote(Some(Arc::new(Idle)));
+    frames.request_urgent(&src, k, id, Tick::ZERO, RenderOpts { scale: 1., ..Default::default() });
+    assert!(frames.worker().run_next(None), "the queued frame is rendered here");
+    disk.flush();
+    assert!(frames.is_cached(&k), "the placeholder is shown");
+    assert_eq!(disk.stats().entries, 0, "a refused preview is not stored on disk");
+    assert!(frames.cache.lock().unwrap().map.get(&k).unwrap().files.is_none(), "and names no files for `persist_missing`");
+}
