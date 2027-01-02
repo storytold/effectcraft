@@ -811,7 +811,7 @@ fn warp_inverse(ctx: &EffectCtx, b: &Buf) -> impl Fn(f64, f64) -> Option<(f64, f
         x1 *= 1.0 + 0.5 * vd * y1;
         (c.0 + x1 * hx, c.1 + y1 * hy)
     };
-    move |x, y| {
+    let newton = move |x: f64, y: f64| {
         let (mut sx, mut sy) = (x, y);
         for _ in 0..12 {
             let (fx, fy) = fwd(sx, sy);
@@ -835,7 +835,41 @@ fn warp_inverse(ctx: &EffectCtx, b: &Buf) -> impl Fn(f64, f64) -> Option<(f64, f
             return None;
         }
         Some((sx, sy))
-    }
+    };
+    // A Fisheye bent inwards squeezes its centre, to no slope at all at -100 %, and full steps
+    // overshoot there: only steps that come closer are taken. The GPU's map is solved here too.
+    let damped = move |x: f64, y: f64| {
+        let miss = |sx: f64, sy: f64| {
+            let (fx, fy) = fwd(sx, sy);
+            (fx - x, fy - y)
+        };
+        let (mut sx, mut sy) = (x, y);
+        for _ in 0..100 {
+            let (rx, ry) = miss(sx, sy);
+            let left = rx.hypot(ry);
+            if left < 1e-3 {
+                break;
+            }
+            let e = 0.01;
+            let ((ax, ay), (bx, by)) = (miss(sx + e, sy), miss(sx, sy + e));
+            let (j00, j10, j01, j11) = ((ax - rx) / e, (ay - ry) / e, (bx - rx) / e, (by - ry) / e);
+            let det = j00 * j11 - j01 * j10;
+            if det == 0.0 {
+                return None;
+            }
+            let (dx, dy) = ((j11 * rx - j01 * ry) / det, (-j10 * rx + j00 * ry) / det);
+            let step = (0..40).map(|i| 0.5f64.powi(i)).find(|t| {
+                let (nx, ny) = miss(sx - t * dx, sy - t * dy);
+                nx.hypot(ny) < left
+            })?;
+            sx -= step * dx;
+            sy -= step * dy;
+        }
+        let (rx, ry) = miss(sx, sy);
+        (rx.abs() + ry.abs() <= 0.5).then_some((sx, sy))
+    };
+    let squeezed = style == 11 && k < -0.5;
+    move |x, y| newton(x, y).or_else(|| if squeezed { damped(x, y) } else { None })
 }
 
 /// Warp's inverse map over a `w` × `h` buffer with geometry `b` (its pixels are not read), as

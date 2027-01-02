@@ -206,6 +206,20 @@ fn every_warp_style_runs_and_bends() {
     assert!(o.img.get(o.offset[0] as i64 + 1, pad - 3)[3] < 0.5);
 }
 
+/// #2032: Fisheye at Bend -100 squeezes the layer's centre to nothing, and the pixels around it
+/// still have a source. The layer stays opaque everywhere, as at a weaker bend.
+#[test]
+fn fisheye_at_full_negative_bend_has_no_hole() {
+    let im = Image::filled(120, 80, [0.5, 0.5, 0.5, 1.0]);
+    let hollow = |bend: f64| {
+        let o = run("ec.distort.warp", &[("warpStyle", Value::Enum(11)), ("bend", num(bend))], im.clone(), &[]);
+        let (ox, oy) = (o.offset[0] as i64, o.offset[1] as i64);
+        (1..79).flat_map(|y| (1..119).map(move |x| (x, y))).filter(|&(x, y)| o.img.get(x + ox, y + oy)[3] < 0.99).count()
+    };
+    assert_eq!(hollow(-50.0), 0);
+    assert_eq!(hollow(-100.0), 0);
+}
+
 #[test]
 fn power_pin_moves_corners() {
     let im = img(20, 20);
