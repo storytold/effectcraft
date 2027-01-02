@@ -145,10 +145,14 @@ fn merge_item(ids: &mut Ids, mode: u32) -> Option<PropGroup> {
     Some(g)
 }
 
-/// The most clip path elements one conversion copies into shapes. Every clipped shape gets its
-/// own copy of the clips around it, so a complex clip shared by many shapes multiplies; past the
-/// budget the remaining shapes come in unclipped, with one warning.
+/// The most clip path elements (each clip also costs [`CLIP_GROUP_COST`]) one conversion copies
+/// into shapes. Every clipped shape gets its own copy of the clips around it, so a complex clip
+/// shared by many shapes multiplies; past the budget the remaining shapes come in unclipped,
+/// with one warning.
 const MAX_CLIP_ELEMENTS: usize = 500_000;
+
+/// What copying one clip costs besides its path elements: its shape group.
+const CLIP_GROUP_COST: usize = 1;
 
 /// What is left of [`MAX_CLIP_ELEMENTS`] for one conversion.
 pub(crate) struct ClipBudget {
@@ -167,12 +171,14 @@ impl ClipBudget {
         Self { left, warned: false }
     }
 
-    /// An empty path still needs a clip group. Charge at least one element for each path.
+    /// Every copied clip is a whole shape group (paths plus Merge Paths), however small: charge
+    /// [`CLIP_GROUP_COST`] for each clip on top of its path elements, so an empty clip is not
+    /// free and the budget also bounds the number of clip groups.
     fn take(&mut self, clips: &[BezPath]) -> bool {
         if self.warned {
             return false;
         }
-        let need = clips.iter().fold(0usize, |n, c| n.saturating_add(c.elements().len().max(1)));
+        let need = clips.iter().fold(0usize, |n, c| n.saturating_add(c.elements().len().saturating_add(CLIP_GROUP_COST)));
         if need <= self.left {
             self.left -= need;
             return true;
@@ -762,11 +768,11 @@ mod tests {
         let clips = [clip];
         let mut budget = ClipBudget::new(10);
         let spent = (0..10).take_while(|_| budget.take(&clips)).count();
-        assert_eq!(spent, 2, "four elements per copy: two fit in ten");
+        assert_eq!(spent, 2, "four elements and one group per copy: two fit in ten");
         assert!(!budget.take(&clips), "and nothing more is copied");
         assert!(budget.warned);
         assert!(!budget.take(&[]), "a smaller request cannot resume clipping");
-        let mut exact = ClipBudget::new(4);
+        let mut exact = ClipBudget::new(5);
         assert!(exact.take(&clips));
         assert!(!exact.warned);
         assert!(!exact.take(&clips));
@@ -799,6 +805,34 @@ mod tests {
         let items = svg_contents_with_budget(&mut Ids(&mut next_id), &doc, &mut ClipBudget::new(1));
         let clips: Vec<_> = items.iter().map(|g| g.sub("contents").unwrap().groups().filter(|child| child.name == "Clip Path 1").count()).collect();
         assert_eq!(clips, [1, 0]);
+    }
+
+    #[test]
+    fn many_shapes_under_empty_clips_stay_within_the_budget() {
+        const CLIPS: usize = 3;
+        const SHAPES: usize = 20;
+        const BUDGET: usize = 10;
+        let mut root = Group::new("root");
+        root.children = vec![shape("top")];
+        let mut inner = Group::new("clips");
+        inner.children = (0..SHAPES).map(|i| shape(&format!("s{i}"))).collect();
+        for _ in 0..CLIPS {
+            let mut g = Group::new("clip");
+            g.clip.push((BezPath::new(), effectcraft_svg::FillRule::NonZero));
+            g.children = std::mem::take(&mut inner.children);
+            inner = g;
+        }
+        root.children.push(Node::Group(inner));
+        let doc = Doc { width: 10.0, height: 10.0, root, skipped: vec![] };
+        let mut next_id = 1;
+        let items = svg_contents_with_budget(&mut Ids(&mut next_id), &doc, &mut ClipBudget::new(BUDGET));
+        fn count(g: &PropGroup) -> usize {
+            usize::from(g.name.starts_with("Clip Path")) + g.groups().map(count).sum::<usize>()
+        }
+        let groups: usize = items.iter().map(count).sum();
+        assert!(groups <= BUDGET / CLIP_GROUP_COST, "clip groups are bounded by the budget");
+        assert!(groups < SHAPES * CLIPS, "not every shape carries every clip");
+        assert!(groups > 0, "shapes within the budget are still clipped");
     }
 
     fn image() -> Node {
