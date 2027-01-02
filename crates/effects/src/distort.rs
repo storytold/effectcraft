@@ -1,12 +1,12 @@
 //! Distort effects: inverse-mapped warps (each output pixel samples the source).
 
-use effectcraft_geom::{Mat3, vec2};
+use effectcraft_geom::{Mat3, Rect, Vec2, vec2};
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 use effectcraft_raster::Image;
 use rayon::prelude::*;
 
-use crate::util::layer_rect;
+use crate::util::{gen_image, inverse_steps, layer_rect};
 use crate::{Buf, EffectCtx, EffectSpec, num, p, popup, slider};
 
 pub(crate) fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
@@ -387,6 +387,26 @@ fn transform(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
+/// Whether a Corner Pin with this inverse matrix needs its pixels' areas averaged. The plain warp
+/// draws an affine pin that shrinks nothing (it copies an identity pin), and one that shrinks further
+/// than the samples of an area reach (it halves the layer first).
+pub fn corner_pin_filters(inv: &Mat3) -> bool {
+    let averages = || inverse_steps(inv, Vec2::ZERO).is_some_and(|[_, right, down]| effectcraft_raster::averages_area(right, down));
+    !inv.is_affine() || (inv.mean_scale() <= effectcraft_raster::MAX_AREA_TAPS && averages())
+}
+
+/// Whether a Corner Pin's horizon runs through the buffer although the whole layer lies in front of
+/// it: the room added to hold the corners, or what an earlier effect drew around the layer, reaches
+/// that far out. `quad` takes the unit square to the corners, `m` the buffer's pixels to where they
+/// are drawn. False for a crossed or folded pin, whose horizon runs through the layer.
+pub fn corner_pin_crosses_horizon(quad: &Mat3, m: &Mat3, [width, height]: [u32; 2]) -> bool {
+    let in_front = |m: &Mat3, w: f64, h: f64| {
+        let [gx, gy, g] = m.0[2];
+        [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)].into_iter().all(|(x, y)| gx * x + gy * y + g > 0.0)
+    };
+    in_front(quad, 1.0, 1.0) && !in_front(m, f64::from(width), f64::from(height))
+}
+
 fn corner_pin(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let (w, h) = (b.layer_w(ctx), b.layer_h(ctx));
     // The warped layer is drawn wherever the corners are, so grow the buffer to hold the quad;
@@ -408,9 +428,31 @@ fn corner_pin(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let quad = Mat3::square_to_quad(q);
     let o = b.to_px([0.0, 0.0]);
     let m = quad * Mat3::scale(vec2(1.0 / (w * b.scale), 1.0 / (h * b.scale))) * Mat3::translate(vec2(-o.0, -o.1));
-    let mut out = Image::new(b.img.width, b.img.height);
-    effectcraft_raster::composite_warp(&mut out, &b.img, &m, &Default::default());
-    b.img = out;
+    let (width, height) = (b.img.width, b.img.height);
+    let Some(inv) = m.inverse() else {
+        b.img = Image::new(width, height);
+        return b;
+    };
+    if !corner_pin_filters(&inv) {
+        let mut out = Image::new(width, height);
+        effectcraft_raster::composite_warp(&mut out, &b.img, &m, &Default::default());
+        b.img = out;
+        return b;
+    }
+    let buffer = Rect::from_size(f64::from(width), f64::from(height));
+    // The four corners of a buffer with the horizon in it don't bound its picture, and a plain
+    // divide by w would draw what lies behind the horizon mirrored.
+    let horizon = corner_pin_crosses_horizon(&quad, &m, [width, height]);
+    let bounds = if horizon { buffer } else { m.map_rect(&buffer).inflate(1.0).round_out().intersect(&buffer) };
+    let src = &b.img;
+    b.img = gen_image(width, height, |x, y| {
+        let p = vec2(x as f64 + 0.5, y as f64 + 0.5);
+        let [gx, gy, g] = inv.0[2];
+        if p.x < bounds.x0 || p.y < bounds.y0 || p.x > bounds.x1 || p.y > bounds.y1 || (horizon && gx * p.x + gy * p.y + g <= 0.0) {
+            return [0.0; 4];
+        }
+        inverse_steps(&inv, p).map_or([0.0; 4], |[at, right, down]| src.sample_area(at, right, down))
+    });
     b
 }
 
@@ -572,6 +614,38 @@ mod tests {
         assert!(o.img.get(cx, cy)[0] > 0.9);
     }
 
+    /// A quad several times smaller than a 320×180 layer, with no side along the pixel grid.
+    const SMALL_QUAD: [[f64; 2]; 4] = [[20.0, 12.0], [66.0, 21.0], [61.0, 78.0], [27.0, 70.0]];
+
+    fn pinned(im: Image, quad: [[f64; 2]; 4]) -> Buf {
+        let set: Vec<_> = ["ul", "ur", "lr", "ll"].into_iter().zip(quad.map(Value::Vec2)).collect();
+        run("ec.distort.cornerpin", &set, im)
+    }
+
+    #[test]
+    fn a_shrinking_corner_pin_covers_edge_pixels_in_proportion_to_their_area() {
+        crate::util::assert_covers(&pinned(Image::filled(320, 180, [1.0; 4]), SMALL_QUAD).img, &SMALL_QUAD);
+        // The horizon of this one runs through pixel centres.
+        let kite = [[0.0, 0.0], [10.0, 0.0], [6.0, 6.0], [0.0, 10.0]];
+        crate::util::assert_covers(&pinned(Image::filled(100, 100, [1.0; 4]), kite).img, &kite);
+    }
+
+    #[test]
+    fn a_shrinking_corner_pin_averages_a_fine_pattern() {
+        // The other quads are 1/64 of the layer, and 1/64 of its width only. Their pixels' centres lie
+        // on pixels of one colour.
+        let (left, top) = (1.0 / 128.0, 1.0 / 128.0);
+        let dot = [[left, top], [left + 5.0, top], [left + 5.0, top + 3.0], [left, top + 3.0]];
+        let strip = [[left, 0.0], [left + 5.0, 0.0], [left + 5.0, 192.0], [left, 192.0]];
+        for (size, quad) in [([320, 180], SMALL_QUAD), ([320, 192], dot), ([320, 192], strip)] {
+            let checkerboard = crate::util::gen_image(size[0], size[1], |x, y| if (x + y) % 2 == 0 { [1.0; 4] } else { [0.0, 0.0, 0.0, 1.0] });
+            let o = pinned(checkerboard, quad);
+            let inside: Vec<f32> = o.img.data.iter().filter(|p| p[3] > 0.999).map(|p| p[0]).collect();
+            assert!(!inside.is_empty());
+            assert!(inside.iter().all(|v| (v - 0.5).abs() < 0.1), "the pattern shows through: {inside:?}");
+        }
+    }
+
     #[test]
     fn corner_pin_keeps_the_size_on_an_adjustment_layer() {
         let s = crate::find("ec.distort.cornerpin").unwrap();
@@ -581,6 +655,34 @@ mod tests {
         let ctx = EffectCtx { params: &params, time: 0.0, layer_size: [20.0, 10.0], seed: 3, adjustment: true, env: Default::default() };
         let o = crate::apply(s, &ctx, Buf { img: im, offset: [0.0, 0.0], scale: 1.0 });
         assert_eq!((o.img.width, o.img.height, o.offset), (20, 10, [0.0, 0.0]));
+    }
+
+    #[test]
+    fn a_corner_pin_draws_all_that_lies_in_front_of_its_horizon_and_nothing_else() {
+        // The left and right sides meet at (50, 75), so the pin's horizon is at y = 75. It lies 25 px
+        // above the layer, and the top corners take more room than that.
+        let s = crate::find("ec.distort.cornerpin").unwrap();
+        let pins = [("ul", [0.0, -50.0]), ("ur", [100.0, -50.0]), ("lr", [60.0, 50.0]), ("ll", [40.0, 50.0])];
+        let params = Params { values: pins.into_iter().map(|(k, v)| (k.to_string(), Value::Vec2(v))).collect() };
+        let ctx = EffectCtx { params: &params, time: 0.0, layer_size: [100.0, 100.0], seed: 3, adjustment: false, env: Default::default() };
+        // The layer alone, and with 80 px that an earlier effect drew around it: a plain divide by w
+        // would show those mirrored behind the horizon.
+        for reach in [0, 80] {
+            let img = Image::filled(100 + 2 * reach, 100 + 2 * reach, [1.0; 4]);
+            let o = crate::apply(s, &ctx, Buf { img, offset: [f64::from(reach); 2], scale: 1.0 });
+            for (i, px) in o.img.data.iter().enumerate() {
+                let (x, y) = (i % o.img.width as usize, i / o.img.width as usize);
+                let (x, y) = (x as f64 + 0.5 - o.offset[0], y as f64 + 0.5 - o.offset[1]);
+                let half_width = 0.4 * (75.0 - y);
+                // An edge fades out over a pixel of the layer, which is several pixels here.
+                if y.abs() < 49.0 && (x - 50.0).abs() < half_width - 1.0 {
+                    assert!(px[3] > 0.5, "reach {reach}: ({x}, {y}) of the layer is {}", px[3]);
+                }
+                if y > 75.0 {
+                    assert!(px[3] == 0.0, "reach {reach}: ({x}, {y}) behind the horizon is {}", px[3]);
+                }
+            }
+        }
     }
 
     #[test]

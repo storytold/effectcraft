@@ -217,6 +217,62 @@ fn power_pin_moves_corners() {
     assert!((px[0] - 0.5).abs() < 0.1, "{px:?}");
 }
 
+/// A white layer of `size` pinned to `quad`.
+fn pinned(size: [u32; 2], quad: [[f64; 2]; 4], set: &[(&'static str, Value)]) -> Buf {
+    let corners = ["topLeft", "topRight", "bottomRight", "bottomLeft"].into_iter().zip(quad.map(Value::Vec2));
+    let set: Vec<_> = corners.chain(set.iter().cloned()).collect();
+    run("ec.distort.ccpowerpin", &set, Image::filled(size[0], size[1], [1.0; 4]), &[])
+}
+
+/// In such a layer the alpha of each pixel is its part inside the quad.
+fn assert_pin_covers(size: [u32; 2], quad: [[f64; 2]; 4], set: &[(&'static str, Value)]) {
+    let o = pinned(size, quad, set);
+    crate::util::assert_covers(&o.img, &quad.map(|c| [c[0] + o.offset[0], c[1] + o.offset[1]]));
+}
+
+#[test]
+fn a_power_pin_covers_edge_pixels_in_proportion_to_their_area() {
+    let quad = [[20.0, 12.0], [66.0, 21.0], [61.0, 78.0], [27.0, 70.0]];
+    // Shrunk to a fifth, and enlarged several times.
+    for size in [[320, 180], [80, 90], [8, 8]] {
+        for perspective in [100.0, 40.0, 0.0] {
+            assert_pin_covers(size, quad, &[("perspective", num(perspective))]);
+        }
+    }
+    // The horizon lies in the picture, and that of the second runs through pixel centres.
+    assert_pin_covers([100, 100], [[30.0, 60.0], [50.0, 60.0], [70.0, 90.0], [10.0, 90.0]], &[]);
+    assert_pin_covers([32, 32], [[0.0, 0.0], [10.0, 0.0], [6.0, 6.0], [0.0, 10.0]], &[]);
+}
+
+#[test]
+fn an_edge_pixel_of_a_power_pin_shows_only_what_lies_under_it() {
+    let layer = crate::util::gen_image(80, 8, |x, _| if x == 3 { [1.0; 4] } else { [0.0; 4] });
+    let set = [("topLeft", pt(0.75, 0.0)), ("topRight", pt(10.75, 0.0)), ("bottomRight", pt(10.75, 8.0)), ("bottomLeft", pt(0.75, 8.0))];
+    let o = run("ec.distort.ccpowerpin", &set, layer, &[]);
+    // The first pixel lies over the layer's columns 0 and 1, the second over the next eight.
+    let [first, second] = [0, 1].map(|x| o.img.get(x, 4)[3]);
+    assert!(first < 1e-3 && (second - 0.125).abs() < 1e-3, "{first} {second}");
+}
+
+#[test]
+fn a_power_pin_of_less_than_a_pixel_of_the_layer_stays_in_its_quad() {
+    let quad = [[20.0, 12.0], [66.0, 21.0], [61.0, 78.0], [27.0, 70.0]];
+    // The left and right sides meet, and pass each other by a sixth of a pixel.
+    for expand in [-50.0, -50.1] {
+        assert_pin_covers([80, 90], quad, &[("expandLeft", num(expand)), ("expandRight", num(expand))]);
+    }
+}
+
+/// A negative Expand shows more of the layer than the quad holds, so the pin's sides lie elsewhere.
+#[test]
+fn a_power_pin_leaves_pixels_beyond_an_expanded_side_empty() {
+    // The top side lies at y = 60.35, close to the horizon.
+    let quad = [[48.1, 60.35], [51.9, 60.35], [81.9, 90.35], [18.1, 90.35]];
+    let o = pinned([100, 100], quad, &[("expandLeft", num(-10.0))]);
+    let row = |y: i64| (0..i64::from(o.img.width)).map(|x| o.img.get(x, y + o.offset[1] as i64)[3]).fold(0.0, f32::max);
+    assert!(row(59) == 0.0 && row(60) > 0.5, "{} {}", row(59), row(60));
+}
+
 fn negative_pin_side(side: &str, uv: [f64; 2]) {
     let im = crate::util::gen_image(64, 40, |_, _| [0.8, 0.2, 0.1, 1.0]);
     for pins in [[[0.0, 0.0], [64.0, 0.0], [64.0, 40.0], [0.0, 40.0]], [[16.0, 12.0], [48.0, 8.0], [50.0, 32.0], [12.0, 36.0]]] {
