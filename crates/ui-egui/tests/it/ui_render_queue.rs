@@ -1,7 +1,9 @@
 //! Render Queue panel input: choosing a Render Settings template from an item's menu (#117).
 
 use effectcraft_engine::Session;
-use effectcraft_engine::project::render_queue::RenderQuality;
+use effectcraft_engine::project::render_queue::{OutputFormat, PostRenderAction, RenderQuality};
+
+use crate::support;
 use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::dock::PanelKind;
 use egui::{Event, Modifiers, Pos2, pos2};
@@ -100,4 +102,166 @@ fn clicking_the_output_file_name_opens_the_save_dialog() {
     click_with(&mut h, at, Modifiers::ALT);
     assert_eq!(asked.borrow().len(), 1, "Alt-click does not open the dialog");
     assert_eq!(editing(&h).map(|(item, _)| item), Some(id), "the template editor is open");
+}
+
+// ---------------------------------------------------------------- Output Module Settings
+
+/// The demo composition queued `items` times, the first one twirled open, in an app that exports.
+fn exporting_queue(items: usize) -> Harness<'static, EffectcraftApp> {
+    let mut s = Session { exporter: Some(std::sync::Arc::new(effectcraft_host::FileExporter::default())), ..Default::default() };
+    s.execute("file.openDemoProject", json!({})).unwrap();
+    for _ in 0..items {
+        s.execute("renderQueue.add", json!({})).unwrap();
+    }
+    let id = s.project.render_queue[0].id;
+    let mut app = Some(EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1280.0, 800.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(move |_| app.take().expect("app"));
+    h.ctx.data_mut(|d| d.insert_temp(egui::Id::unique("rq-ui"), (vec![id], None::<u64>)));
+    h.state_mut().show_panel(PanelKind::RenderQueue);
+    h.run_steps(4);
+    h
+}
+
+/// Open the window from the first item's Output Module list.
+fn open_module_window(h: &mut Harness<'_, EffectcraftApp>) {
+    let id = h.state().session.project.render_queue[0].id;
+    support::click(h, &format!("renderQueue.item.{id}.outputModule"));
+    let entry = h.query_by_label_contains("Edit Output Module").expect("the entry that opens the window").rect();
+    click_at(h, entry.center());
+    h.run_steps(2);
+}
+
+/// Choose `entry` in the window's list `id`.
+fn choose(h: &mut Harness<'_, EffectcraftApp>, id: &str, entry: &str) {
+    support::click(h, id);
+    let at = h.get_by_label(entry).rect().center();
+    click_at(h, at);
+}
+
+/// Replace the number in the window's field `id`.
+fn enter(h: &mut Harness<'_, EffectcraftApp>, id: &str, text: &str) {
+    let at = support::center(h, id);
+    click_at(h, at);
+    h.run_steps(2);
+    support::key(h, egui::Key::A, Modifiers::COMMAND);
+    h.input_mut().events.push(Event::Text(text.into()));
+    h.run_steps(3);
+    support::key(h, egui::Key::Tab, Modifiers::NONE);
+}
+
+#[test]
+fn the_output_module_window_sets_format_and_rate_in_one_visit() {
+    let mut h = exporting_queue(1);
+    let before = h.state().session.project.render_queue[0].output.clone();
+    open_module_window(&mut h);
+    choose(&mut h, "outputModule.format", OutputFormat::Hevc.label());
+    h.run_steps(3);
+    enter(&mut h, "outputModule.bitrate", "20");
+    let summary = h.state().auto.find("outputModule.summary").expect("the summary").label.clone();
+    assert!(summary.contains("HEVC") && summary.contains("20 Mbps"), "{summary}");
+    assert_eq!(h.state().session.project.render_queue[0].output, before, "nothing changes before OK");
+    support::click(&mut h, "outputModule.ok");
+    let module = h.state().session.project.render_queue[0].output.clone();
+    assert_eq!((module.format, module.bitrate_kbps), (OutputFormat::Hevc, 20_000));
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(h.state().session.project.render_queue[0].output, before, "one undo step");
+}
+
+#[test]
+fn the_output_module_window_sends_only_what_was_changed_to_several_items() {
+    let mut h = exporting_queue(2);
+    let second = h.state().session.project.render_queue[1].id;
+    h.state_mut().session.execute("renderQueue.setOutputModule", json!({"item": second, "format": "prores"})).unwrap();
+    h.run_steps(2);
+    let row = support::center(&h, "renderQueue.item.1.row");
+    click_with(&mut h, row, Modifiers::NONE);
+    let row = support::center(&h, "renderQueue.item.2.row");
+    click_with(&mut h, row, Modifiers::SHIFT);
+    open_module_window(&mut h);
+    choose(&mut h, "outputModule.postRenderAction", PostRenderAction::Import.label());
+    support::click(&mut h, "outputModule.ok");
+    let queue = &h.state().session.project.render_queue;
+    assert!(queue.iter().all(|i| i.post_render == PostRenderAction::Import));
+    assert_eq!((queue[0].output.format, queue[1].output.format), (OutputFormat::H264, OutputFormat::ProRes), "each keeps its format");
+}
+
+/// The size written after a number is typed, for a resize preset and for a size of the item's
+/// own, with Lock Aspect on and off. The composition is 1920x1080.
+#[test]
+fn a_typed_resize_side_keeps_or_follows_the_other_as_lock_aspect_says() {
+    const PAL: &str = "PAL D1/DV (720×576)";
+    // (preset, or "" for a size of the item's own; click Lock Aspect; field; typed; written size; locked)
+    let cases = [
+        (PAL, false, "width", "700", (700, 576), false),
+        (PAL, false, "height", "500", (720, 500), false),
+        (PAL, true, "width", "700", (700, 394), true),
+        (PAL, true, "height", "500", (888, 500), true),
+        ("", false, "width", "700", (700, 394), true),
+        ("", false, "height", "500", (888, 500), true),
+        ("", true, "width", "700", (700, 1080), false),
+        ("", true, "height", "500", (1920, 500), false),
+    ];
+    let mut wrong = vec![];
+    for (entry, click_lock, field, typed, size, locked) in cases {
+        let mut h = exporting_queue(1);
+        if entry.is_empty() {
+            let id = h.state().session.project.render_queue[0].id;
+            h.state_mut().session.execute("renderQueue.setOutputModule", json!({"item": id, "resize": true})).unwrap();
+            h.run_steps(2);
+        }
+        open_module_window(&mut h);
+        if !entry.is_empty() {
+            choose(&mut h, "outputModule.resize", entry);
+            h.run_steps(3);
+        }
+        if click_lock {
+            support::click(&mut h, "outputModule.lockAspect");
+            h.run_steps(3);
+        }
+        enter(&mut h, &format!("outputModule.{field}"), typed);
+        support::click(&mut h, "outputModule.ok");
+        let p = &h.state().session.project;
+        let item = &p.render_queue[0];
+        let got = (item.output.output_size(p.comp(item.comp).unwrap(), &item.settings), item.output.resize.lock_aspect);
+        if got != (size, locked) {
+            wrong.push(format!("{entry}, lock clicked: {click_lock}, {field} {typed}: {got:?}, expected {:?}", (size, locked)));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A locked height follows the width, whatever number is stored for it. Taking the lock off keeps
+/// what was being written, and `keepShape: false` changes the given side alone.
+#[test]
+fn taking_lock_aspect_off_keeps_the_written_size() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Film", "width": 1280, "height": 800, "duration": 1})).unwrap();
+    s.execute("renderQueue.add", json!({})).unwrap();
+    s.execute("renderQueue.add", json!({})).unwrap();
+    let ids: Vec<u64> = s.project.render_queue.iter().map(|i| i.id).collect();
+    let size = |s: &Session, k: usize| {
+        let item = &s.project.render_queue[k];
+        item.output.output_size(s.project.comp(item.comp).unwrap(), &item.settings)
+    };
+    let set = |s: &mut Session, resize: serde_json::Value| s.execute("renderQueue.setOutputModule", json!({"items": ids, "resize": resize})).unwrap();
+    set(&mut s, json!({"width": 640, "lockAspect": true}));
+    let written = size(&s, 0);
+    set(&mut s, json!({"lockAspect": false}));
+    assert_eq!(size(&s, 0), written, "unlocking does not change what is written");
+    set(&mut s, json!({"lockAspect": true}));
+    set(&mut s, json!({"width": 400, "lockAspect": false}));
+    let (w, h) = size(&s, 1);
+    assert!(w == 400 && h < w, "the shape is kept: {w}x{h}");
+    set(&mut s, json!({"lockAspect": true}));
+    let locked = size(&s, 1);
+    set(&mut s, json!({"width": 800, "lockAspect": false, "keepShape": false}));
+    assert_eq!(size(&s, 1), (800, locked.1), "the width alone");
+    set(&mut s, json!({"lockAspect": true}));
+    set(&mut s, json!({"width": 640}));
+    let locked = size(&s, 1);
+    set(&mut s, json!({"width": 500, "lockAspect": false, "keepShape": false}));
+    assert_eq!(size(&s, 1), (500, locked.1), "the height that was written, not the stored one");
 }

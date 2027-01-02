@@ -368,7 +368,12 @@ fn apply_resize(om: &mut OutputModule, p: &Value, cmd: &str) -> Result<()> {
             }
         }
         Some(Value::Null) | None => {}
-        Some(_) => return Err(bad(cmd, "resize: bool or {enabled?, preset?, width?, height?, lockAspect?, quality?: low|high}")),
+        Some(_) => {
+            return Err(bad(
+                cmd,
+                "resize: bool or {enabled?, preset?, width?, height?, lockAspect?, keepShape?: false changes the given side alone, quality?: low|high}",
+            ));
+        }
     }
     Ok(())
 }
@@ -852,23 +857,7 @@ fn set_output_module(s: &mut Session, p: &Value) -> Result<Value> {
         Some(a) => Some(post_render_parse(a).ok_or_else(|| bad(C, "postRenderAction: none|import|importAndReplace|setProxy"))?),
         None => None,
     };
-    let mut modules = Vec::with_capacity(ix.len());
-    let mut any = false;
-    // With several items an audio option goes to the items whose format can use it; the error a
-    // single item gets is kept for an option no item can use.
-    let mut skipped = AudioSkips::new();
-    for i in &ix {
-        let m = module_p(s, *i, p, C)?;
-        let (om, changed) = output_module_change(s, *i, m, p, (ix.len() > 1).then_some(&mut skipped))?;
-        any |= changed;
-        modules.push((*i, m, om));
-    }
-    for n in 0..skipped.len() {
-        let option = skipped[n].0;
-        if skipped.iter().filter(|(o, _)| *o == option).count() == ix.len() {
-            return Err(skipped.swap_remove(n).1);
-        }
-    }
+    let (modules, any) = changed_modules(s, &ix, p)?;
     if !any && post.is_none() {
         return Err(bad(C, "nothing to change"));
     }
@@ -886,26 +875,70 @@ fn set_output_module(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(items_json(s, p, &ix))
 }
 
+/// An item's place in the queue, which of its modules, and that module changed.
+type ChangedModule = (usize, usize, OutputModule);
+
+/// The module `p` names in each item at `ix` with the changes of `p`, and whether there were any.
+fn changed_modules(s: &Session, ix: &[usize], p: &Value) -> Result<(Vec<ChangedModule>, bool)> {
+    let mut modules = Vec::with_capacity(ix.len());
+    let mut any = false;
+    // With several items an audio option goes to the items whose format can use it; the error a
+    // single item gets is kept for an option no item can use.
+    let mut skipped = AudioSkips::new();
+    for i in ix {
+        let m = module_p(s, *i, p, "renderQueue.setOutputModule")?;
+        let (om, changed) = output_module_change(s, *i, m, p, (ix.len() > 1).then_some(&mut skipped))?;
+        any |= changed;
+        modules.push((*i, m, om));
+    }
+    for n in 0..skipped.len() {
+        let option = skipped[n].0;
+        if skipped.iter().filter(|(o, _)| *o == option).count() == ix.len() {
+            return Err(skipped.swap_remove(n).1);
+        }
+    }
+    Ok((modules, any))
+}
+
+/// The modules `renderQueue.setOutputModule` with `p` would store, in queue order, or why it
+/// would refuse. Nothing is stored: a window shows and checks them before OK.
+pub fn output_module_after(s: &Session, p: &Value) -> Result<Vec<OutputModule>> {
+    let ix = item_indices(s, p, "renderQueue.setOutputModule")?;
+    Ok(changed_modules(s, &ix, p)?.0.into_iter().map(|(_, _, om)| om).collect())
+}
+
 /// Item `i`'s module `m` with the changes of `p`, and whether there were any. `skips`: see
 /// [`apply_output`].
 fn output_module_change(s: &Session, i: usize, m: usize, p: &Value, skips: Option<&mut AudioSkips>) -> Result<(OutputModule, bool)> {
     let mut om = module_ref(&s.project.render_queue[i], m).clone();
     let changed = apply_output(&mut om, &s.project.render_templates, s.state.region_of_interest, p, "renderQueue.setOutputModule", skips)?;
 
-    // When aspect is locked, an explicit height-only edit must drive the size.
-    // frame_size() derives height from width; calculate the matching width from the
-    // cropped render bounds before storing the updated module.
-    let width_given =
-        p.get("resizeWidth").is_some() || p.get("resize").and_then(Value::as_object).is_some_and(|r| r.contains_key("width") || r.contains_key("preset"));
-    let height_given = p.get("resizeHeight").is_some() || p.get("resize").and_then(Value::as_object).is_some_and(|r| r.contains_key("height"));
-    if om.resize.enabled && om.resize.lock_aspect && height_given && !width_given {
+    // frame_size() derives a locked height from the width, so the stored height may be any
+    // number. An explicit height-only edit must drive a locked size, and taking the lock off
+    // keeps the size that was written: in both the other side comes from the item's cropped
+    // render bounds. `resize.keepShape: false` changes the given side alone.
+    let resize = p.get("resize").and_then(Value::as_object);
+    let width_given = p.get("resizeWidth").is_some() || resize.is_some_and(|r| r.contains_key("width") || r.contains_key("preset"));
+    let height_given = p.get("resizeHeight").is_some() || resize.is_some_and(|r| r.contains_key("height") || r.contains_key("preset"));
+    let before = &module_ref(&s.project.render_queue[i], m).resize;
+    let unlocked = before.enabled && before.lock_aspect && !om.resize.lock_aspect;
+    let alone = resize.and_then(|r| r.get("keepShape")).and_then(Value::as_bool) == Some(false);
+    let written_from = if alone { before.width } else { om.resize.width };
+    let from_height = om.resize.enabled && (om.resize.lock_aspect || (unlocked && !alone)) && height_given && !width_given;
+    let from_width = om.resize.enabled && unlocked && !height_given;
+    if from_height || from_width {
         let item = &s.project.render_queue[i];
         let comp = s.project.comp(item.comp).ok_or(EngineError::NoComp)?;
         let (w, h) = item.settings.output_size(comp);
         let mut crop_only = om.clone();
         crop_only.resize.enabled = false;
         let (cw, ch) = crop_only.frame_size(w, h, item.settings.effective_scale(comp));
-        om.resize.width = ((om.resize.height as f64 * cw as f64 / ch as f64).round() as u32).clamp(1, 30_000);
+        let side = |v: u32, num: u32, den: u32| ((f64::from(v) * f64::from(num) / f64::from(den)).round() as u32).clamp(1, 30_000);
+        if from_height {
+            om.resize.width = side(om.resize.height, cw, ch);
+        } else {
+            om.resize.height = side(written_from, ch, cw);
+        }
     }
     Ok((om, changed))
 }
@@ -1491,7 +1524,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Output Module Settings...",
             [],
             None,
-            "{item?|index?|items?: [id, …], module?: n (1 = first), template?: name, format?: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff, channels?: rgb|rgba|alpha, color?: straight|premultiplied, quality?: 1-100, bitrate?: kbps, h264Preset?: speed|balanced|quality, webmBitrate?: bool, keyframeInterval?: frames (0 = auto), proresProfile?: proxy|lt|standard|hq|4444|4444xq, exrCompression?: none|rle|zips|zip|piz|pxr24|b44|b44a|dwaa|dwab (OpenEXR, scan lines; default zip; lossy: pxr24 on float, b44/b44a on half, dwaa/dwab), stillBitDepth?: 8|16 (PNG or TIFF, default 8), exrBitDepth?: half|float (OpenEXR; default float), profile?: main|main10 (HEVC/AV1), level?: auto|4.1, rateControl?: bitrate|quality, webmCodec?: vp9|av1, audioBitrate?: WebM Opus kbps, opusApplication?: audio|voice, crop?: bool|{useRoi?, roi?, top?, left?, bottom?, right?}, cropTop?, cropLeft?, cropBottom?, cropRight?, resize?: bool|{preset?, width?, height?, lockAspect?, quality?: low|high}, resizeWidth?, resizeHeight?, postRenderAction?: none|import|importAndReplace|setProxy, audio?: auto|on|off, sampleRate?: Hz (WebM fixed at 48000), audioChannels?: mono|stereo, audioFormat?: 16|24|32, loop?: bool, output?}",
+            "{item?|index?|items?: [id, …], module?: n (1 = first), template?: name, format?: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff, channels?: rgb|rgba|alpha, color?: straight|premultiplied, quality?: 1-100, bitrate?: kbps, h264Preset?: speed|balanced|quality, webmBitrate?: bool, keyframeInterval?: frames (0 = auto), proresProfile?: proxy|lt|standard|hq|4444|4444xq, exrCompression?: none|rle|zips|zip|piz|pxr24|b44|b44a|dwaa|dwab (OpenEXR, scan lines; default zip; lossy: pxr24 on float, b44/b44a on half, dwaa/dwab), stillBitDepth?: 8|16 (PNG or TIFF, default 8), exrBitDepth?: half|float (OpenEXR; default float), profile?: main|main10 (HEVC/AV1), level?: auto|4.1, rateControl?: bitrate|quality, webmCodec?: vp9|av1, audioBitrate?: WebM Opus kbps, opusApplication?: audio|voice, crop?: bool|{useRoi?, roi?, top?, left?, bottom?, right?}, cropTop?, cropLeft?, cropBottom?, cropRight?, resize?: bool|{preset?, width?, height?, lockAspect?, keepShape?: false changes the given side alone, quality?: low|high}, resizeWidth?, resizeHeight?, postRenderAction?: none|import|importAndReplace|setProxy, audio?: auto|on|off, sampleRate?: Hz (WebM fixed at 48000), audioChannels?: mono|stereo, audioFormat?: 16|24|32, loop?: bool, output?}",
             has_items,
             set_output_module
         ),
