@@ -476,6 +476,9 @@ pub async fn run_request_async(s: &mut Session, req: WorkerRequest, post: &Post)
     // id limit since it was opened.
     match Project::from_json_transfer(&req.project) {
         Ok(p) => {
+            // A worker is used again: most often this is the last job's project after an edit, and what was segmented
+            // for that one still serves.
+            s.segmented = false;
             s.replace_project(p, None);
             if let Err(e) = run_job(s, req.job, post.clone()).await {
                 post(WorkerReply::Failed { error: e });

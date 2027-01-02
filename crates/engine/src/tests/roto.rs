@@ -978,6 +978,24 @@ fn object_matte_background_job_cancel_and_freeze() {
     assert_eq!(status(&mut s)["frozen"], true);
 }
 
+/// #3588: closing a project lets go of its segmentations, up to 768 MB of them. The cache is the whole process's: a
+/// second session that opens and closes projects of its own, as a template's thumbnail does, leaves them alone.
+#[test]
+fn closing_a_project_lets_go_of_its_segmentations() {
+    let (mut s, clip, uid) = painted(center, "closed.mov");
+    let keys = s.roto_keys(s.active_comp_id().unwrap(), clip, uid).unwrap();
+    let cached = || keys.iter().filter(|(_, k)| effectcraft_effects::roto::cached(*k, 1.0).is_some()).count();
+    iou_at(&mut s, clip, 1, center(1));
+    let segmented = cached();
+    assert!(segmented > 0);
+    let mut other = Session::default();
+    other.replace_project(effectcraft_project::Project::default(), None);
+    other.execute("file.closeProject", json!({})).unwrap();
+    assert_eq!(cached(), segmented, "another session's project");
+    s.execute("file.closeProject", json!({})).unwrap();
+    assert_eq!(cached(), 0);
+}
+
 /// A clip replacement with the same project metadata must not acquire the previous
 /// segmentation. The metadata-only cache is deliberately primed with an empty result.
 #[test]
