@@ -122,10 +122,13 @@ impl EffectcraftApp {
 
     /// The render scale used by the viewer right now.
     pub fn viewer_scale(&self, zoom: f32, ppp: f32) -> f64 {
+        self.viewer_scale_when(zoom, ppp, self.playback.playing)
+    }
+
+    /// The render scale the viewer uses while playing (`playing`) or paused.
+    pub fn viewer_scale_when(&self, zoom: f32, ppp: f32, playing: bool) -> f64 {
         // The preview's Resolution (when not Auto) while it plays.
-        if self.playback.playing
-            && let Some(f) = self.playback.res
-        {
+        if playing && let Some(f) = self.playback.res {
             return state::Resolution::from_factor(f.into()).scale(zoom, ppp);
         }
         // Auto follows the zoom alike while playing and paused, so frames cached while scrubbing
@@ -140,11 +143,11 @@ impl EffectcraftApp {
             }
             // The existing Fast Previews switch controls adaptive drags, including Off.
             let (_, factor) = self.session.state.viewer.fast_previews.render(editing);
-            let limit = viewer.cpu_preview.scale_limit(true, editing || self.playback.playing, editing && factor < 1.0);
+            let limit = viewer.cpu_preview.scale_limit(true, editing || playing, editing && factor < 1.0);
             if limit < 1.0 {
                 let reduced = full.min((full * limit).max(self.session.prefs.adaptive_limit()));
                 if viewer.cpu_preview == craft_preview_policy::Mode::Adaptive
-                    && self.playback.playing
+                    && playing
                     && let Some((scale, _)) = self.playback.adaptive
                 {
                     return reduced.min(scale);
@@ -153,7 +156,7 @@ impl EffectcraftApp {
             }
         }
         // A preview that couldn't keep up stepped down (`step_down`).
-        if self.playback.playing
+        if playing
             && res.is_auto()
             && let Some((s, _)) = self.playback.adaptive
         {
@@ -178,7 +181,7 @@ impl EffectcraftApp {
         self.series_with_opts(comp, scale, &self.frame_opts(comp, scale))
     }
 
-    fn series_with_opts(&self, comp: ItemId, scale: f64, opts: &RenderOpts) -> FrameKey {
+    pub(crate) fn series_with_opts(&self, comp: ItemId, scale: f64, opts: &RenderOpts) -> FrameKey {
         FrameKey {
             revision: self.session.revision,
             content: self.frames.content_of(&self.session.project, self.session.revision, comp),
@@ -336,6 +339,11 @@ impl EffectcraftApp {
 
     /// Render options of viewer frames of `comp` at `scale`.
     pub fn frame_opts(&self, comp: ItemId, scale: f64) -> RenderOpts {
+        self.frame_opts_when(comp, scale, self.playback.playing)
+    }
+
+    /// Render options of viewer frames of `comp` at `scale` while playing or paused.
+    pub(crate) fn frame_opts_when(&self, comp: ItemId, scale: f64, playing: bool) -> RenderOpts {
         let base = self.viewer_base_scale.filter(|(id, _)| *id == comp).map_or(scale, |(_, s)| s);
         let (draft, _) = self.session.state.viewer.fast_previews.render(self.ui.viewer.interacting || self.ui.viewer.property_interacting);
         let roi = self.viewer_region(comp);
@@ -347,7 +355,7 @@ impl EffectcraftApp {
                 || draft
                 || (self.ui.viewer.cpu_preview == craft_preview_policy::Mode::Performance
                     && (self.cpu_preview(comp, scale) || (base != scale && self.cpu_preview(comp, base)))
-                    && (self.playback.playing || self.ui.viewer.interacting || self.ui.viewer.property_interacting)),
+                    && (playing || self.ui.viewer.interacting || self.ui.viewer.property_interacting)),
             view: self.session.view_override(comp),
             // A picked camera layer is not evaluated here: the renderer does it at each frame's
             // own time, and the key stays the same for every frame of the series.
