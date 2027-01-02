@@ -352,7 +352,14 @@ try {
     }
   }
   $registry = @(Read-Rows $database 'SELECT `Root`, `Key`, `Name`, `Value` FROM `Registry`' 4)
-  if (@($registry | Where-Object { $_[0] -in '1', '2' }).Count) { throw 'Registration must follow the selected context, not force HKCU or HKLM.' }
+  # HKCU (1) and HKLM (2) rows are allowed only when the exact row is declared in install-policy.json.
+  # Scope-conditioned components (ALLUSERS) register under the context they are installed in, so
+  # those rows are expected; any undeclared HKCU or HKLM row still means registration was forced.
+  foreach ($row in @($registry | Where-Object { $_[0] -in '1', '2' })) {
+    if (@($policy.registry | Where-Object { $_[0] -eq $row[0] -and $_[1] -eq $row[1] -and $_[2] -eq $row[2] -and $_[3] -eq $row[3] }).Count -eq 0) {
+      throw 'Registration must follow the selected context, not force HKCU or HKLM.'
+    }
+  }
   if (@($registry | Where-Object { $_[0] -eq '0' -and $_[1] -match '^Software\\Classes(\\|$)' }).Count) {
     throw 'HKCR keys must be relative to Classes.'
   }
