@@ -699,7 +699,7 @@ mod tests {
         for i in 0..30 {
             store.write(&format!("{}/crash-{i:012}-x.jsonl", super::REPRO_DIR), "{}").unwrap();
         }
-        let _ = s.execute("test.panic", json!({}));
+        assert!(s.execute("test.panic", json!({})).is_err());
         assert_eq!(store.list(super::REPRO_DIR).len(), super::KEEP_CRASH_REPROS);
     }
 

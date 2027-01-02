@@ -92,7 +92,7 @@ fn paste_without_or_with_several_selected_layers() {
 fn sequence_layers_follows_the_selection_order() {
     let (mut s, ids) = setup();
     for id in &ids {
-        s.execute_checked("layer.timing", json!({"layers": [id], "out": 2.0})).ok();
+        s.execute_checked("layer.timing", json!({"layers": [id], "out": 2.0})).unwrap();
     }
     click(&mut s, &ids, &[4, 1, 3]);
     s.execute_checked("layer.sequence", json!({})).unwrap();
