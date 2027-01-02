@@ -2,7 +2,7 @@
 //! a precomp of a 3D comp.
 
 use effectcraft_color::Label;
-use effectcraft_keyframe::Value;
+use effectcraft_keyframe::{Keyframe, Value};
 use effectcraft_project::build::{self, Ids};
 use effectcraft_project::{Comp, ItemId, ItemKind, Layer, LayerSource, Project, Solid};
 use effectcraft_raster::channels3d::{BACKGROUND_DEPTH, crypto_hash};
@@ -95,4 +95,44 @@ fn three_d_channel_effects_work_on_a_precomp_of_a_3d_comp() {
     let a = r.comp_aux(iid, Tick::ZERO).unwrap();
     assert_eq!((a.width, a.height, a.scale), (W / 2, H / 2, 0.5));
     assert_eq!(a.get("ObjectID").unwrap()[25 * 100 + 30], 1.0);
+}
+
+/// [`scene`] half a frame in, with "Near" sweeping x 100 → 300 while the shutter is open: over
+/// "Far", then past the edge of the frame. Only the outer comp has its Motion Blur switch on.
+fn sweep(effect: Option<(&str, Vec<(&str, Value)>)>) -> (Project, ItemId, Tick) {
+    let (mut p, iid, oid) = scene(effect);
+    let inner = p.comp_mut(iid).unwrap();
+    inner.enable_motion_blur = false;
+    let near = &mut inner.layers[0];
+    near.switches.motion_blur = true;
+    near.props.prop_mut("transform/position").unwrap().keys =
+        [(0, 0.0), (1, 400.0)].map(|(frame, x)| Keyframe::new(FrameRate::FPS_30.tick_of(frame), Value::Vec3([x, 50.0, 0.0]))).to_vec();
+    p.comp_mut(oid).unwrap().enable_motion_blur = true;
+    (p, oid, Tick::from_seconds_f64(0.5 / 30.0))
+}
+
+#[test]
+fn the_coverage_of_a_blurred_3d_layer_is_the_alpha_it_is_drawn_with() {
+    let (p, oid, t) = sweep(None);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let picture = r.comp_frame(oid, t);
+    let ctx = r.eval_ctx(oid, t).unwrap();
+    let aux = r.layer_aux(&ctx, &ctx.comp.layers[0]).unwrap();
+    let (coverage, z) = (aux.coverage().unwrap(), aux.get("Z").unwrap());
+    for (i, px) in picture.data.iter().enumerate() {
+        let (x, y) = (i % W as usize, i / W as usize);
+        assert!((coverage[i] - px[3]).abs() < 1e-4, "({x}, {y}): coverage {}, alpha {}", coverage[i], px[3]);
+    }
+    // Four of the sixteen samples show here, the first one doesn't.
+    let trail = 50 * W as usize + 170;
+    assert!((coverage[trail] - 0.25).abs() < 1e-4, "{}", coverage[trail]);
+    assert!((f64::from(z[trail]) - zoom()).abs() < 1e-2, "{}", z[trail]);
+}
+
+#[test]
+fn an_id_matte_with_coverage_keeps_the_trail_of_a_blurred_3d_layer() {
+    let (p, oid, t) = sweep(Some(("ec.3d.idmatte", vec![("idSelection", Value::Scalar(1.0)), ("useCoverage", Value::Bool(true))])));
+    // A quarter of the layer shows here, times the coverage.
+    let a = Renderer::new(&p, &NoFootage, RenderOpts::default()).comp_frame(oid, t).get(170, 50)[3];
+    assert!((a - 0.0625).abs() < 1e-4, "{a}");
 }
