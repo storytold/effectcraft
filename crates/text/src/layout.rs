@@ -1268,7 +1268,7 @@ impl<'a> Para<'a> {
                     _ => stop(mi),
                 };
                 carets.push((self.base + b, x));
-                let (a, z) = (x, stop(mi + 1));
+                let (a, z) = (stop(mi), stop(mi + 1));
                 cells.push((self.base + b, a.min(z), a.max(z)));
             }
             after_rtl = rtl.then_some(x0);
