@@ -667,10 +667,7 @@ fn an_assigned_aces_profile_renders_the_same_after_reopening() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Reload Footage reads a profile that was read from the file again, as the file has it now; a
-/// profile assigned in Interpret Footage stays.
-#[test]
-fn reload_rereads_a_detected_profile_and_keeps_an_assigned_one() {
+fn tagged_exr_session() -> (Session, Arc<std::sync::Mutex<Option<effectcraft_project::ColorSpace>>>) {
     use effectcraft_project::ColorSpace;
     use std::sync::Mutex;
     /// Probes every file as tagged with the primaries set here.
@@ -683,22 +680,49 @@ fn reload_rereads_a_detected_profile_and_keeps_an_assigned_one() {
         }
     }
     let tag = Arc::new(Mutex::new(Some(ColorSpace::AcesCg)));
-    let mut s = Session { footage: Arc::new(Synthetic::default()), importer: Some(Arc::new(Tagged(tag.clone()))), ..Default::default() };
-    let profile = |s: &Session, i: ItemId| match &s.project.item(i).unwrap().kind {
+    let s = Session { footage: Arc::new(Synthetic::default()), importer: Some(Arc::new(Tagged(tag.clone()))), ..Default::default() };
+    (s, tag)
+}
+
+fn exr_profile(s: &Session, i: ItemId) -> (Option<effectcraft_project::ColorSpace>, bool) {
+    match &s.project.item(i).unwrap().kind {
         ItemKind::Footage(f) => (f.color_profile, f.color_profile_detected),
         _ => panic!("not footage"),
-    };
+    }
+}
+
+#[test]
+fn embedded_keeps_the_tagged_exr_profile_and_clears_an_untagged_assignment() {
+    use effectcraft_project::ColorSpace;
+    let (mut s, tag) = tagged_exr_session();
+    let detected = import(&mut s, "/m/plate.exr");
+    *tag.lock().unwrap() = None;
+    let assigned = import(&mut s, "/m/untagged.exr");
+    s.execute("file.interpretFootage", json!({"item": assigned.0, "colorProfile": "aces2065"})).unwrap();
+    s.execute("file.interpretFootage", json!({"items": [detected.0, assigned.0], "colorProfile": "auto"})).unwrap();
+    assert_eq!(exr_profile(&s, detected), (Some(ColorSpace::AcesCg), true));
+    assert_eq!(exr_profile(&s, assigned), (None, false));
+    assert!(s.undo());
+    assert_eq!(exr_profile(&s, assigned), (Some(ColorSpace::Aces2065), false));
+}
+
+/// Reload Footage reads a profile that was read from the file again, as the file has it now; a
+/// profile assigned in Interpret Footage stays.
+#[test]
+fn reload_rereads_a_detected_profile_and_keeps_an_assigned_one() {
+    use effectcraft_project::ColorSpace;
+    let (mut s, tag) = tagged_exr_session();
     let detected = import(&mut s, "/m/plate.exr");
     let assigned = import(&mut s, "/m/graded.exr");
     s.execute("file.interpretFootage", json!({"item": assigned.0, "colorProfile": "aces2065"})).unwrap();
-    assert_eq!(profile(&s, assigned), (Some(ColorSpace::Aces2065), false));
+    assert_eq!(exr_profile(&s, assigned), (Some(ColorSpace::Aces2065), false));
     *tag.lock().unwrap() = Some(ColorSpace::Aces2065);
     s.execute("file.reloadFootage", json!({"items": [detected.0, assigned.0]})).unwrap();
-    assert_eq!(profile(&s, detected), (Some(ColorSpace::Aces2065), true), "the file's new primaries");
+    assert_eq!(exr_profile(&s, detected), (Some(ColorSpace::Aces2065), true), "the file's new primaries");
     *tag.lock().unwrap() = None;
     s.execute("file.reloadFootage", json!({"items": [detected.0, assigned.0]})).unwrap();
-    assert_eq!(profile(&s, detected), (None, false), "the file no longer carries primaries");
-    assert_eq!(profile(&s, assigned), (Some(ColorSpace::Aces2065), false), "the assigned profile stays");
+    assert_eq!(exr_profile(&s, detected), (None, false), "the file no longer carries primaries");
+    assert_eq!(exr_profile(&s, assigned), (Some(ColorSpace::Aces2065), false), "the assigned profile stays");
 }
 
 /// Apply Interpretation copies a profile read from the file as an assignment, on OpenEXR footage
