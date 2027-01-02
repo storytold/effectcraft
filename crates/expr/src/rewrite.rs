@@ -1181,6 +1181,20 @@ fn assignment_end(items: &[Item], i: usize) -> usize {
     j
 }
 
+/// Is `items[i]` the last word before the `*` of a generator method (`static *g() {}`,
+/// `async *g() {}`), where that `*` multiplies nothing?
+fn heads_generator_method(items: &[Item], i: usize) -> bool {
+    let is_kw = |k: usize, kw| items.get(k).and_then(Item::tok).is_some_and(|t| t.is_kw(kw));
+    let group = |k: usize| items.get(k).and_then(Item::group);
+    let first = match i.checked_sub(1) {
+        Some(k) => items[i].nl() || group(k) == Some("{") || items[k].is(";") || items[k].is(",") || is_kw(k, &["static"]),
+        None => true,
+    };
+    let named = group(i + 2) == Some("[") || items.get(i + 2).and_then(Item::tok).is_some_and(|t| t.kind != Kind::Punct);
+    let star = items.get(i + 1).is_some_and(|x| x.is("*"));
+    first && is_kw(i, &["static", "async"]) && star && named && group(i + 3) == Some("(") && group(i + 4) == Some("{")
+}
+
 /// Rewrite a sequence of items. `stmts`: the sequence is a statement list (the whole expression
 /// or the inside of `{ … }`), not the inside of `( … )` or `[ … ]`.
 fn rewrite_seq(items: &[Item], stmts: bool) -> String {
@@ -1200,6 +1214,12 @@ fn rewrite_seq(items: &[Item], stmts: bool) -> String {
             let (p, j) = function_atom(items, i);
             push_piece(&mut out, p);
             i = j;
+            continue;
+        }
+        if stmts && heads_generator_method(items, i) {
+            push_piece(&mut out, raw(it));
+            push_piece(&mut out, raw(&items[i + 1]));
+            i += 2;
             continue;
         }
         if let Some((p, j)) = chain(items, i) {
@@ -2301,6 +2321,29 @@ mod tests {
         assert_eq!(n(&rewrite("typeof a + 'x'")), n("__add(typeof a,  'x')"));
         assert_eq!(n(&rewrite("i++ + 1")), n("__add(i++,  1)"));
         assert_eq!(n(&rewrite("2 ** 3 * 2")), n("__mul(2 ** 3,  2)"));
+    }
+
+    #[test]
+    fn the_star_of_a_generator_method_multiplies_nothing() {
+        for src in [
+            "class C { static *g() {} }",
+            "class C { async *g() {} }",
+            "class C { static async *g() {} }",
+            "class C { static *[k]() {} }",
+            "class C { static *#g() {} }",
+            "class C { a; static *g() {} }",
+            "class C { m() {} static *g() {} }",
+            "class C { a = 1\nstatic\n*g()\n{} }",
+            "o = { async *'g'() {} }",
+            "o = { a: 1, async *1() {} }",
+        ] {
+            assert_eq!(n(&rewrite(src)), n(src), "{src}");
+        }
+        assert_eq!(n(&rewrite("class C { static *g() { yield a * b } }")), n("class C { static *g() { yield __mul(a, b) } }"));
+        // A variable of that name is multiplied as any other.
+        assert_eq!(n(&rewrite("{ x = async * g() }")), n("{ x = __mul(async, g()) }"));
+        assert_eq!(n(&rewrite("{ async * g(); }")), n("{ __mul(async, g()); }"));
+        assert_eq!(n(&rewrite("{ x = async * g()\n{ y } }")), n("{ x = __mul(async, g())\n{ y } }"));
     }
 
     #[test]
