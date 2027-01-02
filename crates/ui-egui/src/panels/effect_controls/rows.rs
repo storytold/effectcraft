@@ -762,6 +762,81 @@ pub(super) fn toggle_closed(app: &mut EffectcraftApp, g: &PropGroup, open: bool,
     }
 }
 
+/// Group in first-seen order, even for parameters appended in a later plug-in release.
+/// Lexicographic index paths collect siblings without reordering the properties themselves.
+fn section_order<'a>(paths: impl Iterator<Item = &'a str>) -> Vec<usize> {
+    let mut first = std::collections::HashMap::new();
+    let mut rows = Vec::new();
+    for (index, path) in paths.enumerate() {
+        let mut key = Vec::new();
+        if path.len() <= 512 {
+            for label in path.split('/').map(str::trim).filter(|s| !s.is_empty()).take(8) {
+                let parent = key.last().copied();
+                key.push(*first.entry((parent, key.len(), label)).or_insert(index));
+            }
+        }
+        key.push(index);
+        rows.push((key, index));
+    }
+    rows.sort_unstable();
+    rows.into_iter().map(|(_, i)| i).collect()
+}
+
+#[test]
+fn plugin_sections_collect_appended_parameters() {
+    let paths = ["", "Style/Tint", "Quality", "Style", "Style/Tint", "Style/Gamma", "Quality"];
+    assert_eq!(section_order(paths.into_iter()), [0, 1, 4, 3, 5, 2, 6]);
+    let mut sections = Sections::default();
+    assert_eq!(sections.enter("Style/Tint", |_, name| name != "Tint"), None);
+    assert_eq!(sections.enter("Style/Gamma", |_, _| true), Some(2));
+    assert_eq!(sections.enter("Style", |_, _| true), Some(1));
+}
+
+/// Presentation only. Keep parameter IDs, expression paths, render slots and saved projects flat.
+/// Traverse the display order, retaining expansion state for shared ancestors.
+#[derive(Default)]
+struct Sections<'a> {
+    open: Vec<(&'a str, bool)>,
+}
+
+impl<'a> Sections<'a> {
+    fn enter(&mut self, path: &'a str, mut header: impl FnMut(usize, &str) -> bool) -> Option<usize> {
+        let mut len = 0;
+        if path.len() <= 512 {
+            for label in path.split('/').map(str::trim).filter(|s| !s.is_empty()).take(8) {
+                if self.open.get(len).is_none_or(|(old, _)| *old != label) {
+                    self.open.truncate(len);
+                    self.open.push((label, header(len, label)));
+                }
+                if self.open.get(len).is_some_and(|(_, visible)| !visible) {
+                    self.open.truncate(len + 1);
+                    return None;
+                }
+                len += 1;
+            }
+        }
+        self.open.truncate(len);
+        Some(len)
+    }
+}
+
+#[test]
+fn plugin_sections_keep_order_and_skip_closed_descendants() {
+    let mut sections = Sections::default();
+    let mut rows = Vec::new();
+    for path in ["", "Style/Tint", "Style/Tint", "Style/Angle", "Quality", "Quality/Advanced", "", "Style"] {
+        if let Some(depth) = sections.enter(path, |_, label| {
+            rows.push(label.to_owned());
+            label != "Quality"
+        }) {
+            rows.push(depth.to_string());
+        }
+    }
+    assert_eq!(rows, ["0", "Style", "Tint", "2", "2", "Angle", "2", "Quality", "0", "Style", "1"]);
+    assert_eq!(sections.enter(" a // b/c/d/e/f/g/h/i", |_, _| true), Some(8));
+    assert_eq!(sections.enter(&"x".repeat(513), |_, _| false), Some(0));
+}
+
 /// Lays out one property group's rows below `*y` (which it advances), recursing into open
 /// subgroups: one row per visible property with its controls, plus the dial or slider row when its
 /// slider is open, and an inline editor for groups that have one. Rows scrolled out of `rect` are
@@ -782,15 +857,54 @@ pub(super) fn group_rows(
     actions: &mut Actions,
 ) {
     let t = app.tokens;
-    for c in &g.children {
+    let plugin = if depth == 0 { effectcraft_engine::effects::plugin::plugin(fx.effect) } else { None };
+    let groups = plugin.as_ref().map(|plug| {
+        plug.manifest()
+            .params
+            .iter()
+            .filter(|param| !param.group.is_empty())
+            .map(|param| (param.id.as_str(), param.group.as_str()))
+            .collect::<std::collections::HashMap<_, _>>()
+    });
+    let order = groups.as_ref().filter(|map| !map.is_empty()).map(|map| {
+        section_order(g.children.iter().map(|node| match node {
+            Node::Prop(pr) => map.get(pr.match_id.as_str()).copied().unwrap_or_default(),
+            Node::Group(_) => "",
+        }))
+    });
+    let mut sections = Sections::default();
+    for i in 0..g.children.len() {
+        let c = &g.children[order.as_ref().map_or(i, |o| o[i])];
         let r = Rect::from_min_size(pos2(rect.min.x, *y), vec2(rect.width(), ROW));
         match c {
             Node::Prop(pr) => {
                 if matches!(pr.ui, ParamUi::Hidden) || pr.three_d_only && !layer.is_3d() || !fx.shown(layer, ectx, &pr.match_id) {
                     continue;
                 }
+                let path = groups.as_ref().and_then(|map| map.get(pr.match_id.as_str())).copied().unwrap_or_default();
+                let Some(extra) = sections.enter(path, |level, label| {
+                    let id = egui::Id::unique(("effect-section", g.uid, pr.uid, level));
+                    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(true);
+                    let row = Rect::from_min_size(pos2(rect.min.x, *y), vec2(rect.width(), ROW));
+                    *y += ROW;
+                    if row.intersects(rect) {
+                        let tw = Rect::from_center_size(pos2(row.min.x + PARAM_NAME_X - 12.0 + TREE_INDENT * level as f32, row.center().y), vec2(12.0, 12.0));
+                        let disclosure = widgets::twirl(ui, tw, open, id, &t);
+                        if disclosure.clicked() {
+                            open = !open;
+                            ui.data_mut(|d| d.insert_temp(id, open));
+                        }
+                        crate::a11y::disclosure(&disclosure, label, open);
+                        p.text(pos2(tw.max.x + 6.0, row.center().y), Align2::LEFT_CENTER, label, Tokens::ui(12.0), t.text);
+                        app.auto.add(&format!("effectControls.section.{}.{}.twirl", pr.uid, level), tw, label);
+                    }
+                    open
+                }) else {
+                    continue;
+                };
+                let r = Rect::from_min_size(pos2(rect.min.x, *y), vec2(rect.width(), ROW));
                 *y += ROW;
-                let indent = PARAM_NAME_X - 13.0 + TREE_INDENT * depth as f32;
+                let indent = PARAM_NAME_X - 13.0 + TREE_INDENT * (depth + extra) as f32;
                 let visible = !(r.max.y < rect.min.y || r.min.y > rect.max.y);
                 if visible {
                     app.auto.add(&format!("effectControls.row.{}", pr.uid), r, &pr.name);

@@ -351,7 +351,7 @@ including hidden parameters. API 1 manifests can declare up to 256.
   opaque plug-in data). `text` / `hidden` take no slot in `flat`; their strings are in
   `PluginParams::texts`, one per such parameter in declaration order, read with
   `PluginParams::text(id)`. `slider` gains `"integer": true` (shown with 0 decimals) and every
-  parameter an optional `"group"` path (`"Advanced/Edges"`; informational). WebAssembly modules
+  parameter an optional `"group"` path (`"Advanced/Edges"`; parameters sharing a path, gathered in first-seen order, appear under collapsible headings in Effect Controls, up to eight levels and 512 bytes per path. Property IDs and scripting paths stay flat). WebAssembly modules
   can't use `point3`, `layer`, `text` or `hidden`.
 * **`PluginFrame`** also carries `origin` (buffer pixels of layer pixel (0, 0); padding shifts it)
   and `layer_size` (layer pixels).
