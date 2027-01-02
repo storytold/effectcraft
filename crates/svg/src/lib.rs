@@ -884,7 +884,7 @@ impl<'a, 'i> Parser<'a, 'i> {
         match tag {
             "defs" | "title" | "desc" | "metadata" | "style" | "linearGradient" | "radialGradient" | "symbol" | "clipPath" | "mask" | "pattern" | "marker"
             | "script" => return,
-            "text" | "image" | "filter" | "foreignObject" | "switch" => {
+            "text" | "image" | "filter" | "foreignObject" => {
                 self.skipped.push(tag.to_string());
                 return;
             }
@@ -897,10 +897,16 @@ impl<'a, 'i> Parser<'a, 'i> {
         }
         let mut transform = n.attribute("transform").map(parse_transform).unwrap_or(Affine::IDENTITY);
         match tag {
-            "g" | "a" => {
+            "g" | "a" | "switch" => {
                 let mut children = vec![];
-                for c in n.children() {
-                    self.node(c, &st, &mut children, depth + 1);
+                if tag == "switch" {
+                    if let Some(c) = switch_choice(n) {
+                        self.node(c, &st, &mut children, depth + 1);
+                    }
+                } else {
+                    for c in n.children() {
+                        self.node(c, &st, &mut children, depth + 1);
+                    }
                 }
                 out.push(Node::Group(Group {
                     name: Self::element_name(n),
@@ -1164,6 +1170,18 @@ impl<'a, 'i> Parser<'a, 'i> {
             _ => return None,
         })
     }
+}
+
+/// The child a `<switch>` shows: the first whose conditions hold (SVG 1.1 §5.8). No extension is
+/// supported and the language is English. `foreignObject` is never drawn, so it is taken only
+/// when nothing else fits, to be reported as skipped.
+fn switch_choice<'a, 'i>(n: roxmltree::Node<'a, 'i>) -> Option<roxmltree::Node<'a, 'i>> {
+    let english = |tag: &str| tag.trim().split('-').next().is_some_and(|t| t.eq_ignore_ascii_case("en"));
+    let holds = |c: &roxmltree::Node| {
+        c.is_element() && c.attribute("requiredExtensions").is_none() && c.attribute("systemLanguage").is_none_or(|l| l.split(',').any(english))
+    };
+    let foreign = |c: &roxmltree::Node| c.tag_name().name() == "foreignObject";
+    n.children().find(|c| holds(c) && !foreign(c)).or_else(|| n.children().find(foreign))
 }
 
 /// Estimate tile raster work from group traversal and the shape/path operations it contains.

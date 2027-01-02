@@ -1540,3 +1540,31 @@ fn paint_references_gradients_fallbacks_and_stroke_styles_parity() {
     assert!(near(px(&img, 43, 30), [1.0, 1.0, 1.0, 1.0], 1e-3));
     assert_eq!(px(&img, 50, 30)[3], 0.0);
 }
+
+/// Some editors wrap the whole drawing in a `<switch>` whose first child is data for the editor
+/// itself, behind a `requiredExtensions`.
+#[test]
+fn a_switch_draws_its_first_child_that_applies() {
+    let drawn = |children: &str| {
+        let doc = parse(
+            format!(
+                r#"<!DOCTYPE svg [<!ENTITY ns_editor "http://example.com/editor/">]>
+                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><switch>{children}</switch></svg>"#
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        (doc.flatten().iter().map(|(_, _, s)| s.name.clone()).collect::<Vec<_>>(), doc.skipped)
+    };
+    let rect = |id: &str, condition: &str| format!(r#"<rect id="{id}" width="5" height="5" {condition}/>"#);
+    let editor = r#"<foreignObject requiredExtensions="&ns_editor;" width="1" height="1"/>"#;
+    let none = Vec::<String>::new();
+
+    assert_eq!(drawn(&format!("{editor}<g>{}{}</g>", rect("a", ""), rect("b", ""))), (vec!["a".into(), "b".into()], none.clone()));
+    assert_eq!(drawn(&[rect("a", ""), rect("b", "")].concat()), (vec!["a".into()], none.clone()));
+    let languages = [rect("de", r#"systemLanguage="de""#), rect("en", r#"systemLanguage="fr, en-GB""#), rect("other", "")];
+    assert_eq!(drawn(&languages.concat()), (vec!["en".into()], none.clone()));
+    assert_eq!(drawn(&rect("a", r#"requiredExtensions="http://example.com/x""#)), (none.clone(), none.clone()));
+    // Only content that can't be drawn: the import still says what it left out.
+    assert_eq!(drawn(editor), (none, vec!["foreignObject".into()]));
+}

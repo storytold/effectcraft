@@ -9,7 +9,8 @@ Implemented from the W3C **Scalable Vector Graphics (SVG) 1.1 (Second Edition)**
 here, plus **CSS Color Module Level 3** for colour keywords and functions:
 
 - document: `svg` (width/height, `viewBox`, `preserveAspectRatio`), nested `svg`, `g`, `defs`,
-  `use` (x/y, `href` / `xlink:href`), `symbol` (through `use`), `title`/`desc`/`metadata` ignored;
+  `use` (x/y, `href` / `xlink:href`), `symbol` (through `use`), `switch` (by `requiredExtensions`
+  and `systemLanguage`, taken as English), `title`/`desc`/`metadata` ignored;
 - shapes: `path` (all path data commands incl. elliptical arcs), `rect` (rx/ry), `circle`,
   `ellipse`, `line`, `polyline`, `polygon`;
 - `transform` lists (matrix, translate, scale, rotate with centre, skewX, skewY);
