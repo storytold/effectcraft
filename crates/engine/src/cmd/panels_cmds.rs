@@ -114,9 +114,13 @@ fn browser_import(s: &mut Session, p: &Value) -> Result<Value> {
     // A numbered still picked in the browser still brings its image sequence (`sequence: false`
     // for the picked stills alone); `file.import` alone imports stills.
     let sequence = p.get("sequence").and_then(Value::as_bool).unwrap_or(true);
-    let mut r = s.execute("file.import", json!({"paths": paths, "sequence": sequence}))?;
+    let skip_imported = p.get("skipImported").and_then(Value::as_bool).unwrap_or(false);
+    let mut r = s.execute("file.import", json!({"paths": paths, "sequence": sequence, "skipImported": skip_imported}))?;
     // Dragged into the Timeline or the Composition viewer: into the comp, where they were dropped.
     let errors = super::file::add_to_comp(s, &r, target, p);
+    if r.get("alreadyImported").is_some() && b_p(p, "addToComp").unwrap_or(false) {
+        r["intoComp"] = json!(true);
+    }
     if !errors.is_empty()
         && let Some(e) = r.get_mut("errors").and_then(Value::as_array_mut)
     {
@@ -237,7 +241,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import",
             [],
             None,
-            "{paths, sequence? (default true: a numbered still brings its image sequence), addToComp?, time?, index?, position? (where the layers go, as in layer.addItem)}",
+            "{paths, sequence? (default true: a numbered still brings its image sequence), addToComp?, time?, index?, position? (where the layers go, as in layer.addItem), skipImported?: bool (as in file.import)}",
             browser_enabled,
             browser_import
         ),

@@ -1139,7 +1139,7 @@ fn apply_interpretation(s: &mut Session, p: &Value) -> Result<Value> {
 /// Whether a general probe confirms `f` is not an MPEG stream whose saved
 /// picture timing a failed picture-clock read left unverified. A movie or
 /// audio file with no codec named could still be one, so it does not count.
-fn confirmed_non_mpeg(f: &Footage) -> bool {
+pub(crate) fn confirmed_non_mpeg(f: &Footage) -> bool {
     f.codec != "MPEG-2" && !(matches!(f.kind, FootageKind::Video | FootageKind::Audio) && f.codec.is_empty())
 }
 

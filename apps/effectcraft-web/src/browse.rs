@@ -195,14 +195,7 @@ impl Browser for WebBrowser {
                     }
                 }
             }
-            crate::post(move |app| match app.session.execute("mediaBrowser.import", params) {
-                Ok(r) => {
-                    if let Some(errs) = r["errors"].as_array().filter(|e| !e.is_empty()) {
-                        app.ui.status = errs.iter().filter_map(|e| e.as_str()).collect::<Vec<_>>().join("; ");
-                    }
-                }
-                Err(e) => app.ui.status = e.to_string(),
-            });
+            crate::post(move |app| app.import_fetched(params));
         });
         false
     }

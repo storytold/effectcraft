@@ -146,7 +146,11 @@ fn import_recent(s: &mut Session, p: &Value) -> Result<Value> {
             .ok_or_else(|| bad("file.importRecent", format!("no recent footage #{i}")))?,
         _ => s.prefs.recent_footage.first().cloned().ok_or_else(|| bad("file.importRecent", "no recent footage"))?,
     };
-    super::file::import(s, &json!({"paths": [path]}))
+    let mut q = json!({"paths": [path]});
+    if let Some(skip) = p.get("skipImported") {
+        q["skipImported"] = skip.clone();
+    }
+    super::file::import(s, &q)
 }
 
 fn has_recent_footage(s: &Session) -> std::result::Result<(), String> {
@@ -780,7 +784,15 @@ pub fn specs() -> Vec<CommandSpec> {
             has_history,
             history
         ),
-        cmd!("file.importRecent", "Import Recent Footage", [], None, "{index? | path?}", has_recent_footage, import_recent),
+        cmd!(
+            "file.importRecent",
+            "Import Recent Footage",
+            [],
+            None,
+            "{index? | path?, skipImported?: bool (as in file.import)}",
+            has_recent_footage,
+            import_recent
+        ),
         cmd!("file.clearRecentFootage", "Clear Recent Footage", ["File", "Import Recent Footage"], None, "{}", has_recent_footage, clear_recent_footage),
         cmd!(
             "anim.applyRecentPreset",

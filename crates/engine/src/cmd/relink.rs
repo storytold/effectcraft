@@ -421,6 +421,93 @@ mod tests {
         assert_eq!(reloaded.duration, old.duration);
     }
 
+    /// [`Probe`], noting which threads read files through it.
+    #[derive(Default)]
+    struct Threads(std::sync::Mutex<Vec<std::thread::ThreadId>>);
+    impl crate::Importer for Threads {
+        fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
+            self.probe_with_origin(path, true)
+        }
+        fn probe_with_origin(&self, path: &str, clock: bool) -> std::result::Result<Footage, String> {
+            self.0.lock().unwrap().push(std::thread::current().id());
+            Probe.probe_with_origin(path, clock)
+        }
+    }
+
+    /// An older project gets the new MPEG-2 timing by importing the file again (docs/footage.md), from the window too.
+    #[test]
+    fn importing_a_held_file_adds_the_new_ts_timing_as_another_item() {
+        for background in [false, true] {
+            let dir = Fixture::new();
+            let (mut s, id, old) = legacy_ts(&dir);
+            dir.file("old/clip.ts", b"valid");
+            let threads = Arc::new(Threads::default());
+            s.importer = Some(threads.clone());
+            let import = |s: &mut Session| {
+                let r = s.execute("file.import", json!({"paths": [old.path], "skipImported": true, "background": background})).unwrap();
+                s.execute("jobs.wait", json!({})).unwrap();
+                r
+            };
+            let clocks = |s: &Session| {
+                s.project.items.values().filter_map(|i| if let ItemKind::Footage(f) = &i.kind { Some(f.mpeg_picture_clock) } else { None }).collect::<Vec<_>>()
+            };
+            import(&mut s);
+            let here = threads.0.lock().unwrap().contains(&std::thread::current().id());
+            assert_eq!(here, !background, "background {background}: a background import reads no file on the calling thread");
+            assert_eq!(get(&s, id), old, "background {background}: the old item stays");
+            assert_eq!(clocks(&s), [false, true], "background {background}");
+            // picked once more, the new item holds it
+            let r = import(&mut s);
+            assert_ne!(r["alreadyImported"][0]["item"].as_u64(), Some(id.0), "background {background}: {r}");
+            assert_eq!(clocks(&s), [false, true], "background {background}");
+        }
+    }
+
+    /// A file named as a movie is taken to be a movie container without reading it, so the project's own record holds
+    /// it, and reading it again keeps its saved clock.
+    #[test]
+    fn importing_a_held_mpeg2_movie_file_leaves_it_held() {
+        for background in [false, true] {
+            let dir = Fixture::new();
+            let (mut s, id, fresh) = setup(&dir, "clip.mp4");
+            let ItemKind::Footage(f) = &mut Arc::make_mut(&mut s.project).item_mut(id).unwrap().kind else { panic!("footage") };
+            (f.mpeg_picture_clock, f.duration) = (false, f.frame_rate.tick_of(24));
+            let old = f.clone();
+            dir.file("old/clip.mp4", b"valid");
+            let items = s.project.items.len();
+            s.execute("file.import", json!({"paths": [fresh.path], "skipImported": true, "background": background})).unwrap();
+            s.execute("jobs.wait", json!({})).unwrap();
+            assert_eq!(s.project.items.len(), items, "background {background}");
+            assert_eq!(get(&s, id), old, "background {background}");
+        }
+    }
+
+    /// A video saved without a codec name, as a clip of an imported After Effects project is, can arrive once more
+    /// where only its name leaves it open: the new item holds the file from then on.
+    #[test]
+    fn importing_a_held_video_without_a_codec_name_adds_at_most_one_item() {
+        struct H264;
+        impl crate::Importer for H264 {
+            fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
+                Ok(Footage { path: path.into(), kind: FootageKind::Video, has_video: true, codec: "H.264".into(), ..Default::default() })
+            }
+        }
+        for (name, added) in [("clip.mts", 1), ("clip.webm", 0)] {
+            let dir = Fixture::new();
+            let (mut s, id, _) = setup(&dir, name);
+            let ItemKind::Footage(f) = &mut Arc::make_mut(&mut s.project).item_mut(id).unwrap().kind else { panic!("footage") };
+            (f.kind, f.codec) = (FootageKind::Video, String::new());
+            let path = f.path.clone();
+            dir.file(&format!("old/{name}"), b"valid");
+            s.importer = Some(Arc::new(H264));
+            let items = s.project.items.len();
+            for _ in 0..2 {
+                s.execute("file.import", json!({"paths": [path], "skipImported": true})).unwrap();
+            }
+            assert_eq!(s.project.items.len(), items + added, "{name}");
+        }
+    }
+
     #[test]
     fn relink_rejects_a_different_clock_even_when_the_duration_matches() {
         let dir = Fixture::new();

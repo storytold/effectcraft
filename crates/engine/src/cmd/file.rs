@@ -218,15 +218,17 @@ fn import_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let target = s.active_comp_id();
     let mut pending = prepare_import(s, p)?;
-    if b_p(p, "background").unwrap_or(false) && !pending.sources.is_empty() {
+    if b_p(p, "background").unwrap_or(false) && !(pending.sources.is_empty() && pending.already.is_empty()) {
         let sources = std::mem::take(&mut pending.sources);
-        let total = sources.len();
-        let label = match sources.first() {
+        let total = sources.len() + pending.already.len();
+        let label = match sources.first().or_else(|| pending.already.first().map(|held| &held.src)) {
             Some(one) if total == 1 => format!("Importing {}", one.name()),
             _ => format!("Importing {total} files"),
         };
         let p = p.clone();
         let immediate_errors = pending.errors.clone();
+        let immediate_already = already_imported(s, &pending.already);
+        let immediate_into_comp = into_comp(&p);
         // Compositions made during preparation stay when the job is canceled, so their notes are
         // shown now and returned in both results. The window keeps one notice at a time and shows
         // its first line, so they go in one notice led by a summary, and the finished job's toast
@@ -250,15 +252,30 @@ fn import_cmd(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 probed.push(pending.prober.probe(src));
             }
+            for (k, held) in pending.already.iter_mut().enumerate() {
+                ctl.message(format!("{} ({} of {total})", held.src.name(), sources.len() + k + 1));
+                if !ctl.progress((sources.len() + k) as u64, total as u64) {
+                    return Err(crate::render_queue::CANCELLED.into());
+                }
+                held.read = Some(pending.prober.probe_as(&held.src, held.clock));
+            }
             ctl.progress(total as u64, total as u64);
             let apply: crate::jobs::Apply = Box::new(move |s: &mut Session| {
+                drop_changed_held(s, &mut pending);
                 let made = pending.comps.len() + probed.iter().filter(|r| r.is_ok()).count();
+                // Files that were all held already are no "Imported 0 items": the notice says what they are.
+                let only_held = match pending.already.as_slice() {
+                    _ if made > 0 => None,
+                    [] => None,
+                    [one] => Some(format!("Already in the project: {}", one.src.name())),
+                    held => Some(format!("Already in the project: {} files", held.len())),
+                };
                 let mut r = add_footage(s, pending, probed)?;
                 if let Some(w) = r.get_mut("warnings").and_then(Value::as_array_mut) {
                     w.splice(0..0, job_warnings.into_iter().map(Value::from));
                 }
                 finish_import(s, &mut r, target, &p);
-                let mut toast = format!("Imported {made} item{}", if made == 1 { "" } else { "s" });
+                let mut toast = only_held.unwrap_or_else(|| format!("Imported {made} item{}", if made == 1 { "" } else { "s" }));
                 let errors: Vec<&str> = r["errors"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
                 match errors.as_slice() {
                     [] => {}
@@ -278,10 +295,16 @@ fn import_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         if result["started"] == true {
             result["errors"] = json!(immediate_errors);
             result["warnings"] = json!(immediate_warnings);
+            if !immediate_already.is_empty() {
+                result["alreadyImported"] = Value::Array(immediate_already);
+                if immediate_into_comp {
+                    result["intoComp"] = json!(true);
+                }
+            }
         }
         return Ok(result);
     }
-    let probed = pending.sources.iter().map(|src| pending.prober.probe(src)).collect();
+    let probed = pending.probe();
     let mut r = add_footage(s, pending, probed)?;
     finish_import(s, &mut r, target, p);
     Ok(r)
@@ -290,12 +313,21 @@ fn import_cmd(s: &mut Session, p: &Value) -> Result<Value> {
 /// After an import (its result `r`): with `newComp`, the new items become one new composition;
 /// otherwise with `addToComp`, layers of `target`. What couldn't be added joins the result's errors.
 fn finish_import(s: &mut Session, r: &mut Value, target: Option<ItemId>, p: &Value) {
+    if r.get("alreadyImported").is_some() && into_comp(p) {
+        r["intoComp"] = json!(true);
+    }
     let errors = if b_p(p, "newComp").unwrap_or(false) { new_comp(s, r) } else { add_to_comp(s, r, target, p) };
     if !errors.is_empty()
         && let Some(e) = r.get_mut("errors").and_then(Value::as_array_mut)
     {
         e.extend(errors.into_iter().map(Value::from));
     }
+}
+
+/// Whether an import works on a composition (`addToComp` or `newComp`). Its result then says
+/// `intoComp` beside the held files, so a frontend showing them leaves the focus where it is.
+fn into_comp(p: &Value) -> bool {
+    b_p(p, "addToComp").unwrap_or(false) || b_p(p, "newComp").unwrap_or(false)
 }
 
 /// With `addToComp`, put what an import (its result `r`) made into `target`, the comp that was
@@ -324,7 +356,8 @@ pub(crate) fn add_to_comp(s: &mut Session, r: &Value, target: Option<ItemId>, p:
 
 /// What an import (its result `r`) made that belongs in a comp: the comps of layered files
 /// (their layers' footage, in their precomps too, stays in the Project panel), then the other items,
-/// without those comps again or the files' folders.
+/// without those comps again or the files' folders. With files the project held already, `order`
+/// lists the other items as the files were picked, the items holding those in their places.
 fn imported(s: &Session, r: &Value) -> Vec<u64> {
     let ids = |k: &str| r.get(k).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect::<Vec<u64>>();
     let comps = ids("comps");
@@ -341,7 +374,9 @@ fn imported(s: &Session, r: &Value) -> Vec<u64> {
             }
         }
     }
-    let rest = ids("items").into_iter().filter(|i| !in_comps.contains(i) && !comps.contains(i) && !s.project.item(ItemId(*i)).is_some_and(|it| it.is_folder()));
+    // files the project held already (`skipImported`) go into the comp as the items holding them
+    let footage = ids(if r.get("order").is_some() { "order" } else { "items" });
+    let rest = footage.into_iter().filter(|i| !in_comps.contains(i) && !comps.contains(i) && !s.project.item(ItemId(*i)).is_some_and(|it| it.is_folder()));
     comps.iter().copied().chain(rest).collect()
 }
 
@@ -373,8 +408,8 @@ fn new_comp(s: &mut Session, r: &Value) -> Vec<String> {
 
 /// File ▸ Import, all in one go (scripts and commands built on it); see [`import_cmd`].
 pub(crate) fn import(s: &mut Session, p: &Value) -> Result<Value> {
-    let pending = prepare_import(s, p)?;
-    let probed = pending.sources.iter().map(|src| pending.prober.probe(src)).collect();
+    let mut pending = prepare_import(s, p)?;
+    let probed = pending.probe();
     add_footage(s, pending, probed)
 }
 
@@ -390,6 +425,169 @@ struct PendingImport {
     warnings: Vec<String>,
     /// EffectCraft projects merged in (`file.importProject` results); never added to a comp.
     projects: Vec<Value>,
+    /// The files left out because the project holds them already (`skipImported`).
+    already: Vec<Held>,
+    /// The `frameRate` the import was given for image sequences, which a held one must have.
+    asked_rate: Option<effectcraft_time::FrameRate>,
+}
+
+/// A picked file the project holds already.
+struct Held {
+    src: Source,
+    /// The item holding it.
+    item: ItemId,
+    /// How many of the files left to import were picked before it.
+    at: usize,
+    /// A video's saved MPEG clock, which reading it again keeps (as File ▸ Reload Footage does).
+    clock: Option<bool>,
+    /// The file as it is now: it may have been written again since the item read it.
+    read: Option<std::result::Result<Probed, String>>,
+}
+
+impl PendingImport {
+    /// Read the files left to import, and the held ones again (on the calling thread).
+    fn probe(&mut self) -> Vec<std::result::Result<Probed, String>> {
+        for held in &mut self.already {
+            held.read = Some(self.prober.probe_as(&held.src, held.clock));
+        }
+        self.sources.iter().map(|src| self.prober.probe(src)).collect()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static REAL_PATHS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many paths [`real_path`] looked up on this thread.
+#[cfg(test)]
+pub(crate) fn real_paths_read() -> usize {
+    REAL_PATHS.get()
+}
+
+/// The file `path` names on disk, through links and `..`; `None` if it isn't there.
+fn real_path(path: &str) -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    REAL_PATHS.set(REAL_PATHS.get() + 1);
+    std::fs::canonicalize(path).ok()
+}
+
+/// Whether `f` reads the same of its file as `src` at the page `page` (0-based), whichever file it is: the whole file
+/// (not one layer of it), or an image sequence with the same frames. With `rate`, the import asked for that frame rate:
+/// a sequence is the same only if it was imported at it (Interpret Footage may have conformed it since).
+fn reads_as(f: &effectcraft_project::Footage, src: &Source, page: u32, rate: Option<effectcraft_time::FrameRate>) -> bool {
+    // The page counts only for a file that has pages: it says nothing about a still picked with a PDF.
+    let paged = std::path::Path::new(src.path())
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|e| ["pdf", "ai", "vectorcraft"].iter().any(|x| e.eq_ignore_ascii_case(x)));
+    let page = if paged || matches!(f.codec.as_str(), "PDF" | "AI" | "VectorCraft") { page } else { 0 };
+    f.layer.is_none()
+        && f.page == page
+        && match src {
+            // a sequence is the same only with the same frames in the same order, played the same way (Force
+            // Alphabetical Order plays a gap in the numbers as no gap): two ranges can start at one file
+            Source::Sequence { files, alphabetical } => {
+                f.kind == FootageKind::Sequence
+                    && f.sequence == *files
+                    && f.alphabetical == *alphabetical
+                    && rate.is_none_or(|r| (r.as_f64() - f.native_rate.unwrap_or(f.frame_rate).as_f64()).abs() < 1e-3)
+            }
+            Source::File(_) => f.kind != FootageKind::Sequence,
+        }
+}
+
+/// The project's footage items by the path they read, as given and, where it exists on disk, as the file it names:
+/// looked up once for all the files of an import.
+#[derive(Default)]
+struct HeldFootage {
+    by_path: std::collections::HashMap<String, Vec<ItemId>>,
+    by_file: std::collections::HashMap<std::path::PathBuf, Vec<ItemId>>,
+}
+
+impl HeldFootage {
+    fn new(s: &Session) -> HeldFootage {
+        let mut held = HeldFootage::default();
+        for item in s.project.items.values() {
+            if let ItemKind::Footage(f) = &item.kind {
+                held.by_path.entry(f.path.clone()).or_default().push(item.id);
+            }
+        }
+        for (path, items) in &held.by_path {
+            if let Some(file) = stored_real_path(s, path) {
+                held.by_file.entry(file).or_default().extend(items);
+            }
+        }
+        held
+    }
+
+    /// The project's first footage item that reads `src` already, at the page `page` (0-based) and the asked frame
+    /// rate `rate` ([`reads_as`]). The page counts only for an item of a file that has pages: a still picked with a PDF
+    /// is held too. An item that could get new timing from another import ([`may_gain_timing`]) does not hold it, and
+    /// one on the MPEG picture clock comes before one of the same file without it.
+    fn find<'s>(
+        &self,
+        s: &'s Session,
+        src: &Source,
+        page: u32,
+        rate: Option<effectcraft_time::FrameRate>,
+    ) -> Option<(ItemId, &'s effectcraft_project::Footage)> {
+        let by_file = real_path(src.path()).and_then(|file| self.by_file.get(&file));
+        let items = self.by_path.get(src.path()).into_iter().chain(by_file).flatten();
+        items
+            .filter_map(|i| match s.project.item(*i).map(|it| &it.kind) {
+                Some(ItemKind::Footage(f)) if reads_as(f, src, page, rate) => Some((*i, f)),
+                _ => None,
+            })
+            // per item: a newer one of the same file may hold it where an older one does not
+            .filter(|(_, f)| !may_gain_timing(f, src.path()))
+            .min_by_key(|(i, f)| (!f.mpeg_picture_clock, *i))
+    }
+}
+
+/// Whether importing `path` again could give new picture timing: the held video `f` may be an MPEG stream saved without
+/// the picture clock. Only reading the file would tell, and nothing is read here (this runs on the window's thread), so
+/// such a file is not held: it arrives as a new item and `f` stays as it is, the way an older project gets the new
+/// timing (docs/footage.md). A name with one of the [`effectcraft_project::VIDEO_EXTENSIONS`] is taken to be a movie
+/// container, which has no such clock, without reading the file: a stream misnamed as one stays held on its old timing.
+fn may_gain_timing(f: &effectcraft_project::Footage, path: &str) -> bool {
+    f.kind == FootageKind::Video
+        && !f.mpeg_picture_clock
+        && !super::file_more::confirmed_non_mpeg(f)
+        && !std::path::Path::new(path)
+            .extension()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|e| effectcraft_project::VIDEO_EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+/// [`real_path`] of a footage path the project holds. One stored in a document is looked for only
+/// where it may be followed ([`crate::doc_path`]); a refused one matches just as written.
+fn stored_real_path(s: &Session, path: &str) -> Option<std::path::PathBuf> {
+    real_path(s.stored_paths.follow(path).ok()?.to_str()?)
+}
+
+/// The result's `alreadyImported`: each held file's path, item and folder.
+fn already_imported(s: &Session, already: &[Held]) -> Vec<Value> {
+    already
+        .iter()
+        .map(|Held { src, item, .. }| json!({"path": src.path(), "item": item.0, "folder": s.project.item(*item).and_then(|it| it.parent).map(|f| f.0)}))
+        .collect()
+}
+
+/// The project can change while a background import reads its files: a held file whose item is gone or reads another
+/// file by now becomes an error instead.
+fn drop_changed_held(s: &Session, pending: &mut PendingImport) {
+    let (page, rate) = (pending.prober.page, pending.asked_rate);
+    let errors = &mut pending.errors;
+    pending.already.retain(|Held { src, item, clock, .. }| {
+        let path = src.path();
+        let same_file = |other: &str| other == path || real_path(path).is_some_and(|file| stored_real_path(s, other) == Some(file));
+        let holds = matches!(s.project.item(*item).map(|it| &it.kind), Some(ItemKind::Footage(f)) if reads_as(f, src, page, rate) && same_file(&f.path) && clock.is_none_or(|c| c == f.mpeg_picture_clock));
+        if !holds {
+            errors.push(format!("{path}: the project item holding it was deleted or changed during the import; import it again"));
+        }
+        holds
+    });
 }
 
 /// Everything probing a file needs, apart from the session (it can run on a background thread).
@@ -418,24 +616,41 @@ struct Probed {
     /// Its alpha is unlabeled and Settings say Ask User: open Interpret Footage.
     ask_alpha: bool,
     warning: Option<String>,
+    /// The size and modification time of the file (of every frame of a sequence) just before it
+    /// was read; `None` if one can't be told.
+    stamps: Option<Vec<crate::footage_reload::Stamp>>,
 }
 
 impl Prober {
     /// Probe a file or image sequence as footage; the error names the file.
     fn probe(&self, src: &Source) -> std::result::Result<Probed, String> {
+        self.probe_as(src, None)
+    }
+
+    /// [`Prober::probe`]; with `clock`, a held video is read again on its saved MPEG clock.
+    fn probe_as(&self, src: &Source, clock: Option<bool>) -> std::result::Result<Probed, String> {
         let path = src.path();
         let name = src.name();
         let fail = |e: String| format!("{path}: {e}");
+        let stamps = match src {
+            Source::Sequence { files, .. } => files.iter().map(|f| self.services.stamp(f)).collect(),
+            Source::File(_) => self.services.stamp(path).map(|stamp| vec![stamp]),
+        };
         // Data files (JSON, CSV, TSV) for data-driven animation: kept as text in the project.
         if let Source::File(_) = src
             && let Some(f) = data_footage(self.services.as_ref(), path)
         {
-            return f.map(|footage| Probed { name, footage, ask_alpha: false, warning: None }).map_err(fail);
+            return f.map(|footage| Probed { name, footage, ask_alpha: false, warning: None, stamps }).map_err(fail);
         }
         let importer = self.importer.as_ref().ok_or_else(|| fail("media import is not available in this build".into()))?;
         // What the file's own import left out (a model's textures over the limits) is a warning too.
         let (mut f, mut warning) = match src {
-            Source::File(_) => importer.probe_noting(path).map_err(fail)?,
+            Source::File(_) => match clock {
+                Some(picture) => importer.probe_reload(path, picture),
+                None => importer.probe_noting(path),
+            }
+            // a refused reload says why without the marker the caller of a reload reads
+            .map_err(|e| fail(e.strip_prefix(crate::footage_reload::PICTURE_CLOCK_SIBLING_CONFLICT).map(str::to_string).unwrap_or(e)))?,
             _ => (crate::sequence::probe(importer.as_ref(), src, self.sequence_rate).map_err(fail)?, None),
         };
         // The composite has already probed successfully. Optional canvas metadata must
@@ -496,7 +711,7 @@ impl Prober {
                 .ok_or_else(|| fail(format!("no layer {sel}")))?;
             f.layer = Some(effectcraft_project::SourceLayer { index: index as u32, name, layer_size: false, embedded: None, placed: false });
         }
-        Ok(Probed { name, footage: f, ask_alpha, warning })
+        Ok(Probed { name, footage: f, ask_alpha, warning, stamps })
     }
 }
 
@@ -623,7 +838,34 @@ fn prepare_import(s: &mut Session, p: &Value) -> Result<PendingImport> {
         None | Some(Value::Null) => s.prefs.import.sequence_fps,
         Some(v) => v.as_f64().filter(|x| *x > 0.0 && *x <= 999.0).ok_or_else(|| bad("file.import", "frameRate: frames per second, up to 999"))?,
     };
-    let sources = crate::sequence::group(s.services.as_ref(), &paths, opts);
+    let mut sources = crate::sequence::group(s.services.as_ref(), &paths, opts);
+    // `skipImported`: a file or image sequence the project holds already as footage is not imported again; the item
+    // holding it is named
+    let mut already = vec![];
+    let asked_rate = p.get("frameRate").filter(|v| !v.is_null()).map(|_| effectcraft_project::limits::decimal_rate(fps));
+    // a requested Photoshop layer is never the whole file an item holds, so it is always read
+    let layer = p.get("layer").is_some_and(|l| !l.is_null());
+    if b_p(p, "skipImported").unwrap_or(false) && !layer && !sources.is_empty() {
+        let held = HeldFootage::new(s);
+        let mut at = 0_usize;
+        sources.retain(|src| match held.find(s, src, page, asked_rate) {
+            Some((item, f)) => {
+                let clock = (f.kind == FootageKind::Video).then_some(f.mpeg_picture_clock);
+                already.push(Held { src: src.clone(), item, at, clock, read: None });
+                false
+            }
+            None => {
+                at += 1;
+                true
+            }
+        });
+    }
+    // As before a Reload Footage: a memory-backed importer reads a saved clock against this project.
+    if already.iter().any(|held| held.clock.is_some())
+        && let Some(importer) = &s.importer
+    {
+        importer.reload_begins(&s.project);
+    }
     let prober = Prober {
         importer: s.importer.clone(),
         services: s.services.clone(),
@@ -634,35 +876,79 @@ fn prepare_import(s: &mut Session, p: &Value) -> Result<PendingImport> {
         page,
         psd_layer: p.get("layer").cloned(),
     };
-    Ok(PendingImport { sources, prober, comps, items, errors, warnings, projects })
+    Ok(PendingImport { sources, prober, comps, items, errors, warnings, projects, already, asked_rate })
 }
 
 /// The last part of an import: add the probed files to the project (one undo step) and select
 /// everything the import made, so the Project panel shows it.
 fn add_footage(s: &mut Session, pending: PendingImport, probed: Vec<std::result::Result<Probed, String>>) -> Result<Value> {
-    let PendingImport { comps, mut items, mut errors, mut warnings, projects, .. } = pending;
+    let PendingImport { comps, mut items, mut errors, mut warnings, projects, mut already, .. } = pending;
     let mut found = vec![];
-    for r in probed {
+    for (k, r) in probed.into_iter().enumerate() {
         match r {
             Ok(f) => {
                 warnings.extend(f.warning.clone());
-                found.push(f);
+                found.push((k, f));
             }
             Err(e) => errors.push(e),
         }
     }
+    // A held file is read as a fresh import reads it (#1070): its pixels again, and what the file
+    // decides about its item. A file that cannot be read leaves the item as it is.
+    let mut changed: Vec<(ItemId, effectcraft_project::Footage)> = vec![];
+    for held in &mut already {
+        let Some(ItemKind::Footage(f)) = s.project.item(held.item).map(|it| &it.kind) else { continue };
+        let f = f.clone();
+        match held.read.take() {
+            Some(Ok(read)) => {
+                warnings.extend(read.warning);
+                s.stored_paths.allow(&f);
+                let now = crate::footage_reload::refreshed(s, &f, read.footage);
+                // Cached pictures go only when the file changed, or when that can't be told: an
+                // unchanged file dropped again keeps the previews.
+                let unchanged = read.stamps.is_some() && s.import_stamps.get(&f.path) == read.stamps.as_ref();
+                if !unchanged || now != f {
+                    s.forget_decoded(&f);
+                    s.events.push(crate::Event::PurgeCaches);
+                }
+                if let Some(stamps) = read.stamps {
+                    s.import_stamps.insert(f.path.clone(), stamps);
+                }
+                if now != f && !changed.iter().any(|(id, _)| *id == held.item) {
+                    changed.push((held.item, now));
+                }
+            }
+            Some(Err(e)) => errors.push(e),
+            None => {}
+        }
+    }
+    // What the layered files made so far; the footage items follow in the order picked.
+    let before = if already.is_empty() { vec![] } else { items.clone() };
+    let mut placed: Vec<(usize, u64)> = vec![];
     let mut asked: Vec<u64> = vec![];
     let made: Vec<ItemId> = comps.iter().map(|c| ItemId(*c)).collect();
-    if !found.is_empty() {
+    if !found.is_empty() || !changed.is_empty() {
         // The file may have been overwritten since an earlier import or project decoded it (the
         // media layer keys frames by path): a fresh import reads it again (#1070).
-        for f in &found {
+        for (_, f) in &found {
             s.forget_decoded(&f.footage);
             s.stored_paths.allow(&f.footage);
+            // The oldest record stays: this import purges no preview, so a file that changed since
+            // must still count as changed when it is next picked as a held file.
+            if let Some(stamps) = &f.stamps {
+                s.import_stamps.entry(f.footage.path.clone()).or_insert_with(|| stamps.clone());
+            }
         }
-        s.edit("Import", None, |proj, st| {
+        // One undo step for what arrives and what was read again; with nothing new, a reload.
+        let new = !found.is_empty();
+        s.edit(if new { "Import" } else { "Reload Footage" }, None, |proj, st| {
+            for (id, footage) in changed {
+                if let Some(it) = proj.item_mut(id) {
+                    it.kind = ItemKind::Footage(footage);
+                }
+            }
             let mut selection = made;
-            for f in found {
+            for (k, f) in found {
                 let name = f.name;
                 let footage = f.footage;
                 let name = match &footage.layer {
@@ -678,12 +964,15 @@ fn add_footage(s: &mut Session, pending: PendingImport, probed: Vec<std::result:
                 };
                 let id = proj.add_item(&name, label, None, ItemKind::Footage(footage));
                 items.push(id.0);
+                placed.push((k, id.0));
                 if f.ask_alpha {
                     asked.push(id.0);
                 }
                 selection.push(id);
             }
-            st.project_selection = selection;
+            if new {
+                st.project_selection = selection;
+            }
             Ok(())
         })?;
     }
@@ -700,6 +989,13 @@ fn add_footage(s: &mut Session, pending: PendingImport, probed: Vec<std::result:
     let mut out = json!({"items": items, "comps": comps, "errors": errors, "warnings": warnings, "unlabeledAlpha": asked});
     if !projects.is_empty() {
         out["projects"] = Value::Array(projects);
+    }
+    if !already.is_empty() {
+        out["alreadyImported"] = Value::Array(already_imported(s, &already));
+        // a held file picked before the new file at the same place comes first
+        let mut picked: Vec<(usize, bool, u64)> = already.iter().map(|h| (h.at, false, h.item.0)).chain(placed.iter().map(|(k, id)| (*k, true, *id))).collect();
+        picked.sort_by_key(|(at, new, _)| (*at, *new));
+        out["order"] = json!(before.into_iter().chain(picked.into_iter().map(|(_, _, id)| id)).collect::<Vec<_>>());
     }
     Ok(out)
 }
@@ -969,7 +1265,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "File...",
             ["File", "Import"],
             Some("Cmd+I"),
-            "{paths: [string] (files or folders), sequence?: bool (the Sequence checkbox: true imports numbered stills of one run as one image sequence, one picked file bringing its whole run and several picked files that range; default false: picked or dropped files import as stills, as in After Effects; folders' runs import as sequences; false imports stills and a folder's files individually), alphabetical?: bool (Force Alphabetical Order: every image of that type in the folder, by name), preserveSequenceRuns?: bool (with alphabetical, sort within numbered runs and keep them separate), frameRate?: fps (image sequences; default Settings ▸ Import ▸ Sequence Footage), importAs?: footage|composition|compositionLayerSizes (Photoshop, PhotoCraft, PDF, Illustrator and EPS files), layer?: name|index (footage of one Photoshop layer), page?: number from 1 (PDF / Illustrator page), drag?: bool (dropped files: Settings ▸ Import ▸ Default Drag Import As; files import as stills unless sequence), addToComp?: bool (also add them to the active comp, at time?, index?, position? as in layer.addItem), newComp?: bool (make one new composition of the footage and solids imported, as file.newCompFromSelection with single; a layered file imported as a composition is that composition and gets no other; takes precedence over addToComp), background?: bool (probe the files in a background job, jobs.list / jobs.wait; returns {job})}",
+            "{paths: [string] (files or folders), sequence?: bool (the Sequence checkbox: true imports numbered stills of one run as one image sequence, one picked file bringing its whole run and several picked files that range; default false: picked or dropped files import as stills, as in After Effects; folders' runs import as sequences; false imports stills and a folder's files individually), alphabetical?: bool (Force Alphabetical Order: every image of that type in the folder, by name), preserveSequenceRuns?: bool (with alphabetical, sort within numbered runs and keep them separate), frameRate?: fps (image sequences; default Settings ▸ Import ▸ Sequence Footage), importAs?: footage|composition|compositionLayerSizes (Photoshop, PhotoCraft, PDF, Illustrator and EPS files), layer?: name|index (footage of one Photoshop layer), page?: number from 1 (PDF / Illustrator page), drag?: bool (dropped files: Settings ▸ Import ▸ Default Drag Import As; files import as stills unless sequence), addToComp?: bool (also add them to the active comp, at time?, index?, position? as in layer.addItem), newComp?: bool (make one new composition of the footage and solids imported, as file.newCompFromSelection with single; a layered file imported as a composition is that composition and gets no other; takes precedence over addToComp), background?: bool (probe the files in a background job, jobs.list / jobs.wait; returns {job}), skipImported?: bool (leave out files the project holds already as footage, an image sequence only at the same frameRate if one is given, but not a video saved without MPEG picture timing whose codec is MPEG-2 or unknown, unless it is named .avi, .m4v, .mkv, .mov, .mp4, .mxf or .webm; each is read again into the item that holds it; the result's alreadyImported lists each one's path, item and folder, its order lists the footage items as the files were picked, those included, and with addToComp or newComp those items go into the comp in their places and intoComp is true)}",
             always,
             import_cmd
         ),
