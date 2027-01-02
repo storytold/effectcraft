@@ -92,10 +92,10 @@ fn substitute(v: &Value, results: &[Value]) -> Result<Value> {
 /// template). Successful
 /// steps are folded into one undo step named `label` (default "Batch"). With the default
 /// `atomic: true`, a failing step restores the project, history and editor state, drops the
-/// events the batch published, sanitizes the editor against the failing intermediate state (so
-/// no pre-batch IME token is revived) and keeps the higher process IME revision; with
-/// `atomic: false` the steps before the failure stay applied. Either way the error names the
-/// failing step and command.
+/// events the batch published and its journal entries (except settings changes, which stay
+/// applied), sanitizes the editor against the failing intermediate state (so no pre-batch IME
+/// token is revived) and keeps the higher process IME revision; with `atomic: false` the steps
+/// before the failure stay applied. Either way the error names the failing step and command.
 fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let steps = p.get("steps").and_then(Value::as_array).ok_or_else(|| bad("engine.batch", "missing `steps`: [{command, params?}, …]"))?.clone();
     let label = str_p(p, "label").unwrap_or("Batch").to_string();
@@ -124,6 +124,9 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     // Rolled-back steps may have queued events (an `OpenComp`, a Toast) for the state that is
     // about to be dropped: the UI must not act on them.
     let event_mark = s.events.len();
+    // Likewise their journal entries: a replay must not run steps that were rolled back. Settings
+    // are not rolled back, so the entries of the steps that changed them stay.
+    let journal_mark = s.journal.len();
     let mut results: Vec<Value> = Vec::with_capacity(steps.len());
     for (i, step) in steps.iter().enumerate() {
         let run = |s: &mut Session, results: &[Value]| -> Result<Value> {
@@ -168,6 +171,9 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
                     s.history = history;
                     s.state = state;
                     s.events.truncate(event_mark);
+                    let ran = s.journal.split_off(journal_mark.min(s.journal.len()));
+                    s.journal.extend(ran.into_iter().filter(|(id, _)| matches!(id.as_str(), "prefs.set" | "prefs.reset")));
+                    s.trim_journal();
                     s.sanitize_after_replacement(edited.as_ref());
                     s.ime_revision = s.ime_revision.max(interim_revision);
                     s.plugin_instances_stale();
@@ -220,6 +226,7 @@ fn close_batch(s: &mut Session, snap: &Arc<effectcraft_project::Project>, label:
         let current = s.project.clone();
         s.state.release_views3d(&s.history, &current);
     }
+    s.trim_journal();
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -267,6 +274,37 @@ mod tests {
                 s.drain_events().into_iter().filter_map(|event| if let crate::Event::OpenComp(id) = event { Some(id) } else { None }).collect();
             assert_eq!(opened, if atomic { vec![first] } else { vec![first, second] });
         }
+    }
+
+    /// The journal holds only committed steps, so a replay matches the live project.
+    #[test]
+    fn a_rolled_back_batch_leaves_no_journal_entries() {
+        let mut s = Session::default();
+        s.execute("comp.new", json!({"name": "B", "width": 100, "height": 100})).unwrap();
+        let journal = s.journal.clone();
+        let steps = json!({"steps": [{"command": "layer.newNull"}, {"command": "edit.undo"}]});
+        assert!(s.execute("engine.batch", steps.clone()).is_err());
+        assert_eq!(s.journal, journal);
+        let text = crate::replay::export(&s, None);
+        let mut again = Session::default();
+        let r = crate::replay::run(&mut again, &text, &crate::replay::Options::default());
+        assert!(r.ok, "{r:?}");
+        assert!(again.active_comp().unwrap().layers.is_empty());
+
+        // A changed setting outlives the rollback, so its step stays in the journal.
+        let mut kept = Session::default();
+        let set = json!({"command": "prefs.set", "params": {"key": "threeD.defaultRenderer", "value": "advanced"}});
+        assert!(kept.execute("engine.batch", json!({"steps": [set, {"command": "edit.undo"}]})).is_err());
+        assert_eq!(kept.prefs.three_d.default_renderer, "advanced");
+        assert_eq!(kept.journal.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["prefs.set"]);
+
+        // A full journal is trimmed only once a batch commits, never under a rollback.
+        s.journal = vec![journal[0].clone(); 10_000];
+        assert!(s.execute("engine.batch", steps).is_err());
+        assert_eq!(s.journal.len(), 10_000);
+        s.execute("engine.batch", json!({"steps": [{"command": "layer.newNull"}]})).unwrap();
+        assert!(s.journal.len() < 10_000);
+        assert_eq!(s.journal.last().map(|(id, _)| id.as_str()), Some("layer.newNull"));
     }
 
     #[test]
