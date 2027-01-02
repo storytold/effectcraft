@@ -966,3 +966,55 @@ fn items_refused_for_footage_are_not_compared_with_each_other() {
     assert_eq!(f.read("clip.mov"), SOURCE);
     assert_eq!(f.read("ok.mp4"), RENDERED);
 }
+
+/// What the file system will not take is said by the check before the start, not after the
+/// render has begun.
+#[test]
+fn preflight_names_an_output_the_file_system_will_not_take() {
+    let mut f = Fixture::new("blocked-output");
+    f.comp("Main");
+    std::fs::create_dir(f.path("folder.mp4")).unwrap();
+    f.write("notes", b"a file");
+    for output in [f.text("folder.mp4"), f.path("notes").join("out.mp4").to_string_lossy().into_owned()] {
+        f.s.execute("renderQueue.add", json!({"output": output})).unwrap();
+    }
+    let check = f.s.execute("renderQueue.preflight", json!({})).unwrap();
+    assert_eq!(check["ready"], false, "{check}");
+    assert_eq!(check["problems"].as_array().map(Vec::len), Some(2), "{check}");
+    assert!(f.render(json!({})).is_err());
+    assert!(f.exported().is_empty(), "nothing is started");
+}
+
+/// A link that leads nowhere is no folder a render can make.
+#[cfg(unix)]
+#[test]
+fn preflight_names_a_folder_that_is_a_link_to_nothing() {
+    let mut f = Fixture::new("dangling-folder");
+    f.comp("Main");
+    std::os::unix::fs::symlink(f.path("gone"), f.path("volume")).unwrap();
+    f.s.execute("renderQueue.add", json!({"output": f.path("volume").join("out.mp4").to_string_lossy()})).unwrap();
+    let check = f.s.execute("renderQueue.preflight", json!({})).unwrap();
+    assert_eq!(check["ready"], false, "{check}");
+    assert!(check.to_string().contains("leads nowhere"), "{check}");
+}
+
+/// With Use Storage Overflow the render may put the file in another folder, so it is not refused.
+#[test]
+fn preflight_leaves_a_blocked_output_that_storage_overflow_can_redirect() {
+    struct Full;
+    impl effectcraft_project::render_queue::StorageQuota for Full {
+        fn has_room(&self, _: &str, _: u64) -> bool {
+            false
+        }
+    }
+    let mut f = Fixture::new("blocked-overflow");
+    f.comp("Main");
+    std::fs::create_dir(f.path("folder.mp4")).unwrap();
+    f.s.execute("renderQueue.add", json!({"output": f.text("folder.mp4")})).unwrap();
+    f.s.storage_quota = Some(Arc::new(Full));
+    let project = Arc::make_mut(&mut f.s.project);
+    project.render_prefs.overflow_folders = vec![std::env::temp_dir().to_string_lossy().into_owned()];
+    project.render_queue[0].settings.storage_overflow = true;
+    let check = f.s.execute("renderQueue.preflight", json!({})).unwrap();
+    assert_eq!(check["ready"], true, "{check}");
+}

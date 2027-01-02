@@ -1037,10 +1037,12 @@ fn a_failed_render_under_run_and_exec_exits_1() {
     let root = tmp("render-fails");
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    // The output's folder is a file, so the encoder cannot open the output.
-    let blocker = root.join("not-a-folder");
-    std::fs::write(&blocker, "x").unwrap();
-    let out = blocker.join("out.gif");
+    // The output has a second name (a hard link), which only the export itself refuses to write
+    // through.
+    let other = root.join("other.gif");
+    std::fs::write(&other, "x").unwrap();
+    let out = root.join("out.gif");
+    std::fs::hard_link(&other, &out).unwrap();
     let add = json!({"comp": "T", "format": "gif", "output": out.to_str().unwrap()}).to_string();
     let project = root.join("q.ecproj");
     let steps = ["comp.new", r#"{"name":"T","width":16,"height":16,"duration":0.1}"#, "layer.newSolid", "{}", "renderQueue.add", &add];
