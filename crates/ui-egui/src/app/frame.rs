@@ -361,7 +361,7 @@ impl EffectcraftApp {
         // Plug-in Library: a finished job's toast (also polled with Roto, for other frontends).
         self.session.poll_library();
         // Warp Stabilizer: finish analyses and start queued (re-)analyses in the background.
-        if self.session.warp_job.is_some() || !self.session.warp_pending.is_empty() {
+        if self.session.warp_job.is_some() || !self.session.warp_pending.is_empty() || self.session.warp_held.is_due(self.session.revision) {
             self.session.poll_warp(true);
             self.session.poll_roto(true);
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -373,7 +373,7 @@ impl EffectcraftApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         // 3D Camera Tracker: likewise (tracking, then solving).
-        if self.session.camera_job.is_some() || !self.session.camera_pending.is_empty() {
+        if self.session.camera_job.is_some() || !self.session.camera_pending.is_empty() || self.session.camera_held.is_due(self.session.revision) {
             self.session.poll_camera(true);
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }

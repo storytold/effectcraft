@@ -7,7 +7,9 @@
 //! camera"). When only the solve settings changed (Shot Type, Angle of View, Solve Method,
 //! deleted points) the stored tracks are re-solved without re-tracking. Results are written into
 //! the effect's hidden parameters as one undo step; edits that change the layer's frames clear
-//! them and queue the effect again (`invalidate`, run after every edit), like After Effects.
+//! them and queue the effect again (`invalidate`, run after every edit). Results that an edit
+//! outdated before the job ended are dropped, and the effect queued: undo may have brought back
+//! ones that fit.
 //!
 //! Composition space: the solve's canonical frame maps to comp world by
 //! [`CameraSolve::world`] with the zoom of the first solved frame (focal length × the layer's
@@ -133,6 +135,29 @@ fn tracks_match(before: &Project, project: &Project, cid: ItemId, l: &Layer, g: 
     frames_key::analysis_key_matches(before, project, cid, l, g.uid, &str_of(g, TRACKS_KEY), |k| tracks_key_of(k, g))
 }
 
+fn has_tracks(g: &PropGroup) -> bool {
+    matches!(g.prop(TRACKS).map(|p| &p.value), Some(Value::Str(s)) if !s.is_empty())
+}
+
+/// Whether the instance has tracks of its input, and their solve (or a failed one), with its
+/// settings as they are now.
+pub(crate) fn is_solved(p: &Project, (comp, layer, effect): (ItemId, LayerId, Uid)) -> bool {
+    let Some(l) = p.comp(comp).and_then(|c| c.layer(layer)) else { return false };
+    let Some(g) = l.props.find_group(effect) else { return false };
+    has_tracks(g) && tracks_match(p, p, comp, l, g) && str_of(g, SOLVE_KEY) == ct::solve_key(&ct::settings(&static_params(g)))
+}
+
+/// A full job can supply tracks for a new solve, unless undo restored a current solve of its own.
+fn is_outdated(p: &Project, target: (ItemId, LayerId, Uid), key: &str, solve_key: &str, solve_only: bool) -> bool {
+    let (comp, layer, effect) = target;
+    let Some(l) = p.comp(comp).and_then(|c| c.layer(layer)) else { return false };
+    let Some(g) = l.props.find_group(effect) else { return false };
+    // A solve-only job cannot put back tracks removed by an edit or undo.
+    (solve_only && !has_tracks(g))
+        || tracks_key(p, comp, l, g) != key
+        || (ct::solve_key(&ct::settings(&static_params(g))) != solve_key && (solve_only || is_solved(p, target)))
+}
+
 /// Parameters of an instance from static values (the tracker's settings are not animated).
 pub fn static_params(g: &PropGroup) -> effectcraft_effects::Params {
     effectcraft_effects::flatten_params(g, &mut |p| p.value.clone())
@@ -169,7 +194,7 @@ pub(crate) fn invalidate(before: &Project, after: &mut Project) -> Vec<(ItemId, 
             }
             let old_layer = before.comp(*cid).and_then(|bc| bc.layer(l.id));
             for g in fx.groups().filter(|g| is_tracker(g)) {
-                let tracked = !str_of(g, TRACKS).is_empty();
+                let tracked = has_tracks(g);
                 if tracked && !tracks_match(before, after, *cid, l, g) {
                     clears.push((*cid, l.id, g.uid, true));
                     todo.push((*cid, l.id, g.uid));
@@ -376,6 +401,11 @@ impl Session {
             (Some(res), None) if !st.cancelled => {
                 let (cid, lid, uid) = (job.comp, job.layer, job.effect);
                 let (key, skey) = (job.key.clone(), job.solve_key.clone());
+                // Written, they would take the place of the tracks or the solve that undo brought back.
+                if is_outdated(&self.project, (cid, lid, uid), &key, &skey, res.tracks.is_none()) {
+                    self.drop_camera_result((cid, lid, uid));
+                    return true;
+                }
                 let tracks_json = res.tracks.as_ref().map(CameraTracks::to_json);
                 let (solve_json, method, avg, msg, failed) = match &res.solve {
                     Ok(s) => (
@@ -432,13 +462,38 @@ impl Session {
         true
     }
 
+    /// Queue the tracker again in place of writing a result that no longer fits it.
+    fn drop_camera_result(&mut self, target: (ItemId, LayerId, Uid)) {
+        if !self.camera_pending.contains(&target) {
+            self.camera_pending.push(target);
+        }
+        self.events.push(Event::Toast { message: "3D Camera Tracker: the input or the settings changed while analysing".into(), error: false });
+        self.bump();
+    }
+
+    /// For a worker's result, before it is merged into the effect: drop it when the tracks the
+    /// job started from (in `base`, the effect as it was then) are gone, as its solve would be
+    /// left without them. Returns whether it was dropped.
+    pub(crate) fn drop_solve_without_tracks(&mut self, target: (ItemId, LayerId, Uid), base: &PropGroup) -> bool {
+        let (comp, layer, effect) = target;
+        let live = self.project.comp(comp).and_then(|c| c.layer(layer)).and_then(|l| l.props.find_group(effect));
+        let gone = has_tracks(base) && live.is_some_and(|g| !has_tracks(g));
+        if gone {
+            self.drop_camera_result(target);
+        }
+        gone
+    }
+
     /// Frontends call this every frame: finishes analyses and (with `auto`) starts queued
     /// (re-)analyses in the background, like After Effects.
     pub fn poll_camera(&mut self, auto: bool) -> bool {
         let changed = self.poll_camera_job();
         if auto && self.camera_job.is_none() && self.offloaded(JobKind::Camera).is_none() {
-            while let Some((c, l, e)) = self.camera_pending.first().copied() {
-                self.camera_pending.remove(0);
+            loop {
+                let (mut pending, mut held) = (std::mem::take(&mut self.camera_pending), std::mem::take(&mut self.camera_held));
+                let next = super::next_to_analyse(self, &mut pending, &mut held, is_solved);
+                (self.camera_pending, self.camera_held) = (pending, held);
+                let Some((c, l, e)) = next else { break };
                 if self.start_camera(c, l, e, false).is_ok() {
                     return true;
                 }
