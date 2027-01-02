@@ -135,8 +135,9 @@ cp "$WORK/bin/effectcraft" "$APP/Contents/MacOS/EffectCraft"
 # executable and registers `effectcraft-cli mcp` for agents.
 cp "$WORK/bin/effectcraft-cli" "$APP/Contents/MacOS/effectcraft-cli"
 cp "$ROOT/assets/app-icon/effectcraft.icns" "$APP/Contents/Resources/EffectCraft.icns"
-# Required embedded-font notices are independent of optional font inputs.
-cp "$ROOT/NOTICE" "$APP/Contents/Resources/NOTICE"
+# Required embedded-font notices are independent of optional font inputs. The licence texts NOTICE
+# names go with it, as in the CLI zip.
+cp "$ROOT/NOTICE" "$ROOT/LICENSE-MIT" "$ROOT/LICENSE-APACHE" "$APP/Contents/Resources/"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHORT_VERSION@/$SHORT_VERSION/g" \
   -e "s/@BUILD_SHA@/${EFFECTCRAFT_BUILD_SHA:-unknown}/g" \
   "$HERE/Info.plist.in" >"$APP/Contents/Info.plist"
