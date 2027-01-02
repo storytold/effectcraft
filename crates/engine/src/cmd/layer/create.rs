@@ -346,6 +346,35 @@ fn set_anchor(l: &mut Layer, pos: Option<[f64; 2]>) {
     }
 }
 
+/// `length` of a source as frames at `rate`: every frame at whose start the source still has a
+/// picture, so a clip that ends inside a frame keeps its last one. A rest of up to a millisecond
+/// (or a hundredth of a frame, if that is longer) is a rounded clock, not a picture: common
+/// Matroska files state their length in whole milliseconds.
+pub(crate) fn covering_frames(rate: effectcraft_time::FrameRate, length: Tick) -> Tick {
+    let end = Tick(length.0.saturating_sub(rounded_clock(rate)));
+    let frame = rate.frame_at(end);
+    rate.tick_of(if rate.tick_of(frame) < end { frame.saturating_add(1) } else { frame })
+}
+
+/// The longest rest of a source's length that is a rounded clock at `rate` (see [`covering_frames`]).
+fn rounded_clock(rate: effectcraft_time::FrameRate) -> i64 {
+    let frame_length = rate.frame_duration().0;
+    (frame_length / 100).max(effectcraft_time::TICKS_PER_SECOND / 1000).min(frame_length / 2)
+}
+
+/// [`covering_frames`] of what `item` plays for, `length` in all. Looped footage states one play's
+/// length with its own rounded clock, so that rest is taken off every play before they are added.
+pub(crate) fn source_frames(rate: effectcraft_time::FrameRate, item: &effectcraft_project::Item, length: Tick) -> Tick {
+    match &item.kind {
+        ItemKind::Footage(f) if f.kind != effectcraft_project::FootageKind::Still => {
+            let whole = rate.tick_of(rate.frame_at(f.duration));
+            let one = if f.duration.0.saturating_sub(whole.0) <= rounded_clock(rate) { whole } else { f.duration };
+            covering_frames(rate, Tick(one.0.saturating_mul(i64::from(f.loop_count.max(1)))))
+        }
+        _ => covering_frames(rate, length),
+    }
+}
+
 pub(super) fn add_item(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
     let item = item_p(s, p, "item")?.or_else(|| s.state.project_selection.first().copied()).ok_or_else(|| bad("layer.addItem", "missing `item`"))?;
@@ -400,7 +429,10 @@ pub(super) fn add_item(s: &mut Session, p: &Value) -> Result<Value> {
         l.in_point = start;
         // Footage and precomps keep their full length past the comp's end (After Effects); items
         // without a duration (solids, comp-length stills) end with the comp.
-        let end = dur.map_or((start + comp.duration).min(comp.duration), |d| start + d);
+        let end = match dur {
+            Some(d) => start + source_frames(fr, &it, d),
+            None => covering_frames(fr, (start + comp.duration).min(comp.duration)),
+        };
         l.out_point = fr.snap_nearest(end).max(start + fr.frame_duration());
         // `in` / `out` are comp times like `layer.timing`'s; each keeps at least one frame.
         let fd = fr.frame_duration();
