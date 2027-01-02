@@ -7,6 +7,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, str_p};
+use crate::prefs::Prefs;
 use crate::{EngineError, Result, Session};
 
 /// Commands that can't run inside a batch (they nest batches or discard the history the batch
@@ -93,7 +94,8 @@ fn substitute(v: &Value, results: &[Value]) -> Result<Value> {
 /// steps are folded into one undo step named `label` (default "Batch"). With the default
 /// `atomic: true`, a failing step restores the project, history and editor state, drops the
 /// events the batch published, sanitizes the editor against the failing intermediate state (so
-/// no pre-batch IME token is revived) and keeps the higher process IME revision; with
+/// no pre-batch IME token is revived) and keeps the higher process IME revision. What already left
+/// the project stays, and the error names it ([`survivors`]); with
 /// `atomic: false` the steps before the failure stay applied. Either way the error names the
 /// failing step and command.
 fn batch(s: &mut Session, p: &Value) -> Result<Value> {
@@ -102,6 +104,9 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let atomic = p.get("atomic").and_then(Value::as_bool).unwrap_or(true);
     let (project, history, state) = (s.project.clone(), s.history.clone(), s.state.clone());
     let (saved, saved_generation) = (s.saved_project.clone(), s.saved_baseline_generation);
+    // Not restored by a rollback: the error reports what the steps changed here.
+    let (path_before, prefs_before) = (s.path.clone(), s.prefs.clone());
+    let mut written: Vec<String> = Vec::new();
     // The state `fold` looks for in the undo stack: the one before the batch's first undo step. A
     // step that replaces the project without an undo step (a plug-in load upgrading the project's
     // plug-in instances) moves it along.
@@ -142,6 +147,13 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
         // rollback or `close_batch` below still ends the transaction (`batch_depth`).
         match crate::guard::guarded("engine.batch step", || run(s, &results)) {
             Ok(r) => {
+                let id = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).unwrap_or_default();
+                if matches!(id, "file.save" | "file.saveAs" | "file.incrementAndSave" | "file.saveCopy" | "file.saveCopyAsXml")
+                    && let Some(path) = r.get("path").and_then(Value::as_str)
+                    && !written.iter().any(|w| w == path)
+                {
+                    written.push(path.to_string());
+                }
                 results.push(r);
                 if undo_top(s) == top_before {
                     snap = s.project.clone();
@@ -172,7 +184,7 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
                     s.ime_revision = s.ime_revision.max(interim_revision);
                     s.plugin_instances_stale();
                     s.bump();
-                    "; the batch was rolled back (nothing changed)".to_string()
+                    format!("; the batch was rolled back (project, history and editor restored){}", survivors(s, &path_before, &prefs_before, &written))
                 } else {
                     finish(s, &snap);
                     // The failing command can have partial effects (a multi-layer command that
@@ -190,6 +202,31 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     }
     finish(s, &snap);
     Ok(json!({"steps": results.len(), "results": results}))
+}
+
+/// What a rolled-back batch leaves behind, for its error: the project files its steps wrote, a new
+/// Save destination and changed settings. Empty when there is none of these. The recent-item lists
+/// are not counted as settings: saving or importing adds to them.
+fn survivors(s: &Session, path_before: &Option<String>, prefs_before: &Prefs, written: &[String]) -> String {
+    let mut left = Vec::new();
+    if !written.is_empty() {
+        left.push(format!("project files written ({})", written.join(", ")));
+    }
+    if s.path != *path_before
+        && let Some(path) = &s.path
+    {
+        left.push(format!("the Save destination (now {path})"));
+    }
+    let mut prefs = s.prefs.clone();
+    prefs.recent_projects.clone_from(&prefs_before.recent_projects);
+    prefs.recent_footage.clone_from(&prefs_before.recent_footage);
+    prefs.recent_presets.clone_from(&prefs_before.recent_presets);
+    prefs.recent_scripts.clone_from(&prefs_before.recent_scripts);
+    prefs.recent_fonts.clone_from(&prefs_before.recent_fonts);
+    if prefs != *prefs_before {
+        left.push("changed settings".to_string());
+    }
+    if left.is_empty() { String::new() } else { format!("; not undone: {}", left.join("; ")) }
 }
 
 /// Fold the undo steps recorded since the project was `snap` into one step called `label`.
@@ -358,6 +395,29 @@ mod tests {
         assert_eq!(s.history.undo.len(), steps_before, "the batches recorded nothing");
         s.execute("prop.set", json!({"layer": "Box", "path": "transform/opacity", "value": 30, "merge": "g"})).unwrap();
         assert_eq!(s.history.undo.len(), steps_before, "the edit merged into the one before the batches");
+    }
+
+    /// A rollback does not take back a Save As or a settings change: the error names them.
+    #[test]
+    fn a_rolled_back_batch_names_what_survived() {
+        let mut s = Session::default();
+        s.execute("comp.new", json!({"name": "B", "width": 100, "height": 100})).unwrap();
+        let fail = json!({"command": "no.suchCommand"});
+        let e = s.execute_checked("engine.batch", json!({"steps": [{"command": "layer.newNull"}, fail.clone()]})).unwrap_err().to_string();
+        assert!(e.contains("rolled back") && !e.contains("not undone"), "{e}");
+
+        let file = std::env::temp_dir().join(format!("effectcraft-batch-survivors-{}.ecproj", std::process::id()));
+        let path = file.to_string_lossy().into_owned();
+        let save = json!({"command": "file.saveAs", "params": {"path": path.clone()}});
+        let e = s.execute_checked("engine.batch", json!({"steps": [save, fail.clone()]})).unwrap_err().to_string();
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(s.path.as_deref(), Some(path.as_str()));
+        assert!(e.contains(&format!("project files written ({path})")) && e.contains(&format!("the Save destination (now {path})")), "{e}");
+        assert!(!e.contains("nothing changed") && !e.contains("changed settings"), "{e}");
+
+        let set = json!({"command": "prefs.set", "params": {"key": "general.undoLevels", "value": 7}});
+        let e = s.execute_checked("engine.batch", json!({"steps": [set, fail]})).unwrap_err().to_string();
+        assert!(e.contains("not undone: changed settings"), "{e}");
     }
 
     /// When the first step fails no step completed, and the error says so without claiming the
