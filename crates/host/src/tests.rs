@@ -716,6 +716,7 @@ fn staged_timeline_movie_fits_its_exact_size_and_fails_one_byte_under() {
     let job = effectcraft_engine::ExportJob {
         strict_footage: false,
         stop: None,
+        measuring: None,
         project: &s.project,
         footage: &effectcraft_engine::render::NoFootage,
         expr: None,
@@ -754,6 +755,7 @@ fn staged_timeline_movie_keeps_render_error_when_the_diagnostic_does_not_fit() {
     let job = effectcraft_engine::ExportJob {
         strict_footage: false,
         stop: None,
+        measuring: None,
         project: &project,
         footage: &effectcraft_engine::render::NoFootage,
         expr: None,

@@ -335,6 +335,10 @@ For native background renders, `renderQueue.pause {}` requests a pause at the
 next output boundary or exporter progress callback. Poll `renderQueue.progress`
 for `stage`, `module` and `segment`. The stage changes from `Pausing` to `Paused`
 when the worker waits. A job can finish before reaching another checkpoint.
+`Measuring` means the job is timing the GPU against the CPU on the first frames it renders. None of
+them is done yet, so `framesDone` is 0, or counts only frames skipped because their files already
+exist. `elapsed` keeps counting and Stop takes effect once the frames being
+rendered are done.
 `FramesComplete` means the exporter reported all frames. Publication can still fail.
 `renderQueue.resume {}` withdraws a pending pause or continues the same open
 export. Stop also wakes a paused worker. Remote workers and inline renders do

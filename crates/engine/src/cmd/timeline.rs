@@ -179,6 +179,7 @@ fn prerender(
     let job = crate::ExportJob {
         strict_footage: false,
         stop: None,
+        measuring: None,
         project: &q,
         footage: cx.footage.as_ref(),
         expr: cx.expr.as_deref(),

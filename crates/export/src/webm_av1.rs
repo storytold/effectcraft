@@ -86,7 +86,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     let parallel = gops.parallel();
     let mut i = 0;
     let mut end = window.movie_end(0, total);
-    let mut pixels = if parallel { Vec::new() } else { batch_frames((i..end).collect()).await };
+    let mut pixels = if parallel { Vec::new() } else { batch_frames((i..end).collect()).await? };
     while i < total {
         let next_end = window.movie_end(end, total);
         if parallel {

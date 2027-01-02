@@ -128,10 +128,14 @@ pub struct JobOptions<'a> {
     /// Stop when neither the continuous vector nor its fallback produced a frame, or a
     /// required movie (footage or proxy) could not be opened or decoded.
     pub strict_footage: bool,
-    /// Render Queue stop requests can arrive after the last progress callback,
+    /// Stops the job. Checked before each frame renders, so a stop doesn't wait for the rest of
+    /// its batch. Render Queue stop requests can also arrive after the last progress callback,
     /// while an export is replacing existing files. HEVC also checks it between
     /// progress callbacks, while it re-encodes a reused group's frames.
     pub stop: Option<&'a std::sync::atomic::AtomicBool>,
+    /// On while the job times the GPU's compositor against the CPU's on the first frames it
+    /// renders. Only frames skipped because their files exist can be reported done by then.
+    pub measuring: Option<&'a std::sync::atomic::AtomicBool>,
     /// The render log written next to the output.
     pub log: RenderLog,
     /// What the log calls the job (e.g. "#2 Main Comp").
@@ -500,7 +504,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                 let path = cx.place(&path, data.len() as u64);
                 cx.write_frame(&path, &data)
             })
-            .await;
+            .await?;
         for r in written {
             bytes += r?;
         }
@@ -660,7 +664,7 @@ async fn gif_export(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_
         let end = (i + window.frames).min(st.total);
         let frames: Vec<std::result::Result<PreparedFrame, craft_gif::write::Error>> = job
             .frames(comp, (i..end).collect(), |_, img| craft_gif::write::prepare_frame(w, h, job.pixels_with(&img, comp, job.output.channels, w, h, false), 10))
-            .await;
+            .await?;
         let t = Instant::now();
         let wrote = frames.into_iter().try_for_each(|frame| {
             clock += cs_per_frame;
