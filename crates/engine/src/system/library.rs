@@ -194,11 +194,15 @@ impl Session {
         self.plugins_dir().map(|d| d.join(LIBRARY_DIR))
     }
 
-    /// Finish what the library's worker did: a toast.
+    /// Finish what the library's worker did: a toast, and the project's instances and frames of the
+    /// effects it registered (the command that started it ended before).
     pub fn poll_library(&mut self) {
         let done = self.library.status.lock().ok().and_then(|mut s| s.done.take());
         if let Some((message, error)) = done {
             self.events.push(crate::Event::Toast { message, error });
+        }
+        if crate::effects::plugin::plugin_count() != self.plugins_seen {
+            self.upgrade_new_plugin_effects();
         }
     }
 }

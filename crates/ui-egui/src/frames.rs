@@ -282,9 +282,9 @@ struct Cached {
     /// (the browser's frames are stored by its frame workers, not from here)
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     files: Option<Arc<ReadFiles>>,
-    /// The disk cache its render started with and that cache's drop generation then: the frame
-    /// is written to that cache only, and only while none of its files was dropped since
-    /// (`None`: rendered without a disk cache, or elsewhere; never written from here).
+    /// The disk cache its render started with and the state then: the frame is written to that
+    /// cache only, and only while none of its files was dropped and no plug-in effect registered
+    /// since (`None`: rendered without a disk cache, or elsewhere; never written from here).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     since: Option<DiskSince>,
     /// When it was last shown or stored, for the memory accountant (`memory::tick`).
@@ -294,21 +294,26 @@ struct Cached {
     render_us: Option<u64>,
 }
 
-/// A disk cache and its drop generation ([`DiskCache::drop_generation`]) when a render started.
+/// A disk cache, its drop generation ([`DiskCache::drop_generation`]) and the number of plug-in
+/// effects registered when a render started.
 #[derive(Clone)]
-struct DiskSince(std::sync::Weak<DiskCache>, u64);
+struct DiskSince {
+    cache: std::sync::Weak<DiskCache>,
+    generation: u64,
+    plugins: usize,
+}
 
 impl DiskSince {
-    /// A marker for the drop generation of `dc` at the time of a render.
-    fn of(dc: &Arc<DiskCache>, generation: u64) -> DiskSince {
-        DiskSince(Arc::downgrade(dc), generation)
+    /// A marker for a render that starts now.
+    fn now(dc: &Arc<DiskCache>) -> DiskSince {
+        DiskSince { cache: Arc::downgrade(dc), generation: dc.drop_generation(), plugins: effectcraft_engine::effects::plugin::plugin_count() }
     }
 
     /// The generation, when `dc` is the cache it was taken from (the weak reference keeps that
-    /// cache's address from being reused by another).
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    /// cache's address from being reused by another) and no plug-in effect registered since: the
+    /// frame may lack that effect, and its key now says it has it.
     fn for_cache(&self, dc: &Arc<DiskCache>) -> Option<u64> {
-        std::ptr::eq(self.0.as_ptr(), Arc::as_ptr(dc)).then_some(self.1)
+        (std::ptr::eq(self.cache.as_ptr(), Arc::as_ptr(dc)) && self.plugins == effectcraft_engine::effects::plugin::plugin_count()).then_some(self.generation)
     }
 }
 
@@ -602,10 +607,17 @@ pub struct RenderSource {
 /// ([`Frames::identity`]).
 type Identity = (u64, Option<Arc<Project>>);
 
-/// Disk-cache content keys ([`disk_cache::comp_content_key`]) of (project revision, comp). They
-/// come from the project in memory alone: the files a frame read are checked by its entry
-/// when it is read (#3184).
-type ContentKeys = Arc<Mutex<HashMap<(u64, u64), u128>>>;
+/// Disk-cache content keys ([`disk_cache::comp_content_key`]) by [`content_slot`]. They come from
+/// the project in memory and the plug-in effects registered: the files a frame read are checked by
+/// its entry when it is read (#3184).
+type ContentKeys = Arc<Mutex<HashMap<(u64, u64, usize), u128>>>;
+
+/// Where [`ContentKeys`] holds the key of `comp` at `revision`. A plug-in effect that registers
+/// changes the key without an edit, so the number registered counts too: a key worked out before
+/// (or while it registered, after [`Frames::clear`]) isn't found any more.
+fn content_slot(revision: u64, comp: u64) -> (u64, u64, usize) {
+    (revision, comp, effectcraft_engine::effects::plugin::plugin_count())
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
@@ -614,9 +626,10 @@ struct ContentKeyJobs {
     pending: VecDeque<(Arc<Project>, u64, u64)>,
 }
 
-/// The content key of `comp` at `revision`, memoised per revision.
+/// The content key of `comp` at `revision`, memoised per [`content_slot`].
 fn content_key(keys: &ContentKeys, project: &Project, revision: u64, comp: u64) -> u128 {
-    if let Some(k) = keys.lock().ok().and_then(|m| m.get(&(revision, comp)).copied()) {
+    let slot = content_slot(revision, comp);
+    if let Some(k) = keys.lock().ok().and_then(|m| m.get(&slot).copied()) {
         return k;
     }
     let k = disk_cache::comp_content_key(project, ItemId(comp));
@@ -624,7 +637,7 @@ fn content_key(keys: &ContentKeys, project: &Project, revision: u64, comp: u64) 
         if m.len() > 256 {
             m.clear();
         }
-        m.insert((revision, comp), k);
+        m.insert(slot, k);
     }
     k
 }
@@ -1428,7 +1441,7 @@ impl Frames {
         }
         #[cfg(not(target_arch = "wasm32"))]
         let content = {
-            let known = self.content_keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&(base.revision, base.comp)).copied();
+            let known = self.content_keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&content_slot(base.revision, base.comp)).copied();
             let Some(content) = known else {
                 self.request_content_key(src.project.clone(), base.revision, base.comp);
                 return vec![];
@@ -1470,7 +1483,7 @@ impl Frames {
         if !dc.accepts_writes() {
             return false;
         }
-        let known = self.content_keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&(base.revision, base.comp)).copied();
+        let known = self.content_keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&content_slot(base.revision, base.comp)).copied();
         let Some(content) = known else {
             self.request_content_key(src.project.clone(), base.revision, base.comp);
             return true;
@@ -2368,11 +2381,11 @@ impl Worker {
             (job, slot)
         };
         let t0 = web_time::Instant::now();
-        // (the drop generation before the frame reads anything: File ▸ Reload Footage meanwhile
-        // makes what it read from a reloaded file stale)
-        let disk =
-            job.src.disk.as_ref().map(|dc| (dc.clone(), frame_disk_key(content_keys, &job.src.project, &job.key, opts_hash(&job.opts)), dc.drop_generation()));
-        let from_disk = disk.as_ref().and_then(|(dc, k, _)| self.disk_frame(dc, *k, &job));
+        // (before the frame reads anything: File ▸ Reload Footage meanwhile makes what it read from
+        // a reloaded file stale, and an effect that registers meanwhile may be missing from it)
+        let since = job.src.disk.as_ref().map(DiskSince::now);
+        let disk = job.src.disk.as_ref().map(|dc| (dc.clone(), frame_disk_key(content_keys, &job.src.project, &job.key, opts_hash(&job.opts))));
+        let from_disk = disk.as_ref().and_then(|(dc, k)| self.disk_frame(dc, *k, &job));
         let disk_hit = from_disk.is_some();
         if disk_hit {
             // Nothing for the GPU to do: another lane may composite meanwhile.
@@ -2392,8 +2405,8 @@ impl Worker {
             },
         };
         let mut files = files;
-        if let Some((dc, _, since)) = &disk
-            && dc.dropped_since(&files, *since)
+        if let (Some((dc, _)), Some(since)) = (&disk, &since)
+            && dc.dropped_since(&files, since.generation)
         {
             // Made of a file as it was before File ▸ Reload Footage dropped it: shown, but its
             // list can't vouch for it, so neither this worker nor `persist_missing` stores it.
@@ -2402,16 +2415,16 @@ impl Worker {
         let files = Arc::new(files);
         // Publish the shared frame and wake the viewer before optional RGBA conversion
         // and compression. Persistence still runs on this worker, using the same snapshot.
-        let since = disk.as_ref().map(|(dc, _, since)| DiskSince::of(dc, *since));
-        self.finish(&job, ci.clone(), Some(files.clone()), since, t0);
+        self.finish(&job, ci.clone(), Some(files.clone()), since.clone(), t0);
         let took_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
         // The GPU's part is done; storing it on disk is the CPU's.
         drop(slot);
         if !disk_hit
-            && let Some((dc, k, since)) = &disk
+            && let Some((dc, k)) = &disk
+            && let Some(since) = since.and_then(|s| s.for_cache(dc))
             // (only a frame that costs more to render again than to read back, #3301)
             && dc.pays_off(ci.bytes(), took_us)
-            && put_disk_frame(dc, *k, &ci, &files, self.virtual_id.as_deref(), *since)
+            && put_disk_frame(dc, *k, &ci, &files, self.virtual_id.as_deref(), since)
             && let Some(ctx) = &self.ctx
         {
             // The frame itself was already presented to the UI by finish().

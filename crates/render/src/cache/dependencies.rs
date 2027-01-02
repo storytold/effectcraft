@@ -35,6 +35,9 @@ impl Dependencies<'_> {
                 self.group(ctx, layer, g, 0)?;
                 // A LUT file edited on disk changes the pixels without an edit (#3493).
                 crate::reads::lut_files(ctx, layer, g).hash(self.h);
+                if let Some(plugin) = super::plugin_version(g) {
+                    plugin.hash(self.h);
+                }
             }
         }
         self.other_times = previous;
