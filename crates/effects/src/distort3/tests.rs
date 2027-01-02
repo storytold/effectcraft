@@ -484,6 +484,18 @@ fn upscale_grows_about_centre() {
 }
 
 #[test]
+fn upscale_draws_a_picture_whose_blur_rounds_below_zero() {
+    // An uneven patch on a transparent layer: past the patch the blur's running sums keep what
+    // they rounded, on either side of zero.
+    let im = crate::util::gen_image(40, 30, |x, y| if x < 12 && y < 9 { [0.1 + ((x * 7 + y * 13) % 17) as f32 / 19.0; 4] } else { [0.0; 4] });
+    let blurred = effectcraft_raster::gaussian_blur(&im, 1.5, 1.5, true);
+    assert!(blurred.data.iter().any(|p| p[3] < 0.0), "the blur gives no alpha below zero: this picture tests nothing");
+    let o = run("ec.distort.upscale", &[("scale", num(300.0)), ("reduceNoise", num(100.0)), ("alpha", Value::Enum(0))], im, &[]);
+    assert!(o.img.data.iter().flatten().all(|v| *v >= 0.0));
+    assert!(o.img.get(15, 12)[3] > 0.3, "the patch is there");
+}
+
+#[test]
 fn twirl_legacy_rotates_inside_radius() {
     let im = img(40, 40);
     let o = run("ec.distort.twirllegacy", &[("angle", num(180.0)), ("radius", num(100.0))], im.clone(), &[]);
