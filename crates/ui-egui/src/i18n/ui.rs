@@ -7219,7 +7219,7 @@ const POLISH: &[(&str, &str)] = &[
     ),
     ("Rescan Fonts", "Przeskanuj czcionki ponownie"),
     ("Building waveform…", "Tworzenie przebiegu fali…"),
-    // AI-assisted clean-room Polish additions from pinned English UI call sites; reviewed by the contributor, a native Polish speaker.
+    // AI-assisted clean-room Polish additions from pinned English UI call sites; initial wording reviewed by the contributor, a native Polish speaker; nine later AI-assisted disk-cache corrections pending personal review.
     ("(no composition)", "(brak kompozycji)"),
     ("A built-in preset has this name", "Istnieje wbudowane ustawienie wstępne o tej nazwie"),
     ("Active Camera ({})", "Aktywna kamera ({})"),
@@ -7256,13 +7256,13 @@ const POLISH: &[(&str, &str)] = &[
     ("Delete Preset", "Usuń ustawienie wstępne"),
     (
         "Delete the disk cache ({})? Its frames, layers, mattes and planes are made again when they are needed.",
-        "Usunąć pamięć dyskową ({})? Klatki, warstwy, maski i płaszczyzny zostaną odtworzone w razie potrzeby.",
+        "Wyczyścić pamięć podręczną na dysku ({})? Klatki, warstwy, maski i płaszczyzny zostaną odtworzone w razie potrzeby.",
     ),
     (
         "Delete the disk cache? Its frames, layers, mattes and planes are made again when they are needed.",
-        "Usunąć pamięć dyskową? Klatki, warstwy, maski i płaszczyzny zostaną odtworzone w razie potrzeby.",
+        "Wyczyścić pamięć podręczną na dysku? Klatki, warstwy, maski i płaszczyzny zostaną odtworzone w razie potrzeby.",
     ),
-    ("Disk cache limit in effect: {} MB", "Obowiązujący limit pamięci dyskowej: {} MB"),
+    ("Disk cache limit in effect: {} MB", "Obowiązujący limit pamięci podręcznej na dysku: {} MB"),
     ("Drop file to import", "Upuść plik, aby go zaimportować"),
     ("Drop {} files to import", "Upuść pliki, aby je zaimportować (liczba: {})"),
     ("Effect Controls is locked to {}", "Panel Ustawienia efektów jest przypięty do warstwy {}"),
@@ -7273,11 +7273,11 @@ const POLISH: &[(&str, &str)] = &[
     ),
     (
         "Empty the memory caches and delete the disk cache ({})? Its frames, layers, mattes and planes are made again when they are needed.",
-        "Opróżnić pamięć podręczną w RAM i usunąć pamięć dyskową ({})? Klatki, warstwy, maski i płaszczyzny zostaną odtworzone w razie potrzeby.",
+        "Opróżnić pamięć podręczną w RAM i wyczyścić pamięć podręczną na dysku ({})? Klatki, warstwy, maski i płaszczyzny zostaną odtworzone w razie potrzeby.",
     ),
     (
         "Empty the memory caches and delete the disk cache? Its frames, layers, mattes and planes are made again when they are needed.",
-        "Opróżnić pamięć podręczną w RAM i usunąć pamięć dyskową? Klatki, warstwy, maski i płaszczyzny zostaną odtworzone w razie potrzeby.",
+        "Opróżnić pamięć podręczną w RAM i wyczyścić pamięć podręczną na dysku? Klatki, warstwy, maski i płaszczyzny zostaną odtworzone w razie potrzeby.",
     ),
     (
         "Empty the memory caches and discard the snapshot? Frames render again when they are needed.",
@@ -7285,11 +7285,11 @@ const POLISH: &[(&str, &str)] = &[
     ),
     (
         "Empty the memory caches, delete the disk cache ({}) and discard the snapshot? Its frames, layers, mattes and planes are made again when they are needed.",
-        "Opróżnić pamięć podręczną w RAM, usunąć pamięć dyskową ({}) i odrzucić migawkę? Klatki, warstwy, maski i płaszczyzny zostaną odtworzone w razie potrzeby.",
+        "Opróżnić pamięć podręczną w RAM, wyczyścić pamięć podręczną na dysku ({}) i odrzucić migawkę? Klatki, warstwy, maski i płaszczyzny zostaną odtworzone w razie potrzeby.",
     ),
     (
         "Empty the memory caches, delete the disk cache and discard the snapshot? Its frames, layers, mattes and planes are made again when they are needed.",
-        "Opróżnić pamięć podręczną w RAM, usunąć pamięć dyskową i odrzucić migawkę? Klatki, warstwy, maski i płaszczyzny zostaną odtworzone w razie potrzeby.",
+        "Opróżnić pamięć podręczną w RAM, wyczyścić pamięć podręczną na dysku i odrzucić migawkę? Klatki, warstwy, maski i płaszczyzny zostaną odtworzone w razie potrzeby.",
     ),
     (
         "Empty the memory caches? Frames render again when they are needed.",
@@ -7352,7 +7352,7 @@ const POLISH: &[(&str, &str)] = &[
     ("No preview", "Brak podglądu"),
     (
         "No room left: nothing is written to the disk cache until disk space is freed.",
-        "Brak wolnego miejsca: nic nie będzie zapisywane w pamięci dyskowej, dopóki nie zwolni się miejsca na dysku.",
+        "Brak wolnego miejsca: nic nie będzie zapisywane w pamięci podręcznej na dysku, dopóki nie zwolni się miejsca na dysku.",
     ),
     ("Nothing is downloaded until you fetch the catalog.", "Nic nie zostanie pobrane, dopóki nie pobierzesz katalogu."),
     ("Object {}", "Obiekt {}"),
@@ -7416,7 +7416,7 @@ const POLISH: &[(&str, &str)] = &[
     ("Test catalog: {} (Refresh returns to the community catalog)", "Katalog testowy: {} (Odśwież wraca do katalogu społeczności)"),
     ("The Plug-in Library is available in the desktop app.", "Biblioteka wtyczek jest dostępna w aplikacji komputerowej."),
     ("The catalog lists no plug-ins yet.", "Katalog nie zawiera jeszcze żadnych wtyczek."),
-    ("The disk cache is off, so there is nothing to delete.", "Pamięć dyskowa jest wyłączona, więc nie ma czego usuwać."),
+    ("The disk cache is off, so there is nothing to delete.", "Pamięć podręczna na dysku jest wyłączona, więc nie ma czego usuwać."),
     (
         "The original mask is no longer available. The dialog was closed without changes.",
         "Oryginalna maska nie jest już dostępna. Okno dialogowe zamknięto bez zmian.",

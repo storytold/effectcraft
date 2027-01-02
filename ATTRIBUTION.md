@@ -208,4 +208,4 @@ FilmCraft's still reader, which EffectCraft builds in, uses craft-libs' `craft-i
 
 ## Polish interface catalog
 
-`crates/ui-egui/src/i18n/ui.rs` (173 new Polish UI entries: 5 initial and 168 follow-up) contains original clean-room wording by @wojko6 with OpenAI ChatGPT assistance, based on EffectCraft's own English strings and source call sites. No other product's localization was consulted or copied. @wojko6 personally reviewed the Polish wording as a native Polish speaker. Maintainer review and full application testing are pending. MIT OR Apache-2.0.
+`crates/ui-egui/src/i18n/ui.rs` (173 new Polish UI entries: 5 initial and 168 follow-up) contains original clean-room wording by @wojko6 with OpenAI ChatGPT assistance, based on EffectCraft's own English strings and source call sites. No other product's localization was consulted or copied. @wojko6 personally reviewed the initial Polish wording as a native Polish speaker. Nine later AI-assisted disk-cache terminology corrections are pending his personal review. Maintainer review and full application testing are pending. MIT OR Apache-2.0.
