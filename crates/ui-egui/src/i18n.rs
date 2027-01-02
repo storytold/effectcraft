@@ -8997,7 +8997,7 @@ const BOSNIAN: &[(&str, &str, &str)] = &[
     ("comp.new", "New Composition...", "Nova kompozicija..."),
     ("comp.settings", "Composition Settings...", "Postavke kompozicije..."),
     ("comp.setPosterTime", "Set Poster Time", "Postavi vrijeme plakata"),
-    ("comp.trimToWorkArea", "Trim Comp to Work Area", "Orezi kompoziciju na radno području"),
+    ("comp.trimToWorkArea", "Trim Comp to Work Area", "Skrati kompoziciju na radno područje"),
     ("comp.cropToRegionOfInterest", "Crop Comp to Region of Interest", "Izreži kompoziciju po regiji interesa"),
     ("comp.cropToLayerBounds", "Crop Comp to Selected Layer(s) Bounds", "Izreži kompoziciju po granicama označenih slojeva"),
     ("render.addOutputModule", "Add Output Module", "Dodaj modul izlaza"),
