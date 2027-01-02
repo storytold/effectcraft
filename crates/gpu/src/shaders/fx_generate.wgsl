@@ -85,9 +85,10 @@ fn gen_radial_blur(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Edge samples repeat (raster::radial_blur).
         let hi = vec2<f32>(f32(dims.x), f32(dims.y)) - vec2<f32>(0.5);
         let sc = clamp(s, vec2<f32>(0.5), max(hi, vec2<f32>(0.5)));
-        acc += sample_bilinear(src, sc.x, sc.y);
+        // raster::RADIAL_BLUR_MAX_SAMPLES: the sum of very bright samples must not overflow.
+        acc += sample_bilinear(src, sc.x, sc.y) / 256.0;
     }
-    textureStore(out, p, acc / f32(n));
+    textureStore(out, p, acc / (f32(n) / 256.0));
 }
 
 // ---------------------------------------------------------------- CC Radial Fast Blur

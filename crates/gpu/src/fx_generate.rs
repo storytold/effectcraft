@@ -91,13 +91,13 @@ fn radial_blur(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
         return Some(b);
     }
     // The CPU's samples (`raster::radial_blur`).
-    let n = effectcraft_raster::RADIAL_BLUR_SAMPLES;
+    let n = effectcraft_raster::radial_blur_samples(b.img.width, b.img.height, c, amount, zoom);
     let mut data = Vec::with_capacity(2 * n);
     for i in 0..n {
         if zoom {
-            data.push(effectcraft_raster::radial_blur_zoom_scale(i, amount) as f32);
+            data.push(effectcraft_raster::radial_blur_zoom_scale(i, n, amount) as f32);
         } else {
-            let (s, c) = effectcraft_raster::radial_blur_spin_degrees(i, amount).to_radians().sin_cos();
+            let (s, c) = effectcraft_raster::radial_blur_spin_degrees(i, n, amount).to_radians().sin_cos();
             data.extend([s as f32, c as f32]);
         }
     }

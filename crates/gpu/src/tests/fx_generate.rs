@@ -2,10 +2,11 @@
 
 use effectcraft_keyframe::Value;
 use effectcraft_project::BitDepth;
+use effectcraft_raster::Image;
 use effectcraft_render::RenderOpts;
 use effectcraft_time::Tick;
 
-use crate::tests::{Scene, c, check, compare_at, effect_case, n, opts, set};
+use crate::tests::{Scene, c, check, compare_at, direct_renders_on, effect_case, n, opts, set};
 
 fn e(v: u32) -> Value {
     Value::Enum(v)
@@ -27,6 +28,14 @@ fn radial_blur() {
     // Amount's largest value, 1000 (#3467): Spin over ±500°, Zoom from the centre outwards.
     effect_case("ec.blur.radial", &[("amount", n(1000.0)), ("center", pt(20.3, 14.7))]);
     effect_case("ec.blur.radial", &[("amount", n(1000.0)), ("type", e(1)), ("center", pt(20.3, 14.7)), ("antialiasing", e(1))]);
+    // The sum of many very bright samples stays finite.
+    for ty in 0..2 {
+        for r in direct_renders_on("ec.blur.radial", &[("amount", n(1000.0)), ("type", e(ty))], false, |w, h| Image::filled(w, h, [1e37, 1e37, 1e37, 1.0])) {
+            for (backend, img) in [("CPU", &r.cpu.img), ("GPU", &r.gpu.img)] {
+                assert!(img.data.iter().all(|p| (p[0] / 1e37 - 1.0).abs() < 1e-3), "type {ty} at {}: {backend} {:?}", r.scale, img.get(5, 5));
+            }
+        }
+    }
 }
 
 #[test]
