@@ -272,12 +272,22 @@
   list.helpTip = "Click a preset to apply it to the selected keyframes";
 
   // The working curve in the normalised value graph: keys at (0, 0) and (1, 1).
-  var graph = ui.add("group");
+  var graph = ui.add("group", undefined, undefined, { name: "curveGraph" });
   graph.preferredSize = [220, 110];
+  graph.helpTip = "Drag a handle or edit the influence and speed fields, then click Apply";
+  var lo = -0.35, hi = 1.35, m = 10;
+  var points = [], drag = null;
   graph.onDraw = function () {
     var g = this.graphics, w = this.size.width, h = this.size.height;
-    var lo = -0.35, hi = 1.35, m = 10;
     var at = function (x, v) { return [m + (w - 2 * m) * x, h - m - (h - 2 * m) * (v - lo) / (hi - lo)]; };
+    // Fit typed tangents outside the default view. Keep this mapping fixed while
+    // dragging so the handle stays under the pointer.
+    if (!drag) {
+      var outY = working.outSpeed * working.outInfluence / 100;
+      var inY = 1 - working.inSpeed * working.inInfluence / 100;
+      lo = Math.min(-0.35, outY, inY);
+      hi = Math.max(1.35, outY, inY);
+    }
     var frame = g.newPen(g.PenType.SOLID_COLOR, [0.5, 0.5, 0.5, 0.6], 1);
     g.newPath();
     g.rectPath(0, 0, w, h);
@@ -311,7 +321,64 @@
       else g.lineTo(q[0], q[1]);
     }
     g.strokePath(accent);
+    points = [p1, p2];
+    var dot = g.newBrush(g.BrushType.SOLID_COLOR, [0.95, 0.95, 0.95, 1]);
+    for (var i = 0; i < points.length; i++) {
+      g.newPath();
+      g.ellipsePath(points[i][0] - 4, points[i][1] - 4, 8, 8);
+      g.fillPath(dot);
+    }
   };
+
+  graph.addEventListener("mousedown", function (e) {
+    if (e.button !== 0) return;
+    drag = null;
+    var nearest = 9 * 9;
+    for (var i = 0; i < points.length; i++) {
+      var dx = points[i][0] - e.clientX, dy = points[i][1] - e.clientY;
+      var distance = dx * dx + dy * dy;
+      if (distance <= nearest) {
+        nearest = distance;
+        drag = { incoming: i === 1, dx: dx, dy: dy, x: e.clientX, y: e.clientY };
+      }
+    }
+  });
+
+  // Invert the drawing transform. Measure the incoming tangent from the far key.
+  // Make a new curve so a drag never overwrites the selected preset.
+  function dragHandle(e) {
+    if (!drag || (drag.x === e.clientX && drag.y === e.clientY)) return;
+    var w = graph.size.width - 2 * m, h = graph.size.height - 2 * m;
+    if (w <= 0 || h <= 0) return;
+    drag.x = e.clientX;
+    drag.y = e.clientY;
+    var x = (e.clientX + drag.dx - m) / w;
+    var y = hi - (e.clientY + drag.dy - m) / h * (hi - lo);
+    y = Math.max(lo, Math.min(hi, y));
+    var fraction = Math.max(MIN_INFLUENCE / 100, Math.min(1, drag.incoming ? 1 - x : x));
+    var speed = (drag.incoming ? 1 - y : y) / fraction;
+    var c = drag.incoming
+      ? curve(working.outInfluence, working.outSpeed, fraction * 100, speed)
+      : curve(fraction * 100, speed, working.inInfluence, working.inSpeed);
+    // Only update the dragged side. Apply reads the fields, so formatting the
+    // other side here would round values the user typed.
+    working = sanitized(c);
+    if (drag.incoming) {
+      inInfluence.text = round(working.inInfluence, 10);
+      inSpeed.text = round(working.inSpeed, 10);
+    } else {
+      outInfluence.text = round(working.outInfluence, 10);
+      outSpeed.text = round(working.outSpeed, 10);
+    }
+  }
+  graph.addEventListener("mousemove", function (e) {
+    if (e.buttons & 1) dragHandle(e);
+  });
+  graph.addEventListener("mouseup", function (e) {
+    if (e.button !== 0) return;
+    dragHandle(e);
+    drag = null;
+  });
 
   function field(row, label, name) {
     row.add("statictext", undefined, label);

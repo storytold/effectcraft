@@ -136,8 +136,9 @@ rest), so one curve fits any duration and change of value.
   playing as it did (a Hold stays a Hold). Roving keyframes are skipped, and the status says how
   many: they pass speed straight through, so an ease on one wouldn't play (turn off Roving to
   ease it). The keys stay selected, so you can try another.
-* The drawing shows the working curve; type its numbers (Out % and Speed, In % and Speed) and
-  click Apply, or click From Keys to read the curve between the first selected pair of neighbouring keys.
+* Drag either graph handle to preview the working curve and update its influence and speed.
+  You can also type the values in the Out % and Speed or In % and Speed fields. Click Apply to
+  update the selected keys, or From Keys to read the curve between the first selected pair of neighbouring keys.
 * Save keeps the working curve under the typed name (replacing a preset of that name); Rename
   and Delete act on the selected preset of your own. The twelve built-in presets can't change.
 * User presets are kept with `app.settings` (section `Ease Presets`, key `userPresets`, in
