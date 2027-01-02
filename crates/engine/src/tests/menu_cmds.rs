@@ -1123,6 +1123,41 @@ fn work_area_stays_ordered_when_the_start_passes_the_end() {
 }
 
 #[test]
+fn trimming_a_comp_to_its_work_area_leaves_the_layers_outside_it_whole() {
+    let mut s = comp_640x360();
+    let ids = [(0.0, 1.0), (1.0, 5.0), (6.0, 8.0)].map(|(start, end)| {
+        let id = solid(&mut s, "#ff0000");
+        s.execute("layer.timing", json!({"layers": [id], "in": start, "out": end})).unwrap();
+        id
+    });
+    s.execute("comp.workArea", json!({"start": 2.0, "end": 4.0})).unwrap();
+    s.execute("comp.trimToWorkArea", json!({})).unwrap();
+    let spans = ids.map(|id| (layer(&s, id).in_point.seconds(), layer(&s, id).out_point.seconds()));
+    assert_eq!(spans, [(-2.0, -1.0), (0.0, 2.0), (4.0, 6.0)]);
+}
+
+#[test]
+fn trimming_a_comp_to_its_work_area_keeps_its_markers_poster_and_current_time_on_their_frames() {
+    let last = 2.0 - 1.0 / 30.0;
+    for (time, trimmed) in [(0.5, 0.0), (3.0, 1.0), (8.0, last)] {
+        let mut s = comp_640x360();
+        for time in [1.0, 3.0, 6.0] {
+            s.execute("markers.set", json!({"new": true, "time": time})).unwrap();
+        }
+        s.execute("comp.workArea", json!({"start": 2.0, "end": 4.0})).unwrap();
+        s.execute("time.set", json!({"time": time})).unwrap();
+        s.execute("comp.setPosterTime", json!({})).unwrap();
+        s.execute("comp.trimToWorkArea", json!({})).unwrap();
+        let c = s.active_comp().unwrap();
+        let markers: Vec<f64> = c.markers.iter().map(|m| m.time.seconds()).collect();
+        assert_eq!(markers, [-1.0, 1.0, 4.0]);
+        for t in [s.time(), c.poster_time] {
+            assert!((t.seconds() - trimmed).abs() < 1e-9, "{time} s became {} s", t.seconds());
+        }
+    }
+}
+
+#[test]
 fn label_group_purge_and_edit_original() {
     crate::tests::roto::hold_roto_cache_test_lock();
     let mut s = comp_640x360();
