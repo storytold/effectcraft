@@ -10,6 +10,14 @@ struct State {
     numeric: Option<(Id, u64)>,
     offset: Vec2,
     pending: Option<(Pos2, Pos2)>,
+    /// The real pointer's last position.
+    last: Option<Pos2>,
+    /// When the pending warp's wait began (egui's time): the first frame after it that still stands at an edge, as a warp goes out at a
+    /// frame's end.
+    #[cfg(any(not(target_arch = "wasm32"), test))]
+    waits_since: Option<f64>,
+    /// The offset the drag ended with, for the frame of its last step ([`wrapped_by`]).
+    ended: Vec2,
     /// A number scrub ends its Undo group when it ends; a viewer drag keeps its own merge key.
     closes_undo: bool,
     /// The gesture runs on the middle button.
@@ -25,9 +33,14 @@ impl State {
 
     /// Move an event's position onto the continuous drag line. Rebase first when the OS has
     /// acknowledged a warp: events from before it must not count as another monitor-width move.
+    /// A landed warp is a leap from the side it left to the other one. A hand that crosses the
+    /// screen by itself, in steps under a quarter of it, is past the middle before it is nearer to
+    /// the target than to its last position, so after a lost warp it is not taken for the landing.
     fn shift(&mut self, p: &mut Pos2) {
+        let last = self.last.replace(*p);
         if let Some((from, to)) = self.pending
             && p.distance_sq(to) < p.distance_sq(from)
+            && last.is_none_or(|last| last.distance_sq(from) < last.distance_sq(to) && p.distance_sq(to) < p.distance_sq(last))
         {
             self.offset += from - to;
             self.pending = None;
@@ -35,6 +48,11 @@ impl State {
         *p += self.offset;
     }
 }
+
+/// How long a warp gets to land, in seconds. A hand that moves after that while the pointer still
+/// stands at the edge shows that the warp was lost (a position already on its way can undo it).
+#[cfg(any(not(target_arch = "wasm32"), test))]
+const WARP_LANDS: f64 = 0.25;
 
 /// The temp-data id of the [`State`] that tracks a scrub across monitor edges.
 fn state_id() -> Id {
@@ -147,6 +165,13 @@ pub(crate) fn track_viewer(response: &Response, button: PointerButton) {
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn track_viewer(_response: &Response, _button: PointerButton) {}
+
+/// How far the tracked drag's continuous line is from the real pointer: zero until the drag wraps,
+/// then the screens it has crossed, pointing the way it left. Holds in the frame that ends the drag too.
+pub(crate) fn wrapped_by(ctx: &Context) -> Vec2 {
+    let state = ctx.data(|d| d.get_temp::<State>(state_id())).unwrap_or_default();
+    state.offset + state.ended
+}
 
 /// Keep egui's drag coordinates continuous while the visible native pointer wraps.
 /// Rebase only when the OS acknowledges a successful warp: queued events from before
@@ -264,6 +289,7 @@ pub(crate) fn prepare_input(ctx: &Context, raw: &mut RawInput, injected: bool) -
             return committed && !was_active;
         }
         *state = State {
+            ended: if real_pos.is_some() { state.offset } else { Vec2::ZERO },
             #[cfg(any(not(target_arch = "wasm32"), test))]
             disabled: touch,
             ..Default::default()
@@ -298,21 +324,36 @@ fn finish_frame(ctx: &Context, bounds: Rect, warp: impl FnOnce(Pos2) -> Option<P
     let state = ctx.data(|d| d.get_temp::<State>(state_id())).unwrap_or_default();
     let active = state.numeric.is_some_and(|(id, pass)| pass == ctx.cumulative_pass_nr() && ctx.is_being_dragged(id));
     let button = state.button();
-    let (down, focused, virtual_pos) = ctx.input(|i| (i.pointer.button_down(button), i.focused, i.pointer.latest_pos()));
+    let (down, focused, virtual_pos, now, moved) = ctx.input(|i| {
+        // Raw motion too: Windows and X11 send no position while the pointer stands against the edge.
+        let moved = i.events.iter().any(|e| matches!(e, Event::PointerMoved(_) | Event::MouseMoved(_)));
+        (i.pointer.button_down(button), i.focused, i.pointer.latest_pos(), i.time, moved)
+    });
     if !active || !down || !focused {
         ctx.data_mut(|d| d.remove::<State>(state_id()));
         return;
     }
-    if state.disabled || state.pending.is_some() {
+    if state.disabled {
         return;
     }
     let Some(from) = virtual_pos.map(|p| p - state.offset) else { return };
     let Some(to) = wrap_target(from, bounds) else { return };
+    // A lost warp is asked for again, and only a movement shows the loss: macOS sends no position
+    // for a warp, so a resting hand's last one stays at the edge. Whichever of the two warps lands
+    // is acknowledged once, so neither counts as movement.
+    if state.pending.is_some() {
+        let since = state.waits_since.unwrap_or(now);
+        if !moved || now - since < WARP_LANDS {
+            ctx.data_mut(|d| d.get_temp_mut_or_default::<State>(state_id()).waits_since = Some(since));
+            return;
+        }
+    }
     let destination = warp(to);
     ctx.data_mut(|d| {
         let state = d.get_temp_mut_or_default::<State>(state_id());
         if let Some(to) = destination {
             state.pending = Some((from, to));
+            state.waits_since = None;
         } else {
             // Unsupported backends keep ordinary dragging; do not retry/log every frame.
             state.disabled = true;
@@ -323,7 +364,42 @@ fn finish_frame(ctx: &Context, bounds: Rect, warp: impl FnOnce(Pos2) -> Option<P
     }
 }
 
-/// Native monitor coordinates are physical pixels; egui input uses UI points.
+/// A monitor as the window system reports it: its place and size on the desktop, and the scale
+/// that brings them to the units the desktop is laid out in. macOS lays it out in points, while
+/// winit reports each monitor in that monitor's own pixels and the window in the window's, so
+/// there the scale is the monitor's (the window's); elsewhere everything is in pixels and it is 1.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+#[derive(Clone, Copy)]
+struct Screen {
+    position: [f64; 2],
+    size: [f64; 2],
+    scale: f64,
+}
+
+/// The monitor a drag that began at `press` (UI points in the window) is on, as a rectangle in
+/// the window's UI points: the one of `screens` that holds the press, else `current`. `origin` and
+/// `window_scale` are the window's inner position and its scale, as a [`Screen`]'s, and `ppp` is
+/// the UI's pixels per point.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn screen_bounds(screens: &[Screen], current: Option<Screen>, origin: [f64; 2], window_scale: f64, press: Pos2, ppp: f32) -> Option<Rect> {
+    let usable = |s: f64| if s.is_finite() && s > 0.0 { s } else { 1.0 };
+    let window_scale = usable(window_scale);
+    let per_point = f64::from(ppp) / window_scale;
+    let origin = origin.map(|v| v / window_scale);
+    let press = [origin[0] + f64::from(press.x) * per_point, origin[1] + f64::from(press.y) * per_point];
+    let on_desktop = |s: &Screen| (s.position.map(|v| v / usable(s.scale)), s.size.map(|v| v / usable(s.scale)));
+    let holds = |s: &&Screen| {
+        let (p, size) = on_desktop(s);
+        (0..2).all(|i| press[i] >= p[i] && press[i] <= p[i] + size[i])
+    };
+    let (p, size) = on_desktop(screens.iter().find(holds).or(current.as_ref())?);
+    Some(Rect::from_min_size(
+        pos2(((p[0] - origin[0]) / per_point) as f32, ((p[1] - origin[1]) / per_point) as f32),
+        vec2((size[0] / per_point) as f32, (size[1] / per_point) as f32),
+    ))
+}
+
+/// Monitor and window coordinates are physical pixels; egui input uses UI points ([`screen_bounds`]).
 /// Use the monitor containing the original press, including negative desktop origins.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn finish_native(ctx: &Context, frame: &eframe::Frame) {
@@ -341,22 +417,21 @@ pub(crate) fn finish_native(ctx: &Context, frame: &eframe::Frame) {
         return;
     }
     let Some(press) = ctx.input(|i| i.pointer.press_origin()) else { return };
-    let screen_press = press * ppp + vec2(origin.x as f32, origin.y as f32);
-    let monitor = window
+    let unit = |scale: f64| if cfg!(target_os = "macos") { scale } else { 1.0 };
+    let current = window.current_monitor();
+    let has_current = current.is_some();
+    let mut screens: Vec<Screen> = window
         .available_monitors()
-        .find(|m| {
-            let p = m.position();
-            let s = m.size();
-            Rect::from_min_size(pos2(p.x as f32, p.y as f32), vec2(s.width as f32, s.height as f32)).contains(screen_press)
+        .chain(current)
+        .map(|m| {
+            let (p, size) = (m.position(), m.size());
+            Screen { position: [f64::from(p.x), f64::from(p.y)], size: [f64::from(size.width), f64::from(size.height)], scale: unit(m.scale_factor()) }
         })
-        .or_else(|| window.current_monitor());
-    let Some(monitor) = monitor else { return };
-    let p = monitor.position();
-    let s = monitor.size();
-    let bounds = Rect::from_min_size(
-        pos2((p.x as f64 - origin.x as f64) as f32, (p.y as f64 - origin.y as f64) as f32) / ppp,
-        vec2(s.width as f32, s.height as f32) / ppp,
-    );
+        .collect();
+    // (the current monitor was chained last)
+    let current = if has_current { screens.pop() } else { None };
+    let at = [f64::from(origin.x), f64::from(origin.y)];
+    let Some(bounds) = screen_bounds(&screens, current, at, unit(window.scale_factor()), press, ppp) else { return };
     finish_frame(ctx, bounds, |to| {
         // Reuse winit's physical position type obtained above, now client-relative.
         let mut target = origin;

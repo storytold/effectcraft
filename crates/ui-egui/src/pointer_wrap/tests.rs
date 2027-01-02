@@ -6,6 +6,8 @@ struct Scrub {
     value: f64,
     bounds: Rect,
     time: f64,
+    /// How long a frame takes.
+    pace: f64,
     accept_warp: bool,
     warps: Vec<Pos2>,
     standard: bool,
@@ -15,6 +17,8 @@ struct Scrub {
     angle_rects: Option<(Rect, Rect)>,
     modifiers: Modifiers,
     injected: bool,
+    /// A viewer drag: the value follows the pointer's travel.
+    object: bool,
 }
 
 impl Scrub {
@@ -26,6 +30,7 @@ impl Scrub {
             value: 0.0,
             bounds: Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)),
             time: 0.0,
+            pace: 0.02,
             accept_warp: true,
             warps: Vec::new(),
             standard: false,
@@ -35,11 +40,12 @@ impl Scrub {
             angle_rects: None,
             modifiers: Modifiers::NONE,
             injected: false,
+            object: false,
         }
     }
 
     fn frame(&mut self, events: Vec<Event>, focused: bool) {
-        self.time += 0.02;
+        self.time += self.pace;
         let mut raw =
             RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), time: Some(self.time), events, focused, ..Default::default() };
         raw.events.push(Event::ModifiersChanged(self.modifiers));
@@ -57,6 +63,10 @@ impl Scrub {
                 );
             } else if self.ordinary {
                 ui.interact(Rect::from_min_size(pos2(100.0, 100.0), vec2(60.0, 20.0)), Id::unique("ordinary"), egui::Sense::drag());
+            } else if self.object {
+                let resp = ui.interact(Rect::from_min_size(pos2(100.0, 100.0), vec2(60.0, 20.0)), Id::unique("object"), egui::Sense::drag());
+                track_viewer(&resp, PointerButton::Primary);
+                self.value += f64::from(resp.drag_delta().x);
             } else if self.angle {
                 let (rr, dr, value) = crate::panels::fx_widgets::angle_field(
                     ui,
@@ -274,6 +284,138 @@ fn monitor_rect_can_extend_beyond_the_app_and_have_a_negative_origin() {
     assert_eq!(s.value, value);
     s.move_to(target + vec2(10.0, 0.0));
     assert_eq!(s.value, value + 10.0);
+}
+
+/// A warp can be lost once (a position already on its way is applied after it): a drag left at the edge asks again
+/// after a moment, and whichever warp lands, however late, is no movement.
+#[test]
+fn a_warp_that_got_lost_is_asked_for_again_without_a_jump() {
+    let mut s = Scrub::new();
+    s.object = true;
+    s.begin();
+    let edge = pos2(799.0, 108.0);
+    s.move_to(edge);
+    let (target, value) = (s.warps[0], s.value);
+    for _ in 0..5 {
+        s.move_to(edge);
+    }
+    assert_eq!(s.warps.len(), 1, "a warp gets a moment to land");
+    for _ in 0..15 {
+        s.move_to(edge);
+    }
+    assert_eq!(s.warps, [target, target], "the pointer still stands at the edge: once more");
+    assert_eq!(s.value, value, "asking again moves nothing");
+    s.move_to(target);
+    assert_eq!(s.value, value, "nor does the warp that lands");
+    s.move_to(target + vec2(25.0, 0.0));
+    assert_eq!(s.value, value + 25.0, "and the drag goes on from there");
+}
+
+/// Windows and X11 send no position while the pointer stands still against the edge; only the raw motion of the hand
+/// that keeps pushing arrives, and it shows the loss too.
+#[test]
+fn a_lost_warp_is_asked_for_again_while_the_hand_pushes_into_the_edge() {
+    let mut s = Scrub::new();
+    s.object = true;
+    s.begin();
+    s.move_to(pos2(799.0, 108.0));
+    let (target, value) = (s.warps[0], s.value);
+    for _ in 0..20 {
+        s.frame(vec![Event::MouseMoved(vec2(3.0, 0.0))], true);
+    }
+    assert_eq!(s.warps, [target, target], "the hand still pushes: once more");
+    assert_eq!(s.value, value, "asking again moves nothing");
+    s.move_to(target);
+    assert_eq!(s.value, value, "nor does the warp that lands");
+}
+
+/// A slow frame is no lost warp: the frame after the warp still holds the positions from before it, however late it is.
+#[test]
+fn a_warp_in_slow_frames_is_not_asked_for_twice_at_once() {
+    let mut s = Scrub::new();
+    s.object = true;
+    s.begin();
+    let edge = pos2(799.0, 108.0);
+    s.pace = 0.3;
+    s.move_to(edge);
+    s.move_to(edge);
+    assert_eq!(s.warps.len(), 1, "the first frame after the warp tells nothing about it");
+    s.move_to(edge);
+    assert_eq!(s.warps.len(), 2, "the next one does");
+}
+
+/// After a lost warp a hand that turns back crosses the whole screen, in small steps or large ones: no position on the way
+/// is the landing, and the opposite edge asks for a jump of its own.
+#[test]
+fn a_hand_that_turns_back_after_a_lost_warp_crosses_the_screen_without_a_jump() {
+    for step in [5.0_f32, 70.0] {
+        let mut s = Scrub::new();
+        s.object = true;
+        s.begin();
+        let right = pos2(799.0, 108.0);
+        s.move_to(right);
+        let value = s.value;
+        let mut x = right.x;
+        while x > 1.0 {
+            x = (x - step).max(1.0);
+            s.move_to(pos2(x, 108.0));
+            assert_eq!(s.value, value - f64::from(right.x - x), "steps of {step}, at {x}");
+        }
+        let value = s.value;
+        for _ in 0..20 {
+            s.move_to(pos2(x, 108.0));
+        }
+        assert_eq!(s.warps.len(), 2, "steps of {step}: the left edge asks for its own jump");
+        let target = s.warps[1];
+        assert!(target.x > s.bounds.center().x, "to the right side");
+        assert_eq!(s.value, value, "asking moves nothing");
+        s.move_to(target);
+        assert_eq!(s.value, value, "nor does landing");
+    }
+}
+
+/// A hand that left the edge by itself before the warp landed gets no second warp from the middle of the screen.
+#[test]
+fn a_lost_warp_is_not_asked_for_again_away_from_the_edge() {
+    let mut s = Scrub::new();
+    s.object = true;
+    s.begin();
+    s.move_to(pos2(799.0, 108.0));
+    let value = s.value;
+    for _ in 0..40 {
+        s.move_to(pos2(700.0, 108.0));
+    }
+    assert_eq!(s.warps.len(), 1);
+    assert_eq!(s.value, value - 99.0);
+}
+
+/// A hand that rests after a warp sends no position at all (macOS sends none for the warp), so the
+/// last one still stands at the edge: that is no lost warp, and it is not asked for again.
+#[test]
+fn a_resting_hand_after_a_warp_is_not_warped_again() {
+    let mut s = Scrub::new();
+    s.object = true;
+    s.begin();
+    s.move_to(pos2(799.0, 108.0));
+    for _ in 0..40 {
+        s.frame(vec![], true);
+    }
+    assert_eq!(s.warps.len(), 1);
+}
+
+/// A screen of scale 2 with a scale 1 screen to its right, as macOS reports them: each in its own
+/// pixels. A drag in a window on either one is bounded by that screen. Compared as reported, the
+/// first screen's rectangle reaches far over its neighbour and takes its drags.
+#[test]
+fn a_drag_is_bounded_by_the_screen_it_is_on_when_the_scales_differ() {
+    let sharp = Screen { position: [0.0, 0.0], size: [3024.0, 1964.0], scale: 2.0 };
+    let plain = Screen { position: [1512.0, 0.0], size: [1920.0, 1080.0], scale: 1.0 };
+    let press = pos2(50.0, 50.0);
+    let on_plain = screen_bounds(&[sharp, plain], None, [1600.0, 100.0], 1.0, press, 1.0).unwrap();
+    assert_eq!(on_plain.translate(vec2(1600.0, 100.0)), Rect::from_min_size(pos2(1512.0, 0.0), vec2(1920.0, 1080.0)));
+    // A window at (100, 100) points on the first screen: its own pixels are twice that.
+    let on_sharp = screen_bounds(&[plain, sharp], None, [200.0, 200.0], 2.0, press, 2.0).unwrap();
+    assert_eq!(on_sharp.translate(vec2(100.0, 100.0)), Rect::from_min_size(Pos2::ZERO, vec2(1512.0, 982.0)));
 }
 
 #[test]
@@ -525,6 +667,130 @@ fn viewer_moves_scales_rotations_anchor_drags_and_pans_carry_on_across_the_scree
     }
 }
 
+/// The Rotation tool pulled off one edge of the screen and in again on the
+/// other, lap after lap, with a hand that drifts sideways, so the pointer comes past the anchor
+/// point now on one side and now on the other: every lap goes on turning the layer the way it was
+/// going, as far as the lap before, and pulled back over the same edges, onto the first screen and
+/// on, it turns back all the way. The cursor's jump adds nothing and the button's last step counts
+/// as any other. Breaks if a wrapped drag takes the pointer's angle
+/// round the anchor point: on the continuous line it turned slower and slower, and where the pointer
+/// is on the screen it turned back as soon as the pointer passed on the other side.
+#[test]
+fn a_rotation_keeps_its_pace_and_way_however_often_the_drag_crosses_the_screen() {
+    use crate::state::Tool;
+    let pulls = [vec2(10.0, 0.0), vec2(10.0, -0.3), vec2(10.0, 0.4), vec2(-10.0, 0.3), vec2(0.4, 10.0), vec2(-0.4, -10.0)];
+    for pull in pulls {
+        let name = format!("pulled by {pull:?}");
+        let (session, solid) = viewer_session();
+        let mut rig = AppRig::new(session);
+        rig.app.ui.tool = Tool::Rotate;
+        for _ in 0..6 {
+            rig.step(vec![]);
+        }
+        let anchor = rig.at([320.0, 180.0]);
+        let radius = 60.0;
+        // Beside the anchor point, square to the pull.
+        let press = anchor + if pull.x.abs() > pull.y.abs() { vec2(0.0, radius) } else { vec2(radius, 0.0) };
+        let turn = |rig: &AppRig| prop(rig, solid, "transform/rotation");
+        let undo = rig.undo_steps();
+        rig.step(vec![Event::PointerMoved(press)]);
+        rig.button(press, PointerButton::Primary, true);
+        // (a pointer stops short of the far edges, so a wrap there is not the mirror of one here)
+        let inside = Rect::from_min_max(Pos2::ZERO, pos2(1599.0, 999.0));
+        let (mut real, mut laps, mut lap_start) = (press, vec![], None);
+        for _ in 0..4000 {
+            real = inside.clamp(real + pull);
+            let Some(to) = rig.step(vec![Event::PointerMoved(real)]) else { continue };
+            let edge = turn(&rig);
+            rig.step(vec![Event::PointerMoved(to)]);
+            assert!((turn(&rig) - edge).abs() < 1e-3, "{name}: the jump itself turns nothing");
+            if let Some(from) = lap_start.replace(edge) {
+                laps.push(edge - from);
+            }
+            real = to;
+            if laps.len() == 4 {
+                break;
+            }
+        }
+        assert_eq!(laps.len(), 4, "{name}: the drag crosses the screen again and again");
+        let first = laps[0];
+        assert!(first.abs() > 90.0, "{name}: a lap turns the layer well round: {laps:?}");
+        assert!(laps.iter().all(|l| (l - first).abs() < 0.15 * first.abs()), "{name}: every lap turns it as far as the first: {laps:?}");
+        assert!(lap_start.is_some_and(|end| (end - laps.iter().sum::<f64>()) * first >= 0.0), "{name}: the way it turned before the first wrap");
+        // Back over every edge it crossed, onto the first screen and 600 points on.
+        let (mut wraps, mut before) = (0, turn(&rig));
+        for _ in 0..4000 {
+            real = inside.clamp(real - pull);
+            let jump = rig.step(vec![Event::PointerMoved(real)]);
+            let now = turn(&rig);
+            assert!((now - before) * first <= 1e-3, "{name}: pulled back it turned on, from {before} to {now}, after {wraps} edges");
+            before = now;
+            if let Some(to) = jump {
+                rig.step(vec![Event::PointerMoved(to)]);
+                real = to;
+                wraps += 1;
+            }
+            if wraps == 5 && (real - press).dot(pull.normalized()) < 200.0 {
+                break;
+            }
+        }
+        assert_eq!(wraps, 5, "{name}: back on the first screen");
+        // And the button's last step, on the move.
+        let at = turn(&rig);
+        rig.step(vec![Event::PointerMoved(real - pull)]);
+        let step = turn(&rig) - at;
+        assert!(step * first < 0.0, "{name}: it still turns back: {step}");
+        rig.button(real - pull * 2.0, PointerButton::Primary, false);
+        rig.step(vec![]);
+        assert!((turn(&rig) - at - step * 2.0).abs() < 0.1 * step.abs(), "{name}: the step of the release counts as any other");
+        assert_eq!(rig.undo_steps(), undo + 1, "{name}: one undo step");
+    }
+}
+
+/// The Rotation tool turned by going round and round the anchor point so wide that every
+/// round goes off the top of the screen and in again: each round is one full turn, as it is when
+/// the round stays on the screen. Breaks if every wrap makes the drag a slider: the way there and
+/// the way back then cancel out and the layer only swings.
+#[test]
+fn a_hand_going_round_the_anchor_point_turns_a_full_turn_a_round_over_the_screens_edge() {
+    use crate::state::Tool;
+    let (session, solid) = viewer_session();
+    let mut rig = AppRig::new(session);
+    rig.app.ui.tool = Tool::Rotate;
+    for _ in 0..6 {
+        rig.step(vec![]);
+    }
+    let anchor = rig.at([320.0, 180.0]);
+    let grab = 60.0;
+    let turn = |rig: &AppRig| prop(rig, solid, "transform/rotation");
+    let press = anchor + vec2(grab, 0.0);
+    rig.step(vec![Event::PointerMoved(press)]);
+    rig.button(press, PointerButton::Primary, true);
+    // To the right, 60 points further out than the top of the screen is, then round and round.
+    let radius = anchor.y + 60.0;
+    let inside = Rect::from_min_max(Pos2::ZERO, pos2(1599.0, 999.0));
+    assert!(inside.shrink(20.0).x_range().contains(anchor.x + radius), "the way out stays on the screen: {anchor:?}");
+    let mut path: Vec<Pos2> = (1..=20).map(|i| anchor + vec2(grab + (radius - grab) * i as f32 / 20.0, 0.0)).collect();
+    path.extend((1..=3 * 120).map(|i| anchor + egui::Vec2::angled((i as f32 * 3.0).to_radians()) * radius));
+    let (mut real, mut last, mut wraps, mut rounds) = (press, press, 0, vec![]);
+    for (i, p) in path.into_iter().enumerate() {
+        real = inside.clamp(real + (p - last));
+        last = p;
+        if let Some(to) = rig.step(vec![Event::PointerMoved(real)]) {
+            rig.step(vec![Event::PointerMoved(to)]);
+            real = to;
+            wraps += 1;
+        }
+        if i >= 20 && (i - 19) % 120 == 0 {
+            rounds.push(turn(&rig));
+        }
+    }
+    assert!(wraps >= 6, "every round goes over the edge and back: {wraps}");
+    for (n, turned) in rounds.iter().enumerate() {
+        assert!((turned - 360.0 * (n + 1) as f64).abs() < 30.0, "a full turn a round: {rounds:?}");
+    }
+}
+
 #[test]
 fn control_drag_survives_the_native_buttons_up_snapshot() {
     use craft_window::system::{FakeSystem, HeldButtons};
@@ -684,4 +950,41 @@ fn pressing_primary_during_a_wrapped_middle_button_pan_does_not_jump_the_view() 
     rig.button(target + vec2(30.0, 0.0), PointerButton::Primary, true);
     let after = rig.app.ui.viewer.pan[0];
     assert!((after - before).abs() < 1.0, "pressing Primary with Middle held keeps the pan continuous: {before} -> {after}");
+}
+
+/// Under a mirrored parent the layer's value runs the other way: a pull straight out to the right
+/// still turns the layer clockwise on screen, so its Rotation goes down.
+#[test]
+fn a_pull_past_the_edge_turns_a_mirrored_layer_the_same_way_on_screen() {
+    use crate::state::Tool;
+    use serde_json::json;
+    let (mut session, solid) = viewer_session();
+    let parent = session.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
+    session.execute("prop.set", json!({"layer": parent, "path": "transform/scale", "value": [-100, 100, 100]})).unwrap();
+    session.execute("layer.setParent", json!({"layers": [solid], "parent": parent})).unwrap();
+    session.execute("layer.select", json!({"layers": [solid]})).unwrap();
+    let mut rig = AppRig::new(session);
+    rig.app.ui.tool = Tool::Rotate;
+    for _ in 0..6 {
+        rig.step(vec![]);
+    }
+    let press = rig.at([320.0, 180.0]) + vec2(60.0, 0.0);
+    let start = prop(&rig, solid, "transform/rotation");
+    rig.step(vec![Event::PointerMoved(press)]);
+    rig.button(press, PointerButton::Primary, true);
+    let inside = Rect::from_min_max(Pos2::ZERO, pos2(1599.0, 999.0));
+    let (mut real, mut wrapped) = (press, 0);
+    for _ in 0..600 {
+        real = inside.clamp(real + vec2(10.0, 0.0));
+        if let Some(to) = rig.step(vec![Event::PointerMoved(real)]) {
+            rig.step(vec![Event::PointerMoved(to)]);
+            real = to;
+            wrapped += 1;
+        }
+        if wrapped == 2 {
+            break;
+        }
+    }
+    let turned = prop(&rig, solid, "transform/rotation") - start;
+    assert!(wrapped == 2 && turned < -5.0, "{wrapped} wraps, turned {turned}");
 }

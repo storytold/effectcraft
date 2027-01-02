@@ -13,6 +13,109 @@ fn pen_shift_click_keeps_the_segment_at_45_degrees() {
     assert!(constrain_45(from, [f64::NAN, 3.0])[0].is_nan(), "a non-finite point stays as it is");
 }
 
+/// A drag about the origin through the screen points `path`, in steps of about 5 points, that then
+/// goes on 1000 points `off` the edge its last point is on: the turn there and at the end.
+fn turned_off_the_edge(path: &[Pos2], off: egui::Vec2) -> [f64; 2] {
+    let angle = |p: Pos2| f64::from(p.y).atan2(f64::from(p.x)).to_degrees();
+    let mut turn = Turn::new(Pos2::ZERO, path[0]);
+    let mut go = |from: Pos2, to: Pos2, wrapped: egui::Vec2| {
+        let n = (from.distance(to) / 5.0).ceil();
+        for i in 1..=n as usize {
+            turn.step(from + (to - from) * (i as f32 / n), wrapped, |a, b| turn_delta(angle(a), angle(b)));
+        }
+        turn.turned
+    };
+    let edge = path.windows(2).fold(0.0, |_, w| go(w[0], w[1], egui::Vec2::ZERO));
+    let last = path[path.len() - 1];
+    [edge, go(last, last + off * 1000.0, off * 1600.0)]
+}
+
+/// A turn that comes to the screen's edge going back goes on back, however far it had gone the
+/// other way before: the hand pulls that way now.
+#[test]
+fn a_turn_goes_on_the_way_it_goes_at_the_screens_edge() {
+    // One and a quarter times round, clockwise, from the right down to the bottom; then straight
+    // off to the right, which turns back toward the start.
+    let round = (0..=45).map(|i| Pos2::ZERO + egui::Vec2::angled((i as f32 * 10.0).to_radians()) * 45.0);
+    let path: Vec<Pos2> = round.chain([egui::pos2(860.0, 45.0)]).collect();
+    let [edge, end] = turned_off_the_edge(&path, egui::vec2(1.0, 0.0));
+    assert!(edge > 300.0 && edge < 400.0, "it had gone 450 and turned back: {edge}");
+    assert!(end < edge - 90.0, "past the edge it goes on back: {edge} to {end}");
+}
+
+/// Pulled straight out from the centre there is no way it turned yet: right or down turns clockwise
+/// and left or up counter-clockwise, whichever side the hand drifts to.
+#[test]
+fn a_pull_straight_out_turns_by_where_it_goes_not_by_the_hands_drift() {
+    for (off, way) in [(egui::vec2(1.0, 0.0), 1.0), (egui::vec2(0.0, 1.0), 1.0), (egui::vec2(-1.0, 0.0), -1.0), (egui::vec2(0.0, -1.0), -1.0)] {
+        for drift in [-4.0, 0.0, 4.0] {
+            let out = Pos2::ZERO + off * 45.0;
+            let [edge, end] = turned_off_the_edge(&[out, out + off * 800.0 + off.rot90() * drift], off);
+            assert!((end - edge) * way > 90.0, "pulled {off:?} with {drift} of drift: {edge} to {end}");
+        }
+    }
+}
+
+/// A hand that goes round, not quite about the centre, over an edge 110 points off counts every
+/// round; one that then pulls straight out over the edge goes on turning the way it went.
+#[test]
+fn a_hand_that_goes_round_over_the_edge_counts_its_rounds_until_it_pulls_out() {
+    let angle = |p: Pos2| f64::from(p.y).atan2(f64::from(p.x)).to_degrees();
+    for radius in [130.0f32, 560.0] {
+        let round = |i: usize| egui::pos2(radius * 0.25, 0.0) + egui::Vec2::angled((i as f32 * 4.0).to_radians()) * radius;
+        let mut turn = Turn::new(Pos2::ZERO, round(0));
+        let to = |turn: &mut Turn, p: Pos2| {
+            // (coming back over the edge leaves the drag a point off, as a real one)
+            let wrapped = if p.x > 110.0 { egui::vec2(1600.0, 0.0) } else { egui::vec2(-1.0, 0.0) };
+            turn.step(p, wrapped, |a, b| turn_delta(angle(a), angle(b)));
+        };
+        for i in 1..=270 {
+            to(&mut turn, round(i));
+        }
+        assert!((turn.turned - 1080.0).abs() < 1.0, "three rounds {radius} points out: {}", turn.turned);
+        // On to the edge and straight out.
+        let mut p = round(0);
+        for _ in 0..300 {
+            p += egui::vec2(5.0, 0.0);
+            to(&mut turn, p);
+        }
+        assert!(turn.turned > 1080.0 + 180.0, "pulled out it goes on: {}", turn.turned);
+    }
+}
+
+/// A hand that goes round over the edge and settles there on an angle, 20 points back and on at a
+/// time and back a little further out, still counts the round it makes after that.
+#[test]
+fn small_corrections_past_the_edge_do_not_stop_a_hand_that_goes_round() {
+    let angle = |p: Pos2| f64::from(p.y).atan2(f64::from(p.x)).to_degrees();
+    // `way` points along a circle 560 points about the centre, and `out` further out.
+    let at = |way: f32, out: f32| Pos2::ZERO + egui::Vec2::angled(way / 560.0) * (560.0 + out);
+    let start = -840.0;
+    let mut turn = Turn::new(Pos2::ZERO, at(start, 0.0));
+    let there = (1..=420).map(|i| at(start + 2.0 * i as f32, 0.0));
+    let settling = (0..6).flat_map(|_| (1..=20).map(|i| if i <= 10 { i as f32 } else { 20.0 - i as f32 })).map(|i| at(-2.0 * i, 0.3 * i));
+    let round = (1..=360).map(|i| at((i as f32).to_radians() * 560.0, 0.0));
+    for p in there.chain(settling).chain(round) {
+        let wrapped = if p.x > 110.0 { egui::vec2(1600.0, 0.0) } else { egui::Vec2::ZERO };
+        turn.step(p, wrapped, |a, b| turn_delta(angle(a), angle(b)));
+    }
+    let whole = f64::from(-start / 560.0).to_degrees() + 360.0;
+    assert!((turn.turned - whole).abs() < 1.0, "to the edge and once round is {whole}: {}", turn.turned);
+}
+
+/// A pointer position that is not a number is no step: the ones after it count.
+#[test]
+fn a_pointer_position_that_is_not_a_number_does_not_stop_a_turn() {
+    let angle = |p: Pos2| f64::from(p.y).atan2(f64::from(p.x)).to_degrees();
+    for off in [0.0, 1600.0] {
+        let mut turn = Turn::new(Pos2::ZERO, egui::pos2(100.0, 45.0));
+        for (x, off) in [(200.0, 0.0), (f32::NAN, off), (300.0, off), (900.0, off)] {
+            turn.step(egui::pos2(x, 45.0), egui::vec2(off, 0.0), |a, b| turn_delta(angle(a), angle(b)));
+        }
+        assert!(turn.turned < -13.0, "wrapped by {off}: {}", turn.turned);
+    }
+}
+
 /// The Rotation tool counts past a full turn in both directions, as in After Effects: the
 /// pointer going round the anchor 1.5 turns clockwise gives 540°, then back 2 turns gives
 /// −180°, with no jump where atan2 wraps from 180° to −180°.
@@ -670,4 +773,23 @@ fn a_point_of_a_layer_scaled_to_nothing_has_no_tangent_to_drag() {
     let drags = |l2c: Mat3| [tangent_drag(&point(l2c), false).is_some(), pull_tangents(&point(l2c), Pos2::ZERO).is_some()];
     assert_eq!(drags(Mat3::IDENTITY), [true, true]);
     assert_eq!(drags(Mat3::scale(gv2(0.0, 1.0))), [false, false], "no pointer position maps back to the path");
+}
+
+/// A drag along a diagonal keeps its pace when its second axis wraps too.
+#[test]
+fn a_diagonal_pull_keeps_its_pace_when_the_second_axis_wraps() {
+    let mut turn = Turn::new(Pos2::ZERO, egui::pos2(100.0, 0.0));
+    let mut at = egui::pos2(100.0, 0.0);
+    let mut step = |wrapped: egui::Vec2| {
+        let before = turn.turned;
+        at += egui::vec2(10.0, 10.0);
+        turn.step(at, wrapped, |_, _| 0.0);
+        turn.turned - before
+    };
+    let mut pace = 0.0;
+    for _ in 0..60 {
+        pace = step(egui::vec2(1600.0, 0.0));
+    }
+    let after = step(egui::vec2(1600.0, 1000.0));
+    assert!(pace > 0.0 && (after - pace).abs() < 1e-6, "{pace} then {after}");
 }
