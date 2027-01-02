@@ -1295,6 +1295,72 @@ fn touching_glyphs_join_without_a_seam() {
     assert!(multiply[3] < 0.9, "{multiply:?}");
 }
 
+/// Overlapping or touching glyphs stroked together (hollow text, All Fills Over All Strokes,
+/// connected Arabic / script glyphs) merge their outlines so internal joint seams do not cut
+/// through the interior and semi-transparent strokes/fills do not double-blend at joints.
+#[test]
+fn overlapping_glyph_strokes_and_translucent_fills_join_without_internal_seams() {
+    use kurbo::Shape;
+    let stroked = |x0: f64, x1: f64, stroke: [f32; 4], fill: [f32; 4], apply_fill: bool| PlacedGlyph {
+        local: kurbo::Rect::new(x0, 6.0, x1, 22.0).to_path(0.1),
+        m: Mat4::IDENTITY,
+        xf: CharXf::default(),
+        fill,
+        stroke,
+        stroke_width: 4.0,
+        join: effectcraft_path::Join::Miter,
+        bold: 0.0,
+        apply_fill,
+        char_index: 0,
+        rest: [0.0; 2],
+    };
+    let draw = |glyphs: Vec<PlacedGlyph>, fill_stroke: u32, blend: BlendMode| {
+        let geom = TextGeom { doc: TextDoc::default(), glyphs, fill_stroke, blend };
+        let mut img = crate::Image::new(32, 28);
+        draw_glyphs(&geom, &mut img, &Mat3::IDENTITY, 1.0, None);
+        img
+    };
+    // Hollow stroked overlapping rectangles (x 4..16 and 12..24): the interior overlap at x=12..16
+    // must remain hollow (no internal stroke bars at x=12 or x=16), while the outer border is drawn.
+    let white = [1.0; 4];
+    let hollow = draw(vec![stroked(4.0, 16.0, white, [0.0; 4], false), stroked(12.0, 24.0, white, [0.0; 4], false)], 0, BlendMode::Normal);
+    for x in [12i64, 14, 16] {
+        let px = hollow.get(x, 14);
+        assert!(px[3] < 0.05, "internal overlap at ({x}, 14) must stay hollow, got {px:?}");
+    }
+    let top_border = hollow.get(14, 6);
+    assert!(top_border[3] > 0.95, "outer border must be drawn: {top_border:?}");
+    // Semi-transparent stroke must not double-blend along the shared outer edge.
+    let half_white = [1.0, 1.0, 1.0, 0.5];
+    let translucent_stroke =
+        draw(vec![stroked(4.0, 16.0, half_white, [0.0; 4], false), stroked(12.0, 24.0, half_white, [0.0; 4], false)], 0, BlendMode::Normal);
+    let edge = translucent_stroke.get(14, 6);
+    assert!((edge[3] - 0.5).abs() < 0.05, "semi-transparent stroke should stay uniform 0.5, got {edge:?}");
+    // Semi-transparent fill under Normal blending must not double-blend where glyphs overlap.
+    let mut fill_a = stroked(4.0, 16.0, [0.0; 4], half_white, true);
+    let mut fill_b = stroked(12.0, 24.0, [0.0; 4], half_white, true);
+    fill_a.stroke_width = 0.0;
+    fill_b.stroke_width = 0.0;
+    let translucent_fill = draw(vec![fill_a, fill_b], 1, BlendMode::Normal);
+    let mid = translucent_fill.get(14, 14);
+    assert!((mid[3] - 0.5).abs() < 0.05, "semi-transparent fill should not double-blend at overlap, got {mid:?}");
+    // Inter-character Multiply still composites glyphs individually.
+    let mult_a = PlacedGlyph { stroke_width: 0.0, ..stroked(4.0, 16.0, [0.0; 4], half_white, true) };
+    let mult_b = PlacedGlyph { stroke_width: 0.0, ..stroked(12.0, 24.0, [0.0; 4], half_white, true) };
+    let mult = draw(vec![mult_a, mult_b], 1, BlendMode::Multiply).get(14, 14);
+    assert!(mult[3] > 0.7, "Multiply still composites characters separately: {mult:?}");
+    // Over-100% opacities (clamped to 1.0 in raster_pass) still share a run without a seam.
+    let mut hi_a = PlacedGlyph { stroke_width: 0.0, ..stroked(4.0, 10.5, [0.0; 4], white, true) };
+    let mut hi_b = PlacedGlyph { stroke_width: 0.0, ..stroked(10.5, 17.0, [0.0; 4], white, true) };
+    hi_a.xf.opacity = 150.0;
+    hi_b.xf.opacity = 200.0;
+    let hi_seam = draw(vec![hi_a, hi_b], 1, BlendMode::Normal).get(10, 14);
+    assert!(hi_seam[3] > 0.999, "clamped full-opacity glyphs share a run: {hi_seam:?}");
+    // Thin contours below boolean sliver precision are preserved when stroking an overlapping run.
+    let thin = draw(vec![stroked(10.0, 10.005, white, [0.0; 4], false), stroked(10.0, 10.005, white, [0.0; 4], false)], 0, BlendMode::Normal);
+    assert!(thin.get(10, 14)[3] > 0.95, "thin stroked contour must not be dropped by boolean cleanup");
+}
+
 /// #1676: Faux Bold, and the synthetic bold of a style the family has no face for, are drawn.
 #[test]
 fn faux_bold_and_synthetic_bold_thicken_the_glyphs() {

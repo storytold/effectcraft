@@ -635,12 +635,20 @@ impl PlacedGlyph {
     fn bold_in_layer(&self) -> f64 {
         self.bold * self.m2().mean_scale()
     }
+    /// Whether `m2()` only rotates and scales uniformly (no shear or anisotropic stretch).
+    fn scale_is_even(&self) -> bool {
+        let [[a, b, _], [c, d, _], _] = self.m2().0;
+        let n = a * a + b * b + c * c + d * d;
+        (a * a + c * c - b * b - d * d).abs() <= 1e-9 * n && (a * b + c * d).abs() <= 1e-9 * n
+    }
+    /// [`Self::stroke_width`] in layer space.
+    fn stroke_width_in_layer(&self) -> f64 {
+        self.stroke_width * self.m2().mean_scale()
+    }
     /// Whether [`Self::bold`] grows the outline as evenly in layer space as in character space:
     /// no bold, or a matrix that only rotates and scales uniformly.
     fn bold_is_even(&self) -> bool {
-        let [[a, b, _], [c, d, _], _] = self.m2().0;
-        let n = a * a + b * b + c * c + d * d;
-        self.bold == 0.0 || ((a * a + c * c - b * b - d * d).abs() <= 1e-9 * n && (a * b + c * d).abs() <= 1e-9 * n)
+        self.bold == 0.0 || self.scale_is_even()
     }
 }
 
@@ -1231,13 +1239,14 @@ fn grown_coverage(paths: &[BezPath], mm: &Mat3, w: u32, h: u32, d: f64) -> Mask 
 
 /// Rasterize one pass of a glyph — or of a run of glyphs painted alike, as one outline — (paths
 /// mapped into target pixels by `m`) into a premultiplied patch over the target rect, blurred
-/// when the character has Blur. `bold` is the glyph's Faux Bold in the paths' space.
-fn raster_pass(g: &PlacedGlyph, stroke: bool, paths: &[BezPath], m: &Mat3, rect: [i64; 4], blur_px: [f64; 2], bold: f64) -> Image {
+/// when the character has Blur. `widths` is `[stroke_width, bold]` in the paths' space.
+fn raster_pass(g: &PlacedGlyph, stroke: bool, paths: &[BezPath], m: &Mat3, rect: [i64; 4], blur_px: [f64; 2], widths: [f64; 2]) -> Image {
+    let [stroke_w, bold] = widths;
     let (w, h) = ((rect[2] - rect[0]) as u32, (rect[3] - rect[1]) as u32);
     let mm = Mat3::translate(vec2(-rect[0] as f64, -rect[1] as f64)) * *m;
     let cov = if stroke && bold > 0.0 {
         // The stroke of the bold outline: the band between it grown and shrunk by half the width.
-        let half = g.stroke_width / 2.0;
+        let half = stroke_w / 2.0;
         let mut outer = grown_coverage(paths, &mm, w, h, bold + half);
         let inner = grown_coverage(paths, &mm, w, h, bold - half);
         for (o, i) in outer.data.iter_mut().zip(&inner.data) {
@@ -1245,7 +1254,7 @@ fn raster_pass(g: &PlacedGlyph, stroke: bool, paths: &[BezPath], m: &Mat3, rect:
         }
         outer
     } else if stroke {
-        let st = StrokeStyle { width: g.stroke_width, join: g.join, ..Default::default() };
+        let st = StrokeStyle { width: stroke_w, join: g.join, ..Default::default() };
         effectcraft_path::stroke_coverage(paths, &st, &mm, w, h)
     } else {
         grown_coverage(paths, &mm, w, h, bold)
@@ -1287,16 +1296,29 @@ fn blit(dst: &mut Image, src: &Image, at: [i64; 2], mode: BlendMode) {
     }
 }
 
-/// An opaque, unblurred fill pass: where such fills of one colour touch or overlap, compositing
-/// them one by one would let their anti-aliased edges show the background through.
-fn solid_fill(g: &PlacedGlyph, stroke: bool) -> bool {
-    !stroke && g.xf.blur == [0.0; 2] && g.fill[3] >= 1.0 && g.xf.opacity >= 100.0
+/// Whether a fill or stroke pass can join a multi-glyph run under `BlendMode::Normal`.
+fn batchable_pass(g: &PlacedGlyph, stroke: bool) -> bool {
+    g.xf.blur == [0.0; 2] && if stroke { g.scale_is_even() } else { g.bold_is_even() }
 }
 
-/// The passes in drawing order, consecutive opaque fills of one colour gathered into a run that
+/// Rendered opacity factor matching [`raster_pass`].
+fn clamped_opacity(g: &PlacedGlyph) -> f32 {
+    (g.xf.opacity / 100.0).clamp(0.0, 1.0) as f32
+}
+
+/// Whether two consecutive batchable passes paint with the same style in layer space.
+fn same_run_style(q: &PlacedGlyph, g: &PlacedGlyph, stroke: bool) -> bool {
+    if !batchable_pass(q, stroke) || (clamped_opacity(q) - clamped_opacity(g)).abs() >= 1e-6 || (q.bold_in_layer() - g.bold_in_layer()).abs() >= 1e-6 {
+        return false;
+    }
+    if stroke { q.stroke == g.stroke && q.join == g.join && (q.stroke_width_in_layer() - g.stroke_width_in_layer()).abs() < 1e-6 } else { q.fill == g.fill }
+}
+
+/// The passes in drawing order, consecutive fills or strokes of one style gathered into a run that
 /// is rasterised as one outline, as After Effects draws a line of text: glyphs that touch (the
-/// crossbars of "ff") or overlap join without a seam (#415). Under an Inter-Character Blending
-/// mode other than Normal every character is still composited onto the others on its own.
+/// crossbars of "ff", connected Arabic letters) or overlap join without a seam (#415). Under an
+/// Inter-Character Blending mode other than Normal every character is still composited onto the
+/// others on its own.
 fn runs(geom: &TextGeom) -> Vec<(Vec<usize>, bool)> {
     let mut out: Vec<(Vec<usize>, bool)> = vec![];
     for (gi, stroke) in passes(geom) {
@@ -1304,21 +1326,107 @@ fn runs(geom: &TextGeom) -> Vec<(Vec<usize>, bool)> {
         if g.xf.opacity <= 0.0 {
             continue;
         }
-        // A run grows its outline in layer space by one radius, which matches each glyph grown in
-        // its own space only when the bold stays round there.
+        // A run grows its outline (bold or stroke) in layer space by one radius, which matches
+        // each glyph in its own space only when the character transform scales evenly.
         if geom.blend == BlendMode::Normal
-            && solid_fill(g, stroke)
-            && g.bold_is_even()
-            && let Some((run, false)) = out.last_mut()
-            && run.last().is_some_and(|&p| {
-                let q = &geom.glyphs[p];
-                solid_fill(q, false) && q.fill == g.fill && q.bold_is_even() && (q.bold_in_layer() - g.bold_in_layer()).abs() < 1e-6
-            })
+            && batchable_pass(g, stroke)
+            && let Some((run, prev_stroke)) = out.last_mut()
+            && *prev_stroke == stroke
+            && run.last().is_some_and(|&p| same_run_style(&geom.glyphs[p], g, stroke))
         {
             run.push(gi);
             continue;
         }
         out.push((vec![gi], stroke));
+    }
+    out
+}
+
+fn find_root(parent: &mut [usize], mut x: usize) -> usize {
+    while parent[x] != x {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+    }
+    x
+}
+
+/// Whether any subpath of `p` is thin enough that boolean sliver cleanup (`DEFAULT_PRECISION`)
+/// could discard it if merged.
+fn has_thin_subpath(p: &BezPath) -> bool {
+    let min_width = effectcraft_path::boolean::DEFAULT_PRECISION * 2.0;
+    let is_thin = |sub: &BezPath| -> bool {
+        if sub.elements().is_empty() {
+            return false;
+        }
+        let per = kurbo::Shape::perimeter(sub, 1e-6);
+        per <= 0.0 || 2.0 * kurbo::Shape::area(sub).abs() / per < min_width
+    };
+    let mut sub = BezPath::new();
+    for el in p.elements() {
+        if matches!(el, effectcraft_path::PathEl::MoveTo(_)) && !sub.elements().is_empty() {
+            if is_thin(&sub) {
+                return true;
+            }
+            sub = BezPath::new();
+        }
+        sub.push(*el);
+    }
+    is_thin(&sub)
+}
+
+/// Union connected components of overlapping/touching glyph outlines so stroking a connected run
+/// (such as cursive Arabic or touching script letters) traces only the shared outer/counter contour
+/// instead of cutting internal seams through overlapping joints. Separated glyphs skip boolean ops.
+fn merge_overlapping_outlines(paths: Vec<BezPath>) -> Vec<BezPath> {
+    const EPS: f64 = 0.5;
+    let n = paths.len();
+    if n < 2 {
+        return paths;
+    }
+    let mut boxes: Vec<(usize, kurbo::Rect)> =
+        paths.iter().enumerate().filter(|(_, p)| !p.elements().is_empty()).map(|(i, p)| (i, kurbo::Shape::bounding_box(p))).collect();
+    boxes.sort_by(|a, b| a.1.x0.total_cmp(&b.1.x0));
+    let mut parent: Vec<usize> = (0..n).collect();
+    for a in 0..boxes.len() {
+        let (ia, ba) = boxes[a];
+        for &(ib, bb) in &boxes[a + 1..] {
+            if bb.x0 > ba.x1 + EPS {
+                break;
+            }
+            if bb.y0 <= ba.y1 + EPS && ba.y0 <= bb.y1 + EPS {
+                let ra = find_root(&mut parent, ia);
+                let rb = find_root(&mut parent, ib);
+                if ra != rb {
+                    parent[rb] = ra;
+                }
+            }
+        }
+    }
+    let mut groups: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for i in 0..n {
+        let r = find_root(&mut parent, i);
+        groups[r].push(i);
+    }
+    let mut out = Vec::with_capacity(n);
+    for group in groups {
+        if group.is_empty() {
+            continue;
+        }
+        if group.len() == 1 {
+            out.push(paths[group[0]].clone());
+            continue;
+        }
+        let comp: Vec<BezPath> = group.iter().map(|&i| paths[i].clone()).collect();
+        if comp.iter().any(has_thin_subpath) {
+            out.extend(comp);
+            continue;
+        }
+        let merged = effectcraft_path::ops::merge(&comp, effectcraft_path::ops::MergeMode::Add);
+        if merged.elements().is_empty() {
+            out.extend(comp);
+        } else {
+            out.push(merged);
+        }
     }
     out
 }
@@ -1335,19 +1443,21 @@ fn draw_glyphs(geom: &TextGeom, img: &mut Image, to_px: &Mat3, s: f64, only: Opt
         // One glyph is drawn from its own outline; a run from its glyphs' outlines in layer
         // space, all wound the same way so overlaps add up instead of cancelling (NonZero).
         let local = Cow::Borrowed(std::slice::from_ref(&g.local));
-        let (paths, m, bold): (Cow<[BezPath]>, Mat3, f64) = match (only, run.as_slice()) {
-            (Some(_), _) => (local, *to_px, g.bold),
-            (None, [_]) => (local, *to_px * g.m2(), g.bold),
+        let (paths, m, stroke_w, bold): (Cow<[BezPath]>, Mat3, f64, f64) = match (only, run.as_slice()) {
+            (Some(_), _) => (local, *to_px, g.stroke_width, g.bold),
+            (None, [_]) => (local, *to_px * g.m2(), g.stroke_width, g.bold),
             (None, _) => {
                 let wound = |p: BezPath| if kurbo::Shape::area(&p) < 0.0 { p.reverse_subpaths() } else { p };
-                (Cow::Owned(run.iter().map(|&gi| wound(geom.glyphs[gi].path())).collect()), *to_px, g.bold_in_layer())
+                let collected: Vec<BezPath> = run.iter().map(|&gi| wound(geom.glyphs[gi].path())).collect();
+                let paths = if stroke { merge_overlapping_outlines(collected) } else { collected };
+                (Cow::Owned(paths), *to_px, g.stroke_width_in_layer(), g.bold_in_layer())
             }
         };
         let Some(b) = effectcraft_path::bounds(&paths) else { continue };
         let blur = [g.xf.blur[0] * s, g.xf.blur[1] * s];
         // Stroke and bold grow the outline in the paths' space: under a non-uniform `m` they reach
         // further along one axis than the other.
-        let [px, py] = axis_reach(&m, g.stroke_width + 2.0 * bold);
+        let [px, py] = axis_reach(&m, stroke_w + 2.0 * bold);
         let pad = 2.0 + blur[0].max(blur[1]) * 1.5;
         let r = m.map_rect(&effectcraft_geom::Rect::new(b.x0, b.y0, b.x1, b.y1));
         let rect = [
@@ -1359,7 +1469,7 @@ fn draw_glyphs(geom: &TextGeom, img: &mut Image, to_px: &Mat3, s: f64, only: Opt
         if rect[2] <= rect[0] || rect[3] <= rect[1] {
             continue;
         }
-        let patch = raster_pass(g, stroke, &paths, &m, rect, blur, bold);
+        let patch = raster_pass(g, stroke, &paths, &m, rect, blur, [stroke_w, bold]);
         blit(img, &patch, [rect[0], rect[1]], if only.is_some() { BlendMode::Normal } else { geom.blend });
     }
 }
