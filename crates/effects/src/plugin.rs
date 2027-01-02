@@ -39,6 +39,28 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Buf, EffectCtx, EffectSpec, ParamSpec, Params, RenderFn};
 
+thread_local! {
+    static PREVIEW_EXIT: std::cell::RefCell<Option<Arc<std::sync::atomic::AtomicBool>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run a preview on this thread with its worker pool's shutdown signal. An export on
+/// another thread, or a different window, must still be allowed to finish.
+pub fn with_preview_exit<R>(closing: &Arc<std::sync::atomic::AtomicBool>, run: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Arc<std::sync::atomic::AtomicBool>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PREVIEW_EXIT.set(self.0.take());
+        }
+    }
+    let _restore = Restore(PREVIEW_EXIT.replace(Some(Arc::clone(closing))));
+    run()
+}
+
+/// Only shutdown, not a same-frame edit: an earlier revision may still be displayed.
+pub fn preview_exit() -> Option<Arc<std::sync::atomic::AtomicBool>> {
+    PREVIEW_EXIT.with_borrow(Clone::clone)
+}
+
 /// The plug-in API version this build implements (manifests with API 1 or 2 are accepted).
 pub const PLUGIN_API_VERSION: u32 = 2;
 /// The newest WebAssembly ABI this build implements (a module's `ec_api_version`). ABI 1 is

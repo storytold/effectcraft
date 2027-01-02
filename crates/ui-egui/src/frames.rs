@@ -2539,7 +2539,13 @@ impl Worker {
     fn render_guarded(&self, job: &Job) -> Option<(FrameImage, ReadFiles)> {
         let attempt = |gpu: bool| {
             let files = ReadLog::new();
-            let img = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.render_job(job, gpu, &files))).ok()?;
+            let img = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let render = || self.render_job(job, gpu, &files);
+                #[cfg(not(target_arch = "wasm32"))]
+                let render = || effectcraft_engine::effects::plugin::with_preview_exit(&self.closing, render);
+                render()
+            }))
+            .ok()?;
             Some((img, files.into_files()))
         };
         let img = attempt(true).or_else(|| {

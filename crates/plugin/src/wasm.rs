@@ -18,6 +18,51 @@ const MAX_TABLE_ELEMENTS: usize = 1 << 16;
 /// The longest manifest read.
 const MAX_MANIFEST: i32 = 1 << 20;
 
+/// Let a closing preview drop an in-flight guest call without tearing down the GPU
+/// under its worker. Allocate fuel in slices, never exceeding the original per-frame
+/// allowance, including fuel already used by ec_alloc. Unscoped calls stay unchanged.
+fn preview_call<P: WasmParams>(f: &TypedFunc<P, i32>, store: &mut Store<StoreLimits>, args: P) -> Result<i32, String> {
+    let Some(closing) = effectcraft_effects::plugin::preview_exit() else {
+        return f.call(store, args).map_err(err);
+    };
+    sliced_call(f, store, args, || closing.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn sliced_call<P: WasmParams>(f: &TypedFunc<P, i32>, store: &mut Store<StoreLimits>, args: P, closing: impl Fn() -> bool) -> Result<i32, String> {
+    use wasmi::TypedResumableCall;
+    const SLICE: u64 = 2_000_000;
+    let mut left = store.get_fuel().map_err(err)?;
+    let mut grant = |store: &mut Store<StoreLimits>, need: u64, unused: u64| -> Result<(), String> {
+        if closing() {
+            return Err("preview closing".into());
+        }
+        left = left.saturating_add(unused);
+        if left == 0 || need > left {
+            return Err("all fuel consumed by WebAssembly".into());
+        }
+        let amount = left.min(SLICE.max(need));
+        left -= amount;
+        store.set_fuel(amount).map_err(err)
+    };
+    grant(store, 0, 0)?;
+    let mut call = f.call_resumable(&mut *store, args).map_err(err)?;
+    loop {
+        match call {
+            TypedResumableCall::Finished(v) => {
+                let remaining = store.get_fuel().map_err(err)?.saturating_add(left);
+                store.set_fuel(remaining).map_err(err)?;
+                return Ok(v);
+            }
+            TypedResumableCall::HostTrap(e) => return Err(err(e.host_error())),
+            TypedResumableCall::OutOfFuel(e) => {
+                let unused = store.get_fuel().map_err(err)?;
+                grant(store, e.required_fuel(), unused)?;
+                call = e.resume(&mut *store).map_err(err)?;
+            }
+        }
+    }
+}
+
 /// ABI 1: one buffer.
 type RenderFn = TypedFunc<(i32, i32, i32, i32, i32, f64, f64), i32>;
 /// ABI 2: the same call plus the previous and next frame buffers and their layer times.
@@ -170,7 +215,7 @@ impl WasmPlugin {
         }
         let mut inst = self.take()?;
         inst.store.set_fuel(FUEL_BASE + FUEL_PER_PIXEL * n as u64).map_err(err)?;
-        let base = inst.alloc.call(&mut inst.store, total as i32).map_err(err)? as u32 as usize;
+        let base = preview_call(&inst.alloc, &mut inst.store, total as i32)? as u32 as usize;
         // Parameters, then pixels (little-endian, as WebAssembly memory is).
         let mut buf: Vec<u8> = Vec::with_capacity(total);
         for v in params.flat {
@@ -180,9 +225,10 @@ impl WasmPlugin {
         inst.memory.write(&mut inst.store, base, &buf).map_err(|e| format!("ec_alloc returned a buffer out of bounds: {e}"))?;
         let px_ptr = (base + params_bytes) as i32;
         let r = match &inst.render {
-            Renderer::V1(f) => f
-                .call(&mut inst.store, (px_ptr, frame.width as i32, frame.height as i32, base as i32, params.flat.len() as i32, time, frame.scale))
-                .map_err(|e| format!("ec_render trapped: {e}")),
+            Renderer::V1(f) => {
+                preview_call(f, &mut inst.store, (px_ptr, frame.width as i32, frame.height as i32, base as i32, params.flat.len() as i32, time, frame.scale))
+                    .map_err(|e| format!("ec_render trapped: {e}"))
+            }
             Renderer::V2(_) => return Err("the module implements WebAssembly ABI 1 but exports ec_render2".into()),
         };
         let r = match r {
@@ -224,7 +270,7 @@ impl WasmPlugin {
         let next = next_px.as_ref().filter(|(_, px)| px.len() == n);
         let mut inst = self.take()?;
         inst.store.set_fuel(FUEL_BASE + FUEL_PER_PIXEL * (n as u64 * 3)).map_err(err)?;
-        let base = inst.alloc.call(&mut inst.store, total as i32).map_err(err)? as u32 as usize;
+        let base = preview_call(&inst.alloc, &mut inst.store, total as i32)? as u32 as usize;
         let mut buf: Vec<u8> = Vec::with_capacity(total);
         for v in params.flat {
             buf.extend_from_slice(&v.to_le_bytes());
@@ -240,25 +286,25 @@ impl WasmPlugin {
         let prev_time = prev.map_or(0.0, |(t, _)| *t);
         let next_time = next.map_or(0.0, |(t, _)| *t);
         let r = match &inst.render {
-            Renderer::V2(f) => f
-                .call(
-                    &mut inst.store,
-                    (
-                        px_ptr,
-                        frame.width as i32,
-                        frame.height as i32,
-                        base as i32,
-                        params.flat.len() as i32,
-                        time,
-                        frame.scale,
-                        prev_ptr,
-                        prev_time,
-                        next_ptr,
-                        next_time,
-                        flags,
-                    ),
-                )
-                .map_err(|e| format!("ec_render2 trapped: {e}")),
+            Renderer::V2(f) => preview_call(
+                f,
+                &mut inst.store,
+                (
+                    px_ptr,
+                    frame.width as i32,
+                    frame.height as i32,
+                    base as i32,
+                    params.flat.len() as i32,
+                    time,
+                    frame.scale,
+                    prev_ptr,
+                    prev_time,
+                    next_ptr,
+                    next_time,
+                    flags,
+                ),
+            )
+            .map_err(|e| format!("ec_render2 trapped: {e}")),
             Renderer::V1(_) => return Err("the module implements WebAssembly ABI 2 but exports ec_render".into()),
         };
         let r = match r {
@@ -364,5 +410,30 @@ mod tests {
             assert!((prev - (time - 1.0 / fps)).abs() < 1e-9, "frame {n}: prev {prev}, current {time}");
             assert!((next - (time + 1.0 / fps)).abs() < 1e-9, "frame {n}: next {next}, current {time}");
         }
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    #[test]
+    fn running_guest_yields_to_exit_and_keeps_the_fuel_limit() {
+        let mut config = Config::default();
+        config.consume_fuel(true);
+        let engine = Engine::new(&config);
+        let module = Module::new(&engine, br#"(module (func (export "spin") (result i32) (loop br 0) i32.const 0))"#.as_slice()).unwrap();
+        let mut store = Store::new(&engine, StoreLimitsBuilder::new().build());
+        store.set_fuel(FUEL_BASE).unwrap();
+        let inst = Linker::new(&engine).instantiate_and_start(&mut store, &module).unwrap();
+        let f = inst.get_typed_func::<(), i32>(&store, "spin").unwrap();
+        let checks = std::cell::Cell::new(0);
+        let result = sliced_call(&f, &mut store, (), || {
+            checks.set(checks.get() + 1);
+            checks.get() > 2
+        });
+        assert_eq!(result.unwrap_err(), "preview closing");
+        assert_eq!(checks.get(), 3);
+        store.set_fuel(3_000_000).unwrap();
+        assert!(sliced_call(&f, &mut store, (), || false).unwrap_err().contains("fuel"));
     }
 }
