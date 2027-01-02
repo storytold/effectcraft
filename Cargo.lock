@@ -3195,6 +3195,7 @@ dependencies = [
  "log",
  "memory-stats",
  "rayon",
+ "rustix 1.1.6",
  "same-file",
  "serde",
  "serde_json",
