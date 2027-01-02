@@ -485,21 +485,31 @@ fn drop_shadow(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let soft = ctx.params.f("softness") * b.scale;
     let only = ctx.params.b("shadowOnly");
     let pad = effectcraft_effects::drop_shadow_pad(dist, soft);
+    // A margin cut to the pixel budget: the CPU blurs on past the buffer's edge (#3464).
+    if soft > 0.0 && effectcraft_effects::pad_within_budget(b.img.width, b.img.height, pad) < pad {
+        return None;
+    }
+    // An adjustment layer's buffer stays the composition: its shadow is blurred in a margin of its
+    // own and cut back (#3832).
+    let margin = if ctx.adjustment && soft > 0.0 { pad } else { 0 };
     if !ctx.adjustment {
-        // A margin cut to the pixel budget: the CPU blurs on past the buffer's edge (#3464).
-        if soft > 0.0 && effectcraft_effects::pad_within_budget(b.img.width, b.img.height, pad) < pad {
-            return None;
-        }
         b.pad(e, pad)?;
     }
-    let (dx, dy) = (dir.sin() * dist, -dir.cos() * dist);
+    let (w, h) = (b.img.width + 2 * margin, b.img.height + 2 * margin);
+    if !e.g.fits(w, h) {
+        return None;
+    }
+    let (dx, dy) = (dir.sin() * dist + f64::from(margin), -dir.cos() * dist + f64::from(margin));
     let mut p = Params::default();
     p.f[0] = color;
     p.f[1] = [opacity, dx as f32, dy as f32, 0.0];
-    let mut sh = e.image(b.img.width, b.img.height);
+    let mut sh = e.image(w, h);
     e.pixels("shadow_make", &p, &b.img, None, &sh, None);
     if soft > 0.0 {
         sh = gaussian_blur(e, &sh, soft / 2.0, soft / 2.0, false);
+    }
+    if margin > 0 {
+        sh = e.crop(&sh, i64::from(margin), i64::from(margin), b.img.width, b.img.height);
     }
     if !only {
         let out = e.scratch(b.img.width, b.img.height);
