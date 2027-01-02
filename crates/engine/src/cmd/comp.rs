@@ -271,7 +271,9 @@ fn poster(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
     let t = s.time();
     s.edit("Set Poster Time", None, |proj, _| {
-        proj.comp_mut(cid).ok_or(EngineError::NoComp)?.poster_time = t;
+        let c = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
+        c.poster_time = t;
+        c.poster_set = true;
         Ok(())
     })?;
     Ok(Value::Null)

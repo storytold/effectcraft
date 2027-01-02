@@ -742,6 +742,7 @@ impl Text {
             preserve_frame_rate,
             preserve_resolution,
             poster_time: _,
+            poster_set: _,
             global_light,
             guides: _,
             essential,
