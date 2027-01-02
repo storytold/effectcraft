@@ -250,7 +250,11 @@ fn new_comp_from_selection(s: &mut Session, p: &Value) -> Result<Value> {
             let overlap =
                 sequence.as_ref().filter(|q| q["overlap"] == true).map_or(Tick::ZERO, |q| Tick::from_seconds_f64(q["duration"].as_f64().unwrap_or(1.0)));
             let dur = match &sequence {
-                Some(_) if g.len() > 1 => g.iter().map(|i| duration(*i)).fold(Tick::ZERO, |a, d| a + d) - Tick(overlap.0.saturating_mul(g.len() as i64 - 1)),
+                Some(_) if g.len() > 1 => {
+                    let lengths: Vec<Tick> = g.iter().map(|i| duration(*i)).collect();
+                    let shared = lengths.windows(2).fold(Tick::ZERO, |sum, w| sum + super::layer_menu::sequence_overlap(overlap, w[0], w[1]));
+                    lengths.into_iter().fold(Tick::ZERO, |a, d| a + d) - shared
+                }
                 _ => g.iter().map(|i| duration(*i)).max().unwrap_or(Tick::from_seconds_f64(still)),
             }
             .max(rate.frame_duration());
@@ -269,7 +273,12 @@ fn new_comp_from_selection(s: &mut Session, p: &Value) -> Result<Value> {
             // Added bottom first, so the first selected ends up on top.
             let mut layers = vec![];
             for item in g.iter().rev() {
-                layers.push(s.execute("layer.addItem", json!({"comp": cid.0, "item": item.0, "duration": still}))?["layer"].clone());
+                let mut q = json!({"comp": cid.0, "item": item.0, "duration": still});
+                // A solid would last as long as the composition. In a sequence it counts as a still.
+                if sequence.is_some() && g.len() > 1 && proj.item(*item).is_some_and(|it| matches!(it.kind, ItemKind::Solid(_))) {
+                    q["out"] = json!(still);
+                }
+                layers.push(s.execute("layer.addItem", q)?["layer"].clone());
             }
             layers.reverse();
             if let Some(q) = &sequence
