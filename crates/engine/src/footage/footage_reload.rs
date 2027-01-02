@@ -176,11 +176,12 @@ impl Scan {
     }
 }
 
-/// Size and position in the stack of Photoshop layer `l` in the file at `path` now: the layer
-/// at its recorded index when the name still matches, else the first layer with its name.
+/// Size and position in the stack of PSD layer `l` in the file at `path` now (`None` when
+/// its name doesn't settle which layer it is, see [`effectcraft_psd::Psd::find_layer`]).
 fn psd_layer(s: &Session, path: &str, l: &SourceLayer) -> Option<(u32, Option<(u32, u32)>)> {
     let psd = effectcraft_psd::Psd::parse(s.services.read_file(path).ok()?).ok()?;
-    let found = psd.layers.get(l.index as usize).filter(|x| x.name == l.name).or_else(|| psd.layers.iter().find(|x| x.name == l.name))?;
+    let found = psd.find_layer(l.index as usize, &l.name);
+    let found = psd.layers.get(found.index).filter(|_| found.unclear.is_none())?;
     let size = (!found.rect.is_empty()).then(|| (found.rect.width(), found.rect.height()));
     Some((u32::try_from(found.index).ok()?, size))
 }
@@ -245,7 +246,7 @@ fn refreshed(s: &Session, f: &Footage, probed: Footage) -> Footage {
                     (w, h) = size.unwrap_or((f.width, f.height));
                 }
             }
-            // The layer is gone from the file: keep the item as it was.
+            // The layer is gone from the file, or several have its name: keep the item as it was.
             None => (w, h) = (f.width, f.height),
         },
         // A placed page of an After Effects project keeps the size After Effects stored: the

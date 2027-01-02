@@ -50,6 +50,14 @@ pub(crate) fn note_all(files: &ReadFiles) {
     });
 }
 
+/// What is made of the reads in the innermost open scope on this thread is not to be kept on disk
+/// for a later session.
+pub(crate) fn mark_incomplete() {
+    let mut files = ReadFiles::default();
+    files.mark_incomplete();
+    note_all(&files);
+}
+
 /// Closes the scope it opened, also when what runs inside panics: its files go to `out`.
 struct Scope<'a> {
     out: Out<'a>,

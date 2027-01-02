@@ -196,7 +196,7 @@ fn available(stored: &crate::doc_path::StoredPaths, services: &dyn crate::Servic
 }
 
 /// A whole-file probe would measure the first page or the Photoshop canvas.
-/// Use the same page framing and layer index that playback will draw.
+/// Use the same page framing and layer that playback will draw.
 fn measure_still(f: &Footage, bytes: Vec<u8>) -> Option<Footage> {
     let ((width, height), codec) = if effectcraft_psd::is_psd(&bytes) {
         let layer = f.layer.as_ref()?;
@@ -205,7 +205,7 @@ fn measure_still(f: &Footage, bytes: Vec<u8>) -> Option<Footage> {
             return None;
         }
         let psd = effectcraft_psd::Psd::parse(bytes).ok()?;
-        (psd.layer_size(layer.index as usize, !layer.layer_size)?, if psd.psb { "PSB" } else { "PSD" })
+        (psd.layer_size(psd.find_layer(layer.index as usize, &layer.name).index, !layer.layer_size)?, if psd.psb { "PSB" } else { "PSD" })
     } else {
         let doc = crate::vector::footage_doc(f, &bytes)?.ok()?;
         (doc.pixel_size(), effectcraft_pdf::codec(&f.path, &bytes)?)
@@ -715,6 +715,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("plate.psd");
         let mut doc = WDoc::new(120, 80);
+        // (added below the item's layer since it was saved)
+        doc.layers.push(WLayer::solid("Added", effectcraft_psd::Rect::new(0, 0, 8, 8), [1.; 4]));
         doc.layers.push(WLayer::solid("Plate", effectcraft_psd::Rect::new(10, 12, 33, 21), [1.; 4]));
         std::fs::write(&path, write(&doc)).unwrap();
         let layer = effectcraft_project::SourceLayer { name: "Plate".into(), layer_size: true, ..Default::default() };

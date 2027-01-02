@@ -10,7 +10,9 @@ use effectcraft_engine::render::FootageSource;
 use effectcraft_render::Image;
 use effectcraft_time::Tick;
 use effectcraft_ui_egui::EffectcraftApp;
+use egui::accesskit::Role;
 use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT as _, Queryable as _};
 use serde_json::json;
 
 const WHY: &str = "H.264 (High 4:2:2) isn't supported by the built-in decoder: chroma_format_idc 2 (only 4:2:0 is implemented)";
@@ -71,6 +73,33 @@ fn undecodable_footage_is_marked_in_the_project_panel_and_the_viewer() {
 fn readable_footage_has_no_notice() {
     let (h, clip) = harness(|_| false, None);
     assert!(h.state().auto.find(&format!("project.item.{}.problem", clip.0)).is_none());
+    assert!(h.state().auto.query("viewer.footageProblem.").is_empty());
+}
+
+/// Footage that is drawn, with something to know about it: marked where footage is listed, with
+/// nothing put over its picture.
+#[test]
+fn a_notice_marks_the_footage_and_leaves_the_viewer_clear() {
+    struct Noted;
+    impl FootageSource for Noted {
+        fn frame(&self, _: ItemId, _: &Footage, _: Tick) -> Option<Arc<Image>> {
+            None
+        }
+        fn notice(&self, _: &Footage) -> Option<String> {
+            Some("may show another layer".into())
+        }
+    }
+    let mut s = Session { footage: Arc::new(Noted), ..Default::default() };
+    s.execute("comp.new", json!({"name": "Main", "width": 320, "height": 180, "duration": 4})).unwrap();
+    let still = Footage { kind: FootageKind::Still, path: "art.psd".into(), width: 64, height: 36, has_video: true, ..Default::default() };
+    let art = Arc::make_mut(&mut s.project).add_item("Art", Default::default(), None, ItemKind::Footage(still));
+    let layer = s.execute("layer.addItem", json!({"item": art.0})).unwrap()["layer"].as_u64().unwrap();
+    let h = open(s);
+    for id in [format!("project.item.{}.problem", art.0), format!("timeline.layer.{layer}.problem")] {
+        assert!(h.state().auto.find(&id).is_some_and(|m| m.label.contains("another layer")), "{id}");
+    }
+    let row = h.query_all_by_role(Role::TreeItem).find(|row| row.accesskit_node().label().is_some_and(|name| name.starts_with("Art, "))).unwrap();
+    assert!(row.accesskit_node().description().is_some_and(|why| why.contains("another layer")), "screen readers get it with the item");
     assert!(h.state().auto.query("viewer.footageProblem.").is_empty());
 }
 

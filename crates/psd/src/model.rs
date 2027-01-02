@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use super::{Descriptor, SmartObject, engine_data};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -207,9 +209,25 @@ impl Layer {
     pub fn blend_key(&self) -> &str {
         std::str::from_utf8(&self.blend).unwrap_or("norm")
     }
+    /// What an item made of the layer is called: its name, or its place in the file when it has
+    /// none.
+    pub fn label(&self) -> Cow<'_, str> {
+        if self.name.is_empty() { format!("Layer {}", self.index + 1).into() } else { self.name.as_str().into() }
+    }
     pub fn has_pixels(&self) -> bool {
         !self.rect.is_empty() && self.channels.iter().any(|c| c.id >= 0)
     }
+}
+
+/// The record a stored layer index and name mean ([`crate::Psd::find_layer`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FoundLayer {
+    /// Its index in [`crate::Psd::layers`]: the stored one, which can be past the end, when the
+    /// name doesn't settle it.
+    pub index: usize,
+    /// How many layers have the stored name (none, or several) when that leaves only the stored
+    /// index to go by.
+    pub unclear: Option<usize>,
 }
 
 /// How deep groups nest in [`Psd::tree`]; deeper ones are flattened (a hostile file can nest

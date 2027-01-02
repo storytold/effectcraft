@@ -2,10 +2,20 @@
 use super::counters;
 use super::descriptor::desc_err;
 use super::limits::{Budget, DECODE_BUDGET, Error, Result, decode_pixels, finite_sample, release_bytes, too_large};
-use super::model::{ColorMode, Layer, Pixels, Rect};
+use super::model::{ColorMode, FoundLayer, Layer, Pixels, Rect, Section};
 use super::{Psd, Reader};
 use craft_psd::compression::PlaneStream;
 use std::borrow::Cow;
+
+/// A stored name of this length (UTF-8 bytes) can be the start of a longer one: an imported project
+/// can keep a layer's name in a field of about 256 bytes. A longer one is whole.
+const CUT_NAME: std::ops::RangeInclusive<usize> = 250..=260;
+
+/// Whether `stored` is `name` cut to the length of the field it was kept in (a character cut in
+/// two reads as U+FFFD).
+fn is_cut_name(name: &str, stored: &str) -> bool {
+    CUT_NAME.contains(&stored.len()) && name.starts_with(stored.trim_end_matches(char::REPLACEMENT_CHARACTER))
+}
 
 impl Psd {
     fn bytes_per_sample(&self) -> usize {
@@ -269,6 +279,49 @@ impl Psd {
             *p = [r, g, b, p[3]];
         }
         Ok(Pixels { width: w as u32, height: h as u32, data })
+    }
+
+    /// The layer that `index` and `name`, stored when an item was made of it, mean in the file as
+    /// it is now: the record at `index` while it has that name (or no name is stored), else the
+    /// one layer that has it. With none or several of that name it is the record at `index`, and
+    /// [`FoundLayer::unclear`] says so. Every reader of a stored layer asks here, so what is
+    /// measured is what is drawn.
+    pub fn find_layer(&self, index: usize, name: &str) -> FoundLayer {
+        // Items are made of layers: a group becomes a composition, and is often named like the
+        // layer in it; the divider that closes it is no layer at all.
+        self.find_among(index, name, |l| l.section == Section::Layer)
+    }
+
+    /// [`Self::find_layer`] for an item that shows the smart object file `uuid`: a layer that
+    /// places another file can't be the one, and the only layer that places this one is, whatever
+    /// it is called now.
+    pub fn find_placed_layer(&self, index: usize, name: &str, uuid: &str) -> FoundLayer {
+        let places_it = |l: &Layer| l.smart_object.as_ref().is_some_and(|so| so.uuid == uuid);
+        let mut layers = self.layers.iter().filter(|l| places_it(l));
+        match (layers.next(), layers.next()) {
+            (Some(only), None) => FoundLayer { index: only.index, unclear: None },
+            (None, _) => self.find_layer(index, name),
+            _ => self.find_among(index, name, places_it),
+        }
+    }
+
+    fn find_among(&self, index: usize, name: &str, can_be: impl Fn(&Layer) -> bool) -> FoundLayer {
+        let at = self.layers.get(index).filter(|l| can_be(l));
+        let layers = || self.layers.iter().filter(|l| can_be(l));
+        // (what has the whole name comes before what the name can be the start of)
+        let whole = layers().any(|l| l.name == name);
+        let has_name = |l: &Layer| if whole { l.name == name } else { is_cut_name(&l.name, name) };
+        if name.is_empty() || at.is_some_and(|l| l.label() == name || has_name(l)) {
+            return FoundLayer { index, unclear: None };
+        }
+        let mut named = layers().filter(|l| has_name(l));
+        match (named.next(), named.count()) {
+            (Some(l), 0) => FoundLayer { index: l.index, unclear: None },
+            // A legacy name doesn't say its encoding, so another reader can have stored it with
+            // other characters: that it differs shows nothing.
+            _ if at.is_some_and(|l| !l.name.is_ascii() && !name.is_ascii() && !l.keys.contains(b"luni")) => FoundLayer { index, unclear: None },
+            (first, more) => FoundLayer { index, unclear: Some(first.map_or(0, |_| more.saturating_add(1))) },
+        }
     }
 
     /// Dimensions returned by [`Self::layer_pixels`] without decoding the channel data.
