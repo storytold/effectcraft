@@ -2594,3 +2594,37 @@ fn script_collection_queries_follow_mutations_and_report_bounds() {
         ])
     );
 }
+
+/// Many scripts bring their own `JSON` (they empty it and load json2): EffectCraft's object model
+/// must not go through it, neither for speed nor for the answers.
+#[test]
+fn a_script_with_its_own_json_changes_nothing_for_effectcraft() {
+    let mut s = session();
+    let out = ok(
+        &mut s,
+        r#"
+        JSON = { parse: function () { throw new Error("script's parse"); }, stringify: function () { throw new Error("script's stringify"); } };
+        var c = app.project.items.addComp("J \u00e9 \"q\"", 320, 240, 1, 5, 29.97);
+        var p = c.layers.addText("Hi").transform.position;
+        p.setValueAtTime(0, [1, 2.5]);
+        p.setValueAtTime(1, [-3, 4]);
+        [c.name, c.frameRate.toFixed(2), p.numKeys, p.keyValue(1), p.valueAtTime(1, true), p.keyTime(2) === 1, c.layers.byName("none") === null, new File("Z:/none").exists];
+        "#,
+    );
+    assert_eq!(out.result, json!(["J \u{e9} \"q\"", "29.97", 2, [1, 2.5, 0], [-3, 4, 0], true, true, false]));
+}
+
+#[test]
+fn the_screen_has_a_size() {
+    let mut s = session();
+    let o = ok(&mut s, r#"$.screens[0].right"#);
+    assert_eq!(o.result, json!(1920), "{:?}", o.error);
+}
+
+#[test]
+fn color_picker_says_it_is_missing() {
+    let mut s = session();
+    let o = ok(&mut s, r#"[$.colorPicker(0xff8800), $.colorPicker(), $.colorPicker(-1)]"#);
+    assert_eq!(o.result, json!([-1, -1, -1]));
+    assert!(o.output.iter().any(|l| l.contains("no color dialog")), "{:?}", o.output);
+}

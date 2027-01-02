@@ -10,8 +10,9 @@ use crate::runtime::{GATE, normalize, project_dir};
 
 /// How deep loaded files may nest (a loaded file loading another…).
 pub(crate) const MAX_DEPTH: usize = 32;
-/// The largest single file a script may load.
-pub(crate) const MAX_FILE_BYTES: usize = 16 << 20;
+/// The largest single file a script may load (large panels reload themselves with `$.evalFile`;
+/// some are about 20 MiB).
+pub(crate) const MAX_FILE_BYTES: usize = 64 << 20;
 
 /// The folder of the script file `name` runs from: `None` for the Script Console and for scripts
 /// run by name or from code, which have no file.

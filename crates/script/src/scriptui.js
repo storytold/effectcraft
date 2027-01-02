@@ -868,7 +868,7 @@ function __uiSnapshot() {
   }
   // Closed windows are forgotten.
   __uiWins = __uiWins.filter(function (w) { return !w.__closed; });
-  return JSON.stringify(out);
+  return __JSON.stringify(out);
 }
 
 function __uiOpenCount() {
@@ -893,7 +893,7 @@ function __uiFind(c, id) {
 // layout.layout(): lay the window out now (the host does it before drawing anyway) so scripts
 // can read bounds and sizes.
 function __uiLayout(win) {
-  var b = JSON.parse(__uiLayoutNative(JSON.stringify({ id: win.__wid, kind: win.__kind, title: String(win.text || ""), visible: true, root: __uiJson(win) })));
+  var b = __JSON.parse(__uiLayoutNative(__JSON.stringify({ id: win.__wid, kind: win.__kind, title: String(win.text || ""), visible: true, root: __uiJson(win) })));
   // Bounds are relative to the parent container, as in ScriptUI.
   (function apply(c, ox, oy) {
     var r = b[c.__id];
@@ -907,7 +907,7 @@ function __uiLayout(win) {
 function __uiDispatch(winId, id, kind, valueJson) {
   var w = __uiWin(winId);
   if (!w) return;
-  var v = valueJson === undefined || valueJson === "" ? null : JSON.parse(valueJson);
+  var v = valueJson === undefined || valueJson === "" ? null : __JSON.parse(valueJson);
   if (kind === "close") {
     w.close(v === null ? 2 : v);
     return;

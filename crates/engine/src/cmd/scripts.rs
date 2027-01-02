@@ -35,7 +35,7 @@ pub const RUNS_SCRIPTS: &[&str] =
     &["script.run", "file.runScript", "file.runStartupScripts", "file.runShutdownScripts", "window.scriptPanel", "window.restoreScriptPanels"];
 /// Largest script file the Startup and Shutdown folders run (bytes), as `#include` and
 /// `$.evalFile` allow.
-const MAX_SCRIPT_BYTES: usize = 16 << 20;
+const MAX_SCRIPT_BYTES: usize = 64 << 20;
 /// Modal dialogs a Shutdown script may open one after another; each closes as if canceled.
 const MAX_SHUTDOWN_DIALOGS: usize = 64;
 /// [`PANELS_DIR`]'s name in [`SCRIPTS_DIR`]: it holds the panels, so it is not a folder of scripts.

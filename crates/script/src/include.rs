@@ -4,7 +4,8 @@
 //! (or `//@includepath`) named, then the project's folder; `#target`, `#targetengine`, `#strict`, `#script` and `#engine`
 //! are dropped. Each file is inlined once (which also breaks include cycles), nesting is limited
 //! to [`MAX_DEPTH`], files and their total size are capped, and reads follow the scripts' file
-//! gate ([`crate::scriptfile::check_read`]). Directives are recognised on lines of their own.
+//! gate ([`crate::scriptfile::check_read`]). Directives are recognised on lines of their own,
+//! outside block comments and strings.
 //!
 //! Errors in the expanded code are mapped back to the file and line they came from.
 
@@ -106,14 +107,18 @@ impl Walk<'_> {
 
     /// Inline `code` (file `file`, in folder `dir`), `depth` includes deep.
     fn walk(&mut self, code: &str, file: usize, dir: Option<&Path>, depth: usize) -> Result<(), ScriptError> {
+        let blocks = crate::forin::blocks(code);
+        let mut next = 0;
         for (n, line) in code.split('\n').enumerate() {
+            let start = next;
+            next = start + line.len() + 1;
             let err = |w: &Self, message: String| ScriptError {
                 message,
                 line: Some(u32::try_from(n + 1).unwrap_or(u32::MAX)),
                 column: None,
                 file: w.out.files.get(file).cloned().unwrap_or_default(),
             };
-            match directive(line) {
+            match directive(line).filter(|_| !blocks.iter().any(|&(a, z)| a < start && start < z)) {
                 None => self.push(line, file, n),
                 Some(Directive::Ignored) => self.push("", file, n),
                 Some(Directive::IncludePath(paths)) => {

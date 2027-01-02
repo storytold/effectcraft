@@ -142,7 +142,7 @@ pub(crate) fn js_str(s: &str) -> JsValue {
     JsValue::from(JsString::from(s))
 }
 
-/// `__exec(commandId, paramsJson)` → result JSON. Runs an engine command (undoable) with the
+/// `__exec(commandId, paramsJson)` → the result as a value. Runs an engine command (undoable) with the
 /// target comp made active for its duration.
 fn native_exec(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let id = arg_string(args, 0, ctx)?;
@@ -167,7 +167,7 @@ fn native_exec(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
     match r {
         Ok(Ok(v)) => {
             let v = if yield_render { crate::ui::wait_for_render(ctx, v).map_err(throw)? } else { v };
-            Ok(js_str(&v.to_string()))
+            JsValue::from_json(&v, ctx)
         }
         Ok(Err(e)) | Err(e) => Err(throw(e)),
     }
@@ -235,7 +235,8 @@ fn exec_on_keys(s: &mut Session, id: &str, mut params: J, targets: &J) -> Result
     s.execute_for_script(id, params).map_err(|e| e.to_string())
 }
 
-/// `__query(kind, json)` → JSON.
+/// `__query(kind, json)` → the answer as a value: boa's `JSON.parse` compiles its text as a script,
+/// too slow for the thousands of reads a script makes.
 fn native_query(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let kind = arg_string(args, 0, ctx)?;
     let a = arg_json(args, 1, ctx)?;
@@ -250,7 +251,7 @@ fn native_query(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<Js
         _ => crate::model::query(&mut act.session, &kind, &a),
     });
     match r {
-        Ok(v) => Ok(js_str(&v.to_string())),
+        Ok(v) => JsValue::from_json(&v, ctx),
         Err(e) => Err(throw(e)),
     }
 }
@@ -505,7 +506,7 @@ fn native_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
         }
     });
     match r {
-        Ok(v) => Ok(js_str(&v.to_string())),
+        Ok(v) => JsValue::from_json(&v, ctx),
         Err(e) => Err(throw(e)),
     }
 }
@@ -534,12 +535,18 @@ fn native_eval_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
         let path = scriptfile::resolve(s, &name, dir.as_deref(), &fallback).map_err(|e| format!("$.evalFile {e}"))?;
         scriptfile::check_read(s, &path, root.as_deref())?;
         let text = scriptfile::read(s, &path)?;
+        // `#target`, `#include` and the other directives, as in a script run directly.
+        // shortcut: error lines count the inlined includes; map them back (Expanded::locate) if a script needs it.
+        let text = match crate::include::expand(s, &text, &path.to_string_lossy()).map_err(|e| e.message)? {
+            Some(x) => x.code,
+            None => text,
+        };
         check_nesting(&text)?;
         a.loading.push(path.clone());
         Ok((path, text))
     })
     .map_err(throw)?;
-    let r = ctx.eval(Source::from_bytes(text.as_bytes()).with_path(&path));
+    let r = parse_lenient(ctx, &text, &path).and_then(|script| script.evaluate(ctx));
     let _ = with_active(|a| {
         a.loading.pop();
         Ok(())
@@ -577,6 +584,9 @@ pub(crate) fn new_context() -> Result<Context, String> {
     let limits = ctx.runtime_limits_mut();
     limits.set_loop_iteration_limit(200_000_000);
     limits.set_recursion_limit(2000);
+    // The value stack (heap, not the thread's stack): boa's default 10 240 slots stop scripts that
+    // recurse once per frame (a few hundred calls deep); calls stay capped by the recursion limit.
+    limits.set_stack_size_limit(256 * 1024);
     let natives: [(JsString, usize, fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>); 12] = [
         (js_string!("__exec"), 2, native_exec),
         (js_string!("__query"), 2, native_query),
@@ -689,10 +699,41 @@ fn first_use(name: &str, code: &str, start_line: u32) -> Option<(u32, u32)> {
 
 /// Evaluate `code` in `ctx` and convert the result.
 pub(crate) fn eval_in(ctx: &mut Context, code: &str, file: &str) -> Result<J, ScriptError> {
-    let src = Source::from_bytes(code.as_bytes()).with_path(std::path::Path::new(file));
-    let script = boa_engine::Script::parse(src, None, ctx).map_err(|e| script_error(&e, ctx, file, code))?;
+    let script = parse_lenient(ctx, code, std::path::Path::new(file)).map_err(|e| script_error(&e, ctx, file, code))?;
     let v = script.evaluate(ctx).map_err(|e| script_error(&e, ctx, file, code))?;
     Ok(result_json(&v, ctx))
+}
+
+/// Parse `code`. ExtendScript accepts an unnamed `function () {…}` written as a statement (some
+/// scripts start with one), which JavaScript rejects: a parse that fails there is retried with a
+/// name for that `function`, which, as in ExtendScript, runs nothing. `for … in` loops
+/// skip a string's characters, as in ExtendScript ([`crate::forin`]).
+fn parse_lenient(ctx: &mut Context, code: &str, path: &std::path::Path) -> JsResult<boa_engine::Script> {
+    let mut code = crate::forin::rewrite(code);
+    for _ in 0..1000 {
+        let e = match boa_engine::Script::parse(Source::from_bytes(code.as_bytes()).with_path(path), None, ctx) {
+            Ok(script) => return Ok(script),
+            Err(e) => e,
+        };
+        let msg = e.to_string();
+        let fixed = msg.contains("function declaration").then(|| position(&msg, "", &code)).and_then(|at| anonymous_function_at(&code, at));
+        match fixed {
+            Some(c) => code = std::borrow::Cow::Owned(c),
+            None => return Err(e),
+        }
+    }
+    boa_engine::Script::parse(Source::from_bytes(code.as_bytes()).with_path(path), None, ctx)
+}
+
+/// `code` with a name after the last `function` keyword at or before the 1-based `(line, column)`
+/// of a parse error, when that keyword is followed by `(` (an unnamed function).
+fn anonymous_function_at(code: &str, at: (Option<u32>, Option<u32>)) -> Option<String> {
+    let (line, col) = (at.0? as usize, at.1? as usize);
+    let start: usize = code.split_inclusive('\n').take(line.checked_sub(1)?).map(str::len).sum();
+    let text = code[start..].split('\n').next()?;
+    let end = text.char_indices().nth(col).map_or(text.len(), |(i, _)| i);
+    let i = text[..end].rfind("function")?;
+    text[i + 8..].trim_start().starts_with('(').then(|| format!("{} __unnamed{}", &code[..start + i + 8], &code[start + i + 8..]))
 }
 
 /// The script's completion value as JSON (`__result` in the prelude does the conversion).

@@ -55,6 +55,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![recursion_limit = "256"]
 
+mod forin;
 mod include;
 pub use effectcraft_project::matchnames;
 mod model;
