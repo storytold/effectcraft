@@ -453,3 +453,38 @@ fn socket_edge_cases() {
     assert_eq!(o.result, json!(0), "{:?}", o.error);
     assert!(t.elapsed().as_secs_f64() < 5.0);
 }
+
+#[test]
+fn the_camera_option_group_answers_without_its_s() {
+    let mut s = session();
+    let o = run_code(
+        &mut s,
+        r#"var cam = app.project.items.addComp('C', 200, 100, 1, 2, 30).layers.addCamera('Cam', [100, 50]); cam.cameraOption.zoom.setValue(321); cam.zoom.value"#,
+        "t.jsx",
+    );
+    assert_eq!(o.result, json!(321), "{:?}", o.error);
+}
+
+/// Off, On, Only count from 0 (Casts Shadows starts at 0, Accepts Shadows at 1), so `setValue(1)`
+/// switches a layer's shadow on.
+#[test]
+fn shadow_switches_count_from_zero() {
+    let mut s = session();
+    let code = r#"var c = app.project.items.addComp("C", 100, 100, 1, 2, 25), l = c.layers.addSolid([1, 1, 1], "S", 50, 50, 1); l.threeDLayer = true;
+        var g = l.property("ADBE Material Options Group"), a = g.property("ADBE Casts Shadows"), b = g.property("ADBE Accepts Shadows"), o = [a.value, b.value];
+        a.setValue(1); b.setValue(2); o.push(a.value, b.value); a.setValueAtTime(1, 2); o.push(a.keyValue(1)); o"#;
+    let o = run_code(&mut s, code, "shadow.jsx");
+    assert!(o.error.is_none(), "{:?}", o.error);
+    assert_eq!(o.result, json!([0, 1, 1, 2, 2]));
+}
+
+#[test]
+fn renderers_have_after_effects_names() {
+    let mut s = session();
+    let o = run_code(
+        &mut s,
+        r#"var c = app.project.items.addComp("C", 96, 54, 1, 1, 25), out = [c.renderer]; c.renderer = "ADBE Calder"; out.push(c.renderer); c.renderer = "ADBE Advanced 3d"; out.push(c.renderer, c.renderers.join()); out.join("|")"#,
+        "t.jsx",
+    );
+    assert_eq!(o.result, json!("ADBE Advanced 3d|ADBE Calder|ADBE Advanced 3d|ADBE Advanced 3d,ADBE Calder"), "{:?}", o.error);
+}

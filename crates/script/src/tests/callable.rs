@@ -29,7 +29,8 @@ fn layers_groups_and_properties_are_callable() {
           pos.parentProperty.parentProperty(1).matchName === l.property(1).matchName,
           l("Nope") === null, fxGroup(9) === null, pos("anything") === null,
           l instanceof AVLayer, fxGroup instanceof PropertyGroup, pos instanceof Property, l.name,
-          l.transform.position.matchName, l.Effects(1).matchName
+          l.transform.position.matchName, l.Effects(1).matchName,
+          l.transform.position.propertyGroup(2)("ADBE Effect Parade").matchName
         ]
         "#,
     );
@@ -57,7 +58,8 @@ fn layers_groups_and_properties_are_callable() {
             true,
             "S",
             "ADBE Position",
-            "ADBE Slider Control"
+            "ADBE Slider Control",
+            "ADBE Effect Parade"
         ])
     );
     let c = s.project.items.values().find_map(|i| i.as_comp()).expect("comp");
