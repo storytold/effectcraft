@@ -187,6 +187,12 @@ fn ev(c: &Option<Curve>, v: f32) -> f32 {
     c.as_ref().map(|c| c.eval(v)).unwrap_or(v)
 }
 
+/// Whether these Curves leave a transparent pixel transparent (the Alpha curve maps 0 to 0),
+/// so the effect needs no pixels beyond the ones the layer already paints.
+pub(crate) fn curves_keep_transparent(params: &crate::Params) -> bool {
+    ev(&Curve::parse_natural(params.s("alpha")), 0.0) <= 0.0
+}
+
 /// Curves. Each channel's curve is a hidden string parameter (`rgb`, `red`, `green`, `blue`,
 /// `alpha`) holding control points as `"x,y x,y …"` in 0..1 (whitespace or `;` separated,
 /// sorted on load); the default `"0,0 1,1"` is the identity. Colour channels go through the

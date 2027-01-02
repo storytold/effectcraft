@@ -814,13 +814,18 @@ impl EffectSpec {
     /// layer already has, masked or not, so it needs no room beyond them: covering the whole layer
     /// rectangle only inflated working images on scaled-up text (#4158). Inverted, it paints the
     /// layer's transparent area; feathered, a mask edge outside the painted pixels still blurs into
-    /// them. Both keep the cover.
+    /// them. Both keep the cover. Curves whose Alpha curve leaves alpha 0 at 0 likewise only
+    /// recolours: a transparent pixel stays transparent.
     pub fn skips_cover_for(&self, params: impl FnOnce() -> Params) -> bool {
         self.skips_cover()
-            || (self.id == "ec.generate.fill" && {
-                let p = params();
-                !p.b("invert") && p.f("horizontalFeather") <= 0.0 && p.f("verticalFeather") <= 0.0
-            })
+            || match self.id {
+                "ec.generate.fill" => {
+                    let p = params();
+                    !p.b("invert") && p.f("horizontalFeather") <= 0.0 && p.f("verticalFeather") <= 0.0
+                }
+                "ec.color.curves" => color2::curves_keep_transparent(&params()),
+                _ => false,
+            }
     }
 }
 
