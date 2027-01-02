@@ -93,7 +93,9 @@ fn raster_resolved(r: &Renderer, s: &Scene) -> (Image, Vec<f32>) {
     resolve(&target, s.ssaa.max(1))
 }
 
-/// Number of motion-blur sub-samples for a set of layers (1 = none blurred).
+/// Number of motion-blur sub-samples for a set of layers and those of the collapsed precomps
+/// among them (1 = none blurred). One shutter, `ctx`'s comp's, times the whole scene: a collapsed
+/// precomp's layers are drawn into that comp's frames.
 fn mb_samples(r: &Renderer, ctx: &EvalCtx, layers: &[&Layer]) -> usize {
     if !layers.iter().any(|l| scene::motion_blurred(r, ctx, l)) {
         return 1;
