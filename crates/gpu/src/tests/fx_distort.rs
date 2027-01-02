@@ -6,7 +6,7 @@ use effectcraft_project::{BitDepth, LayerSource};
 use effectcraft_render::{Backend, RenderOpts, Renderer};
 use effectcraft_time::Tick;
 
-use crate::tests::{Pattern, Scene, check, compare_at, diff, effect_case, effect_direct, gpu, n, opts, set};
+use crate::tests::{Pattern, Scene, check, compare_at, diff, direct_renders_on, effect_case, effect_direct, effect_direct_on, gpu, n, opts, pattern, set};
 
 fn e(v: u32) -> Value {
     Value::Enum(v)
@@ -148,6 +148,53 @@ fn displacement_map_self() {
         "ec.distort.displacementmap",
         &[("useForHorizontal", e(10)), ("useForVertical", e(6)), ("maxVertical", n(12.0)), ("expandOutput", Value::Bool(false))],
     );
+    effect_case("ec.distort.displacementmap", &[("useForHorizontal", e(5)), ("useForVertical", e(7)), ("maxHorizontal", n(8.0)), ("maxVertical", n(6.0))]);
+    effect_direct(
+        "ec.distort.displacementmap",
+        &[("useForHorizontal", e(8)), ("useForVertical", e(8)), ("maxHorizontal", n(f64::INFINITY)), ("maxVertical", n(f64::NAN)), ("wrapPixelsAround", on())],
+        false,
+    );
+    effect_direct_on(
+        "ec.distort.displacementmap",
+        &[("useForHorizontal", e(4)), ("useForVertical", e(6)), ("maxHorizontal", n(8.0)), ("maxVertical", n(6.0))],
+        false,
+        |w, h| {
+            let mut img = pattern(7, w, h);
+            for pixel in &mut img.data {
+                for channel in &mut pixel[..3] {
+                    *channel *= 4.0;
+                }
+            }
+            img
+        },
+    );
+    let render = |alpha: f32, amount: f64| {
+        direct_renders_on(
+            "ec.distort.displacementmap",
+            &[("maxHorizontal", n(8.0 * amount)), ("maxVertical", n(6.0 * amount)), ("expandOutput", Value::Bool(false))],
+            false,
+            |w, h| {
+                let mut image = effectcraft_raster::Image::new(w, h);
+                for y in 0..h {
+                    for x in 0..w {
+                        image.set(x, y, [alpha * x as f32 / w as f32, alpha * y as f32 / h as f32, 0.0, alpha]);
+                    }
+                }
+                image
+            },
+        )
+    };
+    for (opaque, half) in render(1.0, 0.5).into_iter().zip(render(0.5, 1.0)) {
+        // Halving the map coverage halves the signed RGB offsets (#5248).
+        let mut expected = opaque.cpu.img;
+        for pixel in &mut expected.data {
+            for channel in pixel {
+                *channel *= 0.5;
+            }
+        }
+        check("semi-transparent self map CPU", Some(diff(&expected, &half.cpu.img, 1e-3)), 0.0);
+        check("semi-transparent self map GPU", Some(diff(&expected, &half.gpu.img, 1e-3)), 0.0);
+    }
 }
 
 /// Displacement Map reading another layer (Center / Stretch / Tile), composited.
@@ -180,6 +227,58 @@ fn displacement_map_layer() {
             let label = format!("displacement map {behavior} {wrap} {depth:?}");
             check(&label, compare_at(&s, opts(), Tick::ZERO), 0.0);
             check(&format!("{label} half"), compare_at(&s, RenderOpts { scale: 0.5, ..opts() }, Tick::ZERO), 0.0);
+        }
+    }
+}
+
+#[test]
+fn displacement_map_semitransparent_layer_weights_signed_offsets() {
+    let Some(g) = gpu() else { return };
+    for behavior in 0..3 {
+        for scale in [1.0, 0.5] {
+            let render = |alpha: f64, channel: u32, amount: f64| {
+                let mut scene = Scene::new(BitDepth::Bpc32);
+                let size = (scene.comp.width, scene.comp.height);
+                let mut map = build::layer(&mut scene.p, &scene.comp, "Map", LayerSource::Shape, size, None);
+                let mut ids = Ids(&mut scene.p.next_id);
+                let rect = build::shape_rect(&mut ids, [size.0 as f64, size.1 as f64], [0.0; 2], 0.0);
+                let mut fill = build::shape_fill(&mut ids, [1.0, 0.0, 0.0, 1.0]);
+                fill.prop_mut("opacity").unwrap().value = n(alpha * 100.0);
+                let group = build::shape_group(&mut ids, "Rectangle", vec![rect, fill]);
+                map.props.sub_mut("contents").unwrap().children.push(group.into());
+                map.switches.video = false;
+                let map_id = scene.push(map);
+                let mut layer = scene.footage(size.0, size.1);
+                scene.effect(
+                    &mut layer,
+                    "ec.distort.displacementmap",
+                    &[
+                        ("displacementMapLayer", Value::Layer(Some(map_id.0))),
+                        ("displacementMapLayerSource", e(0)),
+                        ("displacementMapBehavior", e(behavior)),
+                        ("useForHorizontal", e(channel)),
+                        ("useForVertical", e(9)),
+                        ("maxHorizontal", n(amount)),
+                        ("expandOutput", Value::Bool(false)),
+                    ],
+                );
+                scene.push(layer);
+                let render_opts = RenderOpts { scale, backend: Backend::Gpu, ..opts() };
+                let mut renderer = Renderer::new(&scene.p, &Pattern, render_opts);
+                renderer.accel = Some(g);
+                g.render(&renderer, scene.cid, Tick::ZERO).expect("GPU frame")
+            };
+            let (opaque, half, alpha) = (render(1.0, 0, 4.0), render(0.5, 0, 8.0), render(0.5, 3, 8.0));
+            let mut red_differs_from_alpha = false;
+            for x in opaque.width / 3..2 * opaque.width / 3 {
+                let y = opaque.height / 2;
+                let expected = opaque.get(x as i64, y as i64);
+                let actual = half.get(x as i64, y as i64);
+                assert!((0..4).all(|c| (expected[c] - actual[c]).abs() < 1e-3), "behavior {behavior}, scale {scale}, pixel {x}: {expected:?} vs {actual:?}");
+                let neutral = alpha.get(x as i64, y as i64);
+                red_differs_from_alpha |= (0..4).any(|c| (actual[c] - neutral[c]).abs() > 1e-2);
+            }
+            assert!(red_differs_from_alpha, "a half-alpha red map must displace more with Red than with Alpha: behavior {behavior}, scale {scale}");
         }
     }
 }
@@ -230,11 +329,13 @@ fn adjustment_displacement_reads_the_blurred_stroke_gradient() {
         };
         let original = render(&mut scene, 0, 4, 0.0);
         let alpha = render(&mut scene, 3, 3, 20.0);
-        let rgb = render(&mut scene, 0, 4, 20.0);
+        let red = render(&mut scene, 0, 0, 20.0);
+        let rgb = render(&mut scene, 4, 4, 20.0);
         assert!(diff(&original, &rgb, 1e-3).max > 0.01, "the background must be displaced at scale {scale}");
-        // Blurring opaque white stroke pixels against transparency produces the same intensity
-        // gradient in Red, Luminance and Alpha. All three must distort the background equally.
-        check(&format!("blurred stroke RGB vs Alpha at scale {scale}"), Some(diff(&alpha, &rgb, 1e-3)), 0.0);
+        // AE's white stroke probe confirms Red and Luminance agree. Explicit Alpha is a
+        // signed control channel, so partial opacity gives a different offset.
+        check(&format!("blurred stroke Red vs Luminance at scale {scale}"), Some(diff(&red, &rgb, 1e-3)), 0.0);
+        assert!(diff(&alpha, &rgb, 1e-3).max > 0.01, "Alpha and RGB must differ at scale {scale}");
         let cpu = Renderer::new(&scene.p, &Pattern, RenderOpts { backend: Backend::Cpu, ..render_opts }).comp_frame_cpu(scene.cid, Tick::ZERO);
         check(&format!("blurred stroke CPU vs GPU at scale {scale}"), Some(diff(&cpu, &rgb, 1e-3)), 0.0);
     }

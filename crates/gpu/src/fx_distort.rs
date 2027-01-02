@@ -203,8 +203,8 @@ fn turbulent(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
 fn displacement_map(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let hs = src_at(ctx.params.e("useForHorizontal"));
     let vs = src_at(ctx.params.e("useForVertical"));
-    let mh = ctx.params.f("maxHorizontal") * b.scale;
-    let mv = ctx.params.f("maxVertical") * b.scale;
+    let mh = effectcraft_effects::displacement_map_max_offset(ctx.params.f("maxHorizontal"), b.scale);
+    let mv = effectcraft_effects::displacement_map_max_offset(ctx.params.f("maxVertical"), b.scale);
     let wrap = ctx.params.b("wrapPixelsAround");
     if ctx.params.b("expandOutput") && !wrap && !ctx.adjustment {
         b.pad(e, mh.abs().max(mv.abs()).ceil() as u32)?;
