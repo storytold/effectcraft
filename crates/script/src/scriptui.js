@@ -495,7 +495,10 @@ function __uiProto() {
       if (!ctor || t === "window") throw __err("add(): unknown control type " + type);
       var c = Object.create(__ecGlobal[ctor].prototype);
       // Value arguments after `text`: slider (value, min, max), progressbar (value, max), lists (items).
-      var arg = t === "image" || t === "iconbutton" ? text : typeof text === "object" && text !== null && !(text instanceof Array) ? "" : text;
+      var object = typeof text === "object" && text !== null && !(text instanceof Array);
+      var arg = t === "image" || t === "iconbutton" ? text : object ? "" : text;
+      // A group has no text, so its creation properties come third.
+      if (t === "group" && object && props === undefined) props = text;
       __uiInit(c, t, this.window, this, bounds, arg, props);
       if ((t === "dropdownlist" || t === "listbox") && text instanceof Array) {
         for (const elem of text) c.add("item", elem);

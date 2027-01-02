@@ -56,6 +56,24 @@ fn resource_strings_build_windows_and_controls() {
     assert!(o.error.unwrap().message.contains("Bad window type"));
 }
 
+/// A group has no text argument, so its creation properties are the third one (JavaScript Tools
+/// Guide: `add("group"[, bounds, {creation_properties}])`), and its name there addresses it.
+#[test]
+fn a_group_takes_its_creation_properties_as_the_third_argument() {
+    let mut s = session();
+    let code = r#"
+var w = new Window("palette", "Props");
+var pad = w.add("group", undefined, { name: "pad" });
+pad.addEventListener("mousedown", function () { writeLn("pressed " + this.properties.name); });
+w.show();
+"#;
+    let o = run_code(&mut s, code, "props.jsx");
+    assert!(o.error.is_none(), "{:?}", o.error);
+    let r = s.execute("scriptui.mouse", json!({"widget": "pad", "type": "mousedown"})).unwrap();
+    assert_eq!(r["output"], "pressed pad", "{r}");
+    s.execute("scriptui.close", json!({})).unwrap();
+}
+
 const DRAW: &str = r#"
 var w = new Window("palette", "Draw");
 var c = w.add("group");
