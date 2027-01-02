@@ -79,9 +79,9 @@ trips and renders, checked by tests, not against After Effects), **partial** (na
 | glTF / GLB | R | yes (meshes, PBR, skins, animations) | good |
 | OBJ / MTL | R | yes | good |
 | FBX | R (`usdFbx`) | yes (7.x binary and ASCII: meshes with normals, UVs and per-polygon materials, the Model hierarchy with pivots and pre/post rotation, Lambert/Phong materials with embedded or relative textures, axes turned to Y-up; no animation, skinning, cameras or lights; 6.x rejected) | partial |
-| USD / USDZ | R (`usd_plugins`) | none | gap 13 |
+| USD / USDZ | R (`usd_plugins`) | none | gap 12 |
 | STL | R (`usdStl`) | yes (binary and ASCII, VisCAM and Magics facet colours; Z-up turned to Y-up) | good |
-| Substance 3D materials `.sbsar` | R (26.0) | none | gap 13 |
+| Substance 3D materials `.sbsar` | R (26.0) | none | gap 12 |
 
 ## Interchange and data
 

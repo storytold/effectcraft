@@ -1,4 +1,4 @@
-//! Flowchart keyboard operation and accessible names (docs/gaps.md gap 25): the nodes are list
+//! Flowchart keyboard operation and accessible names (docs/gaps.md gap 24): the nodes are list
 //! items ("Mid, Composition, uses 1": selected, place in the chart), the chart is one Tab stop,
 //! the arrow keys, Home / End, Enter and Space work the nodes, and the toolbar switches say whether
 //! they are on.

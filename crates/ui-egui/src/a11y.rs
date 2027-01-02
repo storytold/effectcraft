@@ -1,4 +1,4 @@
-//! Accessibility helpers (docs/gaps.md gap 25): names, roles and states for the widgets the app
+//! Accessibility helpers (docs/gaps.md gap 24): names, roles and states for the widgets the app
 //! paints itself, and the small pieces of list keyboard handling the panels share.
 //!
 //! egui builds an AccessKit node for every widget that can take the keyboard focus, but a widget

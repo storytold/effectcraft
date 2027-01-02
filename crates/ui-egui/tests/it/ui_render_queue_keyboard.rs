@@ -1,4 +1,4 @@
-//! Render Queue keyboard operation and accessible names (docs/gaps.md gap 25): queue items are
+//! Render Queue keyboard operation and accessible names (docs/gaps.md gap 24): queue items are
 //! tree items (named by number, comp and status; selected; open or closed); the arrow keys, Home /
 //! End, Right / Left, Enter and Delete work them; the buttons, the check boxes, the twirls and the
 //! drop-downs have names and states; a drop-down opens from the keyboard and closes with the focus

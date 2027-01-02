@@ -3,8 +3,8 @@
 > **Last reviewed:** 2026-10-12 · **Last updated:** 2026-10-12 · **Change:** minor (`#include` / `#target` removed from the estimate (landed in #759)) · **Target:** Adobe After Effects 2026
 
 Expressions and ExtendScript are how After Effects work is automated and how much of it is
-built: rigs, templates, studio pipelines. They are also what carries over from After Effects
-today, while `.aep` projects can't. Architecture: [architecture.md](architecture.md) §5 and §5a;
+built: rigs, templates, studio pipelines. They also carry over from After Effects, alongside
+partial `.aep` import. Architecture: [architecture.md](architecture.md) §5 and §5a;
 extension points: [plugins.md](plugins.md); overall numbers:
 [target-app-parity.md](target-app-parity.md).
 

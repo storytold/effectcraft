@@ -10,14 +10,15 @@ There is no `cargo xtask scorecard` or `cargo xtask parity` in this repository y
 
 In this order (gap numbers from [gaps.md](gaps.md)):
 
-1. **Crashes and the CI gate** (gaps 3–4, G3): fix the eight open crash reports; run
+1. **Crashes and the CI gate** (gaps 2–3, G3): fix the eight open crash reports; run
    `cargo xtask ci` on every pull request. 15–30 h.
-2. **Fidelity harness** (gap 2, G1): extend the AEsync ease oracle to rendered frames; a corpus
+2. **Fidelity harness** (gap 1, G1): extend the AEsync ease oracle to rendered frames; a corpus
    case for every P0 feature, then P1. 60–100 h; needs After Effects running on the owner's Mac.
-3. **Real-user reliability** (gaps 5, 6, 8, 9, 11, G2): the open Linux and Windows interaction,
+3. **Real-user reliability** (gaps 4, 5, 7, 8, 10, G2): the open Linux and Windows interaction,
    mask, effect and text bugs, each with a scripted test. 60–120 h, parallel.
-4. **Owner decision on `.aep`** (gap 1, G4): then the importer. 80–160 h after the decision.
-5. **Performance** (gap 5, G5): benchmarks at 1080p and 4K; real-time cached playback. 40–70 h.
+4. **`.aep` import coverage** ([aep-import.md](aep-import.md)): the parts not imported yet.
+   80–160 h.
+5. **Performance** (gap 4, G5): benchmarks at 1080p and 4K; real-time cached playback. 40–70 h.
 
 ## Alpha gate
 
@@ -36,7 +37,7 @@ none blocks the workflow.
 | 5. Preview with audio (RAM preview, cache) | yes | `ui_ram_preview`, `ui_live_preview`; rough: stutter on cached frames (#595, #304), late audio (#554, #504) | 10–20 |
 | 6. Save, reopen and deliver: `.ecproj`, auto-save, Render Queue to H.264 / ProRes / sequences | yes | Versioned-schema reopen tests, crash recovery, render-queue and encoder tests; rough: the macOS default output folder is `/`, so a render fails until an output path is chosen (#446), ProRes 4444 colour tag (#340), projects can recover moved footage on open or relink it explicitly, but imported footage is not routinely stored with project-relative paths | 1–3 |
 
-The gate is not beta: beta also needs After Effects' own `.aep` projects to open (gap 1) and
+The gate is not beta: beta also needs After Effects' own `.aep` projects to open reliably and
 ≈ 75% ready for real work.
 
 ## Milestones
@@ -53,12 +54,12 @@ against After Effects in [gaps.md](gaps.md), not as milestones.
 | M4 | Preview: precomps, motion blur, cached playback | Done |
 | M5 | Timeline depth: graph editor, keyframe clipboard and dialogs, time remapping, pick-whips, expression editor | Done |
 | M6 | Shapes, masks and footage: shape operators, masks and the pen tool, video and image import | Done |
-| M7 | 3D: 3D layers, cameras, lights, shadows, depth of field, 3D views and camera tools | In review (3D gizmos, FBX/USD, Substance still missing: gaps 12–13) |
+| M7 | 3D: 3D layers, cameras, lights, shadows, depth of field, 3D views and camera tools | In review (3D gizmos, FBX/USD, Substance still missing: gaps 11–12) |
 | M8 | Expressions with the After Effects object model | Done |
 | M9 | Text and effects: text animators, layer styles, 306 effects incl. time and audio effects | Done |
 | M10 | Export: render queue, H.264, ProRes, image sequences, GIF, audio | Done |
-| M11 | Animation tools: audio, Lottie, presets, Motion Sketch, Wiggler, Smoother | Done (preset library: gap 7) |
-| M12 | Performance: layer cache, parallel and GPU compositing, disk cache, motion tracking; GPU versions of the remaining CPU-only effects | Mostly done (benchmarks and hardware video: gaps 5, 15) |
+| M11 | Animation tools: audio, Lottie, presets, Motion Sketch, Wiggler, Smoother | Done (preset library: gap 6) |
+| M12 | Performance: layer cache, parallel and GPU compositing, disk cache, motion tracking; GPU versions of the remaining CPU-only effects | Mostly done (benchmarks and hardware video: gaps 4, 14) |
 | M13 | Puppet, paint, Roto Brush, tracking, plug-in API, timeline depth, trained models | Done |
 | M14 | Built for agents: MCP server, CLI, control channel, Settings, shortcut editor, auto-save, crash recovery | Done |
 | M15 | The web app (WebAssembly, WebGPU) | Done |
@@ -67,17 +68,17 @@ against After Effects in [gaps.md](gaps.md), not as milestones.
 
 | Next | Gaps | Opus 5.5 hours | Parallel? | Needs a human |
 |---|---|---:|---|---|
-| Crash fixes and a PR CI gate | 3, 4 | 15–30 | yes | GPUs for #591 / #613 |
-| G1 fidelity harness and P0/P1 corpus | 2 | 60–100 | after the harness | After Effects runs on the owner's Mac |
-| Open bug backlog (Linux, Windows, masks, effects, text, 3D) | 5, 6, 8, 9, 11, 12, 24 | 100–190 | yes | Linux / Windows testers |
-| `.aep` / `.aepx` import | 1 | 80–160 | partly | Owner decision on clean-room scope |
-| Performance benchmarks and real-time preview | 5, 15 | 50–100 | partly | — |
-| Localization depth | 16 | 60–110 | yes | Native-speaker review |
-| Preset library, 26.x features, Object Matte | 7, 14, 21 | 50–95 | yes | — |
-| Formats: VFX stills, MXF, 3D models, templates | 13, 17, 18, 22, 23 | 80–160 | yes | — |
-| Plug-in ecosystem, multi-monitor, accessibility | 19, 20, 25 | 65–130 | yes | Owner decision on SDK hosting |
+| Crash fixes and a PR CI gate | 2, 3 | 15–30 | yes | GPUs for #591 / #613 |
+| G1 fidelity harness and P0/P1 corpus | 1 | 60–100 | after the harness | After Effects runs on the owner's Mac |
+| Open bug backlog (Linux, Windows, masks, effects, text, 3D) | 4, 5, 7, 8, 10, 11, 23 | 100–190 | yes | Linux / Windows testers |
+| `.aep` / `.aepx` import coverage | — | 80–160 | partly | Owner decision on clean-room scope |
+| Performance benchmarks and real-time preview | 4, 14 | 50–100 | partly | — |
+| Localization depth | 15 | 60–110 | yes | Native-speaker review |
+| Preset library, 26.x features, Object Matte | 6, 13, 20 | 50–95 | yes | — |
+| Formats: VFX stills, MXF, 3D models, templates | 12, 16, 17, 21, 22 | 80–160 | yes | — |
+| Plug-in ecosystem, multi-monitor, accessibility | 18, 19, 24 | 65–130 | yes | Owner decision on SDK hosting |
 
-To beta (≈ 75% ready and `.aep` opening): **≈ 350–620 h**. To full parity: **≈ 850–1,500 h**.
+To beta (≈ 75% ready and `.aep` opening reliably): **≈ 350–620 h**. To full parity: **≈ 850–1,500 h**.
 
 ## Revision history
 

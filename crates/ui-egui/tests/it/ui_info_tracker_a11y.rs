@@ -1,4 +1,4 @@
-//! Info panel and the 3D Camera Tracker block of Effect Controls (docs/gaps.md gap 25): what these
+//! Info panel and the 3D Camera Tracker block of Effect Controls (docs/gaps.md gap 24): what these
 //! paint as text is also in the accessibility tree, as read-outs a screen reader can speak, and
 //! the Analyze / Create Camera buttons are named and work from the keyboard.
 

@@ -1,4 +1,4 @@
-//! Colour contrast of the theme tokens (docs/gaps.md gap 25), separate from the AccessKit audit:
+//! Colour contrast of the theme tokens (docs/gaps.md gap 24), separate from the AccessKit audit:
 //! the WCAG 2 contrast ratio of the text, accent and focus colours against the backgrounds they
 //! are drawn on, for every theme. Text needs 4.5:1, the focus ring and control borders 3:1.
 //!
