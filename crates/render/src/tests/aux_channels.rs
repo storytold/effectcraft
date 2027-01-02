@@ -75,6 +75,47 @@ fn comp_aux_pass_has_depth_ids_and_cryptomatte() {
     assert_eq!(a.manifest_name("CryptoObject", crypto_hash("Far")), Some("Far"));
 }
 
+/// [`scene`], with "Near" in the middle in this instance of the inner comp.
+fn moved_instance() -> (Project, ItemId, ItemId) {
+    use effectcraft_project::essential::{self, EgControl, EgKind, EssentialGraphics};
+    let (mut p, iid, oid) = scene(None);
+    let inner = p.comp_mut(iid).unwrap();
+    let (layer, prop) = (inner.layers[0].id, inner.layers[0].props.prop("transform/position").unwrap().uid);
+    let kind = EgKind::Property { layer, prop, links: vec![] };
+    inner.essential = Some(EssentialGraphics { controls: vec![EgControl { id: 1, name: "Position".into(), kind, as_type: None }], ..Default::default() });
+    let mut next = p.next_id;
+    let mut ids = Ids(&mut next);
+    let position = ids.prop(&essential::match_id(1), "Position", Value::Vec3([100.0, 50.0, 0.0]));
+    let mut group = ids.group(essential::GROUP, "Essential Properties");
+    group.kind = effectcraft_project::GroupKind::Essential { overridden: vec![position.uid] };
+    group.children.push(position.into());
+    p.next_id = next;
+    p.comp_mut(oid).unwrap().layers[0].props.children.push(group.into());
+    (p, iid, oid)
+}
+
+#[test]
+fn the_channels_of_a_precomp_follow_its_essential_properties() {
+    let (p, _, oid) = moved_instance();
+    let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let picture = r.comp_frame(oid, Tick::ZERO);
+    let ctx = r.eval_ctx(oid, Tick::ZERO).unwrap();
+    let aux = r.layer_aux(&ctx, &ctx.comp.layers[0]).unwrap();
+    let alpha: Vec<f32> = picture.data.iter().map(|px| px[3]).collect();
+    assert!(aux.coverage().unwrap() == alpha, "Coverage is the alpha of the picture");
+}
+
+#[test]
+fn the_channels_of_a_precomp_shown_by_its_proxy_are_those_of_the_comp_itself() {
+    let (mut p, iid, oid) = moved_instance();
+    let footage = effectcraft_project::Footage { has_video: true, width: W, height: H, ..Default::default() };
+    p.item_mut(iid).unwrap().proxy = Some(Box::new(effectcraft_project::Proxy { footage, enabled: true }));
+    let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let ctx = r.eval_ctx(oid, Tick::ZERO).unwrap();
+    let aux = r.layer_aux(&ctx, &ctx.comp.layers[0]).unwrap();
+    assert!(aux.coverage().unwrap() == r.comp_aux(iid, Tick::ZERO).unwrap().coverage().unwrap());
+}
+
 #[test]
 fn three_d_channel_effects_work_on_a_precomp_of_a_3d_comp() {
     let near = (60, 50);
