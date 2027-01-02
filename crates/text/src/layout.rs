@@ -673,7 +673,28 @@ struct ParaLine {
 }
 
 fn is_hanging_close(c: char) -> bool {
-    matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '-' | '\u{2013}' | '\u{2014}' | '\'' | '"' | '\u{2019}' | '\u{201d}' | ')' | '\u{2026}')
+    matches!(
+        c,
+        '.' | ','
+            | ';'
+            | ':'
+            | '!'
+            | '?'
+            | '-'
+            | '\u{2013}'
+            | '\u{2014}'
+            | '\''
+            | '"'
+            | '\u{2019}'
+            | '\u{201d}'
+            | ')'
+            | '\u{00bb}'
+            | '\u{2026}'
+            | '\u{060c}'
+            | '\u{061b}'
+            | '\u{061f}'
+            | '\u{06d4}'
+    )
 }
 fn is_hanging_open(c: char) -> bool {
     matches!(c, '"' | '\'' | '\u{2018}' | '\u{201c}' | '(' | '\u{ab}')
@@ -769,9 +790,11 @@ impl VisualLine {
     }
 }
 
-/// Run boundaries for finding the visual right edge with the usual Latin/RTL/number levels.
+/// Run boundaries for finding the visual left/right edges with the usual Latin/RTL/number levels.
 struct BidiTrackingEdges {
     rtl_start: Vec<usize>,
+    rtl_end: Vec<usize>,
+    nested_start: Vec<usize>,
     nested_end: Vec<usize>,
 }
 
@@ -785,27 +808,46 @@ impl BidiTrackingEdges {
         {
             return None;
         }
+        let len = bidi.levels.len();
         let mut start = 0;
-        let rtl_start = bidi
-            .levels
-            .iter()
-            .enumerate()
-            .map(|(i, level)| {
-                if level.number() == 0 {
-                    start = i + 1;
-                }
-                start
-            })
-            .collect();
-        let mut end = bidi.levels.len();
-        let mut nested_end = vec![end; end];
-        for (i, level) in bidi.levels.iter().enumerate().rev() {
+        let mut nstart = 0;
+        let mut rtl_start = Vec::with_capacity(len);
+        let mut nested_start = Vec::with_capacity(len);
+        for (i, level) in bidi.levels.iter().enumerate() {
+            if level.number() == 0 {
+                start = i + 1;
+            }
             if level.number() < 2 {
+                nstart = i + 1;
+            }
+            rtl_start.push(start);
+            nested_start.push(nstart);
+        }
+        let mut end = len;
+        let mut nend = len;
+        let mut rtl_end = vec![len; len];
+        let mut nested_end = vec![len; len];
+        for (i, level) in bidi.levels.iter().enumerate().rev() {
+            if level.number() == 0 {
                 end = i;
             }
-            nested_end[i] = end;
+            if level.number() < 2 {
+                nend = i;
+            }
+            rtl_end[i] = end;
+            nested_end[i] = nend;
         }
-        Some(Self { rtl_start, nested_end })
+        Some(Self { rtl_start, rtl_end, nested_start, nested_end })
+    }
+
+    fn visual_start(&self, content: &Range<usize>, levels: &[Level]) -> usize {
+        let first = content.start;
+        if levels[first].number() == 0 {
+            return first;
+        }
+        // L2 reverses the positive-level run. A level-2 run on its right edge reverses back.
+        let last = (content.end - 1).min(self.rtl_end[first].saturating_sub(1));
+        if levels[last].number() == 2 { content.start.max(self.nested_start[last]) } else { last }
     }
 
     fn visual_end(&self, content: &Range<usize>, levels: &[Level]) -> usize {
@@ -821,7 +863,7 @@ impl BidiTrackingEdges {
 
 enum BidiTracking {
     Logical,
-    Visual(BidiTrackingEdges),
+    Visual,
     Conservative { smallest: f32, nonzero_levels: Vec<usize> },
 }
 
@@ -835,6 +877,7 @@ struct Para<'a> {
     para: &'a ParagraphStyle,
     width: Option<f32>,
     bidi: BidiInfo<'a>,
+    bidi_edges: Option<BidiTrackingEdges>,
     base_rtl: bool,
     chars: Vec<CharInfo>,
     items: Vec<Item>,
@@ -845,6 +888,8 @@ struct Para<'a> {
     /// At each byte boundary, the preceding shaped cluster and its tracking. Empty when none is set.
     tracking_before: Vec<(usize, f32)>,
     bidi_tracking: BidiTracking,
+    #[cfg(test)]
+    visual_line_calls: std::cell::Cell<usize>,
 }
 
 impl<'a> Para<'a> {
@@ -905,10 +950,12 @@ impl<'a> Para<'a> {
             let mut steps = items.iter().flat_map(|it| &it.glyphs).filter_map(|g| g.tracking);
             steps.next().is_some_and(|first| steps.any(|step| step != first))
         };
+        let need_bidi_edges = bidi.has_rtl() && (varying_bidi_tracking || (para.hanging && width.is_some()));
+        let bidi_edges = if need_bidi_edges { BidiTrackingEdges::new(&bidi) } else { None };
         let bidi_tracking = if !varying_bidi_tracking {
             BidiTracking::Logical
-        } else if let Some(edges) = BidiTrackingEdges::new(&bidi) {
-            BidiTracking::Visual(edges)
+        } else if bidi_edges.is_some() {
+            BidiTracking::Visual
         } else {
             // Removing the smallest possible tracking step is an upper bound on the width
             // after placement removes the visual end's step, including with negative tracking.
@@ -931,6 +978,7 @@ impl<'a> Para<'a> {
             para,
             width,
             bidi,
+            bidi_edges,
             base_rtl,
             chars,
             items,
@@ -939,6 +987,8 @@ impl<'a> Para<'a> {
             previous_non_ws,
             tracking_before,
             bidi_tracking,
+            #[cfg(test)]
+            visual_line_calls: std::cell::Cell::new(0),
         }
     }
 
@@ -951,14 +1001,75 @@ impl<'a> Para<'a> {
         (end, (self.prefix_adv[r.end] - self.prefix_adv[end]) as f32)
     }
 
-    /// Hanging punctuation widths (left, right) of a line's content.
+    /// Hanging punctuation widths (left, right) of a line's content, computed in O(1) from
+    /// precomputed bidi edges without calling `visual_line` during wrap candidate measurement.
     fn hang_of(&self, r: &Range<usize>, ce: usize) -> (f32, f32) {
         if !self.para.hanging || self.width.is_none() || r.start >= ce {
             return (0.0, 0.0);
         }
-        let first = self.text[r.start..ce].chars().next().filter(|c| is_hanging_open(*c)).map_or(0.0, |_| self.char_adv[r.start]);
-        let last = self.text[r.start..ce].char_indices().next_back().filter(|(_, c)| is_hanging_close(*c)).map_or(0.0, |(b, _)| self.char_adv[r.start + b]);
-        (first, last)
+        let content = &self.text[r.start..ce];
+        let Some(first_c) = content.chars().next() else { return (0.0, 0.0) };
+        let open = if is_hanging_open(first_c) { self.char_adv[r.start] } else { 0.0 };
+        let last_entry = content.char_indices().next_back();
+        let close = last_entry.filter(|(_, c)| is_hanging_close(*c)).map_or(0.0, |(b, _)| self.char_adv[r.start + b]);
+        if !self.base_rtl || (open == 0.0 && close == 0.0) {
+            return (open, close);
+        }
+        let Some(last_b) = last_entry.map(|(b, _)| r.start + b) else { return (0.0, 0.0) };
+        let first_end = r.start + first_c.len_utf8();
+        let Some(edges) = &self.bidi_edges else {
+            // Explicit bidi controls / deep embedding: bound candidate width conservatively
+            // without running full bidi reordering per wrap candidate; place_line resolves exact edges.
+            return (0.0, 0.0);
+        };
+        let span = r.start..ce;
+        let left_b = edges.visual_start(&span, &self.bidi.levels);
+        let right_b = edges.visual_end(&span, &self.bidi.levels);
+        let pick = |b: usize| -> f32 {
+            if b >= r.start && b < first_end && open > 0.0 {
+                open
+            } else if b >= last_b && b < ce && close > 0.0 {
+                close
+            } else {
+                0.0
+            }
+        };
+        (pick(left_b), pick(right_b))
+    }
+
+    /// Exact hanging punctuation widths (left, right) from a line's resolved [`VisualLine`].
+    fn hang_of_visual(&self, r: &Range<usize>, ce: usize, visual: &VisualLine) -> (f32, f32) {
+        if !self.para.hanging || self.width.is_none() || r.start >= ce {
+            return (0.0, 0.0);
+        }
+        let content = &self.text[r.start..ce];
+        let open = content.chars().next().filter(|c| is_hanging_open(*c)).map_or(0.0, |_| self.char_adv[r.start]);
+        let last_entry = content.char_indices().next_back();
+        let close = last_entry.filter(|(_, c)| is_hanging_close(*c)).map_or(0.0, |(b, _)| self.char_adv[r.start + b]);
+        if !self.base_rtl || (open == 0.0 && close == 0.0) {
+            return (open, close);
+        }
+        let Some(last_b) = last_entry.map(|(b, _)| r.start + b) else { return (0.0, 0.0) };
+        let edge_byte = |run: &Range<usize>, want_start: bool| -> Option<usize> {
+            let sub = run.start..run.end.min(ce);
+            if sub.is_empty() {
+                return None;
+            }
+            let rtl = visual.rtl(run);
+            if want_start != rtl { Some(sub.start) } else { self.text[sub.clone()].char_indices().next_back().map(|(b, _)| sub.start + b) }
+        };
+        let left_b = visual.runs.iter().find_map(|run| edge_byte(run, true));
+        let right_b = visual.runs.iter().rev().find_map(|run| edge_byte(run, false));
+        let pick = |b: Option<usize>| -> f32 {
+            if b == Some(r.start) && open > 0.0 {
+                open
+            } else if b == Some(last_b) && close > 0.0 {
+                close
+            } else {
+                0.0
+            }
+        };
+        (pick(left_b), pick(right_b))
     }
 
     fn fits_w(&self, r: &Range<usize>) -> f32 {
@@ -972,7 +1083,10 @@ impl<'a> Para<'a> {
         } else {
             match &self.bidi_tracking {
                 BidiTracking::Logical => trailing(ce),
-                BidiTracking::Visual(edges) => trailing(edges.visual_end(&content, &self.bidi.levels) + 1),
+                BidiTracking::Visual => {
+                    let Some(edges) = &self.bidi_edges else { return self.content_w(content, 0.0) - hl - hr };
+                    trailing(edges.visual_end(&content, &self.bidi.levels) + 1)
+                }
                 BidiTracking::Conservative { smallest, nonzero_levels } => {
                     if nonzero_levels[ce] == nonzero_levels[content.start] {
                         trailing(ce)
@@ -1075,8 +1189,8 @@ impl<'a> Para<'a> {
         let align = align_for(self.para, self.base_rtl, self.width, last);
         let avail = avail_for(self.para, self.base_rtl, self.width, li == 0);
         let (ce, _) = self.trailing_ws(&r);
-        let hang = self.hang_of(&r, ce);
         let visual = self.visual_line(&r);
+        let hang = self.hang_of_visual(&r, ce, &visual);
         let tail = (!self.tracking_before.is_empty()).then(|| self.visual_end(&visual, ce)).flatten();
         let content = self.content_w(r.start..ce, tail.map_or(0.0, |(_, step)| step));
         // justification
@@ -1121,6 +1235,8 @@ impl<'a> Para<'a> {
     /// Resolve trailing whitespace and run order from the already-shaped paragraph levels.
     /// Slice first so width checks copy only the candidate line's levels.
     fn visual_line(&self, line: &Range<usize>) -> VisualLine {
+        #[cfg(test)]
+        self.visual_line_calls.set(self.visual_line_calls.get() + 1);
         let bidi = ParagraphBidiInfo {
             text: &self.text[line.clone()],
             original_classes: self.bidi.original_classes[line.clone()].to_vec(),
