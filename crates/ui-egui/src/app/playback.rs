@@ -219,6 +219,12 @@ impl EffectcraftApp {
     /// The viewer shows layer handles and paths (View ▸ Show Layer Controls, and Include Layer
     /// Controls while a preview plays).
     pub fn layer_controls_visible(&self) -> bool {
-        self.ui.viewer.show_layer_controls && (!self.playback.playing || self.playback.layer_controls)
+        self.ui.viewer.show_layer_controls && !self.preview_hides_layer_controls()
+    }
+
+    /// A preview without Include Layer Controls plays. It also hides what View ▸ Show Layer
+    /// Controls leaves in the viewer: camera and light wireframes, and the pins of a Puppet tool.
+    pub fn preview_hides_layer_controls(&self) -> bool {
+        self.playback.playing && !self.playback.layer_controls
     }
 }

@@ -260,7 +260,8 @@ pub fn viewer_hook(
     popup_eyedropper(app, ui, painter, map);
     let picking = app.ui.fx_pick.is_some() || app.ui.text_color_pick.is_some();
     let point_pick = app.ui.fx_pick.clone().filter(|p| p.kind == "point");
-    if app.ui.viewer.show_layer_controls || point_pick.is_some() {
+    let controls = app.layer_controls_visible();
+    if controls || point_pick.is_some() {
         // ⊕ controls for the point parameters of the selected effects.
         let mut sel = app.session.state.selected_props.clone();
         if let Some(pick) = &point_pick {
@@ -284,23 +285,17 @@ pub fn viewer_hook(
                 if matches!(&g.kind, GroupKind::Effect { effect } if effect == effectcraft_engine::effects::puppet::ID) {
                     continue;
                 }
-                if !picking
-                    && app.ui.viewer.show_layer_controls
-                    && matches!(&g.kind, GroupKind::Effect { effect } if effect == crate::panels::fx_editors::RESHAPE)
-                {
+                if !picking && controls && matches!(&g.kind, GroupKind::Effect { effect } if effect == crate::panels::fx_editors::RESHAPE) {
                     crate::panels::fx_editors::reshape_overlay(app, ui, painter, map, ectx, layer, g, &m, &mut actions);
                 }
-                if !picking
-                    && app.ui.viewer.show_layer_controls
-                    && matches!(&g.kind, GroupKind::Effect { effect } if effect == crate::panels::fx_editors::MESH_WARP)
-                {
+                if !picking && controls && matches!(&g.kind, GroupKind::Effect { effect } if effect == crate::panels::fx_editors::MESH_WARP) {
                     crate::panels::fx_editors::mesh_warp_overlay(app, ui, painter, map, ectx, layer, g, &fm, &mut actions);
                 }
                 let scope = FxScope { effect: &g.match_id, root: g, path: String::new() };
                 let mut pts = Vec::new();
                 visible_points(g, &scope, layer, ectx, 0, &mut pts);
                 // An explicit pick stays visible even when View > Show Layer Controls is off.
-                if !app.ui.viewer.show_layer_controls {
+                if !controls {
                     pts.retain(|pr| picked_prop == Some(pr.uid));
                 }
                 let screen: Vec<egui::Pos2> = pts
