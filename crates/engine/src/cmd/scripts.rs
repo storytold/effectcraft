@@ -235,6 +235,13 @@ pub fn script_code(s: &Session, name: &str, panel: Option<bool>) -> Option<(bool
 
 fn install(s: &mut Session, p: &Value, panel: bool) -> Result<Value> {
     let c = if panel { "file.installScriptUIPanel" } else { "file.installScript" };
+    // An installed script or panel runs from the Scripts menu and the Window menu after the
+    // script that installed it is gone, so a script can't install one.
+    if s.running_for_script() {
+        return Err(EngineError::Other(format!(
+            "{c}: scripts can't install scripts into EffectCraft's settings folder, where a file would run or load without asking"
+        )));
+    }
     let path = str_p(p, "path").ok_or_else(|| bad(c, "missing `path` (a .jsx / .js script)"))?;
     let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     if !is_script(&name) {
