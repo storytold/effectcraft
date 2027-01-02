@@ -4,7 +4,7 @@
 
 .DESCRIPTION
   Builds the MSI around two stand-in executables as 0.0.1 the way releases before this installer
-  change are (no App Paths "Path" value), then as 0.0.2 and 0.0.3, validates them (ICE), and, silently and per-machine:
+  change are (no App Paths "Path" value), then as 0.0.2 and 0.0.3, validates them (ICE, with ICE57 suppressed), and, silently and per-machine:
     1. installs 0.0.1 into a folder with spaces and a non-ASCII name (INSTALLFOLDER=...),
     2. upgrades to 0.0.2 without naming a folder: it must stay in that folder (found from the
        installed effectcraft.exe, as there is no Path value yet),
@@ -18,7 +18,8 @@
   and from the upgrade to 0.0.2 on it targets the installed effectcraft.exe. Uninstall removes it.
   The wizard itself needs a person (or the snapshot steps in the PR); this covers what msiexec /qn
   and upgrades do with the folder. Needs an elevated shell and WiX v5 (`wix`) on PATH.
-  Run by .github/workflows/packaging-lint.yml.
+  Run by .github/workflows/packaging-lint.yml, through the msi-install-test-script input of
+  craft-common-actions' windows-install-policy.yml (an elevated windows-latest runner).
 
 .EXAMPLE
   pwsh packaging/windows/test-msi.ps1
@@ -124,7 +125,11 @@ foreach ($v in '0.0.1', '0.0.2', '0.0.3') {
     wix build $src (Join-Path $PSScriptRoot 'installer-ui.wxs') -arch x64 `
       -d "Version=$v" -d "BinDir=$Bin" -d "IconPath=$(Join-Path $Root 'assets\app-icon\effectcraft.ico')" -o $Msi[$v]
   }
-  Invoke-Native "wix msi validate $v" { wix msi validate $Msi[$v] }
+  # ICE57 is suppressed: the shipped DesktopShortcut component puts a shortcut in DesktopFolder
+  # (per-user data) with an HKMU key path (either scope), which ICE57 always reports. The dual-scope
+  # install policy forbids an HKCU or HKLM key path, so the component can't avoid it. Every other
+  # ICE still runs.
+  Invoke-Native "wix msi validate $v" { wix msi validate $Msi[$v] -sice ICE57 }
 }
 
 # Spaces and a non-ASCII letter (written as a char so the script's own encoding doesn't matter).
