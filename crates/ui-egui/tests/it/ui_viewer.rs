@@ -926,6 +926,94 @@ fn tool_creates_mask_draws_a_mask_on_the_selected_shape_layer() {
     assert_eq!(layer.props.sub("contents").unwrap().groups().count(), 1, "no new shape");
 }
 
+/// A mask dragged on a turned, unevenly scaled layer is the shape that the drag outlined in the
+/// composition: its points and its curves, not a box around two of its corners in the layer.
+#[test]
+fn a_mask_drawn_on_a_rotated_layer_is_the_shape_that_was_dragged() {
+    use effectcraft_engine::render::EvalCtx;
+    for (tool, kind) in [(Tool::Rectangle, "rect"), (Tool::Ellipse, "ellipse")] {
+        let mut h = harness();
+        let s = &mut h.state_mut().session;
+        let l = s.execute("layer.newSolid", json!({"name": "Turned", "color": "#208040", "width": 300, "height": 300})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("prop.set", json!({"layer": l, "path": "transform/rotation", "value": 45})).unwrap();
+        s.execute("prop.set", json!({"layer": l, "path": "transform/scale", "value": [100, 60]})).unwrap();
+        h.state_mut().ui.tool = tool;
+        h.run_steps(2);
+        let (a, b) = (screen(&h, [260.0, 140.0]), screen(&h, [380.0, 220.0]));
+        drag(&mut h, a, b);
+
+        let s = &h.state().session;
+        let (cid, comp) = (s.active_comp_id().unwrap(), s.active_comp().unwrap());
+        let layer = comp.layer(LayerId(l)).unwrap();
+        let path = layer.masks().unwrap().groups().next().expect("a mask").get("path").unwrap().value.as_path().unwrap().clone();
+        let m = EvalCtx::new(&s.project, cid, comp, s.time()).layer_to_comp(layer).0;
+        let in_comp = |p: [f64; 2]| {
+            let q = m.apply(effectcraft_engine::geom::vec2(p[0], p[1]));
+            [q.x, q.y]
+        };
+        let drawn = effectcraft_engine::commands::shape_tool::mask_path(kind, [320.0, 180.0], [120.0, 80.0]).unwrap();
+        assert!(path.closed);
+        assert_eq!(path.vertices.len(), drawn.vertices.len(), "{kind}");
+        let points = |p: &effectcraft_engine::keyframe::ShapePath, to: &dyn Fn([f64; 2]) -> [f64; 2]| -> Vec<[f64; 2]> {
+            (0..p.vertices.len())
+                .flat_map(|i| [[0.0; 2], p.in_tangents[i], p.out_tangents[i]].map(|t| to([p.vertices[i][0] + t[0], p.vertices[i][1] + t[1]])))
+                .collect()
+        };
+        for (got, want) in points(&path, &in_comp).iter().zip(points(&drawn, &|p| p)) {
+            // The drag's ends are screen points, so they can be a pixel off.
+            assert!((got[0] - want[0]).hypot(got[1] - want[1]) < 1.5, "{kind}: {got:?} is not at {want:?}");
+        }
+        assert!(s.state.selected_vertices.is_empty(), "no point of it is selected");
+    }
+}
+
+/// Rounding a viewer rectangle preserves its comp-space orientation and outline bounds.
+#[test]
+fn a_mask_drawn_on_a_rotated_layer_can_be_rounded() {
+    use effectcraft_engine::render::EvalCtx;
+    for angle in [35, 90, 180, 270] {
+        let mut h = harness();
+        let s = &mut h.state_mut().session;
+        let l = s.execute("layer.newSolid", json!({"name": "Turned", "color": "#208040", "width": 300, "height": 300})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("prop.set", json!({"layer": l, "path": "transform/rotation", "value": angle})).unwrap();
+        if angle == 35 {
+            s.execute("prop.set", json!({"layer": l, "path": "transform/scale", "value": [100, 60]})).unwrap();
+        }
+        h.state_mut().ui.tool = Tool::Rectangle;
+        h.run_steps(2);
+        let (a, b) = (screen(&h, [260.0, 140.0]), screen(&h, [380.0, 220.0]));
+        drag(&mut h, a, b);
+
+        let s = &mut h.state_mut().session;
+        let mask = s.active_comp().unwrap().layer(LayerId(l)).unwrap().masks().unwrap().groups().next().expect("a mask").uid;
+        for radius in [10.0, 20.0] {
+            s.execute("mask.setRoundness", json!({"layer": l, "mask": mask, "roundness": radius})).unwrap_or_else(|e| panic!("{angle}°: {e}"));
+            let comp = s.active_comp().unwrap();
+            let layer = comp.layer(LayerId(l)).unwrap();
+            let matrix = EvalCtx::new(&s.project, s.active_comp_id().unwrap(), comp, s.time()).layer_to_comp(layer).0;
+            let path = layer.masks().unwrap().groups().next().unwrap().get("path").unwrap().value.as_path().unwrap();
+            let points: Vec<_> = path.vertices.iter().map(|v| matrix.apply(effectcraft_engine::geom::vec2(v[0], v[1]))).collect();
+            assert_eq!(points.len(), 8);
+            // The synthetic drag round-trips through screen pixels.
+            for (axis, low, high) in [(0, 260.0, 380.0), (1, 140.0, 220.0)] {
+                let coordinate = |p: &effectcraft_engine::geom::Vec2| if axis == 0 { p.x } else { p.y };
+                let actual_low = points.iter().map(coordinate).fold(f64::INFINITY, f64::min);
+                let actual_high = points.iter().map(coordinate).fold(f64::NEG_INFINITY, f64::max);
+                assert!((actual_low - low).abs() < 1.5 && (actual_high - high).abs() < 1.5, "{points:?}");
+                assert_eq!(points.iter().filter(|p| (coordinate(p) - actual_low).abs() < 1e-7).count(), 2, "{points:?}");
+                assert_eq!(points.iter().filter(|p| (coordinate(p) - actual_high).abs() < 1e-7).count(), 2, "{points:?}");
+                for p in &points {
+                    let v = coordinate(p);
+                    assert!(
+                        [actual_low, actual_low + radius, actual_high - radius, actual_high].iter().any(|want| (v - want).abs() < 1e-7),
+                        "unexpected corner offset at {angle}° for radius {radius}: {points:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 // ---- the shape tools' drag ghost
 
 /// Run frames until the viewer's background frame has landed, so the comp is painted (and not

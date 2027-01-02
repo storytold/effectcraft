@@ -282,10 +282,25 @@ pub(super) fn create_shape(app: &mut EffectcraftApp, tool: Tool, a: [f64; 2], b:
                 reads: None,
             };
             let inv = l2c(&ectx, &l).0.inverse().unwrap_or(Mat3::IDENTITY);
-            let p0 = inv.apply(gv2(cx - w / 2.0, cy - h / 2.0));
-            let p1 = inv.apply(gv2(cx + w / 2.0, cy + h / 2.0));
-            let rect = [p0.x.min(p1.x), p0.y.min(p1.y), (p1.x - p0.x).abs(), (p1.y - p0.y).abs()];
-            if let Err(e) = app.session.execute("layer.addMask", json!({"layer": l.id.0, "shape": kind, "rect": rect})) {
+            // The ghost's own points and handles, so a turned layer gets that shape too.
+            let Some(path) = effectcraft_engine::commands::shape_tool::mask_path(kind, d.centre, d.size) else { return };
+            let to_layer = |p: [f64; 2]| {
+                let q = inv.apply(gv2(p[0], p[1]));
+                [q.x, q.y]
+            };
+            let tangents = |t: &[[f64; 2]]| -> Vec<[f64; 2]> {
+                let ends = path.vertices.iter().zip(t).map(|(v, t)| (to_layer(*v), to_layer([v[0] + t[0], v[1] + t[1]])));
+                ends.map(|(v, end)| [end[0] - v[0], end[1] - v[1]]).collect()
+            };
+            let mask = json!({
+                "layer": l.id.0,
+                "vertices": path.vertices.iter().map(|v| to_layer(*v)).collect::<Vec<_>>(),
+                "inTangents": tangents(&path.in_tangents),
+                "outTangents": tangents(&path.out_tangents),
+                "closed": path.closed,
+                "select": false,
+            });
+            if let Err(e) = app.session.execute("mask.new", mask) {
                 app.ui.status = e.to_string();
             }
         }
