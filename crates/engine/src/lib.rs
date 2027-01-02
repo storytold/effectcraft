@@ -193,6 +193,10 @@ pub struct Session {
     pub models_dir: Option<std::path::PathBuf>,
     /// Roto Brush instances edited since their last propagation: (comp, layer, effect uid).
     pub roto_pending: Vec<(ItemId, LayerId, Uid)>,
+    /// What precomps add to the keys of saved analyses, as the last edit left them. Public only so that
+    /// other crates can build a `Session { .. }`.
+    #[doc(hidden)]
+    pub precomp_keys: analysis::frames_key::Precomps,
     pub events: Vec<Event>,
     /// Stepped each time Edit ▸ Copy or Cut replaces the clipboard, also when Cut then refuses to
     /// remove anything, so a frontend knows to replace the system clipboard.
@@ -494,6 +498,7 @@ impl Default for Session {
             models: Default::default(),
             models_dir: None,
             roto_pending: vec![],
+            precomp_keys: Default::default(),
             events: vec![],
             copies: 0,
             journal: vec![],

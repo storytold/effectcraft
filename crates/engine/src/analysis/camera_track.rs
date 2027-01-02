@@ -129,8 +129,8 @@ fn tracks_key_of(input: String, g: &PropGroup) -> String {
 
 /// Whether the tracker's saved tracks are made from its current input and settings, after an
 /// edit from `before` to `project` ([`frames_key::analysis_key_matches`]).
-fn tracks_match(before: &Project, project: &Project, cid: ItemId, l: &Layer, g: &PropGroup) -> bool {
-    frames_key::analysis_key_matches(before, project, cid, l, g.uid, &str_of(g, TRACKS_KEY), |k| tracks_key_of(k, g))
+fn tracks_match(before: &Project, project: &Project, cid: ItemId, l: &Layer, g: &PropGroup, precomps: &mut frames_key::Precomps) -> bool {
+    frames_key::analysis_key_matches((before, project), cid, l, g.uid, &str_of(g, TRACKS_KEY), |k| tracks_key_of(k, g), precomps)
 }
 
 /// Parameters of an instance from static values (the tracker's settings are not animated).
@@ -157,7 +157,7 @@ fn clear(g: &mut PropGroup, all: bool) {
 /// Clear analyses that no longer match, after an edit: tracks made from other frames (and their
 /// solve), and solves made with other settings. Returns the trackers that need (re-)analysis:
 /// cleared ones and newly applied, unanalysed ones.
-pub(crate) fn invalidate(before: &Project, after: &mut Project) -> Vec<(ItemId, LayerId, Uid)> {
+pub(crate) fn invalidate(before: &Project, after: &mut Project, precomps: &mut frames_key::Precomps) -> Vec<(ItemId, LayerId, Uid)> {
     let mut todo = vec![];
     let mut clears = vec![];
     for (cid, it) in &after.items {
@@ -170,7 +170,7 @@ pub(crate) fn invalidate(before: &Project, after: &mut Project) -> Vec<(ItemId, 
             let old_layer = before.comp(*cid).and_then(|bc| bc.layer(l.id));
             for g in fx.groups().filter(|g| is_tracker(g)) {
                 let tracked = !str_of(g, TRACKS).is_empty();
-                if tracked && !tracks_match(before, after, *cid, l, g) {
+                if tracked && !tracks_match(before, after, *cid, l, g, precomps) {
                     clears.push((*cid, l.id, g.uid, true));
                     todo.push((*cid, l.id, g.uid));
                 } else if tracked && str_of(g, SOLVE_KEY) != ct::solve_key(&ct::settings(&static_params(g))) {
@@ -331,7 +331,7 @@ impl Session {
         let key = tracks_key(&self.project, comp, l, g);
         let settings = ct::settings(&params);
         let solve_key = ct::solve_key(&settings);
-        let tracks = ct::tracks(&params).filter(|_| tracks_match(&self.project, &self.project, comp, l, g));
+        let tracks = ct::tracks(&params).filter(|_| tracks_match(&self.project, &self.project, comp, l, g, &mut frames_key::Precomps::default()));
         let n = times.len();
         let work = CamWork {
             project: self.project.clone(),
