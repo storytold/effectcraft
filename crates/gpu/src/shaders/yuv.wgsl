@@ -7,6 +7,8 @@ struct YP {
     // width, height, chroma width, Y words
     size: vec4<u32>,
     bg: vec4<f32>,
+    // Crop origin (x, y) and source texture size (width, height).
+    crop: vec4<i32>,
 }
 
 @group(0) @binding(0) var<uniform> Y: YP;
@@ -33,7 +35,12 @@ fn round_pos(x: f32) -> f32 {
 }
 
 fn px(x: u32, y: u32) -> vec3<f32> {
-    let p = textureLoad(frame, vec2<i32>(i32(x), i32(y)), 0);
+    let src = vec2<i32>(i32(x), i32(y)) + Y.crop.xy;
+    // Padding is transparent, then matted by the same background as the source pixels.
+    var p = vec4<f32>(0.0);
+    if (all(src >= vec2<i32>(0)) && all(src < Y.crop.zw)) {
+        p = textureLoad(frame, src, 0);
+    }
     // A NaN alpha makes every channel NaN on the CPU (k is NaN).
     let na = is_nan(p.w);
     let k = select(1.0 - clamp(p.w, 0.0, 1.0), 0.0, na);

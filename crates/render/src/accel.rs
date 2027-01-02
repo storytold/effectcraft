@@ -56,6 +56,16 @@ pub struct FxStep<'x> {
     pub ctx: EffectCtx<'x>,
 }
 
+/// The rectangle of the rendered frame to pack for H.264. Areas outside the frame
+/// are transparent before compositing over the output background.
+#[derive(Clone, Copy, Debug)]
+pub struct Yuv420Crop {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// A GPU (or other hardware) backend for the compositor. The CPU [`Renderer`] stays the
 /// reference: an accelerator renders what it supports and returns `None` for the rest, which
 /// then runs on the CPU. Implemented by `effectcraft-gpu`.
@@ -71,6 +81,11 @@ pub trait Accelerator: Send + Sync {
     /// conversion of the same frame (a driver's arithmetic may move a value near a rounding
     /// boundary). `None` = not handled (the caller renders and converts on the CPU).
     fn comp_frame_yuv420(&self, _r: &Renderer, _comp: ItemId, _t: Tick, _bg: [f32; 3]) -> Option<Vec<u8>> {
+        None
+    }
+    /// Like [`Self::comp_frame_yuv420`], after cropping or padding to `crop` in
+    /// rendered frame pixels. `None` lets the caller use its regular output path.
+    fn comp_frame_yuv420_cropped(&self, _r: &Renderer, _comp: ItemId, _t: Tick, _bg: [f32; 3], _crop: Yuv420Crop) -> Option<Vec<u8>> {
         None
     }
     /// The accelerator implements effect `id` with the CPU effect's semantics.

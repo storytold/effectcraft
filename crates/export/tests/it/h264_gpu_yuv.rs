@@ -1,6 +1,6 @@
 //! H.264 export with an accelerator that converts frames to 4:2:0 itself
 //! (`Accelerator::comp_frame_yuv420`): the file is the same as the CPU conversion's, and frames
-//! the accelerator can't take (odd sizes, crop) fall back to the RGBA path.
+//! the accelerator can't take fall back to the RGBA path.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -9,9 +9,10 @@ use crate::support::out_dir;
 use effectcraft_color::Label;
 use effectcraft_export::render_queue::{ColorDepth, OutputFormat, OutputModule, RenderSettings, TimeSpan};
 use effectcraft_export::{Job, export};
+use effectcraft_project::render_queue::Crop;
 use effectcraft_project::{Comp, ItemId, ItemKind, LayerSource, Project, Solid, build};
 use effectcraft_raster::Image;
-use effectcraft_render::{Accelerator, NoFootage, Renderer};
+use effectcraft_render::{Accelerator, NoFootage, Renderer, Yuv420Crop};
 use effectcraft_time::{FrameRate, Tick};
 
 /// Renders on the CPU; converts to 4:2:0 with the export's own function when `yuv` is set.
@@ -41,16 +42,7 @@ impl Fake {
             frame_ends: AtomicUsize::new(0),
         }
     }
-}
-
-impl Accelerator for Fake {
-    fn name(&self) -> String {
-        "fake".into()
-    }
-    fn comp_frame(&self, r: &Renderer, comp: ItemId, t: Tick) -> Option<Image> {
-        Some(r.comp_frame_cpu(comp, t))
-    }
-    fn comp_frame_yuv420(&self, r: &Renderer, comp: ItemId, t: Tick, bg: [f32; 3]) -> Option<Vec<u8>> {
+    fn planes(&self, frame: impl FnOnce() -> Image, bg: [f32; 3]) -> Option<Vec<u8>> {
         if !self.yuv {
             return None;
         }
@@ -63,7 +55,22 @@ impl Accelerator for Fake {
             self.asking.fetch_sub(1, Ordering::SeqCst);
             return None;
         }
-        Some(effectcraft_raster::yuv::yuv420_over(&r.comp_frame_cpu(comp, t), bg))
+        Some(effectcraft_raster::yuv::yuv420_over(&frame(), bg))
+    }
+}
+
+impl Accelerator for Fake {
+    fn name(&self) -> String {
+        "fake".into()
+    }
+    fn comp_frame(&self, r: &Renderer, comp: ItemId, t: Tick) -> Option<Image> {
+        Some(r.comp_frame_cpu(comp, t))
+    }
+    fn comp_frame_yuv420(&self, r: &Renderer, comp: ItemId, t: Tick, bg: [f32; 3]) -> Option<Vec<u8>> {
+        self.planes(|| r.comp_frame_cpu(comp, t), bg)
+    }
+    fn comp_frame_yuv420_cropped(&self, r: &Renderer, comp: ItemId, t: Tick, bg: [f32; 3], crop: Yuv420Crop) -> Option<Vec<u8>> {
+        self.planes(|| r.comp_frame_cpu(comp, t).crop(i64::from(crop.x), i64::from(crop.y), crop.width, crop.height), bg)
     }
     fn frame_end(&self) {
         self.frame_ends.fetch_add(1, Ordering::SeqCst);
@@ -97,6 +104,10 @@ fn project() -> (Project, ItemId) {
 
 fn run(p: &Project, cid: ItemId, accel: Option<&dyn Accelerator>, s: &RenderSettings, path: &Path) -> Vec<u8> {
     let om = OutputModule { bitrate_kbps: 4000, ..OutputModule::for_format(OutputFormat::H264) };
+    run_with_output(p, cid, accel, s, &om, path)
+}
+
+fn run_with_output(p: &Project, cid: ItemId, accel: Option<&dyn Accelerator>, s: &RenderSettings, om: &OutputModule, path: &Path) -> Vec<u8> {
     let path = path.to_string_lossy().to_string();
     // These tests are about the accelerator's own path: no measuring against the CPU (#3335).
     let gpu = std::sync::Mutex::new(Some(effectcraft_render::Backend::Gpu));
@@ -107,7 +118,7 @@ fn run(p: &Project, cid: ItemId, accel: Option<&dyn Accelerator>, s: &RenderSett
         accel,
         comp: cid,
         settings: s,
-        output: &om,
+        output: om,
         path: &path,
         sink: None,
         options: effectcraft_export::JobOptions { renderer: Some(&gpu), ..Default::default() },
@@ -142,6 +153,31 @@ fn accelerator_planes_encode_like_the_cpu_conversion() {
         let img = pool.frame_at(&f, f.frame_rate.tick_of(k)).expect("decode frame");
         assert_eq!((img.width, img.height), (64, 48));
     }
+}
+
+#[test]
+fn cropped_and_padded_h264_frames_use_the_accelerator_planes() {
+    let d = out_dir("h264-gpu-yuv-crop");
+    let (p, cid) = project();
+    let s = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+    let output = OutputModule {
+        crop: Crop { enabled: true, left: -3, right: -5, top: 3, bottom: 1, ..Default::default() },
+        ..OutputModule::for_format(OutputFormat::H264)
+    };
+    let yuv = Fake::new(true, false, usize::MAX);
+    let a = run_with_output(&p, cid, Some(&yuv), &s, &output, &d.join("planes.mp4"));
+    let b = run_with_output(&p, cid, None, &s, &output, &d.join("cpu.mp4"));
+    assert_eq!(yuv.yuv_frames.load(Ordering::SeqCst), 6, "every cropped frame came from the accelerator");
+    assert!(a == b, "crop or padding differs from the regular path");
+
+    // At 73 pixels, the cropped frame also needs codec rounding. Padding for the crop
+    // receives the background, while codec rounding can add black after background compositing.
+    let output = OutputModule { crop: Crop { right: -6, ..output.crop }, ..output };
+    let yuv = Fake::new(true, false, usize::MAX);
+    let a = run_with_output(&p, cid, Some(&yuv), &s, &output, &d.join("rounded.mp4"));
+    let b = run_with_output(&p, cid, None, &s, &output, &d.join("rounded-cpu.mp4"));
+    assert_eq!(yuv.yuv_frames.load(Ordering::SeqCst), 0, "codec rounding retains the regular path");
+    assert!(a == b);
 }
 
 #[test]
