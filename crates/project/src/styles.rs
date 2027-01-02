@@ -11,8 +11,11 @@
 //! each layer's Blending Options shows it, and [`sync_global_light`] keeps every layer of a comp
 //! in step after any edit.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
+
 use effectcraft_color::BlendMode;
-use effectcraft_keyframe::{Gradient, Value};
+use effectcraft_keyframe::{Gradient, Keyframe, Value};
+use effectcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 
 use crate::build::Ids;
@@ -400,6 +403,67 @@ fn copy_anim(dst: &mut Property, src: &Property) {
     dst.expr = src.expr.clone();
 }
 
+/// One property that stands for copies of `base` that one edit changed separately: every copy's
+/// added, changed and removed keys, value and expression. Where two copies changed the same thing,
+/// the first in `edited` wins. A key one copy removed and another wrote stays written, so keys
+/// moved on two copies both arrive.
+pub(crate) fn merge_anim(base: &Property, edited: &[&Property]) -> Property {
+    let mut out = base.clone();
+    if let [only] = edited {
+        copy_anim(&mut out, only);
+        return out;
+    }
+    let was: HashMap<Tick, &Keyframe> = base.keys.iter().map(|k| (k.time, k)).collect();
+    let mut keys: BTreeMap<Tick, &Keyframe> = base.keys.iter().map(|k| (k.time, k)).collect();
+    for e in edited {
+        let has: HashSet<Tick> = e.keys.iter().map(|k| k.time).collect();
+        keys.retain(|t, _| has.contains(t));
+    }
+    for e in edited.iter().rev() {
+        keys.extend(e.keys.iter().filter(|k| was.get(&k.time) != Some(k)).map(|k| (k.time, k)));
+        if e.value != base.value {
+            out.value = e.value.clone();
+        }
+        if e.expr != base.expr {
+            out.expr = e.expr.clone();
+        }
+    }
+    out.keys = keys.into_values().cloned().collect();
+    out
+}
+
+/// Several layers' Global Light edited at once (keys selected on each): give the first of them all
+/// their changes, for [`sync_comp`] to share. A layer counts as edited when it held the comp's
+/// setting before, so a layer this edit added is not one.
+fn merge_light_edits(before: &Comp, comp: &mut Comp) {
+    for (m, cur, old) in [
+        ("globalLightAngle", &comp.global_light.angle, &before.global_light.angle),
+        ("globalLightAltitude", &comp.global_light.altitude, &before.global_light.altitude),
+    ] {
+        let light = |l: &Layer| l.layer_styles()?.sub(BLENDING)?.get(m).cloned();
+        let was = before.layer_indices();
+        let edited: Vec<(usize, Property)> = comp
+            .layers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| {
+                let p = light(l)?;
+                let held = was.get(&l.id).and_then(|&j| before.layers.get(j)).and_then(light)?;
+                (!same_anim(&p, cur) && same_anim(&held, old)).then_some((i, p))
+            })
+            .collect();
+        if edited.len() < 2 {
+            continue;
+        }
+        let merged = merge_anim(cur, &edited.iter().map(|(_, p)| p).collect::<Vec<_>>());
+        for (i, _) in &edited {
+            if let Some(p) = comp.layers.get_mut(*i).and_then(|l| l.props.sub_mut(GROUP)).and_then(|g| g.sub_mut(BLENDING)).and_then(|g| g.get_mut(m)) {
+                copy_anim(p, &merged);
+            }
+        }
+    }
+}
+
 /// After an edit: if a layer's Global Light Angle/Altitude differs from its comp's setting, that
 /// layer was edited — adopt its value for the comp and copy it to every other layer (`before` is
 /// the project before the edit; comps that did not change are skipped).
@@ -419,6 +483,9 @@ pub fn sync_global_light(before: &Project, after: &mut Project) {
             continue;
         }
         if let Some(c) = after.comp_mut(id) {
+            if let Some(old) = before.comp(id) {
+                merge_light_edits(old, c);
+            }
             sync_comp(c);
         }
     }

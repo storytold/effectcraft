@@ -454,6 +454,234 @@ fn graph_handle_batch_keeps_edits_on_two_layers_global_light() {
     assert_handle_batch_matches_single_edits(&mut s, &updates);
 }
 
+/// #5715: keys selected on two layers' Global Light are one selection on the shared setting.
+#[test]
+fn commands_on_two_layers_global_light_keys_keep_both_changes() {
+    let path = "layerStyles/blendingOptions/globalLightAngle";
+    let run = |command: &str, args: serde_json::Value| {
+        let (mut s, a) = setup();
+        let b = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.style.dropShadow", json!({"layers": [a, b]})).unwrap();
+        animate(&mut s, a, path, &[(0.0, json!(0)), (1.0, json!(70)), (2.0, json!(100))]);
+        let comp = s.active_comp().unwrap();
+        let prop = |l: u64| comp.layer(effectcraft_project::LayerId(l)).unwrap().props.prop(path).unwrap().uid;
+        let at = |t: f64| effectcraft_time::Tick::from_seconds_f64(t);
+        let keys = [(a, 0.0), (b, 1.0)].map(|(l, t)| crate::KeyRef { layer: effectcraft_project::LayerId(l), prop: prop(l), time: at(t) });
+        s.state.selected_keys = keys.to_vec();
+        s.execute(command, args).unwrap();
+        let comp = s.active_comp().unwrap();
+        let of = |l: u64| comp.layer(effectcraft_project::LayerId(l)).unwrap().props.prop(path).unwrap().keys.clone();
+        assert_eq!(of(a), of(b), "one Global Light after {command}");
+        assert_eq!(of(a), comp.global_light.angle.keys, "the comp's after {command}");
+        of(a)
+    };
+    let eased = run("keys.easyEase", json!({}));
+    assert!(eased[..2].iter().all(|k| k.in_ease.first().is_some_and(|e| e.speed == 0.0) && k.in_interp == effectcraft_keyframe::Interp::Bezier), "{eased:?}");
+    let held = run("keys.toggleHold", json!({}));
+    assert!(held[..2].iter().all(|k| k.out_interp == effectcraft_keyframe::Interp::Hold), "{held:?}");
+    let times = |keys: Vec<effectcraft_keyframe::Keyframe>| keys.iter().map(|k| (k.time.seconds(), k.value.as_f64())).collect::<Vec<_>>();
+    let deleted = run("keys.delete", json!({}));
+    assert_eq!(times(deleted), [(2.0, 100.0)]);
+    let moved = run("keys.move", json!({"delta": 0.5}));
+    assert_eq!(times(moved), [(0.5, 0.0), (1.5, 70.0), (2.0, 100.0)]);
+    // The first layer's key lands where the second layer's key was.
+    let moved = run("keys.move", json!({"delta": 1.0}));
+    assert_eq!(times(moved), [(1.0, 0.0), (2.0, 70.0)]);
+}
+
+/// #5715: keys moved on two layers' Global Light onto identical ones are not taken for deleted.
+#[test]
+fn moving_identical_global_light_keys_on_two_layers_keeps_both() {
+    let path = "layerStyles/blendingOptions/globalLightAngle";
+    let commands = [
+        ("keys.move", json!({"delta": 1.0}), vec![1.0, 2.0]),
+        ("keys.transform", json!({"timeOffset": 1.0}), vec![1.0, 2.0]),
+        ("keys.timeReverse", json!({}), vec![0.0, 1.0, 2.0]),
+    ];
+    for (command, args, want) in commands {
+        let (mut s, a) = setup();
+        let b = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.style.dropShadow", json!({"layers": [a, b]})).unwrap();
+        animate(&mut s, a, path, &[(0.0, json!(45)), (1.0, json!(45)), (2.0, json!(45))]);
+        let comp = s.active_comp().unwrap();
+        let prop = |l: u64| comp.layer(effectcraft_project::LayerId(l)).unwrap().props.prop(path).unwrap().uid;
+        let at = |t: f64| effectcraft_time::Tick::from_seconds_f64(t);
+        let keys = [(a, 0.0), (b, 1.0)].map(|(l, t)| crate::KeyRef { layer: effectcraft_project::LayerId(l), prop: prop(l), time: at(t) });
+        s.state.selected_keys = keys.to_vec();
+        s.execute(command, args).unwrap();
+        let comp = s.active_comp().unwrap();
+        for l in [a, b] {
+            let keys = &comp.layer(effectcraft_project::LayerId(l)).unwrap().props.prop(path).unwrap().keys;
+            assert_eq!(keys.iter().map(|k| k.time.seconds()).collect::<Vec<_>>(), want, "{command}");
+        }
+        assert_eq!(s.state.selected_keys.len(), 2, "{command} keeps both layers' keys selected");
+    }
+}
+
+/// #5715: keys selected on two layers one Essential Graphics control links.
+#[test]
+fn commands_on_two_linked_layers_keys_keep_both_changes() {
+    let path = "transform/opacity";
+    for command in ["keys.toggleHold", "keys.move"] {
+        let (mut s, a) = setup();
+        let b = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+        let control = s.execute("essential.addProperty", json!({"layer": a, "path": path})).unwrap()["controls"][0].clone();
+        let comp = s.active_comp().unwrap();
+        let prop = |s: &crate::Session, l: u64| s.active_comp().unwrap().layer(effectcraft_project::LayerId(l)).unwrap().props.prop(path).unwrap().uid;
+        let cid = s.active_comp_id().unwrap().0;
+        assert!(comp.essential.is_some());
+        let linked = prop(&s, b);
+        s.execute("essential.linkProperty", json!({"comp": cid, "control": control, "layer": b, "prop": linked})).unwrap();
+        animate(&mut s, a, path, &[(0.0, json!(0)), (1.0, json!(70)), (2.0, json!(100))]);
+        let at = |t: f64| effectcraft_time::Tick::from_seconds_f64(t);
+        s.state.selected_keys =
+            [(a, 0.0), (b, 1.0)].map(|(l, t)| crate::KeyRef { layer: effectcraft_project::LayerId(l), prop: prop(&s, l), time: at(t) }).to_vec();
+        s.execute(command, json!({"delta": 0.5})).unwrap();
+        let comp = s.active_comp().unwrap();
+        for l in [a, b] {
+            let keys = &comp.layer(effectcraft_project::LayerId(l)).unwrap().props.prop(path).unwrap().keys;
+            if command == "keys.move" {
+                assert_eq!(keys.iter().map(|k| k.time.seconds()).collect::<Vec<_>>(), [0.5, 1.5, 2.0]);
+            } else {
+                assert!(keys[..2].iter().all(|k| k.out_interp == effectcraft_keyframe::Interp::Hold), "{keys:?}");
+            }
+        }
+    }
+}
+
+/// Two layers with a shared, keyed Global Light Angle: the session, the layers and the key refs of
+/// `times` on each of them.
+fn lit_pair(times: [&[f64]; 2]) -> (Session, [u64; 2], Vec<crate::KeyRef>) {
+    let path = "layerStyles/blendingOptions/globalLightAngle";
+    let (mut s, a) = setup();
+    let b = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.style.dropShadow", json!({"layers": [a, b]})).unwrap();
+    animate(&mut s, a, path, &[(0.0, json!(0)), (1.0, json!(70)), (2.0, json!(100))]);
+    let refs = [a, b].into_iter().zip(times).flat_map(|(l, times)| times.iter().map(|t| key_ref(&s, l, path, *t)).collect::<Vec<_>>()).collect();
+    (s, [a, b], refs)
+}
+
+fn key_ref(s: &Session, layer: u64, path: &str, t: f64) -> crate::KeyRef {
+    crate::KeyRef { layer: effectcraft_project::LayerId(layer), prop: prop(s, layer, path).uid, time: effectcraft_time::Tick::from_seconds_f64(t) }
+}
+
+#[test]
+fn deleting_tied_keys_counts_only_the_keys_asked_for() {
+    let (mut s, _, refs) = lit_pair([&[0.0], &[1.0]]);
+    s.state.selected_keys = refs;
+    assert_eq!(s.execute("keys.delete", json!({})).unwrap(), json!(2));
+    assert!(s.state.selected_keys.is_empty());
+}
+
+/// The first layer's share of a Quick Offset is nothing: it doesn't hold back a key both show.
+#[test]
+fn quick_offset_moves_a_key_selected_on_both_tied_layers() {
+    let path = "layerStyles/blendingOptions/globalLightAngle";
+    let (mut s, [a, b], refs) = lit_pair([&[1.0], &[1.0]]);
+    s.state.selected_keys = refs;
+    s.execute("keys.quickOffset", json!({"delta": 0.5})).unwrap();
+    for l in [a, b] {
+        assert_eq!(prop(&s, l, path).keys[1].time.seconds(), 1.5);
+    }
+}
+
+#[test]
+fn a_named_roving_edit_keeps_the_tied_key_selected() {
+    let path = "layerStyles/blendingOptions/globalLightAngle";
+    let (mut s, [a, b], refs) = lit_pair([&[1.0], &[1.0]]);
+    s.state.selected_keys = refs;
+    let uid = |l| prop(&s, l, path).uid;
+    let keys = [a, b].map(|l| json!({"layer": l, "prop": uid(l), "time": 1.0}));
+    s.execute("keys.interpolation", json!({"roving": true, "keys": keys})).unwrap();
+    let now = prop(&s, b, path).keys[1].time;
+    assert_ne!(now.seconds(), 1.0, "the key roves");
+    assert_eq!(s.state.selected_keys.iter().map(|k| (k.layer.0, k.time)).collect::<Vec<_>>(), [(a, now), (b, now)]);
+}
+
+/// A shares its Global Light with B and a control links it to C's Rotation, all starting at other
+/// times: B's keys keep A's layer times, C's are converted.
+#[test]
+fn keys_tied_through_an_unselected_layer_find_their_own_key() {
+    let (light, rotation) = ("layerStyles/blendingOptions/globalLightAngle", "transform/rotation");
+    let (mut s, [a, b], _) = lit_pair([&[], &[]]);
+    let c = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+    let cid = s.active_comp_id().unwrap();
+    let comp = std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap();
+    comp.layer_mut(effectcraft_project::LayerId(b)).unwrap().start_time = effectcraft_time::Tick::from_seconds_f64(1.0);
+    let control = s.execute("essential.addProperty", json!({"layer": a, "path": light})).unwrap()["controls"][0].clone();
+    s.execute("essential.linkProperty", json!({"control": control, "layer": c, "path": rotation})).unwrap();
+    // Either order of selection.
+    for flip in [false, true] {
+        let mut refs = vec![key_ref(&s, b, light, 1.0), key_ref(&s, c, rotation, 2.0)];
+        if flip {
+            refs.reverse();
+        }
+        s.state.selected_keys = refs;
+        s.execute("keys.toggleHold", json!({})).unwrap();
+        for (l, path) in [(a, light), (b, light), (c, rotation)] {
+            let held: Vec<bool> = prop(&s, l, path).keys.iter().map(|k| k.out_interp == effectcraft_keyframe::Interp::Hold).collect();
+            assert_eq!(held, [false, true, true], "{path} of layer {l}");
+        }
+        s.execute("edit.undo", json!({})).unwrap();
+    }
+}
+
+/// A mirror's edit reaches its master after links have synced, so a property linked to the master
+/// has to lead.
+#[test]
+fn deleting_a_mirror_key_and_a_key_linked_to_its_master_reaches_both() {
+    let path = "transform/opacity";
+    let (mut s, solid) = setup();
+    let source = s.active_comp_id().unwrap();
+    let master = s.execute("essential.addProperty", json!({"layer": solid, "path": path})).unwrap()["controls"][0].as_u64().unwrap();
+    let mirror = s.execute("essential.addMirror", json!({"control": master})).unwrap()["control"].as_u64().unwrap();
+    s.execute("comp.new", json!({"name": "Main", "width": 400, "height": 300, "frameRate": 30, "duration": 4})).unwrap();
+    let inst = s.execute("layer.addItem", json!({"item": source.0})).unwrap()["layer"].as_u64().unwrap();
+    let other = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+    let controls = s.execute("essential.instance", json!({"layer": inst})).unwrap()["controls"].clone();
+    let uid = |id: u64| controls.as_array().unwrap().iter().find(|c| c["control"] == id).unwrap()["uid"].as_u64().unwrap();
+    let outer = s.execute("essential.addProperty", json!({"layer": other, "path": path})).unwrap()["controls"][0].clone();
+    let cid = s.active_comp_id().unwrap().0;
+    s.execute("essential.linkProperty", json!({"comp": cid, "control": outer, "layer": inst, "prop": uid(master)})).unwrap();
+    animate(&mut s, other, path, &[(0.0, json!(0)), (1.0, json!(70)), (2.0, json!(100))]);
+    let linked = key_ref(&s, other, path, 1.0);
+    let shown = crate::KeyRef { layer: effectcraft_project::LayerId(inst), prop: uid(mirror), ..linked };
+    s.state.selected_keys = vec![shown, linked];
+    assert_eq!(s.execute("keys.delete", json!({})).unwrap(), json!(2));
+    assert_eq!(prop(&s, other, path).keys.len(), 2);
+    let comp = s.active_comp().unwrap();
+    for id in [master, mirror] {
+        assert_eq!(comp.layer(effectcraft_project::LayerId(inst)).unwrap().props.find(uid(id)).unwrap().keys.len(), 2);
+    }
+}
+
+/// #5715: the same for keys selected on a master and its mirror in a precomp layer.
+#[test]
+fn easing_keys_on_a_master_and_its_mirror_keeps_both_changes() {
+    let (mut s, solid) = setup();
+    let source = s.active_comp_id().unwrap();
+    let master = s.execute("essential.addProperty", json!({"layer": solid, "path": "transform/opacity"})).unwrap()["controls"][0].as_u64().unwrap();
+    let mirrors = [(); 2].map(|()| s.execute("essential.addMirror", json!({"control": master})).unwrap()["control"].as_u64().unwrap());
+    s.execute("comp.new", json!({"name": "Main", "width": 400, "height": 300, "frameRate": 30, "duration": 4})).unwrap();
+    let inst = s.execute("layer.addItem", json!({"item": source.0})).unwrap()["layer"].as_u64().unwrap();
+    let controls = s.execute("essential.instance", json!({"layer": inst})).unwrap()["controls"].clone();
+    let uid = |id: u64| controls.as_array().unwrap().iter().find(|c| c["control"] == id).unwrap()["uid"].as_u64().unwrap();
+    for (time, value) in [(0.0, 0), (1.0, 70), (2.0, 100)] {
+        s.execute("prop.addKey", json!({"layer": inst, "prop": uid(master), "time": time, "value": value})).unwrap();
+    }
+    let at = |t: f64| effectcraft_time::Tick::from_seconds_f64(t);
+    // The master and a mirror, then two mirrors without the master.
+    for (first, second) in [(master, mirrors[0]), (mirrors[0], mirrors[1])] {
+        s.state.selected_keys =
+            [(first, 0.0), (second, 1.0)].map(|(c, t)| crate::KeyRef { layer: effectcraft_project::LayerId(inst), prop: uid(c), time: at(t) }).to_vec();
+        s.execute("keys.toggleHold", json!({})).unwrap();
+        let comp = s.active_comp().unwrap();
+        let keys = &comp.layer(effectcraft_project::LayerId(inst)).unwrap().props.find(uid(master)).unwrap().keys;
+        assert!(keys[..2].iter().all(|k| k.out_interp == effectcraft_keyframe::Interp::Hold), "{keys:?}");
+        s.execute("edit.undo", json!({})).unwrap();
+    }
+}
+
 #[test]
 fn graph_handle_batch_keeps_edits_on_a_master_and_its_mirrors() {
     let (mut s, solid) = setup();

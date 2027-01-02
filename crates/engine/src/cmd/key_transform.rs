@@ -8,6 +8,7 @@ use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
 use super::prop::prop_ref;
+use super::tied_keys::TiedKeys;
 use super::{CommandSpec, b_p, bad, f_p, fit, has_comp, has_keys, merge_p, uint_fit, uint_of};
 use crate::{EngineError, KeyRef, Result, Session, cmd};
 
@@ -70,29 +71,41 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(b) = base {
             *proj = (*b).clone();
         }
+        let tied = TiedKeys::new(proj, cid, &sel);
         let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
-        let mut groups: std::collections::BTreeMap<(LayerId, Uid), Vec<Tick>> = Default::default();
+        // Where each key edited goes, by the timing of the layer it was asked on.
+        let mut moves: std::collections::HashMap<KeyRef, Tick> = Default::default();
         for k in &sel {
-            groups.entry((k.layer, k.prop)).or_default().push(k.time);
-        }
-        let mut new_sel = vec![];
-        for ((lid, uid), times) in groups {
-            let Some(layer) = comp.layer_mut(lid) else { continue };
-            if layer.switches.locked {
-                new_sel.extend(times.into_iter().map(|time| KeyRef { layer: lid, prop: uid, time }));
-                continue;
-            }
+            let Some(layer) = comp.layer(k.layer) else { continue };
             let (start, stretch) = (layer.start_time, layer.stretch);
             let to_comp = |lt: Tick| if (stretch - 100.0).abs() < 1e-9 { start + lt } else { start + Tick((lt.0 as f64 * stretch / 100.0) as i64) };
             let to_layer = |ct: Tick| {
                 let d = ct - start;
                 if (stretch - 100.0).abs() < 1e-9 { d } else { Tick((d.0 as f64 * 100.0 / stretch) as i64) }
             };
+            moves.entry(tied.edited(*k)).or_insert_with(|| tied.to_edited(comp, *k, to_layer(map_t(to_comp(k.time)))));
+        }
+        let mut groups: std::collections::BTreeMap<(LayerId, Uid), Vec<Tick>> = Default::default();
+        for k in tied.edited_keys(&sel) {
+            groups.entry((k.layer, k.prop)).or_default().push(k.time);
+        }
+        let mut remapped: std::collections::HashMap<KeyRef, Tick> = Default::default();
+        for ((lid, uid), times) in groups {
+            let Some(layer) = comp.layer_mut(lid) else { continue };
+            let at = |time| KeyRef { layer: lid, prop: uid, time };
+            if layer.switches.locked {
+                remapped.extend(times.into_iter().map(|t| (at(t), t)));
+                continue;
+            }
             let Some(pr) = layer.props.find_mut(uid) else { continue };
             let mut times: std::collections::HashSet<_> = times.into_iter().collect();
             let (mut moved, mut kept): (Vec<Keyframe>, Vec<Keyframe>) = pr.keys.drain(..).partition(|k| times.contains(&k.time));
             for k in &mut moved {
-                k.time = to_layer(map_t(to_comp(k.time)));
+                let old = k.time;
+                if let Some(&new) = moves.get(&at(old)) {
+                    k.time = new;
+                }
+                remapped.insert(at(old), k.time);
                 if touch_values {
                     let mut c = k.value.components();
                     for (d, v) in c.iter_mut().enumerate() {
@@ -111,14 +124,14 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
             }
             moved.sort_by_key(|k| k.time);
             moved.dedup_by_key(|k| k.time);
-            for k in &moved {
-                new_sel.push(KeyRef { layer: lid, prop: uid, time: k.time });
-            }
             kept.extend(moved);
             kept.sort_by_key(|k| k.time);
             pr.keys = kept;
             effectcraft_keyframe::retime_roving(&mut pr.keys, pr.spatial);
         }
+        let mut new_sel: Vec<KeyRef> = sel.iter().filter_map(|k| remapped.get(&tied.edited(*k)).map(|t| tied.asked_at(comp, *k, *t))).collect();
+        new_sel.sort_by_key(|k| (k.layer, k.prop, k.time));
+        new_sel.dedup();
         st.selected_keys = new_sel;
         Ok(json!({"keys": st.selected_keys.len()}))
     })?;

@@ -29,14 +29,16 @@ fn delete_all_keeps_the_value_of_the_last_distinct_key_in_request_order() {
 fn move_collision_uses_the_last_distinct_source_in_selection_order() {
     let (s, layer, prop) = setup();
     let keys = keys_of(&s, layer, prop);
-    let mut comp = s.active_comp().unwrap().clone();
+    let cid = s.active_comp_id().unwrap();
+    let mut proj = (*s.project).clone();
+    let comp = proj.comp(cid).unwrap();
     let stale = KeyRef { time: keys[2].time + keys[1].time, ..keys[0] };
     let mut winner = comp.layer(LayerId(layer)).unwrap().props.find(prop).unwrap().keys[0].clone();
     winner.time = keys[1].time;
     let from = [keys[2], keys[0], keys[2], stale].repeat(8);
-    let moved = crate::cmd::prop::move_key_refs(&mut comp, &from, |_, _| Ok(keys[1].time)).unwrap();
+    let moved = crate::cmd::prop::move_key_refs(&mut proj, cid, &from, |_, _| Ok(keys[1].time)).unwrap();
     assert_eq!(moved, [keys[1]]);
-    assert_eq!(comp.layer(LayerId(layer)).unwrap().props.find(prop).unwrap().keys, [winner]);
+    assert_eq!(proj.comp(cid).unwrap().layer(LayerId(layer)).unwrap().props.find(prop).unwrap().keys, [winner]);
 }
 
 #[test]
