@@ -1416,3 +1416,292 @@ fn a_comp_brought_back_by_undo_or_redo_keeps_its_3d_views() {
     assert_eq!(s.state.views3d.get(&cid), Some(&views), "redoing the comp's creation brings it back with its views");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// The viewing setup is remembered for each project file as it changes, without a Save, and comes
+/// back when that file is opened again: the latest setup, not the one the file was saved with. An
+/// untitled project or one at the default views writes nothing.
+#[test]
+fn the_viewing_setup_is_remembered_for_each_project_without_a_save() {
+    use crate::config::{ConfigStore, MemoryConfig};
+    use effectcraft_render::three_d::View3D;
+    let dir = std::env::temp_dir().join(format!("ec-test-viewmem-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("a.ecproj").to_string_lossy().to_string();
+    let store = std::sync::Arc::new(MemoryConfig::default());
+    let session = |store: &std::sync::Arc<MemoryConfig>| Session { config: Some(store.clone()), ..Default::default() };
+    let mut s = session(&store);
+    s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let solid = s.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layer": solid, "switch": "threeD", "value": true})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    s.sync_view_setup(0.0, true);
+    assert!(store.read("view-setups.json").is_none(), "an untitled project writes nothing");
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    assert!(store.read("view-setups.json").is_none(), "nor does a saved one at the default views");
+    s.execute("view.layout", json!({"views": 4})).unwrap();
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    // After the Save: two views, and the extra view on Left. No Save follows.
+    s.execute("view.layout", json!({"views": 2})).unwrap();
+    s.execute("view.setPaneView", json!({"pane": 1, "view": "left"})).unwrap();
+    s.sync_view_setup(1.0, true);
+    assert!(store.read("view-setups.json").is_some_and(|t| t.contains("a.ecproj")));
+
+    let mut s2 = session(&store);
+    s2.execute("file.open", json!({"path": path})).unwrap();
+    assert_eq!(s2.state.view_layout, 2, "the latest layout, not the saved one");
+    assert_eq!(s2.state.views3d.get(&cid).map(|v| v.pane(0)), Some(View3D::Left));
+    assert!(!s2.is_dirty());
+    // Without the store the file's own setup (4 views) comes back.
+    let mut s3 = Session::default();
+    s3.execute("file.open", json!({"path": path})).unwrap();
+    assert_eq!(s3.state.view_layout, 4);
+    // Unchanged setups are not written again.
+    let before = store.read("view-setups.json");
+    s2.sync_view_setup(5.0, true);
+    assert_eq!(store.read("view-setups.json"), before);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A comp in four views, in a session that remembers setups in `store`.
+fn remembering_session(store: &std::sync::Arc<crate::config::MemoryConfig>) -> Session {
+    let mut s = Session { config: Some(store.clone()), ..Default::default() };
+    s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
+    s.execute("view.layout", json!({"views": 4})).unwrap();
+    s
+}
+
+fn view_setup_project(name: &str) -> (std::path::PathBuf, String) {
+    let dir = std::env::temp_dir().join(format!("ec-test-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("p.ecproj").to_string_lossy().to_string();
+    (dir, path)
+}
+
+fn reopened(store: &std::sync::Arc<crate::config::MemoryConfig>, path: &str) -> Session {
+    let mut s = Session { config: Some(store.clone()), ..Default::default() };
+    s.execute("file.open", json!({"path": path})).unwrap();
+    s
+}
+
+/// One view, and comps at the default views, are not listed in a setup: they still win over what
+/// the file was saved with, also when picked right after the Save, before any periodic look.
+#[test]
+fn going_back_to_one_view_is_remembered_too() {
+    let (dir, path) = view_setup_project("view-back");
+    let store = std::sync::Arc::new(crate::config::MemoryConfig::default());
+    let mut s = remembering_session(&store);
+    let cid = s.active_comp_id().unwrap();
+    s.execute("view.setPaneView", json!({"pane": 1, "view": "left"})).unwrap();
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    s.execute("view.layout", json!({"views": 1})).unwrap();
+    s.state.views3d.remove(&cid);
+    s.sync_view_setup(1.0, true);
+
+    let s2 = reopened(&store, &path);
+    assert_eq!(s2.state.view_layout, 1);
+    assert_eq!(s2.state.views3d.get(&cid).cloned().unwrap_or_default(), Default::default());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A setup says nothing about a comp that was not in the project when it was remembered: that
+/// comp keeps the views the file records. So for a comp deleted and brought back by File ▸ Revert
+/// or by closing without a Save, and for one another program adds to the file.
+#[test]
+fn a_comp_the_remembered_setup_does_not_know_keeps_the_files_views() {
+    use effectcraft_render::three_d::View3D;
+    let (dir, path) = view_setup_project("view-unknown");
+    let store = std::sync::Arc::new(crate::config::MemoryConfig::default());
+    let mut s = remembering_session(&store);
+    let cid = s.active_comp_id().unwrap();
+    s.execute("view.setPaneView", json!({"pane": 1, "view": "left"})).unwrap();
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    let left = |s: &Session, id| s.state.views3d.get(&id).map(|v| v.pane(0));
+    assert_eq!(left(&s, cid), Some(View3D::Left));
+
+    s.execute("project.delete", json!({"items": [cid.0]})).unwrap();
+    s.execute("file.revert", json!({})).unwrap();
+    assert_eq!(left(&s, cid), Some(View3D::Left), "back by Revert");
+    s.execute("project.delete", json!({"items": [cid.0]})).unwrap();
+    s.execute("file.closeProject", json!({})).unwrap();
+    assert_eq!(left(&reopened(&store, &path), cid), Some(View3D::Left), "back by reopening");
+
+    s.execute("file.open", json!({"path": path})).unwrap();
+    let mut other = Session::default();
+    other.execute("file.open", json!({"path": path})).unwrap();
+    other.execute("comp.new", json!({"name": "Added", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let added = other.active_comp_id().unwrap();
+    other.execute("view.setPaneView", json!({"pane": 1, "view": "left"})).unwrap();
+    other.execute("file.save", json!({})).unwrap();
+    s.execute("file.revert", json!({})).unwrap();
+    assert_eq!(left(&s, added), Some(View3D::Left), "added by another program");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A comp id is given out again after an undo. A comp that took the id of a comp in the file does
+/// not speak for it: File ▸ Revert, and closing without a Save, give the file's comp its own views,
+/// whether the other comp was at the default views or had its own, also when the file's comp is one
+/// another program added.
+#[test]
+fn a_comp_with_the_id_of_one_in_the_file_leaves_its_views_alone() {
+    use effectcraft_render::three_d::View3D;
+    let left = |s: &Session, id| s.state.views3d.get(&id).map(|v| v.pane(0));
+    let new_comp = |s: &mut Session| {
+        s.execute("comp.new", json!({"name": "Other", "width": 640, "height": 360, "duration": 2})).unwrap();
+        s.active_comp_id().unwrap()
+    };
+    for (name, back, revert) in [("reverted", false, true), ("closed", false, false), ("closed-back", true, false)] {
+        let (dir, path) = view_setup_project(&format!("view-reused-{name}"));
+        let store = std::sync::Arc::new(crate::config::MemoryConfig::default());
+        let mut s = remembering_session(&store);
+        let cid = s.active_comp_id().unwrap();
+        s.execute("view.setPaneView", json!({"pane": 1, "view": "left"})).unwrap();
+        s.execute("file.saveAs", json!({"path": path})).unwrap();
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(new_comp(&mut s), cid, "the id is given out again");
+        if back {
+            s.execute("view.setPaneView", json!({"pane": 1, "view": "back"})).unwrap();
+        }
+        if revert {
+            s.execute("file.revert", json!({})).unwrap();
+        } else {
+            s.execute("file.closeProject", json!({})).unwrap();
+            s = reopened(&store, &path);
+        }
+        assert_eq!(left(&s, cid), Some(View3D::Left), "{name}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // Another program adds a comp to the file while an unsaved one here has the same id.
+    let (dir, path) = view_setup_project("view-reused-added");
+    let store = std::sync::Arc::new(crate::config::MemoryConfig::default());
+    let mut s = remembering_session(&store);
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    let mut other = Session::default();
+    other.execute("file.open", json!({"path": path})).unwrap();
+    let added = new_comp(&mut other);
+    other.execute("view.setPaneView", json!({"pane": 1, "view": "left"})).unwrap();
+    other.execute("file.save", json!({})).unwrap();
+    assert_eq!(new_comp(&mut s), added, "both start from the same file");
+    s.execute("file.revert", json!({})).unwrap();
+    assert_eq!(left(&s, added), Some(View3D::Left), "added by another program");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Views that can't be stored (a view camera holding a number JSON can't write) are not taken for
+/// default views: the file's own stay.
+#[test]
+fn views_that_cannot_be_stored_leave_the_files_own() {
+    use effectcraft_render::three_d::{View3D, default_view_cam};
+    let (dir, path) = view_setup_project("view-unstorable");
+    let store = std::sync::Arc::new(crate::config::MemoryConfig::default());
+    let mut s = remembering_session(&store);
+    let cid = s.active_comp_id().unwrap();
+    s.execute("view.setPaneView", json!({"pane": 1, "view": "left"})).unwrap();
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    let mut cam = default_view_cam(View3D::Custom1, 640.0, 360.0);
+    cam.zoom = f64::NAN;
+    s.state.views3d.get_mut(&cid).unwrap().cams.insert(View3D::Custom1, cam);
+    s.sync_view_setup(1.0, true);
+    assert_eq!(reopened(&store, &path).state.views3d.get(&cid).map(|v| v.pane(0)), Some(View3D::Left));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A change made just before another project replaces this one is not lost.
+#[test]
+fn closing_a_project_remembers_its_latest_views() {
+    let (dir, path) = view_setup_project("view-close");
+    let store = std::sync::Arc::new(crate::config::MemoryConfig::default());
+    let mut s = remembering_session(&store);
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    s.execute("view.layout", json!({"views": 2})).unwrap();
+    s.execute("file.closeProject", json!({})).unwrap();
+    assert_eq!(reopened(&store, &path).state.view_layout, 2);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Save As (and Increment and Save, which goes the same way) leaves a file behind: it keeps the
+/// views as they were then, also when they were changed just before.
+#[test]
+fn save_as_remembers_the_latest_views_of_the_file_left_behind() {
+    let (dir, path) = view_setup_project("view-left");
+    let store = std::sync::Arc::new(crate::config::MemoryConfig::default());
+    let mut s = remembering_session(&store);
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    s.execute("view.layout", json!({"views": 2})).unwrap();
+    s.execute("file.incrementAndSave", json!({})).unwrap();
+    assert_ne!(s.path.as_deref(), Some(path.as_str()));
+    assert_eq!(reopened(&store, &path).state.view_layout, 2);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The setup remembered for a path belongs to the file it was remembered with: another project
+/// put at that path opens with its own views. Revert, also the reload after an external edit,
+/// keeps the views on screen.
+#[test]
+fn a_remembered_setup_is_not_put_on_another_file_at_the_same_path() {
+    let (dir, path) = view_setup_project("view-stamp");
+    let store = std::sync::Arc::new(crate::config::MemoryConfig::default());
+    let mut s = remembering_session(&store);
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    s.execute("view.layout", json!({"views": 2})).unwrap();
+    // Changed on disk by another program, then reloaded.
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{text}\n")).unwrap();
+    s.execute("file.revert", json!({})).unwrap();
+    assert_eq!(s.state.view_layout, 2, "the reload keeps the views on screen");
+    assert_eq!(reopened(&store, &path).state.view_layout, 2, "and the changed file is the remembered one now");
+    // Another project (4 views) is put at the path.
+    let mut other = Session::default();
+    other.execute("comp.new", json!({"name": "Another project", "width": 1920, "height": 1080})).unwrap();
+    other.execute("view.layout", json!({"views": 4})).unwrap();
+    other.execute("file.saveAs", json!({"path": path})).unwrap();
+    assert_eq!(reopened(&store, &path).state.view_layout, 4, "another file opens with its own views");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A store that can't be read is left as it is, and a full one makes room by dropping the oldest
+/// projects.
+#[test]
+fn remembering_a_setup_never_loses_the_others_to_the_size_limit() {
+    use crate::config::ConfigStore;
+    let (dir, path) = view_setup_project("view-size");
+    let store = std::sync::Arc::new(crate::config::MemoryConfig::default());
+    let mut s = remembering_session(&store);
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    let limit = 4 << 20;
+    let entry = |name: &str, len: usize| json!({"path": name, "setup": {"pad": "a".repeat(len)}});
+    let too_big = json!({"projects": [entry("/old", limit)]}).to_string();
+    store.write("view-setups.json", &too_big).unwrap();
+    s.execute("view.layout", json!({"views": 2})).unwrap();
+    s.sync_view_setup(1.0, true);
+    assert_eq!(store.read("view-setups.json"), Some(too_big), "not written over");
+
+    let nearly_full = json!({"projects": [entry("/new", 10), entry("/old", limit - 200)]}).to_string();
+    assert!(nearly_full.len() <= limit);
+    store.write("view-setups.json", &nearly_full).unwrap();
+    s.execute("view.layout", json!({"views": 4})).unwrap();
+    s.sync_view_setup(3.0, true);
+    let text = store.read("view-setups.json").unwrap();
+    assert!(text.len() <= limit);
+    assert!(text.contains("p.ecproj") && text.contains("/new") && !text.contains("/old"), "the oldest goes");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A change made just after a look is written by a later one, and the look that was put off says
+/// when, so an idle app knows to come back.
+#[test]
+fn a_look_that_is_put_off_says_when_to_come_back() {
+    use crate::config::ConfigStore;
+    let (dir, path) = view_setup_project("view-later");
+    let store = std::sync::Arc::new(crate::config::MemoryConfig::default());
+    let mut s = remembering_session(&store);
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    assert_eq!(s.sync_view_setup(10.0, false), None);
+    let before = store.read("view-setups.json");
+    s.execute("view.layout", json!({"views": 2})).unwrap();
+    let wait = s.sync_view_setup(10.25, false).expect("put off");
+    assert_eq!(store.read("view-setups.json"), before);
+    assert_eq!(s.sync_view_setup(10.25 + wait, false), None);
+    assert_ne!(store.read("view-setups.json"), before);
+    let _ = std::fs::remove_dir_all(dir);
+}
