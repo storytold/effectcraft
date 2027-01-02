@@ -460,7 +460,12 @@ impl Session {
             return None;
         }
         self.autosave.last = Some(now);
-        if !self.is_dirty() || self.autosave.pending.is_some() || self.autosave.saved_revision == Some(self.revision) || self.render_job.is_some() {
+        if !self.is_dirty() || self.autosave.pending.is_some() || self.autosave.saved_revision == Some(self.revision) {
+            return None;
+        }
+        // Frames being rendered hold the write back. A paused render can wait for hours while the
+        // user edits, so it doesn't.
+        if self.render_progress().is_some_and(|job| !job.paused) {
             return None;
         }
         if self.path.is_none() && self.prefs.auto_save.location != "custom" && self.default_autosave_root().is_none() && self.autosave_folder_override.is_none()
