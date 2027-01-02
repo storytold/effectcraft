@@ -17,6 +17,8 @@ pub struct EngineDesc {
     /// Animation (0 Explosive … 9 Fractal Uni).
     pub anim: u32,
     pub speed: f32,
+    /// Inherit Velocity: the share of the producer's own velocity a particle is born with.
+    pub inherit: f32,
     pub gravity: [f32; 3],
     /// Normalised direction axis.
     pub axis: [f32; 3],

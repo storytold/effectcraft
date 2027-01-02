@@ -124,7 +124,7 @@ fn uniforms(req: &SimRequest, n: u32, s0: u64, prev_n: u32) -> Vec<u8> {
         ParticleSystem::Engine(e) => {
             u2 = [e.anim, e.flat as u32, e.seed, prev_n];
             f[0] = [e.life, e.speed, e.extra, e.cone];
-            f[1] = [e.radius[0], e.radius[1], e.radius[2], 0.0];
+            f[1] = [e.radius[0], e.radius[1], e.radius[2], e.inherit];
             f[3] = [e.gravity[0], e.gravity[1], e.gravity[2], 0.0];
             f[4] = [e.axis[0], e.axis[1], e.axis[2], 0.0];
             f[5] = [e.damp, dt, 0.0, 0.0];

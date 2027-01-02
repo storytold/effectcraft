@@ -143,6 +143,8 @@ pub(crate) struct Phys {
     pub radius: [f32; 3],
     pub anim: u32,
     pub speed: f32,
+    /// Inherit Velocity: the share of the producer's own velocity a particle is born with.
+    pub inherit: f32,
     pub gravity: [f32; 3],
     pub resistance: f32,
     pub axis: [f32; 3],
@@ -193,7 +195,8 @@ fn rand_dir(i: u32, k: u32, seed: u32, flat: bool) -> [f32; 3] {
 }
 
 impl Phys {
-    fn spawn(&self, id: u32, birth_step: u32, producer: [f32; 3]) -> Particle {
+    /// `before`: where the producer was one step earlier.
+    fn spawn(&self, id: u32, birth_step: u32, producer: [f32; 3], before: [f32; 3]) -> Particle {
         let seed = self.seed;
         let mut p = [0.0f32; 3];
         // Uniform in the producer ellipsoid.
@@ -219,7 +222,8 @@ impl Phys {
             _ => jitter,
         };
         let sp = self.speed * (0.5 + 0.5 * h(id, 9, seed));
-        let mut v = [dir[0] * sp, dir[1] * sp, dir[2] * sp];
+        let dt = (1.0 / SPS) as f32;
+        let mut v: [f32; 3] = std::array::from_fn(|k| dir[k] * sp + (producer[k] - before[k]) / dt * self.inherit);
         if self.flat {
             v[2] = 0.0;
         }
@@ -230,12 +234,13 @@ impl Phys {
     /// One step at the constant [`Phys::rate`] (the tests' reference).
     #[cfg(test)]
     pub(crate) fn step(&self, st: &mut PState, step: u64, producer: [f32; 3]) {
-        self.step_at_rate(st, step, self.rate, producer);
+        self.step_at_rate(st, step, self.rate, producer, producer);
     }
 
     /// One step with `rate` particles per second born during it (rather than [`Phys::rate`]):
-    /// the rate only decides the births, particles already alive move and age as ever.
-    pub(crate) fn step_at_rate(&self, st: &mut PState, step: u64, rate: f64, producer: [f32; 3]) {
+    /// the rate only decides the births, particles already alive move and age as ever. `before`:
+    /// where the producer was one step earlier.
+    pub(crate) fn step_at_rate(&self, st: &mut PState, step: u64, rate: f64, producer: [f32; 3], before: [f32; 3]) {
         let dt = (1.0 / SPS) as f32;
         let t = step as f32 * dt;
         let mut drag = self.resistance;
@@ -334,7 +339,7 @@ impl Phys {
             let id = st.next_id;
             st.next_id = st.next_id.wrapping_add(1);
             // Sub-step birth offset keeps continuous streams smooth.
-            let mut q = self.spawn(id, step as u32, producer);
+            let mut q = self.spawn(id, step as u32, producer, before);
             let frac = h(id, 12, seed) * dt;
             for k in 0..3 {
                 q.p[k] += q.v[k] * frac;
@@ -358,6 +363,7 @@ impl Phys {
             radius: self.radius,
             anim: self.anim,
             speed: self.speed,
+            inherit: self.inherit,
             gravity: self.gravity,
             axis: norm3(self.axis),
             extra: self.extra,
@@ -428,7 +434,7 @@ pub(super) fn simulate_rates(cache: &SimCache<PState>, key: u64, phys: &Phys, ra
         key,
         rates.len() as u64,
         PState::default,
-        |st, i| phys.step_at_rate(st, i, rate(i), producer(i)),
+        |st, i| phys.step_at_rate(st, i, rate(i), producer(i), producer(i.saturating_sub(1))),
         |s, st| prefix.get(s as usize) == Some(&st.hist) && producer_prefix.get(s as usize) == Some(&st.producer_hist),
     )
 }

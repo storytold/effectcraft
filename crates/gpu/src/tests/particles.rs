@@ -216,8 +216,9 @@ fn particle_systems_ii_matches_the_cpu() {
 #[test]
 fn moving_producers_match_the_cpu_on_the_gpu() {
     let Some(g) = gpu() else { return };
-    for id in ["ec.sim.ccparticleworld", "ec.sim.ccparticlesystems2"] {
-        let p = if id == "ec.sim.ccparticleworld" {
+    let ids = ["ec.sim.ccparticleworld", "ec.sim.ccparticlesystems2"];
+    for (id, inherit) in ids.into_iter().flat_map(|id| [(id, 0.0), (id, 50.0)]) {
+        let mut p = if id == "ec.sim.ccparticleworld" {
             params(
                 id,
                 &[
@@ -249,6 +250,7 @@ fn moving_producers_match_the_cpu_on_the_gpu() {
                 ],
             )
         };
+        p.values.insert("physics/inheritVelocity".into(), n(inherit));
         let cpu_host = MovingProducer { gpu: None, index: 0, start_x: 20.0 };
         let gpu_host = MovingProducer { gpu: Some(g), index: 0, start_x: 20.0 };
         let ctx = |env| EffectCtx { params: &p, time: 1.0, layer_size: [320.0, 240.0], seed: 31, adjustment: false, env };
@@ -256,7 +258,7 @@ fn moving_producers_match_the_cpu_on_the_gpu() {
         let before = crate::particles::DISPATCHES.load(std::sync::atomic::Ordering::Relaxed);
         let gpu = effectcraft_effects::particle_state(id, &ctx(EffectEnv { host: Some(&gpu_host), ..Default::default() })).unwrap();
         assert!(crate::particles::DISPATCHES.load(std::sync::atomic::Ordering::Relaxed) > before, "{id}: simulated on the GPU");
-        agree(&format!("{id} moving producer"), &cpu, &gpu, 1e-4, cpu.len() / 100 + 1);
+        agree(&format!("{id} moving producer, inherit {inherit}"), &cpu, &gpu, 1e-4, cpu.len() / 100 + 1);
     }
 
     let p = params(
@@ -297,6 +299,7 @@ fn a_changed_gpu_producer_history_drops_a_stale_checkpoint() {
         radius: [0.0; 3],
         anim: 0,
         speed: 0.0,
+        inherit: 0.0,
         gravity: [0.0; 3],
         axis: [0.0, -1.0, 0.0],
         extra: 0.0,

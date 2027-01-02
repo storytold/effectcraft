@@ -70,6 +70,7 @@ pub(super) fn pw_phys(ctx: &EffectCtx) -> Phys {
         radius: [pr.f("producer/radiusX").max(0.0) as f32, pr.f("producer/radiusY").max(0.0) as f32, pr.f("producer/radiusZ").max(0.0) as f32],
         anim: pr.e("physics/animation"),
         speed: pr.f("physics/velocity") as f32 * 0.5,
+        inherit: (pr.f("physics/inheritVelocity") / 100.0) as f32,
         gravity: {
             let g = pr.f("physics/gravity") as f32;
             let gv =
@@ -556,6 +557,7 @@ pub(super) fn ps2_phys(ctx: &EffectCtx) -> Phys {
         radius: [pr.f("producer/radiusX").max(0.0) as f32 / unit, pr.f("producer/radiusY").max(0.0) as f32 / unit, 0.0],
         anim: [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9][pr.e("physics/animation").min(9) as usize],
         speed: pr.f("physics/velocity") as f32 * 0.25,
+        inherit: (pr.f("physics/inheritVelocity") / 100.0) as f32,
         gravity: [0.0, pr.f("physics/gravity") as f32 * 0.5, 0.0],
         resistance: pr.f("physics/resistance").max(0.0) as f32,
         // AE angles: 0° = up, clockwise.
@@ -656,6 +658,7 @@ pub(super) fn mercury_phys(ctx: &EffectCtx) -> Phys {
         radius: [pr.f("radiusX").max(0.0) as f32 / unit, pr.f("radiusY").max(0.0) as f32 / unit, 0.0],
         anim: [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9][pr.e("animation").min(9) as usize],
         speed: pr.f("velocity") as f32 * 0.3,
+        inherit: 0.0,
         gravity: [0.0, pr.f("gravity") as f32 * 0.5, 0.0],
         resistance: pr.f("resistance").max(0.0) as f32,
         axis: [dir.sin(), -dir.cos(), 0.0],

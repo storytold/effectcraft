@@ -58,6 +58,7 @@ fn particle_producer_history_is_part_of_the_deferred_key() {
         radius: [0.0; 3],
         anim: 0,
         speed: 0.0,
+        inherit: 0.0,
         gravity: [0.0; 3],
         axis: [0.0, -1.0, 0.0],
         extra: 0.0,
