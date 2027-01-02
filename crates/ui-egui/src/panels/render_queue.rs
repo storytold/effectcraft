@@ -272,10 +272,7 @@ fn output_menu(it: &RenderQueueItem, available: &[OutputFormat], templates: &Ren
             ] {
                 v.push((mark(o.h264_preset == preset, label), json!({"h264Preset": preset})));
             }
-            v.push(("-".into(), Value::Null));
-            for kbps in [2_000, 5_000, 10_000, 15_000, 20_000, 40_000] {
-                v.push((mark(o.bitrate_kbps == kbps, &format!("Bitrate: {} Mbps", kbps / 1000)), json!({"bitrate": kbps})));
-            }
+            rate_menu(o, &[2_000, 5_000, 10_000, 15_000, 20_000, 40_000], &mut v);
             v.push((mark(o.keyframe_interval > 0, tr("Key Frame Interval…")), json!({"form": "keyframes"})));
         }
         OutputFormat::Hevc | OutputFormat::Av1 => codec_menu(o, &mut v),
@@ -399,9 +396,29 @@ fn exr_menu(o: &effectcraft_engine::project::render_queue::OutputModule, v: &mut
     }
 }
 
+/// H.264 / HEVC / AV1 rate control: one of `bitrates` (kbps) or a constant quality.
+fn rate_menu(o: &effectcraft_engine::project::render_queue::OutputModule, bitrates: &[u32], v: &mut Vec<(String, Value)>) {
+    use effectcraft_engine::project::render_queue::RateControlMode;
+    v.push(("-".into(), Value::Null));
+    for r in [RateControlMode::Bitrate, RateControlMode::Quality] {
+        v.push((mark(o.codec.rate_control == r, &tr_args("Rate Control: {}", &[&(r.label())])), json!({"rateControl": format!("{r:?}").to_ascii_lowercase()})));
+    }
+    if o.codec.rate_control == RateControlMode::Bitrate {
+        for &kbps in bitrates {
+            let l = if kbps < 2_000 { format!("Bitrate: {kbps} kbps") } else { format!("Bitrate: {} Mbps", kbps / 1000) };
+            v.push((mark(o.bitrate_kbps == kbps, &l), json!({"bitrate": kbps})));
+        }
+        v.push((mark(false, "Bitrate: Custom…"), json!({"form": "codecBitrate"})));
+    } else {
+        for q in [40u8, 60, 70, 80, 90, 100] {
+            v.push((mark(o.codec.quality == q, &format!("Quality: {q}")), json!({"quality": q})));
+        }
+    }
+}
+
 /// HEVC / AV1 options: profile, level, rate control (bitrate or constant quality), key frames.
 fn codec_menu(o: &effectcraft_engine::project::render_queue::OutputModule, v: &mut Vec<(String, Value)>) {
-    use effectcraft_engine::project::render_queue::{CodecProfile, RateControlMode, VideoCodecOptions};
+    use effectcraft_engine::project::render_queue::{CodecProfile, VideoCodecOptions};
     let c = &o.codec;
     v.push(("-".into(), Value::Null));
     for p in CodecProfile::ALL {
@@ -415,21 +432,7 @@ fn codec_menu(o: &effectcraft_engine::project::render_queue::OutputModule, v: &m
         let name = format!("{}.{}", l / 10, l % 10);
         v.push((mark(c.level == Some(l), &format!("Level: {name}")), json!({"level": name})));
     }
-    v.push(("-".into(), Value::Null));
-    for r in [RateControlMode::Bitrate, RateControlMode::Quality] {
-        v.push((mark(c.rate_control == r, &tr_args("Rate Control: {}", &[&(r.label())])), json!({"rateControl": format!("{r:?}").to_ascii_lowercase()})));
-    }
-    if c.rate_control == RateControlMode::Bitrate {
-        for kbps in [1_000u32, 2_000, 5_000, 10_000, 20_000, 40_000] {
-            let l = if kbps < 2_000 { format!("Bitrate: {kbps} kbps") } else { format!("Bitrate: {} Mbps", kbps / 1000) };
-            v.push((mark(o.bitrate_kbps == kbps, &l), json!({"bitrate": kbps})));
-        }
-        v.push((mark(false, "Bitrate: Custom…"), json!({"form": "codecBitrate"})));
-    } else {
-        for q in [40u8, 60, 70, 80, 90, 100] {
-            v.push((mark(c.quality == q, &format!("Quality: {q}")), json!({"quality": q})));
-        }
-    }
+    rate_menu(o, &[1_000, 2_000, 5_000, 10_000, 20_000, 40_000], v);
     v.push(("-".into(), Value::Null));
     for k in [0u32, 1, 30, 60, 120, 250] {
         let l = match k {

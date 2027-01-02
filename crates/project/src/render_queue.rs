@@ -1165,7 +1165,7 @@ impl CodecProfile {
     }
 }
 
-/// HEVC / AV1 rate control: a target bitrate ([`OutputModule::bitrate_kbps`]) or constant
+/// H.264 / HEVC / AV1 rate control: a target bitrate ([`OutputModule::bitrate_kbps`]) or constant
 /// quality ([`VideoCodecOptions::quality`], CRF-like).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RateControlMode {
@@ -1190,7 +1190,8 @@ impl RateControlMode {
     }
 }
 
-/// Video codec options of the HEVC and AV1 formats (and AV1 in WebM).
+/// Video codec options of the HEVC and AV1 formats (and AV1 in WebM). H.264 uses the rate control
+/// and quality.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VideoCodecOptions {
@@ -1213,6 +1214,10 @@ impl VideoCodecOptions {
     pub const HEVC_LEVELS: [u8; 13] = [10, 20, 21, 30, 31, 40, 41, 50, 51, 52, 60, 61, 62];
     /// AV1 levels (× 10) offered in the UI.
     pub const AV1_LEVELS: [u8; 14] = [20, 21, 30, 31, 40, 41, 50, 51, 52, 53, 60, 61, 62, 63];
+    /// H.264 CRF (8–51) for the constant-quality setting; the default quality is CRF 23.
+    pub fn h264_crf(&self) -> f32 {
+        (8.0 + f32::from(100 - self.quality.clamp(1, 100)) * 0.5).min(51.0)
+    }
     /// HEVC QP (0–51) for the constant-quality setting.
     pub fn hevc_qp(&self) -> u8 {
         (4.0 + (100 - self.quality.clamp(1, 100)) as f64 * 0.45).round() as u8
@@ -1306,7 +1311,7 @@ pub struct OutputModule {
     pub output: String,
     /// JPEG / WebM quality 1–100.
     pub quality: u8,
-    /// H.264 target bitrate (and WebM's when `webm_bitrate`; HEVC / AV1 with [`RateControlMode::Bitrate`]).
+    /// Target bitrate (WebM's when `webm_bitrate`; H.264 / HEVC / AV1 with [`RateControlMode::Bitrate`]).
     pub bitrate_kbps: u32,
     pub h264_preset: H264Preset,
     /// WebM: rate control by `bitrate_kbps` instead of `quality`.
@@ -1460,7 +1465,10 @@ impl OutputModule {
         }
         match self.format {
             OutputFormat::H264 => {
-                v.push(("Bitrate", format!("{} kbps", self.bitrate_kbps)));
+                v.push(match self.codec.rate_control {
+                    RateControlMode::Bitrate => ("Bitrate", format!("{} kbps", self.bitrate_kbps)),
+                    RateControlMode::Quality => ("Quality", self.codec.quality.to_string()),
+                });
                 if self.h264_preset != H264Preset::Balanced {
                     v.push(("Encoder Preset", format!("{:?}", self.h264_preset)));
                 }
@@ -1555,13 +1563,17 @@ impl OutputModule {
     pub fn keyint(&self, fps: f64) -> u32 {
         if self.keyframe_interval > 0 { self.keyframe_interval } else { (fps * 2.0).round().max(1.0) as u32 }
     }
+    /// `10000 kbps` or `Quality 70`.
+    fn rate_summary(&self) -> String {
+        match self.codec.rate_control {
+            RateControlMode::Bitrate => format!("{} kbps", self.bitrate_kbps),
+            RateControlMode::Quality => format!("Quality {}", self.codec.quality),
+        }
+    }
     /// Codec options summary: `Main · 10000 kbps · Level Auto · Key every auto`.
     fn codec_summary(&self) -> String {
         let c = &self.codec;
-        let rate = match c.rate_control {
-            RateControlMode::Bitrate => format!("{} kbps", self.bitrate_kbps),
-            RateControlMode::Quality => format!("Quality {}", c.quality),
-        };
+        let rate = self.rate_summary();
         let gop = if self.keyframe_interval == 0 { "auto".to_string() } else { self.keyframe_interval.to_string() };
         format!("{} · {rate} · Level {} · Key every {gop}", c.profile.label(), c.level_label())
     }
@@ -1572,7 +1584,7 @@ impl OutputModule {
         }
         let ch = self.channels.label();
         match self.format {
-            OutputFormat::H264 => format!("H.264 · {} kbps", self.bitrate_kbps),
+            OutputFormat::H264 => format!("H.264 · {}", self.rate_summary()),
             OutputFormat::ProRes => format!("{} · {ch}", self.effective_prores_profile().label()),
             OutputFormat::Hevc | OutputFormat::Av1 => format!("{} · {}", self.format.label(), self.codec_summary()),
             OutputFormat::PngSequence | OutputFormat::TiffSequence if self.still_bit_depth == StillBitDepth::Bpc16 => {
@@ -1851,12 +1863,12 @@ pub fn payload_bytes_per_frame(om: &OutputModule, w: u32, h: u32, fps: f64, with
     let per_frame = |kbps: u32| f64::from(kbps) * 125.0 / fps;
     let px = (w as f64 * h as f64) / (1920.0 * 1080.0);
     let video = match om.format {
-        OutputFormat::H264 => per_frame(om.bitrate_kbps.max(100)),
+        OutputFormat::H264 if om.codec.rate_control == RateControlMode::Bitrate => per_frame(om.bitrate_kbps.max(100)),
         OutputFormat::WebM if om.webm_codec == WebmVideoCodec::Vp9 => {
             let color = if om.webm_bitrate { per_frame(om.bitrate_kbps.max(50)) } else { per_frame(8000) * px };
             if om.channels == Channels::Rgba { color * 2.0 } else { color }
         }
-        OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::WebM => match om.codec.rate_control {
+        OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::WebM => match om.codec.rate_control {
             RateControlMode::Bitrate => per_frame(om.bitrate_kbps.max(50)),
             RateControlMode::Quality => per_frame(8000) * px,
         },

@@ -210,6 +210,27 @@ fn hevc_mp4_roundtrip() {
     ffmpeg_check(&path, None, 0.08);
 }
 
+/// #4287: H.264 follows the constant-quality setting instead of the target bitrate.
+#[test]
+fn h264_constant_quality_sets_the_size() {
+    let d = out_dir("h264-quality");
+    let (p, cid) = project(None);
+    let export = |name: &str, quality: u8, kbps: u32| {
+        let mut om = module(OutputFormat::H264, 4);
+        om.codec.quality = quality;
+        om.bitrate_kbps = kbps;
+        let path = d.join(name);
+        run(&p, cid, &NoFootage, &om, &path);
+        (std::fs::read(&path).unwrap().len(), path)
+    };
+    let (low, _) = export("low.mp4", 30, 10_000);
+    let (high, path) = export("high.mp4", 95, 10_000);
+    assert!(low < high, "{low} < {high}");
+    decode_movie(&path, 0.08);
+    let (same, _) = export("rate.mp4", 95, 500);
+    assert_eq!(same, high, "the target bitrate has no say");
+}
+
 #[test]
 fn hevc_main10_bitrate_mode() {
     let d = out_dir("hevc10");

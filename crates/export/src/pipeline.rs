@@ -1389,7 +1389,7 @@ pub(crate) fn describe_encoder(om: &OutputModule) -> String {
     };
     let mut label = om.format.label().to_string();
     let settings = match om.format {
-        OutputFormat::H264 => format!(", {} kbps", om.bitrate_kbps),
+        OutputFormat::H264 => format!(", {}", rate(om)),
         OutputFormat::Hevc | OutputFormat::Av1 => format!(", profile {}, {}", om.codec.profile.label(), rate(om)),
         OutputFormat::ProRes => format!(", profile {}", om.effective_prores_profile().label()),
         // (WebM carries VP9 or AV1: the log names the one that is written)
