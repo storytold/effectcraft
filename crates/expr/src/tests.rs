@@ -2799,6 +2799,13 @@ fn every_in_group_alias_resolves_by_its_old_name() {
     assert!(n >= 1);
 }
 
+#[test]
+fn escape_and_unescape_code_text_as_javascript_does() {
+    let f = fx();
+    assert_eq!(f.text(r"escape('50% caf\u00e9 \u4e2d')", 0.0), "50%25%20caf%E9%20%u4E2D");
+    assert_eq!(f.text("unescape('%u4E2D%20%e9%zz%U0041')", 0.0), "中 é%zz%U0041");
+}
+
 /// Viewport clipping must never affect layer-space expression reads (#1388).
 #[test]
 fn sample_image_reads_3d_shape_behind_camera_before_and_after_effects() {
