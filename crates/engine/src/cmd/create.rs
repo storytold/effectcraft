@@ -184,7 +184,8 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
                     // Without images: one shape layer. With images: the shapes between them
                     // in layers of their own, so the stack keeps the document's paint order.
                     let segments = if image_items.is_empty() { vec![doc.clone()] } else { crate::vector::split_at_images(doc) };
-                    let mut top = crate::vector::shapes_from_vector(proj, &comp, &src, segments.last().unwrap_or(doc));
+                    let mut budget = crate::vector::ClipBudget::default();
+                    let mut top = crate::vector::shapes_with_budget(proj, &comp, &src, segments.last().unwrap_or(doc), &mut budget);
                     // Top to bottom: the last segment, image n, segment n − 1, … image 1, segment 0.
                     let mut stack = vec![];
                     for k in (0..segments.len().saturating_sub(1)).rev() {
@@ -197,7 +198,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
                         if seg.root.children.is_empty() {
                             continue;
                         }
-                        let mut sl = crate::vector::shapes_from_vector(proj, &comp, &src, seg);
+                        let mut sl = crate::vector::shapes_with_budget(proj, &comp, &src, seg, &mut budget);
                         sl.name = format!("{} {}", top.name, k + 1);
                         stack.push(sl);
                     }
