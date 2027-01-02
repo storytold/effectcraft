@@ -81,6 +81,38 @@ fn split_layers_keep_the_active_track_matte() {
     }
 }
 
+/// An effect's layer reference (Set Matte's Take Matte From Layer) on a second half follows the
+/// second half of that layer when both were split, so deleting the first halves keeps the picture.
+#[test]
+fn split_layers_keep_effect_layer_references_on_the_second_half() {
+    let mut s = session();
+    let fill = s.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    let matte = solid(&mut s, "#ffffff");
+    s.execute("layer.setSwitch", json!({"layers": [matte], "switch": "video", "value": false})).unwrap();
+    s.execute("effect.apply", json!({"effect": "ec.channel.setmatte", "layers": [fill]})).unwrap();
+    let from = "effects/ec.channel.setmatte/takeMatteFromLayer";
+    s.execute("prop.set", json!({"layer": fill, "path": from, "value": matte})).unwrap();
+    s.execute("prop.set", json!({"layer": fill, "path": "effects/ec.channel.setmatte/stretchMatteToFit", "value": false})).unwrap();
+    let comp = s.active_comp_id().unwrap();
+    let samples = |s: &Session| {
+        let img = s.render(comp, Tick::from_seconds_f64(1.5), RenderOpts::default());
+        [img.get(32, 24), img.get(4, 24)]
+    };
+    let uncut = samples(&s);
+    assert!(uncut[0][3] > uncut[1][3], "matted before the cut: {uncut:?}");
+    let reads = |s: &mut Session, l: u64| s.execute("prop.get", json!({"layer": l, "path": from})).unwrap()["value"].clone();
+    s.set_time(Tick::from_seconds_f64(1.0));
+    let split = s.execute("edit.splitLayer", json!({"layers": [fill, matte]})).unwrap();
+    let (fill_tail, matte_tail) = (split[0].as_u64().unwrap(), split[1].as_u64().unwrap());
+    assert_eq!(reads(&mut s, fill_tail), json!(matte_tail));
+    assert_eq!(reads(&mut s, fill), json!(matte), "the first half keeps the first half");
+    s.execute("edit.clear", json!({"layers": [fill, matte]})).unwrap();
+    assert_eq!(samples(&s), uncut, "the second halves alone render as before the cut");
+    s.undo();
+    s.undo();
+    assert_eq!(reads(&mut s, fill), json!(matte), "undo restores the original reference");
+}
+
 #[test]
 fn new_masks_cycle_colours_only_when_asked() {
     let mut s = session();

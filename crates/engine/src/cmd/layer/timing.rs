@@ -539,22 +539,7 @@ fn detach_from(comp: &mut effectcraft_project::Comp, id: LayerId) {
 /// way copies of a set of layers keep pointing at each other. A reference to a layer outside the
 /// set is cleared: it named a layer of the nested comp that is no longer there.
 fn remap_layer_values(props: &mut effectcraft_project::PropGroup, map: &[(LayerId, LayerId)]) {
-    let fix = |v: &mut effectcraft_keyframe::Value| {
-        if let effectcraft_keyframe::Value::Layer(Some(id)) = v {
-            *v = effectcraft_keyframe::Value::Layer(map.iter().find(|(o, _)| o.0 == *id).map(|(_, n)| n.0));
-        }
-    };
-    for c in &mut props.children {
-        match c {
-            effectcraft_project::Node::Prop(p) => {
-                fix(&mut p.value);
-                for k in &mut p.keys {
-                    fix(&mut k.value);
-                }
-            }
-            effectcraft_project::Node::Group(g) => remap_layer_values(g, map),
-        }
-    }
+    crate::cmd::edit::map_layer_values(props, &|id| map.iter().find(|(o, _)| o.0 == id).map(|(_, n)| n.0));
 }
 
 /// Layer ▸ Un-precompose: expand a selected pre-comp layer back into its composition. The nested
