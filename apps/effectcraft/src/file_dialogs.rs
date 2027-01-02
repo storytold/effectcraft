@@ -25,8 +25,6 @@
 
 use effectcraft_ui_egui::{DialogDone, EffectcraftApp, FileDialog};
 use rfd::{AsyncFileDialog, FileHandle};
-#[cfg(target_os = "macos")]
-use rfd_macos as rfd;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
