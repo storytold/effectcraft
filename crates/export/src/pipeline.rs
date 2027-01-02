@@ -1331,9 +1331,13 @@ impl<'a> Cx<'a> {
         {
             s.push_str(&format!("GPU frames rendered at once: {n} ({why})\n"));
         }
-        let over = self.overflowed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !over.is_empty() {
-            s.push_str(&format!("Storage overflow: {} file(s) written to overflow folders (first: {})\n", over.len(), over[0]));
+        // Placement records intended destinations, not completed writes. On failure a writer
+        // may never have opened them, or cleanup may already have removed what it wrote.
+        if result.is_ok() {
+            let over = self.overflowed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !over.is_empty() {
+                s.push_str(&format!("Storage overflow: {} file(s) written to overflow folders (first: {})\n", over.len(), over[0]));
+            }
         }
         if level != RenderLog::ErrorsOnly {
             s.push_str("\nRender Settings:\n");
