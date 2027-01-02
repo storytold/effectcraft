@@ -594,8 +594,13 @@ pub(crate) fn new_context() -> Result<Context, String> {
     for (name, len, f) in natives {
         ctx.register_global_callable(name, len, NativeFunction::from_fn_ptr(f)).map_err(|e| e.to_string())?;
     }
-    ctx.eval(Source::from_bytes(PRELUDE)).map_err(|e| format!("script prelude: {e}"))?;
-    ctx.eval(Source::from_bytes(crate::ui::SCRIPTUI)).map_err(|e| format!("ScriptUI prelude: {e}"))?;
+    // Through JavaScript's `eval`: a script can then declare a `const` or `let` with the name of
+    // something defined here. What `Context::eval` declares can't be declared again.
+    let eval = ctx.global_object().get(js_string!("eval"), &mut ctx).map_err(|e| e.to_string())?;
+    let eval = eval.as_callable().ok_or("eval is not a function")?;
+    for (name, code) in [("script prelude", PRELUDE), ("ScriptUI prelude", crate::ui::SCRIPTUI)] {
+        eval.call(&JsValue::undefined(), &[JsString::from(code).into()], &mut ctx).map_err(|e| format!("{name}: {e}"))?;
+    }
     Ok(ctx)
 }
 
