@@ -32,7 +32,9 @@ pub(crate) fn signatures(p: &Project, comp: ItemId, layer: &Layer) -> Vec<String
             // still match after an override swapped in other footage, picture-clock or indexed.
             Some(ItemKind::Footage(_)) if tone_mapped(*item) => return Vec::new(),
             Some(ItemKind::Comp(_))
-                if super::has_media_overrides(p, layer) || p.comp_any_source(*item, |s| s.item().is_some_and(|i| tone_mapped(i) || picture_clock(i))) =>
+                if !super::nested_render_inputs(p, layer).is_empty()
+                    || super::has_media_overrides(p, layer)
+                    || p.comp_any_source(*item, |s| s.item().is_some_and(|i| tone_mapped(i) || picture_clock(i))) =>
             {
                 return Vec::new();
             }
@@ -81,6 +83,7 @@ pub(crate) fn input_key_of(mut s: String, layer: &Layer, uid: Uid, layer_size: [
 #[rustfmt::skip]
 const SLIDERS_0_24: &[(&str, &str, [f64; 4], u8)] = &[
     ("ec.blur.gaussian", "blurriness", [0.0, 3000.0, 0.0, 50.0], 1),
+    ("ec.time.pixelmotionblur", "shutterAngle", [0.0, 720.0, 0.0, 360.0], 1),
     // #4604 widened these for imported Remove Grain settings; saved Roto Brush keys used these hints.
     ("ec.noise.removegrain", "noiseReductionSettings/noiseReduction", [0.0, 5.0, 0.0, 5.0], 2),
     ("ec.noise.removegrain", "sampling/sampleSize", [3.0, 64.0, 3.0, 32.0], 0),
@@ -287,6 +290,11 @@ enum Added {
 /// pixels) places point defaults.
 pub(crate) fn effect_text(g: &PropGroup, layer_size: [f64; 2]) -> String {
     let GroupKind::Effect { effect } = &g.kind else { return format!("{g:?}") };
+    if super::changed_shutter_angle(g) {
+        // The old renderer produced different pixels. A frozen matte made
+        // from them cannot survive reopening with the expanded range.
+        return format!("extendedShutterAngle:{g:?}");
+    }
     let mut rows = SLIDERS_0_24.iter().filter(|r| r.0 == effect).peekable();
     let mut added = ADDED_SINCE_0_24.iter().filter(|r| r.0 == effect).peekable();
     let mut popups = POPUPS_0_24.iter().filter(|r| r.0 == effect).peekable();
@@ -567,6 +575,20 @@ mod tests {
     fn instance(effect: &str, size: [f64; 2]) -> PropGroup {
         let spec = effectcraft_effects::find(effect).unwrap();
         effectcraft_effects::instantiate(spec, &mut Ids(&mut 1), spec.name, size)
+    }
+
+    #[test]
+    fn frozen_shutter_angle_only_reuses_unchanged_inputs() {
+        let size = [320.0, 180.0];
+        let effect = "ec.time.pixelmotionblur";
+        let mut g = instance(effect, size);
+        for (mode, value, reusable) in [(0, 1440.0, true), (1, 720.0, true), (1, 1440.0, false)] {
+            g.prop_mut("shutterControl").unwrap().value = Value::Enum(mode);
+            g.prop_mut("shutterAngle").unwrap().value = Value::Scalar(value);
+            let mut old = g.clone();
+            old.prop_mut("shutterAngle").unwrap().ui = ParamUi::Slider { min: 0.0, max: 720.0, slider_min: 0.0, slider_max: 360.0, decimals: 1 };
+            assert_eq!(effect_text(&g, size) == format!("{old:?}"), reusable, "{effect} at {value} in mode {mode}");
+        }
     }
 
     /// Every row names a parameter its effect has (a typo would quietly keep the parameter).
