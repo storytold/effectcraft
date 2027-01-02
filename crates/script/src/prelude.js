@@ -54,6 +54,45 @@ if (typeof String.prototype.substr !== "function") {
   });
 }
 
+// ------------------------------------------------------------------ toSource, uneval
+
+// The code that makes `v` again (ExtendScript's `uneval`, `toSource`). An object that contains
+// itself is written as `{}` there, a method or a getter is left out.
+function __source(v, within) {
+  if (v === undefined) return "undefined";
+  if (typeof v === "string") return JSON.stringify(v).replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
+  if (v === null || typeof v === "number" || typeof v === "boolean") return Object.is(v, -0) ? "-0" : String(v);
+  // An object of the project can't be made again from code. A layer or a group is a function here.
+  if (v.__kind) return "{}";
+  if (typeof v === "function") {
+    // A built-in function or a method (`{ save() {} }`) has no text that stands on its own.
+    var code = "(" + Function.prototype.toString.call(v) + ")";
+    try { new Function("return " + code); } catch (e) { return "undefined"; }
+    return code;
+  }
+  if (v instanceof RegExp) return String(v);
+  if (v instanceof Date) return "(new Date(" + v.getTime() + "))";
+  if (v instanceof String || v instanceof Number || v instanceof Boolean) return "(new " + Object.prototype.toString.call(v).slice(8, -1) + "(" + __source(v.valueOf()) + "))";
+  if (v instanceof File || v instanceof Folder) return "(new " + (v instanceof File ? "File" : "Folder") + "(" + __source(v.fsName) + "))";
+  if (within.indexOf(v) >= 0) return "{}";
+  within = within.concat([v]);
+  if (v instanceof Array) {
+    // An empty slot stays empty; the last one needs a comma of its own.
+    var items = Array.from(v, function (e, i) { return i in v ? __source(e, within) : ""; });
+    return "[" + items.join(", ") + (items.length && !(items.length - 1 in v) ? "," : "") + "]";
+  }
+  return "{" + Object.keys(v).map(function (k) {
+    var key = /^[A-Za-z_$][\w$]*$/.test(k) ? k : JSON.stringify(k);
+    return (k === "__proto__" ? '["__proto__"]' : key) + ":" + __source(v[k], within);
+  }).join(", ") + "}";
+}
+// Assigned, not declared, so a script can still have a `const` of that name.
+__ecGlobal.uneval = function (v) {
+  var s = __source(v, []);
+  return s.charAt(0) === "{" ? "(" + s + ")" : s;
+};
+Object.defineProperty(Object.prototype, "toSource", { value: function () { return __ecGlobal.uneval(this); }, writable: true, configurable: true });
+
 // ------------------------------------------------------------------ enums
 
 function __enum(name, keys, base) {
