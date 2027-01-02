@@ -1269,6 +1269,50 @@ fn fonts_named_by_their_postscript_or_full_name_are_not_missing() {
     assert_eq!((&f["family"], &f["style"], &f["missing"]), (&json!("Inter"), &json!("Bold"), &json!(false)), "{f}");
 }
 
+/// A conformed frame rate applied to another clip changes its length as conforming it does, and
+/// a layer that ran to the clip's end still does.
+#[test]
+fn an_applied_frame_rate_keeps_the_frames_of_the_clip() {
+    let mut s = Session { importer: Some(std::sync::Arc::new(super::stubs::MockImporter)), ..Default::default() };
+    let clips = s.execute("file.import", json!({"paths": ["a.mov", "b.mov"]})).unwrap()["items"].clone();
+    let length = |s: &Session, i: usize| match &s.project.item(effectcraft_project::ItemId(clips[i].as_u64().unwrap())).unwrap().kind {
+        ItemKind::Footage(f) => f.duration.seconds(),
+        _ => panic!(),
+    };
+    let imported = length(&s, 1);
+    s.execute("comp.new", json!({"name": "C", "width": 64, "height": 64, "frameRate": 30, "duration": 20})).unwrap();
+    s.execute("layer.addItem", json!({"item": clips[1]})).unwrap();
+    s.execute("file.interpretFootage", json!({"item": clips[0], "frameRate": 15})).unwrap();
+    s.execute("file.rememberInterpretation", json!({"item": clips[0]})).unwrap();
+    s.execute("file.applyInterpretation", json!({"item": clips[1]})).unwrap();
+    assert!(length(&s, 1) > imported);
+    assert_eq!(length(&s, 1), length(&s, 0));
+    let l = &s.active_comp().unwrap().layers[0];
+    assert_eq!((l.out_point - l.start_time).seconds(), length(&s, 1));
+}
+
+/// Conforming a four-second clip to two seconds must not move a trimmed layer's end before its start.
+#[test]
+fn a_faster_interpretation_preserves_the_in_trim() {
+    let mut s = Session { importer: Some(std::sync::Arc::new(super::stubs::MockImporter)), ..Default::default() };
+    let clips = s.execute("file.import", json!({"paths": ["a.mov", "b.mov"]})).unwrap()["items"].clone();
+    s.execute("comp.new", json!({"name": "C", "width": 64, "height": 64, "frameRate": 30, "duration": 10})).unwrap();
+    let pairs = [&clips[1], &clips[0]].map(|item| {
+        let trimmed = s.execute("layer.addItem", json!({"item": item, "in": 3})).unwrap()["layer"].as_u64().unwrap();
+        let whole = s.execute("layer.addItem", json!({"item": item, "time": 1})).unwrap()["layer"].as_u64().unwrap();
+        (trimmed, whole)
+    });
+    s.execute("file.interpretFootage", json!({"item": clips[0], "frameRate": 60})).unwrap();
+    s.execute("file.rememberInterpretation", json!({"item": clips[0]})).unwrap();
+    s.execute("file.applyInterpretation", json!({"item": clips[1]})).unwrap();
+    for (trimmed, whole) in pairs {
+        let cut = layer(&s, trimmed);
+        assert_eq!((cut.in_point.seconds(), cut.out_point.seconds()), (3.0, 4.0));
+        let full = layer(&s, whole);
+        assert_eq!((full.out_point - full.start_time).seconds(), 2.0);
+    }
+}
+
 #[test]
 fn file_menu_project_ops() {
     let mut s = comp_640x360();
@@ -2453,12 +2497,14 @@ fn interpret_footage_loop_extends_video_layers() {
     let mut s = comp_640x360();
     let p = s.execute("file.importPlaceholder", json!({"name": "Clip", "width": 320, "height": 240, "duration": 2})).unwrap()["item"].as_u64().unwrap();
     let before = s.execute("layer.addItem", json!({"item": p})).unwrap()["layer"].as_u64().unwrap();
+    let trimmed = s.execute("layer.addItem", json!({"item": p, "in": 1})).unwrap()["layer"].as_u64().unwrap();
     s.state.project_selection = vec![effectcraft_project::ItemId(p)];
     s.execute("file.interpretFootage", json!({"loop": 3.0})).unwrap();
     let after = s.execute("layer.addItem", json!({"item": p})).unwrap()["layer"].as_u64().unwrap();
     let out = |s: &Session, l: u64| s.active_comp().unwrap().layer(effectcraft_project::LayerId(l)).unwrap().out_point.seconds();
     assert_eq!(out(&s, after), 6.0, "a new layer plays every loop");
     assert_eq!(out(&s, before), 6.0, "a layer that ran to the clip's end still does");
+    assert_eq!(out(&s, trimmed), 2.0, "looping preserves the range of an in-trimmed layer");
     assert_eq!(s.project.item(effectcraft_project::ItemId(p)).unwrap().duration(), Some(Tick::from_seconds_f64(6.0)));
 }
 
