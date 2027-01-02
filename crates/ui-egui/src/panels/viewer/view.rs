@@ -138,8 +138,13 @@ pub(super) fn aux_views(
         }
         pp.rect_stroke(cr, 0.0, Stroke::new(1.0, Color32::from_black_alpha(160)), StrokeKind::Outside);
         if share && app.ui.viewer.safe_margins {
-            for k in [0.9, 0.8] {
-                pp.rect_stroke(Rect::from_center_size(cr.center(), cr.size() * k), 0.0, Stroke::new(1.0, Color32::from_white_alpha(120)), StrokeKind::Middle);
+            for k in crate::panels::viewer_tools::safe_scales(app) {
+                pp.rect_stroke(
+                    Rect::from_center_size(cr.center(), cr.size() * k),
+                    0.0,
+                    Stroke::new(1.0, crate::panels::viewer_tools::safe_color(app, 120)),
+                    StrokeKind::Middle,
+                );
             }
         }
         if comp.has_3d() {
