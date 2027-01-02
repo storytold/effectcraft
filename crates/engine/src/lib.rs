@@ -146,8 +146,10 @@ pub struct Session {
     /// `path` as last opened or saved, with the file it led to then (as the footage paths are
     /// resolved against): itself, or the file at the end of its symbolic links. Save refuses to write that path
     /// when it now leads to another file (#2873): the project would replace a file it never
-    /// came from. `None` for a project that has no file yet.
-    pub project_document: Option<(String, String)>,
+    /// came from. Last, the real folder that file was in ([`doc_path::real_folder`]): the same path
+    /// is another file once a linked folder on the way is pointed elsewhere (#5470). `None` for a
+    /// project that has no file yet.
+    pub project_document: Option<(String, String, Option<std::path::PathBuf>)>,
     pub state: EditorState,
     pub services: Arc<dyn Services>,
     pub footage: Arc<dyn FootageSource>,
