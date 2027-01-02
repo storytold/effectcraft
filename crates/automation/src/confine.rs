@@ -438,23 +438,30 @@ impl Confinement {
     }
 
     fn check_pref_paths(&self, params: &Value) -> Result<()> {
-        let mut pairs: Vec<(&str, &Value)> = match (params.get("key").and_then(Value::as_str), params.get("value")) {
-            (Some(k), Some(v)) => vec![(k, v)],
+        // The settings that hold a file or folder, as the settings schema marks them.
+        let path_keys: Vec<&'static str> = effectcraft_engine::prefs::pages()
+            .into_iter()
+            .flat_map(|p| p.items)
+            .filter_map(|i| match i {
+                effectcraft_engine::prefs::Item::Setting { key, kind: effectcraft_engine::prefs::Kind::Path, .. } => Some(key),
+                _ => None,
+            })
+            .collect();
+        let mut pairs: Vec<(String, &Value)> = match (params.get("key").and_then(Value::as_str), params.get("value")) {
+            (Some(k), Some(v)) => vec![(k.to_string(), v)],
             _ => vec![],
         }
         .into_iter()
-        .chain(params.get("values").and_then(Value::as_object).into_iter().flatten().map(|(k, v)| (k.as_str(), v)))
+        .chain(params.get("values").and_then(Value::as_object).into_iter().flatten().map(|(k, v)| (k.clone(), v)))
         .collect();
         while let Some((key, value)) = pairs.pop() {
+            // `Prefs::set` reads `/` in a key as `.`, and a page given as an object sets its members.
+            let key = key.replace('/', ".");
             if let Some(group) = value.as_object() {
-                pairs.extend(group.iter().map(|(k, v)| (k.as_str(), v)));
+                pairs.extend(group.iter().map(|(k, v)| (if key.is_empty() { k.replace('/', ".") } else { format!("{key}.{}", k.replace('/', ".")) }, v)));
                 continue;
             }
-            // The setting's own name (after the last separator) ends in what it holds.
-            let name = key.rsplit(['.', '/']).next().unwrap_or(key).to_ascii_lowercase();
-            // motionPath controls the display of keyframes.
-            if name != "motionpath"
-                && ["path", "folder", "dir", "directory"].iter().any(|w| name.ends_with(w))
+            if path_keys.contains(&key.as_str())
                 && let Some(path) = value.as_str().filter(|p| !p.is_empty())
             {
                 self.check(path, Access::Write)?;
@@ -1628,6 +1635,12 @@ mod tests {
         assert!(!ok("prefs.set", serde_json::json!({"key": "disk", "value": {"diskCacheFolder": "cache"}})));
         assert!(ok("prefs.set", serde_json::json!({"key": "disk", "value": {"diskCacheFolder": p(&write, "cache")}})));
         assert!(ok("prefs.set", serde_json::json!({"key": "project.templatePath", "value": p(&write, "t")})));
+        assert!(!ok("prefs.set", serde_json::json!({"values": {"disk": {"diskCacheFolder": "cache"}}})));
+        // `/` reads as `.` in a key, as `Prefs::set` does.
+        assert!(!ok("prefs.set", serde_json::json!({"key": "disk/diskCacheFolder", "value": "cache"})));
+        // The schema decides which settings hold a path, not the ending of a name.
+        assert!(ok("prefs.set", serde_json::json!({"key": "composition.motionPath", "value": "none"})));
+        assert!(ok("prefs.set", serde_json::json!({"key": "disk.networkFootageLocations", "value": "cache"})));
         // Models are the host's, not a grant's.
         for id in ["face.model.download", "face.model.remove", "roto.model.download", "roto.model.remove"] {
             assert!(!ok(id, serde_json::json!({"id": "m"})), "{id}");

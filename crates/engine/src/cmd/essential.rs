@@ -834,6 +834,10 @@ fn export_template(s: &mut Session, p: &Value) -> Result<Value> {
     let mut sub = Project { settings: s.project.settings.clone(), next_id: s.project.next_id, ..Project::default() };
     let mut entries: Vec<(String, Vec<u8>)> = vec![];
     let mut media = vec![];
+    // An agent's request reads only what its folder policy allows; a file it can't read is left
+    // out of the package and named in the result.
+    let services = s.selected_services();
+    let mut left_out: Vec<String> = vec![];
     for id in &deps {
         let Some(mut it) = s.project.item(*id).cloned() else { continue };
         it.parent = None;
@@ -844,13 +848,16 @@ fn export_template(s: &mut Session, p: &Value) -> Result<Value> {
             let files: Vec<String> = if f.sequence.is_empty() { vec![f.path.clone()] } else { f.sequence.clone() };
             let mut stored = vec![];
             for (k, file) in files.iter().enumerate() {
-                if let Ok(bytes) = s.services.read_file(file) {
-                    let entry = format!("media/{}/{}", id.0, file_name(file));
-                    entries.push((entry.clone(), bytes));
-                    if k == 0 {
-                        f.path = entry.clone();
+                match services.read_file(file) {
+                    Ok(bytes) => {
+                        let entry = format!("media/{}/{}", id.0, file_name(file));
+                        entries.push((entry.clone(), bytes));
+                        if k == 0 {
+                            f.path = entry.clone();
+                        }
+                        stored.push(entry);
                     }
-                    stored.push(entry);
+                    Err(_) => left_out.push(file.clone()),
                 }
             }
             if !stored.is_empty() {
@@ -887,8 +894,12 @@ fn export_template(s: &mut Session, p: &Value) -> Result<Value> {
     entries.insert(0, ("manifest.json".into(), serde_json::to_vec_pretty(&manifest).unwrap_or_default()));
     let bytes = effectcraft_lottie::zip::store(&entries);
     s.write_output(&path, &bytes)?;
-    s.toast(format!("Exported template “{name}” to {path}"));
-    Ok(json!({"path": path, "name": name, "bytes": bytes.len(), "controls": eg.flat().len(), "items": deps.len()}))
+    if left_out.is_empty() {
+        s.toast(format!("Exported template “{name}” to {path}"));
+    } else {
+        s.toast(format!("Exported template “{name}” to {path} without {} file(s) that could not be read", left_out.len()));
+    }
+    Ok(json!({"path": path, "name": name, "bytes": bytes.len(), "controls": eg.flat().len(), "items": deps.len(), "notIncluded": left_out}))
 }
 
 /// Read a template's manifest and project (with media paths still archive-relative).

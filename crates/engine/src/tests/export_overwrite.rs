@@ -340,3 +340,93 @@ fn collect_files_numbers_repeated_names_from_the_name() {
     names.sort();
     assert_eq!(names, ["2_a.mov", "3_a.mov", "a.mov"]);
 }
+
+// ---------------------------------------------------------------- an agent's folders
+
+/// Reads everything `inner` does, except the file `denied`: what an agent's folder policy
+/// does to a file outside its folders.
+struct DenyRead {
+    inner: Arc<dyn crate::Services>,
+    denied: String,
+}
+
+impl crate::Services for DenyRead {
+    fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
+        if path == self.denied { Err(std::io::ErrorKind::PermissionDenied.into()) } else { self.inner.read_file(path) }
+    }
+    fn write_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
+        self.inner.write_file(path, data)
+    }
+    fn allows(&self, path: &str) -> bool {
+        path != self.denied
+    }
+}
+
+/// The request runs for an agent that may not read the file `denied`.
+fn deny_agent_read(f: &mut Fixture, file: &str) {
+    let denied = f.text(file);
+    f.s.agent_footage =
+        Some(crate::FootageWrap { source: Arc::new(|source| source), recovery: Arc::new(move |inner| Arc::new(DenyRead { inner, denied: denied.clone() })) });
+}
+
+/// A composition `Main` with a layer of the footage item `item`.
+fn layer_of(f: &mut Fixture, item: ItemId) {
+    f.comp("Main");
+    f.s.execute("layer.addItem", json!({"item": item.0})).unwrap();
+}
+
+#[test]
+fn an_agent_collects_only_the_footage_its_folders_allow() {
+    let mut f = collecting("collect-agent", "a.mov");
+    f.footage("in/b.mov");
+    deny_agent_read(&mut f, "in/a.mov");
+    let r = collect(&mut f).unwrap();
+    assert_eq!(r["copied"].as_u64(), Some(1), "{r}");
+    assert_eq!(r["errors"].as_array().map(Vec::len), Some(1), "{r}");
+    assert!(!f.path("out/(Footage)/a.mov").exists(), "the file outside the folders was not copied");
+    assert_eq!(f.read("out/(Footage)/b.mov"), SOURCE);
+}
+
+#[test]
+fn an_agent_exports_a_template_without_the_footage_its_folders_deny() {
+    let export = |denied: bool| {
+        let mut f = Fixture::new(&format!("template-agent-{denied}"));
+        let item = f.footage("a.mov");
+        layer_of(&mut f, item);
+        expose_opacity(&mut f);
+        if denied {
+            deny_agent_read(&mut f, "a.mov");
+        }
+        let r = f.s.execute("essential.exportTemplate", json!({"path": f.text("t.ectemplate")})).unwrap();
+        let entries = effectcraft_lottie::zip::read_stored(&f.read("t.ectemplate"));
+        let has_media = entries.iter().any(|(name, bytes)| name.starts_with("media/") && bytes == SOURCE);
+        (r, has_media, f.text("a.mov"))
+    };
+    let (r, has_media, _) = export(false);
+    assert!(has_media && r["notIncluded"] == json!([]), "{r}");
+    let (r, has_media, file) = export(true);
+    assert!(!has_media, "the file outside the folders is not in the package");
+    assert_eq!(r["notIncluded"], json!([file]), "{r}");
+}
+
+#[test]
+fn an_agent_exports_lottie_without_the_images_its_folders_deny() {
+    let export = |denied: bool| {
+        let mut f = Fixture::new(&format!("lottie-agent-{denied}"));
+        f.write("still.png", b"\x89PNG\r\n\x1a\n\0 PRIVATE");
+        let still =
+            effectcraft_project::Footage { path: f.text("still.png"), kind: FootageKind::Still, width: 4, height: 4, has_video: true, ..Default::default() };
+        let item = Arc::make_mut(&mut f.s.project).add_item("still.png", effectcraft_color::Label::None, None, effectcraft_project::ItemKind::Footage(still));
+        layer_of(&mut f, item);
+        if denied {
+            deny_agent_read(&mut f, "still.png");
+        }
+        let r = f.s.execute("file.exportLottie", json!({"path": f.text("out.json")})).unwrap();
+        (r, String::from_utf8(f.read("out.json")).unwrap())
+    };
+    let (r, document) = export(false);
+    assert!(r["warnings"].as_array().unwrap().is_empty() && document.contains("image/png"), "{r}");
+    let (r, document) = export(true);
+    assert!(!r["warnings"].as_array().unwrap().is_empty(), "{r}");
+    assert!(!document.contains("image/png"), "the image outside the folders is not in the document");
+}
