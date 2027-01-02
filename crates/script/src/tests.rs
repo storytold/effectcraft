@@ -15,6 +15,7 @@ mod aep_effect_map;
 mod auto_kern_type;
 mod callable;
 mod ease_presets;
+mod enum_numbers;
 mod evalfile;
 mod include;
 mod panels;

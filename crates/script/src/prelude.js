@@ -69,12 +69,13 @@ function __enumKey(e, v) {
   return i >= 0 && i < e.__keys.length ? e.__keys[i] : null;
 }
 
+// After Effects' order and numbers, here and below, as in docsforadobe/Types-for-Adobe.
 var BlendingMode = __enum("BlendingMode", [
-  "NORMAL", "DISSOLVE", "DANCING_DISSOLVE", "DARKEN", "MULTIPLY", "COLOR_BURN", "CLASSIC_COLOR_BURN", "LINEAR_BURN",
-  "DARKER_COLOR", "ADD", "LIGHTEN", "SCREEN", "COLOR_DODGE", "CLASSIC_COLOR_DODGE", "LINEAR_DODGE", "LIGHTER_COLOR",
-  "OVERLAY", "SOFT_LIGHT", "HARD_LIGHT", "LINEAR_LIGHT", "VIVID_LIGHT", "PIN_LIGHT", "HARD_MIX", "DIFFERENCE",
-  "CLASSIC_DIFFERENCE", "EXCLUSION", "SUBTRACT", "DIVIDE", "HUE", "SATURATION", "COLOR", "LUMINOSITY", "STENCIL_ALPHA",
-  "STENCIL_LUMA", "SILHOUETE_ALPHA", "SILHOUETTE_LUMA", "ALPHA_ADD", "LUMINESCENT_PREMUL"], 5212);
+  "NORMAL", "DISSOLVE", "DANCING_DISSOLVE", "DARKEN", "MULTIPLY", "LINEAR_BURN", "COLOR_BURN", "CLASSIC_COLOR_BURN",
+  "ADD", "LIGHTEN", "SCREEN", "LINEAR_DODGE", "COLOR_DODGE", "CLASSIC_COLOR_DODGE", "OVERLAY", "SOFT_LIGHT",
+  "HARD_LIGHT", "LINEAR_LIGHT", "VIVID_LIGHT", "PIN_LIGHT", "HARD_MIX", "DIFFERENCE", "CLASSIC_DIFFERENCE", "EXCLUSION",
+  "HUE", "SATURATION", "COLOR", "LUMINOSITY", "STENCIL_ALPHA", "STENCIL_LUMA", "SILHOUETE_ALPHA", "SILHOUETTE_LUMA",
+  "ALPHA_ADD", "LUMINESCENT_PREMUL", "LIGHTER_COLOR", "DARKER_COLOR", "SUBTRACT", "DIVIDE"], 5212);
 BlendingMode.SILHOUETTE_ALPHA = BlendingMode.SILHOUETE_ALPHA;
 var KeyframeInterpolationType = __enum("KeyframeInterpolationType", ["LINEAR", "BEZIER", "HOLD"], 6612);
 var TrackMatteType = __enum("TrackMatteType", ["NO_TRACK_MATTE", "ALPHA", "ALPHA_INVERTED", "LUMA", "LUMA_INVERTED"], 5012);
@@ -86,10 +87,10 @@ var ParagraphJustification = __enum("ParagraphJustification", [
 var PropertyValueType = __enum("PropertyValueType", [
   "NO_VALUE", "ThreeD_SPATIAL", "ThreeD", "TwoD_SPATIAL", "TwoD", "OneD", "COLOR", "CUSTOM_VALUE", "MARKER",
   "LAYER_INDEX", "MASK_INDEX", "SHAPE", "TEXT_DOCUMENT"], 6412);
-var PropertyType = __enum("PropertyType", ["PROPERTY", "INDEXED_GROUP", "NAMED_GROUP"], 6212);
+var PropertyType = __enum("PropertyType", ["PROPERTY", "NAMED_GROUP", "INDEXED_GROUP"], 6212);
 // TextDocument.autoKernType (numbers as After Effects 26.3 gives them).
 var AutoKernType = __enum("AutoKernType", ["NO_AUTO_KERN", "METRIC_KERN", "OPTICAL_KERN"], 11412);
-var LayerQuality = __enum("LayerQuality", ["BEST", "DRAFT", "WIREFRAME"], 4612);
+var LayerQuality = __enum("LayerQuality", ["WIREFRAME", "DRAFT", "BEST"], 4612);
 var LayerSamplingQuality = __enum("LayerSamplingQuality", ["BILINEAR", "BICUBIC"], 4812);
 var FrameBlendingType = __enum("FrameBlendingType", ["NO_FRAME_BLEND", "FRAME_MIX", "PIXEL_MOTION"], 4012);
 var AutoOrientType = __enum("AutoOrientType", ["NO_AUTO_ORIENT", "ALONG_PATH", "CAMERA_OR_POINT_OF_INTEREST", "CHARACTERS_TOWARD_CAMERA"], 4212);
@@ -100,7 +101,7 @@ var ImportAsType = __enum("ImportAsType", ["COMP_CROPPED_LAYERS", "FOOTAGE", "CO
 // Accept the longer names used by some ExtendScript hosts.
 ImportAsType.COMPOSITION_CROPPED_LAYERS = ImportAsType.COMP_CROPPED_LAYERS;
 ImportAsType.COMPOSITION = ImportAsType.COMP;
-var TimeDisplayType = __enum("TimeDisplayType", ["FRAMES", "TIMECODE"], 2012);
+var TimeDisplayType = __enum("TimeDisplayType", ["TIMECODE", "FRAMES"], 2012);
 // After Effects' values (FC_START_0 = 2612), as in docsforadobe/Types-for-Adobe.
 var FramesCountType = __enum("FramesCountType", ["FC_START_0", "FC_START_1", "FC_TIMECODE_CONVERSION"], 2612);
 var LogType = __enum("LogType", ["ERRORS_ONLY", "ERRORS_AND_SETTINGS", "ERRORS_AND_PER_FRAME_INFO"], 3212);
@@ -108,11 +109,13 @@ var KeyframeLabel = __enum("KeyframeLabel", ["NONE"], 0);
 
 var __blendNames = {};
 (function () {
-  var labels = ["Normal", "Dissolve", "Dancing Dissolve", "Darken", "Multiply", "Color Burn", "Classic Color Burn",
-    "Linear Burn", "Darker Color", "Add", "Lighten", "Screen", "Color Dodge", "Classic Color Dodge", "Linear Dodge",
-    "Lighter Color", "Overlay", "Soft Light", "Hard Light", "Linear Light", "Vivid Light", "Pin Light", "Hard Mix",
-    "Difference", "Classic Difference", "Exclusion", "Subtract", "Divide", "Hue", "Saturation", "Color", "Luminosity",
-    "Stencil Alpha", "Stencil Luma", "Silhouette Alpha", "Silhouette Luma", "Alpha Add", "Luminescent Premul"];
+  // In the order of `BlendingMode`.
+  var labels = ["Normal", "Dissolve", "Dancing Dissolve", "Darken", "Multiply", "Linear Burn", "Color Burn",
+    "Classic Color Burn", "Add", "Lighten", "Screen", "Linear Dodge", "Color Dodge", "Classic Color Dodge", "Overlay",
+    "Soft Light", "Hard Light", "Linear Light", "Vivid Light", "Pin Light", "Hard Mix", "Difference",
+    "Classic Difference", "Exclusion", "Hue", "Saturation", "Color", "Luminosity", "Stencil Alpha", "Stencil Luma",
+    "Silhouette Alpha", "Silhouette Luma", "Alpha Add", "Luminescent Premul", "Lighter Color", "Darker Color",
+    "Subtract", "Divide"];
   for (var i = 0; i < labels.length; i++) __blendNames[labels[i]] = BlendingMode.__base + i;
 })();
 function __blendLabel(v) {
