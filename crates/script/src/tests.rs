@@ -910,6 +910,73 @@ fn export_commands_run_directly_by_a_script_respect_the_file_gate() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #5925: a script with Allow Scripts to Write Files off cannot bypass the file gate via
+/// `renderQueue.add` + `renderQueue.render` (or `render.saveCurrentPreview`), and no file appears.
+#[test]
+fn script_render_queue_and_preview_respect_the_file_gate() {
+    use effectcraft_engine::project::render_queue::OutputFormat;
+    use effectcraft_engine::{ExportJob, ExportResult, Exporter};
+
+    struct FileWriter;
+    impl Exporter for FileWriter {
+        fn formats(&self) -> Vec<OutputFormat> {
+            OutputFormat::ALL.to_vec()
+        }
+        fn export(&self, job: &ExportJob, _: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String> {
+            std::fs::write(job.path, b"rendered").map_err(|e| e.to_string())?;
+            Ok(ExportResult { path: job.path.into(), frames: 1, ..Default::default() })
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("ec-script-rq-gate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let added = dir.join("added.mp4");
+    let permitted = dir.join("permitted.mp4");
+    let preview = dir.join("preview.mp4");
+    let kept = dir.join("kept.mp4");
+    std::fs::write(&kept, b"original").unwrap();
+
+    let mut s = session();
+    s.exporter = Some(Arc::new(FileWriter));
+    s.execute("comp.new", json!({"name": "Clip", "width": 32, "height": 32, "duration": 1})).unwrap();
+    let q = |p: &std::path::Path| serde_json::to_string(&p.to_string_lossy()).unwrap();
+
+    // Direct `renderQueue.add` + `renderQueue.render`, batch render, yielding DOM render, and
+    // `render.saveCurrentPreview` are all refused while the preference is off.
+    let attempts = [
+        format!("app.run('renderQueue.add', {{output: {}}}); app.run('renderQueue.render', {{}});", q(&added)),
+        "app.run('engine.batch', {steps: [{command: 'renderQueue.render', params: {}}]});".into(),
+        "app.project.renderQueue.render();".into(),
+        format!("app.run('render.saveCurrentPreview', {{path: {}}});", q(&kept)),
+        format!("app.run('render.saveCurrentPreview', {{path: {}}});", q(&preview)),
+    ];
+    for code in attempts {
+        s.script_ui.yield_renders = true;
+        let o = run_code(&mut s, &code, "rq-gate.jsx");
+        s.script_ui.yield_renders = false;
+        let e = o.error.unwrap_or_else(|| panic!("`{code}` was not refused"));
+        assert!(e.message.contains("Allow Scripts to Write Files"), "{code}: {e:?}");
+        assert!(o.render_host.is_none() && s.script_ui.render_host.is_none(), "{code} suspended a refused render");
+    }
+    assert!(!added.exists(), "{} was written", added.display());
+    assert!(!preview.exists(), "{} was written", preview.display());
+    assert_eq!(std::fs::read(&kept).unwrap(), b"original");
+
+    // The user's own render still runs while the script preference is off.
+    s.execute("renderQueue.render", json!({})).unwrap();
+    assert_eq!(std::fs::read(&added).unwrap(), b"rendered");
+
+    // With the preference on, the script can render both queued items and a preview.
+    s.prefs.scripting.allow_scripts_write_files = true;
+    ok(&mut s, &format!("app.run('renderQueue.add', {{output: {}}}); app.run('renderQueue.render', {{}});", q(&permitted)));
+    assert_eq!(std::fs::read(&permitted).unwrap(), b"rendered");
+    ok(&mut s, &format!("app.run('render.saveCurrentPreview', {{path: {}}});", q(&preview)));
+    assert_eq!(std::fs::read(&preview).unwrap(), b"rendered");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #1246: with Warn User When Executing Files on, a script that asserts `confirmed` itself still
 /// gets the question; only the user's answer opens the file.
 #[test]

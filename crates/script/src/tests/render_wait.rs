@@ -39,6 +39,8 @@ impl Exporter for Gate {
 fn session(permits: usize, failed: bool) -> (Session, Arc<Gate>) {
     let gate = Arc::new(Gate { entered: AtomicUsize::new(0), permits: AtomicUsize::new(permits), failed });
     let mut s = super::session();
+    // These tests exercise the render-wait lifecycle of scripts that are allowed to write files.
+    s.prefs.scripting.allow_scripts_write_files = true;
     s.exporter = Some(gate.clone());
     s.execute("comp.new", json!({"name": "Render", "width": 16, "height": 16, "duration": 1})).unwrap();
     let path = std::env::temp_dir().join(format!("ec-script-render-{}.mp4", std::process::id()));
