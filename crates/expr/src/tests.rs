@@ -408,6 +408,15 @@ fn a_write_after_a_regex_in_a_generator_or_an_async_function_is_the_expressions_
     assert_close!(f.num("async function f(){ `${false ? await /}/ : (length = 5)}`; }\nf();\nlength === 5 ? 1 : 0", 0.0), 1.0);
 }
 
+/// The `*` of a `static` or `async` generator method is no multiplication (#5456).
+#[test]
+fn a_static_or_async_generator_method_runs() {
+    let f = fx();
+    assert_close!(f.num("class C { static *g() { yield 7 } }\nC.g().next().value", 0.0), 7.0);
+    assert_close!(f.num("class C { static *[Symbol.iterator]() { yield 3; yield 4 } }\n[...C][1]", 0.0), 4.0);
+    assert_close!(f.num("var o = { async *g() { yield 7 } }; 7", 0.0), 7.0);
+}
+
 /// An object's key named `class` or `function` declares nothing: a regex after the next block is
 /// still a regex, and the array sum after the template is elementwise.
 #[test]
