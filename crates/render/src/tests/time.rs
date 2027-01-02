@@ -161,6 +161,21 @@ fn input_keys_ignore_later_effects() {
     assert_ne!(key(&p).0, one);
 }
 
+/// A time-dependent effect (Noise, Audio Spectrum) doesn't re-key the input before it: the GPU
+/// compositor uploads that input once, not every frame. The input after it does change.
+#[test]
+fn input_keys_ignore_a_later_effects_clock() {
+    let (mut p, cid) = scene(Some(("ec.generate.audiospectrum", &[])));
+    p.comp_mut(cid).unwrap().layers[0].props.sub_mut("masks").unwrap().children.clear();
+    let comp = p.comp(cid).unwrap();
+    let key = |t: f64, effects| {
+        let ctx = crate::EvalCtx::new(&p, cid, comp, Tick::from_seconds_f64(t));
+        crate::cache::input_key(&ctx, &comp.layers[0], 1.0, false, false, effects).unwrap()
+    };
+    assert_eq!(key(0.2, 0), key(0.6, 0));
+    assert_ne!(key(0.2, 1), key(0.6, 1));
+}
+
 /// A plug-in that reads the layer's neighbouring frames (WebAssembly ABI 2) makes its layer's
 /// cache key depend on the layer time, even when the source and every property are static. A
 /// plug-in that does not keeps the old key (#1977: a static layer stays cached across a scrub).

@@ -201,7 +201,7 @@ impl Dependencies<'_> {
         if super::reads_comp_scene(layer) {
             hash_debug(self.h, &crate::comp_scene(ctx, layer));
         }
-        if super::time_dependent(layer, true) {
+        if super::time_dependent(layer, super::EffectScope::All) {
             layer.layer_time(ctx.time).0.hash(self.h);
         }
         match layer.source {
