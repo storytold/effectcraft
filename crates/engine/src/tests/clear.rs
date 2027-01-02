@@ -161,6 +161,60 @@ fn delete_refuses_rows_that_cannot_be_deleted_and_changes_nothing() {
 }
 
 #[test]
+fn delete_removes_shape_surface_group_and_color_property() {
+    let Rows { mut s, shape, .. } = every_row_kind();
+    let shape_group = layer(&s, shape).props.group("contents").unwrap().groups().find(|g| g.match_id == "group").unwrap().uid;
+    let front = s.execute("layer.addShapeItem", json!({"layer": shape, "kind": "frontColor"})).unwrap()["uid"].as_u64().unwrap();
+    let side = s.execute("layer.addShapeItem", json!({"layer": shape, "kind": "sideColor", "group": shape_group})).unwrap()["uid"].as_u64().unwrap();
+    let side_color = layer(&s, shape).props.find_group(side).unwrap().get("color").unwrap().uid;
+    s.history.clear();
+
+    let (before, layers, steps) = (s.project.clone(), layer_ids(&s), s.history.undo.len());
+    select(&mut s, shape, front);
+    assert_eq!(clear(&mut s).unwrap(), json!(1));
+    assert_eq!(layer_ids(&s), layers, "the shape layer stays");
+    assert!(layer(&s, shape).props.find_group(front).is_none(), "Front is removed");
+    assert!(layer(&s, shape).props.find_group(side).is_some(), "nested Side stays");
+    assert_one_undoable_step(&mut s, &before, steps, "Front surface group");
+
+    let (before, steps) = (s.project.clone(), s.history.undo.len());
+    select(&mut s, shape, side_color);
+    assert_eq!(clear(&mut s).unwrap(), json!(1));
+    assert_eq!(layer_ids(&s), layers, "the shape layer stays");
+    assert!(layer(&s, shape).props.find_group(shape_group).is_some(), "the enclosing shape group stays");
+    assert!(layer(&s, shape).props.find_group(side).is_none(), "the now-empty Side group is removed");
+    assert_one_undoable_step(&mut s, &before, steps, "Side surface Color");
+}
+
+#[test]
+fn delete_removes_motion_trackers_row_and_cleans_up_empty_group() {
+    let mt = effectcraft_project::tracking::MOTION_TRACKERS;
+    let Rows { mut s, solid, .. } = every_row_kind();
+    let trackers_uid = group_uid(&s, solid, mt);
+    let tracker_uid = child_uids(&s, solid, mt)[0];
+    s.state.current_track = Some((LayerId(solid), tracker_uid));
+    s.history.clear();
+
+    let (before, layers, steps) = (s.project.clone(), layer_ids(&s), s.history.undo.len());
+    select(&mut s, solid, trackers_uid);
+    assert_eq!(clear(&mut s).unwrap(), json!(1));
+    assert_eq!(layer_ids(&s), layers, "the layer stays");
+    assert!(layer(&s, solid).props.group(mt).is_none(), "Motion Trackers is removed");
+    assert_eq!(s.state.current_track, None, "stale current_track is cleared");
+    assert_one_undoable_step(&mut s, &before, steps, "Motion Trackers");
+
+    // Deleting the sole tracker removes the now-empty Motion Trackers group too.
+    s.state.current_track = Some((LayerId(solid), tracker_uid));
+    let (before, steps) = (s.project.clone(), s.history.undo.len());
+    select(&mut s, solid, tracker_uid);
+    assert_eq!(clear(&mut s).unwrap(), json!(1));
+    assert_eq!(layer_ids(&s), layers, "the layer stays");
+    assert!(layer(&s, solid).props.group(mt).is_none(), "empty Motion Trackers is removed");
+    assert_eq!(s.state.current_track, None, "stale current_track is cleared");
+    assert_one_undoable_step(&mut s, &before, steps, "last Tracker");
+}
+
+#[test]
 fn delete_with_a_stale_property_selected_changes_nothing() {
     let Rows { mut s, solid, .. } = every_row_kind();
     let mut uids = vec![];
