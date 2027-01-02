@@ -1,11 +1,12 @@
 //! Compositions → timeline documents (File ▸ Export ▸ Adobe Premiere Pro Project…, which writes
 //! Final Cut Pro XML that Premiere Pro imports; FCPXML, OTIO and EDL on request).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use effectcraft_keyframe::{Interp, Value};
-use effectcraft_project::{Comp, Footage, FootageKind, FrameBlend, ItemId, ItemKind, Layer, LayerId, LayerSource, Project, Property};
+use effectcraft_keyframe::{Interp, Keyframe, Value};
+use effectcraft_project::{AutoOrient, Comp, Footage, FootageKind, FrameBlend, ItemId, ItemKind, Layer, LayerId, LayerSource, Project, PropGroup, Property};
 use effectcraft_time::{FrameRate, Tick};
 use filmcraft_geom::Vec2;
 use filmcraft_media::{AudioStreamInfo, Generator, MediaInfo, MediaKind, VideoStreamInfo};
@@ -189,7 +190,39 @@ fn unsupported_clip(project: &Project, comp: &Comp, l: &Layer, format: TimelineF
     if l.preserve_transparency {
         return Some("preserve underlying transparency".into());
     }
+    if let Some(tr) = l.transform() {
+        let moves = |m| tr.get(m).is_some_and(|p| p.keys.iter().any(|k| !k.muted));
+        // A clip has one Position with one ease per key.
+        if moves("positionX") || moves("positionY") {
+            return Some("separate X and Y Position keyframes".into());
+        }
+        // (Beside a separate X and Y the old Position is not used.)
+        if l.auto_orient == AutoOrient::AlongPath && tr.get("positionX").is_none() && moves("position") {
+            return Some("Auto-Orient".into());
+        }
+    }
     None
+}
+
+/// The layer's Position: X and Y Position as one property when its dimensions are separate (the
+/// `position` beside them is then what it was before they were separated), linear between keys.
+fn position(tr: &PropGroup) -> Option<Cow<'_, Property>> {
+    let p = tr.get("position")?;
+    // without the muted keys, which each evaluation would filter again
+    let axis = |m| {
+        tr.get(m).cloned().map(|mut p| {
+            p.keys.retain(|k| !k.muted);
+            p
+        })
+    };
+    let (Some(x), Some(y)) = (axis("positionX"), axis("positionY")) else { return Some(Cow::Borrowed(p)) };
+    let mut times: Vec<Tick> = x.keys.iter().chain(&y.keys).map(|k| k.time).collect();
+    times.sort();
+    times.dedup();
+    let mut p = p.clone();
+    p.value = Value::Vec3([x.value.as_f64(), y.value.as_f64(), 0.0]);
+    p.keys = times.into_iter().map(|t| Keyframe::new(t, Value::Vec3([x.value_at(t).as_f64(), y.value_at(t).as_f64(), 0.0]))).collect();
+    Some(Cow::Owned(p))
 }
 
 /// Whether the renderer plays this precomp with Responsive Design time (render's
@@ -1008,12 +1041,12 @@ impl Exporter<'_> {
         };
         let center = |x: f64, y: f64| -> fp::ParamValue { fp::ParamValue::Vec2(Vec2 { x, y }) };
         let Some(mut m) = effect_or_new(ti, "motion") else { return };
-        if let Some(p) = tr.get("position") {
+        if let Some(p) = position(tr) {
             let def = [comp.width as f64 / 2.0, comp.height as f64 / 2.0];
             if p.is_animated() || differs(&p.value, def) {
                 m.params.insert(
                     "position".into(),
-                    param_out(p, &to_clip, |v| {
+                    param_out(&p, &to_clip, |v| {
                         let a = v.as_vec3();
                         center(a[0], a[1])
                     }),
