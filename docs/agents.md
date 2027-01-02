@@ -178,7 +178,7 @@ See [MCP conventions](mcp.md) for core tools, resources, strict arguments, and r
 | `list_effects {filter?, compact?}` | Effect ids, names, categories, GPU / 32-bpc support and parameters; `compact` lists only ids, names and categories. |
 | `list_fonts {query?, variable?, rescan?}` | Font families text layers can use, bundled and installed, with their styles, origin, whether each is a variable font and own-language name; `variable` lists only variable fonts; `rescan` picks up fonts installed since launch. |
 | `add_effect {layer, effect, values?, comp?}` | Apply an effect and set its parameters in one call and one undo step (a failing value leaves nothing applied); returns the instance path (`effects/#n`) and its parameter paths. |
-| `render_frame {comp?, time? \| times?, columns?, labels?, max_side?, path?, inline?, transparent?}` | Returns a PNG image of a frame; `transparent: true` keeps the alpha (as an RGB + Alpha render writes it) instead of compositing over the comp background. `times` (1 to 64 comp seconds, not with `time`) returns one contact-sheet PNG instead, the frames tiled row by row in the order given: `columns` sets the grid width (default near-square), `max_side` applies to each cell (default 320; a sheet is at most 7680 pixels on a side), `labels` (default true) draws each cell's time. The metadata gives `comp`, `times`, `columns`, `rows`, `cellWidth`, `cellHeight`, `width` and `height`. `path` writes the sheet in a headless session; bridged, a sheet comes back inline only. |
+| `render_frame {comp?, time? \| times?, columns?, labels?, max_side?, path?, inline?, transparent?}` | Returns an inline PNG. For a single frame, `path` saves lossless JPEG XL for `.jxl` or PNG otherwise. `transparent: true` keeps the alpha (as an RGB + Alpha render writes it) instead of compositing over the comp background. `times` (1 to 64 comp seconds, not with `time`) returns one contact-sheet PNG instead, the frames tiled row by row in the order given: `columns` sets the grid width (default near-square), `max_side` applies to each cell (default 320; a sheet is at most 7680 pixels on a side), `labels` (default true) draws each cell's time. The metadata gives `comp`, `times`, `columns`, `rows`, `cellWidth`, `cellHeight`, `width` and `height`. `path` writes the sheet in a headless session; bridged, a sheet comes back inline only. |
 | `open_project {path \| demo \| new}` / `save_project {path?}` | Open and save files. |
 | `undo {steps?, expect?}` / `redo {steps?, expect?}` | History. `steps` (default 1) are taken as one engine command (`edit.undo` / `edit.redo` with `steps`), so no edit by the window or another controller can fall between two of them; the answer is `{steps, undoStack}`, `steps` being how many were done (fewer than asked when the history runs out). `expect` is a state id from `history`: the call refuses, changing nothing, when that state is not the current one (see History below). |
 | `history {goto?, expect?}` | The branching undo history (History panel): every state with its index, id, label, branch depth and whether it's current; `goto` (an index or id) jumps to any state, on any branch, without losing the others; `expect` (a state id) makes the jump refuse, changing nothing, unless that state is the current one. |
@@ -506,7 +506,7 @@ build real projects through these interfaces; they are worked examples of everyt
   control takes a footage file path (`{"Clip":"/in/clipB.mp4"}`, or `{"path": …}`), which is
   imported and set as the control's `item`. Values override one
   imported instance; the template file and its source controls keep their defaults. Omit
-  `--values` to render those defaults, or use the same options with `render-frame` for a PNG.
+  `--values` to render those defaults, or use the same options with `render-frame` for a PNG or JPEG XL still.
   Values must fit in 1 MiB. Invalid JSON, unknown controls and invalid values fail before rendering.
   Template mode cannot be combined with `--project`, `--demo`, `--bridge`, `--queue` or `--comp`.
 * **Swatches** (#3362; commands only, there is no panel yet): a **palette** is a named group of
@@ -966,6 +966,7 @@ effectcraft-cli set Main '#1' transform/position '[100,360]' --time 0 main.ecpro
 effectcraft-cli get Main '#1' transform/position --time 0.5 main.ecproj --json
 effectcraft-cli run main.ecproj comp.open '{"comp":"Main"}' time.set '{"time":1}' --json
 effectcraft-cli render-frame main.ecproj --time 1 --max-side 640 --out f.png --json
+effectcraft-cli render-frame main.ecproj --time 1 --transparent --out f.jxl
 effectcraft-cli exec layer.newNull --bridge 9877                 # same commands, against the live app
 effectcraft-cli exec file.exportLottie '{"comp":"Main","path":"main.json","includeExpressions":true}' main.ecproj --json
 effectcraft-cli exec file.importLottie '{"path":"anim.json"}' main.ecproj --save

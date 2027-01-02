@@ -57,18 +57,22 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Encode RGBA8 pixels as PNG (fast compression), downscaled so the longest side is at most
 /// `max_side` (0 = keep). Fully opaque images are written as RGB to save space.
 pub fn encode_png(w: u32, h: u32, rgba: Vec<u8>, max_side: u32) -> Result<Vec<u8>> {
+    let img = fit(image::RgbaImage::from_raw(w, h, rgba).ok_or_else(|| Error::Other("bad image buffer".into()))?, max_side);
+    png_bytes(&img)
+}
+
+fn png_bytes(img: &image::RgbaImage) -> Result<Vec<u8>> {
     use image::ImageEncoder;
     use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-    let img = fit(image::RgbaImage::from_raw(w, h, rgba).ok_or_else(|| Error::Other("bad image buffer".into()))?, max_side);
     let (w, h) = img.dimensions();
     let mut out = Vec::new();
     let enc = PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Adaptive);
-    let raw = img.into_raw();
+    let raw = img.as_raw();
     let r = if raw.as_chunks::<4>().0.iter().all(|p| p[3] == 255) {
         let rgb: Vec<u8> = raw.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
         enc.write_image(&rgb, w, h, image::ExtendedColorType::Rgb8)
     } else {
-        enc.write_image(&raw, w, h, image::ExtendedColorType::Rgba8)
+        enc.write_image(raw, w, h, image::ExtendedColorType::Rgba8)
     };
     r.map_err(|e| Error::Other(format!("png: {e}")))?;
     Ok(out)

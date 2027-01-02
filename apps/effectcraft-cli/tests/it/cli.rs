@@ -437,6 +437,13 @@ fn render_frame_writes_png() {
 }
 
 #[test]
+fn render_frame_selects_jpeg_xl_by_extension() {
+    let out = tmp("preview.JxL");
+    ok_json(&["render-frame", "--max-side", "64", "--out", out.to_str().unwrap()]);
+    assert!(std::fs::read(out).unwrap().starts_with(&[0xff, 0x0a]));
+}
+
+#[test]
 fn render_frame_reports_when_object_matte_needs_refreezing() {
     use effectcraft_engine::Session;
     use effectcraft_engine::effects::{flatten_params, object_matte, roto};

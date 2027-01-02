@@ -769,6 +769,7 @@ Composition
     Audio | playback.audio
   Save Frame As
     File... | comp.saveFrameAs
+    JPEG XL... | comp.saveFrameAs {"format":"jxl"}
     Photoshop Layers... | comp.saveFrameAsPsd
     ProEXR... | comp.saveFrameAsExr
   Copy Frame to Clipboard | comp.copyFrame

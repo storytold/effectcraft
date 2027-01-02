@@ -277,10 +277,19 @@ fn queue_frame(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn save_frame(s: &mut Session, p: &Value) -> Result<Value> {
+    let jxl = match p.get("format") {
+        None | Some(Value::Null) => str_p(p, "path").is_some_and(crate::frame_file::is_jxl),
+        Some(Value::String(f)) if f.eq_ignore_ascii_case("jxl") => true,
+        Some(Value::String(f)) if f.eq_ignore_ascii_case("png") => false,
+        _ => return Err(bad("comp.saveFrameAs", "format must be png or jxl")),
+    };
     if b_p(p, "queue") == Some(true) {
+        if jxl {
+            return Err(bad("comp.saveFrameAs", "JPEG XL is available only for immediate frame export"));
+        }
         return queue_frame(s, p);
     }
-    let path = str_p(p, "path").ok_or_else(|| bad("comp.saveFrameAs", "missing `path` (.png)"))?.to_string();
+    let path = str_p(p, "path").ok_or_else(|| bad("comp.saveFrameAs", "missing `path` (.png or .jxl)"))?.to_string();
     s.refuse_export(&path)?;
     let cid = comp_id(s, p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
@@ -289,8 +298,12 @@ fn save_frame(s: &mut Session, p: &Value) -> Result<Value> {
     let bg = comp.background;
     let img = s.render_reporting(cid, t, effectcraft_render::RenderOpts { scale, backend: effectcraft_render::Backend::Auto, ..Default::default() });
     let rgba = if b_p(p, "transparent") == Some(false) { img.to_rgba8_over(bg) } else { img.to_rgba8() };
-    let png = encode_png(&rgba, img.width, img.height).map_err(|e| EngineError::Other(format!("PNG encoding failed: {e}")))?;
-    s.write_output(&path, &png)?;
+    let bytes = if jxl {
+        crate::frame_file::encode_jxl(img.width, img.height, rgba)?
+    } else {
+        encode_png(&rgba, img.width, img.height).map_err(|e| EngineError::Other(format!("PNG encoding failed: {e}")))?
+    };
+    s.write_output(&path, &bytes)?;
     s.toast(format!("Saved frame to {path}"));
     Ok(json!({"path": path, "width": img.width, "height": img.height, "time": t.seconds()}))
 }
@@ -415,7 +428,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "File...",
             ["Composition", "Save Frame As"],
             Some("Cmd+Alt+S"),
-            "{path (.png; with queue: an output path or template), time?, scale?, queue?: bool (add a Render Queue item from the Frame Default templates instead of writing now), transparent?: bool (default true)}",
+            "{path (.png or .jxl; with queue: an output path or template), format?: png|jxl (immediate export, overrides extension), time?, scale?, queue?: bool (add a Render Queue item from the Frame Default templates instead of writing now), transparent?: bool (default true)}",
             has_comp,
             save_frame
         ),

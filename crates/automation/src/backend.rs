@@ -5,7 +5,7 @@ use effectcraft_engine::time::Tick;
 use serde_json::{Value, json};
 
 use crate::confine::{ConfinedFootage, ConfinedServices, Confinement, Lookup};
-use crate::{BridgeClient, Error, Result, base64, encode_png, fit, recompress_png};
+use crate::{BridgeClient, Error, Result, base64, fit, png_bytes, recompress_png};
 
 pub struct Backend {
     target: Target,
@@ -344,9 +344,16 @@ impl Backend {
                 let cid = s.resolve_comp(comp).map_err(|_| no_comp(comp))?;
                 let t = time.map(Tick::from_seconds_f64).unwrap_or_else(|| s.time());
                 let (w, h, rgba) = s.render_rgba8_alpha(cid, t, max_side, transparent)?;
-                let png = encode_png(w, h, rgba, max_side)?;
+                let img = fit(image::RgbaImage::from_raw(w, h, rgba).ok_or_else(|| Error::Other("bad image buffer".into()))?, max_side);
+                let (w, h) = img.dimensions();
+                let png = png_bytes(&img)?;
                 if let Some(path) = path {
-                    s.write_output(path, &png)?;
+                    if effectcraft_engine::frame_file::is_jxl(path) {
+                        let jxl = effectcraft_engine::frame_file::encode_jxl(w, h, img.into_raw())?;
+                        s.write_output(path, &jxl)?;
+                    } else {
+                        s.write_output(path, &png)?;
+                    }
                 }
                 Ok(Frame { png, comp: json!(cid.0), time: t.seconds(), width: w, height: h })
             }

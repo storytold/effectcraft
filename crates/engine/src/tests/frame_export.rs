@@ -177,6 +177,39 @@ fn save_frame_as_png_preserves_alpha_channel() {
 }
 
 #[test]
+fn jpeg_xl_matches_png_including_partial_alpha_and_background() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"width": 19, "height": 13})).unwrap();
+    let layer = s.execute("layer.newSolid", json!({"color": "#2885ac", "width": 9, "height": 7})).unwrap()["layer"].clone();
+    s.execute("prop.set", json!({"layer": layer, "path": "transform/opacity", "value": 37})).unwrap();
+    let dir = out_dir("frame-jxl");
+    for transparent in [true, false] {
+        let png = dir.join("frame.png");
+        let jxl = dir.join("frame.JxL");
+        s.execute_checked("comp.saveFrameAs", json!({"path": png, "transparent": transparent})).unwrap();
+        s.execute_checked("comp.saveFrameAs", json!({"path": jxl, "transparent": transparent})).unwrap();
+        let expected = image::open(png).unwrap().to_rgba8();
+        assert_eq!(expected.pixels().any(|p| (1..255).contains(&p[3])), transparent);
+        let decoded = jxl_oxide::JxlImage::builder().open(jxl).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), expected.dimensions());
+        let render = decoded.render_frame(0).unwrap();
+        let mut pixels = vec![0u8; expected.len()];
+        assert_eq!(render.stream().write_to_buffer(&mut pixels), pixels.len());
+        assert_eq!(pixels, expected.into_raw());
+    }
+}
+
+#[test]
+fn jpeg_xl_refuses_a_tiny_frame_before_replacing_a_file() {
+    let mut s = frame();
+    let path = out_dir("frame-jxl-small").join("frame");
+    std::fs::write(&path, b"original").unwrap();
+    let err = s.execute_checked("comp.saveFrameAs", json!({"format": "JXL", "path": path, "scale": 0.03125})).unwrap_err();
+    assert!(err.to_string().contains("2 pixels"), "{err}");
+    assert_eq!(std::fs::read(path).unwrap(), b"original");
+}
+
+#[test]
 fn save_frame_as_queued_respects_frame_default_template() {
     let mut s = Session::default();
     s.execute("comp.new", json!({"name": "Comp", "width": 32, "height": 32, "frameRate": 24, "duration": 1})).unwrap();

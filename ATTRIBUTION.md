@@ -8,6 +8,11 @@ The complete licence texts and copyright notices for the bundled fonts, includin
 by the pinned egui dependency, are reproduced in [`NOTICE`](NOTICE), which every package ships; the
 `assets/fonts/OFL-*.txt` files are the upstream copies kept beside the fonts.
 
+## JPEG XL export
+
+[`zune-jpegxl` 0.5.2](https://crates.io/crates/zune-jpegxl/0.5.2) by the zune-image developers
+(MIT OR Apache-2.0 OR Zlib) is used under the Zlib licence reproduced in [`NOTICE`](NOTICE).
+
 ## Windows file operations
 
 [`winx` 0.36.5](https://crates.io/crates/winx/0.36.5) by Jakub Konka and Dan Gohman

@@ -700,6 +700,7 @@ pub(super) fn file_dialog_with_presets(
         "file.save" if app.session.path.is_none() => ("path", Ask::Save(project_as("", "ecproj"))),
         "file.saveAs" => ("path", Ask::Save(project_as("", "ecproj"))),
         "file.saveCopy" => ("path", Ask::Save(project_as(" copy", "ecproj"))),
+        "comp.saveFrameAs" if params["format"].as_str().is_some_and(|f| f.eq_ignore_ascii_case("jxl")) => ("path", Ask::Save("Frame.jxl".into())),
         "comp.saveFrameAs" => ("path", Ask::Save("Frame.png".into())),
         "comp.saveFrameAsPsd" => ("path", Ask::Save("Frame.psd".into())),
         "comp.saveFrameAsExr" => ("path", Ask::Save("Frame.exr".into())),

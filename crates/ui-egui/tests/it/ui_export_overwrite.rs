@@ -97,6 +97,15 @@ fn render_frame_never_writes_over_a_file_the_project_reads() {
     assert_eq!(v["result"]["png"].as_str(), Some(control::base64(&r.read("inline.png")).as_str()));
 }
 
+#[test]
+fn jpeg_xl_file_keeps_the_inline_png() {
+    let mut r = Rig::new("jxl");
+    let v = r.reply("render.frame", json!({"path": r.text("frame.jxl"), "base64": true, "write": true}));
+    assert_eq!(v["ok"], true, "{v}");
+    assert!(v["result"]["png"].as_str().unwrap().starts_with("iVBOR"));
+    assert!(r.read("frame.jxl").starts_with(&[0xff, 0x0a]));
+}
+
 /// #3328: `render.frame` over an existing file checks the project's files once, before the
 /// render, and writes with that check (it looked at every footage frame twice).
 #[test]

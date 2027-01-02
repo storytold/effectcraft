@@ -10,6 +10,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+craft-image-codecs = { workspace = true, features = ["jxl-encode"] }
 craft-doc = { workspace = true }
 craft-docpath = { workspace = true }
 effectcraft-time = { workspace = true }
@@ -52,6 +53,7 @@ winapi-util = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
+jxl-oxide = { version = "=0.12.6", default-features = false }
 effectcraft-media = { workspace = true }
 
 # Native file identity and SAM 2 inference; browsers keep the built-in engines.

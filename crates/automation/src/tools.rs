@@ -878,7 +878,7 @@ static TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "render_frame",
-        description: "Render a composition frame (default: the active comp at the current time) and return it as a PNG image, longest side `max_side` (default 960, 0 = full size). With `times` (up to 64 comp times) it renders each and returns ONE contact-sheet PNG tiling them in that order: `columns` (default near-square), `max_side` per cell (default 320), `labels` (default true) draws each cell's time; the metadata gives comp, times, columns, rows, cellWidth, cellHeight, width and height. `path` also writes the PNG (or sheet) to disk; `inline: false` returns only the metadata. Use it to check your work, and `times` to check motion in one call.",
+        description: "Render a composition frame (default: the active comp at the current time) and return it as a PNG image, longest side `max_side` (default 960, 0 = full size). With `times` (up to 64 comp times) it renders each and returns ONE contact-sheet PNG tiling them in that order: `columns` (default near-square), `max_side` per cell (default 320), `labels` (default true) draws each cell's time; the metadata gives comp, times, columns, rows, cellWidth, cellHeight, width and height. `path` saves a PNG or, for a single frame with a .jxl extension, lossless JPEG XL; `inline: false` returns only the metadata. Use it to check your work, and `times` to check motion in one call.",
         bridge_only: false,
         schema: || {
             schema(
@@ -889,7 +889,7 @@ static TOOLS: &[ToolDef] = &[
                     "columns": columns_s(),
                     "labels": labels_s(),
                     "max_side": {"type": "integer", "description": "Longest side in pixels (default 960; 0 = full comp size); with `times`, of each cell (default 320)."},
-                    "path": {"type": "string", "description": "Also write the PNG (with `times`, the contact sheet) here."},
+                    "path": {"type": "string", "description": "Save a single frame as PNG or lossless JPEG XL (.jxl). With `times`, save a PNG contact sheet."},
                     "inline": {"type": "boolean", "description": "Include the image in the reply (default true)."},
                     "transparent": {"type": "boolean", "description": "Keep the frame's alpha (RGBA PNG, as an RGB + Alpha render writes it) instead of compositing over the comp's background colour."}
                 }),

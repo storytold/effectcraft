@@ -118,6 +118,9 @@ Come tell us what matters most to you on [Discord](https://discord.gg/artcraft).
 
 ## Progress log
 
+- 2026-12-28 · Save Frame As, the CLI, control and MCP can save one composition frame as
+  lossless JPEG XL with the same pixels and alpha as PNG.
+
 - 2026-11-05: ProRes 4444 and XQ exports write the required run after the final alpha
   difference. The FilmCraft encoder pin fixes alpha movies rejected by native macOS
   decoding; an export regression checks the stored bytes for both profiles, alpha modes,
