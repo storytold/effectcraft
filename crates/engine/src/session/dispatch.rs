@@ -63,10 +63,7 @@ impl Session {
             } else {
                 None
             };
-            self.journal.push(entry.unwrap_or_else(|| (id.to_string(), params)));
-            if self.journal.len() > 10_000 {
-                self.journal.drain(..1000);
-            }
+            crate::replay::record(self, entry.unwrap_or_else(|| (id.to_string(), params)));
         }
         Ok(r)
     }
