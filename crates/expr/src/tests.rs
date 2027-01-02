@@ -2698,6 +2698,7 @@ mod layer_param_call;
 mod line_endings;
 mod property_group;
 mod source_time;
+mod unqualified_layer;
 
 /// Layer A with an old-format CC Ball Action: Scatter Motion saved as `instabilityState`
 /// ("Instability State"), opened through the migration (#3197). Scatter Motion is 37 and keyed
