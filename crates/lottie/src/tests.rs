@@ -508,6 +508,49 @@ fn layers_parenting_timing_mattes_masks_and_blend_modes() {
     compare_renders(&p, cid, &q, nc, 2.0 / 255.0);
 }
 
+/// #1693: players read key times as composition frames, so a layer's start and stretch count. The
+/// layers of a precomp have their own, which must not carry over to the precomp layer.
+#[test]
+fn key_times_are_composition_frames() {
+    let fade = |l: &mut Layer| {
+        l.props.prop_mut("transform/opacity").unwrap().keys =
+            vec![Keyframe::new(s(0.0), Value::Scalar(0.0)), Keyframe::new(s(0.2), Value::Scalar(90.0)), Keyframe::new(s(1.0), Value::Scalar(30.0))];
+    };
+    let frames = |layer: &Json| -> Vec<f64> { layer["ks"]["o"]["k"].as_array().unwrap().iter().map(|k| k["t"].as_f64().unwrap()).collect() };
+    let (mut p, cid) = setup();
+    let inner = p.add_item("Inner", Label::Sandstone, None, ItemKind::Comp(Comp::new(100, 100, FrameRate::FPS_30, s(2.0)).into()));
+    let mut late = solid_layer(&mut p, inner, [1.0, 0.0, 0.0], 40, 40);
+    late.start_time = s(0.5);
+    fade(&mut late);
+    push(&mut p, inner, late);
+    let c = comp(&p, cid);
+    let mut pre = build::layer(&mut p, &c, "Inner", LayerSource::Comp { item: inner }, (100, 100), None);
+    pre.start_time = s(0.7);
+    fade(&mut pre);
+    push(&mut p, cid, pre);
+    let mut slow = solid_layer(&mut p, cid, [0.0, 1.0, 0.0], 40, 40);
+    slow.start_time = s(0.1);
+    slow.stretch = 200.0;
+    fade(&mut slow);
+    push(&mut p, cid, slow);
+    let mut backwards = solid_layer(&mut p, cid, [0.0, 0.0, 1.0], 40, 40);
+    backwards.start_time = s(1.5);
+    backwards.stretch = -100.0;
+    fade(&mut backwards);
+    push(&mut p, cid, backwards);
+    let (q, nc, _, json) = roundtrip(&p, cid, &ExportOptions::default());
+    assert_eq!(frames(&json["layers"][0]), [21.0, 27.0, 51.0]);
+    assert_eq!(frames(&json["layers"][1]), [3.0, 15.0, 63.0]);
+    assert_eq!(frames(&json["layers"][2]), [15.0, 39.0, 45.0]);
+    assert_eq!(frames(&json["assets"][0]["layers"][0]), [15.0, 21.0, 45.0]);
+    // Each layer comes back with its keys where they were in layer time.
+    assert!(compare_comps(&p, cid, &q, nc) > 3);
+    for (a, b) in comp(&p, cid).layers.iter().zip(comp(&q, nc).layers.iter()) {
+        let times = |l: &Layer| l.props.prop("transform/opacity").unwrap().keys.iter().map(|k| k.time).collect::<Vec<_>>();
+        assert_eq!(times(a), times(b), "{}", a.name);
+    }
+}
+
 /// #4871: keys listed out of time order, or twice at one time, come in sorted with one key per
 /// time, so the curve evaluates between them and the key commands find them in order.
 #[test]

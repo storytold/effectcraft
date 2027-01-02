@@ -16,7 +16,7 @@ use effectcraft_time::Tick;
 
 use crate::anim::{self, Im, import_animated, import_prop};
 use crate::export::{fx_by_id, fx_by_type, fx_params, mask_mode_from};
-use crate::{LottieError, Timebase, shapes, text};
+use crate::{LayerClock, LottieError, Timebase, shapes, text};
 
 /// Longest font family or style name kept (each text key using the font holds a copy).
 const MAX_FONT_NAME_CHARS: usize = 256;
@@ -120,8 +120,16 @@ pub fn import(
     let name = doc.name.as_deref().filter(|n| !n.is_empty()).unwrap_or(fallback_name).to_string();
     let ip = doc.in_point.unwrap_or(0.0);
     let op = doc.out_point.unwrap_or(ip + fr).max(ip + 1.0);
-    let mut cx =
-        Ctx { im: Im { tb, warnings: vec![] }, assets: BTreeMap::new(), fonts: vec![], store, base_dir, items: vec![], folder: None, name: name.clone() };
+    let mut cx = Ctx {
+        im: Im { tb, clock: LayerClock::default(), warnings: vec![] },
+        assets: BTreeMap::new(),
+        fonts: vec![],
+        store,
+        base_dir,
+        items: vec![],
+        folder: None,
+        name: name.clone(),
+    };
     for fo in doc.fonts.as_ref().and_then(|f| f.list.as_deref()).unwrap_or_default() {
         // Every text key referring to the font copies its family and style: keep them to
         // a font name's length.
@@ -447,6 +455,7 @@ fn build_layers(cx: &mut Ctx, project: &mut Project, comp: &mut Comp, layers: &[
             cx.im.warn(format!("{name}: a time stretch of {} % is not supported (100 % used)", sr * 100.0));
             100.0
         };
+        cx.im.clock = LayerClock::of(&l);
         if j.three_d == Some(1) {
             l.switches.three_d = true;
         }

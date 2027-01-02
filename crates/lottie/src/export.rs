@@ -10,7 +10,7 @@ use serde_json::json;
 
 use crate::anim::{self, Ex, export_prop};
 use crate::shapes::fixed;
-use crate::{LottieError, Timebase, shapes, text};
+use crate::{LayerClock, LottieError, Timebase, shapes, text};
 
 /// Export settings.
 #[derive(Clone, Debug, Default)]
@@ -327,6 +327,8 @@ impl Doc<'_> {
     }
 
     fn layer(&mut self, comp: &Comp, idx: usize, l: &Layer, is_matte: bool) -> LottieLayer {
+        // A precomp's layers are exported inside this call, with clocks of their own.
+        let outer = std::mem::replace(&mut self.ex.clock, LayerClock::of(l));
         let name = l.name.clone();
         let mut o = LottieLayer { index: Some(idx as i64 + 1), name: Some(name.clone()), ..Default::default() };
         let three = l.is_3d();
@@ -458,6 +460,7 @@ impl Doc<'_> {
         if l.preserve_transparency {
             self.ex.warn(format!("{name}: Preserve Underlying Transparency is not part of Lottie"));
         }
+        self.ex.clock = outer;
         o
     }
 }
@@ -472,7 +475,7 @@ pub fn export_comp(project: &Project, comp: ItemId, opts: &ExportOptions, read: 
         project,
         opts,
         read,
-        ex: Ex { tb, include_expressions: opts.include_expressions, warnings: vec![] },
+        ex: Ex { tb, clock: LayerClock::default(), include_expressions: opts.include_expressions, warnings: vec![] },
         assets: vec![],
         done: BTreeSet::new(),
         fonts: vec![],
