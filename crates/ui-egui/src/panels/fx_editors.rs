@@ -1069,8 +1069,8 @@ fn format_mesh(offs: &[(f64, f64)]) -> String {
 
 /// Mesh Warp on the Composition viewer (#303): the distortion mesh's grid over the layer, with
 /// a handle on every vertex. Dragging a vertex moves it (its offset in the hidden `mesh`
-/// parameter; the first drag of an undistorted mesh writes the whole grid). `fm` maps effect
-/// space to comp.
+/// parameter; the first drag of an undistorted mesh writes the whole grid). For 3D layers,
+/// `view_from_effect` maps effect space to composition pixels through the viewer's camera.
 #[allow(clippy::too_many_arguments)]
 pub fn mesh_warp_overlay(
     app: &mut EffectcraftApp,
@@ -1080,9 +1080,12 @@ pub fn mesh_warp_overlay(
     ectx: &EvalCtx,
     layer: &Layer,
     g: &PropGroup,
-    fm: &Mat3,
+    view_from_effect: &Mat3,
     actions: &mut Actions,
 ) {
+    // 2D shape effects run after layer placement, so their mesh is already in comp space.
+    // The viewer's matrix still supplies the view camera for 3D layers.
+    let mesh_to_comp = if layer.is_3d() { *view_from_effect } else { ectx.effect_to_comp(layer) };
     let (rows, cols, offs) = mesh_grid(layer, ectx, g);
     let [lw, lh] = ectx.effect_bounds(layer).0;
     let rest = |k: usize| [(k % (cols + 1)) as f64 / cols as f64 * lw, (k / (cols + 1)) as f64 / rows as f64 * lh];
@@ -1091,7 +1094,7 @@ pub fn mesh_warp_overlay(
         .enumerate()
         .map(|(k, o)| {
             let r = rest(k);
-            map.to_screen(fw::layer_to_comp(fm, [r[0] + o.0, r[1] + o.1]))
+            map.to_screen(fw::layer_to_comp(&mesh_to_comp, [r[0] + o.0, r[1] + o.1]))
         })
         .collect();
     let line = Stroke::new(1.0, Color32::from_white_alpha(150));
@@ -1122,7 +1125,7 @@ pub fn mesh_warp_overlay(
         }
         if resp.dragged()
             && let Some(pos) = resp.interact_pointer_pos()
-            && let Some(lp) = fw::comp_to_layer(fm, map.to_comp(pos))
+            && let Some(lp) = fw::comp_to_layer(&mesh_to_comp, map.to_comp(pos))
         {
             let mut v = offs.clone();
             let r = rest(k);

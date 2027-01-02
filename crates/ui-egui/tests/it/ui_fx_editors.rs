@@ -271,6 +271,41 @@ fn mesh_warp_vertices_drag_on_the_viewer() {
     assert!((moved.x - mid.x - 40.0).abs() < 2.0, "the handle follows the vertex: {mid:?} → {moved:?}");
 }
 
+/// A transformed 2D shape is drawn into composition space before Mesh Warp runs.
+#[test]
+fn mesh_warp_on_a_transformed_shape_uses_composition_coordinates() {
+    let mut s0 = Session::default();
+    s0.execute("comp.new", json!({"name": "Fx", "width": 320, "height": 180, "duration": 4})).unwrap();
+    let l = s0.execute("layer.newShape", json!({"kind": "rect", "size": [100, 80], "position": [92, 64]})).unwrap()["layer"].as_u64().unwrap();
+    s0.execute("prop.set", json!({"layer": l, "path": "transform/scale", "value": [150, 130, 100]})).unwrap();
+    let fx = s0.execute("effect.apply", json!({"layers": [l], "effect": "Mesh Warp"})).unwrap()["effects"][0].as_u64().unwrap();
+    let g = s0.active_comp().unwrap().layer(LayerId(l)).unwrap().props.find_group(fx).unwrap().clone();
+    s0.execute("prop.set", json!({"layer": l, "prop": g.get("rows").unwrap().uid, "value": 2})).unwrap();
+    s0.execute("prop.set", json!({"layer": l, "prop": g.get("columns").unwrap().uid, "value": 2})).unwrap();
+    s0.state.selected_layers = vec![LayerId(l)];
+    let mut h = harness(s0);
+    h.state_mut().toggle_maximize(PanelKind::EffectControls);
+    h.state_mut().session.state.selected_props = vec![(LayerId(l), fx)];
+    h.run_steps(6);
+
+    let comp = rect(&h, "viewer.comp");
+    let vertex = |h: &Harness<'_, EffectcraftApp>, row, col| rect(h, &format!("viewer.meshWarp.{fx}.{row}.{col}")).center();
+    let top_left = vertex(&h, 0, 0);
+    let center = vertex(&h, 1, 1);
+    let bottom_right = vertex(&h, 2, 2);
+    assert!(top_left.distance(comp.min) < 1.0, "grid starts at {top_left:?}, composition starts at {:?}", comp.min);
+    assert!(bottom_right.distance(comp.max) < 1.0, "grid ends at {bottom_right:?}, composition ends at {:?}", comp.max);
+    assert!(center.distance(comp.center()) < 1.0);
+
+    let pixels = 20.0;
+    let screen_delta = egui::vec2(pixels * comp.width() / 320.0, 0.0);
+    drag(&mut h, center, center + screen_delta);
+    let mesh = effectcraft_engine::effects::parse_mesh(&s(value(&h, l, fx, "mesh")));
+    assert_eq!(mesh.len(), 9);
+    assert!((mesh[4].0 - f64::from(pixels)).abs() < 1.0 && mesh[4].1.abs() < 1.0, "{mesh:?}");
+    assert!(mesh.iter().enumerate().all(|(i, offset)| i == 4 || *offset == (0.0, 0.0)), "{mesh:?}");
+}
+
 /// UI fixes of M13.10: the Composition / Timeline tabs' close button, swatch and lock; the
 /// Preview panel scrolls in the default workspace (where it shows just the transport).
 #[test]
