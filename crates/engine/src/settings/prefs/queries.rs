@@ -175,6 +175,8 @@ pub const WEB_MEDIA_CACHE: u64 = 256 << 20;
 /// The most the footage frame cache holds in a headless session ([`crate::Session::footage_cap`],
 /// #4157): an export reads each frame about once, so this keeps only what a frame's layers share
 /// and what time effects read again (the footage cache's default size before the common budget).
+/// At 32 bpc on the GPU stills are read again for every frame, and may take it up to half of the
+/// common budget.
 pub const HEADLESS_MEDIA_CACHE: u64 = 1 << 30;
 
 /// Above this part (percent) of the installed RAM left after **RAM Reserved for Other

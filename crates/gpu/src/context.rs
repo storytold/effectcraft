@@ -715,8 +715,31 @@ impl Params {
     }
 }
 
+/// What an [`Upload`] is the texture of. The `Weak` keeps the allocation, so its address in the
+/// [`UploadKey`] names no other buffer or picture while the entry exists.
+enum Uploaded {
+    Layer(Weak<Buf>),
+    Still(Weak<Image>),
+}
+
+impl Uploaded {
+    fn alive(&self) -> bool {
+        match self {
+            Uploaded::Layer(b) => b.strong_count() > 0,
+            Uploaded::Still(i) => i.strong_count() > 0,
+        }
+    }
+}
+
+/// A layer buffer by address, or a still's decoded picture and its colour conversion.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum UploadKey {
+    Layer(usize),
+    Still(crate::upload::PictureKey),
+}
+
 struct Upload {
-    buf: Weak<Buf>,
+    of: Uploaded,
     img: GpuImage,
     bytes: usize,
     last_use: u64,
@@ -724,21 +747,27 @@ struct Upload {
 
 #[derive(Default)]
 struct Uploads {
-    map: HashMap<usize, Upload>,
+    map: HashMap<UploadKey, Upload>,
     bytes: usize,
     clock: u64,
 }
 
 /// Keep ordinary insertions allocation-free. If two victims aren't enough,
 /// order the rest once, breaking ties as repeated min_by_key scans would.
-fn evict_uploads<T>(map: &mut HashMap<usize, T>, mut bytes: usize, budget: usize, mut age: impl FnMut(&T) -> u64, mut size: impl FnMut(&T) -> usize) -> usize {
+fn evict_uploads<K: Copy + Eq + std::hash::Hash, T>(
+    map: &mut HashMap<K, T>,
+    mut bytes: usize,
+    budget: usize,
+    mut age: impl FnMut(&T) -> u64,
+    mut size: impl FnMut(&T) -> usize,
+) -> usize {
     let mut removed = 0;
     while bytes > budget {
         if removed == 2 {
             let mut order = Vec::new();
             if order.try_reserve_exact(map.len()).is_ok() {
                 order.extend(map.iter().enumerate().map(|(i, (&key, entry))| (age(entry), i, key)));
-                order.sort_unstable();
+                order.sort_unstable_by_key(|&(age, i, _)| (age, i));
                 for (_, _, key) in order {
                     if bytes <= budget {
                         break;
@@ -789,7 +818,8 @@ pub struct GpuContext {
     dummy_buf: wgpu::Buffer,
     uploads: Mutex<Uploads>,
     pub(crate) lut_tables: Mutex<crate::fx_lut::ResidentTables>,
-    /// Uploaded footage pictures, shared by the layers that show them (see [`crate::upload`]).
+    /// Uploaded pictures of movies and sequences, shared by the layers that show them (see
+    /// [`crate::upload`]); stills' are in `uploads`.
     pictures: Mutex<crate::upload::Pictures>,
     /// Reused staging buffers of large uploads (see [`crate::upload::Staging`]).
     upload_staging: crate::upload::Staging,
@@ -1915,9 +1945,18 @@ impl GpuContext {
 
     /// Share a footage texture for the decoded picture and its conversion. Convert only on a
     /// miss, with the CPU layer's pixel math. The upload retains no converted CPU pixels.
-    pub(crate) fn upload_picture(&self, img: &Arc<Image>, conversion: Option<effectcraft_color::Conversion>) -> Option<GpuImage> {
-        if let Some(t) = self.pictures.lock().ok().and_then(|mut p| p.get(img, conversion)) {
-            return Some(t);
+    ///
+    /// `still`: the footage shows this picture at every time, so its texture is kept like a static
+    /// layer's ([`GpuContext::upload_buf`]), within the upload budget. In the small budget for
+    /// pictures of one frame, stills larger than it together uploaded again for every frame. (One
+    /// larger than the upload budget stays there, where the newest picture is always kept.)
+    pub(crate) fn upload_picture(&self, img: &Arc<Image>, conversion: Option<effectcraft_color::Conversion>, still: bool) -> Option<GpuImage> {
+        let bytes = img.data.len().saturating_mul(16);
+        let still = still && bytes <= self.upload_budget();
+        let key = UploadKey::Still(crate::upload::picture_key(img, conversion));
+        let kept = if still { self.kept_upload(key) } else { self.pictures.lock().ok().and_then(|mut p| p.get(img, conversion)) };
+        if kept.is_some() {
+            return kept;
         }
         let converted = conversion.map(|c| {
             let mut converted = img.as_ref().clone();
@@ -1925,7 +1964,9 @@ impl GpuContext {
             converted
         });
         let tex = self.upload_image(converted.as_ref().unwrap_or(img))?;
-        if let Ok(mut p) = self.pictures.lock() {
+        if still {
+            self.keep_upload(key, Uploaded::Still(Arc::downgrade(img)), &tex, bytes);
+        } else if let Ok(mut p) = self.pictures.lock() {
             p.insert(img, conversion, tex.clone(), crate::upload::PICTURE_BUDGET.min(self.upload_budget() / 4));
         }
         Some(tex)
@@ -1971,22 +2012,30 @@ impl GpuContext {
     /// Upload a (layer cache) buffer, reusing the texture while the same `Arc` is alive: static
     /// layers upload once, not every frame.
     pub(crate) fn upload_buf(&self, buf: &Arc<Buf>) -> Option<GpuImage> {
-        let key = Arc::as_ptr(buf) as usize;
-        if let Ok(mut u) = self.uploads.lock() {
-            u.clock += 1;
-            let now = u.clock;
-            if let Some(e) = u.map.get_mut(&key)
-                && e.buf.upgrade().is_some_and(|b| Arc::ptr_eq(&b, buf))
-            {
-                e.last_use = now;
-                return Some(e.img.clone());
-            }
+        let key = UploadKey::Layer(Arc::as_ptr(buf) as usize);
+        if let Some(img) = self.kept_upload(key) {
+            return Some(img);
         }
         let img = self.upload_image(&buf.img)?;
+        self.keep_upload(key, Uploaded::Layer(Arc::downgrade(buf)), &img, buf.img.data.len() * 16);
+        Some(img)
+    }
+
+    /// The texture kept for `key`, whose buffer or picture the caller holds.
+    fn kept_upload(&self, key: UploadKey) -> Option<GpuImage> {
+        let mut u = self.uploads.lock().ok()?;
+        u.clock += 1;
+        let now = u.clock;
+        let e = u.map.get_mut(&key).filter(|e| e.of.alive())?;
+        e.last_use = now;
+        Some(e.img.clone())
+    }
+
+    /// Keep `img`, the upload of `of`, within the upload budget.
+    fn keep_upload(&self, key: UploadKey, of: Uploaded, img: &GpuImage, bytes: usize) {
         if let Ok(mut u) = self.uploads.lock() {
-            let bytes = buf.img.data.len() * 16;
             let now = u.clock;
-            if let Some(old) = u.map.insert(key, Upload { buf: Arc::downgrade(buf), img: img.clone(), bytes, last_use: now }) {
+            if let Some(old) = u.map.insert(key, Upload { of, img: img.clone(), bytes, last_use: now }) {
                 u.bytes -= old.bytes;
             }
             u.bytes += bytes;
@@ -1994,7 +2043,7 @@ impl GpuContext {
             // makes a new one each time, and nothing can hit the old one again), then the least
             // recently used over budget.
             let budget = self.upload_budget();
-            let dead: Vec<usize> = u.map.iter().filter(|(_, e)| e.buf.strong_count() == 0).map(|(k, _)| *k).collect();
+            let dead: Vec<UploadKey> = u.map.iter().filter(|(_, e)| !e.of.alive()).map(|(k, _)| *k).collect();
             for k in dead {
                 if let Some(e) = u.map.remove(&k) {
                     u.bytes -= e.bytes;
@@ -2010,7 +2059,6 @@ impl GpuContext {
             let bytes = u.bytes;
             u.bytes = evict_uploads(&mut u.map, bytes, budget, |e| e.last_use, |e| e.bytes);
         }
-        Some(img)
     }
 
     /// Forget uploaded layer textures.

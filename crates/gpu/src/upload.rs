@@ -33,7 +33,7 @@ struct Picture {
 /// the HLG tone map (its weights and exponent) so different conversions of the same frame have
 /// separate cache entries.
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
-struct PictureConversion {
+pub(crate) struct PictureConversion {
     decode: Option<ColorSpace>,
     hlg_ootf: Option<([u32; 3], u32)>,
     matrix: Option<[[u32; 3]; 3]>,
@@ -51,9 +51,9 @@ impl From<Conversion> for PictureConversion {
     }
 }
 
-type PictureKey = (usize, Option<PictureConversion>);
+pub(crate) type PictureKey = (usize, Option<PictureConversion>);
 
-fn picture_key(img: &Arc<Image>, conversion: Option<Conversion>) -> PictureKey {
+pub(crate) fn picture_key(img: &Arc<Image>, conversion: Option<Conversion>) -> PictureKey {
     (Arc::as_ptr(img) as usize, conversion.map(PictureConversion::from))
 }
 
@@ -61,6 +61,9 @@ fn picture_key(img: &Arc<Image>, conversion: Option<Conversion>) -> PictureKey {
 /// source serves one `Arc` per (file, frame, size, colour curve) while it keeps the frame, and
 /// a new one when the file changed, so the same `Arc` means the same pixels. The `Weak` keeps
 /// the allocation, so a key cannot be reused by another picture while its entry exists.
+///
+/// For footage whose picture changes: stills, drawn again every frame, are kept with the layer
+/// textures instead (`GpuContext::upload_picture`).
 #[derive(Default)]
 pub(crate) struct Pictures {
     map: HashMap<PictureKey, Picture>,

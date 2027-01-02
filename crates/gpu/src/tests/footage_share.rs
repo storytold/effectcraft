@@ -211,6 +211,56 @@ fn shared_pictures_do_not_change_the_frame() {
     }
 }
 
+/// 32 bpc stills upload once, not every frame, while they fit the upload budget, also when they
+/// are more than the small budget for the pictures of movies and sequences holds.
+#[test]
+fn stills_upload_once_within_the_upload_budget() {
+    let Some(g) = gpu() else { return };
+    struct Restore<'a>(&'a crate::GpuContext, usize);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.0.set_upload_budget(self.1);
+        }
+    }
+    let _restore = Restore(&g.ctx, g.ctx.upload_budget());
+    g.ctx.clear_uploads();
+    let (w, h) = (256u32, 200u32);
+    let mut s = Scene::new(BitDepth::Bpc32);
+    for i in 0..4 {
+        let f = Footage {
+            path: format!("still{i}.png"),
+            kind: FootageKind::Still,
+            width: w,
+            height: h,
+            frame_rate: FrameRate { num: 1, den: 1 },
+            has_video: true,
+            ..Default::default()
+        };
+        let item = s.p.add_item("Still", Label::Lavender, None, ItemKind::Footage(f));
+        let mut l = build::layer(&mut s.p, &s.comp, "Still", LayerSource::Footage { item }, (w, h), None);
+        set(&mut l, "transform/position", v3(10.0 + 20.0 * f64::from(i), 30.0));
+        set(&mut l, "transform/opacity", Value::Scalar(60.0));
+        s.push(l);
+    }
+    // All four fit, but not in the quarter of it that pictures of one frame may use.
+    g.ctx.set_upload_budget((w * h * 16) as usize * 12);
+    let src = Kept::default();
+    let (t0, t1) = (Tick::ZERO, Tick::from_seconds_f64(0.2));
+    let (first, _, uploads, _) = render_both(g, &s, &src, opts(), t0);
+    assert_eq!(uploads, 4, "one upload for each still");
+    let (again, _, uploads, _) = render_both(g, &s, &src, opts(), t1);
+    assert_eq!(uploads, 0, "stills already on the GPU uploaded again");
+    assert!(first.data == again.data, "the kept textures changed the frame");
+    check_cpu("stills kept on the GPU", &s, &src, opts(), t1, &again);
+    // A source that reloads a still serves a new picture: it uploads, and the old texture goes.
+    let kept = g.ctx.upload_entries();
+    let (_, _, uploads, _) = render_both(g, &s, &Kept::default(), opts(), t1);
+    assert_eq!(uploads, 4, "new pictures upload");
+    drop(src);
+    let (_, _, _, _) = render_both(g, &s, &Kept::default(), opts(), t1);
+    assert!(g.ctx.upload_entries() <= kept, "textures of dropped pictures were kept");
+}
+
 /// The picture cache keeps no texture of a picture the footage source dropped.
 #[test]
 fn picture_cache_drops_textures_of_dropped_pictures() {
@@ -218,8 +268,8 @@ fn picture_cache_drops_textures_of_dropped_pictures() {
     let before = g.ctx.picture_entries();
     for i in 0..6 {
         let img = Arc::new(pattern(i, 64, 64));
-        let up = g.ctx.upload_picture(&img, None).expect("upload");
-        let again = g.ctx.upload_picture(&img, None).expect("upload");
+        let up = g.ctx.upload_picture(&img, None, false).expect("upload");
+        let again = g.ctx.upload_picture(&img, None, false).expect("upload");
         assert!(up.texture == again.texture, "the same picture uploaded twice");
         drop((up, again, img));
     }
