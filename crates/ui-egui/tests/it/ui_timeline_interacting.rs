@@ -119,6 +119,61 @@ fn properties_scrub_draws_a_draft() {
     assert_draft_while_dragging(&mut f, from, vec2(40.0, 0.0));
 }
 
+/// With Preview on, the Gradient Editor sets the gradient while a stop is dragged.
+#[test]
+fn gradient_stop_drag_draws_a_draft() {
+    let mut f = fixture("adaptive");
+    let ctx = f.h.ctx.clone();
+    let app = f.h.state_mut();
+    let layer = app.session.execute("layer.newShape", json!({"kind": "rect"})).unwrap()["layer"].as_u64().unwrap();
+    app.session.execute("layer.addShapeItem", json!({"layer": layer, "kind": "gfill"})).unwrap();
+    let mut colors = None;
+    let comp = app.session.active_comp().unwrap();
+    comp.layers.iter().find(|l| l.id.0 == layer).unwrap().props.walk("", &mut |_, p| {
+        if p.match_id == "colors" {
+            colors = Some(p.uid);
+        }
+    });
+    effectcraft_ui_egui::menus::invoke(app, &ctx, "prop.editGradient", json!({"layer": layer, "prop": colors})).unwrap();
+    f.h.run_steps(3);
+    let from = rect(&f.h, "dialog.gradient.colorStop.0").center();
+    assert_draft_while_dragging(&mut f, from, vec2(60.0, 0.0));
+}
+
+/// With Preview on, Solid Settings edits the solid itself, which the comp only refers to.
+#[test]
+fn solid_settings_drag_draws_a_draft() {
+    let mut f = fixture("adaptive");
+    let ctx = f.h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(f.h.state_mut(), &ctx, "layer.settings", json!({"layer": f.solid})).unwrap();
+    f.h.run_steps(3);
+    let from = rect(&f.h, "dialog.solid.width").center();
+    assert_draft_while_dragging(&mut f, from, vec2(60.0, 0.0));
+}
+
+/// A Levels triangle jumps to the pointer when it is pressed: the value changes, but nothing is
+/// dragged yet.
+#[test]
+fn a_press_that_sets_an_effect_value_keeps_full_resolution() {
+    let mut f = fixture("adaptive");
+    let ctx = f.h.ctx.clone();
+    let app = f.h.state_mut();
+    app.session.execute("effect.apply", json!({"effect": "Levels"})).unwrap();
+    effectcraft_ui_egui::menus::invoke(app, &ctx, "window.panel", json!({"panel": "effectControls"})).unwrap();
+    f.h.run_steps(3);
+    let comp = f.h.state().session.active_comp().unwrap();
+    let levels = comp.layers.iter().find(|l| l.id.0 == f.solid).unwrap().effects().unwrap().groups().next().unwrap().uid;
+    let point = rect(&f.h, &format!("effectControls.effect.{levels}.levels.outWhite")).center() - vec2(4.0, 0.0);
+    let before = on_screen(&f.h);
+    f.h.input_mut().events.push(Event::PointerMoved(point));
+    f.h.step();
+    f.h.input_mut().events.push(Event::PointerButton { pos: point, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    f.h.run_steps(2);
+    assert_ne!(on_screen(&f.h), before, "the press moved the white point");
+    assert!(!draft(&f.h), "a click draws a draft");
+    release(&mut f.h, point);
+}
+
 #[test]
 fn work_area_drag_keeps_full_resolution() {
     let mut f = fixture("adaptive");

@@ -638,6 +638,23 @@ pub fn comp_content(project: &Project, comp: ItemId) -> u64 {
     comp_content_with(project, comp, project, |_, c| c, true)
 }
 
+/// [`comp_content`] of `comp` in `project`, with `base`'s version of every comp that draws the same
+/// pixels in both ([`Comp::same_pixels_with`]).
+fn comp_content_since(project: &Project, comp: ItemId, base: &Project, markers: bool, heard: &Heard) -> u64 {
+    let version = |id, c| match base.item(id).map(|i| &i.kind) {
+        Some(ItemKind::Comp(b)) if Arc::ptr_eq(b, c) || b.same_pixels_with(c, markers, &|l| heard.contains(id, l)) => b,
+        _ => c,
+    };
+    comp_content_with(project, comp, project, version, true)
+}
+
+/// Whether an edit from `old` to `new` leaves every pixel of `comp` as it was. Markers count when an
+/// expression reads them, a layer's audio when something draws it, before or after the edit.
+pub(crate) fn same_picture(old: &Project, new: &Project, comp: ItemId) -> bool {
+    let heard = new.heard_layers().union(&old.heard_layers());
+    comp_content_since(new, comp, old, new.reads_markers(), &heard) == comp_content(old, comp)
+}
+
 /// Frame ranges (inclusive) of `comp` in `new` that may draw differently than in `old`
 /// ([`Project::dirty_spans`]), a frame wider either side for rounding.
 fn dirty_frames(old: &Project, new: &Project, comp: ItemId, heard: &Heard, outside: bool) -> Option<Vec<(i64, i64)>> {
@@ -1329,16 +1346,7 @@ impl Frames {
         let heard = bases.get(&comp.0).map_or_else(|| project.heard_layers(), |(_, base)| project.heard_layers().union(&base.heard_layers()));
         if let Some((base_id, base)) = bases.get(&comp.0)
             && *base_id != plain
-            && comp_content_with(
-                project,
-                comp,
-                project,
-                |id, c| match base.item(id).map(|i| &i.kind) {
-                    Some(ItemKind::Comp(b)) if Arc::ptr_eq(b, c) || b.same_pixels_with(c, markers, &|l| heard.contains(id, l)) => b,
-                    _ => c,
-                },
-                true,
-            ) == *base_id
+            && comp_content_since(project, comp, base, markers, &heard) == *base_id
         {
             return (*base_id, Some(base.clone()));
         }
