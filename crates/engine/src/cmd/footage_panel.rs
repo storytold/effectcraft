@@ -58,9 +58,22 @@ pub fn timecode(item: Option<&effectcraft_project::Item>, fr: effectcraft_time::
 /// applied, or where compositions convert its HLG for SDR, as a comp shows it
 /// ([`effectcraft_render::FootageView`]).
 pub fn frame(s: &Session, item: ItemId, f: &effectcraft_project::Footage, t: Tick) -> Option<std::sync::Arc<effectcraft_raster::Image>> {
-    match effectcraft_render::FootageView::of(&s.project.settings, item, f) {
-        Some(view) => view.frame(s.footage.as_ref(), t, 1.0),
-        None => s.footage.frame(item, f, t).map(|img| effectcraft_render::cineon_frame(img, f)),
+    frame_sized(&s.project.settings, s.footage.as_ref(), item, f, t, None)
+}
+
+/// [`frame`] read from `source` at `size` (`None`: the footage's own size), as the Footage panel
+/// draws it off the UI thread.
+pub fn frame_sized(
+    settings: &effectcraft_project::ProjectSettings,
+    source: &dyn effectcraft_render::FootageSource,
+    item: ItemId,
+    f: &effectcraft_project::Footage,
+    t: Tick,
+    size: Option<(u32, u32)>,
+) -> Option<std::sync::Arc<effectcraft_raster::Image>> {
+    match effectcraft_render::FootageView::of(settings, item, f) {
+        Some(view) => view.frame(source, t, size.filter(|_| f.width > 0).map_or(1.0, |(w, _)| f64::from(w) / f64::from(f.width))),
+        None => source.frame_with(item, f, t, size, effectcraft_render::FloatCurve::Srgb).map(|img| effectcraft_render::cineon_frame(img, f)),
     }
 }
 
