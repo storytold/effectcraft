@@ -69,6 +69,8 @@ fn frame_averages() {
     moving("ec.time.ccwidetime", &[("forwardSteps", n(1.0)), ("backwardSteps", n(4.0))], None);
     moving("ec.time.pixelmotionblur", &[], None);
     moving("ec.time.pixelmotionblur", &[("shutterControl", e(1)), ("shutterAngle", n(300.0)), ("shutterSamples", n(5.0))], None);
+    // #3482: the top of After Effects' range.
+    moving("ec.time.pixelmotionblur", &[("shutterSamples", n(256.0))], None);
 }
 
 #[test]

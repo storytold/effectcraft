@@ -63,6 +63,7 @@ const ROWS: &[(u32, &str, &str, f64, f64)] = &[
     (3464, "ec.perspective.dropshadow", "softness", 0.0, 30000.0),
     (3467, "ec.blur.radial", "amount", 0.0, 1000.0),
     (3460, "ec.blur.gaussian", "blurriness", 0.0, 30000.0),
+    (3482, "ec.time.pixelmotionblur", "shutterSamples", 1.0, 256.0),
     (3469, "ec.distort.turbulentdisplace", "amount", -10000.0, 10000.0),
     (3492, "ec.distort.ccpowerpin", "expandTop", -200.0, 1000.0),
     (3492, "ec.distort.ccpowerpin", "expandLeft", -200.0, 1000.0),

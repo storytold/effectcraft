@@ -81,6 +81,7 @@ pub(crate) fn input_key_of(mut s: String, layer: &Layer, uid: Uid, layer_size: [
 #[rustfmt::skip]
 const SLIDERS_0_24: &[(&str, &str, [f64; 4], u8)] = &[
     ("ec.blur.gaussian", "blurriness", [0.0, 3000.0, 0.0, 50.0], 1),
+    ("ec.time.pixelmotionblur", "shutterSamples", [1.0, 64.0, 1.0, 32.0], 0),
     // #4604 widened these for imported Remove Grain settings; saved Roto Brush keys used these hints.
     ("ec.noise.removegrain", "noiseReductionSettings/noiseReduction", [0.0, 5.0, 0.0, 5.0], 2),
     ("ec.noise.removegrain", "sampling/sampleSize", [3.0, 64.0, 3.0, 32.0], 0),

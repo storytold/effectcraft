@@ -51,7 +51,7 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
             Some(plan) => render_plan(e, &plan),
             None => {
                 let angle = if ctx.params.e("shutterControl") == 1 { ctx.params.f("shutterAngle") } else { 180.0 };
-                let n = ctx.params.f("shutterSamples").round().clamp(1.0, 64.0) as usize;
+                let n = ctx.params.f("shutterSamples").round().clamp(1.0, 256.0) as usize;
                 let span = angle.clamp(0.0, 720.0) / 360.0 / ctx.fps();
                 let times: Vec<f64> = (0..n).map(|i| ctx.time - span * 0.5 + if n > 1 { span * i as f64 / (n - 1) as f64 } else { span * 0.5 }).collect();
                 mean_of(e, ctx, b, &times)
@@ -178,13 +178,20 @@ fn timewarp(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
 /// Render a prepared Timewarp plan (also Pixel Motion Blur's, `effectcraft_effects::pmb_plan`):
 /// every step to an image on the GPU, then the weighted average.
 fn render_plan(e: &mut Enc, plan: &effectcraft_effects::TimewarpPlan) -> Option<GBuf> {
+    // Many shutter instants share a few frames and motion fields: each is uploaded once.
+    let mut cropped: Vec<Option<GpuImage>> = vec![None; plan.frames.len()];
+    let mut crop = |e: &mut Enc, i: usize| -> Option<GpuImage> {
+        if cropped[i].is_none() {
+            cropped[i] = Some(e.g.upload_image(&effectcraft_effects::timewarp_crop(&plan.frames[i], &plan.pm))?);
+        }
+        cropped[i].clone()
+    };
+    let mut fields: Vec<Option<wgpu::Buffer>> = vec![None; plan.flows.len()];
     // Pixel Motion's in-between frame of frames a, b along motion field `flow`.
-    let motion = |e: &mut Enc, a: usize, bi: usize, w: f32, flow: usize| -> Option<GpuImage> {
-        let pa = e.g.upload_image(&effectcraft_effects::timewarp_crop(&plan.frames[a], &plan.pm))?;
-        let pb = e.g.upload_image(&effectcraft_effects::timewarp_crop(&plan.frames[bi], &plan.pm))?;
+    let mut motion = |e: &mut Enc, a: usize, bi: usize, w: f32, flow: usize| -> Option<GpuImage> {
+        let (pa, pb) = (crop(e, a)?, crop(e, bi)?);
         let f = &plan.flows[flow];
-        let v: Vec<f32> = f.v.iter().flat_map(|q| [q[0], q[1]]).collect();
-        let data = e.data(&v);
+        let data = fields[flow].get_or_insert_with(|| e.data(&f.v.iter().flat_map(|q| [q[0], q[1]]).collect::<Vec<f32>>())).clone();
         let mut p = Params::default();
         p.u[0] = [if f.v.is_empty() { 0 } else { f.cols as u32 }, f.rows as u32, plan.pm.extreme as u32, plan.pm.build_from_one as u32];
         p.f[0] = [f.block as f32, w, plan.pm.error_threshold, 0.0];
@@ -197,8 +204,10 @@ fn render_plan(e: &mut Enc, plan: &effectcraft_effects::TimewarpPlan) -> Option<
         }
         up[i].clone()
     };
-    let mut imgs = vec![];
-    for (step, _) in &plan.steps {
+    // Each instant joins the average as it is built, in the CPU's order, so the textures alive
+    // at once don't grow with the number of instants.
+    let mut sum: Option<GpuImage> = None;
+    for (step, k) in &plan.steps {
         let img = match *step {
             TwStep::Whole(i) => frame(e, i)?,
             TwStep::Mix(i, j, w) => {
@@ -216,13 +225,13 @@ fn render_plan(e: &mut Enc, plan: &effectcraft_effects::TimewarpPlan) -> Option<
                 kernel(e, "ftm_layer", &p, &f, Some(&g), None)
             }
         };
-        imgs.push(img);
+        if plan.steps.len() == 1 {
+            return Some(on_grid(img, &plan.grid));
+        }
+        let acc = sum.take().unwrap_or_else(|| e.zeros(img.width, img.height));
+        let mut p = Params::default();
+        p.f[0][0] = *k;
+        sum = Some(kernel(e, "ftm_acc", &p, &acc, Some(&img), None));
     }
-    let img = if imgs.len() == 1 {
-        imgs.pop()?
-    } else {
-        let weights: Vec<f32> = plan.steps.iter().map(|(_, w)| *w).collect();
-        average(e, &imgs, &weights)?
-    };
-    Some(on_grid(img, &plan.grid))
+    Some(on_grid(sum?, &plan.grid))
 }

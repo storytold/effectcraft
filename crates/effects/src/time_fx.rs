@@ -149,7 +149,7 @@ pub fn specs() -> Vec<EffectSpec> {
             vec![
                 p("shutterControl", "Shutter Control", Value::Enum(0), popup(&["Automatic", "Manual"])),
                 p("shutterAngle", "Shutter Angle", num(180.0), slider(0.0, 720.0, 0.0, 360.0, 1)),
-                p("shutterSamples", "Shutter Samples", num(16.0), slider(1.0, 64.0, 1.0, 32.0, 0)),
+                p("shutterSamples", "Shutter Samples", num(16.0), slider(1.0, 256.0, 1.0, 32.0, 0)),
                 p("vectorDetail", "Vector Detail", num(20.0), slider(0.0, 100.0, 0.0, 100.0, 1)),
             ],
             pixel_motion_blur,
@@ -239,6 +239,15 @@ pub fn time_frames(ctx: &EffectCtx, times: &[f64]) -> Option<(Buf, Vec<Image>)> 
 
 fn with_img(grid: Buf, img: Image) -> Buf {
     Buf { img, ..grid }
+}
+
+/// Adds `img` × `k` to `sum`, an image of the same size.
+fn accumulate(sum: &mut Image, img: &Image, k: f32) {
+    sum.data.par_iter_mut().zip(img.data.par_iter()).for_each(|(o, p)| {
+        for c in 0..4 {
+            o[c] += p[c] * k;
+        }
+    });
 }
 
 /// Weighted average of frames (weights sum to 1 for a plain average).
@@ -819,23 +828,26 @@ pub struct TimewarpPlan {
 impl TimewarpPlan {
     pub fn render_cpu(&self) -> Buf {
         let f = &self.frames;
-        let imgs: Vec<Image> = self
-            .steps
-            .iter()
-            .map(|(s, _)| match *s {
-                TwStep::Whole(i) => f[i].clone(),
-                TwStep::Mix(i, j, w) => effectcraft_raster::flow::mix(&f[i], &f[j], w),
-                TwStep::Motion { a, b, w, flow } => timewarp_interpolate(&f[a], &f[b], w, &self.flows[flow], &self.pm),
-                TwStep::Layered { fg, bg, w, show } => {
-                    let fgi = timewarp_interpolate(&f[fg[0]], &f[fg[1]], w, &self.flows[fg[2]], &self.pm);
-                    let bgi = timewarp_interpolate(&f[bg[0]], &f[bg[1]], w, &self.flows[bg[2]], &self.pm);
-                    layered(fgi, bgi, show)
-                }
-            })
-            .collect();
-        let weights: Vec<f32> = self.steps.iter().map(|(_, w)| *w).collect();
-        let img = if imgs.len() == 1 { imgs.into_iter().next().unwrap_or_default() } else { average(&imgs, &weights) };
-        with_img(self.grid.clone(), img)
+        let build = |s: &TwStep| match *s {
+            TwStep::Whole(i) => f[i].clone(),
+            TwStep::Mix(i, j, w) => effectcraft_raster::flow::mix(&f[i], &f[j], w),
+            TwStep::Motion { a, b, w, flow } => timewarp_interpolate(&f[a], &f[b], w, &self.flows[flow], &self.pm),
+            TwStep::Layered { fg, bg, w, show } => {
+                let fgi = timewarp_interpolate(&f[fg[0]], &f[fg[1]], w, &self.flows[fg[2]], &self.pm);
+                let bgi = timewarp_interpolate(&f[bg[0]], &f[bg[1]], w, &self.flows[bg[2]], &self.pm);
+                layered(fgi, bgi, show)
+            }
+        };
+        if let [(only, _)] = self.steps.as_slice() {
+            return with_img(self.grid.clone(), build(only));
+        }
+        // Each instant joins the average as it is built: 256 of them held at once would take
+        // 8 GB at 1080p.
+        let mut sum = Image::new(self.grid.img.width, self.grid.img.height);
+        for (step, k) in &self.steps {
+            accumulate(&mut sum, &build(step), *k);
+        }
+        with_img(self.grid.clone(), sum)
     }
 }
 
@@ -1070,7 +1082,7 @@ fn wide_time(ctx: &EffectCtx, b: Buf) -> Buf {
 
 fn shutter_times(ctx: &EffectCtx) -> Vec<f64> {
     let angle = if ctx.params.e("shutterControl") == 1 { ctx.params.f("shutterAngle") } else { 180.0 };
-    let n = ctx.params.f("shutterSamples").round().clamp(1.0, 64.0) as usize;
+    let n = ctx.params.f("shutterSamples").round().clamp(1.0, 256.0) as usize;
     let span = angle.clamp(0.0, 720.0) / 360.0 / ctx.fps();
     (0..n).map(|i| ctx.time - span * 0.5 + if n > 1 { span * i as f64 / (n - 1) as f64 } else { span * 0.5 }).collect()
 }
@@ -1246,6 +1258,27 @@ mod tests {
             let expected = if reverse { 1.75 } else { 2.0 };
             assert!((shown - expected).abs() < 1e-5, "{id} showed {shown}");
         }
+    }
+
+    /// #3482: every Shutter Sample up to After Effects' 256 is an instant of its own, on the
+    /// source frames the shutter touches and no more.
+    #[test]
+    fn pixel_motion_blur_takes_more_than_64_samples_from_the_same_frames() {
+        let spec = crate::find("ec.time.pixelmotionblur").unwrap();
+        let size = [6.0, 4.0];
+        let env = EffectEnv { host: Some(&Sequence24), frame_rate: 24.0, comp_time: 2.0 / 24.0, ..Default::default() };
+        let plan = |samples: f64| {
+            let mut params = crate::Params { values: spec.params.iter().map(|p| (p.id.to_string(), crate::default_value(p, size))).collect() };
+            params.values.insert("shutterSamples".into(), Value::Scalar(samples));
+            pmb_plan(&EffectCtx { params: &params, time: 2.0 / 24.0, layer_size: size, seed: 1, adjustment: false, env }).unwrap()
+        };
+        let (few, most) = (plan(64.0), plan(256.0));
+        assert_eq!((few.steps.len(), most.steps.len()), (64, 256));
+        assert_eq!(plan(1e9).steps.len(), 256, "an expression's value stays bounded");
+        assert_eq!((few.frames.len(), few.flows.len()), (most.frames.len(), most.flows.len()));
+        // The shutter is centred on frame 2 of a steady ramp, so its average is that frame.
+        let shown = most.render_cpu().img.get(2, 2)[0] / 0.05;
+        assert!((shown - 2.0).abs() < 1e-3, "showed {shown}");
     }
 
     #[test]
