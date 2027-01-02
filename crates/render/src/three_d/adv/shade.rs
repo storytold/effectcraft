@@ -457,16 +457,18 @@ pub struct Frag {
     pub front: bool,
 }
 
-/// Shade a fragment: premultiplied linear RGBA, or `None` when discarded (alpha test, back
-/// face of a single-sided material).
-pub fn shade(s: &Scene, f: &Frag) -> Option<[f32; 4]> {
+/// A fragment's material, base colour (texture included) and the alpha [`shade`] gives it, or `None` when it is
+/// discarded (alpha test, back face of a single-sided material). The lights change neither.
+fn surface<'a>(s: &'a Scene, f: &Frag) -> Option<(&'a Material, [f32; 4], f32)> {
     let m: &Material = s.materials.get(f.material as usize)?;
     if !f.front && !m.double_sided {
         return None;
     }
-    let tex = |i: i32| -> Option<[f32; 4]> { (i >= 0).then(|| s.textures.get(i as usize).map(|t| sample(t, &s.texels, f.uv[0], f.uv[1]))).flatten() };
     let mut base = m.base;
-    if let Some(t) = tex(m.tex_base) {
+    if m.tex_base >= 0
+        && let Some(t) = s.textures.get(m.tex_base as usize)
+    {
+        let t = sample(t, &s.texels, f.uv[0], f.uv[1]);
         for k in 0..4 {
             base[k] *= t[k];
         }
@@ -478,7 +480,21 @@ pub fn shade(s: &Scene, f: &Frag) -> Option<[f32; 4]> {
     if alpha <= 1e-5 && m.alpha_mode != 0 {
         return None;
     }
-    let alpha = if m.alpha_mode == 0 { m.opacity } else { alpha };
+    Some((m, base, if m.alpha_mode == 0 { m.opacity } else { alpha }))
+}
+
+/// Whether [`shade`] draws the fragment with alpha exactly 1, so that over `c + d * (1 - alpha)` it replaces whatever is
+/// under it, whatever the lights do. The alpha is not clamped: above 1 (bright footage), `1 - alpha` is negative and what
+/// is under still counts. A "Shadows only" layer never hides anything: its alpha comes from the shadow.
+pub(crate) fn hides_below(s: &Scene, f: &Frag) -> bool {
+    surface(s, f).is_some_and(|(m, _, alpha)| !m.shadows_only && alpha == 1.0)
+}
+
+/// Shade a fragment: premultiplied linear RGBA, or `None` when discarded (alpha test, back
+/// face of a single-sided material).
+pub fn shade(s: &Scene, f: &Frag) -> Option<[f32; 4]> {
+    let (m, base, alpha) = surface(s, f)?;
+    let tex = |i: i32| -> Option<[f32; 4]> { (i >= 0).then(|| s.textures.get(i as usize).map(|t| sample(t, &s.texels, f.uv[0], f.uv[1]))).flatten() };
     let rgb = [base[0], base[1], base[2]];
     let mut emissive = m.emissive;
     if let Some(t) = tex(m.tex_emissive) {

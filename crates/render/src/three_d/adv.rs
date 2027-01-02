@@ -372,3 +372,6 @@ pub(crate) fn draw_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], canvas: &mut
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod transparent_hidden_tests;

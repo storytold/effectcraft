@@ -14,7 +14,7 @@ use std::collections::BinaryHeap;
 use rayon::prelude::*;
 
 use super::scene::{EnvInfo, Scene, ShadowMap, Vertex};
-use super::shade::{Frag, sample, shade};
+use super::shade::{Frag, hides_below, sample, shade};
 
 /// A rendered target at raster size.
 pub struct Target {
@@ -24,6 +24,9 @@ pub struct Target {
     pub color: Vec<[f32; 4]>,
     /// Camera-space depth of the nearest opaque surface (∞ where empty).
     pub depth: Vec<f32>,
+    /// How many transparent fragments were shaded (#5833).
+    #[cfg(test)]
+    pub(crate) transparent_shaded: usize,
 }
 
 /// A clipped triangle in screen space; `w` holds, per corner, its weights over the original
@@ -237,6 +240,8 @@ pub fn render(s: &Scene) -> Target {
     let cam_z = |p: [f32; 3]| view[2][0] * p[0] + view[2][1] * p[1] + view[2][2] * p[2] + view[2][3];
     let mut color = vec![[0.0f32; 4]; w * h];
     let mut depth = vec![f32::INFINITY; w * h];
+    #[cfg(test)]
+    let transparent_shaded = std::sync::atomic::AtomicUsize::new(0);
     color.par_chunks_mut(w * BAND as usize).zip(depth.par_chunks_mut(w * BAND as usize)).enumerate().for_each(|(band, (crow, drow))| {
         let y0 = band as i32 * BAND;
         let rows = crow.len() / w;
@@ -301,27 +306,62 @@ pub fn render(s: &Scene) -> Target {
                 }
             }
         }
+        // Over `c + d * (1 - alpha)` a fragment at alpha 1 replaces what is under it: under each pixel, the transparent
+        // fragments drawn before the last one that hides what is below are never seen, so they are not shaded (#5833).
+        // A band with a single transparent triangle has nothing to skip and needs no look.
+        let mut first = vec![0u32; rows * w];
+        if tb[band].len() > 1 {
+            for (order, &ti) in tb[band].iter().enumerate() {
+                let t = &trans[ti as usize];
+                for y in t.bbox[1].max(y0)..t.bbox[3].min(y0 + rows as i32) {
+                    let r = (y - y0) as usize * w;
+                    for x in t.bbox[0]..t.bbox[2] {
+                        let i = r + x as usize;
+                        if let Some((z, l)) = cover(t, x as f64 + 0.5, y as f64 + 0.5)
+                            && z > vis[i].1
+                            && z <= 1.0
+                            && hides_below(s, &frag(s, t, l))
+                        {
+                            first[i] = order as u32;
+                        }
+                    }
+                }
+            }
+        }
         // Transparent fragments in order, over the opaque result.
-        for &ti in &tb[band] {
+        for (order, &ti) in tb[band].iter().enumerate() {
             let t = &trans[ti as usize];
             for y in t.bbox[1].max(y0)..t.bbox[3].min(y0 + rows as i32) {
                 let r = (y - y0) as usize * w;
                 for x in t.bbox[0]..t.bbox[2] {
                     let i = r + x as usize;
+                    if (order as u32) < first[i] {
+                        continue;
+                    }
                     if let Some((z, l)) = cover(t, x as f64 + 0.5, y as f64 + 0.5)
                         && z > vis[i].1
                         && z <= 1.0
-                        && let Some(c) = shade(s, &frag(s, t, l))
                     {
-                        let d = crow[i];
-                        let k = 1.0 - c[3];
-                        crow[i] = [c[0] + d[0] * k, c[1] + d[1] * k, c[2] + d[2] * k, c[3] + d[3] * k];
+                        #[cfg(test)]
+                        transparent_shaded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if let Some(c) = shade(s, &frag(s, t, l)) {
+                            let d = crow[i];
+                            let k = 1.0 - c[3];
+                            crow[i] = [c[0] + d[0] * k, c[1] + d[1] * k, c[2] + d[2] * k, c[3] + d[3] * k];
+                        }
                     }
                 }
             }
         }
     });
-    Target { width: s.width, height: s.height, color, depth }
+    Target {
+        width: s.width,
+        height: s.height,
+        color,
+        depth,
+        #[cfg(test)]
+        transparent_shaded: transparent_shaded.into_inner(),
+    }
 }
 
 // ---------------------------------------------------------------- shadow maps
