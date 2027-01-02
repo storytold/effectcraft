@@ -869,6 +869,10 @@ impl Session {
                 self.events.push(crate::roto::freeze_refused(crate::roto::is_object_matte(&group), what));
                 continue;
             }
+            // Merged, a solve would stay in a tracker that lost its tracks since the job started.
+            if kind == JobKind::Camera && base.as_deref().is_some_and(|b| self.drop_solve_without_tracks((comp, layer, uid), b)) {
+                continue;
+            }
             let r = self.edit(kind.label(), None, |p, _| {
                 let g = p
                     .comp_mut(comp)
