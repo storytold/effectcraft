@@ -1053,9 +1053,9 @@ const REPLY_LIMIT: Option<usize> = Some(craft_automation::protocol::MAX_RESPONSE
 #[cfg(target_arch = "wasm32")]
 const REPLY_LIMIT: Option<usize> = None;
 
-/// A compressed PNG, for a reply: a reply line has a limit ([`REPLY_LIMIT`]), which an
+/// A compressed PNG, for a pasted image or a reply: a reply line has a limit ([`REPLY_LIMIT`]), which an
 /// uncompressed window or frame passes.
-fn compressed_png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
+pub(crate) fn compressed_png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
     use image::ImageEncoder;
     use image::codecs::png::{CompressionType, FilterType, PngEncoder};
     let mut png = Vec::new();
