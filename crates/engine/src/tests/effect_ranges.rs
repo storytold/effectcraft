@@ -63,6 +63,7 @@ const ROWS: &[(u32, &str, &str, f64, f64)] = &[
     (3464, "ec.perspective.dropshadow", "softness", 0.0, 30000.0),
     (3467, "ec.blur.radial", "amount", 0.0, 1000.0),
     (3460, "ec.blur.gaussian", "blurriness", 0.0, 30000.0),
+    (3463, "ec.obsolete.gaussianlegacy", "blurriness", 0.0, 30000.0),
     (3469, "ec.distort.turbulentdisplace", "amount", -10000.0, 10000.0),
     (3492, "ec.distort.ccpowerpin", "expandTop", -200.0, 1000.0),
     (3492, "ec.distort.ccpowerpin", "expandLeft", -200.0, 1000.0),
@@ -172,20 +173,21 @@ fn projects_saved_with_the_narrower_ranges_open_with_the_new_ones() {
     }
 }
 
-/// #3466: Sharpen Amount clamps just outside After Effects' 0..4000, and an undo after a
-/// clamped set restores the value from before it.
+/// Sharpen's Amount (#3466) and Gaussian Blur (Legacy)'s Blurriness (#3463) clamp just outside After Effects'
+/// range, and an undo after a clamped set restores the value from before it.
 #[test]
-fn sharpen_amount_clamps_outside_the_after_effects_range() {
+fn values_clamp_outside_the_after_effects_range() {
     let (mut s, l, _) = session();
-    let (e, p) = ("ec.blur.sharpen", "amount");
-    for (v, want) in [(4001.0, 4000.0), (-1.0, 0.0)] {
-        set(&mut s, l, e, p, 1000.0);
-        assert_eq!(set(&mut s, l, e, p, v), json!(want), "{v}: prop.set reply");
-        assert_eq!(read(&mut s, l, e, p), want, "{v}");
-        assert!(s.undo());
-        assert_eq!(read(&mut s, l, e, p), 1000.0, "{v}: undo");
-        assert!(s.redo());
-        assert_eq!(read(&mut s, l, e, p), want, "{v}: redo");
+    for (e, p, max) in [("ec.blur.sharpen", "amount", 4000.0), ("ec.obsolete.gaussianlegacy", "blurriness", 30000.0)] {
+        for (v, want) in [(max + 1.0, max), (-1.0, 0.0)] {
+            set(&mut s, l, e, p, 1000.0);
+            assert_eq!(set(&mut s, l, e, p, v), json!(want), "{e} {v}: prop.set reply");
+            assert_eq!(read(&mut s, l, e, p), want, "{e} {v}");
+            assert!(s.undo());
+            assert_eq!(read(&mut s, l, e, p), 1000.0, "{e} {v}: undo");
+            assert!(s.redo());
+            assert_eq!(read(&mut s, l, e, p), want, "{e} {v}: redo");
+        }
     }
 }
 

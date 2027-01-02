@@ -725,7 +725,6 @@ mod tests {
         ("ec.blur.channel", "greenBlurriness", 3462),
         ("ec.blur.channel", "blueBlurriness", 3462),
         ("ec.blur.channel", "alphaBlurriness", 3462),
-        ("ec.obsolete.gaussianlegacy", "blurriness", 3463),
         ("ec.blur.compound", "maximumBlur", 3465),
         ("ec.blur.ccradial", "amount", 3468),
         ("ec.time.pixelmotionblur", "shutterAngle", 3481),

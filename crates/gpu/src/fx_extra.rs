@@ -174,7 +174,13 @@ fn gaussian_legacy(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
         return None;
     }
     if !ctx.adjustment {
-        b.pad(e, (s * 3.0).ceil() as u32)?;
+        let pad = (s * 3.0).ceil() as u32;
+        let (w, h) = (b.img.width, b.img.height);
+        if effectcraft_effects::pad_within_budget(w, h, pad) < pad || pad > effectcraft_raster::MAX_PADDED_SIDE.saturating_sub(w.max(h)) / 2 {
+            // Only the CPU keeps contributions beyond the allocated halo.
+            return None;
+        }
+        b.pad(e, pad)?;
     }
     b.img = gaussian_blur(e, &b.img, s * kx, s * ky, ctx.adjustment);
     Some(b)
