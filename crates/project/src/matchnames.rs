@@ -362,6 +362,7 @@ pub const EFFECTS: &[(&str, &str)] = &[
     ("ec.generate.radiowaves", "APC Radio Waves"),
     ("ec.generate.scribble", "ADBE Scribble Fill"),
     ("ec.generate.paintbucket", "ADBE Paint Bucket"),
+    ("ec.paint.paint", "ADBE Paint"),
     ("ec.key.colorkey", "ADBE Color Key"),
     ("ec.key.luma", "ADBE Luma Key"),
     ("ec.key.linearcolor", "ADBE Linear Color Key2"),
@@ -588,6 +589,34 @@ fn param_number(fx: &str, params: &[&Node], id: &str, pos: usize) -> usize {
 
 /// Match name of the node at the end of `chain` (layer root's children → … → node). `effect`
 /// params are numbered `<effect match name>-0001…` in parameter order, like After Effects.
+/// A Paint stroke's properties, its Stroke Options and its Transform.
+const PAINT_STROKE: &[(&str, &str)] =
+    &[("mode", "ADBE Paint Transfer Mode"), ("path", "ADBE Paint Shape"), ("stroke_options", "ADBE Paint Properties"), ("transform", "ADBE Paint Transform")];
+const PAINT_OPTIONS: &[(&str, &str)] = &[
+    ("start", "ADBE Paint Begin"),
+    ("end", "ADBE Paint End"),
+    ("color", "ADBE Paint Color"),
+    ("diameter", "ADBE Paint Diameter"),
+    ("angle", "ADBE Paint Angle"),
+    ("hardness", "ADBE Paint Hardness"),
+    ("roundness", "ADBE Paint Roundness"),
+    ("spacing", "ADBE Paint Tip Spacing"),
+    ("channels", "ADBE Paint Target Channels"),
+    ("opacity", "ADBE Paint Opacity"),
+    ("flow", "ADBE Paint Flow"),
+    ("clone_source", "ADBE Paint Clone Layer"),
+    ("clone_position", "ADBE Paint Clone Position"),
+    ("clone_time", "ADBE Paint Clone Time"),
+    ("clone_time_shift", "ADBE Paint Clone Time Shift"),
+];
+const PAINT_TRANSFORM: &[(&str, &str)] =
+    &[("anchor", "ADBE Paint Anchor Point"), ("position", "ADBE Paint Position"), ("scale", "ADBE Paint Scale"), ("rotation", "ADBE Paint Rotation")];
+
+/// EffectCraft's Puppet effect.
+pub const PUPPET: &str = "ec.distort.puppet";
+/// EffectCraft's Paint effect.
+const PAINT: &str = "ec.paint.paint";
+
 pub fn node(chain: &[&Node]) -> String {
     let Some(last) = chain.last() else { return String::new() };
     let id = last.match_id();
@@ -604,6 +633,28 @@ pub fn node(chain: &[&Node]) -> String {
         "masks" if chain.len() == 2 => "ADBE Mask Atom".into(),
         "masks" if chain.len() == 3 => find(MASK, id).map(str::to_string).unwrap_or_else(own),
         "effects" if chain.len() == 2 => effect(id),
+        // Puppet's meshes and pins. After Effects keeps the meshes two hidden groups down (see
+        // `model::puppet`), and its pins in one container per kind.
+        // shortcut: every pin is listed under PosPins (Deform); split Starch / Overlap pins into StarchPins / HghtPins if a script reads those.
+        "effects" if chain.get(1).is_some_and(|f| f.match_id() == PUPPET) && (chain.len() >= 4 || id == "mesh") => match (pid, id) {
+            (PUPPET, "mesh") => "ADBE FreePin3 Mesh Atom".into(),
+            ("mesh", "triangles") => "ADBE FreePin3 Mesh Tri Count".into(),
+            ("mesh", "expansion") => "ADBE FreePin3 Mesh Expansion".into(),
+            ("mesh", "deform") => "ADBE FreePin3 PosPins".into(),
+            ("deform", "pin") => "ADBE FreePin3 PosPin Atom".into(),
+            ("pin", "position") => "ADBE FreePin3 PosPin Position".into(),
+            ("pin", "kind") => "ADBE FreePin3 PosPin Type".into(),
+            _ => own(),
+        },
+        // Paint: named match names for its parameter, strokes and their properties (see `model::PAINT_BIT`).
+        "effects" if chain.len() >= 3 && chain[1].match_id() == PAINT => match (chain.len(), pid, id) {
+            (3, _, "on_transparent") => "ADBE Paint On Transparent".into(),
+            (3, _, "brush" | "clone" | "eraser") => "ADBE Paint Atom".into(),
+            (4, _, _) => find(PAINT_STROKE, id).map(str::to_string).unwrap_or_else(own),
+            (5, "stroke_options", _) => find(PAINT_OPTIONS, id).map(str::to_string).unwrap_or_else(own),
+            (5, "transform", _) => find(PAINT_TRANSFORM, id).map(str::to_string).unwrap_or_else(own),
+            _ => own(),
+        },
         "effects" if chain.len() == 3 => {
             let fx = parent.and_then(Node::as_group);
             match fx {
@@ -666,8 +717,8 @@ mod tests {
     #[test]
     fn effect_names_are_after_effects_names() {
         let ae = ae_effects();
-        // Obsolete in After Effects without a current replacement (Puppet is added by its tool).
-        let only_obsolete = ["ADBE Color Key", "ADBE Luma Key", "ADBE FreePin3"];
+        // Obsolete in After Effects without a current replacement (Puppet and Paint are added by their tools).
+        let only_obsolete = ["ADBE Color Key", "ADBE Luma Key", "ADBE FreePin3", "ADBE Paint"];
         for (id, m) in EFFECTS {
             let Some((_, cat)) = ae.iter().find(|(n, _)| n == m) else { panic!("{id}: After Effects has no effect {m:?}") };
             assert!(!cat.contains("Obsolete") || only_obsolete.contains(m), "{id}: {m:?} is After Effects' obsolete version");

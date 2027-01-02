@@ -453,3 +453,45 @@ fn socket_edge_cases() {
     assert_eq!(o.result, json!(0), "{:?}", o.error);
     assert!(t.elapsed().as_secs_f64() < 5.0);
 }
+
+#[test]
+fn puppet_meshes_and_pins_have_after_effects_paths() {
+    let mut s = session();
+    s.execute("comp.new", json!({"name": "C", "width": 200, "height": 100, "duration": 2, "frameRate": 30})).unwrap();
+    let id = s.execute("layer.newSolid", json!({"width": 100, "height": 60, "color": [0, 0, 1]})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("puppet.addPin", json!({"layer": id, "position": [10, 30]})).unwrap();
+    s.execute("puppet.addPin", json!({"layer": id, "position": [90, 30]})).unwrap();
+    let code = "var c = app.project.activeItem, fx = c.layer(1).property('ADBE Effect Parade').property(1);
+var arap = fx.property('ADBE FreePin3 ARAP Group'), meshes = arap.property('ADBE FreePin3 Mesh Group'), m = meshes.property(1);
+var pins = m.property('ADBE FreePin3 PosPins'), pos = pins.property(2).property('ADBE FreePin3 PosPin Position');
+m.selected = true;
+var sel = c.selectedProperties.filter(function (p) { return p.matchName == 'ADBE FreePin3 Mesh Atom'; });
+pos.setValueAtTime(0, [95, 35]);
+[fx.matchName, fx.property(fx.numProperties).matchName, arap.numProperties, meshes.numProperties, m.matchName, m.propertyDepth,
+ m.parentProperty.matchName, m.parentProperty.parentProperty.parentProperty.matchName, pins.numProperties, pins.property(1).matchName,
+ pos.valueAtTime(0, false).join(','), pos.numKeys, sel.length, sel[0].name,
+ fx.arap.mesh('Mesh 1').deform('Puppet Pin 2').position.numKeys, fx.property('arap').property('Mesh').numProperties].join('|')";
+    let o = run_code(&mut s, code, "p.jsx");
+    assert!(o.error.is_none(), "{:?}", o.error);
+    assert_eq!(
+        o.result,
+        json!(
+            "ADBE FreePin3|ADBE FreePin3 ARAP Group|1|1|ADBE FreePin3 Mesh Atom|5|ADBE FreePin3 Mesh Group|ADBE FreePin3|2|ADBE FreePin3 PosPin Atom|95,35|1|1|Mesh 1|1|1"
+        )
+    );
+}
+
+#[test]
+fn a_script_switches_a_puppet_pin_between_position_and_advanced() {
+    let mut s = session();
+    s.execute("comp.new", json!({"name": "C", "width": 200, "height": 100, "duration": 2, "frameRate": 30})).unwrap();
+    let id = s.execute("layer.newSolid", json!({"width": 100, "height": 60, "color": [0, 0, 1]})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("puppet.addPin", json!({"layer": id, "position": [10, 30]})).unwrap();
+    let code =
+        "var m = app.project.activeItem.layer(1).property('ADBE Effect Parade').property(1).property('ADBE FreePin3 ARAP Group').property(1).property(1);
+function type() { return m.property('ADBE FreePin3 PosPins').property(1).property('ADBE FreePin3 PosPin Type'); }
+var seen = [type().value]; type().setValue(4); seen.push(type().value); type().setValue(1); seen.push(type().value); seen.join('|')";
+    let o = run_code(&mut s, code, "t.jsx");
+    assert!(o.error.is_none(), "{:?}", o.error);
+    assert_eq!(o.result, json!("1|4|1"));
+}

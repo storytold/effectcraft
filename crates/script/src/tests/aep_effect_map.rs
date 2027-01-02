@@ -24,7 +24,7 @@ const ONLY_IN_AEP_MAP: &[&str] = &[
 ];
 
 /// How many `EFFECTS` entries the AEP importer does not convert (it reports them as unmapped).
-const ONLY_IN_SCRIPT_NAMES: usize = 85;
+const ONLY_IN_SCRIPT_NAMES: usize = 86;
 
 #[test]
 fn effect_names_agree_with_the_aep_effect_map() {

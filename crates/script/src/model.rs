@@ -329,7 +329,133 @@ fn indexed_parade(g: &PropGroup) -> bool {
     matches!(g.match_id.as_str(), "effects" | "masks" | "contents" | "animators" | "selectors" | "layerStyles" | "motionTrackers")
 }
 
+/// After Effects keeps Puppet's meshes two groups below the effect (`ADBE FreePin3 ARAP Group` >
+/// `ADBE FreePin3 Mesh Group` > the meshes); EffectCraft keeps them on the effect. Scripts see the
+/// two groups under the effect's uid with one of these bits set.
+const ARAP_BIT: u64 = 1 << 50;
+const MESHES_BIT: u64 = 1 << 51;
+
+fn is_puppet(n: &Node) -> bool {
+    matches!(n.as_group().map(|g| &g.kind), Some(GroupKind::Effect { effect }) if effect == matchnames::PUPPET)
+}
+
+/// The Puppet effect a virtual uid stands for, and the group's level (1 ARAP Group, 2 Mesh Group).
+fn puppet_virtual(l: &Layer, uid: u64) -> Option<(&PropGroup, u8)> {
+    let (fx, level) = if uid & MESHES_BIT != 0 {
+        (uid & !MESHES_BIT, 2)
+    } else if uid & ARAP_BIT != 0 {
+        (uid & !ARAP_BIT, 1)
+    } else {
+        return None;
+    };
+    let g = l.props.find_group(fx)?;
+    matches!(&g.kind, GroupKind::Effect { effect } if effect == matchnames::PUPPET).then_some((g, level))
+}
+
+/// A Puppet effect's children as After Effects numbers them: its parameters, then the ARAP Group.
+fn puppet_children(fx: &PropGroup) -> Vec<u64> {
+    matchnames::numbered(fx).into_iter().filter(|n| n.match_id() != "mesh").map(Node::uid).chain([fx.uid | ARAP_BIT]).collect()
+}
+
+/// After Effects keeps Paint's strokes in a group under the effect (`ADBE Paint Group`), and
+/// shows each stroke's span as one `ADBE Paint Duration` value `[start, duration]`; EffectCraft
+/// keeps the strokes on the effect and the span as hidden `in` / `out` times. Scripts see the
+/// group under the effect's uid with PAINT_BIT, and the span under the stroke's with SPAN_BIT.
+/// (Bits stay below 2^53: uids travel through JavaScript numbers.)
+const PAINT_BIT: u64 = 1 << 52;
+const SPAN_BIT: u64 = 1 << 49;
+
+fn is_paint_group(g: &PropGroup) -> bool {
+    matches!(&g.kind, GroupKind::Effect { effect } if effect == effectcraft_effects::paint::ID)
+}
+
+fn is_paint(n: &Node) -> bool {
+    n.as_group().is_some_and(is_paint_group)
+}
+
+fn is_stroke(n: &Node) -> bool {
+    matches!(n.match_id(), "brush" | "clone" | "eraser") && n.as_group().is_some()
+}
+
+/// A Paint effect's children as After Effects numbers them: its parameter, then the Paint Group.
+fn paint_children(fx: &PropGroup) -> Vec<u64> {
+    matchnames::numbered(fx).into_iter().filter(|n| !is_stroke(n)).map(Node::uid).chain([fx.uid | PAINT_BIT]).collect()
+}
+
+/// A stroke's children as After Effects numbers them: Transfer Mode, Duration (virtual), Path,
+/// Stroke Options, Transform (the span's own times stay hidden).
+fn stroke_children(s: &PropGroup) -> Vec<u64> {
+    let id = |m: &str| s.children.iter().find(|n| n.match_id() == m).map(Node::uid);
+    [id("mode"), Some(s.uid | SPAN_BIT), id("path"), id("stroke_options"), id("transform")].into_iter().flatten().collect()
+}
+
+/// The Paint Group of a Paint effect for a PAINT_BIT uid.
+fn paint_group_virtual(l: &Layer, uid: u64) -> Option<&PropGroup> {
+    (uid & PAINT_BIT != 0).then(|| l.props.find_group(uid & !PAINT_BIT)).flatten().filter(|g| is_paint_group(g))
+}
+
+fn paint_virtual_json(c: &Comp, l: &Layer, uid: u64) -> Option<R> {
+    if let Some(fx) = paint_group_virtual(l, uid) {
+        let depth = node_json(c, l, fx.uid).ok()?["depth"].as_u64().unwrap_or(0) + 1;
+        let kids: Vec<u64> = fx.children.iter().filter(|n| is_stroke(n)).map(Node::uid).collect();
+        return Some(Ok(json!({
+            "uid": uid, "kind": "group", "name": "Paint", "matchName": "ADBE Paint Group", "matchId": "ADBE Paint Group",
+            "index": paint_children(fx).len(), "depth": depth, "parent": fx.uid, "isLayer": false, "isEffect": false, "isMask": false,
+            "numProperties": kids.len(), "children": kids, "propertyType": "INDEXED_GROUP", "enabled": true, "canSetEnabled": false, "instance": false,
+        })));
+    }
+    if uid & SPAN_BIT == 0 {
+        return None;
+    }
+    let s = l.props.find_group(uid & !SPAN_BIT)?;
+    let (start, end) = (s.get("in")?, s.get("out")?);
+    let mut o = node_json(c, l, start.uid).ok()?;
+    o["uid"] = json!(uid);
+    o["name"] = json!("Duration");
+    o["matchName"] = json!("ADBE Paint Duration");
+    o["matchId"] = json!("ADBE Paint Duration");
+    o["index"] = json!(2);
+    o["parent"] = json!(s.uid);
+    o["valueType"] = json!("TwoD");
+    o["type"] = json!("vec2");
+    o["dims"] = json!(2);
+    o["hidden"] = json!(false);
+    o["canSetExpression"] = json!(false);
+    o["canVaryOverTime"] = json!(false);
+    o["paintSpan"] = json!([start.uid, end.uid]);
+    Some(Ok(o))
+}
+
+/// A stroke's span as `[start, duration]` (layer seconds), for SPAN_BIT uids.
+fn paint_span(l: &Layer, uid: u64) -> Option<J> {
+    let s = l.props.find_group(uid & !SPAN_BIT).filter(|_| uid & SPAN_BIT != 0)?;
+    let (a, b) = (s.get("in")?.value.as_f64(), s.get("out")?.value.as_f64());
+    Some(json!([a, b - a]))
+}
+
+fn puppet_virtual_json(c: &Comp, l: &Layer, fx: &PropGroup, level: u8) -> R {
+    let depth = node_json(c, l, fx.uid)?["depth"].as_u64().unwrap_or(0) + u64::from(level);
+    let (uid, name, match_name, parent, index, children, kind) = if level == 1 {
+        let index = puppet_children(fx).len();
+        (fx.uid | ARAP_BIT, "arap", "ADBE FreePin3 ARAP Group", fx.uid, index, vec![fx.uid | MESHES_BIT], "NAMED_GROUP")
+    } else {
+        let meshes = fx.children.iter().filter(|n| n.match_id() == "mesh").map(Node::uid).collect();
+        (fx.uid | MESHES_BIT, "Mesh", "ADBE FreePin3 Mesh Group", fx.uid | ARAP_BIT, 1, meshes, "INDEXED_GROUP")
+    };
+    Ok(json!({
+        "uid": uid, "kind": "group", "name": name, "matchName": match_name, "matchId": match_name, "index": index, "depth": depth,
+        "parent": parent, "isLayer": false, "isEffect": false, "isMask": false, "numProperties": children.len(), "children": children,
+        "propertyType": kind, "enabled": true, "canSetEnabled": false, "instance": false,
+    }))
+}
+
 fn node_json(c: &Comp, l: &Layer, uid: u64) -> R {
+    if let Some((fx, level)) = puppet_virtual(l, uid) {
+        return puppet_virtual_json(c, l, fx, level);
+    }
+    if let Some(r) = paint_virtual_json(c, l, uid) {
+        return r;
+    }
     if uid == 0 || uid == l.props.uid {
         // After Effects' count (every slot, used or not); 3D model layers count their own groups.
         let n = ae_order::ae_count(l).unwrap_or(l.props.children.len());
@@ -344,13 +470,32 @@ fn node_json(c: &Comp, l: &Layer, uid: u64) -> R {
     let node = *ch.last().ok_or("bad property")?;
     let parent_group: &PropGroup = if ch.len() >= 2 { ch[ch.len() - 2].as_group().ok_or("bad tree")? } else { &l.props };
     let top = if ch.len() == 1 { ae_order::ae_index(l, node.match_id()) } else { None };
-    let index = top.unwrap_or_else(|| matchnames::number_of(parent_group, uid).unwrap_or(0));
-    let parent_uid = if ch.len() >= 2 { ch[ch.len() - 2].uid() } else { l.props.uid };
+    let mut index = top.unwrap_or_else(|| matchnames::number_of(parent_group, uid).unwrap_or(0));
+    let mut parent_uid = if ch.len() >= 2 { ch[ch.len() - 2].uid() } else { l.props.uid };
+    let mut depth = ch.len();
+    // Inside a Puppet mesh: two more levels, and a mesh's parent is the Mesh Group (see ARAP_BIT).
+    if let Some(m) = ch.iter().position(|n| n.match_id() == "mesh").filter(|m| m.checked_sub(1).is_some_and(|f| is_puppet(ch[f]))) {
+        depth += 2;
+        if m + 1 == ch.len() {
+            parent_uid = parent_group.uid | MESHES_BIT;
+            index = parent_group.children.iter().filter(|n| n.match_id() == "mesh").position(|n| n.uid() == uid).map_or(0, |i| i + 1);
+        }
+    }
+    // Inside a Paint effect: strokes sit one level down, in the Paint Group (see PAINT_BIT).
+    if ch.len() >= 3 && is_paint(ch[1]) && is_stroke(ch[2]) {
+        depth += 1;
+        if ch.len() == 3 {
+            parent_uid = ch[1].uid() | PAINT_BIT;
+            index = parent_group.children.iter().filter(|n| is_stroke(n)).position(|n| n.uid() == uid).map_or(0, |i| i + 1);
+        } else if ch.len() == 4 {
+            index = ch[2].as_group().map(stroke_children).and_then(|k| k.iter().position(|&k| k == uid)).map_or(index, |i| i + 1);
+        }
+    }
     let match_name = matchnames::node(&ch);
     let instance_parent = indexed_parade(parent_group) && ch.len() >= 2 || (ch.len() == 2 && ch[0].match_id() == "contents");
     let mut o = json!({
         "uid": uid, "name": node.name(), "matchName": match_name, "matchId": node.match_id(), "index": index,
-        "depth": ch.len(), "parent": parent_uid, "isLayer": false,
+        "depth": depth, "parent": parent_uid, "isLayer": false,
         "isEffect": matches!(node.as_group().map(|g| &g.kind), Some(GroupKind::Effect { .. })),
         "isMask": matches!(node.as_group().map(|g| &g.kind), Some(GroupKind::Mask { .. })),
     });
@@ -358,8 +503,17 @@ fn node_json(c: &Comp, l: &Layer, uid: u64) -> R {
         Node::Group(g) => {
             let instance = matches!(g.kind, GroupKind::Indexed | GroupKind::Effect { .. } | GroupKind::Mask { .. } | GroupKind::Tracker { .. });
             o["kind"] = json!("group");
-            o["numProperties"] = json!(g.children.len());
-            o["children"] = json!(matchnames::numbered(g).into_iter().map(Node::uid).collect::<Vec<_>>());
+            let kids: Vec<u64> = if is_puppet(node) {
+                puppet_children(g)
+            } else if is_paint(node) {
+                paint_children(g)
+            } else if ch.len() == 3 && is_paint(ch[1]) && is_stroke(node) {
+                stroke_children(g)
+            } else {
+                matchnames::numbered(g).into_iter().map(Node::uid).collect()
+            };
+            o["numProperties"] = json!(kids.len());
+            o["children"] = json!(kids);
             o["propertyType"] = json!(if indexed_parade(g) { "INDEXED_GROUP" } else { "NAMED_GROUP" });
             o["enabled"] = json!(g.enabled);
             o["canSetEnabled"] = json!(instance);
@@ -488,8 +642,38 @@ fn find_child<'a>(l: &'a Layer, g: &'a PropGroup, k: &str, depth: u8) -> Option<
 fn child(s: &Session, a: &J) -> R {
     let (_, c, l) = layer_of(s, a)?;
     let uid = u(a, "uid").unwrap_or(0);
-    let g: &PropGroup = if uid == 0 || uid == l.props.uid { &l.props } else { l.props.find_group(uid).ok_or("not a property group")? };
     let key = a.get("key").cloned().unwrap_or(J::Null);
+    // Puppet's ARAP Group and Mesh Group (see ARAP_BIT), and the effect's own numbering.
+    let puppet_kid = |kids: Vec<u64>| -> R {
+        let found = match &key {
+            J::Number(n) => n.as_u64().and_then(|i| kids.get(usize::try_from(i).ok()?.checked_sub(1)?).copied()),
+            J::String(k) => kids.into_iter().find(|&k2| {
+                node_json(c, l, k2).is_ok_and(|j| j["matchName"] == *k || j["matchId"] == *k || j["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(k)))
+            }),
+            _ => None,
+        };
+        found.map_or(Ok(J::Null), |k| node_json(c, l, k))
+    };
+    if let Some(fx) = paint_group_virtual(l, uid) {
+        return puppet_kid(fx.children.iter().filter(|n| is_stroke(n)).map(Node::uid).collect());
+    }
+    if let Some(g) = l.props.find_group(uid) {
+        if is_paint_group(g) {
+            return puppet_kid(paint_children(g));
+        }
+        if chain(l, uid).is_some_and(|ch| ch.len() == 3 && is_paint(ch[1]) && is_stroke(ch[2])) {
+            return puppet_kid(stroke_children(g));
+        }
+    }
+    if let Some((fx, level)) = puppet_virtual(l, uid) {
+        return puppet_kid(if level == 1 { vec![fx.uid | MESHES_BIT] } else { fx.children.iter().filter(|n| n.match_id() == "mesh").map(Node::uid).collect() });
+    }
+    if let Some(fx) = l.props.find_group(uid).filter(|g| matches!(&g.kind, GroupKind::Effect { effect } if effect == matchnames::PUPPET))
+        && (key.is_number() || matches!(key.as_str(), Some("arap" | "ADBE FreePin3 ARAP Group")))
+    {
+        return puppet_kid(puppet_children(fx));
+    }
+    let g: &PropGroup = if uid == 0 || uid == l.props.uid { &l.props } else { l.props.find_group(uid).ok_or("not a property group")? };
     // A layer's numbers and match names are After Effects' (Marker is 1, unused groups keep their
     // slot and resolve to the same empty group by number or by match name).
     let slot = match &key {
@@ -548,6 +732,9 @@ fn text_json(d: &TextDoc) -> J {
 fn value(s: &Session, a: &J) -> R {
     let (cid, c, l) = layer_of(s, a)?;
     let uid = u(a, "uid").ok_or("missing uid")?;
+    if let Some(v) = paint_span(l, uid) {
+        return Ok(v);
+    }
     let p = l.props.find(uid).ok_or("the property no longer exists (it was deleted)")?;
     let t = f(a, "time").map(Tick::from_seconds_f64).unwrap_or_else(|| s.time_of(cid));
     let pre = a.get("pre").and_then(J::as_bool).unwrap_or(false);
@@ -587,6 +774,9 @@ fn interp(i: Interp) -> &'static str {
 fn keys(s: &Session, a: &J) -> R {
     let (_, c, l) = layer_of(s, a)?;
     let uid = u(a, "uid").ok_or("missing uid")?;
+    if paint_span(l, uid).is_some() {
+        return Ok(json!([]));
+    }
     let p = l.props.find(uid).ok_or("the property no longer exists (it was deleted)")?;
     let field = a.get("field").and_then(J::as_str);
     match field {

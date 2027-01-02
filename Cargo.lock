@@ -3557,6 +3557,7 @@ dependencies = [
  "boa_engine",
  "craft-time",
  "effectcraft-aep",
+ "effectcraft-effects",
  "effectcraft-engine",
  "effectcraft-expr",
  "effectcraft-keyframe",

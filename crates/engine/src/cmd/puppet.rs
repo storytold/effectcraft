@@ -14,7 +14,7 @@ use effectcraft_effects::puppet::{self, MeshOpts, PinKind};
 use effectcraft_effects::{Buf, Params};
 use effectcraft_keyframe::{Keyframe, Value as KV};
 use effectcraft_project::build::Ids;
-use effectcraft_project::{ItemId, Layer, LayerId, Node, PropGroup, Uid};
+use effectcraft_project::{ItemId, Layer, LayerId, Node, Project, PropGroup, Uid};
 use effectcraft_render::{EvalCtx, RenderOpts, Renderer};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
@@ -380,21 +380,6 @@ fn select_pins(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "pins": selected_pins(s).iter().map(|(_, u)| *u).collect::<Vec<_>>() }))
 }
 
-fn with_pin<T>(s: &mut Session, p: &Value, cmd: &str, label: &str, f: impl FnOnce(&mut PropGroup, Tick) -> Result<T>) -> Result<T> {
-    let (cid, lid) = layer_p(s, p, cmd)?;
-    let key = p.get("pin").cloned().ok_or_else(|| bad(cmd, "missing `pin` (uid or name)"))?;
-    let uid = pin_uid(s, cid, lid, &key, cmd)?;
-    let t = snapped(s, cid, p)?;
-    let lt = layer_time(s, cid, lid, t)?;
-    s.edit(label, merge_p(p), |proj, st| {
-        let l = layer_mut(proj, cid, lid)?;
-        let g = l.props.find_group_mut(uid).ok_or_else(|| bad(cmd, "pin gone"))?;
-        let r = f(g, lt)?;
-        st.selected_props = vec![(lid, uid)];
-        Ok(r)
-    })
-}
-
 /// The Puppet effect that holds pin `pin` when it is a Starch or Overlap pin (decided from the
 /// stored kind, before any deformation is evaluated).
 fn resting_pin_effect(s: &Session, cid: ItemId, lid: LayerId, pin: Uid) -> Option<Uid> {
@@ -522,6 +507,32 @@ fn rehome_pin(props: &mut PropGroup, pin: Uid, mesh: Uid) -> Option<()> {
     Some(())
 }
 
+/// Turns a Position pin into an Advanced one (adds Scale and Rotation) or back (drops them).
+fn set_pin_kind(proj: &mut Project, st: &mut crate::EditorState, cid: ItemId, lid: LayerId, uid: Uid, to: PinKind) -> Result<()> {
+    let cmd = "puppet.setPin";
+    let mut next = proj.next_id;
+    super::prop_groups::remove_and_deselect(st, layer_mut(proj, cid, lid)?, |l| {
+        let g = l.props.find_group_mut(uid).ok_or_else(|| bad(cmd, "pin gone"))?;
+        let stored = g.get_mut("kind").ok_or_else(|| bad(cmd, "pin has no kind"))?;
+        let from = PinKind::from_index(stored.value.as_enum());
+        if !from.moves() {
+            return Err(bad(cmd, "only Position and Advanced pins can change kind"));
+        }
+        if from == to {
+            return Ok(());
+        }
+        stored.value = KV::Enum(to.index());
+        g.children.retain(|c| !matches!(c.match_id(), "scale" | "rotation"));
+        if to == PinKind::Advanced {
+            let fresh = puppet::pin_group(&mut Ids(&mut next), "", to, [0.0; 2]);
+            g.children.extend(fresh.children.into_iter().filter(|c| matches!(c.match_id(), "scale" | "rotation")));
+        }
+        Ok(())
+    })?;
+    proj.next_id = next;
+    Ok(())
+}
+
 fn set_pin(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "puppet.setPin";
     let fields: Vec<(&str, KV)> = [("scale", "scale"), ("rotation", "rotation"), ("amount", "amount"), ("extent", "extent"), ("inFront", "in_front")]
@@ -529,14 +540,30 @@ fn set_pin(s: &mut Session, p: &Value) -> Result<Value> {
         .filter_map(|(k, m)| f_p(p, k).map(|v| (*m, KV::Scalar(v))))
         .chain(pt(p.get("position")).map(|v| ("position", KV::Vec2(v))))
         .collect();
-    if fields.is_empty() {
-        return Err(bad(cmd, "nothing to set (position, scale, rotation, amount, extent, inFront)"));
+    let kind = match p.get("kind").and_then(Value::as_str) {
+        Some(k) => Some(PinKind::from_name(k).filter(|k| k.moves()).ok_or_else(|| bad(cmd, "`kind` must be position or advanced"))?),
+        None => None,
+    };
+    if kind.is_none() && fields.is_empty() {
+        return Err(bad(cmd, "nothing to set (kind, position, scale, rotation, amount, extent, inFront)"));
     }
-    with_pin(s, p, cmd, "Edit Puppet Pin", |g, lt| {
+    let (cid, lid) = layer_p(s, p, cmd)?;
+    let uid = pin_uid(s, cid, lid, p.get("pin").ok_or_else(|| bad(cmd, "missing `pin` (uid or name)"))?, cmd)?;
+    let t = snapped(s, cid, p)?;
+    let lt = layer_time(s, cid, lid, t)?;
+    s.edit("Edit Puppet Pin", merge_p(p), |proj, st| {
+        if let Some(to) = kind {
+            set_pin_kind(proj, st, cid, lid, uid, to)?;
+        }
+        if fields.is_empty() {
+            return Ok(());
+        }
+        let g = layer_mut(proj, cid, lid)?.props.find_group_mut(uid).ok_or_else(|| bad(cmd, "pin gone"))?;
         for (m, v) in fields {
             let pr = g.get_mut(m).ok_or_else(|| bad(cmd, format!("this pin has no `{m}`")))?;
             pr.set_value_at(lt, v);
         }
+        st.selected_props = vec![(lid, uid)];
         Ok(())
     })?;
     Ok(Value::Null)
@@ -881,7 +908,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Puppet Pin",
             [],
             None,
-            "{layer?, pin: uid | name, position?, scale? (%), rotation? (°), amount? (%), extent? (px), inFront?, time? | frame?, merge?}",
+            "{layer?, pin: uid | name, kind?: position | advanced, position?, scale? (%), rotation? (°), amount? (%), extent? (px), inFront?, time? | frame?, merge?}",
             has_comp,
             set_pin
         ),
