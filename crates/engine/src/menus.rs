@@ -658,6 +658,7 @@ File
     Solid... | file.replaceWithSolid
     With Layered Comp | file.replaceWithLayeredComp
   Reload Footage | file.reloadFootage
+  Read Color from File | file.readFootageColor
   Reveal in Finder | file.revealInFinder
   ---
   Project Settings... | file.projectSettings

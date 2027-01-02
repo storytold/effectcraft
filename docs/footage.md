@@ -277,6 +277,9 @@ including files overwritten at the same path and byte size.
   When locating moved files, EffectCraft leaves an MPEG-2 item missing if the candidate cannot
   use its saved picture timing. Use File ▸ Replace Footage on that item to accept different
   timing.
+- **File ▸ Read Color from File** (`file.readFootageColor`) gives selected movie footage the colour
+  profile its file would import with, as one undo step. A reload keeps the saved profile, so footage
+  saved with another one takes the file's only through this command.
 - **File ▸ Reload Footage** (Ctrl+Alt+L) reads the files again. A sequence picks up frames
   added to its folder (a render still in progress) and keeps its interpretation, except a
   colour profile read from the file (an ACES OpenEXR's), which follows the first frame as it is

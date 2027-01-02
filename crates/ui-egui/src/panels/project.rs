@@ -946,6 +946,7 @@ fn item_menu(
         crate::menus::submenu_at(app, ui, &["File", "Interpret Footage"], &mut chosen);
         crate::menus::submenu_at(app, ui, &["File", "Replace Footage"], &mut chosen);
         crate::menus::entry_for(app, ui, "file.reloadFootage", &mut chosen);
+        crate::menus::entry_for(app, ui, "file.readFootageColor", &mut chosen);
         crate::menus::entry_for(app, ui, "file.revealInFinder", &mut chosen);
         actions.extend(chosen);
     }

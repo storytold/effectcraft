@@ -682,6 +682,11 @@ impl effectcraft_engine::Importer for WebImporter {
     fn can_refresh_picture_source(&self, path: &str) -> bool {
         get(path).is_some_and(|bytes| effectcraft_media::probe_picture_clock_bytes(path, bytes).is_ok())
     }
+    fn probe_color(&self, path: &str, picture: bool) -> Result<Footage, String> {
+        // Not `probe_bytes`, which installs what it reads in the pool.
+        let bytes = get(path).ok_or_else(|| format!("{path}: not loaded (import it with File ▸ Import or drop it on the page)"))?;
+        effectcraft_media::probe_bytes_noting_with_origin(path, bytes, picture).map(|(footage, _)| footage).map_err(|e| e.to_string())
+    }
     fn probe_with_origin(&self, path: &str, mpeg_picture_clock: bool) -> Result<Footage, String> {
         self.probe_bytes(path, Some(mpeg_picture_clock), path).map(|(footage, _)| footage)
     }

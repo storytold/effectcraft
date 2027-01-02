@@ -219,6 +219,7 @@ fn client_roots_block_inferred_footage_reads_only_when_bridged() {
         ("file.replaceFootage", json!({"item": 1, "path": path})),
         ("file.relinkFootage", json!({"folder": root, "dryRun": true})),
         ("file.reloadFootage", json!({"item": 1})),
+        ("file.readFootageColor", json!({"item": 1})),
         ("footage.reloadChanged", json!({})),
         ("file.open", json!({"path": root.join("cut.ecproj")})),
         ("file.openRecent", json!({"path": root.join("cut.ecproj")})),
