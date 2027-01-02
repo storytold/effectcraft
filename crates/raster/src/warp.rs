@@ -75,10 +75,23 @@ pub fn composite_warp_changed(dst: &mut Image, src: &Image, m: &Mat3, opts: &War
     composite_warp_impl(dst, &mut WarpSource::new(src), m, opts, true, None, quantize)
 }
 
+/// Where and how much [`accumulate_warp_at`] adds.
+#[derive(Clone, Copy)]
+struct Accumulate {
+    weight: f32,
+    origin: [u32; 2],
+}
+
 /// `dst += warp(src) · weight` (plain sum, no blending): motion-blur sub-samples accumulate
 /// straight into one buffer instead of one full-size image per sample.
 pub fn accumulate_warp(dst: &mut Image, src: &Image, m: &Mat3, sampling: Sampling, weight: f32) {
     WarpSource::new(src).accumulate(dst, m, sampling, weight);
+}
+
+/// [`accumulate_warp`] into a part of the destination, whose first pixel is the pixel `origin` of
+/// the whole. When it holds all that the warp draws, its pixels are exactly those of the whole.
+pub fn accumulate_warp_at(dst: &mut Image, origin: [u32; 2], src: &Image, m: &Mat3, sampling: Sampling, weight: f32) {
+    WarpSource::new(src).accumulate_at(dst, origin, m, sampling, weight);
 }
 
 /// Choose the box-filter depth and map the inverse into that level's pixel space.
@@ -131,18 +144,13 @@ impl<'a> WarpSource<'a> {
 
     /// Like [`accumulate_warp`], reusing levels across samples of this source.
     pub fn accumulate(&mut self, dst: &mut Image, m: &Mat3, sampling: Sampling, weight: f32) {
+        self.accumulate_at(dst, [0, 0], m, sampling, weight);
+    }
+
+    /// Like [`accumulate_warp_at`], reusing levels across samples of this source.
+    pub fn accumulate_at(&mut self, dst: &mut Image, origin: [u32; 2], m: &Mat3, sampling: Sampling, weight: f32) {
         let opts = WarpOpts { sampling, ..Default::default() };
-        if m.is_affine() && m.inverse().is_some_and(|i| i.is_affine()) {
-            composite_warp_impl(dst, self, m, &opts, true, Some(weight), None);
-            return;
-        }
-        let mut tmp = Image::new(dst.width, dst.height);
-        composite_warp(&mut tmp, self.src, m, &opts);
-        dst.data.par_iter_mut().zip(tmp.data.par_iter()).for_each(|(d, s)| {
-            for c in 0..4 {
-                d[c] += s[c] * weight;
-            }
-        });
+        composite_warp_impl(dst, self, m, &opts, true, Some(Accumulate { weight, origin }), None);
     }
 }
 
@@ -270,6 +278,8 @@ struct AffineRows {
     opacity: f32,
     quantize: Option<f32>,
     bounds: [usize; 4],
+    /// The pixel of the canvas (of `bounds`) that is the destination's first.
+    origin: [usize; 2],
 }
 
 /// Blend visible source samples and return the rectangle of changed pixels.
@@ -281,7 +291,7 @@ fn affine_rows(
     rows: AffineRows,
     blend: impl Fn(Px, Px, u32, u32) -> Px + Sync,
 ) -> [usize; 4] {
-    let AffineRows { sampling, opacity: op, quantize, bounds: [x0, x1, y0, y1] } = rows;
+    let AffineRows { sampling, opacity: op, quantize, bounds: [x0, x1, y0, y1], origin: [ox, oy] } = rows;
     let levels = quantize.map(|l| (l, 1.0 / l));
     let w = dst.width as usize;
     let m = inv.0;
@@ -297,9 +307,10 @@ fn affine_rows(
     dst.data
         .par_chunks_mut(w)
         .enumerate()
-        .skip(y0)
+        .skip(y0 - oy)
         .take(y1 - y0)
-        .map(|(y, row)| {
+        .map(|(j, row)| {
+            let y = j + oy;
             let mut changed = RowSpan::NONE;
             let fy = y as f64 + 0.5;
             let p0 = vec2(m[0][0] * (x0 as f64 + 0.5) + m[0][1] * fy + m[0][2], m[1][0] * (x0 as f64 + 0.5) + m[1][1] * fy + m[1][2]);
@@ -332,9 +343,10 @@ fn affine_rows(
                             *c *= op;
                         }
                     }
-                    row[x] = blend(row[x], s, x as u32, y as u32);
+                    let d = &mut row[x - ox];
+                    *d = blend(*d, s, x as u32, y as u32);
                     if let Some((l, inv)) = levels {
-                        crate::quantize_px(&mut row[x], l, inv);
+                        crate::quantize_px(d, l, inv);
                     }
                     changed.add(x);
                 }
@@ -362,9 +374,10 @@ fn affine_rows(
                             *c *= op;
                         }
                     }
-                    row[x] = blend(row[x], s, x as u32, y as u32);
+                    let d = &mut row[x - ox];
+                    *d = blend(*d, s, x as u32, y as u32);
                     if let Some((l, inv)) = levels {
-                        crate::quantize_px(&mut row[x], l, inv);
+                        crate::quantize_px(d, l, inv);
                     }
                     changed.add(x);
                 }
@@ -400,7 +413,7 @@ fn composite_warp_impl(
     m: &Mat3,
     opts: &WarpOpts,
     allow_fast: bool,
-    accumulate: Option<f32>,
+    accumulate: Option<Accumulate>,
     quantize: Option<f32>,
 ) -> Option<[u32; 4]> {
     if dst.is_empty() || opts.opacity <= 0.0 {
@@ -412,7 +425,9 @@ fn composite_warp_impl(
     }
     let Some(mut inv) = m.inverse() else { return miss(dst, opts.mode, opts.clip) };
     let bounds = m.map_rect(&Rect::from_size(src.width as f64, src.height as f64)).inflate(1.0).round_out();
-    let full = Rect::from_size(dst.width as f64, dst.height as f64);
+    let [ox, oy] = accumulate.map_or([0; 2], |a| a.origin.map(|v| v as usize));
+    let (right, bottom) = (ox as f64 + dst.width as f64, oy as f64 + dst.height as f64);
+    let full = Rect::new(ox as f64, oy as f64, right, bottom);
     let mut area = bounds.intersect(&full);
     if let Some(c) = opts.clip {
         area = area.intersect(&c);
@@ -421,43 +436,36 @@ fn composite_warp_impl(
         return miss(dst, opts.mode, opts.clip);
     }
     let (img, tiles) = source.level(m, &mut inv);
-    let (x0, x1) = (area.x0.max(0.0) as usize, area.x1.min(dst.width as f64) as usize);
-    let (y0, y1) = (area.y0.max(0.0) as usize, area.y1.min(dst.height as f64) as usize);
+    let (x0, x1) = (area.x0.max(0.0) as usize, area.x1.min(right) as usize);
+    let (y0, y1) = (area.y0.max(0.0) as usize, area.y1.min(bottom) as usize);
     let w = dst.width as usize;
     let affine = inv.is_affine();
     let mode = opts.mode;
     let op = opts.opacity;
     let changed = |r: [usize; 4]| Some(r.map(|v| v.min(u32::MAX as usize) as u32));
-    if let Some(k) = accumulate
+    let rows = |opacity, quantize| AffineRows { sampling: opts.sampling, opacity, quantize, bounds: [x0, x1, y0, y1], origin: [ox, oy] };
+    if let Some(Accumulate { weight: k, .. }) = accumulate
         && affine
     {
-        let r =
-            affine_rows(dst, img, tiles, &inv, AffineRows { sampling: opts.sampling, opacity: 1.0, quantize: None, bounds: [x0, x1, y0, y1] }, |d, s, _, _| {
-                [d[0] + s[0] * k, d[1] + s[1] * k, d[2] + s[2] * k, d[3] + s[3] * k]
-            });
+        let r = affine_rows(dst, img, tiles, &inv, rows(1.0, None), |d, s, _, _| [d[0] + s[0] * k, d[1] + s[1] * k, d[2] + s[2] * k, d[3] + s[3] * k]);
         return changed(r);
     }
     if allow_fast && affine && !mode.is_stencil() {
         let r = match mode {
-            BlendMode::Normal => {
-                affine_rows(dst, img, tiles, &inv, AffineRows { sampling: opts.sampling, opacity: op, quantize, bounds: [x0, x1, y0, y1] }, |d, s, _, _| {
-                    let k = 1.0 - s[3];
-                    [s[0] + d[0] * k, s[1] + d[1] * k, s[2] + d[2] * k, s[3] + d[3] * k]
-                })
-            }
+            BlendMode::Normal => affine_rows(dst, img, tiles, &inv, rows(op, quantize), |d, s, _, _| {
+                let k = 1.0 - s[3];
+                [s[0] + d[0] * k, s[1] + d[1] * k, s[2] + d[2] * k, s[3] + d[3] * k]
+            }),
             BlendMode::Dissolve | BlendMode::DancingDissolve => {
                 let seed = opts.seed;
-                affine_rows(dst, img, tiles, &inv, AffineRows { sampling: opts.sampling, opacity: op, quantize, bounds: [x0, x1, y0, y1] }, |d, s, x, y| {
-                    blend_pixel(mode, d, s, hash_noise(x, y, seed))
-                })
+                affine_rows(dst, img, tiles, &inv, rows(op, quantize), |d, s, x, y| blend_pixel(mode, d, s, hash_noise(x, y, seed)))
             }
-            _ => affine_rows(dst, img, tiles, &inv, AffineRows { sampling: opts.sampling, opacity: op, quantize, bounds: [x0, x1, y0, y1] }, |d, s, _, _| {
-                blend_pixel(mode, d, s, 0.5)
-            }),
+            _ => affine_rows(dst, img, tiles, &inv, rows(op, quantize), |d, s, _, _| blend_pixel(mode, d, s, 0.5)),
         };
         return changed(r);
     }
-    dst.data.par_chunks_mut(w).enumerate().skip(y0).take(y1 - y0).for_each(|(y, row)| {
+    dst.data.par_chunks_mut(w).enumerate().skip(y0 - oy).take(y1 - y0).for_each(|(j, row)| {
+        let y = j + oy;
         let fy = y as f64 + 0.5;
         let mut sp = inv.apply(vec2(x0 as f64 + 0.5, fy));
         let step = inv.apply_vec(vec2(1.0, 0.0));
@@ -481,6 +489,13 @@ fn composite_warp_impl(
                 Sampling::Bicubic => img.sample_bicubic(p.x, p.y),
             };
             if s[3] <= 0.0 && !mode.is_stencil() {
+                continue;
+            }
+            if let Some(Accumulate { weight: k, .. }) = accumulate {
+                let d = &mut row[x - ox];
+                for c in 0..4 {
+                    d[c] += s[c] * k;
+                }
                 continue;
             }
             if op < 1.0 {
@@ -752,6 +767,28 @@ mod tests {
         for (p, q) in fast.data.iter().zip(&slow.data) {
             for c in 0..4 {
                 assert!((p[c] - q[c]).abs() < 1e-4, "{p:?} vs {q:?}");
+            }
+        }
+    }
+
+    /// Motion blur sums a layer's sub-samples in the part of the canvas they cover.
+    #[test]
+    fn a_part_accumulates_exactly_the_pixels_of_the_whole() {
+        let src = test_image(30, 20, 11);
+        let place = |x, y| Mat3::translate(vec2(x, y));
+        let persp = Mat3::square_to_quad([vec2(35.0, 14.0), vec2(70.0, 12.0), vec2(74.0, 50.0), vec2(32.0, 45.0)]) * Mat3::scale(vec2(1.0 / 30.0, 1.0 / 20.0));
+        let mats = [place(33.3, 21.7), place(60.0, 20.0) * Mat3::rotate_deg(33.0), place(41.0, 30.5) * Mat3::scale(vec2(0.2, 0.3)), persp];
+        for sampling in [Sampling::Nearest, Sampling::Bilinear, Sampling::Bicubic] {
+            for m in &mats {
+                let mut whole = Image::new(100, 70);
+                composite_warp(&mut whole, &src, m, &WarpOpts { sampling, ..Default::default() });
+                let mut part = Image::new(70, 60);
+                accumulate_warp_at(&mut part, [25, 7], &src, m, sampling, 0.3);
+                assert!(part.data.iter().any(|p| p[3] > 0.0));
+                for (i, p) in whole.data.iter().enumerate() {
+                    let (x, y) = (i as i64 % 100, i as i64 / 100);
+                    assert_eq!(part.get(x - 25, y - 7), p.map(|c| c * 0.3), "{sampling:?} {m:?} at ({x}, {y})");
+                }
             }
         }
     }

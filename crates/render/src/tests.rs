@@ -19,6 +19,7 @@ mod guides;
 mod mask_blur;
 mod mask_expansion;
 mod mask_feather;
+mod motion_blur_area;
 mod motion_tile;
 mod nested;
 mod paint;

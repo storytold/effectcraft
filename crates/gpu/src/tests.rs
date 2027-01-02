@@ -657,6 +657,51 @@ fn motion_blur_accumulates_like_the_cpu() {
 }
 
 #[test]
+fn motion_blur_in_a_smaller_target_keeps_full_frame_sampling_coordinates() {
+    use effectcraft_geom::{Mat3, vec2};
+    let Some(g) = gpu() else { return };
+    let src = g.ctx.upload_image(&pattern(7, 97, 61)).unwrap();
+    let matrices = [0.21, 0.36, 0.39].map(|s| Mat3::translate(vec2(71.3, 38.7)) * Mat3::rotate_deg(13.0) * Mat3::scale(vec2(s, s)));
+    let draw = |w, h, origin| {
+        let mut e = crate::context::Enc::new(&g.ctx);
+        let acc = e.zeros(w, h);
+        let out = crate::ops::accumulate_warps(&mut e, acc, &src, &matrices, effectcraft_raster::Sampling::Bilinear, origin);
+        e.download(&out).unwrap()
+    };
+    let whole = draw(160, 100, [0, 0]);
+    let part = draw(64, 64, [57, 25]);
+    assert!(part.data.iter().any(|p| p[3] > 0.0));
+    for (i, px) in whole.data.iter().enumerate() {
+        assert_eq!(px.map(f32::to_bits), part.get(i as i64 % 160 - 57, i as i64 / 160 - 25).map(f32::to_bits));
+    }
+}
+
+/// The sub-samples are summed in an image of the area they cover: here beyond two edges of the comp.
+#[test]
+fn motion_blur_at_the_edge_of_the_comp_matches_the_cpu() {
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
+        for mode in [BlendMode::Normal, BlendMode::Multiply, BlendMode::Dissolve, BlendMode::StencilAlpha] {
+            let mut s = Scene::new(depth);
+            s.p.comp_mut(s.cid).unwrap().enable_motion_blur = true;
+            s.comp.enable_motion_blur = true;
+            let bg = s.footage(97, 61);
+            s.push(bg);
+            let mut l = s.footage(26, 18);
+            l.switches.motion_blur = true;
+            l.blend_mode = mode;
+            set(&mut l, "transform/opacity", Value::Scalar(70.0));
+            let pos = l.props.prop_mut("transform/position").unwrap();
+            pos.keys = vec![Keyframe::new(Tick::ZERO, v3(70.0, 40.0)), Keyframe::new(Tick::from_seconds_f64(0.5), v3(110.0, 75.0))];
+            let rot = l.props.prop_mut("transform/rotation").unwrap();
+            rot.keys = vec![Keyframe::new(Tick::ZERO, Value::Scalar(0.0)), Keyframe::new(Tick::from_seconds_f64(0.5), Value::Scalar(180.0))];
+            s.push(l);
+            let allow = if discontinuous(mode) { 0.005 } else { 0.0 };
+            check(&format!("motion blur at the edge {mode:?} {depth:?}"), compare_at(&s, opts(), Tick::from_seconds_f64(0.2)), allow);
+        }
+    }
+}
+
+#[test]
 fn colour_management_and_linear_blending() {
     for (ws, linearize, blend_linear) in
         [(None, false, true), (Some(ColorSpace::Rec2020), false, false), (Some(ColorSpace::Srgb), true, false), (Some(ColorSpace::Rec709), false, true)]

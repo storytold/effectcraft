@@ -11,7 +11,7 @@ fn out_dims() -> vec2<i32> {
 
 // Warp `src` by the inverse matrix (output pixel → source pixel) and blend over `aux`
 // (raster::composite_warp / accumulate_warp).
-// u[0] = (mode, sampling, seed, flags: 1 accumulate, 2 clear outside bounds)
+// u[0] = (mode, sampling, seed, flags: 1 accumulate, 2 clear outside bounds), u[1].xy = destination origin
 // f[0..3] = inverse rows; f[3] = (opacity, weight, levels, 1/levels); f[4] = bounds (x0, y0, x1, y1)
 @compute @workgroup_size(16, 16)
 fn warp_blend(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -27,8 +27,8 @@ fn warp_blend(@builtin(global_invocation_id) gid: vec3<u32>) {
     let flags = P.u[0].w;
     let b = P.f[4];
     var d = textureLoad(aux, vec2<i32>(x, y), 0);
-    let fx = f32(x) + 0.5;
-    let fy = f32(y) + 0.5;
+    let fx = f32(gid.x + P.u[1].x) + 0.5;
+    let fy = f32(gid.y + P.u[1].y) + 0.5;
     if (fx < b.x || fy < b.y || fx > b.z || fy > b.w) {
         if ((flags & 2u) != 0u) {
             d = vec4<f32>(0.0);
