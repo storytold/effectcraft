@@ -60,6 +60,7 @@ mod project_items;
 mod project_release;
 mod proxy;
 mod quick_offset;
+mod render_awake;
 mod render_footage;
 mod render_overwrite;
 mod render_queue_bulk;

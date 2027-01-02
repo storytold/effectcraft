@@ -72,6 +72,8 @@ fn render_project(host: &Session, path: &Path) -> Value {
     s.exporter = host.exporter.clone();
     s.accel = host.accel.clone();
     s.prefs = host.prefs.clone();
+    // Its render holds the system awake as the host's own do.
+    s.awake = host.awake.clone();
     // Its Render Queue caches take the host's memory budget (#3941), which follows its reading.
     s.sys_memory = host.sys_memory;
     s.memory_low = host.memory_low;
