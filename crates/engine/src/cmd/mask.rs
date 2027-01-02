@@ -590,9 +590,12 @@ pub(crate) fn nearest_on_path(sp: &ShapePath, q: [f64; 2]) -> Option<(usize, f64
 /// Whether a layer-space point is inside a closed path.
 fn inside_path(sp: &ShapePath, q: [f64; 2]) -> bool {
     sp.closed && {
+        // Looks at a small square around the point: the path can be thinner than a pixel.
+        let zoom = 64.0;
+        let around = effectcraft_geom::Mat3::translate(effectcraft_geom::vec2(0.5 - q[0] * zoom, 0.5 - q[1] * zoom));
         let cov = effectcraft_path::fill_coverage(
             &[effectcraft_path::to_kurbo(sp)],
-            &effectcraft_geom::Mat3::translate(effectcraft_geom::vec2(-q[0] + 0.5, -q[1] + 0.5)),
+            &(around * effectcraft_geom::Mat3::scale(effectcraft_geom::vec2(zoom, zoom))),
             1,
             1,
             effectcraft_path::FillRule::NonZero,

@@ -814,6 +814,20 @@ fn column_alpha(img: &Image, x: i64) -> f32 {
     (0..img.height as i64).map(|y| alpha(img, x, y)).sum()
 }
 
+/// #4781: a line thinner than a pixel is as faint as it is thin, wherever it lies between the
+/// pixels, whether it is a filled shape or a stroke.
+#[test]
+fn shapes_thinner_than_a_pixel_still_show() {
+    for y in [0.0, 0.1, 0.2, 0.3] {
+        let fill = shape_comp(|ids| vec![build::shape_rect(ids, [100.0, 0.1], [0.0, y], 0.0), build::shape_fill(ids, RED)]);
+        let stroke = shape_comp(|ids| vec![line_path(ids, [-50.0, y], [50.0, y]), build::shape_stroke(ids, RED, 0.1)]);
+        for (what, (p, cid)) in [("fill", fill), ("stroke", stroke)] {
+            let shown = coverage(&frame(&p, cid));
+            assert!((shown - 10.0).abs() < 3.0, "{what} at {y}: {shown}");
+        }
+    }
+}
+
 #[test]
 fn stroke_taper_narrows_the_ends() {
     // A horizontal line from x = 20 to 180 (layer −80…80), 20 px wide, tapered over 40 px at both ends.
