@@ -105,7 +105,8 @@ pub(super) fn toggle_closed(s: &mut Session, _: &Value) -> Result<Value> {
     let closed = !targets.iter().all(|target| target.closed);
     let cid = s.active_comp_id().ok_or(EngineError::NoComp)?;
     let time = s.time();
-    s.edit("Closed", None, |project, _| {
+    let hidden = s.edit("Closed", None, |project, _| {
+        let mut hidden = false;
         for target in &targets {
             let layer = layer_mut(project, cid, target.layer)?;
             let time = layer.layer_time(time);
@@ -118,13 +119,14 @@ pub(super) fn toggle_closed(s: &mut Session, _: &Value) -> Result<Value> {
             }
             // As `mask.setClosed`: a path read from a file may have fewer tangents than vertices (#1250).
             path.fit_tangents();
-            path.closed = closed;
+            hidden |= super::super::mask::set_path_closed(&mut path, closed);
             if roto {
                 super::roto_smooth(&mut path);
             }
             prop.set_value_at(time, KV::Path(path));
         }
-        Ok(())
+        Ok(hidden)
     })?;
+    super::super::mask::report_hidden_feather_points(s, hidden);
     Ok(json!({"paths": targets.len(), "closed": closed}))
 }

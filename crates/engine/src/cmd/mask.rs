@@ -219,12 +219,24 @@ fn set_vertex(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
+/// Keep feather points on the closing segment so reclosing restores them in place.
+pub(super) fn set_path_closed(path: &mut ShapePath, closed: bool) -> bool {
+    let previous_segments = path.segment_count();
+    path.closed = closed;
+    let removed = path.segment_count()..previous_segments;
+    path.feather.iter().any(|point| removed.contains(&point.segment))
+}
+
+pub(super) fn report_hidden_feather_points(s: &mut Session, hidden: bool) {
+    if hidden {
+        s.events.push(crate::Event::Toast { message: "Feather points on the closing segment will reappear when the path is closed.".into(), error: false });
+    }
+}
+
 fn set_closed(s: &mut Session, p: &Value) -> Result<Value> {
     let c = b_p(p, "closed").unwrap_or(true);
-    edit_path(s, p, "mask.setClosed", |sp| {
-        sp.closed = c;
-        Ok(())
-    })?;
+    let (_, hidden) = edit_path(s, p, "mask.setClosed", |sp| Ok(set_path_closed(sp, c)))?;
+    report_hidden_feather_points(s, hidden);
     Ok(json!(c))
 }
 
@@ -724,9 +736,13 @@ fn feather_list(s: &mut Session, p: &Value) -> Result<Value> {
     let lt = s.project.comp(cid).and_then(|cc| cc.layer(lid)).map(|l| l.layer_time(t)).unwrap_or(t);
     let g = path_group(&mut props, &key).ok_or_else(|| bad(c, format!("no such mask {key}")))?;
     let Some(KV::Path(sp)) = g.get("path").map(|pr| pr.value_at(lt)) else { return Err(bad(c, "mask has no path")) };
-    Ok(
-        json!({"points": sp.feather.iter().map(|f| json!({"segment": f.segment, "t": f.t, "radius": f.radius, "tension": f.tension * 100.0})).collect::<Vec<_>>()}),
-    )
+    let segments = sp.segment_count();
+    let points: Vec<_> = sp
+        .feather
+        .iter()
+        .map(|f| json!({"segment": f.segment, "t": f.t, "radius": f.radius, "tension": f.tension * 100.0, "onPath": f.segment < segments}))
+        .collect();
+    Ok(json!({"points": points}))
 }
 
 /// Add Vertex tool: insert a vertex on segment `segment` at parameter `t` (default 0.5).

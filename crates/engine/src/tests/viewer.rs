@@ -600,6 +600,40 @@ fn toggle_closed_falls_back_from_stale_selection_and_rejects_locked_or_pathless_
 }
 
 #[test]
+fn closing_segment_feather_points_are_reported_and_restored() {
+    let mut s = comp_640x360();
+    let lid = s.execute("layer.newSolid", json!({})).unwrap()["layer"].as_u64().unwrap();
+    let uid = s.execute("mask.new", json!({"layer": lid, "vertices": [[0, 0], [100, 0], [100, 100]], "closed": true})).unwrap()["mask"].as_u64().unwrap();
+    s.state.selected_props = vec![(LayerId(lid), uid)];
+    for segment in [0, 2] {
+        s.execute("mask.featherPoint.add", json!({"layer": lid, "mask": uid, "segment": segment, "t": 0.25, "radius": 12, "tension": 25})).unwrap();
+    }
+    let list = |s: &mut Session| s.execute("mask.featherPoint.list", json!({"layer": lid, "mask": uid})).unwrap();
+    let original = list(&mut s);
+    for (open, args, close, close_args) in [
+        ("mask.setClosed", json!({"layer": lid, "mask": uid, "closed": false}), "path.toggleClosed", json!({})),
+        ("path.toggleClosed", json!({}), "mask.setClosed", json!({"layer": lid, "mask": uid, "closed": true})),
+    ] {
+        s.drain_events();
+        s.execute(open, args).unwrap();
+        assert!(
+            s.drain_events().iter().any(|event| matches!(event, crate::Event::Toast { message, error: false } if message.contains("closing segment"))),
+            "{open} did not report the hidden feather points"
+        );
+        let opened = list(&mut s);
+        assert_eq!(opened["points"][0]["onPath"], true);
+        assert_eq!(opened["points"][1]["onPath"], false);
+        let mut expected = original.clone();
+        expected["points"][1]["onPath"] = json!(false);
+        assert_eq!(opened, expected, "opening keeps the segment, position, radius and tension");
+        s.execute(close, close_args).unwrap();
+        let reclosed = list(&mut s);
+        assert_eq!(reclosed["points"][1]["onPath"], true);
+        assert_eq!(reclosed, original, "closing restores the point on its original segment");
+    }
+}
+
+#[test]
 fn toggle_closed_handles_masks_and_preserves_explicit_set_closed() {
     let mut s = comp_640x360();
     let lid = s.execute("layer.newSolid", json!({})).unwrap()["layer"].as_u64().unwrap();
