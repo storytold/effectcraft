@@ -260,7 +260,8 @@ Viewer state that agents drive headless too: `view.snapping`, `view.snappingOpti
 {edgesExtended?, collapsedFeatures?, toggle?}` (the Tools bar's Snapping options,
 `header.snappingOptions`: After Effects' Snap Edges Extended and Snap to Features in Collapsed
 Compositions and Text Layers). Layer snapping starts off. Hold Ctrl (Command on macOS) to snap
-while dragging, or turn on the Snapping checkbox to snap without a modifier. `view.channel {channel, colorized?}`,
+while dragging, or turn on the Snapping checkbox to snap without a modifier. Timeline marker drags
+follow the same rule: with the checkbox on, the held key places the marker freely. `view.channel {channel, colorized?}`,
 `view.exposure {stops | delta}`, `view.resetExposure`, `view.takeSnapshot`, `view.showSnapshot`,
 `view.fastPreviewMode {mode}` (one mode each, for shortcuts:
 `view.fastPreviews.off|adaptive|draft|fastDraft|wireframe`, and for the channels
