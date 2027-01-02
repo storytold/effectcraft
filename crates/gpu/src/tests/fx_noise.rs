@@ -79,6 +79,7 @@ fn sharpen_and_unsharp_mask() {
 #[test]
 fn channel_and_compound_blur() {
     effect_case("ec.blur.channel", &[("redBlurriness", n(8.0)), ("blueBlurriness", n(3.0))]);
+    effect_case("ec.blur.channel", &[("greenBlurriness", n(0.8)), ("alphaBlurriness", n(1.5))]);
     effect_case("ec.blur.channel", &[("greenBlurriness", n(6.0)), ("alphaBlurriness", n(6.0)), ("repeatEdge", on())]);
     effect_case("ec.blur.channel", &[("redBlurriness", n(5.0)), ("alphaBlurriness", n(10.0)), ("dimensions", e(1))]);
     effect_case("ec.blur.compound", &[]);

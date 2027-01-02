@@ -16,7 +16,7 @@ use effectcraft_effects::{Buf, EffectCtx};
 use effectcraft_keyframe::Value;
 
 use crate::context::{Enc, GpuImage, Params};
-use crate::effects::{GBuf, box_passes, dims_xy, gaussian_blur, kernel};
+use crate::effects::{GBuf, box_passes, dims_xy, gaussian_blur, kernel, sampled_gaussian};
 
 /// Compute entry points in `fx_noise.wgsl`.
 pub(crate) const KERNELS: &[&str] = &[
@@ -435,7 +435,11 @@ fn channel_blur(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
             continue;
         }
         done.push(s.to_bits());
-        let bl = gaussian_blur(e, &b.img, s * kx, s * ky, true);
+        let bl = if effectcraft_raster::gaussian_is_exact(s * kx, s * ky) {
+            sampled_gaussian(e, &b.img, s * kx, s * ky, true)?
+        } else {
+            gaussian_blur(e, &b.img, s * kx, s * ky, true)
+        };
         let on = |c: usize| sig[c] >= 0.05 && sig[c].to_bits() == s.to_bits();
         n = pick(e, &n, &bl, [on(0), on(1), on(2), false], false);
         a = pick(e, &a, &bl, [on(0), on(1), on(2), on(3)], true);
