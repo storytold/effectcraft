@@ -1,4 +1,4 @@
-use super::geometry::{cam_state, l2c, parent_inverse, project_segment};
+use super::geometry::{cam_state, gizmo_axis_lengths, l2c, parent_inverse, project_segment};
 use super::gesture::{Gesture, pen_id};
 use super::pen::PenAction;
 use super::{
@@ -36,6 +36,7 @@ pub(super) struct Arrow {
 
 /// The axis gizmo of 3D layer `l` with anchor point `a`, 60 points long, through the current 3D
 /// view (`VIEW_CAM`) and `map`: the active pane's and the side panes' of a view layout alike.
+/// Each arrow is sized by what it covers on screen, so the layer's Scale does not change it (#1910).
 /// The axes are clipped at the camera's near plane (#572); an axis pointing at the camera (Z in
 /// the default front view) projects to a dot and gets a short diagonal stub instead, so it can
 /// still be grabbed.
@@ -45,24 +46,36 @@ pub(super) fn axis_arrows(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMa
     let w = ectx.world_matrix(l);
     let pc = cam_state(ectx).projection(map.comp[0] as f64, map.comp[1] as f64) * w;
     let a3 = vec3(a[0], a[1], a[2]);
-    let len = 60.0 / zoom;
+    let lens = gizmo_axis_lengths(&w, &pc, a3, zoom);
     let pinv = parent_world_inverse(ectx, l).unwrap_or_default();
     let axes = [
-        (vec3(len, 0.0, 0.0), Color32::from_rgb(0xe0, 0x50, 0x50), "x"),
-        (vec3(0.0, len, 0.0), Color32::from_rgb(0x60, 0xd0, 0x60), "y"),
-        (vec3(0.0, 0.0, len), Color32::from_rgb(0x50, 0x8c, 0xf0), "z"),
+        (vec3(lens[0], 0.0, 0.0), Color32::from_rgb(0xe0, 0x50, 0x50), "x"),
+        (vec3(0.0, lens[1], 0.0), Color32::from_rgb(0x60, 0xd0, 0x60), "y"),
+        (vec3(0.0, 0.0, lens[2]), Color32::from_rgb(0x50, 0x8c, 0xf0), "z"),
     ];
     axes.into_iter()
         .filter_map(|(axis, color, name)| {
             let [o, e] = project_segment(&pc, a3, a3 + axis)?;
             let mut s = [e[0] - o[0], e[1] - o[1]];
-            if (s[0] * s[0] + s[1] * s[1]).sqrt() * zoom < 12.0 {
+            let stub = (s[0] * s[0] + s[1] * s[1]).sqrt() * zoom < 12.0;
+            if stub {
                 let k = 24.0 / zoom;
                 s = [k, -k];
             }
-            let dir = pinv.apply_vec(w.apply_vec(axis));
+            let mut dir = pinv.apply_vec(w.apply_vec(axis));
+            let mut drag_s = s;
+            // Under perspective the drawn arrow is a secant of the projection; the drag follows its slope
+            // at the anchor (the first 1% of the arrow) instead.
+            let near = axis * 0.01;
+            if !stub && let Some([uo, ue]) = project_segment(&pc, a3, a3 + near) {
+                let su = [ue[0] - uo[0], ue[1] - uo[1]];
+                if su[0].is_finite() && su[1].is_finite() && su[0].hypot(su[1]) > 1e-12 {
+                    dir = pinv.apply_vec(w.apply_vec(near));
+                    drag_s = su;
+                }
+            }
             let (tail, tip) = (map.to_screen(o), map.to_screen([o[0] + s[0], o[1] + s[1]]));
-            Some(Arrow { name, color, tail, tip, drag: axis_drag([dir.x, dir.y, dir.z], s) })
+            Some(Arrow { name, color, tail, tip, drag: axis_drag([dir.x, dir.y, dir.z], drag_s) })
         })
         .collect()
 }

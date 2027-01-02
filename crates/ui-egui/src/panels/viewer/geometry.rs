@@ -90,6 +90,69 @@ pub(super) fn project_clipped(m: &Mat3, poly: &[[f64; 2]]) -> Vec<[f64; 2]> {
     out.iter().map(|q| [q[0] / q[2], q[1] / q[2]]).filter(|q| q[0].is_finite() && q[1].is_finite()).collect()
 }
 
+/// Length of each 3D gizmo arrow in layer units, so it spans 60 screen px whatever the layer's net
+/// scale (its own and its parents') is (#1910). `w` is the layer's world matrix, `pc` the projection
+/// times `w` and `origin` the anchor: the world length is corrected until the arrow really covers
+/// 60 px on screen, also under perspective. An axis that (nearly) points at the camera, which at the
+/// anchor shows far shorter than the other axes do, keeps its world length unless that covers more than 60 px.
+pub(super) fn gizmo_axis_lengths(
+    w: &effectcraft_engine::geom::Mat4,
+    pc: &effectcraft_engine::geom::Mat4,
+    origin: effectcraft_engine::geom::Vec3,
+    zoom: f64,
+) -> [f64; 3] {
+    use effectcraft_engine::geom::vec3;
+    let base = 60.0 / zoom;
+    let units = [vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0)];
+    let shown =
+        |u: effectcraft_engine::geom::Vec3, len: f64| project_segment(pc, origin, origin + u * len).map_or(0.0, |[a, b]| (b[0] - a[0]).hypot(b[1] - a[1]));
+    let world = units.map(|u| {
+        let k = w.apply_vec(u).length();
+        let len = if k.is_finite() && k > 1e-9 { base / k } else { base };
+        (len, shown(u, len), shown(u, len * 0.01))
+    });
+    // The longest axis tells the view's own scale (an orthographic view zoomed out shows every axis short). Only the
+    // start of each axis counts: one that runs up to the near plane covers a huge length on screen.
+    let reference = world.iter().fold(0.0, |m, &(_, _, start)| f64::max(m, start));
+    std::array::from_fn(|i| {
+        let (len, full, start) = world[i];
+        if full > base || (start > 0.0 && start >= 0.2 * reference) { length_for_shown(len, base, |l| shown(units[i], l)) } else { len }
+    })
+}
+
+/// The length near `len` at which `shown` (the on-screen length of a segment, which never shrinks as
+/// the segment grows) equals `target`; `len` itself when that cannot be reached.
+fn length_for_shown(len: f64, target: f64, shown: impl Fn(f64) -> f64) -> f64 {
+    let s = shown(len);
+    if (s - target).abs() <= 1e-9 * target {
+        return len;
+    }
+    let (mut lo, mut hi) = if s > target {
+        (0.0, len)
+    } else {
+        let mut hi = len;
+        for _ in 0..8 {
+            hi *= 2.0;
+            if shown(hi) >= target {
+                break;
+            }
+        }
+        if shown(hi) < target {
+            return len;
+        }
+        (len, hi)
+    };
+    for _ in 0..50 {
+        let mid = 0.5 * (lo + hi);
+        if shown(mid) < target {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
 /// The segment a → b (world space) through the projection `pc`, clipped at the near plane.
 pub(super) fn project_segment(
     pc: &effectcraft_engine::geom::Mat4,
