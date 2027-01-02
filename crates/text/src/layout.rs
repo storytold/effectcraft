@@ -10,6 +10,7 @@
 //! the centre (centre) or the right edge (right). For **area text** (`width == Some(w)`) the
 //! origin is the top-left of the text box and lines wrap at `w`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
@@ -381,6 +382,7 @@ fn line_dist(l: &Line, y: f32) -> f32 {
     }
 }
 
+#[derive(Clone)]
 struct ShapedGlyph {
     face: FaceId,
     id: u32,
@@ -398,6 +400,7 @@ struct ShapedGlyph {
     rise: f32,
 }
 
+#[derive(Clone)]
 struct Item {
     range: Range<usize>,
     rtl: bool,
@@ -430,6 +433,29 @@ impl Item {
         };
         g[lo..hi].iter().filter(|x| run.contains(&x.cluster))
     }
+}
+
+/// Items are ordered and disjoint: find the overlapping slice by bisection.
+fn items_in<'s, 'a>(items: &'s [Cow<'a, Item>], run: &Range<usize>) -> &'s [Cow<'a, Item>] {
+    let last = items.partition_point(|item| item.range.start < run.end);
+    let first = items[..last].partition_point(|item| item.range.end <= run.start);
+    &items[first..last]
+}
+
+/// The rightmost cluster of the visible line, which can differ from its logical end in bidi text.
+fn visual_end(items: &[Cow<'_, Item>], visual: &VisualLine, ce: usize) -> Option<(usize, f32)> {
+    visual.runs.iter().rev().find_map(|run| {
+        let content = run.start..run.end.min(ce);
+        if content.is_empty() {
+            return None;
+        }
+        let items = items_in(items, &content);
+        let rtl = visual.rtl(run);
+        (0..items.len()).find_map(|i| {
+            let item = &items[if rtl { i } else { items.len() - 1 - i }];
+            item.glyphs_in(&content).next_back().map(|g| (g.cluster, g.tracking.unwrap_or_default()))
+        })
+    })
 }
 
 fn upper_single(c: char) -> char {
@@ -994,13 +1020,35 @@ impl<'a> Para<'a> {
         if self.width.is_none() {
             return std::iter::once(0..self.text.len()).collect();
         }
-        let opps: Vec<usize> = unicode_linebreak::linebreaks(self.text).map(|(p, _)| p).collect();
+        let opps = self.split_overlong_words(unicode_linebreak::linebreaks(self.text).map(|(p, _)| p).collect());
         let mut ranges = if self.para.every_line && opps.len() > 1 && opps.len() <= 1500 { self.optimal_breaks(&opps) } else { self.greedy_breaks(opps) };
         ranges.retain(|r| !r.is_empty());
         if ranges.is_empty() {
             ranges.push(0..self.text.len());
         }
         ranges
+    }
+
+    /// A word wider than a whole line has no break opportunity, so it would run past the box:
+    /// adds a break before every character of such a word (After Effects breaks it at the edge).
+    /// Only at cluster starts (a character with an advance): a ligature or a combining mark stays with its base.
+    fn split_overlong_words(&self, opps: Vec<usize>) -> Vec<usize> {
+        let max = self.line_avail(0).min(self.line_avail(1));
+        let mut out = Vec::with_capacity(opps.len());
+        let mut prev = 0usize;
+        for p in opps {
+            if p > prev && self.fits_w(&(prev..p)) > max {
+                out.extend(self.text.get(prev..p).into_iter().flat_map(|w| {
+                    w.char_indices()
+                        .skip(1)
+                        .filter(|(i, c)| !c.is_whitespace() && self.char_adv.get(prev + i).is_some_and(|a| *a > 0.0))
+                        .map(move |(i, _)| prev + i)
+                }));
+            }
+            out.push(p);
+            prev = p;
+        }
+        out
     }
 
     /// Minimises the summed squared slack of every line but the last; with Justify All the last
@@ -1076,9 +1124,15 @@ impl<'a> Para<'a> {
         let avail = avail_for(self.para, self.base_rtl, self.width, li == 0);
         let (ce, _) = self.trailing_ws(&r);
         let hang = self.hang_of(&r, ce);
+        let items = self.line_items(&r);
         let visual = self.visual_line(&r);
-        let tail = (!self.tracking_before.is_empty()).then(|| self.visual_end(&visual, ce)).flatten();
-        let content = self.content_w(r.start..ce, tail.map_or(0.0, |(_, step)| step));
+        let tail = (!self.tracking_before.is_empty()).then(|| visual_end(&items, &visual, ce)).flatten();
+        let step = tail.map_or(0.0, |(_, step)| step);
+        let content = if items.iter().any(|i| matches!(i, Cow::Owned(_))) {
+            items.iter().flat_map(|i| &i.glyphs).filter(|g| (r.start..ce).contains(&g.cluster)).map(|g| g.adv + g.pre).sum::<f32>() - step
+        } else {
+            self.content_w(r.start..ce, step)
+        };
         // justification
         let mut space_extra = 0.0;
         if align == Align::Justify
@@ -1089,7 +1143,7 @@ impl<'a> Para<'a> {
                 space_extra = ((maxw - (content - hang.0 - hang.1)) / spaces as f32).max(0.0);
             }
         }
-        let placed = self.place_glyphs(&visual, space_extra, ce, tail.map(|(cluster, _)| cluster), self.base_rtl);
+        let placed = self.place_glyphs(&items, &visual, space_extra, ce, tail.map(|(cluster, _)| cluster), self.base_rtl);
         let (carets, cells) = self.carets(&r, &placed.extents, placed.pen);
         let (asc, desc, adv, first) = self.line_metrics(&r, &placed.glyphs);
         let content_w = if space_extra > 0.0 { avail.map_or(content, |a| a + hang.0 + hang.1) } else { content };
@@ -1111,11 +1165,29 @@ impl<'a> Para<'a> {
         }
     }
 
-    /// Items are ordered and disjoint: find the overlapping slice by bisection.
-    fn items_in(&self, run: &Range<usize>) -> &[Item] {
-        let last = self.items.partition_point(|item| item.range.start < run.end);
-        let first = self.items[..last].partition_point(|item| item.range.end <= run.start);
-        &self.items[first..last]
+    /// The shaped items of line `r`. An item the line cuts inside a word (a word wider than the
+    /// box) is shaped again over its part on the line, so a joining script (Arabic) takes the
+    /// forms of its new neighbours at the wrap; breaks at spaces keep the paragraph's shaping.
+    fn line_items(&self, r: &Range<usize>) -> Vec<Cow<'_, Item>> {
+        let mid_word = |b: usize| {
+            let (before, after) = (self.text.get(..b).and_then(|t| t.chars().next_back()), self.text.get(b..).and_then(|t| t.chars().next()));
+            before.zip(after).is_some_and(|(x, y)| !x.is_whitespace() && !y.is_whitespace())
+        };
+        let (cut_start, cut_end) = (mid_word(r.start), mid_word(r.end));
+        // Items are ordered and disjoint: binary-search both ends of the overlapping slice.
+        let last = self.items.partition_point(|it| it.range.start < r.end);
+        let first = self.items[..last].partition_point(|it| it.range.end <= r.start);
+        self.items[first..last]
+            .iter()
+            .filter_map(|it| {
+                if !(cut_start && it.range.start < r.start) && !(cut_end && it.range.end > r.end) {
+                    return Some(Cow::Borrowed(it));
+                }
+                let (s, e) = (it.range.start.max(r.start), it.range.end.min(r.end));
+                let chars = self.chars.get(self.chars.partition_point(|c| c.0 < s)..self.chars.partition_point(|c| c.0 < e))?;
+                shape_span(self.text, chars, self.runs, e).map(Cow::Owned)
+            })
+            .collect()
     }
 
     /// Resolve trailing whitespace and run order from the already-shaped paragraph levels.
@@ -1136,24 +1208,8 @@ impl<'a> Para<'a> {
         VisualLine { start: line.start, levels, runs }
     }
 
-    /// The rightmost cluster of the visible line, which can differ from its logical end in bidi text.
-    fn visual_end(&self, visual: &VisualLine, ce: usize) -> Option<(usize, f32)> {
-        visual.runs.iter().rev().find_map(|run| {
-            let content = run.start..run.end.min(ce);
-            if content.is_empty() {
-                return None;
-            }
-            let items = self.items_in(&content);
-            let rtl = visual.rtl(run);
-            (0..items.len()).find_map(|i| {
-                let item = &items[if rtl { i } else { items.len() - 1 - i }];
-                item.glyphs_in(&content).next_back().map(|g| (g.cluster, g.tracking.unwrap_or_default()))
-            })
-        })
-    }
-
     /// `lead_ws`: the line's trailing white space lies at its visual start (a right-to-left line).
-    fn place_glyphs(&self, visual: &VisualLine, space_extra: f32, ce: usize, visual_tail: Option<usize>, lead_ws: bool) -> Placed {
+    fn place_glyphs(&self, items: &[Cow<'_, Item>], visual: &VisualLine, space_extra: f32, ce: usize, visual_tail: Option<usize>, lead_ws: bool) -> Placed {
         let mut pen = 0.0f32;
         let mut leading = lead_ws;
         let mut glyphs: Vec<Glyph> = Vec::new();
@@ -1161,7 +1217,7 @@ impl<'a> Para<'a> {
         let mut underline: Option<(f32, f32)> = None;
         for run in &visual.runs {
             let rtl = visual.rtl(run);
-            let items = self.items_in(run);
+            let items = items_in(items, run);
             for k in 0..items.len() {
                 let item = &items[if rtl { items.len() - 1 - k } else { k }];
                 for g in item.glyphs_in(run) {
@@ -1369,21 +1425,26 @@ fn build_items(text: &str, chars: &[CharInfo], runs: &[(Range<usize>, TextStyle)
         while j < chars.len() && key(&chars[j]) == k0 {
             j += 1;
         }
-        let (face, rtl, form, si, _) = k0;
-        let style = &runs[si].1;
-        let sub: Vec<(usize, char, char)> = chars[i..j].iter().map(|c| (c.0, c.1, c.2)).collect();
-        let size = match form {
-            Form::FauxSmall => style.glyph_size() * SMALL_CAPS_SCALE,
-            Form::TrueScript => style.size,
-            _ => style.glyph_size(),
-        };
-        let mut glyphs = shape_item(&sub, rtl, face, size, style, si, form);
-        space_item(&mut glyphs, style, text, true);
         let end = if j < chars.len() { chars[j].0 } else { text.len() };
-        items.push(Item::new(chars[i].0..end, rtl, glyphs));
+        items.extend(shape_span(text, &chars[i..j], runs, end));
         i = j;
     }
     items
+}
+
+/// One item: `chars` (same face, direction, form and run) shaped and spaced, ending at byte `end`.
+fn shape_span(text: &str, chars: &[CharInfo], runs: &[(Range<usize>, TextStyle)], end: usize) -> Option<Item> {
+    let &(start, _, _, face, rtl, form, si) = chars.first()?;
+    let style = &runs.get(si)?.1;
+    let sub: Vec<(usize, char, char)> = chars.iter().map(|c| (c.0, c.1, c.2)).collect();
+    let size = match form {
+        Form::FauxSmall => style.glyph_size() * SMALL_CAPS_SCALE,
+        Form::TrueScript => style.size,
+        _ => style.glyph_size(),
+    };
+    let mut glyphs = shape_item(&sub, rtl, face, size, style, si, form);
+    space_item(&mut glyphs, style, text, true);
+    Some(Item::new(start..end, rtl, glyphs))
 }
 
 fn paragraph(text: &str, base: usize, runs: Runs, primaries: &[Resolved], variation_ids: &[u32], para: &ParagraphStyle, width: Option<f32>) -> Vec<ParaLine> {
