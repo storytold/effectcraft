@@ -228,6 +228,23 @@ pub fn prepare_log_dir(config_dir: Option<&Path>) -> std::io::Result<PathBuf> {
     Ok(log_dir(config_dir))
 }
 
+/// Make `dir` (and its parents) for a writer other than the logger, such as the crash reporter.
+/// Inside the fallback root the root is first made or checked as [`prepare_log_dir`] does, so a
+/// root that went missing after start-up is never left open to others by a plain `create_dir_all`.
+pub fn create_log_folder(dir: &Path) -> std::io::Result<()> {
+    create_log_folder_under(&fallback_root(), dir)
+}
+
+fn create_log_folder_under(root: &Path, dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if dir.starts_with(root) {
+        private_log_dir(root)?;
+    }
+    #[cfg(not(unix))]
+    let _ = root;
+    std::fs::create_dir_all(dir)
+}
+
 #[cfg(unix)]
 fn private_log_dir(root: &Path) -> std::io::Result<PathBuf> {
     use std::io::ErrorKind;
@@ -490,6 +507,20 @@ mod tests {
         assert!(!target.exists());
         writeln!(open_log(&link, false).unwrap(), "settings").unwrap();
         assert_eq!(read(&target), "settings\n");
+        // A crash-report folder made after the root vanished keeps the root private, even under a
+        // umask that leaves new folders open to others (the usual 022).
+        let vanished = parent.join("vanished");
+        let reports = vanished.join("Logs").join("Crash Reports");
+        let old = rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o022));
+        let made = create_log_folder_under(&vanished, &reports);
+        rustix::process::umask(old);
+        made.unwrap();
+        assert!(reports.is_dir());
+        private_folder(&vanished).unwrap();
+        // A folder outside the root is made as before.
+        let outside = parent.join("elsewhere").join("reports");
+        create_log_folder_under(&vanished, &outside).unwrap();
+        assert!(outside.is_dir());
         std::fs::remove_dir_all(parent).unwrap();
     }
 

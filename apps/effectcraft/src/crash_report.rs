@@ -364,7 +364,7 @@ fn write_report(
     if !valid_id(id) {
         return Err(io::Error::other("invalid report identity"));
     }
-    std::fs::create_dir_all(reports)?;
+    effectcraft_engine::logging::create_log_folder(reports)?;
     let path = reports.join(format!("crash-{id}.txt"));
     let mut report = OpenOptions::new().write(true).create_new(true).open(&path)?;
     writeln!(
