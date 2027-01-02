@@ -117,6 +117,20 @@ pub enum PluginParamKind {
         #[serde(default)]
         default: String,
     },
+    /// API 2: a push button (no value): pressing it calls [`EffectPlugin::press`].
+    Button,
+}
+
+/// A value a plug-in set on one of its own parameters (after a button press, or from its own
+/// window): `values` for numeric kinds (a point in layer pixels, a colour RGBA, a checkbox 0 / 1,
+/// a popup index), `text` for text / hidden ones.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ParamChange {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }
 
 fn hundred() -> f64 {
@@ -139,7 +153,7 @@ impl PluginParamKind {
             PluginParamKind::Point { .. } => 2,
             PluginParamKind::Point3 { .. } => 3,
             PluginParamKind::Color { .. } => 4,
-            PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } => 0,
+            PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } | PluginParamKind::Button => 0,
             _ => 1,
         }
     }
@@ -150,7 +164,10 @@ impl PluginParamKind {
     }
     /// Whether the kind needs plug-in API 2 (WebAssembly plug-ins can't carry it).
     pub fn needs_v2(&self) -> bool {
-        matches!(self, PluginParamKind::Point3 { .. } | PluginParamKind::Layer | PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. })
+        matches!(
+            self,
+            PluginParamKind::Point3 { .. } | PluginParamKind::Layer | PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } | PluginParamKind::Button
+        )
     }
 }
 
@@ -305,6 +322,16 @@ pub trait PluginHost {
     fn layer_input(&self, param_id: &str, layer_time: f64) -> Option<PluginImage>;
     /// All flattened parameter values (and texts) at another layer time.
     fn params_at(&self, layer_time: f64) -> Option<(Vec<f64>, Vec<String>)>;
+    /// No declared parameter changes over time (no keyframes, no expressions), so
+    /// [`PluginHost::params_at`] gives the current values at every time. `false` when unknown.
+    fn params_static(&self) -> bool {
+        false
+    }
+    /// The project's bits per channel (8, 16 or 32): a plug-in host may hand the plug-in images
+    /// at that depth, as After Effects does. 32 when unknown.
+    fn bit_depth(&self) -> u32 {
+        32
+    }
     /// Stored keyframe times of a declared parameter, in ascending layer-time seconds.
     fn param_key_times(&self, _id: &str) -> Vec<f64> {
         Vec::new()
@@ -419,6 +446,22 @@ pub trait EffectPlugin: Send + Sync {
     fn reads_other_times(&self) -> bool {
         false
     }
+    /// API 2: button `id` was pressed on the effect instance `instance_key` (its parameters at
+    /// layer time `time` in `params`, points in layer pixels). Returns the parameters the plug-in
+    /// set in response, for the host to store.
+    fn press(&self, _id: &str, _params: &PluginParams, _time: f64, _layer_size: [f64; 2], _instance_key: u64) -> Result<Vec<ParamChange>, String> {
+        Err(format!("{} has no buttons", self.manifest().name))
+    }
+    /// API 2: parameters the plug-in set on its own since it was last asked (from a window a
+    /// button opened). Must return quickly; empty when there are none.
+    fn changes(&self, _instance_key: u64) -> Vec<ParamChange> {
+        Vec::new()
+    }
+    /// API 2: [`EffectPlugin::changes`] with host services, so a window a button opened can read
+    /// the layer at any time while it is open. The default ignores the host.
+    fn changes_with(&self, instance_key: u64, _host: &dyn PluginHost) -> Vec<ParamChange> {
+        self.changes(instance_key)
+    }
 }
 
 static SLOTS: [OnceLock<Arc<dyn EffectPlugin>>; MAX_PLUGINS] = [const { OnceLock::new() }; MAX_PLUGINS];
@@ -442,6 +485,24 @@ pub(crate) fn find_spec(id: &str) -> Option<&'static EffectSpec> {
 /// were registered since it was last read (helpers and plug-ins load after a project opened).
 pub fn plugin_count() -> usize {
     plugin_specs().read().map(|v| v.len()).unwrap_or(0)
+}
+
+/// A number for which plug-in effects are registered (id, name, version, parameter ids), in any
+/// order: the same in a later run with the same plug-ins, another one when a plug-in was replaced.
+pub fn plugins_fingerprint() -> u64 {
+    fingerprint(SLOTS.iter().filter_map(|s| s.get()).map(|p| p.manifest()))
+}
+
+/// The fingerprint of `manifests` ([`plugins_fingerprint`]).
+pub fn fingerprint<'a>(manifests: impl Iterator<Item = &'a PluginManifest>) -> u64 {
+    manifests.fold(0, |sum, m| {
+        let mut key = format!("{}\0{}\0{}", m.id, m.name, m.version);
+        for p in &m.params {
+            key.push('\0');
+            key.push_str(&p.id);
+        }
+        sum.wrapping_add(crate::analysis_cache::fnv(key.as_bytes()))
+    })
 }
 
 /// The last render error of each plug-in effect (cleared by its next good render), so the UI can
@@ -504,6 +565,7 @@ fn param_spec(p: &PluginParam) -> ParamSpec {
         PluginParamKind::Layer => (Value::Layer(None), ParamUi::Layer),
         PluginParamKind::Text { default } => (Value::Str(default.clone()), ParamUi::Text),
         PluginParamKind::Hidden { default } => (Value::Str(default.clone()), ParamUi::Hidden),
+        PluginParamKind::Button => (Value::Str(String::new()), ParamUi::Button),
     };
     ParamSpec { id: leak(&p.id), name: leak(&p.name), default, ui }
 }
@@ -632,7 +694,7 @@ pub fn flatten_params(m: &PluginManifest, params: &Params, offset: [f64; 2], sca
             PluginParamKind::Checkbox { default } => out.push(if v.map(Value::as_bool).unwrap_or(*default) { 1.0 } else { 0.0 }),
             PluginParamKind::Popup { default, .. } => out.push(v.map(Value::as_enum).unwrap_or(*default) as f64),
             PluginParamKind::Layer => out.push(v.and_then(Value::as_layer).map(|l| l as f64).unwrap_or(-1.0)),
-            PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } => {}
+            PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } | PluginParamKind::Button => {}
             PluginParamKind::Slider { default, .. } | PluginParamKind::Angle { default } => out.push(v.map(Value::as_f64).unwrap_or(*default)),
         }
     }
@@ -698,6 +760,20 @@ impl PluginHost for RenderHost<'_, '_> {
 
     fn param_key_times(&self, id: &str) -> Vec<f64> {
         self.ctx.env.host.map_or_else(Vec::new, |host| host.param_key_times(id))
+    }
+
+    fn params_static(&self) -> bool {
+        let Some(host) = self.ctx.env.host else { return false };
+        let index = self.ctx.env.effect_index;
+        self.manifest.params.iter().all(|p| matches!(p.kind, PluginParamKind::Button) || host.param_is_static(index, &p.id))
+    }
+
+    fn bit_depth(&self) -> u32 {
+        match self.ctx.env.host.and_then(|h| h.levels()) {
+            Some(l) if l <= 255.0 => 8,
+            Some(_) => 16,
+            None => 32,
+        }
     }
 
     fn frame_rate(&self) -> f64 {
