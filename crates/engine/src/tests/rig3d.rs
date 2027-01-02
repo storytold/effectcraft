@@ -7,7 +7,7 @@ use std::sync::Arc;
 use effectcraft_geom::{Vec3, vec3};
 use effectcraft_keyframe::Value as KV;
 use effectcraft_project::{Footage, FootageKind, GroupKind, ItemId, Layer, LayerId, LayerSource, LightKind, Project};
-use effectcraft_render::three_d::camera::{is_two_node, layer_frame};
+use effectcraft_render::three_d::camera::{basis_view, is_two_node, layer_frame};
 use effectcraft_render::{EvalCtx, FootageSource, RenderOpts};
 use effectcraft_time::{FrameRate, Tick};
 use serde_json::{Value, json};
@@ -280,6 +280,40 @@ fn two_node_camera_under_rotated_null_keeps_its_roll() {
     assert!(frames_match(before, after), "{before:?} {after:?}");
 }
 
+/// A 2D null leaves the depth as it is, so one with a Scale does more than turn what is linked to
+/// it. A camera has no Scale to answer that with, but what it sees can stay the same.
+#[test]
+fn a_camera_keeps_its_view_under_a_smaller_or_flipped_2d_null() {
+    let (oblique, above) = ([250, 90, -700], [320, -400, 0]);
+    for (two_node, position, scale, turn) in
+        [(true, oblique, [50, 50], 30), (false, oblique, [50, 50], 30), (true, oblique, [100, -100], 0), (true, above, [50, 50], 30)]
+    {
+        let mut s = session();
+        let cam = if two_node { camera(&mut s) } else { s.execute("layer.newCamera", json!({"type": "oneNode"})).unwrap()["layer"].as_u64().unwrap() };
+        assert_eq!(is_two_node(&layer_in(&s, cid(&s), cam)), two_node);
+        s.execute("prop.set", json!({"layer": cam, "path": "transform/position", "value": position})).unwrap();
+        if two_node {
+            s.execute("prop.set", json!({"layer": cam, "path": "transform/poi", "value": [320, 180, 0]})).unwrap();
+        }
+        s.execute("prop.set", json!({"layer": cam, "path": "transform/orientation", "value": [15, 340, 0]})).unwrap();
+        s.execute("prop.set", json!({"layer": cam, "path": "transform/rotation", "value": 25})).unwrap();
+        let view = |s: &Session| {
+            let (eye, forward, down) = frame_at(s, cam, Tick::ZERO);
+            basis_view(eye, forward, down).0
+        };
+        let before = view(&s);
+        let nul = s.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("prop.set", json!({"layer": nul, "path": "transform/scale", "value": scale})).unwrap();
+        s.execute("prop.set", json!({"layer": nul, "path": "transform/rotation", "value": turn})).unwrap();
+        for parent in [json!(nul), json!(null)] {
+            s.execute("layer.setParent", json!({"layers": [cam], "parent": parent})).unwrap();
+            let after = view(&s);
+            let error = before.iter().flatten().zip(after.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+            assert!(error < 1e-9, "two-node {two_node} at {position:?}, null at {scale:?} %, parent {parent}: {before:?} {after:?}");
+        }
+    }
+}
+
 #[test]
 fn parented_point_light_keeps_its_direction_under_a_rotated_null() {
     let mut s = session();
@@ -331,22 +365,25 @@ fn keyed_orientation_under_a_tilted_null_follows_between_the_keys() {
     }
 }
 
-/// A one-node light parented under a mirrored null (Z scale -100%) keeps the Position and
-/// Orientation it was authored with: it has no Scale to carry the mirror, so none of it is
-/// compensated rather than reversing its frame (a half-compensated light would point backwards).
+/// A one-node light parented under a mirrored null (Z scale -100%, or other proportions with one
+/// axis flipped) keeps the Position and Orientation it was authored with: it has no Scale to carry
+/// the mirror, so none of it is compensated rather than reversing its frame (a half-compensated
+/// light would point backwards).
 #[test]
 fn one_node_light_under_a_mirrored_null_keeps_its_authored_values() {
-    let mut s = session();
-    let light = s.execute("layer.newLight", json!({"kind": "Point", "position": [320, 180, -500]})).unwrap()["layer"].as_u64().unwrap();
-    s.execute("prop.set", json!({"layer": light, "path": "transform/orientation", "value": [30, 0, 0]})).unwrap();
-    let before = layer_in(&s, cid(&s), light);
-    let nul = rotated_null(&mut s, [0.0, 0.0, 0.0], 0.0);
-    s.execute("prop.set", json!({"layer": nul, "path": "transform/scale", "value": [100, 100, -100]})).unwrap();
-    s.execute("layer.setParent", json!({"layers": [light], "parent": nul})).unwrap();
-    let after = layer_in(&s, cid(&s), light);
-    assert_eq!(after.parent, Some(LayerId(nul)));
-    assert_eq!(v3(&after, "transform/position"), v3(&before, "transform/position"));
-    assert_eq!(v3(&after, "transform/orientation"), v3(&before, "transform/orientation"));
+    for scale in [[100, 100, -100], [-50, 80, 100]] {
+        let mut s = session();
+        let light = s.execute("layer.newLight", json!({"kind": "Point", "position": [320, 180, -500]})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("prop.set", json!({"layer": light, "path": "transform/orientation", "value": [30, 0, 0]})).unwrap();
+        let before = layer_in(&s, cid(&s), light);
+        let nul = rotated_null(&mut s, [0.0, 0.0, 0.0], 0.0);
+        s.execute("prop.set", json!({"layer": nul, "path": "transform/scale", "value": scale})).unwrap();
+        s.execute("layer.setParent", json!({"layers": [light], "parent": nul})).unwrap();
+        let after = layer_in(&s, cid(&s), light);
+        assert_eq!(after.parent, Some(LayerId(nul)));
+        assert_eq!(v3(&after, "transform/position"), v3(&before, "transform/position"), "{scale:?}");
+        assert_eq!(v3(&after, "transform/orientation"), v3(&before, "transform/orientation"), "{scale:?}");
+    }
 }
 
 /// Many strongly eased Orientation segments keep their authored key count and easing.
