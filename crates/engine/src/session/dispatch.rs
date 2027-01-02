@@ -41,6 +41,8 @@ impl Session {
                 return Err(EngineError::Disabled(id.to_string(), why));
             }
         }
+        // A History jump by id is written to the journal and repros in a form a replay can follow.
+        let replayable = commands::goto_journal_params(self, id, &params);
         // Last-resort guard: a panicking command reports an error instead of crashing the app.
         let nesting = crate::replay::Nesting::enter(spec.journal);
         let caught = guard::caught();
@@ -53,7 +55,7 @@ impl Session {
             r
         })
         .map_err(|e| e.in_command(id));
-        let r = crate::replay::after_command(self, id, &params, &nesting, caught, r)?;
+        let r = crate::replay::after_command(self, id, replayable.as_ref().unwrap_or(&params), &nesting, caught, r)?;
         self.learn_observe(id, &params);
         if spec.journal && !nesting.inside_journaled() {
             // Revert and Open Recent resolve a file the parameters may not name. Store
@@ -63,7 +65,7 @@ impl Session {
             } else {
                 None
             };
-            self.journal.push(entry.unwrap_or_else(|| (id.to_string(), params)));
+            self.journal.push(entry.unwrap_or_else(|| (id.to_string(), replayable.unwrap_or(params))));
             if self.journal.len() > 10_000 {
                 self.journal.drain(..1000);
             }
