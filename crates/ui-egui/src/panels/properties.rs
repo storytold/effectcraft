@@ -390,7 +390,7 @@ fn text_section(
     let t = app.tokens;
     let lid = layer.id.0;
     let set = |actions: &mut Actions, v: serde_json::Value| {
-        let mut v = v;
+        let mut v = super::text_panels::with_visible_stroke(v);
         v["layer"] = json!(lid);
         actions.push(("layer.setText".into(), v));
     };

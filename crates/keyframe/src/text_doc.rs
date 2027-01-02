@@ -1047,6 +1047,14 @@ pub fn apply_char_attr(s: &mut CharStyle, key: &str, v: &J) -> Result<bool, Stri
             s.stroke_width = num(key, v)?.max(0.0);
             s.apply_stroke = s.stroke_width > 0.0;
         }
+        // A width only for characters without one, so turning a stroke on shows it and a mixed
+        // selection keeps the widths it has.
+        "strokeWidthIfZero" => {
+            let width = num(key, v)?.max(0.0);
+            if s.stroke_width <= 0.0 {
+                s.stroke_width = width;
+            }
+        }
         "applyFill" => s.apply_fill = flag(key, v)?,
         "applyStroke" => s.apply_stroke = flag(key, v)?,
         "tracking" => s.tracking = num(key, v)?,

@@ -181,3 +181,25 @@ fn properties_text_changes_reach_the_edited_layer_below_the_first_selected() {
     assert_eq!(doc(&h, b).style_at(1).size, 60.0, "the rest of the edited layer stays");
     assert_eq!(doc(&h, a).size, 60.0, "the first selected layer stays");
 }
+
+/// Turning Stroke on shows an outline on text that has no stroke width yet (#5851), and leaves the
+/// width a selected layer already has.
+#[test]
+fn turning_stroke_on_gives_a_width_only_to_text_without_one() {
+    for (panel, checkbox) in [(PanelKind::Character, "character.stroke.enabled"), (PanelKind::Properties, "properties.text.stroke.enabled")] {
+        let (mut h, a, b) = two_text_layers(false);
+        let s = &mut h.state_mut().session;
+        s.execute("layer.setText", json!({"layer": b, "strokeWidth": 8})).unwrap();
+        s.execute("layer.setText", json!({"layer": b, "applyStroke": false})).unwrap();
+        h.state_mut().show_panel(panel);
+        h.run_steps(4);
+        assert!(!doc(&h, a).apply_stroke && doc(&h, a).stroke_width == 0.0, "new text has no stroke");
+        let steps = h.state().session.history.undo.len();
+        let at = center(&h, checkbox);
+        click(&mut h, at);
+        let (da, db) = (doc(&h, a), doc(&h, b));
+        assert!(da.apply_stroke && da.stroke_width > 0.0, "{panel:?}: the outline shows ({} px)", da.stroke_width);
+        assert_eq!(db.stroke_width, 8.0, "{panel:?}: a width already set stays");
+        assert_eq!(h.state().session.history.undo.len(), steps + 1, "{panel:?}: one undo step");
+    }
+}

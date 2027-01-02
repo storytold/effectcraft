@@ -178,7 +178,7 @@ fn text_color_pick(
     {
         let mut params = target;
         params[&pick.field] = json!([s[0], s[1], s[2]]);
-        actions.push(("layer.setText".into(), params));
+        actions.push(("layer.setText".into(), crate::panels::text_panels::with_visible_stroke(params)));
         app.ui.text_color_pick = None;
         app.ui.status.clear();
     }

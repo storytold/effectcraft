@@ -35,6 +35,16 @@ impl TextTarget {
     }
 }
 
+/// `v` (`layer.setText` attributes) with a 1 px width for characters that have none when it turns
+/// the stroke on, by its box or by picking its colour: at the default width of 0 the outline would
+/// not show (#5851).
+pub(crate) fn with_visible_stroke(mut v: serde_json::Value) -> serde_json::Value {
+    if v.get("stroke").is_some() || v.get("applyStroke") == Some(&json!(true)) {
+        v["strokeWidthIfZero"] = json!(1.0);
+    }
+    v
+}
+
 /// The edited text layer's selection, else the Source Text at the CTI of the first selected text
 /// layer that isn't locked (the first one a change reaches), or of the first when all are.
 pub fn text_target(app: &EffectcraftApp) -> Option<TextTarget> {
@@ -498,7 +508,7 @@ pub fn character(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         apply_layer_fill_stroke(app, &ctx, &tt, v, std::mem::take(&mut actions));
     }
     for a in actions {
-        if let Err(e) = crate::menus::invoke(app, &ctx, "layer.setText", tt.params(a)) {
+        if let Err(e) = crate::menus::invoke(app, &ctx, "layer.setText", tt.params(with_visible_stroke(a))) {
             app.ui.status = e;
         }
     }
