@@ -4,12 +4,17 @@
 //! project is untitled) and continues; Don't Save continues; Cancel keeps the project open.
 //! Revert only asks to discard. Agents running commands with `engine.execute` are never asked.
 //!
+//! Closing the window or quitting while a render runs asks about the render first: Keep Rendering,
+//! where the keyboard starts and what Escape does, or Stop and Quit, which stops it as Stop does
+//! and then closes as above. `app.quit` with `force: true` is not asked.
+//!
 //! Automation ids: `dialog.unsaved.save`, `dialog.unsaved.dontSave` (Revert: `dialog.unsaved.revert`),
 //! `dialog.unsaved.cancel`. Enter answers Save, Cmd+Backspace (Ctrl elsewhere) Don't Save and, in
 //! the Revert prompt, Cmd+R Revert.
+//! In the render question: `dialog.quitRender.keep`, `dialog.quitRender.stop`.
 
 use crate::controls::EditorUi as _;
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_args};
 use egui::{Color32, vec2};
 use serde_json::{Value, json};
 
@@ -28,6 +33,9 @@ const CLOSING: &[&str] = &[
     "file.runShutdownScripts",
 ];
 
+/// How long Stop and Quit waits for the render to clean up before it closes anyway.
+const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The command waiting on the prompt, and whether the user already answered it.
 #[derive(Clone, Debug, Default)]
 pub struct Pending {
@@ -36,6 +44,10 @@ pub struct Pending {
     pub answered: bool,
     /// The window closes without asking (the user answered the Quit prompt).
     pub quitting: bool,
+    /// The render question just opened: the keyboard goes to Keep Rendering.
+    focus_keep: bool,
+    /// Stop and Quit was answered: the close it sends is not asked about the render again.
+    render_stopped: bool,
 }
 
 /// Whether `id` needs the prompt first. When it does, the prompt opens holding the command and
@@ -59,8 +71,8 @@ fn ask(app: &mut EffectcraftApp, id: &str, params: &Value) -> bool {
 /// The root window's close decision, which the runtime's close path (`crate::framework`, `close_path`) asks when the
 /// window's close button, Quit or `app.quit` closes the window. A lost graphics device and an answered Quit prompt
 /// close; a running script render holds the window (a close is no permission to abandon the script, and once Stop
-/// finishes it a new close is asked about as usual); a modified project holds it while the Unsaved Changes prompt
-/// asks. On macOS a close that nothing holds quits through the platform (the runtime's close path).
+/// finishes it a new close is asked about as usual); a running render holds it while the render question asks, and a
+/// modified project while the Unsaved Changes prompt asks. On macOS a close that nothing holds quits through the platform (the runtime's close path).
 pub fn close_decision(app: &mut EffectcraftApp) -> craft_ui::shell::embed::CloseDecision {
     if app.device_lost_close.is_some() {
         return crate::framework::decide(true);
@@ -73,7 +85,60 @@ pub fn close_decision(app: &mut EffectcraftApp) -> craft_ui::shell::embed::Close
     }
     // Logged, so a window that closes on its own shows it (#234).
     log::info!("the window was asked to close");
+    if !std::mem::take(&mut app.dialog_state.unsaved.render_stopped) && app.session.is_rendering() {
+        app.dialog = Some(Dialog::QuitRender);
+        app.dialog_state.unsaved.focus_keep = true;
+        return crate::framework::decide(false);
+    }
     crate::framework::decide(!ask(app, "app.quit", &json!({})))
+}
+
+/// The question a close asks while a render runs. A render that ends meanwhile takes the question
+/// with it: nothing closes without an answer.
+pub(crate) fn show_quit_render(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
+    if !app.session.is_rendering() {
+        app.dialog = None;
+        return;
+    }
+    let frames = app.session.render_progress().and_then(|p| Some((p.comp_name.filter(|_| p.total > 0)?, p.done.min(p.total), p.total)));
+    let focus = std::mem::take(&mut app.dialog_state.unsaved.focus_keep);
+    let mut stop = None;
+    let auto = &mut app.auto;
+    super::dialogs::modal(ctx, "A render is running. Quit and stop it?", vec2(460.0, 130.0), t, |ui| {
+        if let Some((name, done, total)) = &frames {
+            let line = tr_args("{}: frame {} of {}.", &[name, done, total]);
+            ui.caption(egui::RichText::new(line).color(t.tab_text_active));
+        }
+        ui.add_space(18.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let r = ui.action(tr("Stop and Quit"));
+            auto.add("dialog.quitRender.stop", r.rect, "Stop and Quit");
+            if r.clicked() {
+                stop = Some(true);
+            }
+            let r = ui.action(tr("Keep Rendering"));
+            auto.add("dialog.quitRender.keep", r.rect, "Keep Rendering");
+            if focus {
+                r.request_focus();
+            }
+            if r.clicked() {
+                stop = Some(false);
+            }
+        });
+    });
+    // (with a button focused, the framework keeps the Escape out of egui's input)
+    if stop.is_none() && (ctx.input(|i| i.key_pressed(egui::Key::Escape)) || crate::framework::field_escape(ctx)) {
+        stop = Some(false);
+    }
+    let Some(stop) = stop else { return };
+    app.dialog = None;
+    if stop {
+        // A render that takes longer to clean up does not hold the app: the user asked to quit,
+        // and a render never writes over an earlier file before it has finished.
+        app.session.stop_render_and_wait(STOP_WAIT);
+        app.dialog_state.unsaved.render_stopped = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
 }
 
 /// The project's display name: its file name, or `Untitled Project.ecproj`.
@@ -459,5 +524,105 @@ mod tests {
         let out = ctx.run_logic(&raw, |ctx| eframe::App::logic(&mut app, ctx, &mut frame));
         assert_eq!(canceled(&out), cfg!(target_os = "macos"), "logic quits through the platform on macOS");
         assert!(app.dialog.is_none(), "nothing to ask");
+    }
+
+    /// Renders until the test ends it or the render is stopped.
+    struct Endless(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl effectcraft_engine::Exporter for Endless {
+        fn formats(&self) -> Vec<effectcraft_project::render_queue::OutputFormat> {
+            effectcraft_project::render_queue::OutputFormat::ALL.to_vec()
+        }
+        fn export(&self, job: &effectcraft_engine::ExportJob, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<effectcraft_engine::ExportResult, String> {
+            let started = std::time::Instant::now();
+            while !self.0.load(std::sync::atomic::Ordering::SeqCst) && started.elapsed().as_secs() < 30 {
+                if !progress(1, 6) {
+                    return Err("cancelled".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Ok(effectcraft_engine::ExportResult { path: job.path.into(), frames: 6, ..Default::default() })
+        }
+    }
+
+    /// An app with a modified project whose one item renders until the flag is set.
+    fn rendering() -> (EffectcraftApp, egui::Context, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        let (mut app, ctx) = app();
+        let finish = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        app.session.exporter = Some(std::sync::Arc::new(Endless(finish.clone())));
+        app.session.prefs.auto_save.enabled = false;
+        modified(&mut app);
+        let out = std::env::temp_dir().join(format!("ec-quit-render-{}.mp4", std::process::id()));
+        app.session.execute("renderQueue.add", json!({"output": out})).unwrap();
+        app.session.execute("renderQueue.render", json!({"wait": false})).unwrap();
+        (app, ctx, finish)
+    }
+
+    /// Frames until the dialog is up and laid out.
+    fn settle(app: &mut EffectcraftApp, ctx: &egui::Context) {
+        for _ in 0..3 {
+            frame(app, ctx, false);
+        }
+    }
+
+    /// Clicks the control with automation id `id`; returns whether a frame asked to close.
+    fn click(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str) -> bool {
+        let r = app.auto.find(id).expect(id).rect;
+        let pos = egui::pos2(r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+        let mut close = false;
+        for pressed in [true, false] {
+            let mut raw = egui::RawInput::default();
+            raw.events.push(egui::Event::PointerMoved(pos));
+            raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            let mut out = ctx.run_ui(raw, |ui| {
+                app.auto.begin_frame();
+                crate::panels::dialogs::show(app, ui.ctx());
+            });
+            out.textures_delta.clear();
+            close |= out.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| v.commands.contains(&egui::ViewportCommand::Close));
+        }
+        close
+    }
+
+    #[test]
+    fn closing_during_a_render_asks_first() {
+        let (mut app, ctx, finish) = rendering();
+        assert!(close_frame(&mut app, &ctx), "the window is held");
+        settle(&mut app, &ctx);
+        assert!(app.auto.find("dialog.quitRender.stop").is_some(), "the question is about the render");
+        // The keyboard starts on Keep Rendering.
+        crate::panels::dialogs::press_key(&mut app, &ctx, egui::Key::Enter, egui::Modifiers::NONE);
+        assert!(app.dialog.is_none() && app.session.is_rendering(), "Enter keeps rendering");
+
+        assert!(close_frame(&mut app, &ctx), "asked again");
+        settle(&mut app, &ctx);
+        crate::panels::dialogs::press_key(&mut app, &ctx, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(app.dialog.is_none() && app.session.is_rendering(), "Escape keeps rendering");
+
+        assert!(close_frame(&mut app, &ctx));
+        settle(&mut app, &ctx);
+        assert!(click(&mut app, &ctx, "dialog.quitRender.stop"), "Stop and Quit closes");
+        assert!(!app.session.is_rendering(), "and the render has ended");
+        // The close it sent is not asked about the render again, and unsaved work still is.
+        assert!(close_frame(&mut app, &ctx));
+        assert_eq!(app.dialog, Some(Dialog::UnsavedChanges));
+        finish.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// A render that ends while the question is open takes the question with it.
+    #[test]
+    fn the_quit_question_goes_away_when_the_render_ends() {
+        let (mut app, ctx, finish) = rendering();
+        assert!(close_frame(&mut app, &ctx));
+        settle(&mut app, &ctx);
+        assert!(app.auto.find("dialog.quitRender.keep").is_some());
+        finish.store(true, std::sync::atomic::Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        while app.session.is_rendering() {
+            assert!(started.elapsed().as_secs() < 30);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        frame(&mut app, &ctx, false);
+        assert!(app.dialog.is_none(), "nothing closes without an answer");
     }
 }

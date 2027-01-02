@@ -169,6 +169,8 @@ pub struct Session {
     pub exporter: Option<Arc<dyn Exporter>>,
     /// Free-space hook for Render Settings ▸ Use Storage Overflow (`None`: never full).
     pub storage_quota: Option<Arc<dyn effectcraft_project::render_queue::StorageQuota>>,
+    /// Holds the system awake while the Render Queue renders (`None`: nothing is held).
+    pub awake: Option<render_queue::AwakeHook>,
     /// The running (or finished, not yet polled) render.
     pub render_job: Option<render_queue::RenderJob>,
     /// Latest Render Queue outcome in this open project.
@@ -482,6 +484,7 @@ impl Default for Session {
             importer: None,
             exporter: None,
             storage_quota: None,
+            awake: None,
             render_job: None,
             last_render_item: None,
             track_job: None,

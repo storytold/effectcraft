@@ -560,8 +560,16 @@ pub(crate) struct RenderPlan {
     replacing: usize,
 }
 
+/// Keeps the system awake until it is dropped.
+pub type AwakeGuard = Box<dyn std::any::Any>;
+
+/// The frontend's way to hold the system awake ([`Session::awake`]). The render worker takes a
+/// guard when its run starts and drops it when the run ends, however it ends, and while paused.
+pub type AwakeHook = Arc<dyn Fn() -> AwakeGuard + Send + Sync>;
+
 /// Everything the worker needs, detached from the session.
 struct Work {
+    awake: Option<AwakeHook>,
     strict_footage: bool,
     project: Arc<Project>,
     footage: Arc<dyn FootageSource>,
@@ -621,6 +629,7 @@ pub(crate) async fn run_items(
         nested_switches: s.prefs.general.switches_affect_nested_comps,
         gpu_frames: s.prefs.memory.gpu_frames(),
         cache_budget: s.export_cache_budget(),
+        awake: s.awake.clone(),
     };
     run_work(work, shared, notify).await;
 }
@@ -664,6 +673,8 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
         let mut s = lock(&shared.state);
         s.items_total = w.items.len();
     }
+    // Dropped with this future: when the run ends, also by a panic.
+    let awake = std::cell::RefCell::new(w.awake.as_ref().map(|hold| hold()));
     let caches = RunCaches::new(w.cache_budget);
     let _run_end = RunEnd(w.accel.as_deref());
     // Time spent paused across the run: the run's and the items' times count active time only.
@@ -691,7 +702,20 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
             }
             let PlannedOutput { item: mitem, path, module, segment } = planned;
             let mut outcome = planned.outcome(&w.project, OutputState::Rendering);
-            let report = |outcome| lock(&shared.updates).push(ItemUpdate::Output { id: item.id, index: mi, outcome });
+            let report = |outcome: OutputOutcome| {
+                // A paused render does no work, so the system may sleep until it goes on.
+                match outcome.state {
+                    OutputState::Paused => drop(awake.borrow_mut().take()),
+                    OutputState::Rendering => {
+                        let mut held = awake.borrow_mut();
+                        if held.is_none() {
+                            *held = w.awake.as_ref().map(|hold| hold());
+                        }
+                    }
+                    _ => {}
+                }
+                lock(&shared.updates).push(ItemUpdate::Output { id: item.id, index: mi, outcome });
+            };
             report(outcome.clone());
             let output_start = web_time::Instant::now();
             let name = w.project.item(mitem.comp).map(|i| i.name.clone()).unwrap_or_default();
@@ -812,6 +836,8 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
         lock(&shared.updates).push(up);
         notify(shared);
     }
+    // Before the run says it has ended: who waited for it finds nothing held.
+    drop(awake);
     let mut s = lock(&shared.state);
     s.items_done = w.items.len();
     s.current = None;
@@ -1308,6 +1334,7 @@ impl Session {
             nested_switches: self.prefs.general.switches_affect_nested_comps,
             gpu_frames: self.prefs.memory.gpu_frames(),
             cache_budget: self.export_cache_budget(),
+            awake: self.awake.clone(),
         };
         let shared = Arc::new(JobShared::default());
         if wait {
@@ -1366,6 +1393,25 @@ impl Session {
         if !self.poll_render() {
             self.bump();
         }
+    }
+
+    /// Stop the running render as Stop does, and wait up to `max` until it has cleaned up and
+    /// its items say so. `false`: it was still running then. (A browser cannot wait: there the
+    /// answer is whether it has ended already.)
+    pub fn stop_render_and_wait(&mut self, max: std::time::Duration) -> bool {
+        self.stop_render();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let started = web_time::Instant::now();
+            while self.is_rendering() && started.elapsed() < max {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = max;
+        let ended = !self.is_rendering();
+        self.poll_render();
+        ended
     }
 
     /// Stop the running render (the current item becomes "User Stopped").

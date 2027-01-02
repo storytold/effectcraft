@@ -165,7 +165,7 @@ The control transport's 60-second request timeout still applies to long renders.
 | `ui.playback` | `{action: play\|stop\|toggle\|status}` | `{playing, time, audio, levelsDb, peaksDb}` (audio: an audio preview is running; L/R meter levels and held peaks in dBFS) |
 | `ui.resize` | `{width, height}` | Resizes the window (points). |
 | `ui.focus` | `{}` | Activates the window and takes keyboard focus. Agents normally avoid this, because the app is started without stealing focus. |
-| `app.quit` | `{force?}` | Closes the app. A modified project shows the Save / Don't Save / Cancel prompt first (automation ids `dialog.unsaved.save`, `dialog.unsaved.dontSave`, `dialog.unsaved.cancel`) unless `force: true`. |
+| `app.quit` | `{force?}` | Closes the app. A modified project shows the Save / Don't Save / Cancel prompt first (automation ids `dialog.unsaved.save`, `dialog.unsaved.dontSave`, `dialog.unsaved.cancel`) unless `force: true`. While a render runs, a question about the render comes first (`dialog.quitRender.keep`, `dialog.quitRender.stop`); `force: true` skips it too. |
 
 `keyboardFocus` is `null` when no egui widget has keyboard focus. Otherwise it contains the
 actual widget `id` (hexadecimal), its `rect: [x, y, w, h]` when available, an `automationId`

@@ -162,6 +162,8 @@ pub enum Dialog {
     RenderTemplates,
     /// Save changes before closing the project? (`panels::unsaved`).
     UnsavedChanges,
+    /// Quit although a render is running? (`panels::unsaved`).
+    QuitRender,
     /// Delete Project items that compositions use? (`panels::delete_items`).
     DeleteItems,
     /// Import an After Effects project although some of it cannot be imported exactly?
