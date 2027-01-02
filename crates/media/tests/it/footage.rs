@@ -306,6 +306,38 @@ fn checked_handle_refuses_a_model_that_requests_side_files() {
 }
 
 #[test]
+fn a_model_probed_from_memory_finds_its_textures_in_the_pool() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let scene = br#"#usda 1.0
+def Mesh "M" {
+ int[] faceVertexCounts = [3]
+ int[] faceVertexIndices = [0, 1, 2]
+ point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+ rel material:binding = </L>
+}
+def Material "L" {
+ token outputs:surface.connect = </L/S.outputs:surface>
+ def Shader "S" {
+  uniform token info:id = "UsdPreviewSurface"
+  color3f inputs:diffuseColor.connect = </L/T.outputs:rgb>
+ }
+ def Shader "T" {
+  uniform token info:id = "UsdUVTexture"
+  asset inputs:file = @wood.png@
+ }
+}
+"#;
+    let mut png = std::io::Cursor::new(vec![]);
+    image::RgbaImage::new(1, 1).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let pool = MediaPool::new();
+    let note = || pool.probe_and_add_bytes(&path("scene.usda"), scene.as_slice().into(), true).unwrap().1;
+    assert!(note().is_some_and(|n| n.contains("wood.png")));
+    pool.add_bytes(&path("wood.png"), png.into_inner().into());
+    assert_eq!(note(), None);
+}
+
+#[test]
 fn h264_mp4_probe_and_frames() {
     let Some(p) = h264_mp4() else { return };
     let f = probe(&p).expect("probe");
@@ -1454,6 +1486,23 @@ fn fbx_imports_as_a_model() {
     let f = effectcraft_media::probe_bytes("scene.fbx", Arc::from(fbx.as_bytes())).expect("probe");
     assert_eq!(f.kind, FootageKind::Model);
     assert_eq!(f.codec, "FBX (1 meshes, 1 triangles)");
+}
+
+/// A USD scene is importable under each of its extensions, and what it leaves out reaches the user.
+#[test]
+fn usd_imports_as_a_model() {
+    let usd = "#usda 1.0\ndef Mesh \"Tri\" {\n int[] faceVertexCounts = [3]\n int[] faceVertexIndices = [0, 1, 2]\n point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]\n}\ndef Points \"Dust\" {}\n";
+    let dir = tempfile::tempdir().expect("dir");
+    for ext in ["usd", "usda"] {
+        let path = dir.path().join(format!("scene.{ext}"));
+        std::fs::write(&path, usd).expect("write");
+        assert!(effectcraft_media::is_importable(&path));
+        let (f, left_out) = effectcraft_media::probe_noting(&path).expect("probe");
+        assert_eq!(f.kind, FootageKind::Model);
+        assert!(f.codec.starts_with("USD (1 meshes"), "{}", f.codec);
+        assert!(left_out.is_some_and(|note| note.contains("Points")));
+    }
+    assert!(["scene.usdc", "scene.usdz"].iter().all(|p| effectcraft_media::is_importable(Path::new(p))));
 }
 
 #[test]

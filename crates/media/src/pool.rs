@@ -1208,7 +1208,7 @@ impl MediaPool {
     /// Probe `bytes` and only then provide them for `path`: a candidate the probe refuses leaves
     /// the bytes other items of `path` play from (and their decoders) as they were.
     pub fn probe_and_add_bytes(&self, path: &str, bytes: Arc<[u8]>, mpeg_picture_clock: bool) -> Result<(Footage, Option<String>)> {
-        let probed = crate::probe::probe_bytes_noting_with_origin(path, bytes.clone(), mpeg_picture_clock)?;
+        let probed = crate::probe::probe_bytes_beside(path, bytes.clone(), mpeg_picture_clock, &|uri| self.inner.side_file(path, uri))?;
         self.add_bytes(path, bytes);
         Ok(probed)
     }
@@ -1536,6 +1536,12 @@ impl Inner {
         self.budget.load(Ordering::Relaxed) as usize
     }
 
+    /// A file the model at `model` names: read only when local or on the model's own network share.
+    fn side_file(&self, model: &str, uri: &str) -> Option<Vec<u8>> {
+        let p = craft_docpath::resolve_absolute(uri, Some(std::path::Path::new(model))).ok()?;
+        self.read(&p.to_string_lossy()).ok().map(|b| b.to_vec())
+    }
+
     /// A 3D model file and its sibling resources (buffers, textures, MTL files), parsed once.
     fn model(&self, path: &str) -> Option<Arc<effectcraft_model::Model>> {
         let found = lock(&self.models).get(path).cloned();
@@ -1544,14 +1550,9 @@ impl Inner {
             return m;
         }
         let (loaded, files) = reads::captured(|| {
-            self.read(path).map_err(|e| e.to_string()).and_then(|bytes| {
-                // Files the model names are read only when local or on the model's own network share.
-                let resolve = |uri: &str| -> Option<Vec<u8>> {
-                    let p = craft_docpath::resolve_absolute(uri, Some(std::path::Path::new(path))).ok()?;
-                    self.read(&p.to_string_lossy()).ok().map(|b| b.to_vec())
-                };
-                effectcraft_model::load(path, &bytes, &resolve).map_err(|e| e.to_string())
-            })
+            self.read(path)
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| effectcraft_model::load(path, &bytes, &|uri| self.side_file(path, uri)).map_err(|e| e.to_string()))
         });
         let m = match loaded {
             Ok(m) => Some(Arc::new(m)),

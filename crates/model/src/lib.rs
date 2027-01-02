@@ -10,6 +10,8 @@
 //! - [`stl`]: STL meshes (binary and ASCII, with the binary per-facet and part colours).
 //! - [`fbx`]: FBX 6.x and 7.x scenes, binary and ASCII: meshes, the Model hierarchy, Lambert/Phong
 //!   materials and their textures.
+//! - [`usd`]: USD scenes and packages (`.usd`, `.usda`, `.usdc`, `.usdz`): meshes, shapes, instances,
+//!   preview-surface materials with their textures, cameras and lights, read with `craft-usd`.
 //! - [`prim`]: parametric primitives (cube, sphere, plane, torus, cone, cylinder), built with
 //!   `craft-mesh-ops`.
 //! - [`extrude`]: extruded, bevelled meshes from 2D outlines (text and shape layers), built with
@@ -27,6 +29,7 @@ pub mod obj;
 pub mod prim;
 mod scene;
 pub mod stl;
+pub mod usd;
 
 use std::sync::Arc;
 
@@ -769,7 +772,7 @@ pub fn skin_point(inst: &Instance, p: &Primitive, k: usize, v: [f32; 3]) -> [f64
     [q.x, q.y, q.z]
 }
 
-/// Which loader handles a file name (`gltf`, `glb`, `obj`, `stl`, `fbx`), by extension.
+/// Which loader handles a file name (`gltf`, `glb`, `obj`, `stl`, `fbx`, `usd`, `usdz`), by extension.
 pub fn format_of(path: &str) -> Option<&'static str> {
     let ext = path.rsplit('.').next()?.to_ascii_lowercase();
     match ext.as_str() {
@@ -778,6 +781,8 @@ pub fn format_of(path: &str) -> Option<&'static str> {
         "obj" => Some("obj"),
         "stl" => Some("stl"),
         "fbx" => Some("fbx"),
+        "usd" | "usda" | "usdc" => Some("usd"),
+        "usdz" => Some("usdz"),
         _ => None,
     }
 }
@@ -789,10 +794,12 @@ pub fn load(path: &str, bytes: &[u8], resolve: &dyn Fn(&str) -> Option<Vec<u8>>)
         Some("obj") => obj::parse(bytes, resolve),
         Some("stl") => stl::parse(bytes),
         Some("fbx") => fbx::parse(bytes, resolve),
+        Some("usd" | "usdz") => usd::parse(bytes, resolve),
         Some(_) => gltf::parse(bytes, resolve),
         None if bytes.starts_with(b"glTF") => gltf::parse(bytes, resolve),
         None if bytes.starts_with(fbx::BINARY_MAGIC) => fbx::parse(bytes, resolve),
-        None => Err(ModelError::Unsupported(format!("{path}: not a glTF, OBJ, STL or FBX file"))),
+        None if bytes.starts_with(usd::BINARY_MAGIC) || bytes.starts_with(usd::TEXT_MAGIC) => usd::parse(bytes, resolve),
+        None => Err(ModelError::Unsupported(format!("{path}: not a glTF, OBJ, STL, FBX or USD file"))),
     }
 }
 
