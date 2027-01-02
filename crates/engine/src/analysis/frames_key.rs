@@ -159,7 +159,7 @@ fn analysis_key_of(signature: String, p: &Project, comp: ItemId, layer: &Layer, 
 
 /// Whether `saved`, the key saved with the analysis of instance `uid` of `layer` in `after`, is
 /// for its current input ([`analysis_key`]). `key` makes the saved form from an input key or a
-/// frames signature (the tracker adds its Detailed Analysis).
+/// frames signature (each adds the settings that decide how it analyses, as Detailed Analysis).
 ///
 /// Keys saved before #3535 hashed only the layer's frames ([`signature`], or a [`legacy`] one).
 /// Such a key is taken to be for the input the layer had when it was opened, and stays valid
