@@ -129,6 +129,7 @@ mod ui_timeline_interacting;
 mod ui_timeline_marquee;
 mod ui_timeline_names;
 mod ui_timeline_pan;
+mod ui_timeline_percent_caps;
 mod ui_timeline_row_dividers;
 mod ui_timeline_shapes;
 mod ui_timeline_switches;
