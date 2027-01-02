@@ -278,6 +278,8 @@ pub fn tutorials() -> Vec<Tutorial> {
                         "view.3d.custom1",
                         "view.3d.custom2",
                         "view.3d.custom3",
+                        "view.3d.frontLeft",
+                        "view.3d.frontRight",
                         "view.3d.front",
                         "view.3d.top",
                         "view.3d.left",
