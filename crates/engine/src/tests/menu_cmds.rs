@@ -1469,6 +1469,46 @@ fn pos(s: &Session, l: u64) -> [f64; 3] {
     }
 }
 
+/// A layer lock protects authored 3D values when a switch edit would flatten them.
+#[test]
+fn a_locked_layer_keeps_its_3d_transform_when_the_switch_is_changed() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Locks", "width": 64, "height": 64, "duration": 2})).unwrap();
+    let [locked, open] = ["Locked", "Open"].map(|name| s.execute("layer.newSolid", json!({"name": name})).unwrap()["layer"].as_u64().unwrap());
+    s.execute("layer.setSwitch", json!({"layers": [locked, open], "switch": "threeD", "value": true})).unwrap();
+    s.execute("prop.addKey", json!({"layer": locked, "path": "transform/position", "time": 0.0, "value": [32, 32, 37]})).unwrap();
+    s.execute("layer.setSwitch", json!({"layer": locked, "switch": "lock", "value": true})).unwrap();
+    let initial = layer(&s, locked);
+    let unchanged = |s: &Session| {
+        let current = layer(s, locked);
+        assert!(current.is_3d(), "the locked layer keeps its 3D switch");
+        assert_eq!(current.transform(), initial.transform(), "the locked layer keeps its authored transform");
+    };
+
+    s.execute("layer.setSwitch", json!({"layers": [locked, open], "switch": "3D", "value": false})).unwrap();
+    assert!(!layer(&s, open).is_3d());
+    unchanged(&s);
+
+    s.execute("layer.setSwitch", json!({"layer": open, "switch": "threeD", "others": true, "value": false})).unwrap();
+    assert!(layer(&s, open).is_3d());
+    unchanged(&s);
+
+    let revision = s.revision;
+    for params in [json!({"layer": locked, "switch": "3d", "value": false}), json!({"layer": locked, "switch": "threeD"})] {
+        let err = s.execute("layer.setSwitch", params).unwrap_err();
+        assert!(err.to_string().contains("is locked"), "{err}");
+        assert_eq!(s.revision, revision);
+        unchanged(&s);
+    }
+
+    let flat = s.execute("layer.newSolid", json!({"name": "Locked 2D"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layer": flat, "switch": "lock", "value": true})).unwrap();
+    s.execute("layer.setSwitch", json!({"layer": flat, "switch": "threeD", "value": false})).unwrap();
+    assert!(!layer(&s, flat).is_3d());
+    s.execute("layer.setSwitch", json!({"layer": flat, "switch": "threeD", "value": true})).unwrap();
+    assert!(layer(&s, flat).is_3d());
+}
+
 #[test]
 fn locked_layers_are_not_selected_deleted_or_moved() {
     let mut s = comp_640x360();
@@ -3282,4 +3322,18 @@ fn quick_set_anchor_keeps_a_parented_layer_in_place() {
     let after = seen_bounds(&s, child);
     assert!(before.iter().zip(after).all(|(a, b)| (a - b).abs() < 1e-6), "{before:?} → {after:?}");
     assert_eq!(layer(&s, child).transform().unwrap().get("anchor").unwrap().value.as_vec3()[..2], [200.0, 100.0]);
+}
+
+#[test]
+fn three_d_others_restores_unlocked_layers_beside_a_locked_3d_layer() {
+    let mut s = comp_640x360();
+    let [a, b, c] = ["#ff0000", "#00ff00", "#0000ff"].map(|color| solid(&mut s, color));
+    s.execute("layer.setSwitch", json!({"layers": [a, b, c], "switch": "threeD", "value": true})).unwrap();
+    s.execute("layer.setSwitch", json!({"layer": c, "switch": "lock", "value": true})).unwrap();
+    let toggle = json!({"layers": [a], "switch": "threeD", "others": true});
+    let states = |s: &Session| [a, b, c].map(|id| layer(s, id).is_3d());
+    s.execute("layer.setSwitch", toggle.clone()).unwrap();
+    assert_eq!(states(&s), [true, false, true]);
+    s.execute("layer.setSwitch", toggle).unwrap();
+    assert_eq!(states(&s), [true; 3]);
 }
