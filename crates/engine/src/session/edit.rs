@@ -314,9 +314,11 @@ impl Session {
         self.stop_warp();
         self.warp_job = None;
         self.warp_pending.clear();
+        self.warp_held.clear();
         self.stop_camera();
         self.camera_job = None;
         self.camera_pending.clear();
+        self.camera_held.clear();
         self.stop_roto();
         self.roto_job = None;
         self.roto_pending.clear();

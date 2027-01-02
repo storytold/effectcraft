@@ -169,6 +169,8 @@ pub struct Session {
     pub exporter: Option<Arc<dyn Exporter>>,
     /// Free-space hook for Render Settings ▸ Use Storage Overflow (`None`: never full).
     pub storage_quota: Option<Arc<dyn effectcraft_project::render_queue::StorageQuota>>,
+    /// Holds the system awake while the Render Queue renders (`None`: nothing is held).
+    pub awake: Option<render_queue::AwakeHook>,
     /// The running (or finished, not yet polled) render.
     pub render_job: Option<render_queue::RenderJob>,
     /// Latest Render Queue outcome in this open project.
@@ -181,10 +183,14 @@ pub struct Session {
     pub warp_job: Option<warp::WarpJob>,
     /// Warp Stabilizers waiting for (re-)analysis: (comp, layer, effect uid).
     pub warp_pending: Vec<(ItemId, LayerId, Uid)>,
+    /// Queued Warp Stabilizers set aside while their analysis is there or comes back with Redo.
+    pub warp_held: analysis::Held,
     /// The running (or finished, not yet polled) 3D Camera Tracker analysis.
     pub camera_job: Option<camera_track::CameraJob>,
     /// 3D Camera Trackers waiting for (re-)analysis: (comp, layer, effect uid).
     pub camera_pending: Vec<(ItemId, LayerId, Uid)>,
+    /// Queued 3D Camera Trackers set aside while their solve is there or comes back with Redo.
+    pub camera_held: analysis::Held,
     /// The running (or finished, not yet polled) Roto Brush propagation / Freeze.
     pub roto_job: Option<roto::RotoJob>,
     /// Trained models for Roto Brush and face tracking (Settings ▸ Roto Brush / Face Tracking).
@@ -482,14 +488,17 @@ impl Default for Session {
             importer: None,
             exporter: None,
             storage_quota: None,
+            awake: None,
             render_job: None,
             last_render_item: None,
             track_job: None,
             mask_job: None,
             warp_job: None,
             warp_pending: vec![],
+            warp_held: Default::default(),
             camera_job: None,
             camera_pending: vec![],
+            camera_held: Default::default(),
             roto_job: None,
             models: Default::default(),
             models_dir: None,

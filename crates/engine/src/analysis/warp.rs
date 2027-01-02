@@ -9,8 +9,9 @@
 //! what it was made from (the layer's source, In/Out, start, stretch and Time Remap, its masks, the
 //! effects above the Warp Stabilizer and a precomp's contents: `analysis::frames_key::analysis_key`,
 //! shared with the 3D Camera Tracker). Edits that change those clear the analysis (`invalidate`, run after every edit) and queue the effect for
-//! re-analysis, which frontends start with [`Session::poll_warp`] (After Effects re-analyses
-//! automatically too). Footage going offline is not such a change.
+//! re-analysis, which frontends start with [`Session::poll_warp`] by themselves. Footage going
+//! offline is not such a change. An analysis whose input changed before it ended is dropped, and the
+//! effect queued: undo may have brought back an analysis that fits.
 
 use crate::offload::{JobKind, rate};
 use std::sync::atomic::Ordering;
@@ -97,6 +98,19 @@ pub(crate) struct WarpWork {
 
 fn is_warp(g: &PropGroup) -> bool {
     matches!(&g.kind, GroupKind::Effect { effect } if effect == warp_stab::ID)
+}
+
+/// Whether the instance has an analysis of its input as it is now.
+pub(crate) fn is_analysed(p: &Project, (comp, layer, effect): (ItemId, LayerId, Uid)) -> bool {
+    let Some(l) = p.comp(comp).and_then(|c| c.layer(layer)) else { return false };
+    let Some(g) = l.props.find_group(effect) else { return false };
+    !str_of(g, ANALYSIS).is_empty() && frames_key::analysis_key_matches(p, p, comp, l, effect, &str_of(g, ANALYSIS_KEY), |k| k)
+}
+
+/// Whether the instance is there with another input than the one that `key` is for.
+fn input_changed(p: &Project, (comp, layer, effect): (ItemId, LayerId, Uid), key: &str) -> bool {
+    let layer = p.comp(comp).and_then(|c| c.layer(layer)).filter(|l| l.props.find_group(effect).is_some());
+    layer.is_some_and(|l| frames_key::analysis_key(p, comp, l, effect) != key)
 }
 
 /// Clear analyses that no longer match their layer, after an edit. Returns the Warp
@@ -307,6 +321,15 @@ impl Session {
             (Some(a), None) if !st.cancelled && !job.shared.cancel.load(Ordering::Relaxed) => {
                 let json = a.to_json();
                 let (cid, lid, uid, key) = (job.comp, job.layer, job.effect, job.key.clone());
+                // Written, it would take the place of the analysis that undo brought back.
+                if input_changed(&self.project, (cid, lid, uid), &key) {
+                    if !self.warp_pending.contains(&(cid, lid, uid)) {
+                        self.warp_pending.push((cid, lid, uid));
+                    }
+                    self.events.push(Event::Toast { message: "Warp Stabilizer: the input changed while analysing".into(), error: false });
+                    self.bump();
+                    return true;
+                }
                 let r = self.edit("Warp Stabilizer Analysis", None, |p, _| {
                     let g = p
                         .comp_mut(cid)
@@ -343,8 +366,11 @@ impl Session {
     pub fn poll_warp(&mut self, auto: bool) -> bool {
         let changed = self.poll_warp_job();
         if auto && self.warp_job.is_none() && self.offloaded(JobKind::Warp).is_none() {
-            while let Some((c, l, e)) = self.warp_pending.first().copied() {
-                self.warp_pending.remove(0);
+            loop {
+                let (mut pending, mut held) = (std::mem::take(&mut self.warp_pending), std::mem::take(&mut self.warp_held));
+                let next = super::next_to_analyse(self, &mut pending, &mut held, is_analysed);
+                (self.warp_pending, self.warp_held) = (pending, held);
+                let Some((c, l, e)) = next else { break };
                 if self.start_warp(c, l, e, false).is_ok() {
                     return true;
                 }
