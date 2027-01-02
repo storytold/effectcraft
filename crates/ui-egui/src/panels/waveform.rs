@@ -16,7 +16,7 @@ use effectcraft_engine::render::FootageSource;
 use effectcraft_engine::render::audio::{self, db_to_gain};
 use effectcraft_engine::render::reads::{FileStamp, ReadFiles, ReadLog};
 use effectcraft_engine::time::Tick;
-use egui::{Color32, Painter, Rect, Stroke, pos2};
+use egui::{Color32, Painter, Rect, pos2};
 use web_time::Instant;
 
 use super::timeline::TMap;
@@ -680,18 +680,17 @@ fn level_gains(layer: &Layer, levels: Option<&Property>, t: Tick) -> [f32; 2] {
     }
 }
 
-/// Draw `layer`'s waveform in `rect` (left channel above right), columns mapped through the
-/// timeline's time map and the layer's time mapping, limited to its [in, out) span and drawn as
-/// the layer plays (see [`played`]).
+/// Draw `layer`'s waveform in `rect` (left channel above right, each rising from its own baseline as a
+/// single-sided peak envelope), columns mapped through the timeline's time map and the layer's time
+/// mapping, limited to its [in, out) span and drawn as the layer plays (see [`played`]).
 pub(crate) fn draw(p: &Painter, rect: Rect, tm: &TMap, layer: &Layer, s: &Summary, color: Color32) {
-    let mid = [rect.min.y + rect.height() * 0.25, rect.min.y + rect.height() * 0.75];
-    let half = rect.height() * 0.25 - 1.0;
+    // One lane per channel; each draws the peak level of its column rising from the lane's baseline
+    // (not mirrored around a centre line).
+    let lane_h = (rect.height() * 0.5 - 2.0).max(1.0);
+    let base = [rect.min.y + rect.height() * 0.5 - 1.0, rect.max.y - 1.0];
     let x0 = tm.x(layer.in_point.seconds()).max(rect.min.x).floor() as i32;
     let x1 = tm.x(layer.out_point.seconds()).min(rect.max.x).ceil() as i32;
     let levels = layer.props.sub("audio").and_then(|g| g.get("levels"));
-    for c in 0..2 {
-        p.line_segment([pos2(x0 as f32, mid[c]), pos2(x1 as f32, mid[c])], Stroke::new(1.0, color.gamma_multiply(0.5)));
-    }
     let mirror = played(layer);
     for x in x0..x1 {
         let (ta, tb) = (tm.t(x as f32), tm.t(x as f32 + 1.0));
@@ -705,11 +704,42 @@ pub(crate) fn draw(p: &Painter, rect: Rect, tm: &TMap, layer: &Layer, s: &Summar
         }
         let gain = level_gains(layer, levels, Tick::from_seconds_f64((ta + tb) * 0.5));
         for c in 0..2 {
-            let (lo, hi) = ((agg[c * 2] * gain[c]).clamp(-1.0, 1.0), (agg[c * 2 + 1] * gain[c]).clamp(-1.0, 1.0));
-            let (ya, yb) = (mid[c] - hi * half, mid[c] - lo * half);
-            p.line_segment([pos2(x as f32 + 0.5, ya), pos2(x as f32 + 0.5, yb.max(ya + 1.0))], Stroke::new(1.0, color));
+            let peak = (agg[c * 2].abs().max(agg[c * 2 + 1].abs()) * gain[c]).clamp(0.0, 1.0);
+            let top = base[c] - (peak * lane_h).max(1.0);
+            p.rect_filled(Rect::from_min_max(pos2(x as f32, top), pos2(x as f32 + 1.0, base[c])), 0.0, color);
         }
     }
+}
+
+/// The soft green the waveform is drawn in on a dark track.
+const SOFT: Color32 = Color32::from_rgb(0xa9, 0xc9, 0xb2);
+
+/// The waveform's fill on a track of colour `bg`: [`SOFT`] where that already reaches 3:1 against the
+/// track (WCAG 2 non-text contrast), otherwise the same green darkened until it does. The light theme's
+/// #d2d2d2 track measured only 1.19:1 against the fixed colour, hiding quiet and narrow peaks.
+pub(crate) fn color_on(bg: Color32) -> Color32 {
+    use crate::theme::contrast_ratio;
+    if contrast_ratio(SOFT, bg) >= 3.0 {
+        return SOFT;
+    }
+    let mix = |to: u8, k: f32| {
+        let m = |c: u8| (f32::from(c) + (f32::from(to) - f32::from(c)) * k).round().clamp(0.0, 255.0) as u8;
+        Color32::from_rgb(m(SOFT.r()), m(SOFT.g()), m(SOFT.b()))
+    };
+    // Darken (toward black) first; on a mid-grey track where that cannot reach 3:1, lighten instead.
+    let mut best = SOFT;
+    for to in [0u8, 255] {
+        for step in 1..=25 {
+            let c = mix(to, step as f32 / 25.0);
+            if contrast_ratio(c, bg) > contrast_ratio(best, bg) {
+                best = c;
+            }
+            if contrast_ratio(c, bg) >= 3.0 {
+                return c;
+            }
+        }
+    }
+    best
 }
 
 #[cfg(test)]
@@ -719,6 +749,27 @@ mod tests {
     use effectcraft_engine::project::{Comp, Footage, FootageKind, Keyframe, Value, build};
     use effectcraft_engine::render::{FootageSource, Image, audio::mix_comp};
     use effectcraft_engine::time::FrameRate;
+
+    /// The waveform colour reaches 3:1 (non-text contrast) against the track on every theme: the fixed
+    /// #a9c9b2 was 1.19:1 on the light theme's #d2d2d2 track. It keeps the soft green on dark tracks.
+    #[test]
+    fn waveform_color_reaches_three_to_one_on_every_theme() {
+        use crate::theme::{ThemeKind, Tokens, contrast_ratio};
+        for kind in [ThemeKind::Dark, ThemeKind::Darker, ThemeKind::Light] {
+            let bg = Tokens::for_kind(kind).tl_bg;
+            let c = color_on(bg);
+            let r = contrast_ratio(c, bg);
+            assert!(r >= 3.0, "{kind:?}: waveform {c:?} on the track {bg:?}: {r:.2}:1, needs 3:1");
+            if !kind.is_light() {
+                assert_eq!(c, SOFT, "{kind:?}: the soft green stays on dark tracks");
+            }
+        }
+        // Brightness changes move the track: a mid-grey one still gets the best contrast available.
+        for g in [0x40u8, 0x80, 0xb0, 0xf0] {
+            let bg = Color32::from_gray(g);
+            assert!(contrast_ratio(color_on(bg), bg) >= contrast_ratio(SOFT, bg), "grey {g:#x}");
+        }
+    }
 
     #[test]
     fn changing_a_clip_clock_or_duration_replaces_its_waveform() {
