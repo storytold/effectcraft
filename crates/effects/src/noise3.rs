@@ -115,7 +115,7 @@ fn params(turbulent: bool) -> Vec<ParamSpec> {
         p("transform/offset", "Offset Turbulence", Value::Vec2([0.5, 0.5]), ParamUi::Point),
         p("transform/perspectiveOffset", "Perspective Offset", Value::Bool(false), ParamUi::Checkbox),
         p("complexity", "Complexity", num(6.0), slider(1.0, 20.0, 1.0, 10.0, 1)),
-        p("subSettings/subInfluence", "Sub Influence (%)", num(70.0), slider(0.0, 100.0, 25.0, 100.0, 1)),
+        p("subSettings/subInfluence", "Sub Influence (%)", num(70.0), slider(0.0, 10000.0, 25.0, 100.0, 1)),
         p("subSettings/subScaling", "Sub Scaling", num(56.0), slider(10.0, 10000.0, 25.0, 100.0, 1)),
     ];
     if !turbulent {
@@ -237,6 +237,26 @@ pub(crate) struct Fractal {
     pub seed: u32,
 }
 
+/// Sub Influence (percent, up to After Effects' 10000) as each octave's weight relative to the
+/// one before. Shared with the GPU.
+pub fn sub_influence(percent: f64) -> f32 {
+    (percent as f32 / 100.0).clamp(0.0, 100.0)
+}
+
+/// The first octave's weight for `influence` ([`sub_influence`]) over `octaves`, so that the
+/// strongest octave weighs 1: the first one up to 100 %, the last one above, where weights that
+/// grew from 1 would reach 100^19 (#3485). Shared with the GPU.
+fn first_octave_weight(influence: f32, octaves: usize) -> f32 {
+    influence.max(1.0).powi(1 - octaves.max(1) as i32)
+}
+
+/// In extended Max mode a fractional last octave competes with the last
+/// complete one. Normalize by the stronger of those two weights, so adding
+/// an infinitesimal octave leaves the previous maximum unchanged.
+fn max_weight(influence: f32, frac: f32, amp: f32, weight: f32) -> f32 {
+    if influence > 1.0 && frac > 0.0 { amp * weight / frac.max(influence.recip()) } else { amp }
+}
+
 #[inline]
 fn shape(kind: u32, n: f32) -> f32 {
     let s = n * 2.0 - 1.0;
@@ -274,7 +294,7 @@ impl Fractal {
             center: [cx as f32, cy as f32],
             perspective: pr.b("transform/perspectiveOffset"),
             octaves: pr.f("complexity").clamp(1.0, 20.0) as f32,
-            influence: (pr.f("subSettings/subInfluence") as f32 / 100.0).clamp(0.0, 1.0),
+            influence: sub_influence(pr.f("subSettings/subInfluence")),
             sub_scaling: sub_scaling_ratio(pr.f("subSettings/subScaling")) as f32,
             sub_rotation: (pr.f("subSettings/subRotation") as f32).to_radians(),
             sub_offset: [noise_offset_px(so[0] * b.scale), noise_offset_px(so[1] * b.scale)],
@@ -324,14 +344,17 @@ impl Fractal {
         let n_oct = self.octaves.ceil() as usize;
         let frac = self.octaves - self.octaves.floor();
         let (sr, cr) = self.rot;
-        let (mut sum, mut norm, mut amp, mut f, mut best) = (0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32);
+        let (mut sum, mut norm, mut amp, mut f, mut best) = (0.0f32, 0.0f32, first_octave_weight(self.influence, n_oct), 1.0f32, 0.0f32);
         let mut depth = 1.0f32;
         for o in 0..n_oct {
             let w = if o + 1 == n_oct && frac > 0.0 { frac } else { 1.0 };
             let of = o as f32;
             let org = self.octave_origin(of, depth);
             let (dx, dy) = (x - org[0], y - org[1]);
-            let (mut u, mut v) = ((dx * cr + dy * sr) / self.size[0], (-dx * sr + dy * cr) / self.size[1]);
+            // Fine octaves amplify one-ulp differences in division. For the
+            // expanded range share the same rounded reciprocals with Metal.
+            let scale = |x: f32, size: f32| if self.influence > 1.0 { x * size.recip() } else { x / size };
+            let (mut u, mut v) = (scale(dx * cr + dy * sr, self.size[0]), scale(-dx * sr + dy * cr, self.size[1]));
             if self.sub_rotation != 0.0 {
                 let (s, c) = (self.sub_rotation * of).sin_cos();
                 (u, v) = (u * c + v * s, -u * s + v * c);
@@ -354,7 +377,7 @@ impl Fractal {
             }
             let n = shape(self.kind, self.layer(u, v, of, z, seed));
             if self.kind == 7 {
-                best = best.max(n * amp);
+                best = best.max(n * max_weight(self.influence, frac, amp, w));
             }
             sum += n * amp * w;
             norm += amp * w;
@@ -406,7 +429,7 @@ pub fn fractal_gpu(ctx: &EffectCtx, offset: [f64; 2], scale: f64, turbulent: boo
     let fr = Fractal::from_params(ctx, &b, turbulent);
     let n_oct = fr.octaves.ceil() as usize;
     let frac = fr.octaves - fr.octaves.floor();
-    let (mut norm, mut amp, mut f, mut depth) = (0.0f32, 1.0f32, 1.0f32, 1.0f32);
+    let (mut norm, mut amp, mut f, mut depth) = (0.0f32, first_octave_weight(fr.influence, n_oct), 1.0f32, 1.0f32);
     let mut octaves = Vec::with_capacity(n_oct);
     for o in 0..n_oct {
         let w = if o + 1 == n_oct && frac > 0.0 { frac } else { 1.0 };
@@ -415,7 +438,8 @@ pub fn fractal_gpu(ctx: &EffectCtx, offset: [f64; 2], scale: f64, turbulent: boo
         let (s, c) = (fr.sub_rotation * of).sin_cos();
         let evo = fr.evolution * (1.0 + fr.turbulence * of);
         let dk = if fr.kind == 6 { 0.5 + of * 0.35 } else { 1.0 };
-        octaves.push([org[0], org[1], s, c, f, amp, w, evo, of * 7.31, dk]);
+        let amplitude = if fr.kind == 7 { max_weight(fr.influence, frac, amp, w) } else { amp };
+        octaves.push([org[0], org[1], s, c, f, amplitude, w, evo, of * 7.31, dk]);
         norm += amp * w;
         amp *= fr.influence;
         (f, depth) = next_octave(f, depth, fr.sub_scaling);
@@ -724,6 +748,51 @@ mod tests {
         let at = |v: f64| run(id, &[("subSettings/subScaling", num(v))]);
         assert_ne!(at(100.0), at(200.0), "{id}: 200 renders as 100");
         assert_ne!(at(200.0), at(10000.0), "{id}: 10000 renders as 200");
+    }
+
+    #[test]
+    fn max_noise_keeps_the_previous_octave_at_integer_complexity() {
+        let at = |complexity| {
+            let vals = [("fractalType", Value::Enum(7)), ("complexity", num(complexity)), ("subSettings/subInfluence", num(10000.0))];
+            run("ec.noise.fractal", &vals)
+        };
+        let integer = at(2.0);
+        let just_above = at(2.000001);
+        assert!(integer.data.iter().zip(&just_above.data).all(|(a, b)| (a[0] - b[0]).abs() < 0.001));
+        assert_ne!(integer, at(2.1));
+    }
+
+    /// #3485: above 100 % Sub Influence keeps adding weight to the finer octaves, up to After
+    /// Effects' 10000. There the last octave is all but alone, so the noise stays within its
+    /// range at every Fractal Type and the highest Complexity.
+    #[test]
+    fn sub_influence_above_100_favours_the_finest_octave() {
+        for id in ["ec.noise.fractal", "ec.noise.turbulent"] {
+            let at = |influence: f64, complexity: f64, kind: u32, noise: u32| {
+                let vals = [
+                    ("subSettings/subInfluence", num(influence)),
+                    ("complexity", num(complexity)),
+                    ("fractalType", Value::Enum(kind)),
+                    ("noiseType", Value::Enum(noise)),
+                    ("overflow", Value::Enum(3)),
+                    ("blendingMode", Value::Enum(BLEND_NONE)),
+                ];
+                run(id, &vals)
+            };
+            assert_ne!(at(100.0, 6.0, 0, NOISE_SOFT_LINEAR), at(200.0, 6.0, 0, NOISE_SOFT_LINEAR), "{id}: 200 renders as 100");
+            assert_ne!(at(200.0, 6.0, 0, NOISE_SOFT_LINEAR), at(10000.0, 6.0, 0, NOISE_SOFT_LINEAR), "{id}: 10000 renders as 200");
+            for kind in 0..FRACTAL_TYPES.len() as u32 {
+                // Linear interpolates within the unit range. Soft Linear applies
+                // gain and can legitimately exceed it with Allow HDR Results.
+                let img = at(10000.0, 20.0, kind, 1);
+                assert!(img.data.iter().flatten().all(|c| (-0.01..=1.01).contains(c)), "{id} type {kind}: out of range");
+                assert!(img.data.iter().any(|p| p[0] != img.data[0][0]), "{id} type {kind}: flat");
+                let hdr = at(10000.0, 20.0, kind, NOISE_SOFT_LINEAR);
+                let limit = SOFT_LINEAR_GAIN * SOFT_LINEAR_GAIN;
+                assert!(hdr.data.iter().flatten().all(|v| v.abs() <= limit), "{id} type {kind}: unbounded HDR");
+                assert!(hdr.data.iter().any(|p| p[0] != hdr.data[0][0]), "{id} type {kind}: flat HDR");
+            }
+        }
     }
 
     /// #3486: above 100 %, each octave is larger than the last, so its scale grows as Sub

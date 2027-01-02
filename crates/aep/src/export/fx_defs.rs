@@ -730,7 +730,6 @@ mod tests {
         ("ec.blur.ccradial", "amount", 3468),
         ("ec.time.pixelmotionblur", "shutterAngle", 3481),
         ("ec.time.pixelmotionblur", "shutterSamples", 3482),
-        ("ec.noise.fractal", "subSettings/subInfluence", 3485),
     ];
 
     /// `a` is at most `b`, allowing for the `f32` the recorded bounds were read from.

@@ -81,6 +81,8 @@ pub(crate) fn input_key_of(mut s: String, layer: &Layer, uid: Uid, layer_size: [
 #[rustfmt::skip]
 const SLIDERS_0_24: &[(&str, &str, [f64; 4], u8)] = &[
     ("ec.blur.gaussian", "blurriness", [0.0, 3000.0, 0.0, 50.0], 1),
+    ("ec.noise.fractal", "subSettings/subInfluence", [0.0, 100.0, 25.0, 100.0], 1),
+    ("ec.noise.turbulent", "subSettings/subInfluence", [0.0, 100.0, 25.0, 100.0], 1),
     // #4604 widened these for imported Remove Grain settings; saved Roto Brush keys used these hints.
     ("ec.noise.removegrain", "noiseReductionSettings/noiseReduction", [0.0, 5.0, 0.0, 5.0], 2),
     ("ec.noise.removegrain", "sampling/sampleSize", [3.0, 64.0, 3.0, 32.0], 0),
@@ -287,6 +289,11 @@ enum Added {
 /// pixels) places point defaults.
 pub(crate) fn effect_text(g: &PropGroup, layer_size: [f64; 2]) -> String {
     let GroupKind::Effect { effect } = &g.kind else { return format!("{g:?}") };
+    if super::changed_sub_influence(g) {
+        // The old renderer produced different pixels. A frozen matte made
+        // from them cannot survive reopening with the expanded range.
+        return format!("extendedSubInfluence:{g:?}");
+    }
     let mut rows = SLIDERS_0_24.iter().filter(|r| r.0 == effect).peekable();
     let mut added = ADDED_SINCE_0_24.iter().filter(|r| r.0 == effect).peekable();
     let mut popups = POPUPS_0_24.iter().filter(|r| r.0 == effect).peekable();
@@ -567,6 +574,21 @@ mod tests {
     fn instance(effect: &str, size: [f64; 2]) -> PropGroup {
         let spec = effectcraft_effects::find(effect).unwrap();
         effectcraft_effects::instantiate(spec, &mut Ids(&mut 1), spec.name, size)
+    }
+
+    #[test]
+    fn frozen_sub_influence_only_reuses_unchanged_inputs() {
+        let size = [320.0, 180.0];
+        for effect in ["ec.noise.fractal", "ec.noise.turbulent"] {
+            let mut g = instance(effect, size);
+            for value in [100.0, 200.0] {
+                g.prop_mut("subSettings/subInfluence").unwrap().value = Value::Scalar(value);
+                let mut old = g.clone();
+                old.prop_mut("subSettings/subInfluence").unwrap().ui =
+                    ParamUi::Slider { min: 0.0, max: 100.0, slider_min: 25.0, slider_max: 100.0, decimals: 1 };
+                assert_eq!(effect_text(&g, size) == format!("{old:?}"), value <= 100.0, "{effect} at {value}");
+            }
+        }
     }
 
     /// Every row names a parameter its effect has (a typo would quietly keep the parameter).
