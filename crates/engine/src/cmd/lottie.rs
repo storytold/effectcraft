@@ -11,7 +11,8 @@ fn export_lottie(s: &mut Session, p: &Value) -> Result<Value> {
     s.refuse_export(&path)?;
     let cid = comp_id(s, p)?;
     let opts = ExportOptions { include_expressions: b_p(p, "includeExpressions").unwrap_or(false), text_as_shapes: b_p(p, "textAsShapes").unwrap_or(false) };
-    let services = s.services.clone();
+    // An agent's request reads only what its folder policy allows.
+    let services = s.selected_services();
     let read = move |f: &str| services.read_file(f).ok();
     let res = effectcraft_lottie::export_comp(&s.project, cid, &opts, &read).map_err(|e| EngineError::Other(e.to_string()))?;
     let dot = path.to_ascii_lowercase().ends_with(".lottie");

@@ -489,13 +489,16 @@ fn collect_files(s: &mut Session, p: &Value) -> Result<Value> {
     let mut proj = (*s.project).clone();
     let mut copied = 0;
     let mut errors = vec![];
+    // An agent's request reads only what its folder policy allows: a file outside is reported in
+    // `errors` and not copied.
+    let services = s.selected_services();
     for (id, pairs) in plan {
         let mut new_paths = vec![];
         for (src, dst) in &pairs {
             if crate::output_guard::same_file(std::path::Path::new(src), std::path::Path::new(dst)) {
                 copied += 1;
             } else {
-                match s.services.read_file(src).and_then(|bytes| s.write_output_with(&protected, dst, &bytes).map_err(std::io::Error::other)) {
+                match services.read_file(src).and_then(|bytes| s.write_output_with(&protected, dst, &bytes).map_err(std::io::Error::other)) {
                     Ok(()) => copied += 1,
                     Err(e) => errors.push(format!("{src}: {e}")),
                 }
