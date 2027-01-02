@@ -23,6 +23,7 @@ use crate::effects::{GBuf, f4, gaussian_blur, kernel};
 /// Compute entry points in `fx_transition.wgsl`.
 pub(crate) const KERNELS: &[&str] = &[
     "ftr_plane",
+    "ftr_box",
     "ftr_mul",
     "ftr_under",
     "ftr_blocks",
@@ -479,6 +480,30 @@ fn spotlight(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
 
 // CC Environment / 3D Glasses (perspective2.rs)
 
+/// The widest box `ftr_box` sums for each pixel on its own.
+const MAX_RELIEF_RADIUS: usize = 12;
+
+/// [`gaussian_blur`] of the relief with repeated edges, exact enough for flat parts to stay flat
+/// (`ftr_box`): the smallest slope decides which edge of the map they reflect (#5377). On a layer
+/// enlarged more than about 8 times the boxes are too wide for that, and running sums do.
+fn relief_blur(e: &mut Enc, relief: &GpuImage, sigma: f64) -> GpuImage {
+    let radii = effectcraft_raster::blur::box_radii(sigma, 3);
+    if radii.iter().any(|r| *r > MAX_RELIEF_RADIUS) {
+        return gaussian_blur(e, relief, sigma, sigma, true);
+    }
+    let mut cur = relief.clone();
+    for horizontal in [1, 0] {
+        for r in radii.iter().filter(|r| **r > 0) {
+            // As many bits as the sum of all values under the box leaves in an i32.
+            let bits = 31 - (2 * r + 1).next_power_of_two().trailing_zeros();
+            let mut p = Params::default();
+            p.u[0] = [horizontal, *r as u32, bits, 0];
+            cur = kernel(e, "ftr_box", &p, &cur, None, None);
+        }
+    }
+    cur
+}
+
 fn environment(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     // Not on the GPU path: Horizontal Pan; the CPU effect renders it.
     if ctx.params.f("horizontalPan") != 0.0 {
@@ -493,8 +518,7 @@ fn environment(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
         env = gaussian_blur(e, &env, 2.0 * es, 2.0 * es, true);
     }
     let relief = plane(e, &b.img, 11);
-    let soft = 1.5 * b.scale.max(0.25);
-    let hmap = gaussian_blur(e, &relief, soft, soft, true);
+    let hmap = relief_blur(e, &relief, 1.5 * b.scale.max(0.25));
     let mut p = Params::default();
     let data = rows(e, &mut p, &env);
     p.u[0][0] = pr.e("mapping");
