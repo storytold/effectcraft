@@ -420,6 +420,29 @@ fn is_svg_ns(n: &roxmltree::Node) -> bool {
 }
 
 impl<'a, 'i> Parser<'a, 'i> {
+    /// The child a `<switch>` shows: the first SVG element that [`applies`]. `foreignObject` is never
+    /// drawn, so it is taken only when nothing else fits, to be reported as skipped. Each child
+    /// looked at counts as work, as every `<use>` of the switch looks again.
+    fn switch_choice(&mut self, n: roxmltree::Node<'a, 'i>) -> Option<roxmltree::Node<'a, 'i>> {
+        let mut foreign_object = None;
+        for c in n.children().filter(|c| c.is_element()) {
+            self.work += 1;
+            if self.work > self.budget {
+                return None;
+            }
+            let name = c.tag_name();
+            if name.namespace().is_some_and(|ns| ns != "http://www.w3.org/2000/svg") {
+                continue;
+            }
+            if name.name() == "foreignObject" {
+                foreign_object.get_or_insert(c);
+            } else if applies(&c) {
+                return Some(c);
+            }
+        }
+        foreign_object
+    }
+
     /// The declared properties of an element: presentation attributes, then CSS rules (by
     /// specificity), then the `style` attribute.
     fn declared(&self, n: roxmltree::Node) -> HashMap<String, String> {
@@ -888,6 +911,7 @@ impl<'a, 'i> Parser<'a, 'i> {
                 self.skipped.push(tag.to_string());
                 return;
             }
+            "switch" if !applies(&n) => return,
             _ => {}
         }
         let mut st = parent.clone();
@@ -900,7 +924,7 @@ impl<'a, 'i> Parser<'a, 'i> {
             "g" | "a" | "switch" => {
                 let mut children = vec![];
                 if tag == "switch" {
-                    if let Some(c) = switch_choice(n) {
+                    if let Some(c) = self.switch_choice(n) {
                         self.node(c, &st, &mut children, depth + 1);
                     }
                 } else {
@@ -1172,16 +1196,43 @@ impl<'a, 'i> Parser<'a, 'i> {
     }
 }
 
-/// The child a `<switch>` shows: the first whose conditions hold (SVG 1.1 §5.8). No extension is
-/// supported and the language is English. `foreignObject` is never drawn, so it is taken only
-/// when nothing else fits, to be reported as skipped.
-fn switch_choice<'a, 'i>(n: roxmltree::Node<'a, 'i>) -> Option<roxmltree::Node<'a, 'i>> {
+/// Whether the conditions on `n` hold (SVG 1.1 §5.8). No extension is supported, the language is
+/// English, and an empty list never holds.
+fn applies(n: &roxmltree::Node) -> bool {
     let english = |tag: &str| tag.trim().split('-').next().is_some_and(|t| t.eq_ignore_ascii_case("en"));
-    let holds = |c: &roxmltree::Node| {
-        c.is_element() && c.attribute("requiredExtensions").is_none() && c.attribute("systemLanguage").is_none_or(|l| l.split(',').any(english))
-    };
-    let foreign = |c: &roxmltree::Node| c.tag_name().name() == "foreignObject";
-    n.children().find(|c| holds(c) && !foreign(c)).or_else(|| n.children().find(foreign))
+    let features = |list: &str| !list.trim().is_empty() && list.split_whitespace().all(draws_feature);
+    n.attribute("requiredExtensions").is_none()
+        && n.attribute("systemLanguage").is_none_or(|l| l.split(',').any(english))
+        && n.attribute("requiredFeatures").is_none_or(features)
+}
+
+/// Whether the import draws what an SVG 1.1 feature string (appendix P) stands for. The sets that
+/// name a whole profile count, as most of it is drawn; text, images, filters and foreign content
+/// do not.
+fn draws_feature(feature: &str) -> bool {
+    feature.strip_prefix("http://www.w3.org/TR/SVG11/feature#").is_some_and(|name| {
+        let name = name.strip_prefix("Basic").unwrap_or(name);
+        matches!(
+            name,
+            "SVG"
+                | "SVG-static"
+                | "CoreAttribute"
+                | "Structure"
+                | "ContainerAttribute"
+                | "ConditionalProcessing"
+                | "Style"
+                | "ViewportAttribute"
+                | "Shape"
+                | "PaintAttribute"
+                | "OpacityAttribute"
+                | "GraphicsAttribute"
+                | "Gradient"
+                | "Pattern"
+                | "Clip"
+                | "Mask"
+                | "XlinkAttribute"
+        )
+    })
 }
 
 /// Estimate tile raster work from group traversal and the shape/path operations it contains.

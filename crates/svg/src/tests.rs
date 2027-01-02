@@ -1566,5 +1566,30 @@ fn a_switch_draws_its_first_child_that_applies() {
     assert_eq!(drawn(&languages.concat()), (vec!["en".into()], none.clone()));
     assert_eq!(drawn(&rect("a", r#"requiredExtensions="http://example.com/x""#)), (none.clone(), none.clone()));
     // Only content that can't be drawn: the import still says what it left out.
-    assert_eq!(drawn(editor), (none, vec!["foreignObject".into()]));
+    assert_eq!(drawn(editor), (none.clone(), vec!["foreignObject".into()]));
+
+    // An editor's own element is no drawing, and a feature list must name what is drawn here.
+    assert_eq!(drawn(&format!(r#"<e:data xmlns:e="urn:editor"/>{}"#, rect("a", ""))), (vec!["a".into()], none.clone()));
+    let feature = |id: &str, list: &str| rect(id, &format!(r#"requiredFeatures="{list}""#));
+    let w3 = "http://www.w3.org/TR/SVG11/feature#";
+    let features = [feature("none", ""), feature("foreign", &format!("{w3}Shape {w3}Extensibility")), feature("shape", &format!("{w3}Shape"))];
+    assert_eq!(drawn(&features.concat()), (vec!["shape".into()], none.clone()));
+    assert_eq!(drawn(&format!(r#"<switch systemLanguage="de">{}</switch>"#, rect("a", ""))), (none.clone(), none));
+}
+
+/// A condition on the `<switch>` itself counts also where no other `<switch>` holds it.
+#[test]
+fn a_switch_whose_own_condition_fails_draws_nothing() {
+    let doc = parse(br#"<svg xmlns="http://www.w3.org/2000/svg"><switch systemLanguage="de"><rect width="5" height="5"/></switch></svg>"#).unwrap();
+    assert!(doc.flatten().is_empty());
+}
+
+/// Every `<use>` of a `<switch>` looks through its children again: a file of a few megabytes
+/// could ask for billions of looks.
+#[test]
+fn many_uses_of_a_switch_with_many_children_are_refused() {
+    let children = r#"<g systemLanguage="de"/>"#.repeat(20_000);
+    let uses = r##"<use href="#s"/>"##.repeat(20_000);
+    let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><defs><switch id="s">{children}</switch></defs>{uses}</svg>"#);
+    assert!(parse(svg.as_bytes()).is_err());
 }
