@@ -11,6 +11,13 @@ fn levels_is_inf(x: f32) -> bool {
     return (bitcast<u32>(x) & 0x7fffffffu) == 0x7f800000u;
 }
 
+// 1 or -1 for ±inf, 0 for anything else. NVIDIA's Vulkan compiler loses the sign of a value it has
+// just found to be infinite, so a branch on `levels_is_inf(x)` can't read `x`'s sign again.
+fn levels_inf_sign(x: f32) -> f32 {
+    let bits = bitcast<u32>(x);
+    return select(select(0.0, 1.0, bits == 0x7f800000u), -1.0, bits == 0xff800000u);
+}
+
 fn levels_scaled(mantissa: f32, exponent: i32) -> LevelsValue {
     let m = frexp(mantissa);
     let e = m.exp + exponent;
@@ -30,8 +37,9 @@ fn levels_quotient(x: f32, d: f32) -> LevelsValue {
         return LevelsValue(x / d, false);
     }
     // frexp is undefined for an infinity. An infinite quotient saturates, as on the CPU.
-    if (levels_is_inf(x)) {
-        return LevelsValue(sign(x) * sign(d) * F32_MAX, true);
+    let inf = levels_inf_sign(x);
+    if (inf != 0.0) {
+        return LevelsValue(inf * sign(d) * F32_MAX, true);
     }
     if (levels_is_inf(d)) {
         return LevelsValue(0.0, false);

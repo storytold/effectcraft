@@ -725,11 +725,13 @@ fn hlg_encode(l: f32) -> f32 {
 
 // craft_color_transform::hlg's `finite` on each channel: NaN reads as 0 and ±inf as the largest
 // finite value of its sign. Tested by the bits: WGSL lets an implementation assume a float
-// operand is finite.
+// operand is finite. The magnitude is compared as an integer because NVIDIA's Vulkan compiler
+// takes a mask of the exponent bits for a float test and drops it on a computed value.
 fn finite3(v: vec3<f32>) -> vec3<f32> {
     let bits = bitcast<vec3<u32>>(v);
-    let special = (bits & vec3<u32>(0x7f800000u)) == vec3<u32>(0x7f800000u);
-    let nan = special & ((bits & vec3<u32>(0x007fffffu)) != vec3<u32>(0u));
+    let magnitude = bits & vec3<u32>(0x7fffffffu);
+    let special = magnitude >= vec3<u32>(0x7f800000u);
+    let nan = magnitude > vec3<u32>(0x7f800000u);
     let saturated = select(vec3<f32>(F32_MAX), vec3<f32>(-F32_MAX), (bits & vec3<u32>(0x80000000u)) != vec3<u32>(0u));
     return select(select(v, saturated, special), vec3<f32>(0.0), nan);
 }
