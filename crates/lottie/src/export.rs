@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use craft_lottie::model::{Asset, Effect, Font, Fonts, Layer as LottieLayer, LayerContent, Marker, Mask, PrecompLayer, SolidLayer, Transform};
 use craft_lottie::{Animated, Animation, Json};
 use effectcraft_keyframe::Value;
-use effectcraft_project::{Comp, FootageKind, GroupKind, ItemId, ItemKind, Layer, LayerSource, MaskMode, MatteKind, Project, PropGroup};
+use effectcraft_project::{Comp, FootageKind, GroupKind, ItemId, ItemKind, Layer, LayerId, LayerSource, MaskMode, MatteKind, Project, PropGroup};
 use serde_json::json;
 
 use crate::anim::{self, Ex, export_prop};
@@ -318,15 +318,30 @@ impl Doc<'_> {
     }
 
     fn layers(&mut self, comp: &Comp) -> Vec<LottieLayer> {
-        let mattes: BTreeSet<_> = comp.layers.iter().filter_map(|l| l.track_matte.map(|m| m.layer)).collect();
-        let mut out = vec![];
-        for (idx, l) in comp.layers.iter().enumerate() {
-            out.push(self.layer(comp, idx, l, mattes.contains(&l.id)));
+        let solo = comp.any_solo();
+        // Conversion can hide a layer (for example, when a still cannot be read). Decide which
+        // mattes are in use only once we know what was actually exported.
+        let mut out: Vec<_> = comp.layers.iter().enumerate().map(|(idx, l)| self.layer(comp, idx, l, solo)).collect();
+        let mut all = BTreeSet::new();
+        let mut used = BTreeSet::new();
+        for (l, o) in comp.layers.iter().zip(&out) {
+            if let Some(tm) = l.track_matte {
+                all.insert(tm.layer);
+                if o.hidden != Some(true) {
+                    used.insert(tm.layer);
+                }
+            }
+        }
+        // Lottie never shows a matte. A visible source used only by hidden layers stays a picture.
+        let mattes: BTreeSet<_> =
+            comp.layers.iter().zip(&out).filter(|(l, o)| used.contains(&l.id) || (all.contains(&l.id) && o.hidden == Some(true))).map(|(l, _)| l.id).collect();
+        for (idx, (l, o)) in comp.layers.iter().zip(&mut out).enumerate() {
+            self.track_matte(comp, idx, l, o, &mattes);
         }
         out
     }
 
-    fn layer(&mut self, comp: &Comp, idx: usize, l: &Layer, is_matte: bool) -> LottieLayer {
+    fn layer(&mut self, comp: &Comp, idx: usize, l: &Layer, solo: bool) -> LottieLayer {
         let name = l.name.clone();
         let mut o = LottieLayer { index: Some(idx as i64 + 1), name: Some(name.clone()), ..Default::default() };
         let three = l.is_3d();
@@ -337,7 +352,7 @@ impl Doc<'_> {
             }
         }
         o.three_d = Some(i64::from(three));
-        let mut hidden = !l.switches.video || l.switches.guide;
+        let mut hidden = hides(l, solo);
         o.content = LayerContent::Null;
         match &l.source {
             LayerSource::Shape => {
@@ -431,23 +446,7 @@ impl Doc<'_> {
         if !ef.is_empty() {
             o.effects = Some(ef);
         }
-        if let Some(tm) = l.track_matte
-            && let Some(mi) = comp.index_of(tm.layer)
-        {
-            o.matte_mode = Some(i64::from(matte_code(tm.kind)));
-            o.matte_parent = Some(mi as i64);
-            if mi != idx {
-                self.ex.warn(format!("{name}: track matte layer is not directly above (players without `tp` support use the layer above)"));
-            }
-        }
-        if is_matte {
-            o.is_matte = Some(1);
-            if l.switches.video {
-                self.ex.warn(format!("{name}: visible track matte layer (Lottie always hides matte layers)"));
-            }
-        } else if hidden {
-            o.hidden = Some(true);
-        }
+        o.hidden = hidden.then_some(true);
         if !l.markers.is_empty() {
             self.ex.warn(format!("{name}: layer markers are not part of Lottie (composition markers are exported)"));
         }
@@ -460,6 +459,34 @@ impl Doc<'_> {
         }
         o
     }
+
+    fn track_matte(&mut self, comp: &Comp, idx: usize, l: &Layer, o: &mut LottieLayer, mattes: &BTreeSet<LayerId>) {
+        let name = &l.name;
+        if let Some(tm) = l.track_matte
+            && let Some(mi) = comp.index_of(tm.layer)
+        {
+            if !mattes.contains(&tm.layer) {
+                self.ex.warn(format!("{name}: hidden, and exported without its track matte, which is a visible layer itself"));
+            } else {
+                o.matte_mode = Some(i64::from(matte_code(tm.kind)));
+                o.matte_parent = Some(mi as i64);
+                if mi != idx {
+                    self.ex.warn(format!("{name}: track matte layer is not directly above (players without `tp` support use the layer above)"));
+                }
+            }
+        }
+        if mattes.contains(&l.id) {
+            o.is_matte = Some(1);
+            if o.hidden.take() != Some(true) {
+                self.ex.warn(format!("{name}: visible track matte layer (Lottie always hides matte layers)"));
+            }
+        }
+    }
+}
+
+/// Whether the composition doesn't show `l`; `solo`: whether it has a soloed layer.
+fn hides(l: &Layer, solo: bool) -> bool {
+    !l.switches.video || l.switches.guide || (solo && l.source.is_av() && !l.switches.solo)
 }
 
 /// Export composition `comp` as a Lottie document. `read` loads footage files (still images are
