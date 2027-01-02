@@ -171,6 +171,56 @@ fn precomp_contents(saved: Saved) {
     check(&mut s, "prop.set", json!({"comp": deeper.0, "layer": clip, "path": "transform/opacity", "value": 50}), [false, false]);
 }
 
+/// The Enable Motion Blur switch of the comp a precomp layer is in decides for the layers inside
+/// it, at any depth: toggling it changes the input where one of them can be blurred, and only there.
+#[test]
+fn the_containing_comps_motion_blur_switch_is_part_of_a_blurred_precomps_input() {
+    let mut s = open(ANALYSED);
+    let r = run(&mut s, "layer.precompose", json!({"layers": [CLIP.0], "mode": "leave"}));
+    let inner = r["comp"].as_u64().unwrap();
+    let clip = s.project.comp(ItemId(inner)).unwrap().layers[0].id.0;
+    let toggle = |s: &mut Session, kept: [bool; 2]| {
+        analyse(s, Saved::Input);
+        check(s, "comp.setSwitch", json!({"comp": COMP.0, "switch": "motionBlur"}), kept);
+    };
+    toggle(&mut s, [true, true]);
+    run(&mut s, "layer.setSwitch", json!({"comp": inner, "layers": [clip], "switch": "motionBlur", "value": true}));
+    toggle(&mut s, [false, false]);
+    // One precomp deeper, the layer between them not blurred itself.
+    let r = run(&mut s, "layer.precompose", json!({"comp": inner, "layers": [clip], "mode": "move"}));
+    let deeper = r["comp"].as_u64().unwrap();
+    toggle(&mut s, [false, false]);
+    // A mask set to On blurs without its layer's switch.
+    run(&mut s, "layer.setSwitch", json!({"comp": deeper, "layers": [clip], "switch": "motionBlur", "value": false}));
+    toggle(&mut s, [true, true]);
+    let r = run(&mut s, "mask.new", json!({"comp": deeper, "layer": clip, "vertices": [[0, 0], [50, 0], [50, 40]], "closed": true}));
+    run(&mut s, "layer.mask.motionBlur", json!({"comp": deeper, "layer": clip, "mask": r["mask"], "mode": "on"}));
+    toggle(&mut s, [false, false]);
+}
+
+/// Every edit checks the analyses, and writing out what a large precomp draws takes milliseconds.
+#[test]
+fn an_edit_outside_a_precomp_does_not_write_its_contents_out_again() {
+    for saved in [Saved::Input, Saved::Frames] {
+        let mut s = open(ANALYSED);
+        let r = run(&mut s, "layer.precompose", json!({"layers": [CLIP.0], "mode": "leave"}));
+        let inner = ItemId(r["comp"].as_u64().unwrap());
+        let clip = s.project.comp(inner).unwrap().layers[0].id;
+        analyse(&mut s, saved);
+        let written = s.precomp_keys.written;
+        assert!(written > 0);
+        // The precomp layer itself, below its analyses, and another item.
+        check(&mut s, "prop.set", json!({"layer": CLIP.0, "path": "transform/opacity", "value": 50}), [true, true]);
+        run(&mut s, "project.rename", json!({"item": COMP.0, "name": "Renamed"}));
+        assert_eq!(analysed(&s), [true, true]);
+        assert_eq!(s.precomp_keys.written, written, "{saved:?}");
+
+        run(&mut s, "prop.set", json!({"comp": inner.0, "layer": clip.0, "path": "transform/opacity", "value": 50}));
+        assert_eq!(analysed(&s), [false, false]);
+        assert!(s.precomp_keys.written > written, "{saved:?}");
+    }
+}
+
 /// Precomps used many times, nested deeply or (in a broken project) in a cycle are keyed in
 /// bounded time, and an edit deep inside still changes the key.
 #[test]

@@ -101,7 +101,7 @@ fn is_warp(g: &PropGroup) -> bool {
 
 /// Clear analyses that no longer match their layer, after an edit. Returns the Warp
 /// Stabilizers that need (re-)analysis: cleared ones and newly applied, unanalysed ones.
-pub(crate) fn invalidate(before: &Project, after: &mut Project) -> Vec<(ItemId, LayerId, Uid)> {
+pub(crate) fn invalidate(before: &Project, after: &mut Project, precomps: &mut frames_key::Precomps) -> Vec<(ItemId, LayerId, Uid)> {
     let mut todo = vec![];
     let mut clear = vec![];
     for (cid, it) in &after.items {
@@ -114,7 +114,7 @@ pub(crate) fn invalidate(before: &Project, after: &mut Project) -> Vec<(ItemId, 
             let old_layer = before.comp(*cid).and_then(|bc| bc.layer(l.id));
             for g in fx.groups().filter(|g| is_warp(g)) {
                 let analysed = !str_of(g, ANALYSIS).is_empty();
-                if analysed && !frames_key::analysis_key_matches(before, after, *cid, l, g.uid, &str_of(g, ANALYSIS_KEY), |k| k) {
+                if analysed && !frames_key::analysis_key_matches((before, after), *cid, l, g.uid, &str_of(g, ANALYSIS_KEY), |k| k, precomps) {
                     clear.push((*cid, l.id, g.uid));
                     todo.push((*cid, l.id, g.uid));
                 } else if !analysed && old_layer.and_then(|ol| ol.props.find_group(g.uid)).is_none() {
