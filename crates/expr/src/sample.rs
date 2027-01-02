@@ -52,6 +52,11 @@ pub fn apart<T>(f: impl FnOnce() -> T) -> T {
 const MAX_CACHE: usize = 32;
 const MAX_DEPTH: usize = 2;
 
+/// Whether a sampleImage render is under way on this thread.
+pub fn rendering() -> bool {
+    DEPTH.with(|d| *d.borrow() > 0)
+}
+
 /// A fingerprint of the layer's definition (so edits never reuse stale pixels).
 fn fingerprint(ctx: EvalCtx, comp: ItemId, layer: &Layer, post: bool) -> u64 {
     use std::hash::{Hash, Hasher};

@@ -730,9 +730,14 @@ impl Layer {
 
     /// Layer time for a comp time (stretch-aware).
     pub fn layer_time(&self, comp_t: Tick) -> Tick {
-        let d = comp_t - self.start_time;
-        let s = self.effective_stretch();
-        if (s - 100.0).abs() < 1e-9 { d } else { scaled(d, 100.0, s) }
+        Self::layer_time_at(self.start_time, self.effective_stretch(), comp_t)
+    }
+
+    /// [`Layer::layer_time`] of a layer that starts at `start` and plays at `stretch`
+    /// ([`Layer::effective_stretch`]).
+    pub fn layer_time_at(start: Tick, stretch: f64, comp_t: Tick) -> Tick {
+        let d = comp_t - start;
+        if (stretch - 100.0).abs() < 1e-9 { d } else { scaled(d, 100.0, stretch) }
     }
 
     /// Comp time for a layer time.

@@ -9,7 +9,7 @@ use boa_engine::object::builtins::JsArray;
 use boa_engine::{Context, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction, Script, Source, js_string};
 use effectcraft_keyframe::Value;
 
-use crate::host::{Key, Req, Resp, secs};
+use crate::host::{Key, Plain, Req, Resp, secs};
 use crate::noise;
 
 const PRELUDE: &str = include_str!("prelude.js");
@@ -29,12 +29,15 @@ const STACK_LIMIT: &str = "maximum stack size";
 pub struct Frame {
     pub memo: HashMap<Req, Resp>,
     pub misses: Vec<Req>,
+    /// Properties read at more than one time, by their [`Req::Value`] at time 0 (`None`: read once
+    /// so far, or an expression drives it).
+    pub plain: HashMap<Req, Option<Plain>>,
     /// What this frame evaluates: an evaluation that needs itself is a cycle.
     pub owner: Option<Owner>,
 }
 
 /// One expression evaluation: the property (comp, layer, uid), the comp time and the text.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Owner {
     pub comp: u64,
     pub layer: u64,
@@ -49,6 +52,9 @@ thread_local! {
     static RUNTIME: RefCell<Option<ManuallyDrop<Result<Runtime, String>>>> = const { RefCell::new(None) };
     /// Evaluation stack (nested when one expression reads another's value).
     pub static FRAMES: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
+    /// Values of the expressions read since the outermost evaluation on this thread began, with
+    /// the keyframed value each was given (see `nested_key`).
+    pub static VALUES: RefCell<HashMap<u64, (Value, Value)>> = RefCell::new(HashMap::new());
     /// Script runs since the outermost evaluation on this thread began (nested ones included).
     pub static RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Evaluations begun on this thread, to number them (`Begin::evaluation`).
@@ -210,8 +216,12 @@ fn native_host(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
     let found = FRAMES.with(|f| {
         let mut f = f.borrow_mut();
         let frame = f.last_mut()?;
-        match frame.memo.get(&req) {
-            Some(r) => Some(r.clone()),
+        let known = frame.memo.get(&req).cloned().or_else(|| match &req {
+            Req::Value { t, .. } if !frame.plain.is_empty() => frame.plain.get(&req.any_time())?.as_ref().map(|p| p.at(*t)),
+            _ => None,
+        });
+        match known {
+            Some(r) => Some(r),
             None => {
                 frame.misses.push(req);
                 None

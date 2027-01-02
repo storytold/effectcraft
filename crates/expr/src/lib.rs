@@ -44,7 +44,7 @@ use effectcraft_render::{EvalCtx, ExprHost};
 use effectcraft_time::Tick;
 
 use host::{Own, Req, Resolver, prop_dims, value_resp};
-use runtime::{Begin, FRAMES, Frame, Owner, RUNS, Run};
+use runtime::{Begin, FRAMES, Frame, Owner, RUNS, Run, VALUES};
 
 /// Maximum nesting of expressions that read other expressions (cycles stop here).
 pub const MAX_DEPTH: usize = 16;
@@ -62,6 +62,7 @@ pub const MAX_TIME: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Start the work budget of an outermost evaluation.
 fn budget_start() {
+    VALUES.with(|v| v.borrow_mut().clear());
     RUNS.with(|r| r.set(0));
     #[cfg(not(target_arch = "wasm32"))]
     runtime::STARTED.with(|s| s.set(Some(std::time::Instant::now())));
@@ -179,11 +180,41 @@ impl Drop for FrameGuard {
     }
 }
 
+/// What the value of an expression read by another one depends on: the expression, its time and
+/// which evaluations are under way (a read of one of those falls back to its keyframed value). A
+/// rig whose joints all read each other needs the same few values thousands of times. `None` for
+/// an outermost evaluation, and inside a sampleImage render, which logs the files it reads.
+fn nested_key(ctx: &EvalCtx, layer: &Layer, prop: &Property, text: &str) -> Option<u64> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let hash = |o: &Owner| {
+        let mut h = DefaultHasher::new();
+        o.hash(&mut h);
+        h.finish()
+    };
+    let mut under_way: Vec<u64> = FRAMES.with(|f| f.borrow().iter().filter_map(|fr| fr.owner.as_ref().map(hash)).collect());
+    if under_way.is_empty() || sample::rendering() {
+        return None;
+    }
+    under_way.sort_unstable();
+    under_way.push(hash(&Owner { comp: ctx.comp_id.0, layer: layer.id.0, uid: prop.uid, time: ctx.time, text: text.to_string() }));
+    let mut h = DefaultHasher::new();
+    under_way.hash(&mut h);
+    Some(h.finish())
+}
+
 /// Evaluate `text` as the expression of `prop` on `layer` at `ctx.time`, given its keyframed
 /// `value`. Other properties' expressions are evaluated through `host`.
 pub fn evaluate(host: &dyn ExprHost, ctx: &EvalCtx, layer: &Layer, prop: &Property, value: &Value, text: &str) -> Result<Value, String> {
+    let key = nested_key(ctx, layer, prop, text);
+    if let Some(v) = key.and_then(|k| VALUES.with(|v| v.borrow().get(&k).filter(|(given, _)| given == value).map(|(_, v)| v.clone()))) {
+        return Ok(v);
+    }
     let out = evaluate_out(host, ctx, layer, prop, value, text, TextSelector { index_total: [1.0, 1.0], value: [100.0; 3] })?;
-    runtime::to_value(&out, value)
+    let result = runtime::to_value(&out, value)?;
+    if let Some(k) = key {
+        VALUES.with(|v| v.borrow_mut().insert(k, (value.clone(), result.clone())));
+    }
+    Ok(result)
 }
 
 /// Expression Selector state: `[textIndex, textTotal]` and `selectorValue`.
@@ -269,7 +300,16 @@ fn evaluate_out(
                 for m in misses {
                     // May evaluate other expressions (nested frames above ours).
                     let r = resolver.resolve(&m);
-                    FRAMES.with(|f| f.borrow_mut().get_mut(depth).map(|fr| fr.memo.insert(m, r)));
+                    FRAMES.with(|f| {
+                        let mut f = f.borrow_mut();
+                        let Some(fr) = f.get_mut(depth) else { return };
+                        if matches!(m, Req::Value { .. }) {
+                            let key = m.any_time();
+                            let again = fr.plain.contains_key(&key);
+                            fr.plain.insert(key, if again { resolver.plain(&m) } else { None });
+                        }
+                        fr.memo.insert(m, r);
+                    });
                 }
             }
         }
