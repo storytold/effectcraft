@@ -5187,6 +5187,53 @@ fn mask_shift_click_toggles_vertices() {
     assert_eq!(h.state().session.state.selected_vertices.len(), 1, "shift-click again removes it");
 }
 
+/// #5144: while path points are being edited, a drag that starts on the shape itself, off its
+/// points, draws a box that selects points. It used to move the layer. With no point selected the
+/// drag still moves the layer.
+#[test]
+fn a_drag_on_a_shape_whose_points_are_edited_selects_points() {
+    let mut h = harness();
+    let vertices = [[200.0, 100.0], [400.0, 100.0], [400.0, 260.0], [200.0, 260.0]];
+    let r = h.state_mut().session.execute("shape.newPath", json!({"vertices": vertices, "closed": true, "fill": "#ffffff"})).unwrap();
+    let (layer, uid) = (r["layer"].as_u64().unwrap(), r["path"].as_u64().unwrap());
+    h.state_mut().ui.tool = Tool::Selection;
+    h.state_mut().session.execute("mask.selectVertices", json!({"vertices": []})).unwrap();
+    h.run_steps(2);
+    let point = |h: &Harness<'_, EffectcraftApp>, i: usize| rect(h, &format!("viewer.shapePath.{uid}.vertex.{i}")).center();
+    let position = |h: &Harness<'_, EffectcraftApp>| {
+        h.state().session.active_comp().unwrap().layer(LayerId(layer)).unwrap().props.prop("transform/position").unwrap().value.as_vec3()
+    };
+    let selected = |h: &Harness<'_, EffectcraftApp>| {
+        let mut v: Vec<usize> = h.state().session.state.selected_vertices.iter().map(|v| v.index).collect();
+        v.sort();
+        v
+    };
+    let first = point(&h, 0);
+    click(&mut h, first);
+    assert_eq!(selected(&h), [0]);
+    let before = position(&h);
+    // From inside the fill, around the two bottom points.
+    let (right, left) = (point(&h, 2), point(&h, 3));
+    let inside = egui::pos2(right.x - 20.0, right.y - 20.0);
+    drag(&mut h, inside, egui::pos2(right.x + 15.0, right.y + 15.0));
+    assert_eq!(selected(&h), [2], "the box selects the point inside it");
+    drag(&mut h, egui::pos2(left.x + 20.0, left.y - 20.0), egui::pos2(left.x - 15.0, left.y + 15.0));
+    assert_eq!(selected(&h), [3]);
+    // Shift adds to the selection, also from a press on the shape.
+    drag_path(&mut h, &[inside, egui::pos2(right.x + 15.0, right.y + 15.0)], egui::Modifiers::SHIFT);
+    h.run_steps(2);
+    assert_eq!(selected(&h), [2, 3], "Shift adds the point inside the box");
+    assert_eq!(position(&h), before, "the layer stays where it is");
+    // A box around nothing ends the point selection and keeps the layer selected.
+    drag(&mut h, inside, inside - vec2(20.0, 20.0));
+    assert_eq!(selected(&h), [0usize; 0]);
+    assert_eq!(h.state().session.state.selected_layers, [LayerId(layer)]);
+    assert_eq!(position(&h), before);
+    // With no point selected, the same drag moves the layer.
+    drag(&mut h, inside, inside - vec2(20.0, 20.0));
+    assert_ne!(position(&h), before);
+}
+
 /// Dragging a marquee from empty viewer area selects the mask vertices inside it, additive
 /// with Shift, without moving the layer (#1004).
 #[test]

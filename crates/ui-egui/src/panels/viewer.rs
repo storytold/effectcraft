@@ -1523,6 +1523,13 @@ fn puppet_click_layer(app: &EffectcraftApp, ectx: &EvalCtx, layers: &[(&Layer, s
     super::puppet_tool::target(ectx, layers, cpt, |l| layers_at(ectx, cpt).any(|h| h.id == l.id) && super::puppet_tool::takes_pin(app, ectx, l, cpt))
 }
 
+/// Whether path points in view are being edited: one of them is selected. The layer box is hidden
+/// then, and a drag off the points selects points, also over a layer (#5144).
+fn editing_points(app: &EffectcraftApp, hits: &[VertexHit]) -> bool {
+    let selected = &app.session.state.selected_vertices;
+    hits.iter().any(|h| h.tangent.is_none() && selected.iter().any(|v| v.layer == h.layer && v.mask == h.mask && v.index == h.index))
+}
+
 /// Drag a path point (and the other selected ones), selecting it first (Shift: adding it).
 fn begin_vertex_drag(app: &mut EffectcraftApp, map: &ViewerMap, h: &VertexHit, press: Pos2, mods: egui::Modifiers) -> Option<Gesture> {
     let inv = h.l2c.inverse()?;
@@ -1825,7 +1832,10 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                     begin_handle_scale(app, ectx, comp, lid, hi, cpt)
                 } else if let Some(stroke) = begin_liquify(app, ectx, cpt) {
                     Some(stroke)
-                } else if let Some(l) = pick(app, ectx, cpt, mods.shift) {
+                } else if (mods.alt || !editing_points(app, &vertex_hits))
+                    && let Some(l) = pick(app, ectx, cpt, mods.shift)
+                {
+                    // (`pick` changes the layer selection, which would end the point editing.)
                     begin_layer_move(app, ui, ectx, comp, l, cpt, mods.alt)
                 } else {
                     // With path vertices on screen the marquee selects vertices (layers stay
@@ -2347,6 +2357,12 @@ fn phase_stopped(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, re
                         .map(|h| json!({"layer": h.layer.0, "mask": h.mask, "index": h.index}))
                         .collect();
                     let _ = app.session.execute("mask.selectVertices", json!({"vertices": v, "add": mods.shift}));
+                }
+                // Around no point: only the point selection ends, as after a click off the path.
+                Gesture::Marquee { .. } if editing_points(app, &vertex_hits) => {
+                    if !mods.shift {
+                        let _ = app.session.execute("mask.selectVertices", json!({"vertices": []}));
+                    }
                 }
                 Gesture::Marquee { start } => {
                     let a = map.to_comp(start);
