@@ -2,7 +2,8 @@
 //!
 //! [`parse`] resolves styles, `use` references and gradients into a small render tree
 //! ([`Doc`]): groups with transforms and opacity, and shapes with fills and strokes in their own
-//! user space. [`rasterize`] draws it at any scale; the engine converts it to shape layers.
+//! user space; text becomes shapes of its outlines. [`rasterize`] draws it at any scale; the
+//! engine converts it to shape layers.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -10,12 +11,14 @@ mod bounds;
 mod color;
 mod pathdata;
 mod raster;
+mod text;
 
 use std::{collections::HashMap, sync::Arc};
 
 pub use color::parse_color;
-use craft_svg::doc_style::{self, PaintRef, ResolvedPaint, Style, UrlPaint, viewbox, viewbox_transform};
+use craft_svg::doc_style::{self, PaintRef, ResolvedPaint, UrlPaint, viewbox, viewbox_transform};
 pub use craft_svg::doc_style::{Cap, FillRule, Join};
+use effectcraft_text::layout::FontUse;
 pub use kurbo::{Affine, BezPath};
 pub use pathdata::parse_path_data;
 pub use raster::{RasterError, blend_pixel, rasterize, rasterize_with, try_rasterize, try_rasterize_with};
@@ -326,8 +329,11 @@ pub struct Doc {
     pub width: f64,
     pub height: f64,
     pub root: Group,
-    /// Elements that were skipped (text, image, filter…), by name.
+    /// Elements (image, filter, textPath…) and text properties (writing-mode…) that were skipped,
+    /// by name.
     pub skipped: Vec<String>,
+    /// The fonts its text is drawn with.
+    pub fonts: FontUse,
 }
 
 impl Doc {
@@ -363,6 +369,20 @@ use craft_svg::simple_css::{MAX_CSS_WORK, StyleSheet};
 
 fn parse_css(text: &str, sheet: &mut StyleSheet) -> Result<(), Error> {
     craft_svg::simple_css::parse(text, sheet).map_err(|error| Error::Xml(error.to_string()))
+}
+
+/// Inherited properties: those of [`doc_style`], and the font and text ones.
+#[derive(Clone, Default)]
+struct Style {
+    base: doc_style::Style,
+    font: text::FontStyle,
+}
+
+impl std::ops::Deref for Style {
+    type Target = doc_style::Style;
+    fn deref(&self) -> &doc_style::Style {
+        &self.base
+    }
 }
 
 struct Parser<'a, 'i> {
@@ -409,10 +429,23 @@ struct Parser<'a, 'i> {
     /// Path elements and gradient stops kept so far, `<use>` copies and repeated gradient
     /// references included; past [`MAX_RETAINED`] the import errs.
     retained: std::cell::Cell<usize>,
+    /// The document has a `<text>`, so elements resolve their font properties.
+    has_text: bool,
+    /// Text layout work done so far; past [`text::MAX_TEXT_WORK`] the import errs.
+    text_work: usize,
+    /// The text features noted in `skipped`, each once.
+    text_skipped: Vec<&'static str>,
+    /// The installed family chosen for a `font-family` list and a style name.
+    families: HashMap<(Arc<str>, String), String>,
+    /// Outlines emboldened for a family without a bold face, by face, glyph, variations and slant.
+    bold: HashMap<(usize, u32, u32, bool), BezPath>,
+    /// The fonts the text laid out so far is drawn with.
+    fonts: FontUse,
 }
 
 /// The most path elements and gradient stops an import keeps: a complex path reused many times,
-/// or a gradient with many stops referenced by many shapes, is copied for each use.
+/// or a gradient with many stops referenced by many shapes, is copied for each use. (Names, paint
+/// references and dashes copied for pieces of text count too, eight bytes as one element.)
 const MAX_RETAINED: usize = 8_000_000;
 
 fn is_svg_ns(n: &roxmltree::Node) -> bool {
@@ -497,7 +530,12 @@ impl<'a, 'i> Parser<'a, 'i> {
 
     /// Apply an element's declared inherited properties to `st`. Returns (opacity, display).
     fn cascade(&self, n: roxmltree::Node, st: &mut Style) -> (f64, bool) {
-        doc_style::cascade(n, &self.css, st, self.vw, self.vh, |work| self.charge_css(work))
+        let resolved = doc_style::cascade(n, &self.css, &mut st.base, self.vw, self.vh, |work| self.charge_css(work));
+        if self.has_text {
+            self.cascade_font(n, &mut st.font);
+            self.cascade_stroke(n, st);
+        }
+        resolved
     }
 
     /// Resolve a paint reference, retaining a per-reference fallback for patterns.
@@ -524,6 +562,27 @@ impl<'a, 'i> Parser<'a, 'i> {
         Some(match resolved {
             ResolvedPaint::Color(c, a) => (Paint::Color(c), a),
             ResolvedPaint::Server(paint) => (paint, 1.0),
+        })
+    }
+
+    /// The fill of an element and its opacity.
+    fn fill(&mut self, st: &Style) -> (Option<Paint>, f64) {
+        match st.fill.as_ref().and_then(|p| self.resolve_paint(p, st)) {
+            Some((p, a)) => (Some(p), st.fill_opacity * a),
+            None => (None, st.fill_opacity),
+        }
+    }
+
+    /// The stroke of an element.
+    fn stroke(&mut self, st: &Style) -> Option<Stroke> {
+        st.stroke.as_ref().and_then(|p| self.resolve_paint(p, st)).filter(|_| st.stroke_width > 0.0).map(|(paint, a)| Stroke {
+            paint,
+            opacity: st.stroke_opacity * a,
+            width: st.stroke_width,
+            cap: st.cap,
+            join: st.join,
+            miter: st.miter,
+            dash: st.dash.clone().map(|d| (d, st.dash_offset)),
         })
     }
 
@@ -884,7 +943,7 @@ impl<'a, 'i> Parser<'a, 'i> {
         match tag {
             "defs" | "title" | "desc" | "metadata" | "style" | "linearGradient" | "radialGradient" | "symbol" | "clipPath" | "mask" | "pattern" | "marker"
             | "script" => return,
-            "text" | "image" | "filter" | "foreignObject" | "switch" => {
+            "image" | "filter" | "foreignObject" | "switch" => {
                 self.skipped.push(tag.to_string());
                 return;
             }
@@ -993,6 +1052,7 @@ impl<'a, 'i> Parser<'a, 'i> {
                     knockout: false,
                 }));
             }
+            "text" => self.text(n, &st, transform, opacity, out),
             "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" => {
                 if !st.visible {
                     return;
@@ -1036,30 +1096,9 @@ impl<'a, 'i> Parser<'a, 'i> {
                 {
                     return;
                 }
-                let fill = if matches!(tag, "line") { None } else { st.fill.as_ref().and_then(|p| self.resolve_paint(p, &st)) };
-                let (fill, fill_alpha) = match fill {
-                    Some((p, a)) => (Some(p), a),
-                    None => (None, 1.0),
-                };
-                let stroke = st.stroke.as_ref().and_then(|p| self.resolve_paint(p, &st)).filter(|_| st.stroke_width > 0.0).map(|(paint, a)| Stroke {
-                    paint,
-                    opacity: st.stroke_opacity * a,
-                    width: st.stroke_width,
-                    cap: st.cap,
-                    join: st.join,
-                    miter: st.miter,
-                    dash: st.dash.clone().map(|d| (d, st.dash_offset)),
-                });
-                out.push(Node::Shape(Shape {
-                    name: Self::element_name(n),
-                    geom,
-                    transform,
-                    fill,
-                    fill_opacity: st.fill_opacity * fill_alpha,
-                    fill_rule: st.fill_rule,
-                    stroke,
-                    opacity,
-                }));
+                let (fill, fill_opacity) = if matches!(tag, "line") { (None, st.fill_opacity) } else { self.fill(&st) };
+                let stroke = self.stroke(&st);
+                out.push(Node::Shape(Shape { name: Self::element_name(n), geom, transform, fill, fill_opacity, fill_rule: st.fill_rule, stroke, opacity }));
             }
             _ => {
                 // Unknown container-ish elements: render their children.
@@ -1223,10 +1262,12 @@ pub fn parse(bytes: &[u8]) -> Result<Doc, Error> {
     }
     let mut ids = HashMap::new();
     let mut css = StyleSheet::default();
+    let mut has_text = false;
     for n in root.descendants().filter(|n| n.is_element()) {
         if let Some(id) = n.attribute("id") {
             ids.entry(id.to_string()).or_insert(n);
         }
+        has_text |= n.tag_name().name() == "text";
         if n.tag_name().name() == "style" {
             let text: String = n.children().filter_map(|c| c.text()).collect();
             parse_css(&text, &mut css)?;
@@ -1262,6 +1303,12 @@ pub fn parse(bytes: &[u8]) -> Result<Doc, Error> {
         gradient_work: 0,
         gradient_work_exceeded: false,
         retained: std::cell::Cell::new(0),
+        has_text,
+        text_work: 0,
+        text_skipped: vec![],
+        families: HashMap::new(),
+        bold: HashMap::new(),
+        fonts: FontUse::default(),
     };
     let st = Style::default();
     let pct_or = |name: &str, axis: char, def: f64| -> f64 {
@@ -1312,7 +1359,10 @@ pub fn parse(bytes: &[u8]) -> Result<Doc, Error> {
         return Err(Error::Xml(format!("resolving its gradients exceeds the {MAX_GRADIENT_WORK}-unit work budget")));
     }
     if p.retained.get() > MAX_RETAINED {
-        return Err(Error::Xml(format!("its paths and gradients, with their copies, hold more than {MAX_RETAINED} elements")));
+        return Err(Error::Xml(format!("its paths, gradients and text, with their copies, hold more than {MAX_RETAINED} elements")));
+    }
+    if p.text_work > text::MAX_TEXT_WORK {
+        return Err(Error::Xml(format!("laying out its text takes more than {} steps", text::MAX_TEXT_WORK)));
     }
     if p.css_work.get() > MAX_CSS_WORK {
         // Never a silently unstyled drawing.
@@ -1324,6 +1374,7 @@ pub fn parse(bytes: &[u8]) -> Result<Doc, Error> {
         height: dh,
         root: Group { name: "svg".into(), transform, opacity, children, clip: vec![], blend: BlendMode::Normal, mask: None, isolated: true, knockout: false },
         skipped: std::mem::take(&mut p.skipped),
+        fonts: std::mem::take(&mut p.fonts),
     })
 }
 

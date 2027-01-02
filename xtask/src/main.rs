@@ -92,6 +92,7 @@ const SAME_LAYER: &[(&str, &str)] = &[
     ("path", "keyframe"),
     ("path", "raster"),
     ("text", "path"),
+    ("svg", "text"),
     ("pdf", "svg"),
     ("pdf", "text"),
     ("effects", "project"),

@@ -94,6 +94,31 @@ pub(crate) fn source_files(src: &str) -> Vec<ReadFile> {
         .collect()
 }
 
+/// The files the fonts `used` by a text are read from, each with its identity as its bytes were
+/// read (#3184). What the files can't vouch for makes the list incomplete: text that installing a
+/// font could change, and a font from memory.
+pub fn font_files(used: &effectcraft_text::layout::FontUse) -> ReadFiles {
+    use effectcraft_text::fonts::{self, FaceData};
+    let mut files = ReadFiles::default();
+    if used.unsettled {
+        files.mark_incomplete();
+    }
+    for &id in &used.faces {
+        let face = fonts::face(id);
+        match &face.info.data {
+            FaceData::Static(_) => {}
+            FaceData::Shared(_) => files.mark_incomplete(),
+            FaceData::File(_) => {
+                if let Some((path, meta)) = face.file_read() {
+                    let stamp = meta.map_or(FileStamp::Missing, FileStamp::of_metadata);
+                    files.add(ReadFile::new(path.to_string_lossy().as_ref(), stamp));
+                }
+            }
+        }
+    }
+    files
+}
+
 /// At most this many files are listed per render or cached buffer; more mark the list
 /// incomplete (a comp reading more files than this for one frame is not checked file by file).
 pub const MAX_READ_FILES: usize = 4096;

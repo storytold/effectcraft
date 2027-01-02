@@ -350,6 +350,27 @@ fn pasted_svg_pattern_keeps_geometry_and_editable_fallback_paint() {
 }
 
 #[test]
+fn pasted_svg_text_draws_as_shapes() {
+    let (mut s, lid) = text_session();
+    let cid = s.active_comp_id().unwrap();
+    s.execute("layer.setSwitch", json!({"layers": [lid], "switch": "video", "value": false})).unwrap();
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><text x="20" y="18" font-size="20" text-anchor="middle" fill="#ff0000">HH</text></svg>"##;
+    let r = s.execute_checked("edit.pasteSvg", json!({"svg": svg})).unwrap();
+    assert_eq!(r["skipped"], json!([]));
+    let img = s.render(cid, s.time(), RenderOpts::default());
+    let inked: Vec<(usize, usize)> = img
+        .data
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p[3] > 0.99 && p[0] > 0.99 && p[2] < 0.01)
+        .map(|(i, _)| (i % img.width as usize, i / img.width as usize))
+        .collect();
+    assert!(!inked.is_empty(), "the letters are filled with the text's colour");
+    // The 40×20 canvas is centred in the 320×120 comp.
+    assert!(inked.iter().all(|(x, y)| (140..180).contains(x) && (50..70).contains(y)), "{inked:?}");
+}
+
+#[test]
 fn paste_svg_rejects_text_that_is_not_usable_svg() {
     let (mut s, _) = text_session();
     for bad in ["hello", "<svg", "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"></svg>", "<html><svg></html>"] {

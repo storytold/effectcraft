@@ -12,6 +12,12 @@ here, plus **CSS Color Module Level 3** for colour keywords and functions:
   `use` (x/y, `href` / `xlink:href`), `symbol` (through `use`), `title`/`desc`/`metadata` ignored;
 - shapes: `path` (all path data commands incl. elliptical arcs), `rect` (rx/ry), `circle`,
   `ellipse`, `line`, `polyline`, `polygon`;
+- text: `text` and `tspan` as outlines, laid out by `effectcraft-text`: `x`/`y`/`dx`/`dy`/`rotate`
+  lists, `text-anchor`, `direction`, `letter-spacing`, `word-spacing`, `xml:space` / `white-space`,
+  and `font-family` (lists and generic families), `font-size`, `font-weight`, `font-style` and the
+  CSS `font` shorthand. Lines break only where a position starts a new one; a line break in the
+  source is a space. A family that isn't installed falls back as a text layer's does, and
+  [`Doc::fonts`] lists what the text is drawn with;
 - `transform` lists (matrix, translate, scale, rotate with centre, skewX, skewY);
 - painting: `fill`, `fill-rule`, `fill-opacity`, `stroke`, `stroke-width`, `stroke-linecap`,
   `stroke-linejoin`, `stroke-miterlimit`, `stroke-dasharray`, `stroke-dashoffset`,
@@ -30,8 +36,8 @@ chains are depth-limited and cycles are rejected. Tiles render once and are samp
 painted area; both live surfaces and aggregate tile work are bounded. Pattern paints are
 rasterised in SVG footage; editable shape layers retain geometry and convert only a supplied
 `url(...)` fallback to solid fill/stroke.
-Path expansion and gradient resolution have per-import work limits. The rasterizer also caps live
-surface memory and cumulative pattern, clip-coverage, and source-image work. Over-budget imports
+Path expansion, text layout and gradient resolution have per-import work limits. The rasterizer
+also caps live surface memory and cumulative pattern, clip-coverage, and source-image work. Over-budget imports
 return an error; over-budget raster operations are skipped, using a paint fallback where available.
 
 `rasterize`/`rasterize_with` drop content refused by a budget and return the image drawn so far
@@ -41,7 +47,12 @@ return an error; over-budget raster operations are skipped, using a paint fallba
 render work, clip-path rasterisation work and image sampling work, and 2^31 pixels touched across
 all passes.
 
-For SVG input, text, images, filters, clip paths, masks, markers and animation (including pattern
+Text on a path, `textLength`, vertical writing, decorations, case and font variants, baseline
+alignment and bitmap glyphs (most emoji) are not drawn or applied; [`Doc::skipped`] names those a
+document uses, and `font-family` where no family of a list, nor a metric-compatible one, is
+installed. The `opacity` of a `tspan` applies to each piece of its text on its own.
+
+For SVG input, images, filters, clip paths, masks, markers and animation (including pattern
 animation) are unsupported and ignored. The PDF importers' documents do use clip, mask, blend and
 image nodes, which the rasterizer renders under the same budgets.
 XML parsing uses `roxmltree` (MIT/Apache-2.0). Test fixtures are original work (see

@@ -545,7 +545,13 @@ pub fn split_at_images(doc: &Doc) -> Vec<Doc> {
     }
     roots
         .into_iter()
-        .map(|root| Doc { width: doc.width, height: doc.height, root: root.unwrap_or_else(|| shell(&doc.root, vec![])), skipped: doc.skipped.clone() })
+        .map(|root| Doc {
+            width: doc.width,
+            height: doc.height,
+            root: root.unwrap_or_else(|| shell(&doc.root, vec![])),
+            skipped: doc.skipped.clone(),
+            fonts: doc.fonts.clone(),
+        })
         .collect()
 }
 
@@ -748,7 +754,7 @@ mod tests {
             group("empty", vec![image()]),
             shape("f"),
         ];
-        let doc = Doc { width: 10.0, height: 10.0, root, skipped: vec![] };
+        let doc = Doc { width: 10.0, height: 10.0, root, skipped: vec![], fonts: Default::default() };
         let segs = split_at_images(&doc);
         assert_eq!(segs.len(), 6);
         let got: Vec<Vec<String>> = segs
