@@ -1,6 +1,9 @@
 use super::*;
 use effectcraft_engine::project::LayerSource;
 
+#[cfg(all(feature = "test-wasm-jit", not(target_arch = "wasm32")))]
+mod guarded;
+
 #[test]
 fn render_scales_are_the_factors_the_thousandths_stand_for() {
     assert_eq!(render_scale(333, Some(3)), 1.0 / 3.0);

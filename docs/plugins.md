@@ -352,6 +352,18 @@ namespace. This allows reuse within a run, but a restart or fallback must render
 again instead of trusting earlier compiled pixels. Ordinary interpreter-only
 runs keep their existing cache keys. Decoded source media are unaffected.
 
+To exercise both paths on a native host, run the plug-in tests and the viewer
+cache tests with and without the compiler. The viewer's `test-wasm-jit` feature
+enables the compiler for tests only. Its restart test runs two processes with
+the same temporary disk cache and forces a trap after a successful first match.
+
+```sh
+cargo test --locked -p effectcraft-plugin --features wasm
+cargo test --locked -p effectcraft-plugin --features wasm-jit
+cargo test --locked -p effectcraft-ui-egui --lib frames::tests
+cargo test --locked -p effectcraft-ui-egui --features test-wasm-jit --lib frames::tests
+```
+
 ### Rust plug-ins
 
 ```rust

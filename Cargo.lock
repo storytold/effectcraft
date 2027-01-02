@@ -3712,6 +3712,7 @@ dependencies = [
  "effectcraft-keyframe",
  "effectcraft-media",
  "effectcraft-path",
+ "effectcraft-plugin",
  "effectcraft-project",
  "effectcraft-render",
  "effectcraft-segment",
@@ -3731,10 +3732,12 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sys-locale",
  "tempfile",
  "toml",
  "wasm-bindgen-futures",
+ "wat",
  "web-time",
 ]
 
