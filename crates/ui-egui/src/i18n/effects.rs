@@ -89,6 +89,7 @@ fn catalog(language: &str) -> Option<&'static Catalog> {
     static TRADITIONAL: Catalog = Catalog { rows: TRADITIONAL_CHINESE, categories: TRADITIONAL_CHINESE_CATEGORIES, index: OnceLock::new() };
     static JAPANESE: Catalog = Catalog { rows: JAPANESE_EFFECTS, categories: JAPANESE_CATEGORIES, index: OnceLock::new() };
     static GEORGIAN_CATALOG: Catalog = Catalog { rows: GEORGIAN, categories: GEORGIAN_CATEGORIES, index: OnceLock::new() };
+    static SLOVAK_CATALOG: Catalog = Catalog { rows: super::sk::EFFECTS, categories: super::sk::CATEGORIES, index: OnceLock::new() };
     static SWEDISH_CATALOG: Catalog = Catalog { rows: SWEDISH, categories: SWEDISH_CATEGORIES, index: OnceLock::new() };
     static FRENCH_CATALOG: Catalog = Catalog { rows: FRENCH, categories: FRENCH_CATEGORIES, index: OnceLock::new() };
     match language {
@@ -98,6 +99,7 @@ fn catalog(language: &str) -> Option<&'static Catalog> {
         // this one catalog instead of inventing a second mechanism.
         "ja" => Some(&JAPANESE),
         "ka" => Some(&GEORGIAN_CATALOG),
+        "sk" => Some(&SLOVAK_CATALOG),
         "sv" => Some(&SWEDISH_CATALOG),
         "fr" => Some(&FRENCH_CATALOG),
         _ => None,
@@ -2235,7 +2237,7 @@ mod tests {
 
     #[test]
     fn legacy_effect_names_draw_current_labels_without_changing_custom_names() {
-        for language in ["en", "ja", "zh-hans", "zh-hant", "fr", "sv", "ka", "cs", "de", "es", "pl", "pt-br", "ru", "uk"] {
+        for language in ["en", "ja", "zh-hans", "zh-hant", "fr", "sv", "ka", "cs", "sk", "de", "es", "pl", "pt-br", "ru", "uk"] {
             set_current(language);
             for spec in effects::registry() {
                 let translated = name(spec.id, spec.name);
@@ -2313,7 +2315,7 @@ mod tests {
     const COMPLETE: &[(&str, &[Row])] = &[("zh-hans", SIMPLIFIED_CHINESE), ("zh-hant", TRADITIONAL_CHINESE)];
 
     /// The languages whose tables are being filled in: guarded row by row.
-    const PARTIAL: &[(&str, &[Row])] = &[("ja", JAPANESE_EFFECTS), ("ka", GEORGIAN), ("sv", SWEDISH), ("fr", FRENCH)];
+    const PARTIAL: &[(&str, &[Row])] = &[("ja", JAPANESE_EFFECTS), ("ka", GEORGIAN), ("sk", crate::i18n::sk::EFFECTS), ("sv", SWEDISH), ("fr", FRENCH)];
 
     /// A partial language may lag Simplified Chinese but may not invent ids or disagree about
     /// which effect an id names: a translator fills these tables row by row.
@@ -2340,6 +2342,7 @@ mod tests {
             ("zh-hant", TRADITIONAL_CHINESE_CATEGORIES),
             ("ja", JAPANESE_CATEGORIES),
             ("ka", GEORGIAN_CATEGORIES),
+            ("sk", crate::i18n::sk::CATEGORIES),
             ("sv", SWEDISH_CATEGORIES),
             ("fr", FRENCH_CATEGORIES),
         ] {

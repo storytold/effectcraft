@@ -10,6 +10,7 @@ pub const LANGUAGES: &[(&str, &str)] = &[
     ("Français", "fr"),
     ("Polski", "pl"),
     ("Português (Brasil)", "pt-br"),
+    ("Slovenčina", "sk"),
     ("Svenska", "sv"),
     ("Русский", "ru"),
     ("Українська", "uk"),
