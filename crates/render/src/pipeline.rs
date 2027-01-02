@@ -970,11 +970,17 @@ impl<'a> Renderer<'a> {
             })
     }
 
+    /// Share the composition's lazy layer index and pixel-read check across one draw.
+    /// A nested composition calls this with its own evaluation context.
+    pub fn with_frame_lookup<R>(&self, ctx: &EvalCtx<'a>, draw: impl FnOnce(&Renderer<'_>) -> R) -> R {
+        let lookup = crate::eval::FrameLookup::new(ctx.comp);
+        draw(&Renderer { frame_lookup: Some(&lookup), ..*self })
+    }
+
     /// Draw a comp's layers (bottom to top) into `canvas` (blending space).
     /// `blank`: the canvas is fully transparent (lets the first layer skip re-quantising).
     fn draw_comp(&self, ctx: &EvalCtx<'a>, canvas: &mut Image, blank: bool) {
-        let lookup = crate::eval::FrameLookup::new(ctx.comp);
-        Renderer { frame_lookup: Some(&lookup), ..*self }.draw_layers(ctx, canvas, blank);
+        self.with_frame_lookup(ctx, |r| r.draw_layers(ctx, canvas, blank));
     }
 
     fn draw_layers(&self, ctx: &EvalCtx<'a>, canvas: &mut Image, mut blank: bool) {
