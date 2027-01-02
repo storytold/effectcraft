@@ -135,6 +135,64 @@ fn alt_click_on_av_feature_switches_the_other_layers() {
     assert_eq!(states(&h, &ids, motion_blur), [true, false, true, false]);
 }
 
+/// #5167: pressing a keyframe diamond and dragging over the diamonds below gives every property a
+/// keyframe at the playhead, or removes it, as the first one, in one undo step.
+#[test]
+fn dragging_over_keyframe_diamonds_sets_them_all() {
+    let (mut h, ids) = harness();
+    let layer = LayerId(ids[0]);
+    let s = &mut h.state_mut().session;
+    let tr = s.active_comp().unwrap().layer(layer).unwrap().props.sub("transform").unwrap().clone();
+    let uids: Vec<u64> = ["position", "scale", "rotation", "opacity"].iter().map(|m| tr.get(m).unwrap().uid).collect();
+    for uid in &uids {
+        s.execute("prop.toggleAnimation", json!({"layer": layer.0, "prop": uid})).unwrap();
+    }
+    s.execute("time.set", json!({"time": 1.0})).unwrap();
+    // Scale has a keyframe at the playhead already.
+    s.execute("prop.toggleKey", json!({"layer": layer.0, "prop": uids[1]})).unwrap();
+    h.state_mut().ui.timeline.open_layers.insert(layer.0);
+    h.state_mut().ui.timeline.open_groups.insert(tr.uid);
+    h.run_steps(3);
+    let keys = |h: &Harness<'_, EffectcraftApp>| -> Vec<usize> {
+        let l = h.state().session.active_comp().unwrap().layer(layer).unwrap();
+        uids.iter().map(|u| l.props.find(*u).unwrap().keys.len()).collect()
+    };
+    let at = |h: &Harness<'_, EffectcraftApp>, i: usize| rect(h, &format!("timeline.prop.{}.addKey", uids[i])).center();
+    assert_eq!(keys(&h), [1, 2, 1, 1]);
+    let steps = h.state().session.history.undo.len();
+    let (first, third, last) = (at(&h, 0), at(&h, 2), at(&h, 3));
+    drag(&mut h, first, last, 2);
+    assert_eq!(keys(&h), [2; 4], "each gets a keyframe, and Scale keeps its own");
+    assert_eq!(h.state().session.history.undo.len(), steps + 1, "one undo step");
+    drag(&mut h, last, third, 3);
+    assert_eq!(keys(&h), [2, 2, 1, 1], "starting on a keyframe removes them");
+    drag(&mut h, last, last, 1);
+    assert_eq!(keys(&h), [2, 2, 1, 2], "a click changes one property");
+
+    let press_first = |h: &mut Harness<'_, EffectcraftApp>| {
+        h.event(Event::PointerMoved(first));
+        h.step();
+        h.event(Event::PointerButton { pos: first, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.step();
+    };
+    let release = Event::PointerButton { pos: last, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
+    h.state_mut().session.execute("time.set", json!({"time": 2.0})).unwrap();
+    press_first(&mut h);
+    // A native frame can carry both the last movement and the button release.
+    h.input_mut().events.extend([Event::PointerMoved(last), release.clone()]);
+    h.run_steps(2);
+    let after_release = keys(&h);
+
+    h.state_mut().session.execute("time.set", json!({"time": 3.0})).unwrap();
+    press_first(&mut h);
+    h.state_mut().session.execute("time.set", json!({"time": 3.5})).unwrap();
+    h.event(Event::PointerMoved(last));
+    h.step();
+    h.event(release);
+    h.run_steps(2);
+    assert_eq!((after_release, keys(&h)), (vec![3, 3, 2, 3], vec![4, 3, 2, 3]), "the release crosses rows, but a playhead move ends the gesture");
+}
+
 /// #284: pressing a stopwatch and dragging over the stopwatches below gives every property the
 /// state the first one got (animated or not), in one undo step; Alt+click still adds an
 /// expression and a click toggles one property.
