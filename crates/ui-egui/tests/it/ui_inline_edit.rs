@@ -917,6 +917,69 @@ fn typing_one_component_with_several_layers_selected_keeps_their_other_component
     assert_eq!(pos(&h, b), [200.0, 120.0, -300.0], "B keeps its own X and Y");
 }
 
+/// #3373: horizontal drags scrub without activating the time dialog or changing display style.
+#[test]
+fn dragging_the_viewer_time_display_scrubs_the_comp() {
+    let (mut h, _) = harness();
+    h.state_mut().session.execute("time.set", json!({"frame": 30})).unwrap();
+    h.run_steps(2);
+    let undo = h.state().session.history.undo.len();
+    let style = h.state().session.project.settings.time_display;
+    for (dx, expected) in [(24.0, 42), (-16.0, 34), (-160.0, 0), (240.0, 95)] {
+        let at = center(&h, "viewer.timecode");
+        drag(&mut h, at, at + egui::vec2(dx, 0.0));
+        let s = &h.state().session;
+        assert_eq!(s.active_comp().unwrap().frame_rate.frame_at(s.time()), expected, "dragged {dx} points");
+        assert_eq!(s.project.settings.time_display, style);
+        assert_eq!(s.history.undo.len(), undo);
+        let display = h.get_by_role_and_label(egui::accesskit::Role::Button, "Current time");
+        assert_eq!(display.accesskit_node().value().as_deref(), Some(h.state().auto.find("timeline.timecode").unwrap().label.as_str()));
+        assert!(h.query_by_label("Go to Time").is_none());
+    }
+}
+
+#[test]
+fn viewer_time_drag_uses_the_release_position_and_keeps_command_click_separate() {
+    let (mut h, _) = harness();
+    h.state_mut().session.execute("time.set", json!({"frame": 30})).unwrap();
+    h.run_steps(2);
+    let frame = |h: &Harness<'_, EffectcraftApp>| h.state().session.active_comp().unwrap().frame_rate.frame_at(h.state().session.time());
+    let at = center(&h, "viewer.timecode");
+    hooked_pass(&mut h, vec![Event::PointerMoved(at)]);
+    hooked_press(&mut h, at, true);
+    hooked_pass(&mut h, vec![Event::PointerMoved(at + egui::vec2(12.0, 0.0))]);
+    assert_eq!(frame(&h), 36);
+    let end = at + egui::vec2(24.0, 0.0);
+    h.input_mut().events.push(Event::PointerMoved(end));
+    hooked_press(&mut h, end, false);
+    assert_eq!(frame(&h), 42);
+    let style = h.state().session.project.settings.time_display;
+    drag_with(&mut h, at, at + egui::vec2(13.0, 0.0), Modifiers::COMMAND);
+    assert_eq!(frame(&h), 49);
+    assert_eq!(h.state().session.project.settings.time_display, style);
+    assert!(h.query_by_label("Go to Time").is_none());
+}
+
+#[test]
+fn viewer_time_drag_cannot_resume_on_another_composition() {
+    let (mut h, first) = harness();
+    h.state_mut().session.execute("comp.new", json!({"name": "Other"})).unwrap();
+    let other = h.state().session.active_comp_id().unwrap().0;
+    for switch_to in [first, other] {
+        h.run_steps(3);
+        let at = center(&h, "viewer.timecode");
+        hooked_pass(&mut h, vec![Event::PointerMoved(at)]);
+        hooked_press(&mut h, at, true);
+        hooked_pass(&mut h, vec![Event::PointerMoved(at + egui::vec2(12.0, 0.0))]);
+        h.state_mut().session.execute("comp.open", json!({"comp": switch_to})).unwrap();
+        let before = h.state().session.time();
+        let end = at + egui::vec2(36.0, 0.0);
+        hooked_pass(&mut h, vec![Event::PointerMoved(end)]);
+        hooked_press(&mut h, end, false);
+        assert_eq!(h.state().session.time(), before);
+    }
+}
+
 /// #3373: a click on the Composition panel's time display opens Go to Time, as in After Effects;
 /// Ctrl/Cmd+click still switches between timecode and frames.
 #[test]
