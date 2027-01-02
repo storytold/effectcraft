@@ -657,7 +657,7 @@ fn wiggle_transform_moves_a_gradient_shared_by_repeater_copies() {
             build::shape_rect(ids, [20.0, 20.0], [-60.0, 0.0], 0.0),
             build::shape_repeater(ids, 3.0, [60.0, 0.0]),
             build::shape_gradient_fill(ids, false, [0.0, -10.0], [0.0, 10.0], g),
-            wiggle_transform(ids, &[("correlation", Value::Scalar(100.0)), ("transform/position", Value::Vec2([0.0, 15.0]))]),
+            wiggle_transform(ids, &[("correlation", Value::Scalar(100.0)), ("transform/position", Value::Vec2([0.0, 30.0]))]),
         ]
     });
     let img = render_frame(&p, cid, Tick::from_seconds_f64(0.9), 1.0);

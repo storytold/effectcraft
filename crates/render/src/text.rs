@@ -357,13 +357,15 @@ pub fn char_transforms(ctx: &EvalCtx, layer: &Layer, text: &PropGroup, lay: &Tex
             skew: get1("skew"),
             skew_axis: get1("skewAxis"),
         };
-        let op = get1("opacity");
+        // An expression can go past the ends of the scale.
+        let percent = |m: &str| get1(m).map(|o| o.clamp(0.0, 100.0));
+        let op = percent("opacity");
         let fill = props.get("fillColor").map(|p| ctx.value(layer, p).as_color());
         let stroke = props.get("strokeColor").map(|p| ctx.value(layer, p).as_color());
         let fill_hsb = [get1("fillHue"), get1("fillSaturation"), get1("fillBrightness")];
         let stroke_hsb = [get1("strokeHue"), get1("strokeSaturation"), get1("strokeBrightness")];
-        let fill_op = get1("fillOpacity");
-        let stroke_op = get1("strokeOpacity");
+        let fill_op = percent("fillOpacity");
+        let stroke_op = percent("strokeOpacity");
         let sw = get1("strokeWidth");
         let tracking = get1("tracking");
         let tracking_type = props.get("trackingType").map(|p| ctx.value(layer, p).as_enum()).unwrap_or(0);
@@ -411,12 +413,10 @@ pub fn char_transforms(ctx: &EvalCtx, layer: &Layer, text: &PropGroup, lay: &Tex
                 c.opacity += (o - c.opacity) * k;
             }
             if let Some(f) = fill {
-                c.fill = Some(f);
-                c.fill_k = (c.fill_k + k as f32).clamp(0.0, 1.0);
+                blend_color(&mut c.fill, &mut c.fill_k, f, k);
             }
             if let Some(f) = stroke {
-                c.stroke = Some(f);
-                c.stroke_k = (c.stroke_k + k as f32).clamp(0.0, 1.0);
+                blend_color(&mut c.stroke, &mut c.stroke_k, f, k);
             }
             for d in 0..3 {
                 if let Some(v) = fill_hsb[d] {
@@ -449,14 +449,14 @@ pub fn char_transforms(ctx: &EvalCtx, layer: &Layer, text: &PropGroup, lay: &Tex
             if let Some(o) = char_offset {
                 c.char_offset += o * k;
             }
-            if let Some(v) = char_value {
+            // 0 names no character: an earlier animator's character stays too.
+            if let Some(v) = char_value.filter(|v| *v != 0.0) {
                 c.char_value = Some((v, k));
             }
-            if let Some(r) = char_range {
-                c.char_range = r;
-            }
-            if let Some(a) = char_align {
-                c.char_align = a;
+            // So do its range and alignment.
+            if char_offset.is_some() || char_value != Some(0.0) {
+                c.char_range = char_range.unwrap_or(c.char_range);
+                c.char_align = char_align.unwrap_or(c.char_align);
             }
             if let Some(b) = blur {
                 c.blur[0] += (b[0] * k3[0]).abs();
@@ -467,8 +467,7 @@ pub fn char_transforms(ctx: &EvalCtx, layer: &Layer, text: &PropGroup, lay: &Tex
             }
             for ((s, sk), v) in c.surface.iter_mut().zip(&mut c.surface_k).zip(surface) {
                 if let Some(v) = v {
-                    *s = Some(v);
-                    *sk = (*sk + k as f32).clamp(0.0, 1.0);
+                    blend_color(s, sk, v, k);
                 }
             }
         }
@@ -526,7 +525,8 @@ pub fn substitute(ch: char, x: &CharXf) -> Option<char> {
         return None;
     }
     let mut code = ch as u32 as f64;
-    if let Some((v, k)) = x.char_value {
+    // Character Value starts at 0, which names no character: the letter stays.
+    if let Some((v, k)) = x.char_value.filter(|(v, _)| *v != 0.0) {
         code += (v - code) * k;
     }
     let off = x.char_offset.round() as i64;
@@ -665,6 +665,18 @@ pub struct TextGeom {
     pub blend: BlendMode,
 }
 
+/// Adds an animator's colour `to` at amount `k` over what earlier animators set: `color` at
+/// amount `mix` over the character's own colour.
+fn blend_color(color: &mut Option<[f32; 4]>, mix: &mut f32, to: [f32; 4], k: f64) {
+    let k = (k as f32).clamp(0.0, 1.0);
+    let total = 1.0 - (1.0 - *mix) * (1.0 - k);
+    if total > 0.0 {
+        let from = color.unwrap_or(to);
+        *color = Some(std::array::from_fn(|i| from[i] + (to[i] - from[i]) * k / total));
+        *mix = total;
+    }
+}
+
 fn adjust_color(base: [f32; 4], rgb: Option<[f32; 4]>, k: f32, hsb: [f64; 3], opacity: f64) -> [f32; 4] {
     let mut c = match rgb {
         Some(f) => [base[0] + (f[0] - base[0]) * k, base[1] + (f[1] - base[1]) * k, base[2] + (f[2] - base[2]) * k, base[3] + (f[3] - base[3]) * k],
@@ -705,7 +717,9 @@ fn text_path(ctx: &EvalCtx, layer: &Layer, text: &PropGroup) -> Option<(PathMeas
         return None;
     }
     let perpendicular = po.get("perpendicular").map(|p| ctx.value(layer, p).as_bool()).unwrap_or(true);
-    Some((pm, perpendicular, ctx.b(layer, po, "forceAlignment"), ctx.f(layer, po, "firstMargin", 0.0), ctx.f(layer, po, "lastMargin", 0.0)))
+    // `PathFit` measures Last Margin back from the path's end; After Effects' runs along the path
+    // (its "360 Loop" preset goes once round from minus the path's length to 0).
+    Some((pm, perpendicular, ctx.b(layer, po, "forceAlignment"), ctx.f(layer, po, "firstMargin", 0.0), -ctx.f(layer, po, "lastMargin", 0.0)))
 }
 
 /// Where the characters of `doc`, the text being edited on the layer, are drawn. When the layer

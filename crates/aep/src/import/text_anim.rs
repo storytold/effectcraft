@@ -145,7 +145,7 @@ fn animator(g: &AepGroup<'_, '_>, index: usize, cx: &mut Cx<'_, '_>) -> Option<P
     let mut props: Vec<Property> = Vec::new();
     for kind in kinds {
         for prop in build::text_anim_props(cx.ids, kind, false) {
-            if prop.match_id != "characterRange" || !props.iter().any(|existing| existing.match_id == prop.match_id) {
+            if !props.iter().any(|existing| existing.match_id == prop.match_id) {
                 props.push(prop);
             }
         }

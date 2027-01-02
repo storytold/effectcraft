@@ -79,7 +79,9 @@ impl Mode {
             // which then scales each of its properties, as in After Effects, where selectors
             // belong to the animator. The read-back observed that selection through Tracking;
             // Opacity, Position and the rest were not measured separately.
-            Mode::Subtract if acc >= 0.0 => (acc - v).max(0.0),
+            // A negative Amount subtracts too: After Effects' "Drop Bounce" preset brings its hidden
+            // characters in with a Subtract selector of Amount -100.
+            Mode::Subtract if acc >= 0.0 => (acc - v.abs()).max(0.0),
             Mode::Subtract => acc - v,
             Mode::Intersect => acc * v,
             Mode::Min => acc.min(v),
@@ -236,18 +238,20 @@ pub fn random_order(n: usize, seed: u64) -> Vec<usize> {
     p
 }
 
-/// Smooth 1D value noise in -1..1 (quintic interpolation of seeded lattice values).
-pub fn noise1(x: f64, seed: u64, channel: u64) -> f64 {
-    let i = x.floor();
-    let f = x - i;
-    let lat = |k: f64| {
-        let h = hash3(seed, channel, k as i64 as u64);
-        (h >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
+/// Smooth 2D noise in -1..1: every lattice point has its own value and slope. The mix keeps the
+/// spread near 0.4 everywhere and falls out of step within a cell, like After Effects 2027's
+/// Wiggly Selector (400 letter positions read back per Correlation).
+fn noise2(x: f64, y: f64, seed: u64, channel: u64) -> f64 {
+    let (xi, yi) = (x.floor(), y.floor());
+    let (u, v) = (x - xi, y - yi);
+    let corner = |p: f64, q: f64| {
+        let at = hash3(seed, channel, (xi + p) as i64 as u64);
+        let r = |k: u64| (hash3(at, k, (yi + q) as i64 as u64) >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0;
+        0.475 * r(0) + 1.9 * (r(1) * (u - p) + r(2) * (v - q))
     };
-    let a = lat(i);
-    let b = lat(i + 1.0);
-    let t = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-    a + (b - a) * t
+    let fade = |f: f64| f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let row = |q: f64| corner(0.0, q) + (corner(1.0, q) - corner(0.0, q)) * fade(u);
+    (row(0.0) + (row(1.0) - row(0.0)) * fade(v)).clamp(-1.0, 1.0)
 }
 
 /// Evaluated Wiggly Selector parameters.
@@ -273,16 +277,13 @@ impl Default for Wiggly {
 }
 
 /// Wiggly selection of unit `i` at layer time `t` seconds for dimension `dim` (0..3).
+///
+/// Correlation sets how far apart neighbouring units sit on the noise (a whole cell at 0 %, the
+/// same place at 100 %), so it never weakens the wiggle; 360° of a phase is one cell.
 pub fn wiggly_value(w: &Wiggly, t: f64, i: usize, dim: usize) -> f64 {
     let ch = if w.lock_dimensions { 0 } else { dim as u64 & 0xFFFF };
-    let tau = t * w.wiggles_per_second + w.temporal_phase / 360.0;
-    let shared = noise1(tau, w.seed, ch * 2);
-    // Each unit's own channel; Spatial Phase slides the pattern along the units.
-    let along = i as f64 * 0.61 + w.spatial_phase / 360.0;
-    let own = 0.5 * noise1(tau + along, w.seed ^ 0xA5A5, ch * 2 + 1)
-        + 0.5 * noise1(tau * 1.37 + along * 1.7, w.seed ^ (i as u64).wrapping_add(1).wrapping_mul(0x9E37), ch);
-    let c = w.correlation.clamp(0.0, 1.0);
-    let v = (c * shared + (1.0 - c) * own.clamp(-1.0, 1.0)).clamp(-1.0, 1.0);
+    let along = i as f64 * (1.0 - w.correlation.clamp(0.0, 1.0)) + w.spatial_phase / 360.0;
+    let v = noise2(along, t * w.wiggles_per_second + w.temporal_phase / 360.0, w.seed, ch);
     w.min + (v + 1.0) * 0.5 * (w.max - w.min)
 }
 
@@ -365,6 +366,7 @@ mod tests {
         // Subtracting from what is not selected leaves 0, not a negative selection (AE t8).
         assert_eq!(Mode::Subtract.combine(0.0, 1.0), 0.0);
         assert_eq!(Mode::Subtract.combine(0.25, 1.0), 0.0);
+        assert_eq!(Mode::Subtract.combine(1.0, -1.0), 0.0);
         assert_eq!(Mode::from_index(5), Mode::Difference);
     }
 
@@ -396,6 +398,9 @@ mod tests {
         assert_eq!(wiggly_value(&c1, 0.7, 0, 0), wiggly_value(&c1, 0.7, 9, 0));
         let c0 = Wiggly { correlation: 0.0, ..w };
         assert_ne!(wiggly_value(&c0, 0.7, 0, 0), wiggly_value(&c0, 0.7, 9, 0));
+        // Spatial Phase moves them all, with no wiggles per second too.
+        let still = Wiggly { correlation: 1.0, wiggles_per_second: 0.0, ..w };
+        assert_ne!(wiggly_value(&still, 0.0, 0, 0), wiggly_value(&Wiggly { spatial_phase: 200.0, ..still }, 0.0, 0, 0));
         // Lock Dimensions: same value in every dimension.
         let lk = Wiggly { lock_dimensions: true, ..w };
         assert_eq!(wiggly_value(&lk, 0.7, 3, 0), wiggly_value(&lk, 0.7, 3, 1));
@@ -405,6 +410,23 @@ mod tests {
         assert!((0..30).all(|i| wiggly_value(&pos, i as f64 * 0.3, i, 0) >= 0.0));
         // Changes over time.
         assert_ne!(wiggly_value(&w, 0.0, 1, 0), wiggly_value(&w, 0.8, 1, 0));
+    }
+
+    /// Spread over all units and how alike neighbours are, as in After Effects 2027.
+    #[test]
+    fn correlation_groups_units_without_weakening_the_wiggle() {
+        for (correlation, alike) in [(0.0, -0.1..0.1), (0.5, 0.2..0.5), (0.75, 0.7..0.9), (0.9, 0.93..1.0)] {
+            let w = Wiggly { correlation, ..Default::default() };
+            let v: Vec<f64> = (0..100).flat_map(|t| (0..40).map(move |i| wiggly_value(&w, f64::from(t) * 3.17, i, 0))).collect();
+            let mean = |it: &mut dyn Iterator<Item = f64>| {
+                let (s, n) = it.fold((0.0, 0.0), |(s, n), x| (s + x, n + 1.0));
+                s / n
+            };
+            let spread = mean(&mut v.iter().map(|x| x * x)).sqrt();
+            assert!((0.34..0.46).contains(&spread), "correlation {correlation}: spread {spread}");
+            let near = mean(&mut v.chunks(40).flat_map(|r| r.windows(2).map(|p| p[0] * p[1]))) / (spread * spread);
+            assert!(alike.contains(&near), "correlation {correlation}: neighbours {near}");
+        }
     }
 
     #[test]

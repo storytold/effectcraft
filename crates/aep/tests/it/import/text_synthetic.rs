@@ -123,6 +123,34 @@ fn a_source_text_expression_with_unreadable_flags_stays_reported() {
     assert_eq!(source_text(layer(&p, &r, "T")), ("Hi".to_string(), None));
 }
 
+/// Character Offset and Character Value in one animator share one range and one alignment.
+#[test]
+fn character_offset_and_value_share_their_settings() {
+    let mut file = parse(TEXT_SYNTHETIC).expect("parse");
+    visit(&mut file.chunks, &mut |c| {
+        if !c.is_list(b"tdgp") {
+            return;
+        }
+        let Body::List { children, .. } = &mut c.body else { return };
+        let name = tdmn("ADBE Text Animator Properties");
+        if let Some(at) = children.windows(2).position(|pair| pair[0].is(b"tdmn") && pair[0].bytes() == name.bytes() && pair[1].is_list(b"tdgp"))
+            && let Body::List { children: group, .. } = &mut children[at + 1].body
+        {
+            let records =
+                vec![tdmn("ADBE Text Character Offset"), text_property(&[2.0], None), tdmn("ADBE Text Character Replace"), text_property(&[65.0], None)];
+            let closing = group.len().saturating_sub(1);
+            group.splice(closing..closing, records);
+        }
+    });
+    let (p, r) = run(&write(&file).expect("write"));
+    let stroke = animator(layer(&p, &r, "T"), "Stroke");
+    let mut ids = Vec::new();
+    stroke.sub("properties").expect("properties").walk("", &mut |_, p| ids.push(p.match_id.clone()));
+    for id in ["characterOffset", "characterValue", "characterRange", "characterAlignment"] {
+        assert_eq!(ids.iter().filter(|i| *i == id).count(), 1, "{id} in {ids:?}");
+    }
+}
+
 /// Add our own stored records to the committed text project, without keeping the user's sample.
 #[test]
 fn text_grouping_and_expression_selector_are_imported() {
