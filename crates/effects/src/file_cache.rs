@@ -220,7 +220,32 @@ static READ_GATE: std::sync::RwLock<Option<ReadGate>> = std::sync::RwLock::new(N
 /// now so rendered frames based on newly refused dependencies expire too.
 pub fn set_read_gate(open: Option<ReadGate>) {
     *READ_GATE.write().unwrap_or_else(PoisonError::into_inner) = open;
+    GATE_EPOCH.fetch_add(1, Ordering::AcqRel);
     check_lut_files();
+}
+
+/// Counts the gate changes: a cache of its own that holds what a file read gave (one the file
+/// stamps do not follow) drops it once the count moves.
+pub(crate) fn gate_epoch() -> u64 {
+    GATE_EPOCH.load(Ordering::Acquire)
+}
+
+static GATE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Open the regular file at `path` for an effect's own read, through the host gate when confined
+/// (which refuses a path outside its roots and anything but a regular file). Without a gate the
+/// type is checked before opening, because opening a FIFO blocks until a writer appears.
+pub(crate) fn open_regular(path: &str) -> std::io::Result<std::fs::File> {
+    let file = match gate() {
+        Some(open) => open(path)?,
+        None => {
+            if !std::fs::metadata(path)?.is_file() {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
+            std::fs::File::open(path)?
+        }
+    };
+    if file.metadata()?.is_file() { Ok(file) } else { Err(std::io::ErrorKind::InvalidInput.into()) }
 }
 
 fn gate() -> Option<ReadGate> {
