@@ -629,3 +629,16 @@ fn undo_during_a_repeated_background_render_does_not_bring_back_the_earlier_outc
     let states: Vec<_> = s.project.render_queue[0].last_outputs.iter().map(|o| o.state.clone()).collect();
     assert_eq!(states, vec![OutputState::Done, OutputState::UserStopped, OutputState::NotRun]);
 }
+
+#[test]
+fn an_output_module_added_after_a_removal_gets_a_name_no_module_has() {
+    let mut s = demo();
+    s.execute("renderQueue.add", json!({})).unwrap();
+    for _ in 0..2 {
+        s.execute("render.addOutputModule", json!({})).unwrap();
+    }
+    s.execute("render.removeOutputModule", json!({"index": 1, "module": 2})).unwrap();
+    s.execute("render.addOutputModule", json!({})).unwrap();
+    let names: Vec<&str> = s.project.render_queue[0].extra_outputs.iter().map(|m| m.output.as_str()).collect();
+    assert!(names.len() == 2 && names[0] != names[1], "{names:?}");
+}

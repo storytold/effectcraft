@@ -270,6 +270,21 @@ fn before_param<'a>(params: &'a Value, command: &str) -> Result<Option<&'a str>,
     }
 }
 
+/// `render.addOutputModule` from the window.
+fn add_output_module(app: &mut EffectcraftApp, ctx: &egui::Context, params: Value) -> Result<Value, String> {
+    let mut params = if params.is_object() { params } else { json!({}) };
+    let selected = crate::panels::render_queue::Selection::read(ctx).anchor.filter(|id| app.session.project.render_queue.iter().any(|i| i.id == *id));
+    if let Some(id) = selected {
+        params["item"] = json!(id);
+    }
+    let added = run_engine(app, ctx, "render.addOutputModule", params)?;
+    if let Some(id) = added.get("id").and_then(Value::as_u64) {
+        app.show_panel(PanelKind::RenderQueue);
+        crate::panels::render_queue::open_item(ctx, id);
+    }
+    Ok(added)
+}
+
 /// Execute a UI or engine command by id.
 pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: Value) -> Result<Value, String> {
     crate::control::check_script_render(app, id)?;
@@ -341,6 +356,12 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
             }
             _ => {}
         }
+    }
+    // Composition ▸ Add Output Module goes to the Render Queue's selected item (the engine's own
+    // default is the last one) and opens it, so what will be written is in view. An agent's
+    // request keeps the engine's default.
+    if id == "render.addOutputModule" && app.session.command_gate.is_none() && params.get("item").is_none() && params.get("index").is_none() {
+        return add_output_module(app, ctx, params);
     }
     // Close follows panel focus too: with the Render Queue active, Cmd+W closes that panel and
     // leaves the active composition open (it used to close the composition next to it).
