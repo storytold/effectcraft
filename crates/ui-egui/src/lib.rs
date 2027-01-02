@@ -478,6 +478,8 @@ pub struct EffectcraftApp {
     /// The texture the viewer draws and its frame key (CPU or GPU frame).
     /// (`None` texture: a half-float frame, drawn by the display pass.)
     pub(crate) viewer_shown: Option<(Option<egui::TextureId>, FrameKey)>,
+    /// Keep the project with the displayed picture, even if its cached frame is evicted during a long drag.
+    pub(crate) viewer_project: Option<Arc<effectcraft_engine::project::Project>>,
     /// The measured render time of the frame on screen, taken when it was shown: it stays while
     /// that frame is on screen, also after the RAM cache drops the frame.
     pub(crate) viewer_shown_render_time: Option<(FrameKey, std::time::Duration)>,

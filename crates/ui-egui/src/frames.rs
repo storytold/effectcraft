@@ -1275,6 +1275,16 @@ impl Frames {
         Some(frame)
     }
 
+    #[cfg(test)]
+    pub(crate) fn evict_frame_project(&self, key: FrameKey) {
+        self.keepers.lock().unwrap().1.remove(&key.content);
+    }
+
+    /// The snapshot retained for these pixels, if they have not been evicted.
+    pub(crate) fn frame_project(&self, key: FrameKey) -> Option<Arc<Project>> {
+        self.keepers.lock().ok()?.1.get(&key.content).map(|(_, project)| project.clone())
+    }
+
     /// The [`comp_content`] identity of `comp` in `project` at `revision` (taken once per
     /// revision). The project is kept while frames of that identity are cached or rendering, so
     /// the comp addresses it hashes can't be reused by other comps meanwhile.

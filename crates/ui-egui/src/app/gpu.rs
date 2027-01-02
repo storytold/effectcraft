@@ -140,7 +140,11 @@ impl EffectcraftApp {
             // A half-float frame stays on screen through the CPU pass.
             self.viewer_shown = self.viewer_shown.map(|(_, key)| (None, key));
         } else {
-            self.viewer_shown = self.viewer_tex.as_ref().map(|t| (Some(t.handle.id()), t.key));
+            let fallback = self.viewer_tex.as_ref().map(|t| (Some(t.handle.id()), t.key));
+            if fallback != self.viewer_shown {
+                self.viewer_project = fallback.and_then(|(_, key)| self.frames.frame_project(key));
+                self.viewer_shown = fallback;
+            }
             self.viewer_shown_render_time = self.viewer_tex.as_ref().and_then(ViewerTexture::shown_render_time);
         }
         self.viewer_image = None;

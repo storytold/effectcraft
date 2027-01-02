@@ -196,5 +196,6 @@ pub(super) fn show_frame(app: &mut EffectcraftApp, ctx: &egui::Context, frame: c
             app.viewer_f16 = None;
         }
     }
+    app.viewer_project = app.frames.frame_project(key);
     app.viewer_shown_render_time = frame.render_time.map(|took| (key, took));
 }

@@ -702,6 +702,25 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
                 painter.add(egui::Shape::closed_line(outline.into_iter().map(|p| map.to_screen(p)).collect(), Stroke::new(1.0, col)));
             }
         }
+        // A move can be several edits ahead of the picture. Use the displayed content for
+        // the box and paths, leaving the live context in charge of snapping and the drag.
+        let preview = if let Some((_, key)) = app.viewer_shown
+            && key.revision < app.session.revision
+            && app.session.state.viewer.fast_previews != effectcraft_engine::commands::viewer_cmds::FastPreviews::Wireframe
+            && key.comp == v.cid.0
+            && key.frame == comp.frame_rate.frame_at(time)
+            // This phase runs before phase_stopped clears the gesture on release.
+            && ui.input(|i| i.pointer.primary_down())
+            && matches!(ui.data(|d| d.get_temp::<Gesture>(v.gid)), Some(Gesture::Move { .. }))
+            && key.view == app.view_hash(v.cid)
+            && !vt::showing_snapshot(app, &ctx)
+            && stand_in(app, &ctx, v.cid).is_none()
+        {
+            app.viewer_project.clone()
+        } else {
+            None
+        };
+        let shown = preview.as_ref().and_then(|project| Some(EvalCtx { project, comp: project.comp(v.cid)?, ..*ectx }));
         // The eye hides a layer's pixels, not its controls: a selected AV layer keeps its box,
         // handles, anchor, motion path and mask/shape paths so it stays editable over the visible
         // artwork (#1769). Nulls, cameras and lights have no pixels and disappear from the viewer
@@ -715,6 +734,11 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
                 // In 2D the projected keys and spatial tangents can also be dragged.
                 ov::motion_path(app, &painter, &map, ectx, l, col, &mut key_hits, &mut motion_frames);
             }
+            let (ectx, l) = shown
+                .as_ref()
+                .filter(|_| !l.is_3d() && l.switches.video && l.source.is_av())
+                .and_then(|ctx| ctx.comp.layer(l.id).map(|layer| (ctx, layer)))
+                .unwrap_or((ectx, l));
             // Masks and shape paths.
             if app.ui.viewer.show_masks {
                 let pen = ui.data(|d| d.get_temp::<(LayerId, u64)>(pen_id()));
@@ -726,10 +750,10 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
             if app.session.prefs.previews.show_internal_wireframes
                 && l.switches.collapse
                 && let effectcraft_engine::project::LayerSource::Comp { item } = &l.source
-                && let Some(nc) = app.session.project.comp(*item)
+                && let Some(nc) = ectx.project.comp(*item)
             {
                 let (outer, _) = l2c(ectx, l);
-                let nctx = EvalCtx::new(&app.session.project, *item, nc, ectx.nested_time(l));
+                let nctx = EvalCtx::new(ectx.project, *item, nc, ectx.nested_time(l));
                 for nl in nc.layers.iter().filter(|nl| nl.is_active_at(nctx.time) && !nl.is_3d()) {
                     if let Some((_, q, _)) = layer_quad(&nctx, nl) {
                         let sq: Vec<Pos2> = q
