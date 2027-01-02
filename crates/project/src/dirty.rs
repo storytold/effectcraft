@@ -108,7 +108,7 @@ fn shown(l: &Layer, outer: &Comp, n: &Comp, inner: Option<Vec<(Tick, Tick)>>) ->
 
 /// Some effect of `l` reads the layer at other times ([`reads_other_frames`]) or picks the layer
 /// itself (a layer parameter set to its own layer).
-fn reads_itself_elsewhen(l: &Layer) -> bool {
+pub(super) fn reads_itself_elsewhen(l: &Layer) -> bool {
     let time_fx = |c: &Node| matches!(c, Node::Group(f) if matches!(&f.kind, GroupKind::Effect { effect } if reads_other_frames(effect)));
     l.picked_layers().contains(&l.id) || l.props.group("effects").is_some_and(|e| e.children.iter().any(time_fx))
 }

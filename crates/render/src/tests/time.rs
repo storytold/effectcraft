@@ -300,3 +300,32 @@ fn timed_reads_of_a_model_layer_give_its_solo_render() {
         assert_eq!(centre(read), solo);
     }
 }
+
+/// A time effect on an adjustment layer reads the comp below at other times, as in After Effects
+/// (CC Wide Time on an adjustment solid left the frame as it was). Posterize Time at 4 fps over the fading solid holds it at 0.25 from 0.25 s to 0.5 s.
+#[test]
+fn time_effect_on_an_adjustment_layer_reads_the_comp_below() {
+    let (mut p, cid) = scene(None);
+    let comp = p.comp(cid).unwrap().clone();
+    let sid = p.add_item("Adj", Label::Red, None, ItemKind::Solid(Solid { color: [1.0, 1.0, 1.0], width: 200, height: 100, pixel_aspect: 1.0 }));
+    let mut adj = build::layer(&mut p, &comp, "Adj", LayerSource::Solid { item: sid }, (200, 100), None);
+    adj.switches.adjustment = true;
+    let mut next = p.next_id;
+    let spec = effectcraft_effects::find("ec.time.posterizetime").unwrap();
+    let mut g = effectcraft_effects::instantiate(spec, &mut Ids(&mut next), spec.name, [200.0, 100.0]);
+    g.prop_mut("frameRate").unwrap().value = Value::Scalar(4.0);
+    adj.props.sub_mut("effects").unwrap().children.push(g.into());
+    p.next_id = next;
+    p.comp_mut(cid).unwrap().layers.insert(0, adj);
+    let a = alpha(&render(&p, cid, 0.4, None));
+    assert!((a - 0.25).abs() < 0.01, "{a}");
+    // Also when the time it reads is before its own In point…
+    p.comp_mut(cid).unwrap().layers[0].in_point = Tick::from_seconds_f64(0.35);
+    let a = alpha(&render(&p, cid, 0.4, None));
+    assert!((a - 0.25).abs() < 0.01, "trimmed: {a}");
+    // …and in the viewer over a guide layer.
+    p.comp_mut(cid).unwrap().layers[1].switches.guide = true;
+    let opts = crate::RenderOpts { guides: true, ..Default::default() };
+    let a = alpha(&crate::Renderer::new(&p, &crate::NoFootage, opts).comp_frame(cid, Tick::from_seconds_f64(0.4)));
+    assert!((a - 0.25).abs() < 0.01, "guide: {a}");
+}
