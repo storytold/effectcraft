@@ -9,6 +9,10 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Test only: `EFFECTCRAFT_SAM2_SLICE_ROWS` caps the queries of every attention slice (see `gpu/memattn.rs`).
+slice-rows = []
+
 [dependencies]
 effectcraft-segment = { workspace = true }
 rayon = { workspace = true }
