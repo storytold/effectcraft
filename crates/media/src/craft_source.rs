@@ -56,6 +56,9 @@ use craft_video::{TrackDecoder, TrackDecoderOptions, VideoError, prores};
 use effectcraft_time::{FrameRate, Tick};
 use filmcraft_codecs::ColorCodes;
 
+mod frame_grid;
+#[cfg(test)]
+mod frame_grid_tests;
 mod raw_avi;
 use raw_avi::RawAvi;
 
@@ -1094,7 +1097,7 @@ fn leaves_color_to_dolby_vision(record: Option<DolbyVisionSummary>, codes: Optio
 /// [`open_isobmff`] with an explicit decoder worker cap. Tests select worker counts
 /// for threaded playback or deterministic reordering; production passes [`worker_cap`].
 fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) -> Option<Result<Arc<CraftMediaSource>>> {
-    let file = isobmff::open(source.clone()).ok()?;
+    let mut file = isobmff::open(source.clone()).ok()?;
     let video_idx = file.tracks.iter().position(|t| t.kind == isobmff::TrackKind::Video && !t.samples.is_empty() && !t.entries.is_empty() && t.timescale > 0);
     let audio_candidates: Vec<(usize, usize, CodecParams, u64)> = file
         .tracks
@@ -1215,6 +1218,8 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
         .and_then(|idx| file.tracks[idx].decoded_entry())
         .is_some_and(|entry| matches!(entry.codec, isobmff::CodecConfig::Apv(_)))
         .then(ApvFrameCache::default);
+    // (after everything read from the index as written: duration, APV admission)
+    let grid_clock = video_idx.and_then(|idx| file.tracks.get_mut(idx)).and_then(|track| frame_grid::snap_to_frame_grid(track).then_some(track.timescale));
     let container = ContainerFile::Isobmff(file);
     let (audio_tracks, audio_infos) = open_audio_tracks(&container, &*source, audio_candidates)?.ok()?;
     if video_info.is_none() && audio_tracks.is_empty() {
@@ -1242,6 +1247,7 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
         video: video_state,
         audio_tracks,
         apv_cache,
+        grid_clock,
     })))
 }
 
@@ -1364,6 +1370,7 @@ fn open_matroska(name: &str, source: SharedBytes) -> Option<Result<SharedSource>
         video: video_state,
         audio_tracks,
         apv_cache: None,
+        grid_clock: None,
     })))
 }
 
@@ -1422,6 +1429,7 @@ fn finish_container_source(
         video: video_state,
         audio_tracks,
         apv_cache: None,
+        grid_clock: None,
     })))
 }
 
@@ -1608,6 +1616,7 @@ fn open_parsed_mxf(name: &str, source: SharedBytes, file: mxf::MxfFile) -> Optio
         video: video_state,
         audio_tracks,
         apv_cache: None,
+        grid_clock: None,
     })))
 }
 
@@ -2313,6 +2322,9 @@ struct CraftMediaSource {
     video: Option<Mutex<VideoState>>,
     audio_tracks: Vec<AudioTrackEntry>,
     apv_cache: Option<ApvFrameCache>,
+    /// The video clock where the track sits on its frame grid ([`frame_grid`]): a picture's
+    /// requested time then rounds to the nearest unit of it.
+    grid_clock: Option<u32>,
 }
 
 #[derive(Default)]
@@ -2505,7 +2517,8 @@ impl MediaSource for CraftMediaSource {
         {
             return self.apv_frame(track, video_idx, cache, req.time);
         }
-        let (target_idx, target_pts) = self.file.target_sample(video_idx, req.time).ok_or_else(|| MediaError::Decode("no video samples".into()))?;
+        let time = self.grid_clock.map_or(req.time, |clock| frame_grid::nearest_unit(req.time, clock));
+        let (target_idx, target_pts) = self.file.target_sample(video_idx, time).ok_or_else(|| MediaError::Decode("no video samples".into()))?;
 
         let mut state = video_mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = match &mut *state {
