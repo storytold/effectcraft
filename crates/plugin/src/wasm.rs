@@ -2,6 +2,9 @@
 
 use std::sync::Mutex;
 
+#[cfg(all(feature = "wasm-jit", not(target_arch = "wasm32")))]
+pub(crate) mod guarded;
+
 use wasmi::{Config, Engine, Instance, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc, WasmParams, WasmResults};
 
 use crate::{EffectPlugin, MIN_WASM_API_VERSION, PluginFrame, PluginManifest, PluginParams, WASM_API_VERSION};
@@ -13,15 +16,62 @@ const FUEL_BASE: u64 = 50_000_000;
 const FUEL_PER_PIXEL: u64 = 20_000;
 /// The most linear memory a plug-in instance may have (a 4K float frame is ~130 MB).
 const MAX_MEMORY: usize = 1 << 30;
+
+// Validate the whole guest allocation before reserving the host staging buffer.
+fn packed_size(pixels: usize, params: usize, frames: usize) -> Result<usize, String> {
+    let total = params.saturating_mul(8).saturating_add(pixels.saturating_mul(16).saturating_mul(frames));
+    if total > MAX_MEMORY {
+        return Err("frame too large for a 32-bit plug-in".into());
+    }
+    Ok(total)
+}
+
 /// The most elements one table of a plug-in may hold.
 const MAX_TABLE_ELEMENTS: usize = 1 << 16;
 /// The longest manifest read.
 const MAX_MANIFEST: i32 = 1 << 20;
 
 /// ABI 1: one buffer.
-type RenderFn = TypedFunc<(i32, i32, i32, i32, i32, f64, f64), i32>;
+type Args = (i32, i32, i32, i32, i32, f64, f64);
+type RenderFn = TypedFunc<Args, i32>;
 /// ABI 2: the same call plus the previous and next frame buffers and their layer times.
-type Render2Fn = TypedFunc<(i32, i32, i32, i32, i32, f64, f64, i32, f64, i32, f64, i32), i32>;
+type Args2 = (i32, i32, i32, i32, i32, f64, f64, i32, f64, i32, f64, i32);
+type Render2Fn = TypedFunc<Args2, i32>;
+
+/// Both engines see the same packed inputs, neighbour times, pointers and instruction budget.
+/// Only the base address returned by the guest's allocator may differ.
+struct Call {
+    width: i32,
+    height: i32,
+    count: i32,
+    time: f64,
+    scale: f64,
+    frame_bytes: usize,
+    neighbours: Option<(f64, f64, i32)>,
+}
+
+impl Call {
+    fn output(&self) -> std::ops::Range<usize> {
+        let offset = self.count as usize * 8;
+        offset..offset + self.frame_bytes
+    }
+
+    fn fuel(&self) -> u64 {
+        let frames = if self.neighbours.is_some() { 3 } else { 1 };
+        FUEL_BASE + FUEL_PER_PIXEL * (self.frame_bytes / 16) as u64 * frames
+    }
+
+    fn args(&self, base: usize) -> Args {
+        ((base + self.output().start) as i32, self.width, self.height, base as i32, self.count, self.time, self.scale)
+    }
+
+    fn args2(&self, base: usize) -> Result<Args2, String> {
+        let (prev_time, next_time, flags) = self.neighbours.ok_or("missing neighbour arguments")?;
+        let (px, w, h, params, count, time, scale) = self.args(base);
+        let prev = base + self.output().end;
+        Ok((px, w, h, params, count, time, scale, prev as i32, prev_time, (prev + self.frame_bytes) as i32, next_time, flags))
+    }
+}
 
 enum Renderer {
     V1(RenderFn),
@@ -114,6 +164,8 @@ pub struct WasmPlugin {
     module: Module,
     /// Idle instances.
     pool: Mutex<Vec<Inst>>,
+    #[cfg(all(feature = "wasm-jit", not(target_arch = "wasm32")))]
+    pub(crate) guard: Option<Box<guarded::Guard>>,
 }
 
 impl WasmPlugin {
@@ -142,7 +194,16 @@ impl WasmPlugin {
             return Err(format!("parameter `{}`: WebAssembly plug-ins use plug-in API 1 parameter types (no point3, layer, text or hidden)", p.id));
         }
         let inst = pending.finish(abi)?;
-        Ok(WasmPlugin { manifest, source: source.to_string(), abi, engine, module, pool: Mutex::new(vec![inst]) })
+        Ok(WasmPlugin {
+            manifest,
+            source: source.to_string(),
+            abi,
+            engine,
+            module,
+            pool: Mutex::new(vec![inst]),
+            #[cfg(all(feature = "wasm-jit", not(target_arch = "wasm32")))]
+            guard: None,
+        })
     }
 
     /// An idle instance, or a fresh one when the pool is empty.
@@ -160,50 +221,35 @@ impl WasmPlugin {
         }
     }
 
-    /// ABI 1: parameters, then the pixels; `ec_render`.
-    fn render_v1(&self, frame: &mut PluginFrame, params: &PluginParams, time: f64) -> Result<(), String> {
-        let n = frame.pixels.len();
-        let params_bytes = params.flat.len() * 8;
-        let total = params_bytes + n * 16;
-        if total > i32::MAX as usize {
-            return Err("frame too large for a 32-bit plug-in".into());
-        }
+    /// Read back only successful calls. A trapping instance is never reused.
+    fn interpret(&self, call: &Call, buf: &mut [u8]) -> Result<(), String> {
         let mut inst = self.take()?;
-        inst.store.set_fuel(FUEL_BASE + FUEL_PER_PIXEL * n as u64).map_err(err)?;
-        let base = inst.alloc.call(&mut inst.store, total as i32).map_err(err)? as u32 as usize;
-        // Parameters, then pixels (little-endian, as WebAssembly memory is).
-        let mut buf: Vec<u8> = Vec::with_capacity(total);
-        for v in params.flat {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        push_pixels(&mut buf, frame.pixels);
-        inst.memory.write(&mut inst.store, base, &buf).map_err(|e| format!("ec_alloc returned a buffer out of bounds: {e}"))?;
-        let px_ptr = (base + params_bytes) as i32;
-        let r = match &inst.render {
-            Renderer::V1(f) => f
-                .call(&mut inst.store, (px_ptr, frame.width as i32, frame.height as i32, base as i32, params.flat.len() as i32, time, frame.scale))
-                .map_err(|e| format!("ec_render trapped: {e}")),
-            Renderer::V2(_) => return Err("the module implements WebAssembly ABI 1 but exports ec_render2".into()),
+        inst.store.set_fuel(call.fuel()).map_err(err)?;
+        let base = inst.alloc.call(&mut inst.store, buf.len() as i32).map_err(err)? as u32 as usize;
+        inst.memory.write(&mut inst.store, base, buf).map_err(|e| format!("ec_alloc returned a buffer out of bounds: {e}"))?;
+        let (name, result) = match &inst.render {
+            Renderer::V1(f) => ("ec_render", f.call(&mut inst.store, call.args(base))),
+            Renderer::V2(f) => ("ec_render2", f.call(&mut inst.store, call.args2(base)?)),
         };
-        let r = match r {
-            Ok(0) => {
-                inst.memory.read(&inst.store, base + params_bytes, &mut buf[params_bytes..]).map_err(err)?;
-                read_pixels(&buf[params_bytes..], frame.pixels);
-                Ok(())
-            }
-            Ok(code) => Err(format!("ec_render returned error {code}")),
-            Err(e) => Err(e),
-        };
-        if r.is_ok() {
-            self.give_back(inst);
+        let code = result.map_err(|e| format!("{name} trapped: {e}"))?;
+        if code != 0 {
+            return Err(format!("{name} returned error {code}"));
         }
-        r
+        inst.memory.read(&inst.store, base + call.output().start, &mut buf[call.output()]).map_err(err)?;
+        self.give_back(inst);
+        Ok(())
     }
 
-    /// ABI 2: parameters, the current frame, then the previous and next frames; `ec_render2`.
-    /// The neighbour buffers are always allocated (zeroed when absent), so a module can read
-    /// both without a null check; `flags` says which hold real frames.
-    fn render_v2(
+    fn execute(&self, call: &Call, buf: &mut [u8]) -> Result<(), String> {
+        #[cfg(all(feature = "wasm-jit", not(target_arch = "wasm32")))]
+        if let Some(guard) = &self.guard {
+            return guard.run(self, call, buf);
+        }
+        self.interpret(call, buf)
+    }
+
+    /// Pack the frame once, including zeroed slots for missing ABI 2 neighbours.
+    fn process(
         &self,
         frame: &mut PluginFrame,
         params: &PluginParams,
@@ -212,69 +258,38 @@ impl WasmPlugin {
         next: Option<(f64, &PluginImage)>,
     ) -> Result<(), String> {
         let n = frame.pixels.len();
-        let params_bytes = params.flat.len() * 8;
+        let frames = if self.abi == 1 { 1 } else { 3 };
+        let total = packed_size(n, params.flat.len(), frames)?;
         let frame_bytes = n * 16;
-        let total = params_bytes + frame_bytes * 3;
-        if total > i32::MAX as usize {
-            return Err("frame too large for a 32-bit plug-in".into());
-        }
-        let prev_px = prev.map(|(t, img)| (t, img.on_grid(frame.width, frame.height, frame.origin, frame.scale)));
-        let next_px = next.map(|(t, img)| (t, img.on_grid(frame.width, frame.height, frame.origin, frame.scale)));
-        let prev = prev_px.as_ref().filter(|(_, px)| px.len() == n);
-        let next = next_px.as_ref().filter(|(_, px)| px.len() == n);
-        let mut inst = self.take()?;
-        inst.store.set_fuel(FUEL_BASE + FUEL_PER_PIXEL * (n as u64 * 3)).map_err(err)?;
-        let base = inst.alloc.call(&mut inst.store, total as i32).map_err(err)? as u32 as usize;
-        let mut buf: Vec<u8> = Vec::with_capacity(total);
+        let mut buf = Vec::with_capacity(total);
         for v in params.flat {
             buf.extend_from_slice(&v.to_le_bytes());
         }
         push_pixels(&mut buf, frame.pixels);
-        push_neighbour(&mut buf, prev, frame_bytes);
-        push_neighbour(&mut buf, next, frame_bytes);
-        inst.memory.write(&mut inst.store, base, &buf).map_err(|e| format!("ec_alloc returned a buffer out of bounds: {e}"))?;
-        let px_ptr = (base + params_bytes) as i32;
-        let prev_ptr = (base + params_bytes + frame_bytes) as i32;
-        let next_ptr = (base + params_bytes + frame_bytes * 2) as i32;
-        let flags = i32::from(prev.is_some()) | (i32::from(next.is_some()) << 1);
-        let prev_time = prev.map_or(0.0, |(t, _)| *t);
-        let next_time = next.map_or(0.0, |(t, _)| *t);
-        let r = match &inst.render {
-            Renderer::V2(f) => f
-                .call(
-                    &mut inst.store,
-                    (
-                        px_ptr,
-                        frame.width as i32,
-                        frame.height as i32,
-                        base as i32,
-                        params.flat.len() as i32,
-                        time,
-                        frame.scale,
-                        prev_ptr,
-                        prev_time,
-                        next_ptr,
-                        next_time,
-                        flags,
-                    ),
-                )
-                .map_err(|e| format!("ec_render2 trapped: {e}")),
-            Renderer::V1(_) => return Err("the module implements WebAssembly ABI 2 but exports ec_render".into()),
+        let neighbours = if self.abi == 2 {
+            let mut append = |image: Option<(f64, &PluginImage)>| {
+                if let Some((t, image)) = image {
+                    let pixels = image.on_grid(frame.width, frame.height, frame.origin, frame.scale);
+                    if pixels.len() == n {
+                        push_pixels(&mut buf, &pixels);
+                        return Some(t);
+                    }
+                }
+                buf.resize(buf.len() + frame_bytes, 0);
+                None
+            };
+            let prev = append(prev);
+            let next = append(next);
+            let flags = i32::from(prev.is_some()) | (i32::from(next.is_some()) << 1);
+            Some((prev.unwrap_or_default(), next.unwrap_or_default(), flags))
+        } else {
+            None
         };
-        let r = match r {
-            Ok(0) => {
-                let mut out = vec![0u8; frame_bytes];
-                inst.memory.read(&inst.store, base + params_bytes, &mut out).map_err(err)?;
-                read_pixels(&out, frame.pixels);
-                Ok(())
-            }
-            Ok(code) => Err(format!("ec_render2 returned error {code}")),
-            Err(e) => Err(e),
-        };
-        if r.is_ok() {
-            self.give_back(inst);
-        }
-        r
+        let call =
+            Call { width: frame.width as i32, height: frame.height as i32, count: params.flat.len() as i32, time, scale: frame.scale, frame_bytes, neighbours };
+        self.execute(&call, &mut buf)?;
+        read_pixels(&buf[call.output()], frame.pixels);
+        Ok(())
     }
 }
 
@@ -284,14 +299,6 @@ fn push_pixels(buf: &mut Vec<u8>, px: &[[f32; 4]]) {
         for c in p {
             buf.extend_from_slice(&c.to_le_bytes());
         }
-    }
-}
-
-/// The neighbour's pixels, or `frame_bytes` zeroed bytes when there is no frame.
-fn push_neighbour(buf: &mut Vec<u8>, neighbour: Option<&(f64, Vec<[f32; 4]>)>, frame_bytes: usize) {
-    match neighbour {
-        Some((_, px)) => push_pixels(buf, px),
-        None => buf.resize(buf.len() + frame_bytes, 0),
     }
 }
 
@@ -332,25 +339,36 @@ impl EffectPlugin for WasmPlugin {
     }
 
     fn render(&self, frame: &mut PluginFrame, params: &PluginParams, time: f64) -> Result<(), String> {
-        if self.abi == 1 { self.render_v1(frame, params, time) } else { self.render_v2(frame, params, time, None, None) }
+        self.process(frame, params, time, None, None)
     }
 
     fn render_v2(&self, frame: &mut PluginFrame, params: &PluginParams, time: f64, host: &dyn PluginHost) -> Result<(), String> {
         if self.abi == 1 {
-            return self.render_v1(frame, params, time);
+            return self.process(frame, params, time, None, None);
         }
         let (prev_time, next_time) = neighbour_times(time, host.frame_rate());
         let prev = host.input_at(prev_time);
         let next = host.input_at(next_time);
         let prev = prev.as_ref().map(|img| (prev_time, img));
         let next = next.as_ref().map(|img| (next_time, img));
-        self.render_v2(frame, params, time, prev, next)
+        self.process(frame, params, time, prev, next)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::neighbour_times;
+
+    #[test]
+    fn guest_limit_includes_parameters_and_neighbour_slots() {
+        use super::{MAX_MEMORY, packed_size};
+        let pixels = MAX_MEMORY / 16;
+        assert_eq!(packed_size(pixels, 0, 1), Ok(MAX_MEMORY));
+        assert!(packed_size(pixels, 6, 1).is_err());
+        assert!(packed_size(pixels / 3 + 1, 0, 3).is_err());
+        assert!(packed_size(usize::MAX, 0, 3).is_err());
+        assert!(packed_size(1, usize::MAX, 1).is_err());
+    }
 
     /// NTSC frame times do not multiply back exactly; every frame boundary must still get the
     /// frames either side of it, never the frame itself.

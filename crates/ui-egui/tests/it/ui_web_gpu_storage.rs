@@ -140,6 +140,7 @@ fn gpu_worker_renders_effect_frames_and_the_disk_cache_survives_a_reload() {
     let opts = RenderOpts { backend: effectcraft_engine::render::Backend::Gpu, ..Default::default() };
     let t = effectcraft_engine::time::Tick::ZERO;
     let key = |comp: effectcraft_engine::project::ItemId| FrameKey {
+        epoch: None,
         revision: s.revision,
         content: effectcraft_ui_egui::frames::comp_content(&s.project, comp),
         comp: comp.0,

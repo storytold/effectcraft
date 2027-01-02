@@ -294,7 +294,7 @@ fn video_update(app: &EffectcraftApp, has_cpu_frame: bool) -> bool {
 #[test]
 fn frozen_native_video_holds_the_second_screen_frame_until_updates_resume() {
     let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
-    let last = FrameKey { revision: 1, content: 3, comp: 1, frame: 12, scale: 1000, view: 0, opts: 0 };
+    let last = FrameKey { epoch: None, revision: 1, content: 3, comp: 1, frame: 12, scale: 1000, view: 0, opts: 0 };
     let held = egui::TextureId::User(3);
     app.video_native = Some((held, last, [640, 360]));
     app.viewer_shown = Some((Some(egui::TextureId::User(4)), FrameKey { frame: 13, ..last }));

@@ -2791,14 +2791,23 @@ pub fn layer_disk_key(key: u64) -> u128 {
 /// its key and its frames on disk (#3184, #1492). Switches that don't change pixels (Audio, Lock,
 /// Shy, Hide Shy Layers) don't count, and neither do markers unless an expression can read them.
 pub fn comp_content_key(project: &effectcraft_project::Project, comp: effectcraft_project::ItemId) -> u128 {
-    comp_content_key_for_renderer(project, comp, RENDER_VERSION)
+    comp_content_key_for_epoch(project, comp, effectcraft_effects::plugin::cache_epoch())
+}
+
+/// Hash the composition with the same plug-in epoch as its frame request, even if a
+/// fallback changes the live epoch while the request is queued.
+pub fn comp_content_key_for_epoch(project: &effectcraft_project::Project, comp: effectcraft_project::ItemId, epoch: Option<u64>) -> u128 {
+    comp_content_key_for_renderer(project, comp, RENDER_VERSION, epoch)
 }
 
 /// The content key of `comp` for one renderer: its settings, the comps and footage it uses, and the renderer name.
-fn comp_content_key_for_renderer(project: &effectcraft_project::Project, comp: effectcraft_project::ItemId, renderer: &str) -> u128 {
+fn comp_content_key_for_renderer(project: &effectcraft_project::Project, comp: effectcraft_project::ItemId, renderer: &str, epoch: Option<u64>) -> u128 {
     use effectcraft_project::ItemKind;
     let mut h = Hash128::default();
     h.write(renderer.as_bytes());
+    if let Some(epoch) = epoch {
+        h.write_u64(epoch);
+    }
     hash_debug(&mut h, &project.settings);
     let heard = project.heard_layers();
     let reach = project.pixel_reach(comp, &heard);
@@ -2846,8 +2855,17 @@ const FRAME_ENTRY_VERSION: &[u8] = b"frame-entry-files-2";
 
 /// Disk key of one viewer frame.
 pub fn frame_key(content: u128, frame: i64, scale_milli: u32, view: u64) -> u128 {
+    frame_key_for_epoch(content, frame, scale_milli, view, effectcraft_effects::plugin::cache_epoch())
+}
+
+/// Disk key using the plug-in epoch captured when the viewer requested the frame.
+#[inline]
+pub fn frame_key_for_epoch(content: u128, frame: i64, scale_milli: u32, view: u64, epoch: Option<u64>) -> u128 {
     let mut h = Hash128::default();
     h.write(FRAME_ENTRY_VERSION);
+    if let Some(epoch) = epoch {
+        h.write_u64(epoch);
+    }
     h.write(&content.to_le_bytes());
     h.write_u64(frame as u64);
     h.write_u64(scale_milli as u64);
@@ -3579,7 +3597,8 @@ mod tests {
         let comp = Comp::new(2, 2, FrameRate::FPS_30, Tick::from_seconds_f64(1.0));
         let id = project.add_item("Cached composition", effectcraft_color::Label::None, None, ItemKind::Comp(comp.into()));
         let key = frame_key(comp_content_key(&project, id), 0, 1000, 0);
-        let previous_key = frame_key(comp_content_key_for_renderer(&project, id, "effectcraft-render-11"), 0, 1000, 0);
+        let previous_key =
+            frame_key(comp_content_key_for_renderer(&project, id, "effectcraft-render-11", effectcraft_effects::plugin::cache_epoch()), 0, 1000, 0);
         let dir = tmpdir("previous-renderer");
         {
             let cache = DiskCache::open(&dir, 1 << 30).unwrap();

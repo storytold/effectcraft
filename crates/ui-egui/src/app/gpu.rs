@@ -385,7 +385,7 @@ mod gpu_failure_tests {
         let bridge = gpu_failure::GpuFailureBridge::new(&ctx);
         app.set_gpu_failure_bridge(bridge.clone());
         let late_slot = app.viewer_readback.1.clone();
-        let key = FrameKey { revision, content: 1, comp: comp.0, frame: 0, scale: 1000, view: 0, opts: 0 };
+        let key = FrameKey { epoch: None, revision, content: 1, comp: comp.0, frame: 0, scale: 1000, view: 0, opts: 0 };
         app.viewer_readback.0 = Some(key);
         bridge.report("synthetic host device failure", true);
         app.apply_gpu_failure(&ctx);

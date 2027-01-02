@@ -180,6 +180,7 @@ impl EffectcraftApp {
 
     fn series_with_opts(&self, comp: ItemId, scale: f64, opts: &RenderOpts) -> FrameKey {
         FrameKey {
+            epoch: effectcraft_engine::effects::plugin::cache_epoch(),
             revision: self.session.revision,
             content: self.frames.content_of(&self.session.project, self.session.revision, comp),
             comp: comp.0,
@@ -218,6 +219,7 @@ impl EffectcraftApp {
         let opts = RenderOpts { view: lens.view, camera: lens.camera, draft: true, roi: None, ..self.frame_opts(comp, scale) };
         let view_key = view_key(lens.view);
         let key = FrameKey {
+            epoch: effectcraft_engine::effects::plugin::cache_epoch(),
             revision: self.session.revision,
             content: self.frames.content_of(&self.session.project, self.session.revision, comp),
             comp: comp.0,

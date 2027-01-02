@@ -1,6 +1,9 @@
 use super::*;
 use effectcraft_engine::project::LayerSource;
 
+#[cfg(all(feature = "test-wasm-jit", not(target_arch = "wasm32")))]
+mod guarded;
+
 #[test]
 fn render_scales_are_the_factors_the_thousandths_stand_for() {
     assert_eq!(render_scale(333, Some(3)), 1.0 / 3.0);
@@ -61,7 +64,7 @@ fn disk_fixture(stored_frames: &[i64]) -> (Frames, RenderSource, FrameKey, Rende
     disk.keys.lock().unwrap().extend(stored_frames.iter().map(|frame| disk_cache::frame_key(content, *frame, base.scale, base.view ^ opts_hash(&opts))));
     let mut frames = Frames::default();
     frames.set_remote(Some(disk.clone()));
-    frames.content_keys.lock().unwrap().insert((base.revision, base.comp), content);
+    frames.content_keys.lock().unwrap().insert(base.content_request(), content);
     let source = RenderSource {
         project: session.project.clone(),
         footage: session.footage.clone(),
@@ -72,6 +75,21 @@ fn disk_fixture(stored_frames: &[i64]) -> (Frames, RenderSource, FrameKey, Rende
         disk: None,
     };
     (frames, source, base, opts, disk, content)
+}
+
+#[test]
+fn worker_and_disk_carry_agree_after_fallback_without_an_edit() {
+    let (frames, src, base, opts, _, _) = disk_fixture(&[]);
+    let comp = ItemId(base.comp);
+    let hash = |epoch| disk_cache::comp_content_key_for_epoch(&src.project, comp, epoch);
+    // Simulate a fallback and a late pre-fallback job without mutating the global registry.
+    assert_ne!(hash(Some(41)), hash(Some(42)));
+    for epoch in [Some(41), Some(42), Some(41)] {
+        let key = FrameKey { epoch, ..base };
+        let worker = frame_disk_key(&frames.content_keys, &src.project, &key, opts_hash(&opts));
+        let carry = disk_cache::frame_key_for_epoch(hash(epoch), key.frame, key.scale, key.view ^ opts_hash(&opts), epoch);
+        assert_eq!(worker, carry);
+    }
 }
 
 #[test]
@@ -150,7 +168,7 @@ fn disk_indicator_does_not_hash_on_ui_thread_and_coalesces_edits() {
     assert_eq!(frames.content_key_jobs.lock().unwrap().pending.len(), 1);
     release.send(()).unwrap();
     let until = Instant::now() + Duration::from_secs(3);
-    while !frames.content_keys.lock().unwrap().contains_key(&(base.revision, base.comp)) {
+    while !frames.content_keys.lock().unwrap().contains_key(&base.content_request()) {
         assert!(Instant::now() < until);
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -177,7 +195,7 @@ fn disk_indicator_range_tracks_live_membership() {
 
     let mut revised = base;
     revised.revision += 1;
-    frames.content_keys.lock().unwrap().insert((revised.revision, revised.comp), 5678);
+    frames.content_keys.lock().unwrap().insert(revised.content_request(), 5678);
     assert!(frames.disk_frames(&src, &revised, 10..13, &opts).is_empty());
 
     let changed = FrameKey { scale: base.scale + 1, ..base };
@@ -242,7 +260,7 @@ fn retirement_reaches_existing_workers_and_keeps_cpu_frames_and_completion_live(
 }
 
 fn key(content: u64, frame: i64, opts: u64) -> FrameKey {
-    FrameKey { revision: content, content, comp: 1, frame, scale: 1000, view: 0, opts }
+    FrameKey { epoch: None, revision: content, content, comp: 1, frame, scale: 1000, view: 0, opts }
 }
 
 fn img() -> FrameImage {
@@ -360,7 +378,7 @@ fn a_waiting_render_never_starts_another_on_its_thread() {
     let content = f.content_of(&s.project, s.revision, cid);
     let frames = 60;
     for frame in 0..frames {
-        let key = FrameKey { revision: s.revision, content, comp: cid.0, frame, scale: 1000, view: 0, opts: 0 };
+        let key = FrameKey { epoch: None, revision: s.revision, content, comp: cid.0, frame, scale: 1000, view: 0, opts: 0 };
         f.request(&src, key, cid, FrameRate::FPS_30.tick_of(frame), RenderOpts::default());
     }
     for _ in 0..4000 {
@@ -440,7 +458,7 @@ fn a_newer_viewer_frame_calls_off_the_one_rendering() {
     };
     let f = Frames::default();
     let content = f.content_of(&s.project, s.revision, cid);
-    let key = |frame| FrameKey { revision: s.revision, content, comp: cid.0, frame, scale: 1000, view: 0, opts: 0 };
+    let key = |frame| FrameKey { epoch: None, revision: s.revision, content, comp: cid.0, frame, scale: 1000, view: 0, opts: 0 };
     f.request_urgent(&src, key(0), cid, Tick::ZERO, RenderOpts::default());
     for _ in 0..1000 {
         if footage.seeking.load(Ordering::SeqCst) {
@@ -522,7 +540,7 @@ fn shutdown_waits_for_the_frames_rendering_and_drops_the_queued_ones() {
     let f = Frames::default();
     let _release = Release(footage.clone());
     let content = f.content_of(&s.project, s.revision, cid);
-    let key = |frame| FrameKey { revision: s.revision, content, comp: cid.0, frame, scale: 1000, view: 0, opts: 0 };
+    let key = |frame| FrameKey { epoch: None, revision: s.revision, content, comp: cid.0, frame, scale: 1000, view: 0, opts: 0 };
     for frame in 0..64 {
         f.request(&src, key(frame), cid, FrameRate::FPS_30.tick_of(frame), RenderOpts::default());
     }
@@ -1440,7 +1458,16 @@ fn parallel_clip() -> (Frames, Arc<ParallelClip>, RenderSource, ItemId, FrameKey
         disk: None,
     };
     let f = Frames::default();
-    let series = FrameKey { revision: s.revision, content: f.content_of(&s.project, s.revision, cid), comp: cid.0, frame: 0, scale: 1000, view: 0, opts: 0 };
+    let series = FrameKey {
+        epoch: None,
+        revision: s.revision,
+        content: f.content_of(&s.project, s.revision, cid),
+        comp: cid.0,
+        frame: 0,
+        scale: 1000,
+        view: 0,
+        opts: 0,
+    };
     (f, footage, src, cid, series)
 }
 
@@ -2279,6 +2306,7 @@ fn half_float_frames_survive_in_the_disk_cache() {
     let opts = RenderOpts { skip_hdr_step: true, ..Default::default() };
     let shown = |f: &Frames, disk: &Arc<DiskCache>| {
         let key = FrameKey {
+            epoch: None,
             revision: s.revision,
             content: f.content_of(&s.project, s.revision, cid),
             comp: cid.0,
@@ -2603,13 +2631,13 @@ fn disk_keys_survive_save_and_reopen() {
 /// Roto Brush model stamp in its opts; the disk keys are the worker's, without it.
 #[test]
 fn ram_frames_missing_on_disk_are_written() {
-    ram_frames_missing_on_disk_are_written_as(false);
+    ram_frames_missing_on_disk_are_written_as(false, None);
 }
 
 /// Same for a 32 bpc project, whose RAM frames are half-float.
 #[test]
 fn half_float_ram_frames_missing_on_disk_are_written() {
-    ram_frames_missing_on_disk_are_written_as(true);
+    ram_frames_missing_on_disk_are_written_as(true, None);
 }
 
 /// A RAM frame whose render started before Reload Footage dropped one of its files (#3184)
@@ -2677,10 +2705,16 @@ fn ram_frames_from_before_a_drop_are_not_written() {
     assert_eq!(disk.stats().entries, 2);
 }
 
-fn ram_frames_missing_on_disk_are_written_as(half: bool) {
+#[test]
+fn idle_persistence_keeps_the_requested_plugin_epoch() {
+    // A synthetic epoch differs from the live registry without changing it for parallel tests.
+    ram_frames_missing_on_disk_are_written_as(false, Some(41));
+}
+
+fn ram_frames_missing_on_disk_are_written_as(half: bool, epoch: Option<u64>) {
     use effectcraft_engine::Session;
     use serde_json::json;
-    let dir = std::env::temp_dir().join(format!("ec-persist-{}-{half}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("ec-persist-{}-{half}-{epoch:?}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let disk = DiskCache::open(&dir, 1 << 30).unwrap();
     let mut s = Session::default();
@@ -2697,7 +2731,7 @@ fn ram_frames_missing_on_disk_are_written_as(half: bool) {
     };
     let f = Frames::default();
     let series =
-        FrameKey { revision: 1, content: f.content_of(&src.project, 1, cid), comp: cid.0, opts: opts_hash(&RenderOpts::default()) ^ 1, ..key(0, 0, 0) };
+        FrameKey { epoch, revision: 1, content: f.content_of(&src.project, 1, cid), comp: cid.0, opts: opts_hash(&RenderOpts::default()) ^ 1, ..key(0, 0, 0) };
     for fr in 0..10 {
         let frame = if half { FrameImage::CpuF16(Arc::new(F16Frame::from_image(&effectcraft_engine::render::Image::new(8, 8), SRGB))) } else { img() };
         f.cache.lock().unwrap().insert_with(FrameKey { frame: fr, ..series }, frame, Some(Arc::default()), Some(DiskSince::of(&disk, disk.drop_generation())));
@@ -2726,7 +2760,15 @@ fn ram_frames_missing_on_disk_are_written_as(half: bool) {
         disk.set_max_bytes(1 << 30);
         assert!(!(0..10).any(on_disk));
     };
+    let after = FrameKey { epoch: Some(42), ..series };
+    assert!(!series.same_frame(&after));
+    assert!(!series.same_series(&after));
+    assert!(f.get_for_viewer(&after, None).is_none());
     assert!(persist(), "every RAM frame written");
+    let content = disk_cache::comp_content_key_for_epoch(&src.project, cid, epoch);
+    let oh = opts_hash(&RenderOpts::default());
+    assert!(disk.contains(disk_cache::Kind::Frame, disk_cache::frame_key_for_epoch(content, 0, series.scale, series.view ^ oh, epoch)));
+    assert!(f.disk_frames(&src, &after, 0..10, &RenderOpts::default()).is_empty());
     assert!(!f.persist_missing(&src, &series, &RenderOpts::default()), "nothing left to write: no more idle passes");
     // Evicted from disk: the RAM frames are written again, once.
     evict();
@@ -3812,6 +3854,7 @@ mod frame_files {
     impl Session {
         fn key(&self, cid: ItemId, frame: i64) -> FrameKey {
             FrameKey {
+                epoch: None,
                 revision: 1,
                 content: self.frames.content_of(&self.src.project, 1, cid),
                 comp: cid.0,

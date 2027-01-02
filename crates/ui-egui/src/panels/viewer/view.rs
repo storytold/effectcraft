@@ -490,7 +490,7 @@ mod pane_tests {
     use super::*;
 
     fn key(frame: i64) -> FrameKey {
-        FrameKey { revision: 1, content: 2, comp: 3, frame, scale: 1000, view: 5, opts: 6 }
+        FrameKey { epoch: None, revision: 1, content: 2, comp: 3, frame, scale: 1000, view: 5, opts: 6 }
     }
 
     /// A side pane renders in eighths of the comp's size (so resizing reuses frames), never past

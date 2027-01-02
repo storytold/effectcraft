@@ -111,6 +111,7 @@ fn viewer_frames_render_remotely_from_project_diffs() {
     let c = s.project.comp(comp).unwrap().clone();
     let opts = RenderOpts { scale: 0.25, guides: true, ..Default::default() };
     let key = |s: &Session, f: i64| FrameKey {
+        epoch: None,
         revision: s.revision,
         content: effectcraft_ui_egui::frames::comp_content(&s.project, comp),
         comp: comp.0,
@@ -186,6 +187,7 @@ fn half_float_frames_come_back_from_the_worker_with_their_range() {
     s.execute("prop.set", json!({"layer": lid, "path": "effects/#1/master/exposure", "value": 2.0})).unwrap();
     let opts = RenderOpts { skip_hdr_step: true, ..Default::default() };
     let key = FrameKey {
+        epoch: None,
         revision: s.revision,
         content: effectcraft_ui_egui::frames::comp_content(&s.project, cid),
         comp: cid.0,

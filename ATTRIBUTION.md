@@ -8,6 +8,113 @@ The complete licence texts and copyright notices for the bundled fonts, includin
 by the pinned egui dependency, are reproduced in [`NOTICE`](NOTICE), which every package ships; the
 `assets/fonts/OFL-*.txt` files are the upstream copies kept beside the fonts.
 
+## Native WebAssembly plug-ins
+
+The optional `wasm-jit` feature uses the Bytecode Alliance's [Wasmtime and Cranelift](https://github.com/bytecodealliance/wasmtime)
+and RustCrypto's [SHA-256](https://github.com/RustCrypto/hashes). Native hosts default to the interpreter.
+The inventory covers the registry packages in the locked all-target union of normal and build dependencies
+of `effectcraft-plugin`. Individual platforms use subsets. The 18 workspace and Craft packages (including
+the root) use MIT OR Apache-2.0, with Apache-2.0 selected here.
+
+Compare `cargo tree --locked -p effectcraft-plugin --target all -e normal,build --features wasm-jit`
+with the same command using `--features wasm`. Count each package/version once. Versions identify the
+[crates.io](https://crates.io) sources in `Cargo.lock`. Each group gives the declared licence and, for
+alternatives, the selected licence. Legacy slash expressions mean OR. See [NOTICE](NOTICE) for the terms.
+
+### Additional packages enabled by wasm-jit (58)
+
+- `Apache-2.0 WITH LLVM-exception` —
+  cranelift-assembler-x64 0.135.12, cranelift-assembler-x64-meta 0.135.12,
+  cranelift-bforest 0.135.12, cranelift-bitset 0.135.12, cranelift-codegen 0.135.12,
+  cranelift-codegen-meta 0.135.12, cranelift-codegen-shared 0.135.12, cranelift-control 0.135.12,
+  cranelift-entity 0.135.12, cranelift-frontend 0.135.12, cranelift-isle 0.135.12,
+  cranelift-native 0.135.12, cranelift-srcgen 0.135.12, pulley-interpreter 48.0.12,
+  pulley-macros 48.0.12, regalloc2 0.15.4, target-lexicon 0.13.5, wasmtime 48.0.12,
+  wasmtime-environ 48.0.12, wasmtime-internal-component-util 48.0.12, wasmtime-internal-core 48.0.12,
+  wasmtime-internal-cranelift 48.0.12, wasmtime-internal-jit-icache-coherence 48.0.12,
+  wasmtime-internal-unwinder 48.0.12, wasmtime-internal-versioned-export-macros 48.0.12
+- `MIT OR Apache-2.0` (using `Apache-2.0`) —
+  allocator-api2 0.2.21, anyhow 1.0.104, arbitrary 1.5.0, async-trait 0.1.92, cc 1.5.1, cobs 0.3.0,
+  crc32fast 1.5.2, find-msvc-tools 0.1.14, gimli 0.33.0, hashbrown 0.16.1, hashbrown 0.17.1,
+  heck 0.5.0, itertools 0.14.0, memfd 0.6.6, postcard 1.1.3, semver 1.0.28, shlex 2.0.1,
+  smallvec 1.16.2, syn 2.0.119, windows-link 0.2.1, windows-sys 0.61.2
+- `Apache-2.0 OR MIT` (using `Apache-2.0`) —
+  equivalent 1.0.2, indexmap 2.14.2, object 0.39.1, rustc-hash 2.1.3
+- `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` (using `Apache-2.0`) —
+  wasm-encoder 0.254.2, wasmparser 0.254.2, wasmprinter 0.254.2
+- `Unlicense OR MIT` (using `MIT`) —
+  termcolor 1.4.1, winapi-util 0.1.11
+- `Apache-2.0 / MIT` (using `Apache-2.0`) —
+  fnv 1.0.7
+- `BSD-2-Clause OR MIT OR Apache-2.0` (using `Apache-2.0`) —
+  mach2 0.6.0
+- `Zlib` —
+  foldhash 0.2.0
+
+### Packages shared with the interpreter in the Wasmtime and SHA-256 trees (40)
+
+- `MIT OR Apache-2.0` (using `Apache-2.0`) —
+  bitflags 2.13.2, block-buffer 0.10.4, bumpalo 3.20.3, cfg-if 1.0.5, cpufeatures 0.2.17,
+  crypto-common 0.1.7, digest 0.10.7, either 1.18.0, errno 0.3.14, leb128fmt 0.1.0, libc 0.2.189,
+  log 0.4.34, once_cell 1.21.4, proc-macro2 1.0.107, quote 1.0.47, serde 1.0.229, serde_core 1.0.229,
+  serde_derive 1.0.229, sha2 0.10.9, syn 3.0.6, thiserror 2.0.21, thiserror-impl 2.0.21,
+  typenum 1.20.1, windows-sys 0.52.0, windows-targets 0.52.6, windows_aarch64_gnullvm 0.52.6,
+  windows_aarch64_msvc 0.52.6, windows_i686_gnu 0.52.6, windows_i686_gnullvm 0.52.6,
+  windows_i686_msvc 0.52.6, windows_x86_64_gnu 0.52.6, windows_x86_64_gnullvm 0.52.6,
+  windows_x86_64_msvc 0.52.6
+- `MIT` —
+  generic-array 0.14.7, libm 0.2.16
+- `(MIT OR Apache-2.0) AND Unicode-3.0` (using `Apache-2.0 AND Unicode-3.0`) —
+  unicode-ident 1.0.26
+- `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` (using `Apache-2.0`) —
+  linux-raw-sys 0.12.1
+- `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` (using `MIT`) —
+  rustix 1.1.6
+- `MIT/Apache-2.0` (using `Apache-2.0`) —
+  version_check 0.9.5
+- `Unlicense OR MIT` (using `MIT`) —
+  memchr 2.8.3
+
+### Other existing registry dependencies of the plug-in crate (52)
+
+- `MIT OR Apache-2.0` (using `Apache-2.0`) —
+  chrono 0.4.45, crossbeam-deque 0.8.8, crossbeam-epoch 0.9.21, crossbeam-utils 0.8.23,
+  futures-core 0.3.34, futures-task 0.3.34, futures-util 0.3.34, getrandom 0.4.3, itoa 1.0.18,
+  js-sys 0.3.106, md-5 0.10.6, ndarray 0.17.2, num-complex 0.4.6, num-integer 0.1.47,
+  num-traits 0.2.19, rayon 1.12.0, rayon-core 1.13.0, rustversion 1.0.23, scopeguard 1.2.0,
+  serde_json 1.0.154, simdutf8 0.1.5, tempfile 3.27.0, unicode-width 0.2.2, wasm-bindgen 0.2.129,
+  wasm-bindgen-macro 0.2.129, wasm-bindgen-macro-support 0.2.129, wasm-bindgen-shared 0.2.129,
+  web-time 1.1.0
+- `MIT/Apache-2.0` (using `Apache-2.0`) —
+  core_detect 1.0.0, matrixmultiply 0.3.11, rawpointer 0.2.1, wasmi 2.0.0, wasmi_collections 2.0.0,
+  wasmi_core 2.0.0, wasmi_ir 2.0.0
+- `Apache-2.0 OR MIT` (using `Apache-2.0`) —
+  autocfg 1.5.1, fastrand 2.5.0, multiversion_no_op 1.0.0, pin-project-lite 0.2.17,
+  portable-atomic 1.15.0, portable-atomic-util 0.2.8
+- `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` (using `Apache-2.0`) —
+  wasm-encoder 0.261.0, wasmparser 0.228.0, wast 261.0.0, wat 1.261.0
+- `MIT` —
+  slab 0.4.12, spin 0.9.9, zmij 1.0.23
+- `(Apache-2.0 OR MIT) AND BSD-3-Clause` (using `Apache-2.0 AND BSD-3-Clause`) —
+  encoding_rs 0.8.42
+- `0BSD OR MIT OR Apache-2.0` (using `Apache-2.0`) —
+  adler2 2.0.1
+- `MIT OR Apache-2.0 OR LGPL-2.1-or-later` (using `Apache-2.0`) —
+  r-efi 6.0.0
+- `MIT OR Zlib OR Apache-2.0` (using `Apache-2.0`) —
+  miniz_oxide 0.9.1
+
+### Locked only, outside the enabled graph (5)
+
+- `Apache-2.0 WITH LLVM-exception` —
+  wasmtime-internal-fiber 48.0.12, wasmtime-internal-jit-debug 48.0.12
+- `Apache-2.0 OR MIT` (using `Apache-2.0`) —
+  addr2line 0.26.1
+- `MIT OR Apache-2.0` (using `Apache-2.0`) —
+  cpp_demangle 0.5.1
+- `MIT/Apache-2.0` (using `Apache-2.0`) —
+  rustc-demangle 0.1.28
+
 ## Windows file operations
 
 [`winx` 0.36.5](https://crates.io/crates/winx/0.36.5) by Jakub Konka and Dan Gohman

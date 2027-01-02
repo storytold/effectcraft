@@ -195,6 +195,8 @@ impl FrameImage {
 /// a later revision with the same content finds the frame.
 #[derive(Clone, Copy, Debug)]
 pub struct FrameKey {
+    /// Captured at request time. A delayed write must never promote old pixels after a plug-in fallback.
+    pub epoch: Option<u64>,
     pub revision: u64,
     /// The comp's content key ([`Frames::content_of`]).
     pub content: u64,
@@ -209,7 +211,7 @@ pub struct FrameKey {
 }
 
 impl FrameKey {
-    /// Everything but the revision.
+    /// The frame identity within a plug-in epoch.
     fn id(&self) -> (u64, u64, i64, u32, u64, u64) {
         (self.content, self.comp, self.frame, self.scale, self.view, self.opts)
     }
@@ -222,13 +224,21 @@ impl FrameKey {
     /// Whether `self` and `o` are the same frame of a comp (time, scale, view and options),
     /// whatever the comp's content: two revisions of it during an edit.
     fn same_frame(&self, o: &FrameKey) -> bool {
-        (self.comp, self.frame, self.scale, self.view, self.opts) == (o.comp, o.frame, o.scale, o.view, o.opts)
+        self.epoch == o.epoch && (self.comp, self.frame, self.scale, self.view, self.opts) == (o.comp, o.frame, o.scale, o.view, o.opts)
+    }
+
+    fn content_request(&self) -> ContentRequest {
+        ContentRequest { revision: self.revision, comp: self.comp, epoch: self.epoch }
+    }
+
+    fn disk_key(&self, content: u128, opts_hash: u64) -> u128 {
+        disk_cache::frame_key_for_epoch(content, self.frame, self.scale, self.view ^ opts_hash, self.epoch)
     }
 }
 
 impl PartialEq for FrameKey {
     fn eq(&self, o: &FrameKey) -> bool {
-        self.id() == o.id()
+        self.epoch == o.epoch && self.id() == o.id()
     }
 }
 
@@ -236,7 +246,9 @@ impl Eq for FrameKey {}
 
 impl std::hash::Hash for FrameKey {
     fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
-        self.id().hash(h);
+        // Keep the ordinary hash unchanged and fold the epoch into the view for guarded renders.
+        let (content, comp, frame, scale, view, opts) = self.id();
+        (content, comp, frame, scale, view ^ self.epoch.unwrap_or(0), opts).hash(h);
     }
 }
 
@@ -602,29 +614,35 @@ pub struct RenderSource {
 /// ([`Frames::identity`]).
 type Identity = (u64, Option<Arc<Project>>);
 
-/// Disk-cache content keys ([`disk_cache::comp_content_key`]) of (project revision, comp). They
-/// come from the project in memory alone: the files a frame read are checked by its entry
-/// when it is read (#3184).
-type ContentKeys = Arc<Mutex<HashMap<(u64, u64), u128>>>;
+/// A plug-in fallback can change the composition hash without a project edit.
+/// Keep the frame's epoch through both memoisation and background hashing.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct ContentRequest {
+    revision: u64,
+    comp: u64,
+    epoch: Option<u64>,
+}
+
+type ContentKeys = Arc<Mutex<HashMap<ContentRequest, u128>>>;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct ContentKeyJobs {
     running: bool,
-    pending: VecDeque<(Arc<Project>, u64, u64)>,
+    pending: VecDeque<(Arc<Project>, ContentRequest)>,
 }
 
-/// The content key of `comp` at `revision`, memoised per revision.
-fn content_key(keys: &ContentKeys, project: &Project, revision: u64, comp: u64) -> u128 {
-    if let Some(k) = keys.lock().ok().and_then(|m| m.get(&(revision, comp)).copied()) {
+/// The memoised composition hash for this frame request.
+fn content_key(keys: &ContentKeys, project: &Project, request: ContentRequest) -> u128 {
+    if let Some(k) = keys.lock().ok().and_then(|m| m.get(&request).copied()) {
         return k;
     }
-    let k = disk_cache::comp_content_key(project, ItemId(comp));
+    let k = disk_cache::comp_content_key_for_epoch(project, ItemId(request.comp), request.epoch);
     if let Ok(mut m) = keys.lock() {
         if m.len() > 256 {
             m.clear();
         }
-        m.insert((revision, comp), k);
+        m.insert(request, k);
     }
     k
 }
@@ -712,8 +730,8 @@ pub fn opts_hash(o: &RenderOpts) -> u64 {
 
 /// Disk key of a viewer frame (render options included: region of interest, draft…).
 fn frame_disk_key(keys: &ContentKeys, project: &Project, key: &FrameKey, opts_hash: u64) -> u128 {
-    let content = content_key(keys, project, key.revision, key.comp);
-    disk_cache::frame_key(content, key.frame, key.scale, key.view ^ opts_hash)
+    let content = content_key(keys, project, key.content_request());
+    key.disk_key(content, opts_hash)
 }
 
 /// Queue `img` for the disk cache under `dk` with the source files it was made of. `false` when
@@ -1252,22 +1270,15 @@ impl Frames {
             *wanted
         } else {
             let shown = shown?;
-            if shown.comp != wanted.comp || shown.frame != wanted.frame || shown.view != wanted.view || shown.revision >= wanted.revision {
+            if shown.epoch != wanted.epoch
+                || shown.comp != wanted.comp
+                || shown.frame != wanted.frame
+                || shown.view != wanted.view
+                || shown.revision >= wanted.revision
+            {
                 return None;
             }
-            c.map
-                .keys()
-                .filter(|k| {
-                    k.revision > shown.revision
-                        && k.revision < wanted.revision
-                        && k.comp == wanted.comp
-                        && k.frame == wanted.frame
-                        && k.scale == wanted.scale
-                        && k.view == wanted.view
-                        && k.opts == wanted.opts
-                })
-                .max_by_key(|k| k.revision)
-                .copied()?
+            c.map.keys().filter(|k| k.revision > shown.revision && k.revision < wanted.revision && k.same_frame(wanted)).max_by_key(|k| k.revision).copied()?
         };
         let cached = c.map.get(&key)?;
         let frame = ViewerFrame { key, image: cached.img.clone(), render_time: cached.render_us.map(std::time::Duration::from_micros) };
@@ -1421,32 +1432,32 @@ impl Frames {
         if src.disk.is_none() && remote.is_none() {
             return vec![];
         }
+        let oh = opts_hash(opts);
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.note_disk_series(base.comp, base.scale, base.view ^ opts_hash(opts));
+            self.note_disk_series(base.comp, base.scale, base.view ^ oh);
             self.carry_disk(src);
         }
         #[cfg(not(target_arch = "wasm32"))]
         let content = {
-            let known = self.content_keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&(base.revision, base.comp)).copied();
+            let known = self.content_keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&base.content_request()).copied();
             let Some(content) = known else {
-                self.request_content_key(src.project.clone(), base.revision, base.comp);
+                self.request_content_key(src.project.clone(), base.content_request());
                 return vec![];
             };
             content
         };
         #[cfg(target_arch = "wasm32")]
-        let content = content_key(&self.content_keys, &src.project, base.revision, base.comp);
+        let content = content_key(&self.content_keys, &src.project, base.content_request());
         let ram = self.cached_snapshot(base);
         let mut at = ram.partition_point(|&frame| frame < start);
-        let oh = opts_hash(opts);
         (start..end)
             .filter(|f| {
                 let in_ram = ram.get(at) == Some(f);
                 at += usize::from(in_ram);
                 !in_ram
             })
-            .filter(|f| contains(disk_cache::frame_key(content, *f, base.scale, base.view ^ oh)))
+            .filter(|f| contains(FrameKey { frame: *f, ..*base }.disk_key(content, oh)))
             .collect()
     }
 
@@ -1470,9 +1481,9 @@ impl Frames {
         if !dc.accepts_writes() {
             return false;
         }
-        let known = self.content_keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&(base.revision, base.comp)).copied();
+        let known = self.content_keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&base.content_request()).copied();
         let Some(content) = known else {
-            self.request_content_key(src.project.clone(), base.revision, base.comp);
+            self.request_content_key(src.project.clone(), base.content_request());
             return true;
         };
         let (missing, converting): (Vec<(u128, FrameImage, Arc<ReadFiles>, u64)>, bool) = {
@@ -1499,7 +1510,7 @@ impl Frames {
                     if !dc.pays_off(c.img.bytes(), c.cost_us) {
                         return None;
                     }
-                    let dk = disk_cache::frame_key(content, k.frame, k.scale, k.view ^ oh);
+                    let dk = k.disk_key(content, oh);
                     let tries = written.1.get(&dk).copied().unwrap_or(0);
                     (tries < 2 && !dc.contains(disk_cache::Kind::Frame, dk) && !dc.frame_pending(dk) && queued.insert(dk))
                         .then(|| (dk, c.img.clone(), files.clone(), since))
@@ -1577,7 +1588,9 @@ impl Frames {
                         let Some(series) = series.lock().ok().and_then(|m| m.get(&c.comp).cloned()) else { return false };
                         let comp = ItemId(c.comp);
                         let n = c.to.comp(comp).map_or(0, |k| k.frame_rate.frame_at(k.duration)).clamp(0, 100_000);
-                        let key = |p: &Project| disk_cache::comp_content_key(p, comp);
+                        // Link both ends within one epoch even if a fallback races the carry.
+                        let epoch = effectcraft_engine::effects::plugin::cache_epoch();
+                        let key = |p: &Project| disk_cache::comp_content_key_for_epoch(p, comp, epoch);
                         let (a, b) = (key(&c.from), key(&c.to));
                         if a == b {
                             return false;
@@ -1585,7 +1598,8 @@ impl Frames {
                         let mut linked = false;
                         for f in (0..n).filter(|f| !c.dirty.iter().any(|(lo, hi)| (*lo..=*hi).contains(f))) {
                             for (scale, view) in &series {
-                                linked |= dc.link_frame(disk_cache::frame_key(a, f, *scale, *view), disk_cache::frame_key(b, f, *scale, *view));
+                                let dk = |content| disk_cache::frame_key_for_epoch(content, f, *scale, *view, epoch);
+                                linked |= dc.link_frame(dk(a), dk(b));
                             }
                         }
                         linked
@@ -1605,15 +1619,15 @@ impl Frames {
 
     /// Queues a background hash of `comp` at `revision`, coalescing rapid edits so only a bounded number of snapshots are kept.
     #[cfg(not(target_arch = "wasm32"))]
-    fn request_content_key(&self, project: Arc<Project>, revision: u64, comp: u64) {
+    fn request_content_key(&self, project: Arc<Project>, request: ContentRequest) {
         let mut jobs = self.content_key_jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // Coalesce rapid edits. One worker hashes at most one revision at a time; retained
         // snapshots are bounded even with multiple timelines open.
-        jobs.pending.retain(|(_, _, c)| *c != comp);
+        jobs.pending.retain(|(_, pending)| pending.comp != request.comp);
         if jobs.pending.len() >= 8 {
             jobs.pending.pop_front();
         }
-        jobs.pending.push_back((project, revision, comp));
+        jobs.pending.push_back((project, request));
         if jobs.running {
             return;
         }
@@ -1629,8 +1643,8 @@ impl Frames {
                 }
                 next
             };
-            let Some((project, revision, comp)) = next else { return };
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| content_key(&keys, &project, revision, comp))).is_err() {
+            let Some((project, request)) = next else { return };
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| content_key(&keys, &project, request))).is_err() {
                 log::error!("could not compute a preview disk-cache key; the cache indicator will retry");
             }
             if let Some(ctx) = &ctx {

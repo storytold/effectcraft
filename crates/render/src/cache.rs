@@ -987,6 +987,9 @@ fn effect_prefix_preserves_debug_key_material() {
 /// the effect stack reaches into the key (see [`EffectScope`]).
 fn key_any(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, footage: bool, effects: EffectScope) -> Option<u64> {
     let mut h = KeyHasher(0xcbf2_9ce4_8422_2325);
+    if let Some(epoch) = effectcraft_effects::plugin::cache_epoch() {
+        epoch.hash(&mut h);
+    }
     ctx.comp.frame_rate.as_f64().to_bits().hash(&mut h);
     ctx.comp.enable_frame_blending.hash(&mut h);
     dependencies::hash(&mut h, ctx, layer, effects)?;

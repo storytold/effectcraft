@@ -350,7 +350,7 @@ mod tests {
             pass(&app, egui::ViewportId::ROOT, false);
         }
         // Side pane 0 waits for its frame, which has landed.
-        let k = FrameKey { revision: 1, content: 1, comp: 1, frame: 0, scale: 1000, view: 7, opts: 0 };
+        let k = FrameKey { epoch: None, revision: 1, content: 1, comp: 1, frame: 0, scale: 1000, view: 7, opts: 0 };
         app.frames.request_pane(&app.render_source(), k, ItemId(1), effectcraft_engine::time::Tick::ZERO, Default::default(), 0);
         app.frames.dispatch_remote();
         assert!(app.frames.is_cached(&k));

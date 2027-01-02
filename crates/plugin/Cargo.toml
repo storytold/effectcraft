@@ -13,12 +13,19 @@ workspace = true
 # The WebAssembly runtime (wasmi, a pure-Rust interpreter). Hosts enable it on native; without
 # it `load_wasm` reports that WebAssembly plug-ins are unavailable.
 wasm = ["dep:wasmi"]
+# Opt-in native experiment. Stock builds use only the interpreter.
+wasm-jit = ["wasm", "dep:wasmtime", "dep:sha2", "effectcraft-effects/plugin-cache-epochs"]
 
 [dependencies]
 effectcraft-effects = { workspace = true }
 serde_json = { workspace = true }
 wasmi = { workspace = true, optional = true }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+sha2 = { version = "0.10.9", optional = true }
+wasmtime = { version = "48.0.12", default-features = false, features = ["std", "runtime", "cranelift"], optional = true }
+
 [dev-dependencies]
 effectcraft-keyframe = { workspace = true }
 effectcraft-project = { workspace = true }
+wat = "1"
