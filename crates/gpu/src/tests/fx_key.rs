@@ -1,12 +1,15 @@
 //! GPU keying, matte and channel family effects vs the CPU effects (the oracle): direct on a
 //! buffer at full and half resolution, as adjustment, and composited at 8 and 32 bpc.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use effectcraft_effects::{Buf, EffectEnv, EffectHost, LayerPixels};
 use effectcraft_keyframe::Value;
 use effectcraft_project::BitDepth;
 use effectcraft_render::RenderOpts;
 use effectcraft_time::Tick;
 
-use crate::tests::{Scene, c, check, compare_at, effect_case, n, opts, set};
+use crate::tests::{Scene, c, check, compare_at, diff, effect_case, gpu, n, opts, pattern, set};
 
 fn e(v: u32) -> Value {
     Value::Enum(v)
@@ -229,6 +232,53 @@ fn layer_inputs() {
             check(&label, compare_at(&s, opts(), Tick::ZERO), 0.0);
             check(&format!("{label} half"), compare_at(&s, RenderOpts { scale: 0.5, ..opts() }, Tick::ZERO), 0.0);
         }
+    }
+}
+
+/// A host whose layers look different in each source mode, counting their reads.
+#[derive(Default)]
+struct CountedReads(AtomicUsize);
+
+impl CountedReads {
+    fn read(&self, seed: u32) -> Option<LayerPixels> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Some(LayerPixels { buf: Buf { img: pattern(seed, 70, 44), offset: [0.0; 2], scale: 1.0 }, size: [70.0, 44.0] })
+    }
+}
+
+impl EffectHost for CountedReads {
+    fn layer(&self, _: u64, masks_and_effects: bool) -> Option<LayerPixels> {
+        self.read(if masks_and_effects { 3 } else { 5 })
+    }
+    fn layer_masks(&self, _: u64) -> Option<LayerPixels> {
+        self.read(4)
+    }
+    fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
+        None
+    }
+}
+
+#[test]
+fn set_channels_reads_a_layer_once_per_source_mode() {
+    let Some(g) = gpu() else { return };
+    let spec = effectcraft_effects::find("ec.channel.setchannels").unwrap();
+    let size = [70.0, 44.0];
+    let buf = Buf { img: pattern(7, 70, 44), offset: [0.0; 2], scale: 1.0 };
+    // One layer in all four slots: each slot's source mode, and the reads they need together.
+    for (modes, reads) in [([2, 2, 2, 2], 1), ([2, 1, 0, 1], 3)] {
+        let mut params =
+            effectcraft_effects::Params { values: spec.params.iter().map(|p| (p.id.to_string(), effectcraft_effects::default_value(p, size))).collect() };
+        for (slot, mode) in ["sourceLayer1", "sourceLayer2", "sourceLayer3", "sourceLayer4"].into_iter().zip(modes) {
+            params.values.insert(slot.into(), Value::Layer(Some(9)));
+            params.values.insert(effectcraft_effects::layer_source_id(slot), e(mode));
+        }
+        let host = CountedReads::default();
+        let env = EffectEnv { host: Some(&host), ..Default::default() };
+        let ctx = || effectcraft_effects::EffectCtx { params: &params, time: 0.0, layer_size: size, seed: 0, adjustment: false, env };
+        let out = effectcraft_render::Accelerator::effects(g, &[effectcraft_render::FxStep { spec, ctx: ctx() }], &buf, None).expect("the GPU runs the effect");
+        assert_eq!(host.0.load(Ordering::Relaxed), reads, "reads of one layer with source modes {modes:?}");
+        let cpu = (spec.render)(&ctx(), buf.clone());
+        check(&format!("source modes {modes:?}"), Some(diff(&cpu.img, &out.img, 1e-3)), 0.0);
     }
 }
 

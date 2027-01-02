@@ -407,15 +407,22 @@ fn set_channels(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
     let s = ["setRedTo", "setGreenTo", "setBlueTo", "setAlphaTo"].map(|id| src_index(effectcraft_effects::util::src_at(pr.e(id))));
     let stretch = pr.b("stretchLayersToFit");
-    let mut layers = vec![];
+    // Each slot's selection and image. Slots with the same selection share one image: reading a
+    // text or shape layer warps it, and every read uploads.
+    let mut layers: Vec<(Option<(u64, u32)>, Option<GpuImage>)> = vec![];
     for id in SET_CHANNEL_LAYERS {
-        layers.push(fitted(e, ctx, &b, id, true, stretch)?);
+        let selection = ctx.layer_param_selection(id, true);
+        let image = match layers.iter().find(|(key, _)| *key == selection) {
+            Some((_, image)) => image.clone(),
+            None => fitted(e, ctx, &b, id, true, stretch)?,
+        };
+        layers.push((selection, image));
     }
-    if layers.iter().all(Option::is_none) {
+    if layers.iter().all(|(_, image)| image.is_none()) {
         return route(e, b, s);
     }
     let mut vals = e.image(b.img.width, b.img.height);
-    for (k, layer) in layers.iter().enumerate() {
+    for (k, (_, layer)) in layers.iter().enumerate() {
         let mut p = op(20);
         p.u[0] = [20, k as u32, s[k], 0];
         vals = run(e, &p, &vals, Some(layer.as_ref().unwrap_or(&b.img)), None);
