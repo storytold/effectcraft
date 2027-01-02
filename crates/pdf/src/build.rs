@@ -28,7 +28,6 @@ pub(crate) struct Builder {
     /// Which of the finished top-level nodes are optional-content layers.
     pub top_layers: Vec<bool>,
     pub skipped: Vec<String>,
-    pub shapes: usize,
     /// Groups the finished nodes will sit under once placed (an enclosing builder's open groups
     /// and the pattern or mask groups around them), counted against [`MAX_DEPTH`].
     base: usize,
@@ -40,7 +39,7 @@ pub(crate) fn group(name: &str) -> Group {
 
 impl Builder {
     pub fn new() -> Builder {
-        Builder { stack: vec![(group("page"), Kind::Plain)], text_labels: vec![], text_run: false, top_layers: vec![], skipped: vec![], shapes: 0, base: 0 }
+        Builder { stack: vec![(group("page"), Kind::Plain)], text_labels: vec![], text_run: false, top_layers: vec![], skipped: vec![], base: 0 }
     }
 
     /// A builder for content that will be placed inside this one's open groups and `wrap` more
@@ -198,7 +197,6 @@ impl Builder {
         if path.elements().is_empty() || (fill.is_none() && stroke.is_none()) {
             return;
         }
-        self.shapes += 1;
         let (f, fo, rule) = match fill {
             Some((p, o, r)) => (Some(p), o, r),
             None => (None, 1.0, FillRule::NonZero),
