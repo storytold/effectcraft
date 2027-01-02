@@ -1142,7 +1142,9 @@ fn fold(operands: Vec<Piece>, ops: Vec<(String, String)>) -> Piece {
 fn bin(a: Piece, op: &str, op_ws: &str, b: Piece) -> Piece {
     let body = match helper(op) {
         Some(h) => format!("{h}({}, {op_ws}{}{})", a.body, b.ws, b.body),
-        None => format!("({}{op_ws}{op}{}{})", a.body, b.ws, b.body),
+        // No brackets: after a line without a `;` a `(` would call what that line ends with. Every
+        // place this goes to binds looser than `%`, or is `%` itself, from the left.
+        None => format!("{}{op_ws}{op}{}{}", a.body, b.ws, b.body),
     };
     Piece { ws: a.ws, body }
 }
@@ -1807,7 +1809,9 @@ mod tests {
         assert_eq!(n(&rewrite("a + b * c")), n("__add(a,  __mul(b,  c))"));
         assert_eq!(n(&rewrite("-x * 2")), n("__mul(__neg(x),  2)"));
         assert_eq!(n(&rewrite("-2*x")), n("__mul(-2, x)"));
-        assert_eq!(n(&rewrite("a % b + c")), n("__add((a % b),  c)"));
+        assert_eq!(n(&rewrite("a % b + c")), n("__add(a % b,  c)"));
+        assert_eq!(n(&rewrite("a * b % c % d * e - f")), n("__sub(__mul(__mul(a, b) % c % d, e), f)"));
+        assert_eq!(n(&rewrite("x = -a\nb % 2 == 0")), n("x = __neg(a)\nb % 2 == 0"));
         assert_eq!(n(&rewrite("a - b - c")), n("__sub(__sub(a,  b),  c)"));
     }
 
