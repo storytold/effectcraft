@@ -15,7 +15,8 @@
 //! - sliders and angle dials twirl down; angles read `0x+45.0°`;
 //! - point parameters have the crosshair button (then click in the Composition viewer) and an
 //!   on-viewer ⊕ control while their effect is selected (see [`viewer_hook`]);
-//! - colour parameters have a swatch and an eyedropper that samples the composited frame;
+//! - colour parameters have a swatch and an eyedropper that samples the composited frame, or the
+//!   Layer panel's picture (see [`layer_panel_hook`]);
 //! - layer parameters have a layer popup and a Source / Masks / Effects & Masks popup; mask
 //!   ("Path") parameters list the layer's masks;
 //! - Curves has its graph editor, Levels its histogram with input/output triangles, Auto
@@ -46,4 +47,4 @@ pub(crate) use common::{gesture_key, scope_lock, shown_layer_id};
 pub(crate) use panel::handle_arrow_key;
 pub use panel::{show, start_rename};
 pub(crate) use rows::toggle_pick;
-pub use viewer::viewer_hook;
+pub use viewer::{LayerPicture, layer_panel_hook, viewer_hook};

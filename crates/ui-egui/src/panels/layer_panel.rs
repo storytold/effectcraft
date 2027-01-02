@@ -10,6 +10,9 @@
 //! With a Roto Brush & Refine Edge effect the panel shows the effect's input with the matte
 //! overlay, the segmentation span bar and the view / Freeze buttons; the Roto Brush and Refine
 //! Edge tools paint their strokes here (see [`super::roto_tool`]).
+//!
+//! The colour eyedroppers sample the picture here as they do in the Composition panel (see
+//! [`super::effect_controls::layer_panel_hook`]).
 
 use std::sync::Arc;
 
@@ -37,6 +40,8 @@ struct Drag {
 #[derive(Clone)]
 struct Tex {
     tex: egui::TextureHandle,
+    /// The pixels of the texture, which the eyedroppers sample.
+    pixels: Arc<egui::ColorImage>,
     /// Layer-space rect of the image `[x0, y0, x1, y1]`.
     rect: [f64; 4],
 }
@@ -82,7 +87,11 @@ impl Slot {
     /// Uploads a finished render and keeps it as the panel's last one. An empty render is kept
     /// too, under its key, so a layer with no pixels is not rendered again every frame.
     fn keep(&mut self, ctx: &egui::Context, key: TexKey, r: Render) {
-        let tex = r.map(|(img, rect)| Tex { tex: crate::frames::load_fitted(ctx, "layer-panel", img, egui::TextureOptions::LINEAR), rect });
+        let tex = r.map(|(img, rect)| {
+            let pixels = Arc::new(crate::frames::fit_texture(img, crate::frames::max_texture_side(ctx)));
+            let shared = egui::ImageData::Color(pixels.clone());
+            Tex { tex: ctx.load_texture("layer-panel", shared, egui::TextureOptions::LINEAR), pixels, rect }
+        });
         self.shown = Some((key, tex));
     }
 
@@ -425,6 +434,12 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     painter.rect_stroke(frame, 0.0, Stroke::new(1.0, Color32::from_black_alpha(160)), StrokeKind::Outside);
     app.auto.add("layerPanel.canvas", frame, &layer.name);
     app.auto.add("layerPanel.area", area, "Layer panel");
+    let pixels = tex.as_ref().map(|tx| {
+        let [x0, y0, x1, y1] = tx.rect;
+        (&*tx.pixels, [x0, y0, x1 - x0, y1 - y0])
+    });
+    let picture = super::effect_controls::LayerPicture { layer: &layer, comp: &comp, area, to_layer: &to_layer, pixels };
+    let picking = super::effect_controls::layer_panel_hook(app, ui, &painter, &picture);
 
     // Navigation (as the Composition panel): the wheel / pinch zooms around the pointer and a
     // two-finger trackpad scroll pans with any tool; the Hand tool or Space-drag pans and the
@@ -448,6 +463,10 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             app.ui.layer_pan = [pan.x + d.x, pan.y + d.y];
         }
         ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        return;
+    }
+    // An armed eyedropper has the click, whatever the tool.
+    if picking {
         return;
     }
     let space = super::space_hand(&ctx);
@@ -575,6 +594,22 @@ mod render_tests {
             assert!(t0.elapsed() < std::time::Duration::from_secs(30), "the render never landed");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    /// A picture wider than the GPU takes is averaged down to fit: the eyedroppers sample what is
+    /// shown, not the pixels lost.
+    #[test]
+    fn a_picture_over_the_texture_limit_is_sampled_as_shown() {
+        let ctx = egui::Context::default();
+        let stripes = egui::ColorImage::new([8192, 1], (0..8192).map(|i| if i % 2 == 0 { Color32::BLACK } else { Color32::WHITE }).collect());
+        let mut slot = Slot::default();
+        let input = egui::RawInput { max_texture_side: Some(2048), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| slot.keep(ui.ctx(), Default::default(), Some((stripes.clone(), [0.0, 0.0, 8192.0, 1.0]))));
+        out.textures_delta.clear();
+        let tex = slot.shown.unwrap().1.unwrap();
+        assert_eq!(tex.pixels.size, tex.tex.size());
+        let grey = super::super::fx_widgets::sample_frame(&tex.pixels, [0.0, 0.0, 8192.0, 1.0], [0.5, 0.5]).unwrap();
+        assert!(grey[0] > 0.2 && grey[0] < 0.8, "{grey:?}");
     }
 
     /// The panel's preview is rendered off the UI thread: the frame that asks for a key draws
