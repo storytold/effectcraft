@@ -182,17 +182,20 @@ fn adaptive_sample_limit_drives_layer_samples() {
     s.execute("layer.setSwitch", json!({"layers": [l], "switch": "motionBlur", "value": true})).unwrap();
     s.execute("prop.addKey", json!({"layer": l, "path": "transform/position", "time": 0.0, "value": [50, 50]})).unwrap();
     s.execute("prop.addKey", json!({"layer": l, "path": "transform/position", "time": 0.1, "value": [350, 50]})).unwrap();
-    let max_step = |s: &Session| {
+    let row = |s: &Session| {
         let img = render_at(s, 1.0 / 30.0);
-        let row: Vec<f32> = (0..img.width).map(|x| img.data[(50 * img.width + x) as usize][3]).collect();
-        row.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max)
+        (0..img.width).map(|x| img.data[(50 * img.width + x) as usize][3]).collect::<Vec<f32>>()
     };
+    let max_step = |row: &[f32]| row.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
     s.execute("comp.settings", json!({"adaptiveSampleLimit": 16})).unwrap();
-    let coarse = max_step(&s);
+    let coarse = row(&s);
     s.execute("comp.settings", json!({"adaptiveSampleLimit": 256})).unwrap();
-    let fine = max_step(&s);
-    assert!(coarse > 0.05, "16 samples over 100 px leave visible steps: {coarse}");
-    assert!(fine < 0.03, "≈100 samples give a smooth ramp: {fine}");
+    let fine = row(&s);
+    let apart = coarse.iter().zip(&fine).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(apart > 0.01, "16 samples over 100 px draw another picture than ≈100: {apart}");
+    // 16 samples land over 6 px apart and are spread along the move between them (#5004)
+    assert!(max_step(&coarse) < 0.03, "16 samples give a smooth ramp: {}", max_step(&coarse));
+    assert!(max_step(&fine) < 0.03, "≈100 samples give a smooth ramp: {}", max_step(&fine));
     assert_eq!(s.active_comp().unwrap().motion_blur_adaptive_limit, 256);
     s.execute("edit.undo", json!({})).unwrap();
     assert_eq!(s.active_comp().unwrap().motion_blur_adaptive_limit, 16);

@@ -657,6 +657,174 @@ fn motion_blur_accumulates_like_the_cpu() {
 }
 
 #[test]
+fn a_move_past_the_sample_limit_is_one_smear_like_the_cpu() {
+    let Some(g) = gpu() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    // a one-pixel white column on pixel 480 at frame 1 of a 1920 x 8 comp at 24 fps, moving
+    // 764 px a frame: the 180° shutter spans 382 px, two pixels for each of 192 samples
+    let mut s = Scene::new(BitDepth::Bpc32);
+    let comp = s.p.comp_mut(s.cid).unwrap();
+    (comp.width, comp.height, comp.frame_rate) = (1920, 8, FrameRate::FPS_24);
+    (comp.enable_motion_blur, comp.motion_blur_adaptive_limit) = (true, 192);
+    s.comp = comp.clone();
+    let mut l = s.solid([1.0, 1.0, 1.0], 1, 8);
+    l.switches.motion_blur = true;
+    let frame = |n: f64| Tick::from_seconds_f64(n / 24.0);
+    let pos = l.props.prop_mut("transform/position").unwrap();
+    pos.keys = vec![Keyframe::new(frame(0.0), v3(480.5 - 764.0, 4.0)), Keyframe::new(frame(2.0), v3(480.5 + 764.0, 4.0))];
+    s.push(l);
+    let cpu = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Cpu, ..opts() }).comp_frame_cpu(s.cid, frame(1.0));
+    let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+    r.accel = Some(g);
+    let img = g.render(&r, s.cid, frame(1.0)).expect("the GPU renders the frame");
+    let alpha: Vec<f32> = (0..1920).map(|x| img.get(x, 4)[3]).collect();
+    let lit: Vec<usize> = (0..alpha.len()).filter(|&x| alpha[x] > 1e-4).collect();
+    let (first, last) = (lit[0], lit[lit.len() - 1]);
+    assert!(last - first > 300, "the streak is {} px long", last - first + 1);
+    let dark = (first..=last).filter(|&x| alpha[x] <= 1e-4).count();
+    assert_eq!(dark, 0, "{dark} dark pixels inside the streak {first}..={last}");
+    check("past the sample limit", Some(diff(&cpu, &img, tolerance(BitDepth::Bpc32))), 0.0);
+}
+
+/// A one-pixel column moving 3840 px a frame under a limit of 16: the 16 samples land 128 px
+/// apart, on pixels 0, 128 … 1920, twice the most pieces a smear takes.
+fn far_move(style: Option<&str>) -> (Scene, Tick) {
+    let mut s = Scene::new(BitDepth::Bpc32);
+    let comp = s.p.comp_mut(s.cid).unwrap();
+    (comp.width, comp.height, comp.frame_rate) = (1920, 8, FrameRate::FPS_24);
+    (comp.enable_motion_blur, comp.motion_blur_adaptive_limit) = (true, 16);
+    s.comp = comp.clone();
+    let mut l = s.solid([1.0, 1.0, 1.0], 1, 8);
+    l.switches.motion_blur = true;
+    let frame = |n: f64| Tick::from_seconds_f64(n / 24.0);
+    let pos = l.props.prop_mut("transform/position").unwrap();
+    pos.keys = vec![Keyframe::new(frame(0.0), v3(960.5 - 3840.0, 4.0)), Keyframe::new(frame(2.0), v3(960.5 + 3840.0, 4.0))];
+    if let Some(style) = style {
+        let light = s.comp.global_light.clone();
+        effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut s.p.next_id), style, &light, true).unwrap();
+    }
+    s.push(l);
+    (s, frame(1.0))
+}
+
+#[test]
+fn a_move_past_the_most_smear_pieces_is_one_smear_like_the_cpu() {
+    let Some(g) = gpu() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    // plain, and with a layer style (composited sub-sample by sub-sample)
+    for style in [None, Some("dropShadow")] {
+        let (s, t) = far_move(style);
+        let cpu = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Cpu, ..opts() }).comp_frame_cpu(s.cid, t);
+        let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+        r.accel = Some(g);
+        let img = g.render(&r, s.cid, t).expect("the GPU renders the frame");
+        // the sample on pixel 1920, just past the frame, is spread into it too
+        let dark = (64..=1856).filter(|&x| img.get(x, 4)[3] <= 1e-6).count();
+        assert_eq!(dark, 0, "{style:?}: {dark} dark pixels inside the streak");
+        check(&format!("past the most smear pieces, {style:?}"), Some(diff(&cpu, &img, tolerance(BitDepth::Bpc32))), 0.0);
+    }
+}
+
+/// The CPU works on each smeared run only where it lands; the GPU works on the whole frame. A
+/// small square moving across a large comp, so that the runs land far from each other, shows that
+/// nothing of them is cut off or left over.
+#[test]
+fn a_smear_of_a_small_layer_is_the_same_as_the_cpu() {
+    let Some(g) = gpu() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    // 32 samples over 480 x 240 px in the shutter; with the style also moves that need a prefilter
+    for (style, reach) in [(None, 480.0), (Some("dropShadow"), 480.0), (None, 4800.0)] {
+        let mut s = Scene::new(BitDepth::Bpc32);
+        let comp = s.p.comp_mut(s.cid).unwrap();
+        (comp.width, comp.height, comp.frame_rate) = (640, 360, FrameRate::FPS_24);
+        (comp.enable_motion_blur, comp.motion_blur_adaptive_limit) = (true, 32);
+        s.comp = comp.clone();
+        let mut l = s.solid([1.0, 1.0, 1.0], 12, 12);
+        l.switches.motion_blur = true;
+        let frame = |n: f64| Tick::from_seconds_f64(n / 24.0);
+        let pos = l.props.prop_mut("transform/position").unwrap();
+        pos.keys = vec![Keyframe::new(frame(0.0), v3(320.0 - 2.0 * reach, 180.0 - reach)), Keyframe::new(frame(2.0), v3(320.0 + 2.0 * reach, 180.0 + reach))];
+        if let Some(style) = style {
+            let light = s.comp.global_light.clone();
+            effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut s.p.next_id), style, &light, true).unwrap();
+        }
+        s.push(l);
+        let cpu = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Cpu, ..opts() }).comp_frame_cpu(s.cid, frame(1.0));
+        let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+        r.accel = Some(g);
+        let img = g.render(&r, s.cid, frame(1.0)).expect("the GPU renders the frame");
+        check(&format!("a small smear, {style:?} {reach}"), Some(diff(&cpu, &img, tolerance(BitDepth::Bpc32))), 0.0);
+    }
+}
+
+/// A scale passing through zero mirrors the move from one sample to the next, which grows with
+/// the distance from the layer's centre; no pixel is spread further than the layer itself moves.
+#[test]
+fn a_flipping_layer_lights_nothing_far_from_itself_like_the_cpu() {
+    let Some(g) = gpu() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    for style in [None, Some("dropShadow")] {
+        // the flip in X leaves the layer's full height at most; in X and Y it is small both ways
+        for (to, reach_x, reach_y) in [([-100.0, 100.0], 46.0, 180.0), ([-100.0, -100.0], 46.0, 32.0)] {
+            // 600 x 320 px, flipping over 5 frames, drawn on frame 2.5 under a limit of 16: the
+            // scale stays within 10 % of zero on a flipped axis in the shutter
+            let mut s = Scene::new(BitDepth::Bpc32);
+            let comp = s.p.comp_mut(s.cid).unwrap();
+            (comp.width, comp.height, comp.frame_rate) = (640, 360, FrameRate::FPS_24);
+            (comp.enable_motion_blur, comp.motion_blur_adaptive_limit) = (true, 16);
+            s.comp = comp.clone();
+            let mut l = s.solid([1.0, 1.0, 1.0], 600, 320);
+            l.switches.motion_blur = true;
+            set(&mut l, "transform/position", v3(320.0, 180.0));
+            let frame = |n: f64| Tick::from_seconds_f64(n / 24.0);
+            let scale = |at: f64, [x, y]: [f64; 2]| Keyframe::new(frame(at), Value::Vec3([x, y, 100.0]));
+            l.props.prop_mut("transform/scale").unwrap().keys = vec![scale(0.0, [100.0, 100.0]), scale(5.0, to)];
+            if let Some(style) = style {
+                let light = s.comp.global_light.clone();
+                effectcraft_project::styles::add_style(&mut l, &mut Ids(&mut s.p.next_id), style, &light, true).unwrap();
+            }
+            s.push(l);
+            let cpu = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Cpu, ..opts() }).comp_frame_cpu(s.cid, frame(2.5));
+            let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+            r.accel = Some(g);
+            let img = g.render(&r, s.cid, frame(2.5)).expect("the GPU renders the frame");
+            assert!(img.get(322, 182)[3] > 0.1, "{style:?} {to:?}: the layer shows");
+            let far = (0..360)
+                .flat_map(|y| (0..640).map(move |x| (x, y)))
+                .filter(|&(x, y)| (f64::from(x) - 320.0).abs() > reach_x || (f64::from(y) - 180.0).abs() > reach_y)
+                .filter(|&(x, y)| img.get(i64::from(x), i64::from(y))[3] > 0.5 / 255.0)
+                .count();
+            assert_eq!(far, 0, "{style:?} {to:?}: {far} pixels lit far from the layer");
+            check(&format!("a flip, {style:?} {to:?}"), Some(diff(&cpu, &img, tolerance(BitDepth::Bpc32))), 0.0);
+        }
+    }
+}
+
+/// A smear is drawn on a canvas wider than the frame. A device that holds the frame but not that
+/// canvas declines it (the CPU draws it) instead of asking for the texture.
+#[test]
+fn a_smear_canvas_the_device_cannot_hold_is_declined() {
+    hold_gpu_lock();
+    let Some(mut ctx) = require_gpu("smear texture limit", pollster::block_on(crate::context::GpuContext::request())) else { return };
+    // as wide as the comp
+    ctx.max_dim = 1920;
+    for style in [None, Some("dropShadow")] {
+        let (s, t) = far_move(style);
+        let r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+        let mut e = crate::context::Enc::new(&ctx);
+        assert!(crate::walk::render(&mut e, &r, s.cid, t).is_none(), "{style:?}");
+    }
+}
+
+#[test]
 fn colour_management_and_linear_blending() {
     for (ws, linearize, blend_linear) in
         [(None, false, true), (Some(ColorSpace::Rec2020), false, false), (Some(ColorSpace::Srgb), true, false), (Some(ColorSpace::Rec709), false, true)]
