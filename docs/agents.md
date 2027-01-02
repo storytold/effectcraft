@@ -488,6 +488,9 @@ build real projects through these interfaces; they are worked examples of everyt
 * **Essential Graphics**: controls can be addressed by name (`essential.set {"layer":"#1",
   "control":"Title","value":"John Smith"}`); a command that targets an explicit `comp` runs even
   when the active comp would disable it (`essential.exportTemplate {"comp":"Lower Third", …}`).
+  A Media Replacement control takes an `item`, footage with a picture by id or name
+  (`essential.set {"layer":"#1","control":"Clip","item":"clipB.mp4"}`); every other control takes a
+  `value` and refuses an `item`.
   A template instance also has an identity (`instance`, a number) that the engine never gives to
   another instance in the process: `essential.importTemplate`, `layer.addItem`, `comp.info` (per
   layer) and `essential.instance` answer it, and `essential.set`, `essential.pushToComp`,
