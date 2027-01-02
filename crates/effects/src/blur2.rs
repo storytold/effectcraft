@@ -677,7 +677,7 @@ fn cross_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
 
 pub fn specs() -> Vec<EffectSpec> {
     let dims = || popup(&["Horizontal and Vertical", "Horizontal", "Vertical"]);
-    let blur_s = || slider(0.0, 3000.0, 0.0, 50.0, 1);
+    let blur_s = || slider(0.0, 32767.0, 0.0, 50.0, 1);
     vec![
         spec(
             "ec.blur.bilateral",
