@@ -834,6 +834,9 @@ impl Exporter<'_> {
         let rate = comp.frame_rate;
         let mut video: Vec<fp::Track> = vec![];
         let mut audio: Vec<fp::Track> = vec![];
+        // Solo works on the picture and the sound separately, as in the renderer.
+        let solo_video = comp.any_solo();
+        let solo_audio = comp.layers.iter().any(|l| l.switches.solo && l.switches.audio && has_audio(self.p, l));
         for l in comp.layers.iter().rev() {
             let Some(tm) = timing(l, &comp) else { continue };
             let mut pl = plan(self.p, &comp, l, self.opts);
@@ -921,7 +924,7 @@ impl Exporter<'_> {
             if let Some(mut ti) = clip {
                 // A solo movie already contains motion and opacity. Blending still needs the tracks below.
                 set_blend_mode(&mut ti, l);
-                ti.enabled = l.switches.video;
+                ti.enabled = l.switches.video && (!solo_video || l.switches.solo);
                 ti.link = Some(link);
                 let mut t = fp::Track::new(fp::TrackId(self.fp.alloc_id()), fp::TrackKind::Video, format!("Video {}", video.len() + 1));
                 t.items.push(ti);
@@ -944,7 +947,7 @@ impl Exporter<'_> {
                 && !matches!(pl, Plan::Skip(_))
                 && let Some(mut ti) = self.track_item(item, &l.name, fp::TrackKind::Audio, &tm, rate)
             {
-                ti.enabled = l.switches.audio;
+                ti.enabled = l.switches.audio && (!solo_audio || l.switches.solo);
                 ti.link = has_video_clip.then_some(link);
                 self.levels(&mut ti, l, &tm);
                 let mut t = fp::Track::new(fp::TrackId(self.fp.alloc_id()), fp::TrackKind::Audio, format!("Audio {}", audio.len() + 1));
@@ -1064,6 +1067,15 @@ impl Exporter<'_> {
         let Some(mut v) = effect_or_new(ti, "volume") else { return };
         v.params.insert("level".into(), param_out(p, &to_clip, |v| fp::ParamValue::Float(v.as_vec2()[0])));
         set_effect(ti, v);
+    }
+}
+
+/// Whether the renderer counts `l` as a layer with sound.
+fn has_audio(p: &Project, l: &Layer) -> bool {
+    match &l.source {
+        LayerSource::Footage { item } => matches!(p.item(*item).map(|i| &i.kind), Some(ItemKind::Footage(f)) if f.has_audio),
+        LayerSource::Comp { .. } => true,
+        _ => false,
     }
 }
 
