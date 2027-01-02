@@ -436,7 +436,7 @@ pub(crate) fn entry(app: &EffectcraftApp, e: &MenuEntry, shown: String) -> Strin
         // A colon before the history's (untranslated) action name: "Отменить: Comp1".
         "ru" => Some(("Отменить:", "Нечего отменять", "Повторить:", "Нечего повторять")),
         "sv" => Some(("Ångra", "Det går inte att ångra", "Gör om", "Det går inte att göra om")),
-        "bs" => Some(("Poništi", "Nema šta poništiti", "Vrati", "Nema šta vratiti")),
+        "bs" => Some(("Poništi", "Nema šta poništiti", "Ponovi", "Nema šta ponoviti")),
         "hi" => Some(("पूर्ववत करें", "पूर्ववत नहीं किया जा सकता", "पुनः करें", "पुनः नहीं किया जा सकता")),
         _ => None,
     };
@@ -8984,7 +8984,7 @@ const BOSNIAN: &[(&str, &str, &str)] = &[
     ("edit.purge", "All Memory", "Sve memorije"),
     ("edit.purge", "All Disk Cache...", "Sve diskovne keš memorije..."),
     ("edit.purge", "All 3D Cache...", "Sve 3D keš memorije..."),
-    ("edit.purgeUndo", "Undo", "Poništi istoriju"),
+    ("edit.purgeUndo", "Undo", "Poništi historiju"),
     ("edit.purge", "Image Cache Memory", "Memorija keša slika"),
     ("edit.purge", "Snapshot", "Snimak"),
     ("edit.editOriginal", "Edit Original...", "Uredi original..."),
