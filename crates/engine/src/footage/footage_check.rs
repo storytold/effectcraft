@@ -284,8 +284,12 @@ fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>, serv
     let (mut missing, mut probed, mut moved, mut changed) = (0, 0, 0, false);
     let mut unreadable = vec![];
     let mut unverified = vec![];
+    // Written to a copy that takes the project's place only when something changed: a project
+    // detached from its saved snapshot no longer reads as saved after an edit and Undo. The copy
+    // shares the compositions, so a check that changes nothing costs little.
+    let mut project = s.project.clone();
     for (source, f) in found {
-        let Some(cur) = source.current(std::sync::Arc::make_mut(&mut s.project)) else { continue };
+        let Some(cur) = source.current(std::sync::Arc::make_mut(&mut project)) else { continue };
         let unavailable = match f {
             Found::Missing(why) => {
                 // Refresh availability now, sequence-aware (`available`: any
@@ -352,6 +356,7 @@ fn apply(s: &mut Session, found: Vec<(super::availability::Source, Found)>, serv
     }
     if changed {
         let dirty = s.is_dirty();
+        s.project = project;
         s.bump();
         if !dirty {
             // Only the disk changed: the project isn't modified.
@@ -566,6 +571,28 @@ mod tests {
         }
         assert!(s.project.items.values().all(|i| matches!(&i.kind, ItemKind::Footage(f) if f.missing)));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An edit made after a check and undone is back at the saved state, whether the check
+    /// changed nothing or flagged a file.
+    #[test]
+    fn an_edit_undone_after_a_check_leaves_the_project_unmodified() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.png");
+        std::fs::write(&file, b"there").unwrap();
+        let mut s = session_with(&[&file.to_string_lossy()]);
+        s.mark_saved();
+        for missing in [0, 1] {
+            if missing == 1 {
+                std::fs::remove_file(&file).unwrap();
+            }
+            let r = s.execute("footage.check", json!({"wait": true})).unwrap();
+            assert_eq!(r["missing"], missing);
+            s.execute("comp.new", json!({"name": "C", "width": 64, "height": 64})).unwrap();
+            assert!(s.is_dirty());
+            assert!(s.undo());
+            assert!(!s.is_dirty(), "undone back to the saved project ({missing} missing)");
+        }
     }
 
     /// #652: footage saved with a relative path is found next to the project, wherever the
