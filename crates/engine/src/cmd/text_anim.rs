@@ -429,6 +429,30 @@ fn compose_source_text_expression(body: &str, original: &str, bindings: &CursorB
     Ok(composed)
 }
 
+pub(super) fn has_composed_cursor(layer: &Layer) -> bool {
+    matches!(layer.source, LayerSource::Text)
+        && layer.props.prop("text/sourceText").and_then(|p| p.expr.as_ref()).is_some_and(|e| e.text.starts_with(COMPOSED_CURSOR_PREFIX))
+}
+
+/// Copy only an untouched composition. An edited or legacy expression stays verbatim,
+/// and a missing binding must not silently attach to another animator of the same name.
+pub(super) fn copied_cursor_expression(text: &str, uids: &std::collections::HashMap<u64, u64>) -> Option<String> {
+    let CursorComposition::Bound { original, mut bindings } = composed_cursor_source(text)? else { return None };
+    let preset = presets().iter().find(|p| p["id"] == "typewriterCursor")?;
+    let body = preset["expr"]["text/sourceText"].as_str()?;
+    if compose_source_text_expression(body, &original, &bindings).ok()? != text {
+        return None;
+    }
+    for binding in &mut bindings.progress {
+        binding.start_uid = *uids.get(&binding.start_uid)?;
+    }
+    let paint = &mut bindings.paint;
+    for uid in [&mut paint.paint_uid, &mut paint.fill_uid, &mut paint.stroke_uid, &mut paint.stroke_width_uid] {
+        *uid = *uids.get(uid)?;
+    }
+    compose_source_text_expression(body, &original, &bindings).ok()
+}
+
 fn cursor_animator_by_name<'a>(layer: &'a Layer, name: &str) -> std::result::Result<&'a PropGroup, String> {
     let animators = layer.props.group("text/animators").ok_or("the cursor animator binding is broken")?;
     let mut matches = animators.groups().filter(|animator| animator.name.eq_ignore_ascii_case(name));
