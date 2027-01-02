@@ -308,6 +308,41 @@ pub fn progressive_blur(img: &Image, iris: &Iris, radius: &[f32]) -> Image {
     out
 }
 
+/// Make up for the part of each pixel's kernel that falls outside the image of a
+/// [`progressive_blur`], which counts as transparent: near the sides a picture that fills the
+/// frame would fade to black. The blur is divided by the share of its kernel inside.
+pub fn fill_edges(out: &mut Image, iris: &Iris, radius: &[f32]) {
+    let Some(levels) = blur_levels(radius) else { return };
+    let kernels: Vec<_> = levels.iter().map(|&r| kernel_spans(iris, r as f64)).collect();
+    // How far the largest kernel reaches: pixels farther in than this have all of theirs inside.
+    let spans = || kernels.iter().flatten().flat_map(|(k, _)| k).flat_map(|(_, s)| s);
+    let rx = spans().fold(0.0f64, |a, s| a.max(-s.1).max(s.2)).ceil() as usize;
+    let ry = spans().fold(0, |a, s| a.max(s.0.unsigned_abs())) as usize;
+    let (w, h) = (out.width as usize, out.height as usize);
+    let inside = |level: usize, x: usize, y: usize| -> f32 {
+        let Some((kernels, norm)) = &kernels[level] else { return 1.0 };
+        let at = |t: f64| (x as f64 + t + 0.5).clamp(0.0, w as f64) as f32;
+        let rows = |s: &&(i32, f64, f64)| (0..h as i64).contains(&(y as i64 + i64::from(s.0)));
+        kernels.iter().map(|(wt, spans)| wt * spans.iter().filter(rows).map(|s| at(s.2) - at(s.1)).sum::<f32>()).sum::<f32>() / norm
+    };
+    out.rows_mut().for_each(|(y, row)| {
+        let full_rows = y >= ry && y + ry < h;
+        for (x, o) in row.iter_mut().enumerate() {
+            if full_rows && x >= rx && x + rx < w {
+                continue;
+            }
+            let share = if levels.len() == 1 {
+                inside(0, x, y)
+            } else {
+                let (level, mix) = blur_pair(&levels, radius[y * w + x]);
+                let (a, b) = (inside(level, x, y), inside(level + 1, x, y));
+                a + (b - a) * mix
+            };
+            *o = o.map(|v| v / share.max(1e-3));
+        }
+    });
+}
+
 fn blur_pair(levels: &[f32], radius: f32) -> (usize, f32) {
     let (lo, hi, n) = (levels[0], levels[levels.len() - 1], levels.len());
     let f = ((radius - lo) / (hi - lo) * (n - 1) as f32).clamp(0.0, (n - 1) as f32);

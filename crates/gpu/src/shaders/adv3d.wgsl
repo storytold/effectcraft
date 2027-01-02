@@ -10,7 +10,8 @@
 //             where the pixel is blurred
 //   prefix    per-row prefix sums (`bokeh::row_prefix`)
 //   gather    the iris-shaped gather at the two blur levels around each pixel's radius
-//             (`bokeh::span_gather` on `bokeh::kernel` spans) blended (`progressive_blur`)
+//             (`bokeh::span_gather` on `bokeh::kernel` spans) blended (`progressive_blur`), over the
+//             share of the kernel inside the image (`bokeh::fill_edges`)
 //   finish    linear → sRGB (`adv::encode`) and premultiplied "over" the canvas (`draw_run`)
 //   wire      Wireframe-quality outlines: set the listed pixels to opaque white
 //
@@ -196,6 +197,28 @@ fn level(j: u32, x: u32, y: u32) -> vec4<f32> {
     return a * l.z;
 }
 
+// The share of level `j`'s kernel inside the image (`bokeh::fill_edges`).
+fn inside(j: u32, x: u32, y: u32) -> f32 {
+    let w = f32(P.u0.x);
+    let h = i32(P.u0.y);
+    let l = table[j];
+    if (l.w > 0.5) {
+        return 1.0;
+    }
+    let first = u32(l.x);
+    let count = u32(l.y);
+    var a = 0.0;
+    for (var s = first; s < first + count; s = s + 1u) {
+        let sp = table[s];
+        let sy = i32(y) + i32(sp.x);
+        if (sy < 0 || sy >= h) {
+            continue;
+        }
+        a = a + (clamp(f32(x) + sp.z + 0.5, 0.0, w) - clamp(f32(x) + sp.y + 0.5, 0.0, w)) * sp.w;
+    }
+    return a * l.z;
+}
+
 // P.u0 = (width, height, levels), P.f0 = (lo, hi)
 @compute @workgroup_size(16, 16)
 fn gather(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -206,7 +229,7 @@ fn gather(@builtin(global_invocation_id) id: vec3<u32>) {
     let ix = id.y * w + id.x;
     let n = P.u0.z;
     if (n <= 1u) {
-        acc[ix] = level(0u, id.x, id.y);
+        acc[ix] = level(0u, id.x, id.y) / max(inside(0u, id.x, id.y), 1e-3);
         return;
     }
     let lo = P.f0.x;
@@ -217,7 +240,9 @@ fn gather(@builtin(global_invocation_id) id: vec3<u32>) {
     let t = f - f32(k);
     let a = level(k, id.x, id.y);
     let b = level(k + 1u, id.x, id.y);
-    acc[ix] = a + (b - a) * t;
+    let ia = inside(k, id.x, id.y);
+    let ib = inside(k + 1u, id.x, id.y);
+    acc[ix] = (a + (b - a) * t) / max(ia + (ib - ia) * t, 1e-3);
 }
 
 fn linear_to_srgb(c: f32) -> f32 {
