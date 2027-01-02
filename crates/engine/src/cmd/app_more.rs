@@ -40,11 +40,16 @@ fn grouped_inner(s: &mut Session, label: &str, f: &mut dyn FnMut(&mut Session) -
     let before_id = s.history.current_id;
     let before_state = s.state.clone();
     let event_mark = s.events.len();
+    // Branches grow from states in the stack set aside, so a trim while `f` records would drop
+    // them as orphans. Nothing trims until the stack is back. A panic in `f` becomes its error,
+    // so the depth can't stay raised.
+    s.history.batch_depth += 1;
     // The undo states `saved` holds are not in the history while `f` runs: the 3D views set
     // aside for comps only they have must stay until it is back.
     s.state.views3d_batches += 1;
-    let r = f(s);
+    let r = crate::guard::guarded(label, || f(s));
     s.state.views3d_batches = s.state.views3d_batches.saturating_sub(1);
+    s.history.batch_depth = s.history.batch_depth.saturating_sub(1);
     let changed = !s.history.undo.is_empty();
     let interim_revision = s.ime_revision;
     s.history.undo = saved;
@@ -57,12 +62,10 @@ fn grouped_inner(s: &mut Session, label: &str, f: &mut dyn FnMut(&mut Session) -
                 s.history.undo.push((label.to_string(), before));
                 // Inside an `engine.batch` the stack holds the batch's pre-state, the anchor it
                 // folds its steps onto: trimming here could drop it and leave the batch as
-                // separate steps (#3991). `close_batch` trims once the batch closes. (`batch_depth`
-                // is untouched by the undo-stack swap above and restored with `saved_history`.)
-                let levels = s.prefs.general.undo_levels.max(1) as usize;
-                if s.history.batch_depth == 0 && s.history.undo.len() > levels {
-                    let extra = s.history.undo.len() - levels;
-                    s.history.undo.drain(..extra);
+                // separate steps (#3991). `close_batch` trims once the batch closes.
+                if s.history.batch_depth == 0 {
+                    let levels = s.prefs.general.undo_levels.max(1) as usize;
+                    s.history.trim(levels, &s.project);
                 }
                 // The interim states the batch made are not in the history: a comp only they
                 // had can't come back.
@@ -834,6 +837,45 @@ pub fn specs() -> Vec<CommandSpec> {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    fn solid(s: &mut crate::Session, name: &str) -> crate::Result<()> {
+        s.execute("layer.newSolid", json!({"name": name, "color": "#ff0000", "width": 10, "height": 10}))?;
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_step_keeps_branches_that_grow_from_older_states() {
+        let mut s = crate::Session::default();
+        s.execute("comp.new", json!({"name": "Main", "width": 64, "height": 64, "duration": 1})).unwrap();
+        solid(&mut s, "A").unwrap();
+        solid(&mut s, "B").unwrap();
+        assert!(s.undo());
+        // C leaves B on a branch; D puts the branch's parent further down the undo stack.
+        solid(&mut s, "C").unwrap();
+        solid(&mut s, "D").unwrap();
+        assert_eq!(s.history.branches.len(), 1);
+
+        super::grouped(&mut s, "Group", |s| solid(s, "E")).unwrap();
+        assert_eq!(s.history.branches.len(), 1, "the branch survives the grouped step");
+        assert_eq!(s.history.batch_depth, 0);
+    }
+
+    #[test]
+    fn a_panic_in_a_grouped_step_restores_the_history() {
+        let mut s = crate::Session::default();
+        s.execute("comp.new", json!({"name": "Main", "width": 64, "height": 64, "duration": 1})).unwrap();
+        solid(&mut s, "A").unwrap();
+        let (project, undo) = (s.project.clone(), s.history.undo.len());
+
+        let r = super::grouped(&mut s, "Group", |s| -> crate::Result<()> {
+            solid(s, "B")?;
+            panic!("bug in the middle of a group")
+        });
+        assert!(r.is_err());
+        assert!(std::sync::Arc::ptr_eq(&s.project, &project));
+        assert_eq!((s.history.undo.len(), s.history.batch_depth), (undo, 0));
+        s.execute("edit.undo", json!({})).unwrap();
+    }
 
     #[test]
     fn grouped_rollback_restores_the_editor_state_and_history_after_a_transient_text_change() {
