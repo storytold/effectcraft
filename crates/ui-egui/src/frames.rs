@@ -157,6 +157,7 @@ pub enum FrameImage {
     Gpu(Arc<DisplayFrame>),
 }
 
+#[derive(Clone)]
 pub(crate) struct ViewerFrame {
     pub key: FrameKey,
     pub image: FrameImage,
@@ -312,6 +313,22 @@ impl DiskSince {
     }
 }
 
+/// The frames the viewer asked for while the active pane's 3D view was navigated, so that one of
+/// an earlier angle can stand in while the newest renders (see [`Frames::viewer_asks`]).
+struct Navigation {
+    /// What all of them share besides the angle.
+    series: u64,
+    /// The frames asked for that have not landed, the newest last (see [`MAX_ASKS`]).
+    asked: Vec<FrameKey>,
+    /// The newest of them by request that has landed. It holds its image itself: the cache may
+    /// drop the frame before the next pass draws it.
+    landed: Option<ViewerFrame>,
+}
+
+/// How many asked frames are remembered before those no longer in flight are forgotten. One still
+/// rendering stays however many were asked since: it can still stand in when it lands.
+const MAX_ASKS: usize = 256;
+
 struct Cache {
     series: craft_preview_policy::snapshot::Snapshot<FrameKey, i64>,
     map: HashMap<FrameKey, Cached>,
@@ -334,6 +351,7 @@ struct Cache {
     /// For each position, the newest earlier revision of that frame that has landed: the pane
     /// shows it while the frame it asked for renders (a drag in the active pane).
     landed: [Option<FrameKey>; 4],
+    navigation: Option<Navigation>,
 }
 
 impl Cache {
@@ -375,6 +393,14 @@ impl Cache {
         let render_us = took.map(|t| u64::try_from(t.as_micros()).unwrap_or(u64::MAX).max(1));
         let cost_us =
             render_us.unwrap_or_else(|| effectcraft_engine::render::memory::default_cost(sz, effectcraft_engine::render::memory::DEFAULT_PREVIEW_US_PER_MB));
+        // A frame the viewer asked for earlier in a navigation: the ones asked for before it are
+        // older than it, so none of them may stand in after it, however late they land.
+        if let Some(n) = self.navigation.as_mut()
+            && let Some(i) = n.asked.iter().position(|a| *a == k)
+        {
+            n.asked.drain(..=i);
+            n.landed = Some(ViewerFrame { key: k, image: img.clone(), render_time: render_us.map(std::time::Duration::from_micros) });
+        }
         let used = effectcraft_engine::render::memory::tick();
         if let Some(old) = self.map.insert(k, Cached { img, pane, files, since, used, cost_us, render_us }) {
             self.forget(&old.img);
@@ -985,6 +1011,7 @@ impl Frames {
             scale: None,
             panes: [None; 4],
             landed: [None; 4],
+            navigation: None,
         }));
         let memory: Arc<dyn effectcraft_engine::render::memory::MemoryHolder> = Arc::new(PreviewMemory(cache.clone()));
         effectcraft_engine::render::memory::Accountant::global().register(&memory);
@@ -1174,6 +1201,7 @@ impl Frames {
             }
             let Cache { map, order, .. } = &mut *cache;
             order.retain(|key| map.contains_key(key));
+            cache.navigation = None;
         }
         if let Some(ctx) = &self.ctx {
             ctx.request_repaint();
@@ -1681,6 +1709,7 @@ impl Frames {
             c.map.clear();
             c.order.clear();
             (c.panes, c.landed) = ([None; 4], [None; 4]);
+            c.navigation = None;
             c.bytes = 0;
             c.gpu_bytes = 0;
             c.gpu_budget = GPU_BUDGET;
@@ -1840,6 +1869,41 @@ impl Frames {
         if released {
             c.evict_to_budget();
             c.evict_gpu();
+        }
+    }
+
+    /// The viewer asks for frame `key` (on every pass, before it requests it). `series` is what
+    /// stays the same while the active pane's 3D view is navigated: the view, the comp, the time,
+    /// the scale and the other render options. A new `series` forgets everything asked for before,
+    /// so no other view's or time's frame stands in.
+    pub(crate) fn viewer_asks(&self, series: u64, key: FrameKey) {
+        // Copied before the cache is locked, so that the two locks are never held together.
+        let inflight = self.inflight.lock().map(|s| s.clone()).unwrap_or_default();
+        let Ok(mut c) = self.cache.lock() else { return };
+        if !c.navigation.as_ref().is_some_and(|n| n.series == series) {
+            c.navigation = Some(Navigation { series, asked: Vec::new(), landed: None });
+        }
+        let Some(n) = c.navigation.as_mut() else { return };
+        n.asked.retain(|k| *k != key);
+        n.asked.push(key);
+        if n.asked.len() > MAX_ASKS {
+            n.asked.retain(|k| *k == key || inflight.contains(k));
+        }
+    }
+
+    /// The newest landed frame of an earlier angle of the current navigation, for when
+    /// [`Frames::get_for_viewer`] has nothing: an orbit asks for another view on every pass, and
+    /// the frame of the newest one is still rendering.
+    pub(crate) fn viewer_stand_in(&self) -> Option<ViewerFrame> {
+        self.cache.lock().ok()?.navigation.as_ref()?.landed.clone()
+    }
+
+    /// The viewer shows the frame it asked for: nothing asked for before it stands in any more.
+    pub(crate) fn viewer_caught_up(&self) {
+        let Ok(mut c) = self.cache.lock() else { return };
+        if let Some(n) = c.navigation.as_mut() {
+            n.asked.clear();
+            n.landed = None;
         }
     }
 

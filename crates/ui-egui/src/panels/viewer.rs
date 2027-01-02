@@ -516,6 +516,9 @@ fn phase_frame(app: &mut EffectcraftApp, v: &mut Vw<'_>) {
     // Frame.
     app.viewer_base_scale = Some((cid, app.viewer_res().scale(zoom, ppp)));
     let scale = app.viewer_scale(zoom, ppp);
+    // Recorded before the frame is requested, so that it is known when it lands.
+    let frame = comp.frame_rate.frame_at(app.session.time());
+    app.frames.viewer_asks(app.navigation_series(cid, frame, scale), app.frame_key(cid, frame, scale));
     if !app.playback.playing {
         // Queue the frame on screen before any prefetch.
         app.request_frame_urgent(cid, comp.frame_rate.frame_at(app.session.time()), scale);
@@ -528,7 +531,11 @@ fn phase_frame(app: &mut EffectcraftApp, v: &mut Vw<'_>) {
     // The frame on screen. While a drag or a property scrub is rendering, the exact key changes
     // with every edit and its render is still in flight; the newest completed revision of the
     // same frame keeps the picture following the pointer instead of freezing until it stops.
-    if let Some(frame) = app.frames.viewer_frame(&key, app.viewer_shown.as_ref().map(|(_, s)| s)) {
+    // While the pane's 3D view is orbited every pass asks for another view, so the newest landed
+    // angle of that navigation stands in.
+    let shown = app.viewer_shown.as_ref().map(|(_, s)| *s);
+    let got = app.frames.viewer_frame(&key, shown.as_ref());
+    if let Some(frame) = got.or_else(|| app.frames.viewer_stand_in()) {
         let k = frame.key;
         let stale = app.viewer_shown.as_ref().is_none_or(|(_, s)| *s != k);
         // A CPU frame goes up again when the magnification calls for another factor.
@@ -540,6 +547,9 @@ fn phase_frame(app: &mut EffectcraftApp, v: &mut Vw<'_>) {
         } else if let Some((_, s)) = app.viewer_shown.as_mut() {
             // The same frame at a later revision (an edit elsewhere, an undo): it shows that one.
             s.revision = k.revision;
+        }
+        if k == key {
+            app.frames.viewer_caught_up();
         }
         // The frame on screen is the active pane's, also when that pane became active on the
         // frame already there (two panes on the same view and magnification). It covers the

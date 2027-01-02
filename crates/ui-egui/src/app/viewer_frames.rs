@@ -216,7 +216,7 @@ impl EffectcraftApp {
         drawn: Option<FrameKey>,
     ) -> (FrameKey, Option<(FrameKey, frames::FrameImage)>) {
         let opts = RenderOpts { view: lens.view, camera: lens.camera, draft: true, roi: None, ..self.frame_opts(comp, scale) };
-        let view_key = view_key(lens.view);
+        let view_key = view_key(lens.view, lens.camera);
         let key = FrameKey {
             revision: self.session.revision,
             content: self.frames.content_of(&self.session.project, self.session.revision, comp),
@@ -236,6 +236,18 @@ impl EffectcraftApp {
             self.frames.request_pane(&self.render_source(), key, comp, c.frame_rate.tick_of(frame), opts, pos);
         }
         (key, got)
+    }
+
+    /// What the viewer's frames of `comp` share while the 3D view of the active pane is orbited,
+    /// panned or dollied: everything but the angle (`Frames::viewer_asks`). The view is the one
+    /// chosen (Top, Custom View 1…), so a switch to another is no navigation.
+    pub(crate) fn navigation_series(&self, comp: ItemId, frame: i64, scale: f64) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let view = self.session.state.views3d.get(&comp).map(|v| v.current).unwrap_or_default();
+        (view, comp.0, frame, scale.to_bits()).hash(&mut h);
+        (frames::opts_hash(&RenderOpts { view: None, ..self.frame_opts(comp, scale) }) ^ self.key_stamps()).hash(&mut h);
+        h.finish()
     }
 
     /// Changes when the Roto Brush model in use does: a frame drawn with the classic fallback while the model loaded
@@ -391,18 +403,25 @@ impl EffectcraftApp {
     }
 }
 
-/// Hash a 3D view camera (its view matrix, zoom and projection) into `h`, for frame keys.
-/// The `view` of a frame key rendered through the 3D view camera `view` (0: through the comp's
-/// own camera). The viewer's own key carries the same hash while no region is shown
-/// ([`EffectcraftApp::view_hash`]).
-pub(crate) fn view_key(view: Option<effectcraft_engine::render::three_d::CameraState>) -> u64 {
-    view.map_or(0, |cam| {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+/// The `view` of a frame key rendered through the 3D view camera `view` or the picked camera
+/// layer `camera` (0: neither, through the comp's own camera). The viewer's own key carries the
+/// same hash while no region is shown ([`EffectcraftApp::view_hash`]).
+pub(crate) fn view_key(view: Option<effectcraft_engine::render::three_d::CameraState>, camera: Option<effectcraft_engine::project::LayerId>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    if view.is_none() && camera.is_none() {
+        return 0;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    if let Some(id) = camera {
+        id.0.hash(&mut h);
+    }
+    if let Some(cam) = view {
         hash_camera(&cam, &mut h);
-        std::hash::Hasher::finish(&h) | 1
-    })
+    }
+    h.finish() | 1
 }
 
+/// Hash a 3D view camera (its view matrix, zoom and projection) into `h`, for frame keys.
 fn hash_camera(cam: &effectcraft_engine::render::three_d::CameraState, h: &mut impl std::hash::Hasher) {
     use std::hash::Hash;
     for row in cam.view.0 {

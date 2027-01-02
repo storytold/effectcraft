@@ -9,6 +9,7 @@ use effectcraft_engine::render::three_d::{View3D, Views3D};
 use effectcraft_engine::render::{NoFootage, Renderer};
 use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::frames::{RemoteDone, RemoteFrame, RemoteFrames, RemoteJob, RemotePixels, to_color_image};
+use effectcraft_ui_egui::state::Tool;
 use egui::{Event, Modifiers, PointerButton, Pos2};
 use egui_kittest::Harness;
 use serde_json::json;
@@ -789,4 +790,131 @@ fn a_focused_pane_leaves_the_keys_to_the_app() {
     h.key_press(egui::Key::H);
     h.run_steps(2);
     assert_eq!(h.state().ui.tool, effectcraft_ui_egui::state::Tool::Hand, "a tool shortcut runs");
+}
+
+/// Press on the empty part of the active pane with the orbit tool and drag for a few passes. Every
+/// frame lands one pass after it was asked for, when the pane already asks for another angle.
+fn orbit_active_pane(h: &mut Harness<'_, EffectcraftApp>, frames: &Held) {
+    h.state_mut().session.execute("view.set3DView", json!({"view": "custom1"})).unwrap();
+    h.state_mut().ui.tool = Tool::OrbitScene;
+    settle(h);
+    let mut at = empty_point(h, 3);
+    h.event(Event::PointerMoved(at));
+    h.step();
+    frames.hold();
+    h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.step();
+    for _ in 0..6 {
+        frames.release();
+        frames.hold();
+        at += egui::vec2(12.0, 4.0);
+        h.event(Event::PointerMoved(at));
+        h.step();
+        h.state().frames.dispatch_remote();
+    }
+}
+
+fn pixels(h: &mut Harness<'_, EffectcraftApp>) -> Vec<egui::Color32> {
+    h.state_mut().viewer_pixels().unwrap_or_else(|| panic!("the viewer shows a frame")).pixels.clone()
+}
+
+/// An orbit asks for another view on every pass, so the frame of the newest one is never ready:
+/// the picture moves with the newest angle that is, instead of standing still until the drag stops.
+#[test]
+fn the_picture_follows_an_orbit_while_it_renders() {
+    let frames = Arc::new(Held::default());
+    let (mut h, _) = harness_rendering(4, Some(frames.clone()));
+    h.state_mut().session.execute("view.set3DView", json!({"view": "custom1"})).unwrap();
+    settle(&mut h);
+    let before = pixels(&mut h);
+    orbit_active_pane(&mut h, &frames);
+    assert!(h.state().frames.inflight() > 0, "the newest angle is still rendering");
+    assert!(pixels(&mut h) != before, "the picture did not move during the orbit");
+}
+
+/// Put Custom View 1's camera at `x`, and give the viewer the pass that asks for that angle.
+fn look_from(h: &mut Harness<'_, EffectcraftApp>, x: i32) {
+    h.state_mut().session.execute("view.set3DViewCamera", json!({"view": "custom1", "eye": [x, 180, -900], "poi": [320, 180, 0]})).unwrap();
+    h.step();
+    h.state().frames.dispatch_remote();
+}
+
+/// The active pane in Custom View 1, looked at from `x`, its frame shown and the next ones held.
+fn navigable(x: i32) -> (Harness<'static, EffectcraftApp>, Arc<Held>) {
+    let frames = Arc::new(Held::default());
+    let (mut h, _) = harness_rendering(4, Some(frames.clone()));
+    h.state_mut().session.execute("view.set3DView", json!({"view": "custom1"})).unwrap();
+    look_from(&mut h, x);
+    settle(&mut h);
+    frames.hold();
+    (h, frames)
+}
+
+/// The angles of a navigation stand in for that view, time and region only: an angle that landed
+/// does not appear once one of them has changed.
+#[test]
+fn a_navigated_angle_does_not_stand_in_after_the_view_time_or_region_changes() {
+    for (id, params) in
+        [("view.set3DView", json!({"view": "top"})), ("time.set", json!({"time": 1.0})), ("view.setRegionOfInterest", json!({"rect": [100, 50, 400, 250]}))]
+    {
+        let (mut h, frames) = navigable(100);
+        let on_screen = pixels(&mut h);
+        look_from(&mut h, 600);
+        // The angle lands, and before the viewer draws it something else changes.
+        frames.release();
+        frames.hold();
+        h.state_mut().session.execute(id, params).unwrap();
+        h.step();
+        assert!(pixels(&mut h) == on_screen, "{id}: the angle asked for before it appeared");
+    }
+}
+
+/// Back at an angle that is ready, the viewer shows it; the angle that stood in before it is older
+/// than the picture and does not come back on the next move.
+#[test]
+fn a_navigation_back_to_a_ready_angle_does_not_return_to_an_older_one() {
+    let (mut h, frames) = navigable(100);
+    let start = pixels(&mut h);
+    look_from(&mut h, 600);
+    frames.release();
+    frames.hold();
+    look_from(&mut h, 900);
+    assert!(pixels(&mut h) != start, "the angle that landed stands in");
+    look_from(&mut h, 100);
+    assert!(pixels(&mut h) == start, "the ready angle shows");
+    look_from(&mut h, -300);
+    assert!(pixels(&mut h) == start, "an older angle came back");
+}
+
+/// A side pane switched to another camera layer shows no picture until that camera's frame lands,
+/// not the last camera's: a press would act through one camera on the other's picture. Made
+/// active, a side pane with a picked camera keeps its picture while its own frame renders.
+#[test]
+fn a_side_pane_switched_to_another_camera_drops_the_last_cameras_picture() {
+    let frames = Arc::new(Held::default());
+    let (mut h, _) = harness_rendering(4, Some(frames.clone()));
+    let mut camera =
+        |x: i32| h.state_mut().session.execute("layer.newCamera", json!({"position": [x, 180, -300], "poi": [320, 180, 0]})).unwrap()["layer"].clone();
+    let (left, right) = (camera(100), camera(540));
+    let pick = |h: &mut Harness<'_, EffectcraftApp>, layer: &serde_json::Value| {
+        h.state_mut().session.execute("view.setPaneView", json!({"position": 0, "view": "activeCamera", "layer": layer})).unwrap();
+    };
+    pick(&mut h, &left);
+    settle(&mut h);
+    let pane = rect_of(&h, "viewer.pane.0");
+    let in_pane = |h: &Harness<'_, EffectcraftApp>| images(h).into_iter().filter(|(_, b)| pane.contains_rect(*b)).map(|(t, _)| t).collect::<Vec<_>>();
+    assert!(!in_pane(&h).is_empty(), "the pane draws the left camera's picture");
+    frames.hold();
+    pick(&mut h, &right);
+    h.run_steps(4);
+    assert!(in_pane(&h).is_empty(), "the pane draws the left camera's picture as the right camera's: {:?}", in_pane(&h));
+
+    frames.release();
+    settle(&mut h);
+    let picture = in_pane(&h);
+    assert!(!picture.is_empty(), "then the right camera's own");
+    frames.hold();
+    h.state_mut().session.execute("view.activatePane", json!({"position": 0})).unwrap();
+    h.run_steps(4);
+    assert_eq!(in_pane(&h), picture, "the pane made active lost its picture");
 }

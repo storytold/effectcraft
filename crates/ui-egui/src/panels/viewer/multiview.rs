@@ -241,7 +241,9 @@ pub(super) fn stand_in(app: &EffectcraftApp, ctx: &egui::Context, cid: ItemId) -
     let (comp, pos) = app.ui.viewer.shown_for?;
     // Only a picture of the active pane's own view: another view's would show Top while a press
     // acts through Left (the pane was switched, and its frame is still rendering).
-    (comp == cid.0 && pos != active).then(|| super::view::side_picture(ctx, cid, active, crate::app::viewer_frames::view_key(app.session.view_camera(cid))))
+    (comp == cid.0 && pos != active).then(|| {
+        super::view::side_picture(ctx, cid, active, crate::app::viewer_frames::view_key(app.session.view_override(cid), app.session.view_camera_layer(cid)))
+    })
 }
 
 /// The active pane's thin accent border while the layout shows more than one pane of comp `cid`,
