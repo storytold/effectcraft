@@ -320,6 +320,41 @@ fn imports_fcp7_xml_fcpxml_and_otio() {
     }
 }
 
+/// A colour matte fills the frame of a sequence with non-square pixels: its solid has the
+/// composition's pixel aspect, also when a sequence of the same size with square pixels uses the
+/// same matte. A square-pixel solid covered three quarters of a 4:3-pixel frame.
+#[test]
+fn a_generator_solid_has_its_sequences_pixel_aspect() {
+    let mut doc = fp::Project::new("Edit");
+    let matte = media(&mut doc, "Matte", "", filmcraft_media::MediaKind::Still, true, false, None);
+    let Some(fp::ItemKind::Media(m)) = doc.items.get_mut(&matte).map(|i| &mut i.kind) else { panic!("the matte") };
+    m.media = fp::MediaRef::Generator(filmcraft_media::Generator::ColorMatte { color: [1.0, 0.0, 0.0, 1.0] });
+    let mut sequence = |name: &str, par| {
+        let settings = fp::SequenceSettings { width: W, height: H, frame_rate: rate(), par, ..Default::default() };
+        let id = doc.new_sequence(name, settings, 1, 0, None);
+        let clip = item(&mut doc, matte, fp::TrackKind::Video, 0.0, 0.0, 2.0);
+        doc.sequence_mut(id).unwrap().video_tracks[0].items.push(clip);
+        id
+    };
+    let (square, wide) = (sequence("Square", (1, 1)), sequence("Wide", (4, 3)));
+    let nest = item(&mut doc, square, fp::TrackKind::Video, 2.0, 0.0, 2.0);
+    doc.sequence_mut(wide).unwrap().video_tracks[0].items.push(nest);
+    let (bytes, _) = fc::export(&doc, wide, fc::Format::Otio, &Default::default()).unwrap();
+    let (p, r) = import_doc(&bytes, "Wide.otio", &mut probe);
+    let mut aspects = vec![];
+    for cid in &r.all_comps {
+        let c = p.comp(*cid).unwrap();
+        for l in &c.layers {
+            if let LayerSource::Solid { item } = &l.source {
+                let ItemKind::Solid(s) = &p.item(*item).unwrap().kind else { panic!("not a solid") };
+                assert_eq!(s.pixel_aspect, c.pixel_aspect, "{}", p.item(*cid).unwrap().name);
+                aspects.push(c.pixel_aspect);
+            }
+        }
+    }
+    assert!(aspects.len() == 2 && aspects[0] != aspects[1], "one matte in each sequence: {aspects:?}");
+}
+
 /// A clip speed past what a layer's stretch supports (±1 % to ±9900 %) is held to it and named.
 /// Before, a speed of 1e6 gave a stretch of 1e-4 % and the layer and audio time divided by ~0
 /// (#3247).
