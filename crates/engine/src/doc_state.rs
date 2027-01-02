@@ -125,6 +125,11 @@ pub struct EditorState {
     /// Copied masks (Edit ▸ Copy with masks selected); Paste adds them to the selected layers.
     #[serde(skip)]
     pub mask_clipboard: Vec<effectcraft_project::PropGroup>,
+    /// Copied layer styles (Edit ▸ Copy with the Layer Styles group or a style selected).
+    /// A group whose match id is `layerStyles` is the whole group; otherwise each item is one style.
+    /// Paste replaces the same style on the selected layers, or the whole group.
+    #[serde(skip)]
+    pub style_clipboard: Vec<effectcraft_project::PropGroup>,
     /// Selected mask vertices (viewer Selection tool / pen).
     #[serde(default)]
     pub selected_vertices: Vec<VertexRef>,

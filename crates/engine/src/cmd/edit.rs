@@ -26,6 +26,7 @@ fn has_clip(s: &Session) -> std::result::Result<(), String> {
         && s.state.effect_clipboard.is_empty()
         && s.state.contents_clipboard.is_empty()
         && s.state.mask_clipboard.is_empty()
+        && s.state.style_clipboard.is_empty()
         && s.state.link_clipboard.is_none()
         && s.state.value_clipboard.is_empty()
     {
@@ -360,6 +361,7 @@ fn clear_clipboards(s: &mut Session) {
     s.state.effect_clipboard_cleared_layer_references = 0;
     s.state.contents_clipboard.clear();
     s.state.mask_clipboard.clear();
+    s.state.style_clipboard.clear();
     s.state.link_clipboard = None;
     s.state.value_clipboard.clear();
     s.state.keyframe_text = None;
@@ -406,6 +408,14 @@ fn capture_selection(s: &mut Session, p: &Value) -> Result<(Copied, Value)> {
     if !named && !effects.is_empty() {
         let r = s.execute("effect.copy", json!({}))?;
         return Ok((Copied::Rows("effects", effects), r));
+    }
+    // Layer Styles group or one style selected → copy those styles, not the layer (#1877).
+    if !named {
+        let styles = super::styles::selected_styles(s);
+        if !styles.is_empty() {
+            let r = s.execute("layer.style.copy", json!({}))?;
+            return Ok((Copied::Rows("styles", styles), r));
+        }
     }
     // Masks selected → copy them (not their layer), for Paste onto other layers (#2091), unless
     // a layer is named explicitly.
@@ -689,7 +699,7 @@ fn cut(s: &mut Session, p: &Value) -> Result<Value> {
         Copied::Rows(kind, rows) => super::prop_groups::cut_rows(s, kind, &rows),
         Copied::Layers(cid, ids) if cuts_layers => delete_layers(s, cid, ids, "edit.cut"),
         Copied::Text | Copied::Properties | Copied::Keys | Copied::Layers(..) => {
-            Err(super::bad("edit.cut", "copied; only layers, effects, masks and shape items can be cut"))
+            Err(super::bad("edit.cut", "copied; only layers, effects, layer styles, masks and shape items can be cut"))
         }
     }
 }
@@ -716,6 +726,9 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if !s.state.effect_clipboard.is_empty() {
         return s.execute("effect.paste", p.clone());
+    }
+    if !s.state.style_clipboard.is_empty() {
+        return s.execute("layer.style.paste", p.clone());
     }
     if !s.state.contents_clipboard.is_empty() {
         return super::prop_groups::paste_contents(s, p);
@@ -1136,7 +1149,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Cut",
             ["Edit"],
             Some("Cmd+X"),
-            "{layers?} (layers in selection order; keyframes, effects or shape items when they are selected)",
+            "{layers?} (layers in selection order; keyframes, effects, layer styles or shape items when they are selected)",
             layers_or_keys,
             cut
         ),
@@ -1145,7 +1158,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Copy",
             ["Edit"],
             Some("Cmd+C"),
-            "{layers?} (layers in selection order; keyframes, effects or shape items when they are selected)",
+            "{layers?} (layers in selection order; keyframes, effects, layer styles or shape items when they are selected)",
             layers_or_keys,
             copy
         ),
@@ -1173,7 +1186,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste",
             ["Edit"],
             Some("Cmd+V"),
-            "{} (layers above the topmost selected layer, in copy order; keyframes at the CTI, effects, shape items into the selected shape layers, or property links / expressions)",
+            "{} (layers above the topmost selected layer, in copy order; keyframes at the CTI, effects, layer styles, shape items into the selected shape layers, or property links / expressions)",
             has_clip,
             paste
         ),

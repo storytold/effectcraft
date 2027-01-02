@@ -7,11 +7,260 @@
 
 use effectcraft_project::build::Ids;
 use effectcraft_project::styles::{self as st, GROUP, STYLES};
-use effectcraft_project::{ItemId, Layer, LayerId, Uid};
+use effectcraft_project::{ItemId, Layer, LayerId, Node, PropGroup, Property, Uid};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, b_p, bad, f_p, has_comp, has_layers, layer_mut, layer_p, layers_p, str_p, time_p};
 use crate::{EngineError, Result, Session, cmd};
+
+/// Depth cap for walking a copied style group (hostile clipboard data).
+const MAX_STYLE_DEPTH: usize = 32;
+
+fn is_style_id(id: &str) -> bool {
+    STYLES.iter().any(|s| s.0 == id)
+}
+
+fn has_style_clip(s: &Session) -> std::result::Result<(), String> {
+    has_comp(s)?;
+    if s.state.style_clipboard.is_empty() { Err("no layer styles on the clipboard".into()) } else { Ok(()) }
+}
+
+/// Layer Styles groups or single styles selected on the active comp, top to bottom.
+/// A selected Layer Styles group is listed once; its children are not also listed.
+pub(crate) fn selected_styles(s: &Session) -> Vec<(LayerId, Uid)> {
+    let Some(c) = s.active_comp().filter(|_| !s.state.selected_props.is_empty()) else { return vec![] };
+    let mut out = vec![];
+    for l in &c.layers {
+        let Some(g) = l.layer_styles() else { continue };
+        if s.state.selected_props.contains(&(l.id, g.uid)) {
+            out.push((l.id, g.uid));
+            continue;
+        }
+        for child in g.groups() {
+            if is_style_id(&child.match_id) && s.state.selected_props.contains(&(l.id, child.uid)) {
+                out.push((l.id, child.uid));
+            }
+        }
+    }
+    out
+}
+
+/// Styles named by `style` / `styles` (match id, display name or uid), else the selection.
+fn styles_p(s: &Session, p: &Value, cmd: &str) -> Result<Vec<(LayerId, Uid)>> {
+    if p.get("style").is_some() || p.get("styles").is_some() {
+        let (cid, lid) = layer_p(s, p, cmd)?;
+        let layer = s.project.comp(cid).and_then(|c| c.layer(lid)).ok_or(EngineError::NoComp)?;
+        let g = layer.layer_styles().ok_or_else(|| bad(cmd, "the layer has no layer styles"))?;
+        let names: Vec<&Value> = match p.get("styles") {
+            Some(Value::Array(a)) => a.iter().collect(),
+            _ => p.get("style").into_iter().collect(),
+        };
+        if names.is_empty() {
+            return Err(bad(cmd, "no layer style named"));
+        }
+        let mut out = vec![];
+        for name in names {
+            let uid = match name {
+                Value::Number(n) => {
+                    let n = n.as_u64().unwrap_or(0);
+                    if n == g.uid { Some(g.uid) } else { g.groups().find(|x| x.uid == n && is_style_id(&x.match_id)).map(|x| x.uid) }
+                }
+                Value::String(name) if name == GROUP || name.eq_ignore_ascii_case("Layer Styles") => Some(g.uid),
+                Value::String(name) => {
+                    let id = st::style_id(name).unwrap_or(name.as_str());
+                    g.groups().find(|x| x.match_id == id || x.name.eq_ignore_ascii_case(name)).filter(|x| is_style_id(&x.match_id)).map(|x| x.uid)
+                }
+                _ => None,
+            }
+            .ok_or_else(|| bad(cmd, format!("no such layer style {name}")))?;
+            if !out.iter().any(|(_, u)| *u == uid) {
+                out.push((lid, uid));
+            }
+        }
+        return Ok(out);
+    }
+    let sel = selected_styles(s);
+    if sel.is_empty() {
+        return Err(bad(cmd, "select the Layer Styles group or a layer style"));
+    }
+    Ok(sel)
+}
+
+fn clear_other_clipboards(s: &mut Session) {
+    s.state.clipboard.clear();
+    s.state.key_clipboard.clear();
+    s.state.keyframe_text = None;
+    s.state.effect_clipboard.clear();
+    s.state.effect_clipboard_cleared_layer_references = 0;
+    s.state.contents_clipboard.clear();
+    s.state.mask_clipboard.clear();
+    s.state.link_clipboard = None;
+    s.state.value_clipboard.clear();
+    s.state.clip_is_keys = false;
+}
+
+fn copy(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "layer.style.copy";
+    let rows = styles_p(s, p, CMD)?;
+    // Named styles resolve through `layer_p`, which honours `comp`; the selection path uses the active comp.
+    let cid = if p.get("style").is_some() || p.get("styles").is_some() { layer_p(s, p, CMD)?.0 } else { s.active_comp_id().ok_or(EngineError::NoComp)? };
+    let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+    let mut groups = Vec::new();
+    for (lid, uid) in rows {
+        let layer = comp.layer(lid).ok_or(EngineError::NoComp)?;
+        let group = layer.props.find_group(uid).cloned().ok_or_else(|| bad(CMD, "the layer style no longer exists"))?;
+        if group.match_id != GROUP && !is_style_id(&group.match_id) {
+            return Err(bad(CMD, format!("unknown layer style `{}`", group.match_id)));
+        }
+        groups.push(group);
+    }
+    if groups.is_empty() {
+        return Err(bad(CMD, "select the Layer Styles group or a layer style"));
+    }
+    clear_other_clipboards(s);
+    let n = groups.len();
+    s.state.style_clipboard = groups;
+    s.copies = s.copies.wrapping_add(1);
+    Ok(json!({"styles": n}))
+}
+
+fn alloc_uid(next: &mut Uid, cmd: &str) -> Result<Uid> {
+    let v = *next;
+    *next = next.checked_add(1).ok_or_else(|| bad(cmd, "no more property ids"))?;
+    Ok(v)
+}
+
+fn reassign_uids(g: &mut PropGroup, next: &mut Uid, cmd: &str, depth: usize) -> Result<()> {
+    if depth > MAX_STYLE_DEPTH {
+        return Err(bad(cmd, "a copied layer style is nested too deeply"));
+    }
+    g.uid = alloc_uid(next, cmd)?;
+    for c in &mut g.children {
+        match c {
+            Node::Prop(p) => p.uid = alloc_uid(next, cmd)?,
+            Node::Group(child) => reassign_uids(child, next, cmd, depth + 1)?,
+        }
+    }
+    Ok(())
+}
+
+fn copy_anim(dst: &mut Property, src: &Property) {
+    dst.value = src.value.clone();
+    dst.keys = src.keys.clone();
+    dst.expr = src.expr.clone();
+}
+
+/// Keep the destination composition's Global Light on a pasted Layer Styles group.
+fn keep_dest_global_light(g: &mut PropGroup, gl: &st::GlobalLight) {
+    let Some(bo) = g.sub_mut(st::BLENDING) else { return };
+    if let Some(p) = bo.get_mut("globalLightAngle") {
+        copy_anim(p, &gl.angle);
+    }
+    if let Some(p) = bo.get_mut("globalLightAltitude") {
+        copy_anim(p, &gl.altitude);
+    }
+}
+
+fn insert_styles_group(layer: &mut Layer, group: PropGroup, cmd: &str) -> Result<()> {
+    if let Some(i) = layer.props.children.iter().position(|c| c.match_id() == GROUP) {
+        let slot = layer.props.children.get_mut(i).ok_or_else(|| bad(cmd, "the Layer Styles group is gone"))?;
+        *slot = group.into();
+        return Ok(());
+    }
+    let at = layer.props.children.iter().position(|c| c.match_id() == "transform").map(|i| i + 1).unwrap_or(layer.props.children.len());
+    layer.props.children.insert(at, group.into());
+    Ok(())
+}
+
+fn paste_whole_group(layer: &mut Layer, incoming: &PropGroup, gl: &st::GlobalLight, next: &mut Uid, cmd: &str) -> Result<Uid> {
+    let mut g = incoming.clone();
+    reassign_uids(&mut g, next, cmd, 0)?;
+    if g.sub(st::BLENDING).is_none() {
+        let bo = st::blending_options(&mut Ids(next), gl);
+        g.children.insert(0, bo.into());
+    }
+    keep_dest_global_light(&mut g, gl);
+    let uid = g.uid;
+    insert_styles_group(layer, g, cmd)?;
+    Ok(uid)
+}
+
+fn paste_one_style(layer: &mut Layer, incoming: &PropGroup, gl: &st::GlobalLight, next: &mut Uid, cmd: &str) -> Result<Uid> {
+    let id = incoming.match_id.as_str();
+    if !is_style_id(id) {
+        return Err(bad(cmd, format!("unknown layer style `{id}`")));
+    }
+    if layer.props.sub(GROUP).is_none() {
+        st::add_blending_options(layer, &mut Ids(next), gl).ok_or_else(|| bad(cmd, "no Blending Options"))?;
+    }
+    let mut g = incoming.clone();
+    reassign_uids(&mut g, next, cmd, 0)?;
+    let uid = g.uid;
+    let ls = layer.props.sub_mut(GROUP).ok_or_else(|| bad(cmd, "the layer has no layer styles"))?;
+    if let Some(i) = ls.children.iter().position(|c| c.match_id() == id) {
+        let slot = ls.children.get_mut(i).ok_or_else(|| bad(cmd, "the layer style is gone"))?;
+        *slot = g.into();
+    } else {
+        let order = STYLES.iter().position(|s| s.0 == id).ok_or_else(|| bad(cmd, format!("unknown layer style `{id}`")))?;
+        let at = ls.children.iter().position(|c| STYLES.iter().position(|s| s.0 == c.match_id()).is_some_and(|o| o > order)).unwrap_or(ls.children.len());
+        ls.children.insert(at, g.into());
+    }
+    if let Some(group) = layer.props.sub_mut(GROUP) {
+        group.enabled = true;
+    }
+    Ok(uid)
+}
+
+fn paste(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "layer.style.paste";
+    let clip = s.state.style_clipboard.clone();
+    if clip.is_empty() {
+        return Err(bad(CMD, "no layer styles on the clipboard"));
+    }
+    for g in &clip {
+        if g.match_id != GROUP && !is_style_id(&g.match_id) {
+            return Err(bad(CMD, format!("unknown layer style `{}`", g.match_id)));
+        }
+    }
+    let (cid, ids) = layers_p(s, p)?;
+    let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+    let targets: Vec<LayerId> = ids.into_iter().filter(|id| comp.layer(*id).is_some_and(|l| l.can_have_styles() && !l.switches.locked)).collect();
+    if targets.is_empty() {
+        return Err(bad(CMD, "select an unlocked layer that can have layer styles"));
+    }
+    let label = match clip.as_slice() {
+        [g] => format!("Paste {}", g.name),
+        _ => "Paste Layer Styles".to_string(),
+    };
+    let pasted = s.edit(&label, None, |proj, st| {
+        let gl = proj.comp(cid).ok_or(EngineError::NoComp)?.global_light.clone();
+        let mut next = proj.next_id;
+        let mut sel = vec![];
+        for lid in &targets {
+            let l = layer_mut(proj, cid, *lid)?;
+            if !l.can_have_styles() || l.switches.locked {
+                continue;
+            }
+            for g in &clip {
+                let uid = if g.match_id == GROUP { paste_whole_group(l, g, &gl, &mut next, CMD)? } else { paste_one_style(l, g, &gl, &mut next, CMD)? };
+                sel.push((*lid, uid));
+            }
+        }
+        if sel.is_empty() {
+            return Err(bad(CMD, "select an unlocked layer that can have layer styles"));
+        }
+        proj.next_id = next;
+        // Selection belongs to the active composition. Writing another comp's ids here would
+        // make the next Clear / Cut / Copy act on nothing in the open Timeline.
+        if st.active_comp == Some(cid) {
+            st.selected_layers = targets.clone();
+            st.selected_props = sel.clone();
+            st.selected_keys.retain(|k| !targets.contains(&k.layer));
+        }
+        Ok(sel)
+    })?;
+    Ok(json!({"styles": pasted.iter().map(|(_, u)| *u).collect::<Vec<_>>()}))
+}
 
 /// Selected (or given) layers that take layer styles.
 fn style_layers(s: &Session, p: &Value) -> Result<(ItemId, Vec<LayerId>)> {
@@ -243,6 +492,24 @@ pub fn specs() -> Vec<CommandSpec> {
             add
         ),
         cmd!("layer.style.remove", "Remove Layer Style", [], None, "{layer?, style: id|name|uid|layerStyles}", has_layers, remove),
+        cmd!(
+            "layer.style.copy",
+            "Copy Layer Styles",
+            [],
+            None,
+            "{layer?, style? | styles?: [uid|name]} (default: the selected Layer Styles group or styles)",
+            has_layers,
+            copy
+        ),
+        cmd!(
+            "layer.style.paste",
+            "Paste Layer Styles",
+            [],
+            None,
+            "{layers?} — replaces the same style, or the whole Layer Styles group, on unlocked layers that can have styles",
+            has_style_clip,
+            paste
+        ),
         cmd!("layer.style.toggle", "Toggle Layer Style", [], None, "{layer?, style: id|name|uid|layerStyles, value?}", has_layers, toggle),
         cmd!(
             "layer.style.globalLight",

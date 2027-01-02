@@ -288,10 +288,11 @@ fn cut_with_only_property_rows_that_copy_as_the_layer_keeps_the_layer() {
     let Rows { mut s, solid, .. } = every_row_kind();
     let shadow = group_uid(&s, solid, "layerStyles/dropShadow");
     select(&mut s, solid, shadow);
-    let (before, layers) = (serde_json::to_string(&*s.project).unwrap(), layer_ids(&s));
-    assert!(s.execute("edit.cut", json!({})).is_err());
+    let layers = layer_ids(&s);
+    s.execute("edit.cut", json!({})).unwrap();
     assert_eq!(layer_ids(&s), layers, "the layer stays");
-    assert_eq!(serde_json::to_string(&*s.project).unwrap(), before);
+    assert!(layer(&s, solid).props.group("layerStyles/dropShadow").is_none(), "Cut removes the copied Drop Shadow");
+    assert!(layer(&s, solid).props.group("layerStyles/stroke").is_some(), "Stroke was not copied, so it stays");
 }
 
 #[test]

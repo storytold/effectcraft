@@ -98,13 +98,34 @@ fn delete_with_the_layer_row_selected_still_removes_the_layer() {
     assert!(layer(&h, id).is_none(), "the layer is deleted");
 }
 
+/// Cut of a style row copies the style, removes it, and replaces the system clipboard.
+#[test]
+fn cut_of_a_style_row_removes_the_style_and_replaces_the_system_clipboard() {
+    let (mut h, id) = harness();
+    let shadow = group(&h, id, "layerStyles/dropShadow").unwrap();
+    let at = row_name(&h, shadow);
+    click(&mut h, at);
+    h.input_mut().events.push(Event::Cut);
+    h.step();
+    assert!(layer(&h, id).is_some(), "the layer stays");
+    assert!(group(&h, id, "layerStyles/dropShadow").is_none(), "the Drop Shadow is gone");
+    assert!(group(&h, id, "layerStyles/stroke").is_some(), "the Stroke stays");
+    let copied = h.output().platform_output.commands.iter().find_map(|c| match c {
+        egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+        _ => None,
+    });
+    assert!(copied.is_some_and(|t| t.contains("layer style")), "system clipboard names the copied style: {copied:?}");
+}
+
 /// A Cut that copies and then refuses still replaces the system clipboard, so that SVG left there
 /// is not what the next Paste inserts.
 #[test]
 fn a_refused_cut_that_copied_replaces_the_system_clipboard() {
     let (mut h, id) = harness();
-    let shadow = group(&h, id, "layerStyles/dropShadow").unwrap();
-    let at = row_name(&h, shadow);
+    let transform = group(&h, id, "transform").unwrap();
+    h.state_mut().ui.timeline.open_groups.insert(transform);
+    h.run_steps(2);
+    let at = row_name(&h, transform);
     click(&mut h, at);
     h.input_mut().events.push(Event::Cut);
     h.step();

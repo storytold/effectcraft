@@ -1110,6 +1110,7 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     s.state.keyframe_text = None;
     s.state.contents_clipboard.clear();
     s.state.mask_clipboard.clear();
+    s.state.style_clipboard.clear();
     s.state.link_clipboard = None;
     s.state.clip_is_keys = false;
     let n = groups.len();

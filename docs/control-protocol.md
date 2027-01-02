@@ -134,6 +134,11 @@ export formats, parity summary), `jobs.list` (Progress panel jobs, e.g. the back
 Every engine command is reachable through `engine.execute`, and every interactive widget of every
 panel registers an element id; both are enforced by `crates/ui-egui/tests/it/ui_agent_audit.rs`.
 
+`edit.copy` / `edit.paste` copy layer styles when the Layer Styles group or one style is selected
+in the Timeline (not the whole layer). `layer.style.copy` and `layer.style.paste` do the same
+explicitly. Paste replaces the same style on each unlocked layer that can have styles, or replaces
+the whole group; the destination composition keeps its Global Light.
+
 ### Waiting for a render
 
 On native desktop builds, `engine.execute` with `renderQueue.render` and `wait: true`
