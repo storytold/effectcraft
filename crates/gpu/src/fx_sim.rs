@@ -108,8 +108,20 @@ impl Items {
     }
 
     /// Add an item (`rec` = its fields, without the bounds) covering float bounds `bb`
-    /// (`None` or empty = skipped, as sim::raster).
-    pub(crate) fn push(&mut self, bb: Option<[f32; 4]>, rec: &[f32]) {
+    /// (`None` or empty = skipped, as sim::raster). `false` when it would take the data past
+    /// [`MAX_FLOATS`]: nothing is added then, and the caller draws on the CPU.
+    #[must_use]
+    pub(crate) fn push(&mut self, bb: Option<[f32; 4]>, rec: &[f32]) -> bool {
+        if !self.fits(bb) {
+            return false;
+        }
+        self.add(bb, rec);
+        true
+    }
+
+    /// [`Items::push`] without the check, for a caller that flushes full batches itself
+    /// ([`Items::data`] still refuses a batch past [`MAX_FLOATS`]).
+    pub(crate) fn add(&mut self, bb: Option<[f32; 4]>, rec: &[f32]) {
         let Some([x0, y0, x1, y1]) = self.bounds(bb) else { return };
         let i = (self.recs.len() / self.stride) as u32;
         let start = self.recs.len();
@@ -236,7 +248,9 @@ fn bubbles(e: &mut Enc, ctx: &EffectCtx, b: GBuf, geo: &effectcraft_effects::Buf
     let (w, h) = (b.img.width, b.img.height);
     let mut items = Items::new(12, w, h);
     for q in effectcraft_effects::bubble_list(ctx, geo) {
-        items.push(Some([q.x - q.r - 1.0, q.y - q.r - 1.0, q.x + q.r + 1.0, q.y + q.r + 1.0]), &[9.0, q.x, q.y, q.r, q.sx, q.sy]);
+        if !items.push(Some([q.x - q.r - 1.0, q.y - q.r - 1.0, q.x + q.r + 1.0, q.y + q.r + 1.0]), &[9.0, q.x, q.y, q.r, q.sx, q.sy]) {
+            return None;
+        }
     }
     let mut p = Params::default();
     p.u[1] = [0, (ctx.params.e("reflectionType") == 1) as u32, ctx.params.e("shadingType"), 0];
@@ -252,7 +266,9 @@ fn mercury(e: &mut Enc, ctx: &EffectCtx, b: GBuf, geo: &effectcraft_effects::Buf
     let mut items = Items::new(8, w, h);
     for q in effectcraft_effects::mercury_blobs(ctx, geo) {
         let ex = q.r * 2.0 * infl;
-        items.push(Some([q.x - ex, q.y - ex, q.x + ex, q.y + ex]), &[10.0, q.x, q.y, q.r]);
+        if !items.push(Some([q.x - ex, q.y - ex, q.x + ex, q.y + ex]), &[10.0, q.x, q.y, q.r]) {
+            return None;
+        }
     }
     let mut p = Params::default();
     p.f[0][0] = infl;
@@ -407,7 +423,11 @@ pub(crate) fn piece_pass(e: &mut Enc, b: GBuf, plan: &effectcraft_effects::Piece
         rec.extend([q.back as u32 as f32, q.back_mirror as f32]);
         match &mut ch {
             Some(ch) => ch.push(e, &front, Some(q.bbox), &rec),
-            None => items.push(Some(q.bbox), &rec),
+            None => {
+                if !items.push(Some(q.bbox), &rec) {
+                    return None;
+                }
+            }
         }
     }
     if let Some(ch) = ch {
@@ -465,4 +485,24 @@ fn caustics(e: &mut Enc, ctx: &EffectCtx, b: GBuf, geo: &effectcraft_effects::Bu
     let out = e.scratch(w, h);
     e.pixels("fxm_caustics", &p, &bottom, height.as_ref(), &out, sky.as_ref().map(|s| &s.0.0));
     Some(GBuf { img: out, ..b })
+}
+
+#[cfg(test)]
+mod items_tests {
+    use super::*;
+
+    /// A table that would pass `MAX_FLOATS` is refused item by item, before the item is added,
+    /// so it never holds more than the kernel can take.
+    #[test]
+    fn items_stop_at_the_kernel_data_budget() {
+        let mut items = Items::new(12, 32, 32);
+        let rec = [9.0f32; 8];
+        let mut pushed = 0usize;
+        while items.push(Some([0.0, 0.0, 31.0, 31.0]), &rec) {
+            pushed += 1;
+            assert!(pushed < MAX_FLOATS, "the budget never stopped the table");
+        }
+        assert!(pushed > 0 && pushed * 12 <= MAX_FLOATS, "{pushed}");
+        assert!(items.data().is_some(), "what was accepted fits");
+    }
 }
