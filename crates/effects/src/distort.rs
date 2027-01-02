@@ -6,7 +6,7 @@ use effectcraft_project::ParamUi;
 use effectcraft_raster::Image;
 use rayon::prelude::*;
 
-use crate::util::layer_rect;
+use crate::util::{gen_image, layer_rect};
 use crate::{Buf, EffectCtx, EffectSpec, num, p, popup, slider};
 
 pub(crate) fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
@@ -387,6 +387,18 @@ fn transform(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
+/// Whether a Corner Pin's horizon runs through the buffer although the whole layer lies in front of
+/// it: the room added to hold the corners, or what an earlier effect drew around the layer, reaches
+/// that far out. `quad` takes the unit square to the corners, `m` the buffer's pixels to where they
+/// are drawn. False for a crossed or folded pin, whose horizon runs through the layer.
+pub fn corner_pin_crosses_horizon(quad: &Mat3, m: &Mat3, [width, height]: [u32; 2]) -> bool {
+    let in_front = |m: &Mat3, w: f64, h: f64| {
+        let [gx, gy, g] = m.0[2];
+        [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)].into_iter().all(|(x, y)| gx * x + gy * y + g > 0.0)
+    };
+    in_front(quad, 1.0, 1.0) && !in_front(m, f64::from(width), f64::from(height))
+}
+
 fn corner_pin(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let (w, h) = (b.layer_w(ctx), b.layer_h(ctx));
     // The warped layer is drawn wherever the corners are, so grow the buffer to hold the quad;
@@ -408,9 +420,25 @@ fn corner_pin(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let quad = Mat3::square_to_quad(q);
     let o = b.to_px([0.0, 0.0]);
     let m = quad * Mat3::scale(vec2(1.0 / (w * b.scale), 1.0 / (h * b.scale))) * Mat3::translate(vec2(-o.0, -o.1));
-    let mut out = Image::new(b.img.width, b.img.height);
-    effectcraft_raster::composite_warp(&mut out, &b.img, &m, &Default::default());
-    b.img = out;
+    let (width, height) = (b.img.width, b.img.height);
+    b.img = match m.inverse() {
+        // The four corners of such a buffer don't bound its picture, and a plain divide by w would
+        // draw what lies behind the horizon mirrored.
+        Some(inv) if corner_pin_crosses_horizon(&quad, &m, [width, height]) => gen_image(width, height, |x, y| {
+            let p = vec2(x as f64 + 0.5, y as f64 + 0.5);
+            let [gx, gy, g] = inv.0[2];
+            if gx * p.x + gy * p.y + g <= 0.0 {
+                return [0.0; 4];
+            }
+            let s = inv.apply(p);
+            b.img.sample_bilinear(s.x, s.y)
+        }),
+        _ => {
+            let mut out = Image::new(width, height);
+            effectcraft_raster::composite_warp(&mut out, &b.img, &m, &Default::default());
+            out
+        }
+    };
     b
 }
 
@@ -581,6 +609,34 @@ mod tests {
         let ctx = EffectCtx { params: &params, time: 0.0, layer_size: [20.0, 10.0], seed: 3, adjustment: true, env: Default::default() };
         let o = crate::apply(s, &ctx, Buf { img: im, offset: [0.0, 0.0], scale: 1.0 });
         assert_eq!((o.img.width, o.img.height, o.offset), (20, 10, [0.0, 0.0]));
+    }
+
+    #[test]
+    fn a_corner_pin_draws_all_that_lies_in_front_of_its_horizon_and_nothing_else() {
+        // The left and right sides meet at (50, 75), so the pin's horizon is at y = 75. It lies 25 px
+        // above the layer, and the top corners take more room than that.
+        let s = crate::find("ec.distort.cornerpin").unwrap();
+        let pins = [("ul", [0.0, -50.0]), ("ur", [100.0, -50.0]), ("lr", [60.0, 50.0]), ("ll", [40.0, 50.0])];
+        let params = Params { values: pins.into_iter().map(|(k, v)| (k.to_string(), Value::Vec2(v))).collect() };
+        let ctx = EffectCtx { params: &params, time: 0.0, layer_size: [100.0, 100.0], seed: 3, adjustment: false, env: Default::default() };
+        // The layer alone, and with 80 px that an earlier effect drew around it: a plain divide by w
+        // would show those mirrored behind the horizon.
+        for reach in [0, 80] {
+            let img = Image::filled(100 + 2 * reach, 100 + 2 * reach, [1.0; 4]);
+            let o = crate::apply(s, &ctx, Buf { img, offset: [f64::from(reach); 2], scale: 1.0 });
+            for (i, px) in o.img.data.iter().enumerate() {
+                let (x, y) = (i % o.img.width as usize, i / o.img.width as usize);
+                let (x, y) = (x as f64 + 0.5 - o.offset[0], y as f64 + 0.5 - o.offset[1]);
+                let half_width = 0.4 * (75.0 - y);
+                // An edge fades out over a pixel of the layer, which is several pixels here.
+                if y.abs() < 49.0 && (x - 50.0).abs() < half_width - 1.0 {
+                    assert!(px[3] > 0.5, "reach {reach}: ({x}, {y}) of the layer is {}", px[3]);
+                }
+                if y > 75.0 {
+                    assert!(px[3] == 0.0, "reach {reach}: ({x}, {y}) behind the horizon is {}", px[3]);
+                }
+            }
+        }
     }
 
     #[test]
