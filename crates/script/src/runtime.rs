@@ -235,6 +235,20 @@ fn exec_on_keys(s: &mut Session, id: &str, mut params: J, targets: &J) -> Result
     s.execute_for_script(id, params).map_err(|e| e.to_string())
 }
 
+/// The home folder (for paths starting with `~`) and the program's own; reading or writing in them
+/// still goes through the file gate. None on the web, which has no file system.
+fn user_dirs() -> serde_json::Value {
+    #[cfg(target_arch = "wasm32")]
+    return json!(null);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(std::path::PathBuf::from);
+        // The folder EffectCraft runs from, which After Effects calls Support Files.
+        let startup = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.to_string_lossy().into_owned()));
+        json!({"startup": startup, "home": home.map(|h| h.to_string_lossy().into_owned())})
+    }
+}
+
 /// `__query(kind, json)` → JSON.
 fn native_query(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let kind = arg_string(args, 0, ctx)?;
@@ -244,8 +258,17 @@ fn native_query(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<Js
             "version": format!("26.0 (EffectCraft {})", env!("CARGO_PKG_VERSION")),
             "buildName": env!("CARGO_PKG_VERSION"),
             "scriptName": act.name,
+            // The file running now: the one `$.evalFile` is loading, else the script.
+            "fileName": act.loading.last().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| act.name.clone()),
+            // In After Effects' form, which scripts test with indexOf("Windows") / ("Mac").
+            "os": match std::env::consts::OS {
+                "windows" => "Windows/64 10.0",
+                "macos" => "Macintosh OS/64",
+                other => other,
+            },
             "allowFiles": act.session.prefs.scripting.allow_scripts_write_files,
             "projectDir": project_dir(&act.session),
+            "dirs": user_dirs(),
         })),
         _ => crate::model::query(&mut act.session, &kind, &a),
     });
@@ -435,6 +458,8 @@ fn native_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
         }
         let (s, host) = (&a.session, a.host);
         match op.as_str() {
+            // `new File("")` is no file, not the current folder.
+            "access" | "exists" | "isDir" if path.is_empty() => Ok(json!(false)),
             // Through the session's services, like the reads: hosts without a file system (the
             // browser's file table) answer for their own files.
             "access" => Ok(json!(s.services.exists(&check_access(s, host, &path, false)?.to_string_lossy()))),
@@ -468,13 +493,33 @@ fn native_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
                 s.services.write_file(&ps, &bytes).map_err(|e| format!("Unable to write {path}: {e}"))?;
                 Ok(json!(bytes.len()))
             }
+            // The disk refusing (no permission, no such file) answers false, for the script to handle.
+            "create" => {
+                let p = check_access(s, host, &path, true)?;
+                Ok(json!(s.services.write_file(&p.to_string_lossy(), &[]).is_ok()))
+            }
             "copy" => {
                 let src = check_access(s, host, &path, false)?;
                 let dst = check_access(s, host, &data, true)?;
                 // Copy the original bytes, not UTF-8-decoded script text.
-                let bytes = s.services.read_file(&src.to_string_lossy()).map_err(|e| format!("Unable to read {path}: {e}"))?;
-                s.services.write_file(&dst.to_string_lossy(), &bytes).map_err(|e| format!("Unable to write {data}: {e}"))?;
-                Ok(json!(true))
+                let copied = s.services.read_file(&src.to_string_lossy()).and_then(|bytes| s.services.write_file(&dst.to_string_lossy(), &bytes));
+                Ok(json!(copied.is_ok()))
+            }
+            // A new name in the same folder; never over something that is there. A link is renamed
+            // itself, not what it points to.
+            // shortcut: a name another program makes between the check and the rename is replaced;
+            // use a rename that refuses when the standard library has one.
+            "rename" => {
+                if data.is_empty() || data == "." || data == ".." || data.contains(['/', '\\', ':']) {
+                    return Ok(json!(false));
+                }
+                check_access(s, host, &path, true)?;
+                let p = std::path::Path::new(&path);
+                let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { return Ok(json!(false)) };
+                let dir = normalize(&dir.to_string_lossy());
+                let dst = dir.join(&data);
+                check_access(s, host, &dst.to_string_lossy(), true)?;
+                Ok(json!(dst.symlink_metadata().is_err() && std::fs::rename(dir.join(name), &dst).is_ok()))
             }
             "list" => {
                 let p = check_access_for(s, host, &path, false, true)?;
@@ -486,10 +531,17 @@ fn native_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
                 names.sort();
                 Ok(json!(names))
             }
+            // File.modified / created: [modified, created] in ms since 1970, null when unknown.
+            "times" => {
+                let Ok(p) = check_access(s, host, &path, false) else { return Ok(J::Null) };
+                let ms = |t: std::io::Result<std::time::SystemTime>| {
+                    t.ok().map(|t| t.duration_since(std::time::UNIX_EPOCH).map_or_else(|e| -(e.duration().as_millis() as f64), |d| d.as_millis() as f64))
+                };
+                Ok(std::fs::metadata(&p).map_or(J::Null, |m| json!([ms(m.modified()), ms(m.created())])))
+            }
             "mkdir" => {
                 let p = check_access(s, host, &path, true)?;
-                std::fs::create_dir_all(&p).map_err(|e| format!("Unable to create {path}: {e}"))?;
-                Ok(json!(true))
+                Ok(json!(std::fs::create_dir_all(&p).is_ok()))
             }
             "remove" => {
                 let p = check_access(s, host, &path, true)?;

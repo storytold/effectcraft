@@ -29,6 +29,15 @@ function __num(v, what) {
   if (typeof v === "boolean" || Number.isNaN(n)) throw __err((what || "value") + " must be a number");
   return n;
 }
+// ExtendScript paths starting with `~` are in the user's home folder.
+function __home(p) {
+  // A name without a folder is one in Folder.current.
+  if (p && !/^([\/\\~]|[A-Za-z]:)/.test(p)) { var c = __currentDir(); return c ? __join(c, p) : p; }
+  if (p !== "~" && p.indexOf("~/") !== 0 && p.indexOf("~\\") !== 0) return p;
+  var d = __get("app").dirs;
+  return d && d.home ? d.home.replace(/\\/g, "/").replace(/\/$/, "") + p.slice(1) : p;
+}
+
 function __str(v) {
   if (v === undefined || v === null) return "";
   if (v instanceof File || v instanceof Folder) return v.fsName;
@@ -149,8 +158,8 @@ var $ = {
   global: __ecGlobal,
   level: 0,
   engineName: "boa",
-  get fileName() { return __get("app").scriptName; },
-  get os() { return "EffectCraft"; },
+  get fileName() { return __get("app").fileName; },
+  get os() { return __get("app").os; },
   get version() { return "EffectCraft scripting"; },
   get locale() { return "en_US"; },
   // Evaluates the file in the global scope and returns its last value (`timeout` is ignored).
@@ -204,11 +213,21 @@ function __trimPathSeparators(path) {
   while (end > 0 && (path.charAt(end - 1) === "/" || path.charAt(end - 1) === "\\")) end--;
   return path.slice(0, end);
 }
+// AE gives fullName / absoluteURI / toString with "/" (fsName keeps the system form): scripts split on "/".
+function __uri(p) { return p.replace(/\\/g, "/"); }
 function __join(a, b) { return __trimPathSeparators(a) + "/" + b; }
+
+// File / Folder .rename(name): true when done, and the object then stands for the renamed one.
+function __rename(name) {
+  name = __str(name);
+  if (!JSON.parse(__file("rename", this.__path, name))) return false;
+  this.__path = __trimPathSeparators(this.__path).replace(/[^\/\\]*$/, "") + name;
+  return true;
+}
 
 function File(path) {
   if (!(this instanceof File)) return new File(path);
-  this.__path = path === undefined ? "" : __str(path);
+  this.__path = path === undefined ? "" : __home(__str(path));
   this.__buf = null;
   this.__mode = null;
   this.__pos = 0;
@@ -216,22 +235,27 @@ function File(path) {
   this.lineFeed = "Unix";
   this.error = "";
 }
+// File/Folder .modified and .created: a Date, or null for a missing file.
+function __fileTime(path, k) { var t = JSON.parse(__file("times", path)); return t && t[k] !== null ? new Date(t[k]) : null; }
 File.prototype = {
   constructor: File,
   get fsName() { return this.__path; },
-  get fullName() { return this.__path; },
-  get absoluteURI() { return this.__path; },
+  get fullName() { return __uri(this.__path); },
+  get absoluteURI() { return __uri(this.__path); },
   get name() { return this.__path.split(/[\/\\]/).pop(); },
   get displayName() { return this.name; },
   get path() { var p = this.__path.split(/[\/\\]/); p.pop(); return p.join("/"); },
   get parent() { return new Folder(this.path); },
   get exists() { return JSON.parse(__file("exists", this.__path)) === true; },
   get length() { return this.__buf !== null ? this.__buf.length : (this.exists ? JSON.parse(__file(this.encoding.toUpperCase() === "BINARY" ? "readBinary" : "read", this.__path)).length : 0); },
+  get modified() { return __fileTime(this.__path, 0); },
+  get created() { return __fileTime(this.__path, 1); },
   get eof() { return this.__buf === null || this.__pos >= this.__buf.length; },
-  toString: function () { return this.__path; },
+  toString: function () { return __uri(this.__path); },
   open: function (mode) {
     mode = (mode || "r").charAt(0).toLowerCase();
     this.__mode = mode;
+    this.__buf = null;  // stays so when opening fails
     this.__pos = 0;
     if (mode === "r" || mode === "e") {
       // Throws when the location is off limits (the scripting file gate).
@@ -246,7 +270,7 @@ File.prototype = {
       this.__pos = this.__buf.length;
     } else {
       // Check the gate now, like After Effects refusing to open a file for writing.
-      JSON.parse(__file("write", this.__path, ""));
+      if (!JSON.parse(__file("create", this.__path))) { this.error = "Unable to write the file"; return false; }
       this.__buf = "";
     }
     return true;
@@ -268,7 +292,7 @@ File.prototype = {
     return s;
   },
   write: function () {
-    if (this.__mode !== "w" && this.__mode !== "a" && this.__mode !== "e") throw __err("File is not open for writing");
+    if (this.__buf === null || (this.__mode !== "w" && this.__mode !== "a" && this.__mode !== "e")) { this.error = "File is not open for writing"; return false; }
     var s = Array.prototype.slice.call(arguments).map(__str).join("");
     this.__buf = this.__buf.substring(0, this.__pos) + s + this.__buf.substring(this.__pos + s.length);
     this.__pos += s.length;
@@ -286,8 +310,8 @@ File.prototype = {
     return true;
   },
   remove: function () { return JSON.parse(__file("remove", this.__path)); },
-  copy: function (to) { return JSON.parse(__file("copy", this.__path, __str(to))); },
-  rename: function () { throw __err("File.rename is not supported"); },
+  copy: function (to) { return JSON.parse(__file("copy", this.__path, __home(__str(to)))); },
+  rename: __rename,
   execute: function () { return JSON.parse(__file("execute", this.__path)); },
   openDlg: function (prompt, filter, multiSelect) { return __pickFile("open", prompt, filter, multiSelect, this.__path); },
   saveDlg: function (prompt, filter) { return __pickFile("save", prompt, filter, false, this.__path); },
@@ -308,11 +332,11 @@ File.openDialog = function (prompt, filter, multiSelect) { return __pickFile("op
 File.saveDialog = function (prompt, filter) { return __pickFile("save", prompt, filter, false); };
 File.decode = function (s) { return decodeURIComponent(s); };
 File.encode = function (s) { return encodeURIComponent(s); };
-File.fs = "EffectCraft";
+Folder.fs = File.fs = /mac/i.test($.os) ? "Macintosh" : /win/i.test($.os) ? "Windows" : "Unix";
 
 function Folder(path) {
   if (!(this instanceof Folder)) return new Folder(path);
-  this.__path = path === undefined ? "" : __str(path);
+  this.__path = path === undefined ? "" : __home(__str(path));
 }
 
 // ECMAScript's legacy case canonicalisation (what a `/i` regular expression compares with): the
@@ -345,17 +369,23 @@ function __globMatch(mask, name) {
 Folder.prototype = {
   constructor: Folder,
   get fsName() { return this.__path; },
-  get fullName() { return this.__path; },
-  get absoluteURI() { return this.__path; },
+  get fullName() { return __uri(this.__path); },
+  get absoluteURI() { return __uri(this.__path); },
   get name() { return __trimPathSeparators(this.__path).split(/[\/\\]/).pop(); },
   get displayName() { return this.name; },
   get path() { var p = __trimPathSeparators(this.__path).split(/[\/\\]/); p.pop(); return p.join("/"); },
   get parent() { return new Folder(this.path); },
   get exists() { return JSON.parse(__file("isDir", this.__path)) === true; },
-  toString: function () { return this.__path; },
+  get modified() { return __fileTime(this.__path, 0); },
+  get created() { return __fileTime(this.__path, 1); },
+  toString: function () { return __uri(this.__path); },
   create: function () { return JSON.parse(__file("mkdir", this.__path)); },
+  rename: __rename,
   remove: function () { return JSON.parse(__file("remove", this.__path)); },
+  // Opens the folder in the system's file browser (same gate and warning as File.execute).
+  execute: function () { return JSON.parse(__file("execute", this.__path)); },
   getFiles: function (mask) {
+    if (!this.exists) return null;  // as in After Effects: a missing folder lists as null, no error
     var names = JSON.parse(__file("list", this.__path));
     var out = [];
     for (var i = 0; i < names.length; i++) {
@@ -371,10 +401,24 @@ Folder.prototype = {
   selectDlg: function (prompt) { return __pickFile("folder", prompt, null, false, this.__path); },
 };
 Folder.selectDialog = function (prompt) { return __pickFile("folder", prompt, null, false); };
-Object.defineProperty(Folder, "current", { get: function () { var d = __get("app").projectDir; return d ? new Folder(d) : null; } });
+// Scripts set it (and read it back); unset, the project's folder, else the running script's.
+var __currentFolder = null;
+function __currentDir() {
+  if (__currentFolder) return __currentFolder.fsName;
+  // A script file's own folder, as in After Effects; else the project's.
+  var a = __get("app"), f = a.fileName || "", d = f.split(/[\/\\]/).slice(0, -1).join("/");
+  return /^([\/\\]|[A-Za-z]:).*\.jsx(bin)?$/i.test(f) ? d : a.projectDir || d;
+}
+Object.defineProperty(Folder, "current", {
+  get: function () { var d = __currentFolder ? "" : __currentDir(); return d ? new Folder(d) : __currentFolder; },
+  set: function (f) { __currentFolder = f === null || f === undefined ? null : f instanceof Folder ? f : new Folder(String(f)); },
+});
+function __userDir(k) { var d = __get("app").dirs; return d && d[k] ? new Folder(d[k]) : null; }
 Object.defineProperty(Folder, "temp", { get: function () { return null; } });
 Object.defineProperty(Folder, "desktop", { get: function () { return null; } });
 Object.defineProperty(Folder, "myDocuments", { get: function () { return null; } });
+Object.defineProperty(Folder, "startup", { get: function () { return __userDir("startup"); } });
+Object.defineProperty(Folder, "appPackage", { get: function () { return __userDir("startup"); } });
 
 // TCP sockets (behind Allow Scripts to Write Files and Access Network; see socket.rs).
 function Socket() {
@@ -448,6 +492,7 @@ Socket.prototype = {
   toString: function () { return "[object Socket]"; }
 };
 var system = { callSystem: function () { throw __err("scripts can't run system commands"); } };
+Object.defineProperty(system, "osName", { get: function () { return /mac/i.test($.os) ? "MacOS" : /win/i.test($.os) ? "Windows" : String($.os); } });
 
 // ------------------------------------------------------------------ helpers
 
