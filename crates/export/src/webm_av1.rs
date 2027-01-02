@@ -81,7 +81,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     let input = gops.first().input(job.project.settings.bit_depth);
     let render = |_: u64, img: effectcraft_raster::Image| input.pack(job, comp, &img, channels, w, h);
     let batch_frames = |ks| job.frames(comp, ks, render);
-    let beside = Beside::shared();
+    let beside = Beside::shared(job.output.format);
     // Parallel GOPs render their own frames; a single stream renders one batch ahead.
     let parallel = gops.parallel();
     let mut i = 0;

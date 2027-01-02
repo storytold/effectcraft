@@ -515,7 +515,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let codes = output_codes(&job.project.settings, channels);
     let total = st.total;
     let window = crate::admission::admit(job, comp, st.total);
-    let beside = if total > window.frames && !job.deferred() { Beside::shared() } else { &Beside::SERIAL };
+    let beside = if total > window.frames && !job.deferred() { Beside::shared(fmt) } else { &Beside::SERIAL };
     let make_encoder = || -> Result<Box<dyn VideoEncoder + '_>> {
         Ok(match fmt {
             OutputFormat::H264 => Box::new(H264::new(w, h, rate, job.output, codes, beside)?),

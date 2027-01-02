@@ -353,7 +353,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         let (color, a) = if limited { (encode_color(), encode_alpha()) } else { rayon::join(encode_color, encode_alpha) };
         Frame { ms: frame_ms(k), track: 1, key: color.key, prev_ms: (k > 0).then(|| frame_ms(k - 1)), data: color.data, alpha: a }
     };
-    let beside = Beside::shared();
+    let beside = Beside::shared(job.output.format);
     // Parallel GOPs render their own frames; a single stream renders one batch ahead.
     let parallel = gops.parallel();
     let mut i = 0;
