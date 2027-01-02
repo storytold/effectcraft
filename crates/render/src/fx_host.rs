@@ -7,11 +7,11 @@ use effectcraft_geom::{Mat3, Vec2, vec2};
 
 /// Layer parameters and audio for effects (see [`effectcraft_effects::EffectHost`]). What it
 /// hands out is in effect space (see [`effect_bounds`]): the other layer's for its pixels, the
-/// running layer's for its own frames and the comp scene. Set Channels aligns continuously
-/// rasterized text or shape pixels with the receiving layer through composition space, at the
-/// scale of the receiving layer's buffer and, in perspective, over the part of it the effect
-/// reads. With Stretch Layers to Fit, it gets them placed on a comp-sized canvas instead, which
-/// it scales into the receiving layer.
+/// running layer's for its own frames and the comp scene. Set Channels, Set Matte and Compound
+/// Arithmetic align continuously rasterized text or shape pixels with the receiving layer through
+/// composition space, at the scale of the receiving layer's buffer and, in perspective, over the
+/// part of it the effect reads. With their Stretch … to Fit on, they get them placed on a
+/// comp-sized canvas instead, which they scale into the receiving layer.
 pub(crate) struct FxHost<'r, 'a, 'c> {
     pub(crate) r: &'r Renderer<'a>,
     pub(crate) ctx: &'c EvalCtx<'a>,
@@ -125,10 +125,13 @@ impl FxHost<'_, '_, '_> {
         Some(self.pixels(&sub, self.ctx, other, buf, false, within))
     }
 
-    /// Whether the running effect's Stretch Layers to Fit (Set Channels, see
-    /// [`channels_in_comp_space`]) is on, as the effect reads it now.
+    /// Whether the running effect's Stretch … to Fit (see [`comp_space_stretch`]) is on, as the
+    /// effect reads it now.
     fn stretches_layers(&self) -> bool {
-        effect_param(self.layer, self.index, "stretchLayersToFit").is_some_and(|p| self.ctx.value(self.layer, p).as_bool())
+        let fx = self.layer.effects().and_then(|effects| effects.groups().nth(self.index));
+        fx.and_then(|fx| comp_space_stretch(&fx.kind))
+            .and_then(|id| effect_param(self.layer, self.index, id))
+            .is_some_and(|p| self.ctx.value(self.layer, p).as_bool())
     }
 }
 
@@ -144,8 +147,20 @@ fn translation(m: Mat3) -> Option<Vec2> {
     only_shifts.then(|| vec2(m.0[0][2] / w, m.0[1][2] / w))
 }
 
+/// The Stretch … to Fit parameter of an effect that reads text and shape layers where they are in
+/// the comp; `None` for every other effect.
+fn comp_space_stretch(effect: &GroupKind) -> Option<&'static str> {
+    let GroupKind::Effect { effect } = effect else { return None };
+    match effect.as_str() {
+        "ec.channel.setchannels" => Some("stretchLayersToFit"),
+        "ec.channel.setmatte" => Some("stretchMatteToFit"),
+        "ec.channel.compoundarithmetic" => Some("stretchSecondSourceToFit"),
+        _ => None,
+    }
+}
+
 pub(crate) fn channels_in_comp_space(effect: &GroupKind, source: &Layer) -> bool {
-    matches!(effect, GroupKind::Effect { effect } if effect == "ec.channel.setchannels") && matches!(source.source, LayerSource::Shape | LayerSource::Text)
+    comp_space_stretch(effect).is_some() && matches!(source.source, LayerSource::Shape | LayerSource::Text)
 }
 
 /// The comp's camera and first light relative to `layer`, in its layer pixels (see

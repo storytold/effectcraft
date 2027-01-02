@@ -594,7 +594,8 @@ pub fn fit_buffer(source: &crate::Buf, width: u32, height: u32, offset: [f64; 2]
 /// The layer chosen in layer parameter `id` fitted to `b` (see [`fit_layer`]), or a copy of
 /// `b`'s own pixels when none is chosen / available (After Effects' "self" behaviour).
 pub fn layer_or_self(ctx: &crate::EffectCtx, b: &crate::Buf, id: &str, masks_and_effects: bool, stretch: bool) -> Image {
-    match ctx.layer_param(id, masks_and_effects) {
+    let within = crate::buffer_extent(b.offset, b.scale, b.img.width, b.img.height);
+    match ctx.layer_param_within(id, masks_and_effects, within) {
         Some(o) => fit_layer(ctx, b, &o, stretch),
         None => b.img.clone(),
     }
