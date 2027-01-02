@@ -10,7 +10,7 @@ use effectcraft_project::{Layer, LayerId, LayerSource, Node, ParamUi, Property};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, b_p, bad, f_p, has_layers, layers_p, str_p};
+use super::{CommandSpec, b_p, bad, f_p, has_layers, layers_p, str_p, unlocked};
 use crate::{EngineError, KeyRef, Result, Session, cmd};
 
 /// Layers whose source has its own time (precomps and footage) can be remapped.
@@ -26,6 +26,13 @@ fn time_stretch(s: &mut Session, p: &Value) -> Result<Value> {
     let hold = str_p(p, "hold").unwrap_or("in").to_string();
     // `to`: stretch so the In (or Out) point lands on the current time, the other point held.
     let to = str_p(p, "to").map(str::to_string);
+    let command = match (reverse, to.as_deref()) {
+        (true, _) => "layer.timeReverse",
+        (_, Some("in")) => "layer.stretchInToTime",
+        (_, Some("out")) => "layer.stretchOutToTime",
+        _ => "layer.timeStretch",
+    };
+    let ids = unlocked(s, cid, ids, command)?;
     if to.as_deref().is_some_and(|t| t != "in" && t != "out") {
         return Err(bad("layer.timeStretch", "to: in|out"));
     }
@@ -102,6 +109,7 @@ fn source_secs(l: &Layer, t: Tick) -> f64 {
 
 fn enable_time_remap(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
+    let ids = unlocked(s, cid, ids, "layer.enableTimeRemap")?;
     let want = b_p(p, "value");
     let fd = s.project.comp(cid).ok_or(EngineError::NoComp)?.frame_duration();
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
@@ -185,6 +193,7 @@ pub(crate) fn disable_time_remap(s: &mut Session, layers: &[LayerId]) -> Result<
 /// Freeze Frame: time remapping holding the current source frame for the whole layer.
 fn freeze(s: &mut Session, p: &Value, last: bool) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
+    let ids = unlocked(s, cid, ids, if last { "layer.freezeOnLastFrame" } else { "layer.freezeFrame" })?;
     let cti = s.time();
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let (fd, cdur) = (comp.frame_duration(), comp.duration);

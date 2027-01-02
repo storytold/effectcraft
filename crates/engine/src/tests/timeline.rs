@@ -1858,6 +1858,38 @@ fn freeze_on_last_frame_extends_the_layer() {
     assert!((square_x(&s, 3.5) - hold).abs() < 1.5, "{}", square_x(&s, 3.5));
 }
 
+/// #2212: the Layer > Time commands must leave a locked layer alone, including in a batch.
+#[test]
+fn layer_time_commands_respect_locked_layers() {
+    for command in [
+        "layer.timeStretch",
+        "layer.stretchInToTime",
+        "layer.stretchOutToTime",
+        "layer.timeReverse",
+        "layer.enableTimeRemap",
+        "layer.freezeFrame",
+        "layer.freezeOnLastFrame",
+    ] {
+        let (mut s, locked) = precomp_setup();
+        let editable = s.execute("layer.addItem", json!({"item": "Inner"})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("time.set", json!({"time": 1.0})).unwrap();
+        s.execute("layer.setSwitch", json!({"layers": [locked], "switch": "locked", "value": true})).unwrap();
+        let layer = |s: &Session, id| s.active_comp().unwrap().layer(effectcraft_project::LayerId(id)).unwrap().clone();
+        let before = layer(&s, locked);
+        let other = layer(&s, editable);
+        let history = s.history.undo.len();
+        s.execute(command, json!({"layers": [locked, editable], "percent": 50})).unwrap();
+        assert!(layer(&s, locked) == before, "{command} changed a locked layer");
+        assert!(layer(&s, editable) != other, "{command} did not change the unlocked layer");
+        assert!(s.undo());
+        assert!(layer(&s, editable) == other);
+        let error = s.execute(command, json!({"layers": [locked], "percent": 50})).unwrap_err();
+        assert!(error.to_string().contains("locked"), "{command}: {error}");
+        assert_eq!(s.history.undo.len(), history);
+        assert!(layer(&s, locked) == before);
+    }
+}
+
 #[test]
 fn time_reverse_layer_plays_backwards_and_round_trips() {
     let (mut s, l) = precomp_setup();
