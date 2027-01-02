@@ -749,9 +749,13 @@ fn depth_of_field(e: &mut Enc, acc: &wgpu::Buffer, depth: &wgpu::Buffer, (w, h):
         init.extend_from_slice(&v.to_le_bytes());
     }
     let range = g.buffer_init(Some("adv3d radius range"), &init, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
-    let f0 = [dof.focus as f32, dof.aperture as f32, dof.blur_level as f32, scale as f32];
+    // The WGSL twin of `Dof::coc` takes the near and far strengths (aperture × Blur Level) and
+    // the radius in focus, all in output pixels.
+    let [near, far] = dof.blur_level.map(|l| (dof.aperture * l * scale * 0.5) as f32);
+    let slack = dof.blur_level.map(|l| ((dof.in_focus * l * scale * 0.5) as f32).to_bits());
+    let f0 = [dof.focus as f32, near, far, 0.0];
     let b = Binds { bufs: [None, Some(depth), None, None, Some(&radius), Some(&range), None], ..Default::default() };
-    dispatch(e, "radius_of", [w, h, 0, 0], f0, b, pixel_groups(w, h));
+    dispatch(e, "radius_of", [w, h, slack[0], slack[1]], f0, b, pixel_groups(w, h));
     let rb = read_buffer(e, &range, 16)?;
     let lo = f32::from_bits(u32::from_le_bytes([rb[0], rb[1], rb[2], rb[3]]));
     let hi = f32::from_bits(u32::from_le_bytes([rb[4], rb[5], rb[6], rb[7]]));

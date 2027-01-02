@@ -455,6 +455,30 @@ fn opening_a_wiggle_paths_without_spatial_phase_adds_it() {
     assert!(sp.uid >= next && s.project.next_id > sp.uid, "a fresh uid: {} (next {next})", sp.uid);
 }
 
+/// A camera saved before Focus Area Width and Near, Far Blur Level gets both, at their defaults
+/// and in their place, when the project opens; what it had keeps its value.
+#[test]
+fn opening_a_camera_without_the_newer_blur_options_adds_them() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"width": 400, "height": 300, "duration": 2})).unwrap();
+    let cam = effectcraft_project::LayerId(s.execute("layer.newCamera", json!({})).unwrap()["layer"].as_u64().unwrap());
+    s.execute("prop.set", json!({"layer": cam.0, "path": "cameraOptions/blurLevel", "value": 40})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    let options = |s: &Session| s.active_comp().unwrap().layer(cam).unwrap().props.group("cameraOptions").unwrap().clone();
+    let ids = |g: &effectcraft_project::PropGroup| g.children.iter().map(|c| c.match_id().to_string()).collect::<Vec<_>>();
+    let new = ids(&options(&s));
+    let mut old = effectcraft_project::Project::from_json(&s.project.to_file_json().unwrap()).unwrap();
+    let g = old.comp_mut(cid).unwrap().layer_mut(cam).unwrap().props.sub_mut("cameraOptions").unwrap();
+    g.children.retain(|c| !matches!(c.match_id(), "focusAreaWidth" | "splitBlurLevel"));
+    assert_eq!(g.children.len(), new.len() - 2);
+    s.replace_project(old, None);
+    let g = options(&s);
+    assert_eq!(ids(&g), new);
+    let value = |id: &str| g.get(id).unwrap().value.components();
+    assert_eq!((value("focusAreaWidth"), value("splitBlurLevel"), value("blurLevel")), (vec![0.0], vec![100.0, 100.0], vec![40.0]));
+    s.execute("prop.set", json!({"layer": cam.0, "path": "cameraOptions/focusAreaWidth", "value": 25})).unwrap();
+}
+
 /// The toolbar's Fill Options / Stroke Options change a selected shape layer's paint kind (#732):
 /// None switches the fill off, a gradient turns the Fill into a Gradient Fill that keeps its
 /// opacity, Solid Color turns it back, and a Stroke kind adds a stroke where there is none.

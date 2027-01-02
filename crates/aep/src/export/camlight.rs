@@ -67,6 +67,7 @@ pub(crate) fn plan_camera(layer: &Layer, comp_width: u32, what: &str, col: &mut 
         }
     }
     let iris_default = [
+        ("focusAreaWidth", 0.0),
         ("irisShape", 0.0),
         ("irisRotation", 0.0),
         ("irisRoundness", 0.0),
@@ -85,6 +86,10 @@ pub(crate) fn plan_camera(layer: &Layer, comp_width: u32, what: &str, col: &mut 
         if v.is_some_and(|v| (v - d).abs() > 1e-9) || has_keys_or_expr(layer, &format!("cameraOptions/{id}")) {
             col.lose(LossCategory::Cameras, format!("{what}: the camera's {id} is not written (not sampled)"));
         }
+    }
+    let split = !matches!(layer.props.prop("cameraOptions/splitBlurLevel").map(|p| &p.value), None | Some(Value::Vec2([100.0, 100.0])));
+    if split || has_keys_or_expr(layer, "cameraOptions/splitBlurLevel") {
+        col.lose(LossCategory::Cameras, format!("{what}: the camera's splitBlurLevel is not written (not sampled)"));
     }
     let dof = matches!(layer.props.prop("cameraOptions/dof").map(|p| &p.value), Some(Value::Bool(true)));
     CameraPlan {

@@ -20,12 +20,14 @@ const APERTURE_1920: f64 = 25.309_336_332_958_4;
 
 /// Camera Options: match name, project property id, kind (341, 342). Blur Level is a plain
 /// percentage as the exporter writes it (export read-back o1).
-const CAMERA: [(&str, &str, Kind); 5] = [
+const CAMERA: [(&str, &str, Kind); 7] = [
     ("ADBE Camera Zoom", "zoom", Kind::Number),
     ("ADBE Camera Depth of Field", "dof", Kind::EffectBool),
     ("ADBE Camera Focus Distance", "focusDistance", Kind::Number),
     ("ADBE Camera Aperture", "aperture", Kind::Number),
     ("ADBE Camera Blur Level", "blurLevel", Kind::Number),
+    ("ADBE Camera Focus Area Width", "focusAreaWidth", Kind::Number),
+    ("ADBE Camera Split Blur Level", "splitBlurLevel", Kind::Vec2),
 ];
 
 /// Light Options of a spot or point light (254, 343-345). Every light stores Casts Shadows as a

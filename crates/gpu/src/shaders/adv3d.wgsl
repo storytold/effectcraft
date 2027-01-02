@@ -81,7 +81,7 @@ fn resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 }
 
-// P.u0 = (width, height), P.f0 = (focus, aperture, blur level, scale)
+// P.u0 = (width, height, bits of the near / far radius in focus), P.f0 = (focus, near, far strength)
 @compute @workgroup_size(16, 16)
 fn radius_of(@builtin(global_invocation_id) id: vec3<u32>) {
     let w = P.u0.x;
@@ -93,11 +93,12 @@ fn radius_of(@builtin(global_invocation_id) id: vec3<u32>) {
     if (z >= BIG * 0.5) {
         z = 1.0e9;
     }
-    var coc = 0.0;
+    var r = 0.0;
     if (z > NEAR && P.f0.x > 0.0) {
-        coc = P.f0.y * abs(z - P.f0.x) / z * P.f0.z;
+        let far = z > P.f0.x;
+        let slack = bitcast<f32>(select(P.u0.z, P.u0.w, far));
+        r = clamp(select(P.f0.y, P.f0.z, far) * abs(z - P.f0.x) / z - slack, 0.0, MAX_RADIUS);
     }
-    let r = min(coc * P.f0.w * 0.5, MAX_RADIUS);
     radius[ix] = r;
     atomicMin(&range[0], bitcast<u32>(r));
     atomicMax(&range[1], bitcast<u32>(r));
