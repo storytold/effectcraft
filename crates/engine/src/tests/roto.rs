@@ -1435,6 +1435,10 @@ fn a_partially_failing_tracker_falls_back_to_the_classic_engine() {
     effectcraft_effects::roto::set_model(None);
     let r = r.unwrap();
     assert_eq!(r["frames"], 21, "{r}");
+    assert_eq!(r["summary"]["done"], 21, "{r}");
+    assert_eq!(r["summary"]["finished"], true, "{r}");
+    let note = r["summary"]["trackerNote"].as_str().expect("tracker fallback should be reported to the caller");
+    assert!(note.contains("layer frame 0") && note.contains("the tracker broke after emitting a frame"), "{note}");
     let st = st.unwrap();
     assert_ne!(st["source"], "tracker", "{st}");
     assert_eq!(st["tracker"]["frames"].as_object().unwrap().len(), 0);

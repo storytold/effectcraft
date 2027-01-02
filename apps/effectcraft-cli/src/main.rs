@@ -753,6 +753,7 @@ fn run(cmd: &str, args: &Args, json_out: bool) -> Result<(), Failure> {
             let _lock = project_lock::for_save(args)?;
             let mut b = backend(args, true)?;
             let r = b.exec(&id, params)?;
+            warn_roto_fallback(&id, &r);
             if let Some(e) = failed_render(&id, &r) {
                 return Err(Failure::Error(e));
             }
@@ -801,6 +802,7 @@ fn run(cmd: &str, args: &Args, json_out: bool) -> Result<(), Failure> {
             // the leading `<id>: `.
             for (n, (id, params)) in steps.into_iter().enumerate() {
                 let r = b.exec(&id, params).map_err(|e| Failure::Error(format!("{id}: {e} (step {n})")))?;
+                warn_roto_fallback(&id, &r);
                 if let Some(e) = failed_render(&id, &r) {
                     return Err(Failure::Error(format!("{id}: {e} (step {n})")));
                 }
@@ -1005,6 +1007,14 @@ fn positional<const N: usize>(args: &Args, usage: &str) -> Result<[String; N], F
         return usage_err(usage);
     }
     Ok(std::array::from_fn(|i| args.pos[i].clone()))
+}
+
+fn warn_roto_fallback(id: &str, result: &Value) {
+    if id == "roto.propagate"
+        && let Some(message) = result["summary"]["trackerNote"].as_str()
+    {
+        note!("warning: {message}");
+    }
 }
 
 /// `renderQueue.render` reports a failed item in its result, not as an error. Under `run`/`exec`

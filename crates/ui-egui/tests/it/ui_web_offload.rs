@@ -282,6 +282,41 @@ fn waiting_commands_reply_when_their_offloaded_job_ends() {
     assert_eq!(v["result"]["rendering"], true, "{v}");
 }
 
+/// A blocking Roto command returns the worker's terminal summary even after live progress
+/// disappears. Inject the tracker note at the wire boundary to avoid installing a global model.
+#[test]
+fn waiting_roto_propagation_returns_the_worker_summary() {
+    use effectcraft_engine::offload::WorkerReply;
+    use effectcraft_ui_egui::control::{Outcome, handle};
+
+    let off = Arc::new(Manual::default());
+    let mut s = Session { offload: Some(off.clone()), ..Default::default() };
+    s.execute("comp.new", json!({"width": 64, "height": 64, "duration": 1, "frameRate": 5})).unwrap();
+    s.execute("layer.newSolid", json!({"name": "S", "color": "#ff0000", "width": 64, "height": 64})).unwrap();
+    s.execute("roto.stroke", json!({"layer": "S", "frame": 0, "radius": 3, "points": [[20, 20], [40, 40]]})).unwrap();
+    let mut app = EffectcraftApp::new(s);
+    let request = ControlRequest::new("engine.execute", json!({"command": "roto.propagate", "params": {"layer": "S", "wait": true}})).0;
+    let Outcome::AwaitJobs(waiter) = handle(&mut app, &egui::Context::default(), &request, 0.0) else { panic!("expected a deferred propagation") };
+    let (job, inbox) = off.0.lock().unwrap().pop().unwrap();
+    let post: Post = std::rc::Rc::new(move |r| {
+        let mut wire = serde_json::to_value(r).unwrap();
+        if wire["type"] == "rotoSummary" {
+            wire["summary"]["trackerNote"] = json!("Tracker failed after requesting layer frame 0");
+        }
+        inbox.push(serde_json::from_value::<WorkerReply>(wire).unwrap());
+    });
+    effectcraft_engine::offload::run_request(&mut Session::default(), job, &post);
+    app.session.poll_offload();
+    assert!(!waiter.pending(&app));
+    let reply = waiter.finish(&mut app);
+    assert_eq!(reply["ok"], true, "{reply}");
+    let result = &reply["result"];
+    assert!(result["progress"].is_null());
+    assert_eq!(result["summary"]["finished"], true, "{result}");
+    assert_eq!(result["summary"]["done"], result["frames"]);
+    assert_eq!(result["summary"]["trackerNote"], "Tracker failed after requesting layer frame 0");
+}
+
 /// Completion errors belong to the waiting command's jobs, including when several
 /// different analyses complete in the same UI frame.
 #[test]
@@ -300,6 +335,7 @@ fn waiting_commands_report_only_their_own_completion_errors() {
             jobs: vec![job_id.into()],
             log_cursor: 1,
             render: None,
+            roto_summary: None,
         };
         let result = waiter().finish(&mut app);
         assert_eq!(result, json!({"ok": true, "result": {"running": false}}), "{kind:?}");
@@ -317,6 +353,14 @@ fn waiting_command_sees_its_error_after_the_completion_log_rolls_over() {
     app.session.offload_log = vec![(JobKind::Warp, None); 31];
     app.session.offload_log.push((JobKind::Track, Some("nothing was applied".into())));
     app.session.offload_log_start = 1;
-    let waiter = JobWaiter { command: "track.analyze".into(), params: json!({}), result: json!({}), jobs: vec!["track".into()], log_cursor: 32, render: None };
+    let waiter = JobWaiter {
+        command: "track.analyze".into(),
+        params: json!({}),
+        result: json!({}),
+        jobs: vec!["track".into()],
+        log_cursor: 32,
+        render: None,
+        roto_summary: None,
+    };
     assert_eq!(waiter.finish(&mut app), json!({"ok": false, "error": "nothing was applied"}));
 }
