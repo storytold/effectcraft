@@ -17,6 +17,9 @@ use super::layer::insert_layer;
 use super::{CommandSpec, b_p, bad, comp_id, f_p, has_comp, resolve_layer, resolve_layers_skipping, uint_fit};
 use crate::{EngineError, Result, Session, cmd};
 
+mod from_model;
+mod objects;
+
 fn arr(v: Vec3) -> [f64; 3] {
     [v.x, v.y, v.z]
 }
@@ -427,93 +430,10 @@ fn model_layers(s: &Session, p: &Value, comp: &Comp, cmd: &str) -> Result<Vec<La
     if ids.is_empty() || ids.iter().any(|id| !comp.layer(*id).is_some_and(|l| matches!(l.source, LayerSource::Model { .. }))) {
         return Err(bad(cmd, "select a 3D model layer"));
     }
+    if let Some(l) = ids.iter().filter_map(|id| comp.layer(*id)).find(|l| l.props.prop("geometryOptions/object").is_some_and(|p| p.value.as_enum() != 0)) {
+        return Err(bad(cmd, format!("`{}` shows one object of its model: select a layer that shows the whole model", l.name)));
+    }
     Ok(ids)
-}
-
-/// A camera or light found in a model: (name, world eye, world forward, the model data).
-enum FromModel {
-    Camera { name: String, eye: Vec3, fwd: Vec3, zoom: f64 },
-    Light { name: String, eye: Vec3, fwd: Vec3, light: effectcraft_model::ModelLight },
-}
-
-fn from_model(s: &mut Session, p: &Value, lights: bool) -> Result<Value> {
-    let cmd = if lights { "light.fromModel" } else { "camera.fromModel" };
-    let cid = comp_id(s, p)?;
-    let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
-    let ids = model_layers(s, p, &comp, cmd)?;
-    let env = Env::of(s, cid);
-    let ctx = env.ctx(&s.project, cid, &comp);
-    let mut found = vec![];
-    for id in &ids {
-        let l = comp.layer(*id).ok_or(EngineError::NoComp)?;
-        let LayerSource::Model { item } = l.source else { continue };
-        let Some(ItemKind::Footage(f)) = s.project.item(item).map(|i| &i.kind) else { continue };
-        let Some(m) = s.footage.model(item, f) else { return Err(bad(cmd, format!("can't read the model of `{}`", l.name))) };
-        let unit = l.props.sub("geometryOptions").map_or(1.0, |g| ctx.f(l, g, "unitScale", 1.0));
-        let to_world = ctx.world_matrix(l) * model_to_layer(unit);
-        for pl in m.placed(lights, None, 0.0) {
-            let w: Mat4 = to_world * pl.world;
-            let eye = w.apply(Vec3::ZERO);
-            let fwd = w.apply_vec(vec3(0.0, 0.0, -1.0)).normalize();
-            if lights {
-                let ml = m.lights[pl.index].clone();
-                found.push(FromModel::Light { name: ml.name.clone(), eye, fwd, light: ml });
-            } else {
-                let mc = &m.cameras[pl.index];
-                let zoom = match mc.projection {
-                    effectcraft_model::CameraProjection::Perspective { yfov, .. } => comp.height as f64 * 0.5 / (yfov * 0.5).tan(),
-                    // Orthographic cameras become perspective ones framing the same height.
-                    effectcraft_model::CameraProjection::Orthographic { .. } => effectcraft_geom::default_camera_zoom(comp.width as f64),
-                };
-                found.push(FromModel::Camera { name: mc.name.clone(), eye, fwd, zoom });
-            }
-        }
-    }
-    if found.is_empty() {
-        return Err(bad(cmd, if lights { "the model has no lights (KHR_lights_punctual)" } else { "the model has no cameras" }));
-    }
-    let made = s.edit(if lights { "Create Lights from 3D Model" } else { "Create Cameras from 3D Model" }, None, |proj, st| {
-        let mut made = vec![];
-        for f in &found {
-            let c = proj.comp(cid).cloned().ok_or(EngineError::NoComp)?;
-            let l = match f {
-                FromModel::Camera { name, eye, fwd, zoom } => {
-                    let mut l = build::layer(proj, &c, &c.unique_layer_name(name), LayerSource::Camera, (c.width, c.height), None);
-                    set(&mut l, "transform/position", KV::Vec3(arr(*eye)));
-                    set(&mut l, "transform/poi", KV::Vec3(arr(*eye + *fwd * *zoom)));
-                    set(&mut l, "cameraOptions/zoom", KV::Scalar(*zoom));
-                    set(&mut l, "cameraOptions/focusDistance", KV::Scalar(*zoom));
-                    l
-                }
-                FromModel::Light { name, eye, fwd, light } => {
-                    let kind = match light.kind {
-                        effectcraft_model::ModelLightKind::Directional => LightKind::Parallel,
-                        effectcraft_model::ModelLightKind::Point => LightKind::Point,
-                        effectcraft_model::ModelLightKind::Spot { .. } => LightKind::Spot,
-                    };
-                    let mut l = build::layer(proj, &c, &c.unique_layer_name(name), LayerSource::Light { kind }, (c.width, c.height), None);
-                    set(&mut l, "transform/position", KV::Vec3(arr(*eye)));
-                    set(&mut l, "transform/poi", KV::Vec3(arr(*eye + *fwd * c.width.max(c.height) as f64)));
-                    let col = light.color;
-                    set(&mut l, "lightOptions/color", KV::Color([col[0], col[1], col[2], 1.0]));
-                    // Intensity: 1 unit of the file (lux / candela) = 100%.
-                    set(&mut l, "lightOptions/intensity", KV::Scalar((light.intensity * 100.0).clamp(0.0, 1000.0)));
-                    if let effectcraft_model::ModelLightKind::Spot { inner, outer } = light.kind {
-                        set(&mut l, "lightOptions/coneAngle", KV::Scalar((outer * 2.0).to_degrees().clamp(0.0, 180.0)));
-                        set(&mut l, "lightOptions/coneFeather", KV::Scalar(((1.0 - inner / outer.max(1e-9)) * 100.0).clamp(0.0, 100.0)));
-                    }
-                    if let Some(r) = light.range {
-                        set(&mut l, "lightOptions/falloff", KV::Enum(1));
-                        set(&mut l, "lightOptions/falloffDistance", KV::Scalar(r * 100.0));
-                    }
-                    l
-                }
-            };
-            made.push(insert_layer(proj, st, cid, l)?.0);
-        }
-        Ok(made)
-    })?;
-    Ok(json!({"layers": made}))
 }
 
 /// Create Environment Light Background Layer: a layer showing the environment light's image as
@@ -580,18 +500,36 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Cameras from 3D Model",
             ["Layer", "Camera"],
             None,
-            "{comp?, layers?: 3D model layers (default selected)}",
+            "{comp?, layers?: 3D model layers (default selected)} → {layers, warnings: what the file could not carry}",
             has_comp,
-            |s, p| { from_model(s, p, false) }
+            from_model::cameras
         ),
         cmd!(
             "light.fromModel",
             "Create Lights from 3D Model",
             ["Layer", "Light"],
             None,
-            "{comp?, layers?: 3D model layers (default selected)}",
+            "{comp?, layers?: 3D model layers (default selected)} → {layers, warnings: what the file could not carry}",
             has_comp,
-            |s, p| { from_model(s, p, true) }
+            from_model::lights
+        ),
+        cmd!(
+            "layer.nullsFromModel",
+            "Create Nulls from 3D Model",
+            ["Layer", "Create"],
+            None,
+            "{comp?, layers?: 3D model layers (default selected), still?: also the objects that do not move (default false)}",
+            has_comp,
+            from_model::nulls
+        ),
+        cmd!(
+            "layer.objectsFromModel",
+            "Create Layers from 3D Model Objects",
+            ["Layer", "Create"],
+            None,
+            "{comp?, layers?: 3D model layers (default selected)} → {layers, warnings: what could not be kept}: a layer for each object, named, placed, parented and keyed as in the file; the model layer stays as their parent, with its video off",
+            has_comp,
+            objects::create
         ),
         cmd!(
             "light.controlWithCamera",

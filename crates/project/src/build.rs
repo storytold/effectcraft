@@ -805,6 +805,13 @@ pub fn model_geometry_options(ids: &mut Ids, unit_scale: f64, clips: &[String]) 
         .with(ids.prop("animationSpeed", "Animation Speed", Value::Scalar(100.0)).with_ui(ParamUi::Percent))
 }
 
+/// Geometry Options ▸ Object of a layer that shows object `shown` (1-based, 0 = all) of a model.
+pub fn model_object(ids: &mut Ids, objects: &[String], shown: u32) -> Property {
+    let mut opts: Vec<&str> = vec!["All Objects"];
+    opts.extend(objects.iter().map(String::as_str));
+    ids.prop("object", "Object", Value::Enum(shown)).with_ui(popup(&opts))
+}
+
 /// Geometry Options of a primitive layer (pixels).
 pub fn primitive_geometry_options(ids: &mut Ids, kind: crate::PrimitiveKind) -> PropGroup {
     use crate::PrimitiveKind as K;

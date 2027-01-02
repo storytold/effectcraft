@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use effectcraft_geom::{Vec3, vec3};
 use effectcraft_keyframe::Value as KV;
-use effectcraft_project::{Footage, FootageKind, GroupKind, ItemId, Layer, LayerId, LayerSource, LightKind, Project};
+use effectcraft_project::{Footage, FootageKind, GroupKind, ItemId, ItemKind, Layer, LayerId, LayerSource, LightKind, Project};
 use effectcraft_render::three_d::camera::{is_two_node, layer_frame};
 use effectcraft_render::{EvalCtx, FootageSource, RenderOpts};
 use effectcraft_time::{FrameRate, Tick};
@@ -433,10 +433,11 @@ const RIGGED: &str = r#"{
   ]}}
 }"#;
 
-fn rigged_model(s: &mut Session) -> u64 {
+/// [`RIGGED`], written as `name` in the temporary folder.
+fn rigged_model(s: &mut Session, name: &str) -> u64 {
     let dir = std::env::temp_dir().join(format!("ec-rig3d-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("rigged.gltf");
+    let path = dir.join(name);
     std::fs::write(&path, RIGGED).unwrap();
     let r = s.execute("layer.newModel", json!({"path": path.to_string_lossy()})).unwrap();
     r["layer"].as_u64().unwrap()
@@ -445,7 +446,7 @@ fn rigged_model(s: &mut Session) -> u64 {
 #[test]
 fn cameras_and_lights_from_model() {
     let mut s = session();
-    let model = rigged_model(&mut s);
+    let model = rigged_model(&mut s, "rigged.gltf");
     let m = layer_in(&s, cid(&s), model);
     let unit = m.props.prop("geometryOptions/unitScale").unwrap().value.as_f64();
     let pos = v3(&m, "transform/position");
@@ -523,4 +524,391 @@ fn environment_background_draws_the_sky_through_the_camera() {
     assert_eq!(json["environment_background"], Value::Bool(true));
     s.execute("edit.undo", json!({})).unwrap();
     assert!(s.active_comp().unwrap().layer(bg.id).is_none());
+}
+
+// ---------------------------------------------------------------- layers that follow a model's animation
+
+/// Writes `doc` and its buffer `bin` as the .glb file `name` in the temporary folder.
+fn write_glb(name: &str, doc: &Value, mut bin: Vec<u8>) -> std::path::PathBuf {
+    let mut text = doc.to_string().into_bytes();
+    text.resize(text.len().next_multiple_of(4), b' ');
+    bin.resize(bin.len().next_multiple_of(4), 0);
+    let mut glb = b"glTF".to_vec();
+    for v in [2, 12 + 8 + text.len() + 8 + bin.len(), text.len()] {
+        glb.extend((v as u32).to_le_bytes());
+    }
+    glb.extend(b"JSON");
+    glb.extend(&text);
+    glb.extend((bin.len() as u32).to_le_bytes());
+    glb.extend(b"BIN\0");
+    glb.extend(&bin);
+    let dir = std::env::temp_dir().join(format!("ec-rig3d-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, glb).unwrap();
+    path
+}
+
+/// A scene as Blender writes it: every object's movement in a clip of its own. The box slides
+/// (clip 1); the camera slides and tips over with a lamp on it (clip 2, 1 s); the rock stays.
+fn animated_scene(s: &mut Session, name: &str) -> u64 {
+    let floats: Vec<f32> = [
+        &[0.0, 1.0][..],                                      // times
+        &[0.0, 0.0, 0.0, 0.0, 2.0, 0.0],                      // box: up 2
+        &[0.0, 0.0, 5.0, 4.0, 0.0, 5.0],                      // camera: right 4
+        &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.5, 0.75f32.sqrt()], // camera: rolls 60 degrees
+    ]
+    .concat();
+    let bin: Vec<u8> = floats.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let view = |at: usize, len: usize| json!({"buffer": 0, "byteOffset": at * 4, "byteLength": len * 4});
+    let accessor =
+        |view: usize, count: usize, kind: &str| json!({"bufferView": view, "componentType": 5126, "count": count, "type": kind, "min": [0], "max": [1]});
+    let sampler = |out: usize| json!({"input": 0, "output": out, "interpolation": "LINEAR"});
+    let mut scene = json!({
+        "asset": {"version": "2.0"},
+        "scenes": [{"nodes": [0, 1, 2]}],
+        "nodes": [
+            {"name": "Box"},
+            {"name": "ShotCam", "camera": 0, "translation": [0, 0, 5], "children": [3]},
+            {"name": "Rock", "translation": [1, 0, 0]},
+            {"name": "Lamp", "extensions": {"KHR_lights_punctual": {"light": 0}}}
+        ],
+        "cameras": [{"type": "perspective", "name": "Shot", "perspective": {"yfov": 0.6, "znear": 0.1}}],
+        "extensions": {"KHR_lights_punctual": {"lights": [{"type": "spot", "name": "Lamp", "spot": {"outerConeAngle": 0.4}}]}},
+        "extensionsRequired": ["KHR_lights_punctual"],
+        "buffers": [{"byteLength": bin.len()}],
+        "bufferViews": [view(0, 2), view(2, 6), view(8, 6), view(14, 8)],
+        "accessors": [accessor(0, 2, "SCALAR"), accessor(1, 2, "VEC3"), accessor(2, 2, "VEC3"), accessor(3, 2, "VEC4")],
+        "animations": [
+            {"name": "BoxAction", "samplers": [sampler(1)], "channels": [{"sampler": 0, "target": {"node": 0, "path": "translation"}}]},
+            {"name": "ShotCamAction", "samplers": [sampler(2), sampler(3)], "channels": [
+                {"sampler": 0, "target": {"node": 1, "path": "translation"}},
+                {"sampler": 1, "target": {"node": 1, "path": "rotation"}}
+            ]}
+        ]
+    });
+    for a in scene["accessors"].as_array_mut().unwrap().iter_mut().skip(1) {
+        a.as_object_mut().unwrap().retain(|k, _| k != "min" && k != "max");
+    }
+    let path = write_glb(name, &scene, bin);
+    s.execute("layer.newModel", json!({"path": path.to_string_lossy()})).unwrap()["layer"].as_u64().unwrap()
+}
+
+/// World (eye, forward, down) of a layer at `t` seconds.
+fn seen_at(s: &Session, id: u64, t: f64) -> (Vec3, Vec3, Vec3) {
+    let c = cid(s);
+    let comp = s.project.comp(c).unwrap();
+    layer_frame(&EvalCtx::new(&s.project, c, comp, Tick::from_seconds_f64(t)), comp.layer(LayerId(id)).unwrap())
+}
+
+#[test]
+fn a_models_camera_and_light_arrive_with_their_moves() {
+    let mut s = session();
+    let model = animated_scene(&mut s, "camera-move.glb");
+    let unit = layer_in(&s, cid(&s), model).props.prop("geometryOptions/unitScale").unwrap().value.as_f64();
+    // The layer plays the box's clip; the camera moves in the other one.
+    let cam = s.execute("camera.fromModel", json!({"layers": [model]})).unwrap()["layers"][0].as_u64().unwrap();
+    let (start, ..) = seen_at(&s, cam, 0.0);
+    let (half, fwd, down) = seen_at(&s, cam, 0.5);
+    assert!((half - start - vec3(2.0 * unit, 0.0, 0.0)).length() < 0.01, "{start:?} {half:?}");
+    assert!((fwd - vec3(0.0, 0.0, 1.0)).length() < 1e-3, "{fwd:?}");
+    // Half of a 60 degree roll: the picture's down is 30 degrees off, to one side.
+    assert!((down.y - 30f64.to_radians().cos()).abs() < 1e-3 && down.x.abs() > 0.4, "{down:?}");
+    // The layer loops, so the camera jumps back with it and doesn't sweep back between frames.
+    let (end, ..) = seen_at(&s, cam, 0.99);
+    assert!(end.x - start.x > 3.5 * unit, "{end:?}");
+    assert!((seen_at(&s, cam, 1.5).0 - half).length() < 0.01);
+    // The lamp on the camera goes where the camera goes and shines where it looks.
+    let lamp = s.execute("light.fromModel", json!({"layers": [model]})).unwrap()["layers"][0].as_u64().unwrap();
+    for t in [0.0, 0.5, 0.99] {
+        let (at, aim, _) = seen_at(&s, lamp, t);
+        let (eye, fwd, _) = seen_at(&s, cam, t);
+        assert!((at - eye).length() < 0.01 && (aim - fwd).length() < 1e-3, "{t}: {at:?} {eye:?} {aim:?}");
+    }
+}
+
+#[test]
+fn a_camera_follows_the_layers_animation_settings() {
+    let mut s = session();
+    let model = animated_scene(&mut s, "camera-settings.glb");
+    let set =
+        |s: &mut Session, name: &str, v: Value| s.execute("prop.set", json!({"layer": model, "path": format!("geometryOptions/{name}"), "value": v})).unwrap();
+    let camera = |s: &mut Session| s.execute("camera.fromModel", json!({"layers": [model]})).unwrap()["layers"][0].as_u64().unwrap();
+    set(&mut s, "loopAnimation", json!(false));
+    set(&mut s, "animationSpeed", json!(200));
+    let cam = camera(&mut s);
+    let at = |s: &Session, id: u64, t: f64| seen_at(s, id, t).0;
+    let end = at(&s, cam, 1.9);
+    assert!((at(&s, cam, 0.5) - end).length() < 0.01, "at double speed the move is over after half a second");
+    assert!((at(&s, cam, 0.25) - end).length() > 1.0);
+    let keys = layer_in(&s, cid(&s), cam).props.prop("transform/position").unwrap().keys.len();
+    assert!(keys < 20, "the still end has no keys: {keys}");
+    // Without an animation the model stands still, and so does the camera.
+    set(&mut s, "animation", json!(0));
+    let still = camera(&mut s);
+    assert!(!layer_in(&s, cid(&s), still).props.any_animated());
+}
+
+#[test]
+fn nulls_follow_the_objects_that_move() {
+    let mut s = session();
+    let model = animated_scene(&mut s, "objects.glb");
+    let unit = layer_in(&s, cid(&s), model).props.prop("geometryOptions/unitScale").unwrap().value.as_f64();
+    let made = |s: &Session, r: &Value| -> Vec<Layer> { r["layers"].as_array().unwrap().iter().map(|v| layer_in(s, cid(s), v.as_u64().unwrap())).collect() };
+    let r = s.execute("layer.nullsFromModel", json!({"layers": [model]})).unwrap();
+    let nulls = made(&s, &r);
+    assert_eq!(nulls.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Box"]);
+    let pos = |t: f64| Vec3::from(nulls[0].props.prop("transform/position").unwrap().value_at(Tick::from_seconds_f64(t)).as_vec3());
+    // Up in the model is up on screen.
+    assert!((pos(0.5) - pos(0.0) - vec3(0.0, -unit, 0.0)).length() < 0.01);
+    // What is parented to it at 0, 0, 0 is on the object.
+    let c = cid(&s);
+    let ctx = EvalCtx::new(&s.project, c, s.project.comp(c).unwrap(), Tick::from_seconds_f64(0.5));
+    assert!((ctx.world_matrix(&nulls[0]).apply(Vec3::ZERO) - pos(0.5)).length() < 1e-6);
+    // An upright object gives an upright null: text parented to it faces the viewer.
+    assert!(close3(v3(&nulls[0], "transform/orientation"), [0.0; 3], 1e-6) && close3(v3(&nulls[0], "transform/scale"), [100.0; 3], 1e-6));
+    let r = s.execute("layer.nullsFromModel", json!({"layers": [model], "still": true})).unwrap();
+    assert!(made(&s, &r).iter().any(|l| l.name == "Rock"));
+    // The rigged scene has nothing that moves.
+    let still = rigged_model(&mut s, "rigged-still.gltf");
+    let e = s.execute("layer.nullsFromModel", json!({"layers": [still]})).unwrap_err().to_string();
+    assert!(e.contains("nothing in the model moves"), "{e}");
+}
+
+#[test]
+fn nulls_follow_a_moved_layer_and_a_mirrored_object() {
+    let mut s = session();
+    let model = animated_scene(&mut s, "moved-layer.glb");
+    s.execute("prop.set", json!({"layer": model, "path": "transform/scale", "value": [-100, 100, 100]})).unwrap();
+    s.execute("prop.addKey", json!({"layer": model, "path": "transform/position", "time": 0, "value": [0, 0, 0]})).unwrap();
+    s.execute("prop.addKey", json!({"layer": model, "path": "transform/position", "time": 1, "value": [80, 0, 0]})).unwrap();
+    // The rock stays where it is in the file, but the layer moves, and the rock with it.
+    let r = s.execute("layer.nullsFromModel", json!({"layers": [model]})).unwrap();
+    let c = cid(&s);
+    let null = r["layers"].as_array().unwrap().iter().map(|v| layer_in(&s, c, v.as_u64().unwrap())).find(|l| l.name == "Rock").unwrap();
+    let at = |t: f64, p: Vec3| EvalCtx::new(&s.project, c, s.project.comp(c).unwrap(), Tick::from_seconds_f64(t)).world_matrix(&null).apply(p);
+    let o = Vec3::ZERO;
+    assert!((at(1.0, o) - at(0.0, o) - vec3(80.0, 0.0, 0.0)).length() < 0.01);
+    // A mirrored object's three axes turn the other way round, and the null's with them.
+    let axis = |v: Vec3| at(0.0, v) - at(0.0, o);
+    assert!(axis(vec3(1.0, 0.0, 0.0)).cross(axis(vec3(0.0, 1.0, 0.0))).dot(axis(vec3(0.0, 0.0, 1.0))) < 0.0);
+}
+
+#[test]
+fn what_a_3d_file_leaves_out_is_said() {
+    let mut s = session();
+    let model = animated_scene(&mut s, "left-out.glb");
+    let LayerSource::Model { item } = layer_in(&s, cid(&s), model).source else { panic!() };
+    let said = |s: &mut Session, cmd: &str, p: Value| s.execute(cmd, p).unwrap()["warnings"].to_string();
+    // The layer's reply names the commands that get the rest.
+    let new = said(&mut s, "layer.newModel", json!({"item": item.0}));
+    assert!(new.contains("camera.fromModel") && new.contains("light.fromModel") && new.contains("geometryOptions/animation"), "{new}");
+    assert!(!new.contains("KHR_lights_punctual"), "the lights are read: {new}");
+    // And theirs name what no 3D file brings.
+    assert!(said(&mut s, "camera.fromModel", json!({"layers": [model]})).contains("cameraOptions/zoom"));
+    assert!(said(&mut s, "light.fromModel", json!({"layers": [model]})).contains("lightOptions"));
+}
+
+// ---------------------------------------------------------------- a layer per object
+
+/// Writes `nodes` (each showing a triangle where it has `"mesh": 0`, a larger one for 1), with a clip for each
+/// node of `grows`, in which it grows from nothing to full size in 1 s, as `name` in the temporary folder.
+fn write_objects(name: &str, nodes: Value, roots: Value, grows: &[usize]) -> std::path::PathBuf {
+    let floats: [f32; 17] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let larger: [f32; 9] = [0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 2.0, 0.0];
+    let bin: Vec<u8> = floats.iter().chain(&larger).flat_map(|v| v.to_le_bytes()).collect();
+    let clip =
+        |n: usize| json!({"name": "Grow", "samplers": [{"input": 1, "output": 2}], "channels": [{"sampler": 0, "target": {"node": n, "path": "scale"}}]});
+    let doc = json!({
+        "asset": {"version": "2.0"}, "scenes": [{"nodes": roots}], "nodes": nodes,
+        "cameras": [{"type": "perspective", "perspective": {"yfov": 0.7, "znear": 0.1}}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}, {"primitives": [{"attributes": {"POSITION": 3}}]}],
+        "buffers": [{"byteLength": bin.len()}],
+        "bufferViews": [
+            {"buffer": 0, "byteLength": 36}, {"buffer": 0, "byteOffset": 36, "byteLength": 8}, {"buffer": 0, "byteOffset": 44, "byteLength": 24},
+            {"buffer": 0, "byteOffset": 68, "byteLength": 36}
+        ],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},
+            {"bufferView": 1, "componentType": 5126, "count": 2, "type": "SCALAR", "min": [0], "max": [1]},
+            {"bufferView": 2, "componentType": 5126, "count": 2, "type": "VEC3"},
+            {"bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [2, 2, 0]}
+        ],
+        "animations": grows.iter().copied().map(clip).collect::<Vec<_>>()
+    });
+    write_glb(name, &doc, bin)
+}
+
+fn objects_scene(s: &mut Session, name: &str, nodes: Value, roots: Value, grows: &[usize]) -> u64 {
+    let path = write_objects(name, nodes, roots, grows);
+    s.execute("layer.newModel", json!({"path": path.to_string_lossy()})).unwrap()["layer"].as_u64().unwrap()
+}
+
+fn separate(s: &mut Session, model: u64) -> Vec<Layer> {
+    let r = s.execute("layer.objectsFromModel", json!({"layers": [model]})).unwrap();
+    r["layers"].as_array().unwrap().iter().map(|v| layer_in(s, cid(s), v.as_u64().unwrap())).collect()
+}
+
+/// Where point `p` of a model's node, in its own space, is in the comp when its layer draws it.
+fn drawn_at(s: &Session, id: LayerId, p: Vec3) -> Vec3 {
+    let c = cid(s);
+    let comp = s.project.comp(c).unwrap();
+    let l = comp.layer(id).unwrap();
+    let unit = l.props.prop("geometryOptions/unitScale").unwrap().value.as_f64();
+    let ctx = EvalCtx::new(&s.project, c, comp, Tick::ZERO);
+    (ctx.world_matrix(l) * effectcraft_render::three_d::adv::scene::model_to_layer(unit)).apply(p)
+}
+
+#[test]
+fn a_models_objects_become_layers_that_stay_where_they_were() {
+    let mut s = session();
+    // A turned, stretched group; an object in it, mirrored; another hanging from that one.
+    let nodes = json!([
+        {"name": "Group", "translation": [1, 2, 3], "rotation": [0.5, 0.5, 0.5, 0.5], "scale": [2, 2, 2], "children": [1, 3]},
+        {"name": "Part", "mesh": 0, "translation": [0, 1, 0], "rotation": [0, 0.6, 0, 0.8], "scale": [-1, 2, 0.5], "children": [2]},
+        {"name": "Part", "mesh": 0, "translation": [0.5, 0, 0]},
+        {"name": "Empty"},
+        {"name": "Alone", "mesh": 0},
+        {"name": "Flat", "mesh": 0, "rotation": [0.5, 0.5, 0.5, 0.5], "scale": [1, 2, 0]}
+    ]);
+    let model = objects_scene(&mut s, "objects-tree.glb", nodes, json!([0, 4, 5]), &[]);
+    // The whole model is moved and turned: the objects go along.
+    s.execute("prop.set", json!({"layer": model, "path": "transform/position", "value": [100, 50, -30]})).unwrap();
+    s.execute("prop.set", json!({"layer": model, "path": "transform/rotationY", "value": 35})).unwrap();
+    let layers = separate(&mut s, model);
+    assert_eq!(
+        layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(),
+        ["Group", "Part", "Part 2", "Alone", "Flat"],
+        "an empty with nothing in it is left out"
+    );
+    assert_eq!(layers.iter().map(|l| l.parent.unwrap()).collect::<Vec<_>>(), [LayerId(model), layers[0].id, layers[1].id, LayerId(model), LayerId(model)]);
+    let whole = layer_in(&s, cid(&s), model);
+    assert!(!whole.switches.video, "the model isn't drawn twice");
+    let LayerSource::Model { item } = whole.source else { panic!() };
+    let ItemKind::Footage(f) = s.project.item(item).unwrap().kind.clone() else { panic!() };
+    let file = s.footage.model(item, &f).unwrap();
+    let world = file.world_pose(&file.local_pose(None, 0.0));
+    for (node, layer) in [(1, 1), (2, 2), (4, 3), (5, 4)] {
+        for p in [vec3(0.0, 0.0, 0.0), vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0)] {
+            let (is, was) = (drawn_at(&s, layers[layer].id, p), drawn_at(&s, LayerId(model), world[node].apply(p)));
+            assert!((is - was).length() < 1e-3, "node {node}: {is:?} {was:?}");
+        }
+    }
+    // One undo step, and what shows one object can't be taken apart again.
+    let e = s.execute("layer.objectsFromModel", json!({"layers": [layers[1].id.0]})).unwrap_err().to_string();
+    assert!(e.contains("shows one object"), "{e}");
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(layer_in(&s, cid(&s), model).switches.video && s.project.comp(cid(&s)).unwrap().layers.len() == 1);
+}
+
+#[test]
+fn separated_objects_look_like_the_whole_model() {
+    let mut s = session();
+    let nodes = json!([
+        {"name": "Left", "mesh": 0, "translation": [-1.5, 0, 0]},
+        {"name": "Right", "mesh": 0, "translation": [0.5, 0, 0], "rotation": [0, 0, 0.6, 0.8]}
+    ]);
+    let model = objects_scene(&mut s, "objects-look.glb", nodes.clone(), json!([0, 1]), &[]);
+    let picture = |s: &mut Session| s.render(cid(s), Tick::ZERO, RenderOpts::default()).data.clone();
+    let whole = picture(&mut s);
+    assert!(whole.iter().any(|p| *p != whole[0]), "the model is in view");
+    let layers = separate(&mut s, model);
+    assert_eq!(picture(&mut s), whole);
+    // The file gains a different object before the others: each layer still shows its own.
+    let more = json!([{"name": "New", "mesh": 1, "translation": [0, 9, 0]}, nodes[0], nodes[1]]);
+    write_objects("objects-look.glb", more, json!([0, 1, 2]), &[]);
+    let LayerSource::Model { item } = layers[0].source else { panic!() };
+    s.execute("file.reloadFootage", json!({"items": [item.0]})).unwrap();
+    assert_eq!(picture(&mut s), whole);
+}
+
+#[test]
+fn an_object_that_grows_from_nothing_keeps_its_direction() {
+    let mut s = session();
+    let nodes = json!([{"name": "Still", "mesh": 0}, {"name": "Pop", "mesh": 0, "rotation": [0, 0.6, 0, 0.8]}]);
+    let model = objects_scene(&mut s, "objects-pop.glb", nodes, json!([0, 1]), &[1]);
+    let layers = separate(&mut s, model);
+    let (still, pop) = (&layers[0].props, &layers[1].props);
+    assert!(!still.sub("transform").unwrap().any_animated());
+    let scale = pop.prop("transform/scale").unwrap();
+    assert_eq!(scale.value_at(Tick::ZERO).as_vec3(), [0.0; 3], "nothing to see at first");
+    assert!((scale.value_at(Tick::from_seconds_f64(0.5)).as_vec3()[0] - 50.0).abs() < 1e-3);
+    // Without a size there is no direction: it already faces the way it grows.
+    assert!(!pop.prop("transform/orientation").unwrap().is_animated() && v3(&layers[1], "transform/orientation") != [0.0; 3]);
+}
+
+#[test]
+fn objects_nested_deeper_than_layers_can_be_stay_where_they_were() {
+    let nodes: Vec<Value> = (0..60)
+        .map(|i| {
+            let children = if i < 59 { json!({"children": [i + 1]}) } else { json!({}) };
+            let mut n = json!({"name": format!("Link {i}"), "mesh": 0, "translation": [0.01, 0, 0]});
+            n.as_object_mut().unwrap().extend(children.as_object().unwrap().clone());
+            n
+        })
+        .collect();
+    // With the layers the model hangs from, that is more parents than a layer's place is worked out through.
+    let hanging_from = |parents: usize| {
+        let mut s = session();
+        let model = objects_scene(&mut s, "objects-deep.glb", json!(nodes), json!([0]), &[]);
+        let mut child = model;
+        for _ in 0..parents {
+            let above = s.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
+            s.execute("layer.setParent", json!({"layers": [child], "parent": above})).unwrap();
+            child = above;
+        }
+        s.execute("prop.set", json!({"layer": child, "path": "transform/position", "value": [500, 40]})).unwrap();
+        (s, model)
+    };
+    for parents in [8, 60] {
+        let (mut s, model) = hanging_from(parents);
+        let layers = separate(&mut s, model);
+        let last = drawn_at(&s, layers.last().unwrap().id, Vec3::ZERO);
+        assert!((last - drawn_at(&s, LayerId(model), vec3(0.6, 0.0, 0.0))).length() < 1e-3, "{parents}: {last:?}");
+    }
+    // No layer more fits under so many.
+    let (mut s, model) = hanging_from(64);
+    let e = s.execute("layer.objectsFromModel", json!({"layers": [model]})).unwrap_err().to_string();
+    assert!(e.contains("too many layers"), "{e}");
+}
+
+/// Blender writes a clip per object: the layers play them all, where the model layer plays one.
+#[test]
+fn objects_that_move_by_a_clip_the_model_did_not_play_are_named() {
+    let mut s = session();
+    let nodes = json!([{"name": "Played", "mesh": 0}, {"name": "Other", "mesh": 0}]);
+    let model = objects_scene(&mut s, "objects-clip.glb", nodes, json!([0, 1]), &[0, 1]);
+    let said = s.execute("layer.objectsFromModel", json!({"layers": [model]})).unwrap()["warnings"].to_string();
+    assert!(said.contains("Other") && !said.contains("Played"), "{said}");
+}
+
+/// A small move counts when what the object hangs from enlarges it.
+#[test]
+fn a_small_move_under_a_large_parent_is_kept() {
+    let mut s = session();
+    let nodes = json!([{"name": "Large", "scale": [1e9, 1e9, 1e9], "children": [1]}, {"name": "Small", "children": [2], "scale": [1e-9, 1e-9, 1e-9]}, {"name": "Pop", "mesh": 0}]);
+    let model = objects_scene(&mut s, "objects-small.glb", nodes, json!([0]), &[1]);
+    let layers = separate(&mut s, model);
+    assert!(layers.iter().any(|l| l.name == "Small" && l.props.prop("transform/scale").unwrap().is_animated()));
+}
+
+#[test]
+fn separating_a_scene_says_what_stays_behind() {
+    let mut s = session();
+    // A turned object in an unevenly scaled one leans; parenting does the same to its layer.
+    let nodes = json!([
+        {"name": "Wide", "mesh": 0, "scale": [3, 1, 1], "children": [1]},
+        {"name": "Leaning", "mesh": 0, "rotation": [0, 0, 0.38268343, 0.92387953], "scale": [1, 2, 1], "children": [2]},
+        {"name": "Tip", "mesh": 0}
+    ]);
+    let model = objects_scene(&mut s, "objects-plain.glb", nodes, json!([0]), &[]);
+    let plain = s.execute("layer.objectsFromModel", json!({"layers": [model]})).unwrap();
+    assert_eq!(plain["warnings"], json!([]));
+    let tip = LayerId(plain["layers"][2].as_u64().unwrap());
+    let q = std::f64::consts::FRAC_1_SQRT_2;
+    let was = drawn_at(&s, LayerId(model), vec3(-6.0 * q, 2.0 * q, 0.0));
+    assert!((drawn_at(&s, tip, vec3(0.0, 1.0, 0.0)) - was).length() < 1e-3);
+    let scene = objects_scene(&mut s, "objects-camera.glb", json!([{"mesh": 0}, {"camera": 0}]), json!([0, 1]), &[]);
+    let r = s.execute("layer.objectsFromModel", json!({"layers": [scene]})).unwrap();
+    assert!(r["warnings"].to_string().contains("camera.fromModel"), "{r}");
 }

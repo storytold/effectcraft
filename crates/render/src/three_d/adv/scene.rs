@@ -19,7 +19,7 @@ use craft_texture::srgb_to_linear;
 use effectcraft_effects::Buf;
 use effectcraft_geom::{Mat4, Vec3, vec3};
 use effectcraft_model::{self as model, Primitive};
-use effectcraft_project::{ItemKind, Layer, LayerSource, LightKind, PrimitiveKind, Property};
+use effectcraft_project::{ItemKind, Layer, LayerSource, LightKind, ParamUi, PrimitiveKind, Property};
 use effectcraft_time::Tick;
 
 use crate::three_d::camera::{CameraState, NEAR};
@@ -232,6 +232,8 @@ pub fn m32(m: &Mat4) -> [[f32; 4]; 4] {
 pub(crate) struct Builder {
     pub s: Scene,
     tex_keys: HashMap<(usize, bool), i32>,
+    /// The nodes of each model's objects by name.
+    objects: HashMap<usize, HashMap<String, usize>>,
     /// Per triangle: transparent and its sort depth.
     tri_depth: Vec<(bool, f32)>,
     cam: CameraState,
@@ -478,6 +480,43 @@ fn clip_start(ctx: &EvalCtx, layer: &Layer, prop: &Property, lt: Tick) -> Tick {
     start
 }
 
+/// The object of the model a layer shows (Geometry Options ▸ Object), by its name in the file, so
+/// that a file with other objects added still shows the right one. `None`: all of them.
+pub fn shown_object<'a>(ctx: &EvalCtx, layer: &'a Layer) -> Option<&'a str> {
+    let g = layer.props.sub("geometryOptions")?;
+    let shown = ctx.e(layer, g, "object") as usize;
+    match &g.get("object")?.ui {
+        ParamUi::Popup { options } if shown > 0 => Some(options.get(shown).map_or("", String::as_str)),
+        _ => None,
+    }
+}
+
+/// How a model layer plays its animation at the context time.
+#[derive(Clone, Copy, Debug)]
+pub struct ModelClock {
+    /// The clip the layer plays (Geometry Options ▸ Animation; `None`: the rest pose).
+    pub clip: Option<usize>,
+    /// Seconds played, with Animation Speed applied.
+    elapsed: f64,
+    looping: bool,
+}
+
+impl ModelClock {
+    pub fn of(ctx: &EvalCtx, layer: &Layer) -> ModelClock {
+        let geo = layer.props.sub("geometryOptions");
+        let clip = (geo.map_or(0, |g| ctx.e(layer, g, "animation")) as usize).checked_sub(1);
+        let speed = geo.map_or(100.0, |g| ctx.f(layer, g, "animationSpeed", 100.0)) / 100.0;
+        let lt = layer.layer_time(ctx.time);
+        let start = geo.and_then(|g| g.get("animation")).map_or(Tick::ZERO, |p| clip_start(ctx, layer, p, lt));
+        let looping = geo.is_none_or(|g| ctx.b(layer, g, "loopAnimation"));
+        ModelClock { clip, elapsed: (lt - start).seconds() * speed, looping }
+    }
+    /// The time in a clip that lasts `duration` seconds, and how many times it has started over.
+    pub fn time_in(&self, duration: f64) -> (f64, i64) {
+        if self.looping && duration > 0.0 { (self.elapsed.rem_euclid(duration), (self.elapsed / duration).floor() as i64) } else { (self.elapsed, 0) }
+    }
+}
+
 /// Adds a model layer to the Advanced 3D scene with its material options, opacity and world transform.
 fn model_layer(r: &Renderer, ctx: &EvalCtx, layer: &Layer, b: &mut Builder) {
     let lin = b.s.linear_io;
@@ -497,29 +536,36 @@ fn model_layer(r: &Renderer, ctx: &EvalCtx, layer: &Layer, b: &mut Builder) {
             let ItemKind::Footage(f) = &it.kind else { return };
             let Some(m) = r.read(|| r.footage.model(*item, f)) else { return };
             let unit = geo.map_or(1.0, |g| ctx.f(layer, g, "unitScale", 1.0));
-            let clip = geo.map_or(0, |g| ctx.e(layer, g, "animation")) as usize;
-            let clip = clip.checked_sub(1).filter(|c| *c < m.animations.len());
-            let speed = geo.map_or(100.0, |g| ctx.f(layer, g, "animationSpeed", 100.0)) / 100.0;
-            let lt = layer.layer_time(ctx.time);
-            let start = geo.and_then(|g| g.get("animation")).map_or(Tick::ZERO, |p| clip_start(ctx, layer, p, lt));
-            let mut t = (lt - start).seconds() * speed;
-            if let Some(c) = clip {
-                let d = m.animations[c].duration();
-                let looping = geo.is_none_or(|g| ctx.b(layer, g, "loopAnimation"));
-                if looping && d > 0.0 {
-                    t = t.rem_euclid(d);
-                }
-            }
+            let clock = ModelClock::of(ctx, layer);
+            let clip = clock.clip.filter(|c| *c < m.animations.len());
+            let t = clip.map_or(0.0, |c| clock.time_in(m.animations[c].duration()).0);
             (m, unit, clip, t)
         }
         _ => return,
     };
     let world = b.outer * r.world_matrix(ctx, layer) * model_to_layer(unit);
-    // Materials of the model (one default when it has none).
-    let mut mats: Vec<u32> = vec![];
+    let instances = match shown_object(ctx, layer).filter(|_| matches!(layer.source, LayerSource::Model { .. })) {
+        None => mdl.instances(clip, t),
+        Some(name) => {
+            let nodes = b.objects.entry(Arc::as_ptr(&mdl) as usize).or_insert_with(|| mdl.objects().into_iter().map(|(n, name)| (name, n)).collect());
+            let Some(&node) = nodes.get(name) else {
+                log::warn!("{}: not drawn: its model has no object `{name}`", layer.name);
+                return;
+            };
+            mdl.object(node, clip, t)
+        }
+    };
+    // Materials of the model (one default when it has none), as far as they are drawn with.
+    let used: std::collections::HashSet<usize> = instances.iter().flat_map(|i| &i.mesh.primitives).map(|p| p.material.unwrap_or(0)).collect();
+    let mut mats: Vec<Option<u32>> = vec![];
     let defaults = [model::Material::plain([0.8, 0.8, 0.8, 1.0], 0.0, 0.5)];
     let src: &[model::Material] = if mdl.materials.is_empty() { &defaults } else { &mdl.materials };
-    for mm in src {
+    let last = src.len() - 1;
+    for (mi, mm) in src.iter().enumerate() {
+        if !(used.contains(&mi) || mi == last && used.iter().any(|u| *u > last)) {
+            mats.push(None);
+            continue;
+        }
         let tex = |b: &mut Builder, t: Option<model::TexRef>, srgb: bool| -> i32 {
             t.and_then(|t| mdl.textures.get(t.texture)).map_or(-1, |t| b.model_texture(t, srgb))
         };
@@ -546,11 +592,11 @@ fn model_layer(r: &Renderer, ctx: &EvalCtx, layer: &Layer, b: &mut Builder) {
             unlit: mm.unlit,
             ..opts
         };
-        mats.push(b.material(m));
+        mats.push(Some(b.material(m)));
     }
-    for inst in mdl.instances(clip, t) {
+    for inst in instances {
         for p in &inst.mesh.primitives {
-            let mat = mats[p.material.unwrap_or(0).min(mats.len() - 1)];
+            let Some(mat) = mats[p.material.unwrap_or(0).min(last)] else { continue };
             b.emit(p, mat, &|k| if k == usize::MAX { world * inst.world } else { world * model::vertex_matrix(&inst, p, k) });
         }
     }
@@ -1093,6 +1139,7 @@ pub(crate) fn build_at(r: &Renderer, ctx: &EvalCtx, sub: Option<&EvalCtx>, run: 
     let mut b = Builder {
         s: Scene { width: out.0 * ssaa, height: out.1 * ssaa, ssaa, linear_io: lin, ..Scene::default() },
         tex_keys: HashMap::new(),
+        objects: HashMap::new(),
         tri_depth: vec![],
         cam,
         outer: r.collapse3d.map_or(Mat4::IDENTITY, |c| c.world),

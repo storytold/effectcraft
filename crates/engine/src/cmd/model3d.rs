@@ -111,6 +111,25 @@ fn set_at(l: &mut Layer, path: &str, t: Tick, v: KV) -> bool {
     }
 }
 
+/// What a file holds that a layer of it does not show, each in short and with how to get it.
+fn not_shown(m: &effectcraft_model::Model) -> Vec<(&'static str, String)> {
+    let mut out = vec![];
+    if m.nodes.iter().any(|n| n.camera.is_some()) {
+        let how = "the file has cameras, which the layer doesn't use: Layer ▸ Camera ▸ Create Cameras from 3D Model (camera.fromModel)";
+        out.push(("cameras (Layer ▸ Camera)", how.into()));
+    }
+    if m.nodes.iter().any(|n| n.light.is_some()) {
+        let how = "the file has lights, which the layer doesn't use: Layer ▸ Light ▸ Create Lights from 3D Model (light.fromModel)";
+        out.push(("lights (Layer ▸ Light)", how.into()));
+    }
+    if m.animations.len() > 1 {
+        let n = m.animations.len();
+        let how = format!("the layer plays one of the file's {n} animations at a time: Geometry Options ▸ Animation (geometryOptions/animation)");
+        out.push(("more than one animation at a time", how));
+    }
+    out
+}
+
 /// New 3D model layer from a model footage item (`item`) or a file (`path`, imported first).
 pub(crate) fn new_model(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
@@ -159,8 +178,19 @@ pub(crate) fn new_model(s: &mut Session, p: &Value) -> Result<Value> {
         let id = insert_layer_at(proj, st, cid, l, index)?;
         Ok((id, use_advanced_3d(proj, cid)?))
     })?;
-    report_switch(s, cid, switched, "which draws 3D models");
-    Ok(json!({"layer": id.0, "item": item.0, "advanced3d": true}))
+    let not_shown = model.as_ref().map(|m| not_shown(m)).unwrap_or_default();
+    if not_shown.is_empty() {
+        report_switch(s, cid, switched, "which draws 3D models");
+    } else {
+        // One short line: a second message would take the place of the first, and a long one is cut off.
+        let switch = if switched { "Now uses the Advanced 3D renderer. " } else { "" };
+        let short: Vec<&str> = not_shown.iter().map(|(short, _)| *short).collect();
+        s.toast(format!("{switch}{name} doesn't show: {}", short.join(", ")));
+    }
+    let mut warnings: Vec<String> = not_shown.into_iter().map(|(_, how)| how).collect();
+    // The import has told the user about the file's own warnings.
+    warnings.extend(model.iter().flat_map(|m| m.warnings.iter().cloned()));
+    Ok(json!({"layer": id.0, "item": item.0, "advanced3d": true, "warnings": warnings}))
 }
 
 fn kind_p(p: &Value, cmd: &str) -> Result<PrimitiveKind> {

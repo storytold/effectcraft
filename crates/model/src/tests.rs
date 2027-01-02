@@ -577,15 +577,14 @@ fn gltf_cameras_and_punctual_lights() {
     assert_eq!(m.lights[1].kind, ModelLightKind::Directional);
     assert_eq!(m.lights[1].name, "Light 2");
     // Only nodes of the scene are placed; the camera node inherits its parent's translation.
-    let cams = m.placed(false, None, 0.0);
-    assert_eq!(cams.len(), 1);
-    assert_eq!((cams[0].index, cams[0].node), (0, 1));
-    let eye = cams[0].world.apply(vec3(0.0, 0.0, 0.0));
+    assert_eq!((m.nodes[1].camera, m.nodes[2].light, m.nodes[3].camera), (Some(0), Some(1), Some(1)));
+    let placed = m.node_motion(0..m.nodes.len(), None);
+    assert_eq!(placed.iter().map(|(n, _)| *n).collect::<Vec<_>>(), [0, 1, 2]);
+    let world = |i: usize| placed[i].1.world(&|_| 0.0);
+    let eye = world(1).apply(vec3(0.0, 0.0, 0.0));
     assert!((eye.x - 1.0).abs() < 1e-9 && (eye.z - 10.0).abs() < 1e-9, "{eye:?}");
-    let lights = m.placed(true, None, 0.0);
-    assert_eq!(lights.len(), 1);
     // −90° about X: the light's −Z axis points down (−Y in glTF).
-    let d = lights[0].world.apply_vec(vec3(0.0, 0.0, -1.0));
+    let d = world(2).apply_vec(vec3(0.0, 0.0, -1.0));
     assert!((d.y + 1.0).abs() < 1e-6, "{d:?}");
 }
 
@@ -878,4 +877,49 @@ fn left_out_textures_are_reported_as_import_warnings() {
     assert!(m.textures.is_empty());
     let all = m.warnings.join("|");
     assert!(all.contains("big.bmp") && all.contains("junk.png") && all.contains("gone.png"), "{all}");
+}
+
+#[test]
+fn a_node_moves_with_the_clips_of_the_nodes_above_it() {
+    let slide =
+        |node, x| Channel { node, path: ChannelPath::Translation, interp: Interp::Linear, times: vec![0.0, 1.0], values: vec![0.0, 0.0, 0.0, x, 0.0, 0.0] };
+    let clip = |channels| Animation { name: String::new(), channels };
+    // A camera (1) on a dolly (0), each in a clip of its own, and a third clip that keys both but
+    // keeps the camera where it is.
+    let m = Model {
+        nodes: vec![Node { children: vec![1], ..Node::default() }, Node::default(), Node::default()],
+        roots: vec![0],
+        animations: vec![clip(vec![slide(0, 10.0)]), clip(vec![slide(1, 1.0)]), clip(vec![slide(0, 100.0), slide(1, 0.0)])],
+        ..Model::default()
+    };
+    let x = |playing| {
+        let all = m.node_motion([1], playing);
+        all[0].1.world(&|_| 1.0).apply(vec3(0.0, 0.0, 0.0)).x
+    };
+    assert_eq!(x(Some(0)), 11.0, "the dolly plays; the camera adds its own clip");
+    assert_eq!(x(Some(2)), 101.0, "what the playing clip moves comes from it");
+    assert_eq!(x(None), 0.0, "the rest pose");
+    assert!(m.node_motion([2], Some(0)).is_empty(), "outside the scene");
+}
+
+#[test]
+fn objects_are_the_nodes_with_a_mesh_each_under_its_own_name() {
+    let node = |name: &str, mesh, children| Node { name: name.into(), mesh, children, ..Node::default() };
+    let m = Model {
+        meshes: vec![Mesh::default()],
+        nodes: vec![
+            node("Cup", Some(0), vec![1, 2]),
+            node("Cup 2", Some(0), vec![]),
+            node("Cup", Some(0), vec![]),
+            node("", Some(0), vec![]),
+            node("Lost", Some(0), vec![]),
+            node("Empty", None, vec![]),
+        ],
+        roots: vec![0, 3, 5],
+        ..Model::default()
+    };
+    let objects = m.objects();
+    assert_eq!(objects.iter().map(|(n, _)| *n).collect::<Vec<_>>(), [0, 1, 2, 3], "only what is in the scene and shows something");
+    let names: std::collections::HashSet<_> = objects.iter().map(|(_, n)| n).collect();
+    assert!(names.len() == 4 && names.iter().all(|n| !n.is_empty()), "{objects:?}");
 }
