@@ -11,7 +11,7 @@ fn paste_turns_the_native_svg_offer_into_a_shape_layer() {
     app.ui.focused = PanelKind::Composition;
     assert!(!menu_items(&app).into_iter().find(|item| item.id == "edit.paste").unwrap().enabled);
     let disabled_menu_key = crate::native_menu::state_key(&app);
-    app.hooks.clipboard_svg_offered = true;
+    app.hooks.clipboard_native_offered = true;
     assert!(menu_items(&app).into_iter().find(|item| item.id == "edit.paste").unwrap().enabled);
     assert_ne!(crate::native_menu::state_key(&app), disabled_menu_key);
     let (send, receive) = std::sync::mpsc::channel();
@@ -53,6 +53,51 @@ fn paste_turns_the_native_svg_offer_into_a_shape_layer() {
     invoke(&mut app, &ctx, "edit.undo", json!({})).unwrap();
     clipboard::poll(&mut app, &ctx);
     assert_eq!(app.session.active_comp().unwrap().layers.len(), 1);
+}
+
+#[test]
+fn clipboard_file_paste_uses_the_request_time_and_rejects_unrelated_offers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("copied.svg");
+    std::fs::write(&path, include_bytes!("../../../svg/tests/fixtures/basic-shapes.svg")).unwrap();
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    let mut app = EffectcraftApp::new(effectcraft_host::session());
+    app.session.execute("comp.new", json!({"name": "Clipboard", "width": 100, "height": 100, "duration": 2, "frameRate": 24})).unwrap();
+    app.ui.focused = PanelKind::Timeline;
+    app.hooks.clipboard_native_offered = true;
+    assert!(menu_items(&app).into_iter().find(|item| item.id == "edit.paste").unwrap().enabled);
+    let time = effectcraft_engine::time::Tick::from_seconds_f64(0.5);
+    app.session.set_time(time);
+
+    for (changed, image_event) in [(true, false), (false, true), (false, false)] {
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut receive = Some(receive);
+        app.hooks.clipboard_svg = Some(Box::new(move |text, image| {
+            assert!(text.is_none());
+            assert_eq!(image.is_some(), image_event);
+            receive.take()
+        }));
+        if image_event {
+            let image = egui::ColorImage::filled([1, 1], egui::Color32::WHITE);
+            ctx.data_mut(|d| d.insert_temp(clipboard::offer_id(), Some(clipboard::PasteOffer::Image(std::sync::Arc::new(image)))));
+        }
+        invoke(&mut app, &ctx, "edit.paste", json!({})).unwrap();
+        send.send(ClipboardSvgOffer { files: Some(vec![path.clone()]), changed, ..Default::default() }).unwrap();
+        let preview = if changed || image_event { time } else { effectcraft_engine::time::Tick::from_seconds_f64(0.75) };
+        app.session.set_time(preview);
+        app.pending_svg_paste.as_mut().unwrap().advance_preview_time(time, preview);
+        clipboard::poll(&mut app, &ctx);
+        app.session.execute("jobs.wait", json!({})).unwrap();
+        let layers = &app.session.active_comp().unwrap().layers;
+        if changed || image_event {
+            assert!(layers.is_empty());
+        } else {
+            assert_eq!(layers.len(), 1);
+            assert_eq!(layers[0].start_time, time);
+            assert_eq!(app.session.time(), preview);
+        }
+    }
 }
 
 #[test]
