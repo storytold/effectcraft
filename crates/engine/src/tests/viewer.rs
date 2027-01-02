@@ -852,6 +852,29 @@ fn masks_of_every_shape_tool_kind() {
     assert!(s.execute("layer.addMask", json!({"layer": sol, "shape": "blob"})).is_err());
 }
 
+/// #5437: a typo in a mask mode is refused, not reported as success with another mode.
+#[test]
+fn an_unknown_mask_mode_is_refused_and_changes_nothing() {
+    let mut s = comp_640x360();
+    let sol = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.addMask", json!({"layer": sol, "mode": "subtract"})).unwrap();
+    let before = s.project.clone();
+    for mode in [json!("Substract"), json!(2)] {
+        for (cmd, mut p) in [
+            ("layer.addMask", json!({})),
+            ("layer.setMask", json!({"mask": 1, "inverted": true})),
+            ("layer.mask.mode", json!({"mask": 1})),
+            ("mask.new", json!({"vertices": [[0, 0], [40, 0], [40, 40]]})),
+        ] {
+            p["layer"] = json!(sol);
+            p["mode"] = mode.clone();
+            let e = s.execute(cmd, p).expect_err(cmd).to_string();
+            assert!(e.contains("Subtract"), "{cmd} lists the modes: {e}");
+        }
+    }
+    assert!(std::sync::Arc::ptr_eq(&before, &s.project), "nothing was edited");
+}
+
 #[test]
 fn vertex_add_delete_convert_on_shape_paths_and_masks_undo() {
     let mut s = comp_640x360();
