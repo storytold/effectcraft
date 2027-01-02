@@ -6,6 +6,8 @@ struct Scrub {
     value: f64,
     bounds: Rect,
     time: f64,
+    /// How long a frame takes.
+    pace: f64,
     accept_warp: bool,
     warps: Vec<Pos2>,
     standard: bool,
@@ -15,6 +17,8 @@ struct Scrub {
     angle_rects: Option<(Rect, Rect)>,
     modifiers: Modifiers,
     injected: bool,
+    /// A viewer drag: the value follows the pointer's travel.
+    object: bool,
 }
 
 impl Scrub {
@@ -26,6 +30,7 @@ impl Scrub {
             value: 0.0,
             bounds: Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)),
             time: 0.0,
+            pace: 0.02,
             accept_warp: true,
             warps: Vec::new(),
             standard: false,
@@ -35,11 +40,12 @@ impl Scrub {
             angle_rects: None,
             modifiers: Modifiers::NONE,
             injected: false,
+            object: false,
         }
     }
 
     fn frame(&mut self, events: Vec<Event>, focused: bool) {
-        self.time += 0.02;
+        self.time += self.pace;
         let mut raw =
             RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), time: Some(self.time), events, focused, ..Default::default() };
         raw.events.push(Event::ModifiersChanged(self.modifiers));
@@ -57,6 +63,10 @@ impl Scrub {
                 );
             } else if self.ordinary {
                 ui.interact(Rect::from_min_size(pos2(100.0, 100.0), vec2(60.0, 20.0)), Id::unique("ordinary"), egui::Sense::drag());
+            } else if self.object {
+                let resp = ui.interact(Rect::from_min_size(pos2(100.0, 100.0), vec2(60.0, 20.0)), Id::unique("object"), egui::Sense::drag());
+                track_viewer(&resp, PointerButton::Primary);
+                self.value += f64::from(resp.drag_delta().x);
             } else if self.angle {
                 let (rr, dr, value) = crate::panels::fx_widgets::angle_field(
                     ui,
@@ -274,6 +284,138 @@ fn monitor_rect_can_extend_beyond_the_app_and_have_a_negative_origin() {
     assert_eq!(s.value, value);
     s.move_to(target + vec2(10.0, 0.0));
     assert_eq!(s.value, value + 10.0);
+}
+
+/// A warp can be lost once (a position already on its way is applied after it): a drag left at the edge asks again
+/// after a moment, and whichever warp lands, however late, is no movement.
+#[test]
+fn a_warp_that_got_lost_is_asked_for_again_without_a_jump() {
+    let mut s = Scrub::new();
+    s.object = true;
+    s.begin();
+    let edge = pos2(799.0, 108.0);
+    s.move_to(edge);
+    let (target, value) = (s.warps[0], s.value);
+    for _ in 0..5 {
+        s.move_to(edge);
+    }
+    assert_eq!(s.warps.len(), 1, "a warp gets a moment to land");
+    for _ in 0..15 {
+        s.move_to(edge);
+    }
+    assert_eq!(s.warps, [target, target], "the pointer still stands at the edge: once more");
+    assert_eq!(s.value, value, "asking again moves nothing");
+    s.move_to(target);
+    assert_eq!(s.value, value, "nor does the warp that lands");
+    s.move_to(target + vec2(25.0, 0.0));
+    assert_eq!(s.value, value + 25.0, "and the drag goes on from there");
+}
+
+/// Windows and X11 send no position while the pointer stands still against the edge; only the raw motion of the hand
+/// that keeps pushing arrives, and it shows the loss too.
+#[test]
+fn a_lost_warp_is_asked_for_again_while_the_hand_pushes_into_the_edge() {
+    let mut s = Scrub::new();
+    s.object = true;
+    s.begin();
+    s.move_to(pos2(799.0, 108.0));
+    let (target, value) = (s.warps[0], s.value);
+    for _ in 0..20 {
+        s.frame(vec![Event::MouseMoved(vec2(3.0, 0.0))], true);
+    }
+    assert_eq!(s.warps, [target, target], "the hand still pushes: once more");
+    assert_eq!(s.value, value, "asking again moves nothing");
+    s.move_to(target);
+    assert_eq!(s.value, value, "nor does the warp that lands");
+}
+
+/// A slow frame is no lost warp: the frame after the warp still holds the positions from before it, however late it is.
+#[test]
+fn a_warp_in_slow_frames_is_not_asked_for_twice_at_once() {
+    let mut s = Scrub::new();
+    s.object = true;
+    s.begin();
+    let edge = pos2(799.0, 108.0);
+    s.pace = 0.3;
+    s.move_to(edge);
+    s.move_to(edge);
+    assert_eq!(s.warps.len(), 1, "the first frame after the warp tells nothing about it");
+    s.move_to(edge);
+    assert_eq!(s.warps.len(), 2, "the next one does");
+}
+
+/// After a lost warp a hand that turns back crosses the whole screen, in small steps or large ones: no position on the way
+/// is the landing, and the opposite edge asks for a jump of its own.
+#[test]
+fn a_hand_that_turns_back_after_a_lost_warp_crosses_the_screen_without_a_jump() {
+    for step in [5.0_f32, 70.0] {
+        let mut s = Scrub::new();
+        s.object = true;
+        s.begin();
+        let right = pos2(799.0, 108.0);
+        s.move_to(right);
+        let value = s.value;
+        let mut x = right.x;
+        while x > 1.0 {
+            x = (x - step).max(1.0);
+            s.move_to(pos2(x, 108.0));
+            assert_eq!(s.value, value - f64::from(right.x - x), "steps of {step}, at {x}");
+        }
+        let value = s.value;
+        for _ in 0..20 {
+            s.move_to(pos2(x, 108.0));
+        }
+        assert_eq!(s.warps.len(), 2, "steps of {step}: the left edge asks for its own jump");
+        let target = s.warps[1];
+        assert!(target.x > s.bounds.center().x, "to the right side");
+        assert_eq!(s.value, value, "asking moves nothing");
+        s.move_to(target);
+        assert_eq!(s.value, value, "nor does landing");
+    }
+}
+
+/// A hand that left the edge by itself before the warp landed gets no second warp from the middle of the screen.
+#[test]
+fn a_lost_warp_is_not_asked_for_again_away_from_the_edge() {
+    let mut s = Scrub::new();
+    s.object = true;
+    s.begin();
+    s.move_to(pos2(799.0, 108.0));
+    let value = s.value;
+    for _ in 0..40 {
+        s.move_to(pos2(700.0, 108.0));
+    }
+    assert_eq!(s.warps.len(), 1);
+    assert_eq!(s.value, value - 99.0);
+}
+
+/// A hand that rests after a warp sends no position at all (macOS sends none for the warp), so the
+/// last one still stands at the edge: that is no lost warp, and it is not asked for again.
+#[test]
+fn a_resting_hand_after_a_warp_is_not_warped_again() {
+    let mut s = Scrub::new();
+    s.object = true;
+    s.begin();
+    s.move_to(pos2(799.0, 108.0));
+    for _ in 0..40 {
+        s.frame(vec![], true);
+    }
+    assert_eq!(s.warps.len(), 1);
+}
+
+/// A screen of scale 2 with a scale 1 screen to its right, as macOS reports them: each in its own
+/// pixels. A drag in a window on either one is bounded by that screen. Compared as reported, the
+/// first screen's rectangle reaches far over its neighbour and takes its drags.
+#[test]
+fn a_drag_is_bounded_by_the_screen_it_is_on_when_the_scales_differ() {
+    let sharp = Screen { position: [0.0, 0.0], size: [3024.0, 1964.0], scale: 2.0 };
+    let plain = Screen { position: [1512.0, 0.0], size: [1920.0, 1080.0], scale: 1.0 };
+    let press = pos2(50.0, 50.0);
+    let on_plain = screen_bounds(&[sharp, plain], None, [1600.0, 100.0], 1.0, press, 1.0).unwrap();
+    assert_eq!(on_plain.translate(vec2(1600.0, 100.0)), Rect::from_min_size(pos2(1512.0, 0.0), vec2(1920.0, 1080.0)));
+    // A window at (100, 100) points on the first screen: its own pixels are twice that.
+    let on_sharp = screen_bounds(&[plain, sharp], None, [200.0, 200.0], 2.0, press, 2.0).unwrap();
+    assert_eq!(on_sharp.translate(vec2(100.0, 100.0)), Rect::from_min_size(Pos2::ZERO, vec2(1512.0, 982.0)));
 }
 
 #[test]
