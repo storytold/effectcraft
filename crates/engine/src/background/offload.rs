@@ -742,6 +742,9 @@ pub struct OffloadedJob {
     base: Option<Box<PropGroup>>,
     /// What a Roto Brush Freeze started from: its result is refused when that changed.
     roto_started: Option<crate::roto::Started>,
+    /// A worker can finish successfully but its Freeze can be obsolete. A waiting
+    /// caller needs the reason even after this job leaves the active list.
+    pub freeze_refusal: Arc<std::sync::OnceLock<String>>,
 }
 
 /// A Render Queue job running in a worker (see [`crate::render_queue::RenderJob`]).
@@ -778,7 +781,7 @@ impl Session {
             .then(|| {
                 let l = self.project.comp(comp)?.layer(layer)?;
                 let g = l.props.find_group(uid)?;
-                Some(crate::roto::Started::of(&self.project, comp, l, uid, g))
+                Some(crate::roto::Started::of(&self.project, comp, l, uid, g, self.expr.as_deref()))
             })
             .flatten();
         let req = WorkerRequest { id, project: self.project.to_json_compact(), files: footage_files(&self.project), job };
@@ -795,6 +798,7 @@ impl Session {
             started: web_time::Instant::now(),
             base,
             roto_started,
+            freeze_refusal: Arc::default(),
         });
         self.events.push(Event::ProjectChanged { revision: self.revision });
         Ok(())
@@ -864,9 +868,15 @@ impl Session {
                 .iter()
                 .find(|j| j.id == id)
                 .and_then(|j| j.roto_started.as_ref())
-                .and_then(|started| crate::roto::result_refused(&self.project, comp, layer, uid, started));
+                .and_then(|started| crate::roto::result_refused(&self.project, comp, layer, uid, started, self.expr.as_deref()));
             if let Some(what) = refused {
-                self.events.push(crate::roto::freeze_refused(crate::roto::is_object_matte(&group), what));
+                let notice = crate::roto::freeze_refused(crate::roto::is_object_matte(&group), what);
+                if let Event::Toast { message, .. } = &notice
+                    && let Some(job) = self.offloaded.iter().find(|job| job.id == id)
+                {
+                    let _ = job.freeze_refusal.set(message.clone());
+                }
+                self.events.push(notice);
                 continue;
             }
             let r = self.edit(kind.label(), None, |p, _| {

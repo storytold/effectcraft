@@ -299,6 +299,7 @@ fn waiting_commands_report_only_their_own_completion_errors() {
             result: json!({"running": true}),
             jobs: vec![job_id.into()],
             log_cursor: 1,
+            freeze_refusal: None,
             render: None,
         };
         let result = waiter().finish(&mut app);
@@ -317,6 +318,39 @@ fn waiting_command_sees_its_error_after_the_completion_log_rolls_over() {
     app.session.offload_log = vec![(JobKind::Warp, None); 31];
     app.session.offload_log.push((JobKind::Track, Some("nothing was applied".into())));
     app.session.offload_log_start = 1;
-    let waiter = JobWaiter { command: "track.analyze".into(), params: json!({}), result: json!({}), jobs: vec!["track".into()], log_cursor: 32, render: None };
+    let waiter = JobWaiter {
+        command: "track.analyze".into(),
+        params: json!({}),
+        result: json!({}),
+        jobs: vec!["track".into()],
+        log_cursor: 32,
+        render: None,
+        freeze_refusal: None,
+    };
     assert_eq!(waiter.finish(&mut app), json!({"ok": false, "error": "nothing was applied"}));
+}
+
+/// A successfully computed Freeze can still be refused when it reaches the owning session.
+#[test]
+fn waiting_freeze_reports_settings_changed_while_the_worker_ran() {
+    use effectcraft_ui_egui::control::{Outcome, handle};
+
+    let off = Arc::new(Manual::default());
+    let mut s = Session { offload: Some(off.clone()), ..Default::default() };
+    s.execute("comp.new", json!({"width": 64, "height": 64, "duration": 1, "frameRate": 5})).unwrap();
+    s.execute("layer.newSolid", json!({"name": "S", "color": "#ff0000", "width": 64, "height": 64})).unwrap();
+    let stroke = s.execute("roto.stroke", json!({"layer": "S", "frame": 0, "radius": 3, "points": [[20, 20], [40, 40]]})).unwrap();
+    let effect = stroke["effect"].as_u64().unwrap();
+    let mut app = EffectcraftApp::new(s);
+    let request = ControlRequest::new("engine.execute", json!({"command": "roto.freeze", "params": {"layer": "S", "wait": true}})).0;
+    let Outcome::AwaitJobs(waiter) = handle(&mut app, &egui::Context::default(), &request, 0.0) else { panic!("expected a deferred Freeze") };
+    let (job, inbox) = off.0.lock().unwrap().pop().unwrap();
+    app.session.execute("prop.set", json!({"layer": "S", "path": format!("effects/@{effect}/quality"), "value": 1})).unwrap();
+    let post: Post = std::rc::Rc::new(move |r| inbox.push(r));
+    effectcraft_engine::offload::run_request(&mut Session::default(), job, &post);
+    app.session.poll_offload();
+    assert!(!waiter.pending(&app));
+    let reply = waiter.finish(&mut app);
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(reply["error"].as_str().unwrap().contains("settings changed while freezing"), "{reply}");
 }

@@ -258,6 +258,11 @@ fn frozen_key_of(params: &Params, layer_size: [f64; 2], fps: f64, model: &str, i
     format!("{h:016x}")
 }
 
+/// The part of [`frozen_key`] that is the instance's own settings (see [`roto::settings_key`]).
+pub fn settings_key(params: &Params) -> String {
+    frozen_key_of(params, [0.0; 2], 0.0, "", "")
+}
+
 fn known_models() -> impl Iterator<Item = &'static str> {
     std::iter::once(effectcraft_segment::CLASSICAL).chain(effectcraft_segment::MODELS.iter().map(|m| m.id))
 }
