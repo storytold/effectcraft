@@ -16,7 +16,7 @@ use serde_json::json;
 /// A `layout`-view (1, 2 or 4) viewer over a 640×360 comp with one selected 200×200 3D solid at
 /// the centre and a camera at `[320, 180, -300]` looking at it. Returns the harness and the
 /// solid's id.
-fn harness(layout: u8) -> (Harness<'static, EffectcraftApp>, u64) {
+pub(crate) fn harness(layout: u8) -> (Harness<'static, EffectcraftApp>, u64) {
     harness_rendering(layout, None)
 }
 
