@@ -428,7 +428,7 @@ fn time_displacement(ctx: &EffectCtx, b: Buf) -> Buf {
         .par_iter()
         .map(|p| {
             let (c, a) = unpremul(*p);
-            let l = if a > 0.0 { effectcraft_color::luminance(c[0], c[1], c[2]) } else { 0.5 };
+            let l = if a > 0.0 { crate::util::luminance(c[0], c[1], c[2]) } else { 0.5 };
             let off = (l as f64 - 0.5) * 2.0 * max;
             (off / step).round() as i32
         })

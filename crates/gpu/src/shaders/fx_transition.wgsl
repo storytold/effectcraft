@@ -124,7 +124,7 @@ fn ftr_plane(@builtin(global_invocation_id) gid: vec3<u32>) {
             v = a;
         }
         case 4u: {
-            v = luminance(c);
+            v = luma601(c);
         }
         case 5u: {
             v = rgb_to_hsl(c).x;
@@ -142,7 +142,7 @@ fn ftr_plane(@builtin(global_invocation_id) gid: vec3<u32>) {
             v = 0.5;
         }
         case 11u: {
-            v = luminance(c) * 0.5 + 0.5;
+            v = luma601(c) * 0.5 + 0.5;
         }
         default: {
             v = 0.0;
@@ -905,8 +905,8 @@ fn ftr_glasses(@builtin(global_invocation_id) gid: vec3<u32>) {
         let lc = ftr_unpremul(lp);
         let rc = ftr_unpremul(rp);
         let a = max(max(lp.w, 0.0), max(rp.w, 0.0));
-        let ll = luminance(lc);
-        let rl = luminance(rc);
+        let ll = luma601(lc);
+        let rl = luma601(rc);
         var c: vec3<f32>;
         switch view {
             case 3u: {

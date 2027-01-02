@@ -4,14 +4,13 @@
 
 use std::f64::consts::PI;
 
-use effectcraft_color::luminance;
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 use effectcraft_raster::{Image, Px};
 use rayon::prelude::*;
 
 use crate::perspective::spec;
-use crate::util::{Plane, fit_layer, gauss_plane, premul, unpremul};
+use crate::util::{Plane, fit_layer, gauss_plane, luminance, premul, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, LayerPixels, num, p, popup, slider};
 
 /// Environment direction (x right, y down, z towards the viewer) → normalised map coordinates.

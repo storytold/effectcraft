@@ -687,7 +687,7 @@ fn lumetri(ctx: &EffectCtx, mut b: Buf) -> Buf {
     });
     let sec_sharpen = if show_mask { 0.0 } else { s_sharpen };
     if sharpen != 0.0 || (sec_sharpen != 0.0 && mask.is_some()) {
-        let luma = Plane::luma(&b.img);
+        let luma = Plane::luma_709(&b.img);
         let blur = gauss_plane(&luma, 1.0 * b.scale, 1.0 * b.scale);
         b.img.data.par_iter_mut().enumerate().for_each(|(i, px)| {
             let (c, a) = unpremul(*px);

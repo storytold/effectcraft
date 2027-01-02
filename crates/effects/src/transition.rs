@@ -3,14 +3,13 @@
 //!
 //! Every transition is the identity at 0 % completion. Angles are clockwise from "up".
 
-use effectcraft_color::luminance;
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 use effectcraft_raster::Px;
 use rayon::prelude::*;
 
 use crate::sim2::{Piece, PiecePlan, PieceTex, rot_axis, sort_far_first};
-use crate::util::{Plane, gauss_plane, hash1, layer_rect, remap, unpremul};
+use crate::util::{Plane, gauss_plane, hash1, layer_rect, luminance, remap, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, ParamSpec, col, num, p, popup, slider};
 
 pub(crate) fn spec(id: &'static str, name: &'static str, params: Vec<ParamSpec>, render: crate::RenderFn) -> EffectSpec {

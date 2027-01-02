@@ -67,7 +67,7 @@ fn fxc_colorama_phase(c: vec3<f32>, a: f32, mode: u32) -> f32 {
         case 7u: { v = max(max(c.x, c.y), c.z); }
         case 8u: { v = a; }
         case 9u: { v = 0.0; }
-        default: { v = luminance(c); }
+        default: { v = luma601(c); }
     }
     return clamp(v, 0.0, 1.0);
 }
@@ -173,13 +173,13 @@ fn fxc_point(@builtin(global_invocation_id) gid: vec3<u32>) {
         case 1u: {
             if (a > 0.0) {
                 let c = unpremul_rgb(px.xyz, a);
-                let l = clamp(luminance(c), 0.0, 1.0);
+                let l = clamp(luma601(c), 0.0, 1.0);
                 let ws = clamp(1.0 - l * 2.0, 0.0, 1.0);
                 let wh = clamp(l * 2.0 - 1.0, 0.0, 1.0);
                 let wm = 1.0 - ws - wh;
                 var o = max(c + (P.f[0].xyz * ws + P.f[1].xyz * wm + P.f[2].xyz * wh) * 0.5, vec3<f32>(0.0));
                 if (P.u[0].y != 0u) {
-                    let d = luminance(c) - luminance(o);
+                    let d = luma601(c) - luma601(o);
                     o = max(o + d, vec3<f32>(0.0));
                 }
                 px = vec4<f32>(o * a, a);

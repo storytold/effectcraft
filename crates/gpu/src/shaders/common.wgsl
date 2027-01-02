@@ -385,6 +385,11 @@ fn luminance(c: vec3<f32>) -> f32 {
     return 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z;
 }
 
+// util::luminance: what After Effects' effects read as luminance (Rec. 601).
+fn luma601(c: vec3<f32>) -> f32 {
+    return 0.299 * c.x + 0.587 * c.y + 0.114 * c.z;
+}
+
 // ---------------------------------------------------------------- blend modes (color::blend)
 // Mode numbers are indices into BlendMode::ALL.
 

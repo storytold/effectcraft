@@ -151,7 +151,7 @@ fn fxn_edge(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sig_r2 = P.f[0].y;
     let range = P.f[0].z;
     let c = textureLoad(src, p, 0);
-    let cl = luminance(c.xyz);
+    let cl = luma601(c.xyz);
     var acc = vec4<f32>(0.0);
     var wsum = 0.0;
     for (var dy = -ri; dy <= ri; dy += stride) {
@@ -163,7 +163,7 @@ fn fxn_edge(@builtin(global_invocation_id) gid: vec3<u32>) {
             let q = tex_get_clamped(src, p.x + dx, p.y + dy);
             var w = 0.0;
             if (hard) {
-                w = select(0.0, 1.0, abs(luminance(q.xyz) - cl) <= range);
+                w = select(0.0, 1.0, abs(luma601(q.xyz) - cl) <= range);
             } else {
                 let d = q - c;
                 let dc = d.x * d.x + d.y * d.y + d.z * d.z + d.w * d.w;
@@ -180,7 +180,7 @@ fn fxn_edge(@builtin(global_invocation_id) gid: vec3<u32>) {
         o = acc / wsum;
     }
     if (P.u[1].x != 0u && o.w > 0.0) {
-        let l = luminance(unpremul_rgb(o.xyz, o.w));
+        let l = luma601(unpremul_rgb(o.xyz, o.w));
         o = vec4<f32>(vec3<f32>(l * o.w), o.w);
     }
     textureStore(out, p, o);
@@ -197,7 +197,7 @@ fn fxn_smart_edges(@builtin(global_invocation_id) gid: vec3<u32>) {
     var l: array<f32, 9>;
     for (var j = 0; j < 3; j++) {
         for (var i = 0; i < 3; i++) {
-            l[j * 3 + i] = luminance(tex_get_clamped(src, p.x + i - 1, p.y + j - 1).xyz);
+            l[j * 3 + i] = luma601(tex_get_clamped(src, p.x + i - 1, p.y + j - 1).xyz);
         }
     }
     let gx = l[2] + 2.0 * l[5] + l[8] - l[0] - 2.0 * l[3] - l[6];
@@ -362,7 +362,7 @@ fn fxn_cb_map(@builtin(global_invocation_id) gid: vec3<u32>) {
         v = textureLoad(src, p, 0);
     }
     let s = fxn_unpremul(v);
-    var l = luminance(s.xyz) * s.w;
+    var l = luma601(s.xyz) * s.w;
     if (P.u[0].y != 0u) {
         l = 1.0 - l;
     }

@@ -178,7 +178,7 @@ fn fp2_plane(@builtin(global_invocation_id) gid: vec3<u32>) {
     let prop = P.u[0].y;
     var v = 0.0;
     if (P.u[0].x == 0u) {
-        v = luminance(px.xyz);
+        v = luma601(px.xyz);
     } else if (P.u[0].x == 3u) {
         v = clamp(px.x, P.f[0].x, P.f[0].y);
     } else {
@@ -198,7 +198,7 @@ fn fp2_plane(@builtin(global_invocation_id) gid: vec3<u32>) {
                 v = a;
             }
             case 4u: {
-                v = luminance(c);
+                v = luma601(c);
             }
             case 5u: {
                 v = rgb_to_hsl(c).z;
@@ -421,7 +421,7 @@ fn fp2_point(@builtin(global_invocation_id) gid: vec3<u32>) {
                         v = px.w;
                     }
                     case 5u: {
-                        v = luminance(c);
+                        v = luma601(c);
                     }
                     default: {}
                 }

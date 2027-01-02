@@ -1,14 +1,14 @@
 //! Stylize effects (batch 2): cartoon, roughened edges, scatter, strobe, relief, painterly
 //! strokes, kaleidoscope, tiling, colour emboss, vignette and thresholds.
 
-use effectcraft_color::{luminance, rgb_to_hsl};
+use effectcraft_color::rgb_to_hsl;
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 use effectcraft_raster::{Image, Px};
 use rayon::prelude::*;
 
 use crate::noise::fbm;
-use crate::util::{Plane, gauss_plane, guided_filter, hash1, join, layer_rect, lerp3, lerp4, morph_frac, premul, smoothstep, split, unpremul};
+use crate::util::{Plane, gauss_plane, guided_filter, hash1, join, layer_rect, lerp3, lerp4, luminance, morph_frac, premul, smoothstep, split, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, pct, popup, slider};
 
 pub(crate) fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {

@@ -111,7 +111,7 @@ fn fxk_extract(px: vec4<f32>, ch: u32, inv: bool) -> vec4<f32> {
             }
             return px;
         }
-        case 1u: { g = luminance(c) * a; }
+        case 1u: { g = luma601(c) * a; }
         case 2u: { g = c.x * a; }
         case 3u: { g = c.y * a; }
         case 4u: { g = c.z * a; }
@@ -634,7 +634,7 @@ fn fxk_point(@builtin(global_invocation_id) gid: vec3<u32>) {
                     case 8u: { v = rgb_to_hsl(sc).z; }
                     case 9u: { v = rgb_to_hsl(sc).x; }
                     case 10u: { v = rgb_to_hsl(sc).y; }
-                    case 11u: { v = luminance(sc); }
+                    case 11u: { v = luma601(sc); }
                     case 12u: { v = max(max(sc.x, sc.y), sc.z); }
                     default: { v = min(min(sc.x, sc.y), sc.z); }
                 }

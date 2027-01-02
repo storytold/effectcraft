@@ -465,7 +465,7 @@ fn glow_bright(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let thr = P.f[0].x;
-    var l = luminance(unpremul_rgb(px.xyz, a));
+    var l = luma601(unpremul_rgb(px.xyz, a));
     if (P.u[0].y != 0u) {
         l = a;
     }

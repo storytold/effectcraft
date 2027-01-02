@@ -146,6 +146,7 @@ pub use sim2::{
     CausticsSetup, FoamDisc, FoamEnv, FoamPlan, Piece, PiecePlan, PieceTex, PixelPlan, WavePlan, Waves, caustics_setup, foam_full_plan, piece_plan, pixel_plan,
     wave_world_plan,
 };
+pub use util::luminance as luminance_601;
 pub use utility::{Lut, cineon_gamma, cineon_gamma_scale, load_lut, lut_file, lut_files, lut_params};
 pub use vr::{
     Proj as VrProjection, converter_projections as vr_converter_projections, cpu_only as vr_cpu_only, equi_dir as vr_equi_dir, rotation as vr_rotation,

@@ -796,7 +796,7 @@ fn vr_denoise(ctx: &EffectCtx, mut b: Buf) -> Buf {
         // pixels so the seam and poles are filtered like any other place.
         let pad = r * 2 + 1;
         let padded = wrap_pad(e, pad);
-        let guide = crate::util::Plane::luma(&padded);
+        let guide = crate::util::Plane::luma_709(&padded);
         let ch = crate::util::split(&padded);
         let f: Vec<crate::util::Plane> = ch.par_iter().map(|c| crate::util::guided_filter(&guide, c, r, eps.max(1e-6))).collect();
         let joined = crate::util::join(&[f[0].clone(), f[1].clone(), f[2].clone(), f[3].clone()]);

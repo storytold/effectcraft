@@ -2,14 +2,14 @@
 //! (Auto Levels / Contrast / Color, Equalize), Shadow/Highlight, Selective Color, Color Balance
 //! (HLS), Color Link, Broadcast Colors and the CC toners/offsets/kernel.
 
-use effectcraft_color::{BlendMode, blend_pixel, hsl_to_rgb, luminance, rgb_to_hsl};
+use effectcraft_color::{BlendMode, blend_pixel, hsl_to_rgb, rgb_to_hsl};
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 use effectcraft_raster::Image;
 use rayon::prelude::*;
 
 use crate::color_fx::spec;
-use crate::util::{Plane, gauss_plane, lerp3, premul, unpremul};
+use crate::util::{Plane, gauss_plane, lerp3, luminance, premul, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
 
 fn pct() -> ParamUi {

@@ -1,12 +1,12 @@
 //! Channel effects: channel routing (Set/Shift Channels, Channel Combiner, Set Matte), morphology
 //! (Minimax), per-channel arithmetic, solid compositing and un-matting.
 
-use effectcraft_color::{BlendMode, blend_pixel, hsl_to_rgb, luminance, rgb_to_hsl};
+use effectcraft_color::{BlendMode, blend_pixel, hsl_to_rgb, rgb_to_hsl};
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 use rayon::prelude::*;
 
-use crate::util::{Plane, SRC_NAMES, Src, join, layer_or_self, morph_plane, pick, premul, src_at, unpremul};
+use crate::util::{Plane, SRC_NAMES, Src, join, layer_or_self, luminance, morph_plane, pick, premul, src_at, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
 
 pub(crate) fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {

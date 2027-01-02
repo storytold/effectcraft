@@ -221,8 +221,8 @@ fn fxt_point(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             var r = fxt_mix(c, c * f0.xyz, f0.w);
             if (u0.y != 0u) {
-                let l0 = luminance(c);
-                let l1 = max(luminance(r), 1e-6);
+                let l0 = luma601(c);
+                let l1 = max(luma601(r), 1e-6);
                 r = r * l0 / l1;
             }
             o = vec4<f32>(r * a, a);
@@ -299,7 +299,7 @@ fn fxt_point(@builtin(global_invocation_id) gid: vec3<u32>) {
             } else {
                 keepk = clamp(1.0 - (d - tol) / soft, 0.0, 1.0);
             }
-            let g = luminance(c);
+            let g = luma601(c);
             let r = fxt_mix(c, vec3<f32>(g), amt * (1.0 - keepk));
             o = vec4<f32>(r * a, a);
         }
@@ -402,7 +402,7 @@ fn fxt_point(@builtin(global_invocation_id) gid: vec3<u32>) {
                 break;
             }
             let n = u0.y;
-            let t = clamp(luminance(c), 0.0, 1.0) * f32(n);
+            let t = clamp(luma601(c), 0.0, 1.0) * f32(n);
             let k = min(u32(floor(t)), n - 1u);
             let tone = fxt_mix(P.f[1u + k].xyz, P.f[2u + k].xyz, t - f32(k));
             let r = fxt_mix(tone, c, f0.x);
@@ -595,7 +595,7 @@ fn fxt_point(@builtin(global_invocation_id) gid: vec3<u32>) {
             let amt = f0.x;
             var r: vec3<f32>;
             if (u0.y == 1u) {
-                let l = luminance(c);
+                let l = luma601(c);
                 let nl = fxt_eq_look(0u, n, l);
                 if (l > 1e-5) {
                     r = c * nl / l;
@@ -652,7 +652,7 @@ fn fxt_point(@builtin(global_invocation_id) gid: vec3<u32>) {
             o = vec4<f32>((c + (r - c) * f0.x) * a, a);
         }
         case 19u: {
-            o = vec4<f32>(luminance(c));
+            o = vec4<f32>(luma601(c));
         }
         case 20u: {
             if (a <= 0.0) {
@@ -666,7 +666,7 @@ fn fxt_point(@builtin(global_invocation_id) gid: vec3<u32>) {
             let ws = ws0 * ws0;
             let wh = wh0 * wh0;
             let gain = (1.0 + s_amt * ws * 2.0) * (1.0 - h_amt * wh * 0.5);
-            let l = luminance(c);
+            let l = luma601(c);
             let nl = l * gain;
             let sat = pow(max(gain, 1e-3), P.f[1].x);
             var r = nl + (c - l) * sat;
