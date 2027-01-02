@@ -649,10 +649,28 @@ fn mask_kind(g: &mut effectcraft_project::PropGroup) -> Option<(&mut MaskMode, &
     }
 }
 
+/// The colour of a mask's outline in the viewers and the Timeline.
+fn mask_color(s: &mut Session, p: &Value) -> Result<Value> {
+    let rgb: Option<Vec<f64>> = p.get("value").and_then(Value::as_array).and_then(|v| v.iter().map(Value::as_f64).collect());
+    let Some(&[r, g, b]) = rgb.as_deref() else {
+        return Err(bad("layer.mask.set", "color: value is [r,g,b] from 0 to 1"));
+    };
+    let new = [r, g, b].map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8);
+    edit_masks(s, p, "Mask Color", |g, _, _| {
+        if let GroupKind::Mask { color, .. } = &mut g.kind {
+            *color = new;
+        }
+        Ok(())
+    })
+}
+
 fn mask_set(s: &mut Session, p: &Value) -> Result<Value> {
-    let field = str_p(p, "field").ok_or_else(|| bad("layer.mask.set", "missing `field` (feather|opacity|expansion)"))?.to_string();
+    let field = str_p(p, "field").ok_or_else(|| bad("layer.mask.set", "missing `field` (feather|opacity|expansion|color)"))?.to_string();
+    if field == "color" {
+        return mask_color(s, p);
+    }
     if !matches!(field.as_str(), "feather" | "opacity" | "expansion") {
-        return Err(bad("layer.mask.set", "field: feather|opacity|expansion"));
+        return Err(bad("layer.mask.set", "field: feather|opacity|expansion|color"));
     }
     let v = p.get("value").ok_or_else(|| bad("layer.mask.set", "missing `value`"))?.clone();
     let label = match field.as_str() {
@@ -1410,7 +1428,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{comp?, layer?, mask?} → {comp, layer, mask, left, top, right, bottom}: the mask path's bounding box at the current time (layer px)",
             mask_bounds_query
         ),
-        cmd!("layer.mask.set", "Mask Settings", [], None, "{layer?, mask?, field: feather|opacity|expansion, value}", has_masks, mask_set),
+        cmd!(
+            "layer.mask.set",
+            "Mask Settings",
+            [],
+            None,
+            "{layer?, mask?, field: feather|opacity|expansion|color, value (color: [r,g,b] from 0 to 1)}",
+            has_masks,
+            mask_set
+        ),
         cmd!("layer.mask.reset", "Reset Mask", ["Layer", "Mask"], None, "{layer?, mask?}", has_masks, mask_reset),
         cmd!("layer.mask.remove", "Remove Mask", ["Layer", "Mask"], None, "{layer?, mask?}", has_masks, mask_remove),
         cmd!("layer.mask.removeAll", "Remove All Masks", ["Layer", "Mask"], None, "{layers?}", has_masks, mask_remove_all),

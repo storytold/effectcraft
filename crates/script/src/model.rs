@@ -368,11 +368,14 @@ fn node_json(c: &Comp, l: &Layer, uid: u64) -> R {
                 GroupKind::Effect { effect } => Some(effect.clone()),
                 _ => None,
             });
-            if let GroupKind::Mask { mode, inverted, color, locked, .. } = &g.kind {
+            if let GroupKind::Mask { mode, inverted, color, locked, motion_blur, feather_falloff, roto_bezier } = &g.kind {
                 o["maskMode"] = json!(mode.label());
                 o["inverted"] = json!(inverted);
                 o["color"] = json!([color[0] as f64 / 255.0, color[1] as f64 / 255.0, color[2] as f64 / 255.0]);
                 o["locked"] = json!(locked);
+                o["maskMotionBlur"] = json!(motion_blur);
+                o["maskFeatherFalloff"] = json!(feather_falloff);
+                o["rotoBezier"] = json!(roto_bezier);
             }
         }
         Node::Prop(p) => {
