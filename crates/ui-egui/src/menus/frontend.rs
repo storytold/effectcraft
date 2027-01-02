@@ -49,6 +49,20 @@ fn leave_home_if_opened(app: &mut EffectcraftApp, before: HomeMark, ok: bool) {
     }
 }
 
+/// The commands that jump to a point in time, rather than step or scrub to it.
+const JUMPS: [&str; 10] = [
+    "time.start",
+    "time.end",
+    "time.workAreaStart",
+    "time.workAreaEnd",
+    "time.layerIn",
+    "time.layerOut",
+    "time.previousInOut",
+    "time.nextInOut",
+    "time.previousKey",
+    "time.nextKey",
+];
+
 /// Runs engine command `id` from a menu, key or the control channel: the status line shows a
 /// failure, Copy commands fill the clipboard, the frontend events it queued run, and a command
 /// that opened a composition leaves the Home screen.
@@ -57,6 +71,7 @@ pub(crate) fn run_engine(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str
     let queued = app.session.events.len();
     let before = home_mark(app);
     let copies = app.session.copies;
+    let jump_from = JUMPS.contains(&id).then(|| app.session.time());
     let mut r = app.session.execute(id, params).map_err(|e| e.to_string());
     if let Err(e) = &r {
         let message = e.clone();
@@ -72,6 +87,10 @@ pub(crate) fn run_engine(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str
         app.clipboard_copy_frame = Some(ctx.cumulative_frame_nr());
     }
     if let Ok(result) = &r {
+        // A jump with no target succeeds without moving the playhead. Keep the panned view.
+        if jump_from.is_some_and(|from| from != app.session.time()) {
+            app.ui.timeline.scroll_to = Some(crate::state::ScrollTo::JumpedTime);
+        }
         app.report_import_errors(id, result);
         if matches!(id, "paths.pointsFollowNulls" | "layer.create")
             && let Some(warning) = result["warnings"][0].as_str()
