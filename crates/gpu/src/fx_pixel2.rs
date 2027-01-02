@@ -168,8 +168,9 @@ fn radial_blur(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     }
     let c = b.to_px(ctx.params.v2("center"));
     let mut p = Params::default();
-    p.u[0][0] = ctx.params.e("type");
-    p.f[0] = [c.0 as f32, c.1 as f32, ((amount / 100.0).clamp(-1.0, 1.0) * 0.5) as f32, (amount.to_radians() * 0.25) as f32];
+    let kind = ctx.params.e("type");
+    p.u[0][0] = kind;
+    p.f[0] = [c.0 as f32, c.1 as f32, effectcraft_effects::cc_radial_zoom(kind, amount) as f32, (amount.to_radians() * 0.25) as f32];
     p.f[1][0] = ctx.params.f("quality").clamp(1.0, 100.0) as f32;
     run(e, "fp2_radial", &p, b, None, None)
 }

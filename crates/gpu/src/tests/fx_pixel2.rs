@@ -156,6 +156,9 @@ fn blurs() {
     effect_case("ec.blur.ccradial", &[("type", e(2)), ("amount", n(60.0)), ("quality", n(20.0))]);
     effect_case("ec.blur.ccradial", &[("type", e(3)), ("amount", n(30.0))]);
     effect_case("ec.blur.ccradial", &[("type", e(4)), ("amount", n(-50.0)), ("quality", n(80.0))]);
+    // #3468: the ends of After Effects' range, for a zoom that stops at the centre and one that doesn't.
+    effect_case("ec.blur.ccradial", &[("type", e(0)), ("amount", n(250.0))]);
+    effect_case("ec.blur.ccradial", &[("type", e(2)), ("amount", n(-250.0))]);
     effect_case("ec.blur.ccvector", &[]);
     effect_case("ec.blur.ccvector", &[("type", e(1)), ("amount", n(6.0)), ("angleOffset", n(30.0))]);
     effect_case("ec.blur.ccvector", &[("type", e(2)), ("mapSoftness", n(0.0))]);

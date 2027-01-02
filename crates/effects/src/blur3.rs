@@ -23,6 +23,14 @@ use crate::{Buf, EffectCtx, EffectSpec, num, p, popup, slider};
 
 pub const RADIAL_TYPES: [&str; 5] = ["Straight Zoom", "Fading Zoom", "Centered", "Rotate", "Rotate Fading"];
 
+/// The zoom types' reach at `amount`: the share of a pixel's distance to the centre that its
+/// streak covers. Straight and Fading Zoom (`kind` 0 and 1) stop at the centre, which Amount 200
+/// reaches: past it they would sample the layer mirrored through the centre. Shared with the GPU.
+pub fn cc_radial_zoom(kind: u32, amount: f64) -> f64 {
+    let zoom = (amount / 100.0).clamp(-2.5, 2.5) * 0.5;
+    if kind < 2 { zoom.min(1.0) } else { zoom }
+}
+
 fn cc_radial_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let amount = ctx.params.f("amount");
     if amount == 0.0 {
@@ -33,7 +41,7 @@ fn cc_radial_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let c = b.to_px(ctx.params.v2("center"));
     let src = b.img.clone();
     // Zoom: fraction of the distance to the centre; rotate: degrees of arc.
-    let zoom = (amount / 100.0).clamp(-1.0, 1.0) * 0.5;
+    let zoom = cc_radial_zoom(kind, amount);
     let arc = amount.to_radians() * 0.25;
     b.img.rows_mut().for_each(|(y, row)| {
         for (x, o) in row.iter_mut().enumerate() {
@@ -246,7 +254,8 @@ pub fn specs() -> Vec<EffectSpec> {
             "Variable Radial Blur",
             vec![
                 p("type", "Type", Value::Enum(1), popup(&RADIAL_TYPES)),
-                p("amount", "Amount", num(10.0), slider(-100.0, 100.0, -100.0, 100.0, 1)),
+                // After Effects accepts -250..250; its slider shows -100..100 (#3468).
+                p("amount", "Amount", num(10.0), slider(-250.0, 250.0, -100.0, 100.0, 1)),
                 p("quality", "Quality", num(50.0), slider(1.0, 100.0, 1.0, 100.0, 1)),
                 p("center", "Center", Value::Vec2([0.5, 0.5]), ParamUi::Point),
             ],
@@ -311,6 +320,32 @@ mod tests {
         assert!(o.img.data.iter().all(|p| (p[0] - 0.4).abs() < 1e-5));
         let o = run_fx("ec.blur.ccradial", &[("amount", num(0.0))], img.clone(), 0.0, EffectEnv::default());
         assert_eq!(o.img.data, img.data);
+    }
+
+    /// #3468: past Amount 100 every type keeps blurring further, both ways, and a zoom towards the
+    /// centre never shows what lies on the centre's other side.
+    #[test]
+    fn cc_radial_blur_grows_past_amount_100_without_crossing_the_centre() {
+        let blur = |img: &Image, kind: u32, amount: f64| {
+            let vals = [("type", Value::Enum(kind)), ("amount", num(amount)), ("center", Value::Vec2([32.0, 32.0]))];
+            run_fx("ec.blur.ccradial", &vals, img.clone(), 0.0, EffectEnv::default()).img
+        };
+        // White left of the centre, black right of it.
+        let half = crate::util::gen_image(64, 64, |x, _| if x < 32 { [1.0; 4] } else { [0.0, 0.0, 0.0, 1.0] });
+        let spot = crate::util::gen_image(64, 64, |x, y| if (44..52).contains(&x) && (28..36).contains(&y) { [1.0; 4] } else { [0.0, 0.0, 0.0, 1.0] });
+        for kind in 0..5 {
+            for sign in [1.0, -1.0] {
+                let (at_100, at_250) = (blur(&spot, kind, 100.0 * sign), blur(&spot, kind, 250.0 * sign));
+                let d = at_100.data.iter().zip(&at_250.data).map(|(a, b)| (a[0] - b[0]).abs()).fold(0.0, f32::max);
+                assert!(d > 0.05, "type {kind}: Amount {} looks like {}", 250.0 * sign, 100.0 * sign);
+            }
+        }
+        for kind in 0..3 {
+            let out = blur(&half, kind, 250.0);
+            // Straight colour: the Centered type also reads transparency past the frame.
+            let [left, right] = [4, 60].map(|x| out.get(x, 32)[0] / out.get(x, 32)[3]);
+            assert!(left > 0.9 && right < 0.1, "type {kind}: {left} left of the centre, {right} right of it");
+        }
     }
 
     /// Frames: sharp checker at even frames, a blurred one at odd frames (shifted by 2 px).
