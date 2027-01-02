@@ -121,6 +121,42 @@ impl Patch {
         let ss = zm.iter().map(|x| (*x as f64) * (*x as f64)).sum();
         Patch { r, ch, raw, zm, ss }
     }
+
+    /// Returns a 2D localization factor in `0.0..=1.0` from the patch's structure tensor.
+    ///
+    /// A 1D edge (aperture problem) has a tiny smaller-to-larger eigenvalue ratio and scores
+    /// below 1.0, whereas a 2D corner or textured patch keeps `1.0`.
+    fn localization(&self) -> f64 {
+        const FULL_EIGEN_RATIO: f64 = 0.35;
+        let (w, h) = ((2 * self.r[0] + 1) as usize, (2 * self.r[1] + 1) as usize);
+        if w < 3 || h < 3 || self.ss <= 1e-6 {
+            return 0.0;
+        }
+        let ch = self.ch;
+        let (mut gxx, mut gyy, mut gxy) = (0.0f64, 0.0f64, 0.0f64);
+        for y in 1..(h - 1) {
+            for x in 1..(w - 1) {
+                let idx = (y * w + x) * ch;
+                for cc in 0..ch {
+                    let gx = 0.5 * (self.raw[idx + ch + cc] - self.raw[idx - ch + cc]) as f64;
+                    let gy = 0.5 * (self.raw[idx + w * ch + cc] - self.raw[idx - w * ch + cc]) as f64;
+                    gxx += gx * gx;
+                    gyy += gy * gy;
+                    gxy += gx * gy;
+                }
+            }
+        }
+        let trace = gxx + gyy;
+        let diff = gxx - gyy;
+        let disc = (diff * diff + 4.0 * gxy * gxy).sqrt();
+        let lambda_max = 0.5 * (trace + disc);
+        if lambda_max <= 1e-12 {
+            return 0.0;
+        }
+        let lambda_min = (0.5 * (trace - disc)).max(0.0);
+        let ratio = lambda_min / lambda_max;
+        (ratio / FULL_EIGEN_RATIO).clamp(0.0, 1.0)
+    }
 }
 
 /// Normalized cross-correlation of `patch` with `plane` sampled at `c + A u` (A = similarity
@@ -506,7 +542,7 @@ impl PointState {
         if coarse > conf + 0.02 {
             (c, a, conf) = (c0, shape, coarse);
         }
-        let confidence = (conf.max(0.0) * 100.0).min(100.0);
+        let confidence = (conf.max(0.0) * self.templates[0].localization() * 100.0).min(100.0);
         let found = crop.level_to_image(c, 0);
         let low = confidence < opts.threshold;
         let mut status = Status::Tracked;
