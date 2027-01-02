@@ -66,8 +66,14 @@ impl<P: Progress, R, K> Job<P, R, K> {
         if wait || cfg!(target_arch = "wasm32") {
             crate::offload::run_or_queue(work(sh));
         } else {
-            self.thread =
-                Some(std::thread::Builder::new().name(name.into()).spawn(move || effectcraft_render::passes::block_on(work(sh))).map_err(|e| e.to_string())?);
+            #[cfg(test)]
+            let hold = HOLD.with(Arc::clone);
+            let run = move || {
+                #[cfg(test)]
+                drop(lock(&hold));
+                effectcraft_render::passes::block_on(work(sh))
+            };
+            self.thread = Some(std::thread::Builder::new().name(name.into()).spawn(run).map_err(|e| e.to_string())?);
         }
         Ok(self)
     }
@@ -114,6 +120,10 @@ thread_local! {
     /// Runs once inside [`Job::take_new`], between its two reads, on the polling thread: a test
     /// stands in for a worker that adds its last frame and finishes at that moment.
     pub(crate) static BETWEEN_READS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+
+    /// The workers that this thread starts do nothing while a test holds this lock: what the test
+    /// finds doesn't depend on how fast they are.
+    pub(crate) static HOLD: Arc<Mutex<()>> = Arc::default();
 }
 
 impl<P, R, K> Deref for Job<P, R, K> {

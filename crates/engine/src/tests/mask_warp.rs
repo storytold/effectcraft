@@ -286,7 +286,7 @@ fn cam(f: u32) -> [f64; 2] {
     [1.2 * f as f64 + j[0], 0.5 * f as f64 + j[1]]
 }
 
-fn shaky(f: u32) -> Image {
+pub(super) fn shaky(f: u32) -> Image {
     let c = cam(f);
     let mut img = Image::new(W, H);
     for y in 0..H {
