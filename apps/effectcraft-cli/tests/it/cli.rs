@@ -1667,6 +1667,10 @@ fn replay_reports_steps_and_the_first_failure() {
     let v = ok_json(&["replay", repro.to_str().unwrap()]);
     assert_eq!(v["ok"], true, "{v}");
     assert!(v["steps"].as_array().unwrap().len() > 5);
+    // An expected error is shown on its line, which is not a failed one.
+    let out = bin().args(["replay", repro.to_str().unwrap()]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && text.contains("ok    comp.settings (error: invalid parameters for `comp.settings`: frameRate"), "{text}");
     let bad = tmp("bad-repro.jsonl");
     std::fs::write(
         &bad,

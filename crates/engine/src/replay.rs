@@ -16,12 +16,13 @@
 //! ```
 //!
 //! A command must succeed unless it says `expect_error` (then it must fail, with that text in
-//! the message when it is a string), or the start line says `allow_errors` (errors are reported
-//! but tolerated; crash repros say so, since after the fix the crashing step may fail cleanly).
-//! A panic always fails. `expect` runs a command (normally a query) and compares the value at
-//! the JSON `pointer` of its result with `equals` (numbers within 1e-6); `expect_no_error`
-//! checks that the previous command succeeded. Other keys (`version`, `app`, `note`, `crash`…)
-//! are information for people. Relative `project` paths are relative to the script.
+//! the message when it is a string), or the start line says `allow_errors` (errors are tolerated;
+//! crash repros say so, since after the fix the crashing step may fail cleanly). Either way the
+//! report has the error. A panic always fails. `expect` runs a command (normally a query) and
+//! compares the value at the JSON `pointer` of its result with `equals` (numbers within 1e-6);
+//! `expect_no_error` checks that the previous command succeeded. Other keys (`version`, `app`,
+//! `note`, `crash`…) are information for people. Relative `project` paths are relative to the
+//! script.
 //!
 //! Privacy: a repro holds command ids and their parameters only, never project or media file
 //! contents. Parameters can include file paths, layer names and text typed into text layers.
@@ -333,7 +334,9 @@ pub struct StepReport {
     pub kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+    /// Whether the step did what the script asks for (an `ok` step can have an `error`).
     pub ok: bool,
+    /// Why the step failed, or, on an `ok` command, the error it was expected or allowed to give.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -468,7 +471,7 @@ fn run_step(s: &mut Session, line: usize, step: Step, opts: &Options, allow_erro
                 (None, None) => (true, None),
                 (None, Some(_)) => (false, Some("expected an error, but the command succeeded".into())),
                 (Some(e), Some(Some(want))) if !e.contains(want.as_str()) => (false, Some(format!("expected an error containing {want:?}, got: {e}"))),
-                (Some(_), Some(_)) => (true, None),
+                (Some(e), Some(_)) => (true, Some(e)),
                 (Some(e), None) => (allow_errors, Some(e)),
             };
             sr.ok = ok;
@@ -588,6 +591,20 @@ mod tests {
         // Tolerated errors.
         let r = replay("{\"start\": \"new\", \"allow_errors\": true}\n{\"command\": \"no.such.command\"}\n{\"expect_no_error\": true}");
         assert!(!r.ok && r.first_failure.as_ref().map(|f| f.kind) == Some("expect_no_error"), "{r:?}");
+    }
+
+    /// `expect_error: true` takes any error, so only the text says whether it was the one meant.
+    #[test]
+    fn an_expected_error_is_reported_with_its_text() {
+        for (step, text) in [
+            (r#"{"command": "comp.setings", "expect_error": true}"#, "unknown command"),
+            (r#"{"command": "comp.new", "params": {"frameRate": 0}, "expect_error": "frameRate"}"#, "frameRate"),
+        ] {
+            let r = replay(step);
+            assert!(r.ok && r.first_failure.is_none(), "{r:?}");
+            let last = r.steps.last().unwrap();
+            assert!(last.ok && last.error.as_ref().is_some_and(|e| e.contains(text)), "{last:?}");
+        }
     }
 
     /// A UTF-8 BOM belongs to the text file, not the first JSON step.
