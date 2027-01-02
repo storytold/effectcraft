@@ -1756,3 +1756,16 @@ fn environment_shadows_match_the_after_effects_look() {
         assert!(w >= 3.5, "{name}: the edge ramps over {w} px (After Effects' env shadows are soft)");
     }
 }
+
+#[test]
+fn advanced_3d_frames_count_their_working_memory() {
+    let (mut p, cid) = project(640, 360);
+    assert_eq!(frame_bytes(&p, cid, 1.0), 0, "no 3D layer, no 3D pass");
+    add(&mut p, cid, LayerSource::Primitive { kind: PrimitiveKind::Cube }, |l| l.switches.three_d = true);
+    let full = frame_bytes(&p, cid, 1.0);
+    assert!(full > 640 * 360 * 4 * 16, "at least the supersampled colour: {full}");
+    assert!(frame_bytes(&p, cid, 0.5) < full);
+    let outer = p.add_item("Outer", Default::default(), None, ItemKind::Comp(Comp::new(64, 36, FrameRate::FPS_30, Tick::from_seconds_f64(1.0)).into()));
+    add(&mut p, outer, LayerSource::Comp { item: cid }, |_| {});
+    assert_eq!(frame_bytes(&p, outer, 1.0), full, "a nested comp renders at its own size");
+}

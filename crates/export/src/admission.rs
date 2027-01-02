@@ -90,7 +90,8 @@ fn frame_bytes(comp: &Comp, settings: &RenderSettings, output: &OutputModule) ->
 }
 
 pub(crate) fn admit(job: &crate::Cx<'_>, comp: &Comp, total: u64) -> Window<'static> {
-    let frame = frame_bytes(comp, job.settings, job.output);
+    let three_d = effectcraft_render::three_d::adv::frame_bytes(&job.project, job.comp, job.settings.effective_scale(comp));
+    let frame = frame_bytes(comp, job.settings, job.output).saturating_add(three_d);
     let requested = rayon::current_num_threads().clamp(2, 16) as u64;
     let requested = requested.min(total).max(1);
     // A system query can start a subprocess. A single frame must run anyway.
