@@ -114,3 +114,17 @@ fn bridgetalk_identifies_effectcraft() {
     let e = run_code(&mut s, "var bt = new BridgeTalk(); bt.target = 'photoshop'; bt.body = '1'; bt.send();", "bt.jsx").error.expect("unsupported");
     assert!(e.message.contains("not supported"), "{e:?}");
 }
+
+#[test]
+fn localize_picks_the_language_and_fills_in_the_arguments() {
+    let mut s = session();
+    let o = run_code(
+        &mut s,
+        r#"[localize({ de: "Ja", en: "Yes" }), localize({ en: "Colour", en_US: "Color" }), localize({ de: "Ja" }),
+            localize("$$$/Panel/Title=A = B"), localize("%2 of %1, %3, 100%", 10, "two"), localize({ en: "%1 layers" }, 3), localize("$1 %1", "$&")]"#,
+        "localize.jsx",
+    );
+    assert!(o.error.is_none(), "{:?}", o.error);
+    assert_eq!(o.result, json!(["Yes", "Color", "", "A = B", "two of 10, %3, 100%", "3 layers", "$1 $&"]));
+    assert_eq!(run_code(&mut s, "const localize = 1; localize", "localize.jsx").result, json!(1), "the name stays free");
+}
