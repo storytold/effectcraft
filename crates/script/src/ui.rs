@@ -822,7 +822,7 @@ mod handoff_tests {
         session.execute("comp.new", json!({"name": "Before", "width": 64, "height": 64})).unwrap();
         let before = session.project.clone();
         let mut active = Active::new(session, "failed script", new_host_id());
-        active.groups.push(("Partial script".into(), before.clone(), active.session.history.clone(), active.session.saved_baseline_generation));
+        active.groups.push(("Partial script".into(), before.clone(), active.session.history.clone(), active.session.script_ui.project_epoch));
         for _ in 0..4 {
             active.session.execute("layer.newNull", json!({})).unwrap();
         }
@@ -862,7 +862,7 @@ mod handoff_tests {
                         "Partial script".into(),
                         active.session.project.clone(),
                         active.session.history.clone(),
-                        active.session.saved_baseline_generation,
+                        active.session.script_ui.project_epoch,
                     ));
                     for _ in 0..4 {
                         active.session.execute("layer.newNull", json!({"name": "During script"})).unwrap();

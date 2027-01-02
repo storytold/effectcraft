@@ -96,6 +96,7 @@ var AutoOrientType = __enum("AutoOrientType", ["NO_AUTO_ORIENT", "ALONG_PATH", "
 var MaskMode = __enum("MaskMode", ["NONE", "ADD", "SUBTRACT", "INTERSECT", "LIGHTEN", "DARKEN", "DIFFERENCE"], 6812);
 var RQItemStatus = __enum("RQItemStatus", ["WILL_CONTINUE", "NEEDS_OUTPUT", "UNQUEUED", "QUEUED", "RENDERING", "USER_STOPPED", "ERR_STOPPED", "DONE"], 3012);
 var CloseOptions = __enum("CloseOptions", ["DO_NOT_SAVE_CHANGES", "PROMPT_TO_SAVE_CHANGES", "SAVE_CHANGES"], 1212);
+var PurgeTarget = __enum("PurgeTarget", ["ALL_CACHES", "UNDO_CACHES", "SNAPSHOT_CACHES", "IMAGE_CACHES", "ALL_MEMORY_CACHES"], 1412);
 var ImportAsType = __enum("ImportAsType", ["COMP_CROPPED_LAYERS", "FOOTAGE", "COMP", "PROJECT"], 3812);
 // Accept the longer names used by some ExtendScript hosts.
 ImportAsType.COMPOSITION_CROPPED_LAYERS = ImportAsType.COMP_CROPPED_LAYERS;
@@ -2143,7 +2144,15 @@ var app = {
   endUndoGroup: function () { __undo("end", ""); },
   beginSuppressDialogs: function () {},
   endSuppressDialogs: function () {},
-  purge: function () { __call("edit.purge", { what: "all", wait: true }); },
+  purge: function (target) {
+    if (target === PurgeTarget.UNDO_CACHES) return void __call("edit.purgeUndo", {});
+    var what = target === undefined || target === PurgeTarget.ALL_CACHES ? "all"
+      : target === PurgeTarget.ALL_MEMORY_CACHES ? "memory"
+        : target === PurgeTarget.IMAGE_CACHES ? "image"
+          : target === PurgeTarget.SNAPSHOT_CACHES ? "snapshot" : null;
+    if (!what) throw __err("Bad purge target " + target);
+    __call("edit.purge", { what: what, wait: true });
+  },
   findMenuCommandId: function (name) {
     // Well-known After Effects ids must not shift when EffectCraft registers a command.
     if (String(name) === "Undo") return 16;

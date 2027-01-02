@@ -19,6 +19,7 @@ mod evalfile;
 mod include;
 mod panels;
 mod paragraph_justification;
+mod purge;
 #[cfg(not(target_arch = "wasm32"))]
 mod render_wait;
 #[cfg(not(windows))]
