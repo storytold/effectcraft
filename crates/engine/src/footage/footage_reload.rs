@@ -421,12 +421,13 @@ fn apply_reloads(s: &mut Session, updates: Vec<(ItemId, Footage)>, undoable: boo
         let updates: Vec<_> =
             updates.into_iter().filter(|(i, f)| s.project.item(*i).is_some_and(|it| !matches!(&it.kind, ItemKind::Footage(cur) if cur == f))).collect();
         if !updates.is_empty() {
-            let p = Arc::make_mut(&mut s.project);
-            for (i, f) in updates {
-                if let Some(it) = p.item_mut(i) {
-                    it.kind = ItemKind::Footage(f);
+            s.edit_without_undo(|p| {
+                for (i, f) in updates {
+                    if let Some(it) = p.item_mut(i) {
+                        it.kind = ItemKind::Footage(f);
+                    }
                 }
-            }
+            });
             let dirty = s.is_dirty();
             s.bump();
             if !dirty {
