@@ -1,4 +1,4 @@
-//! Collapse Transformations, Continuously Rasterize and the Quality switch.
+//! Collapse Transformations (with motion blur), Continuously Rasterize and the Quality switch.
 
 use effectcraft_color::{BlendMode, Label};
 use effectcraft_keyframe::{Keyframe, TextDoc, Value};
@@ -549,4 +549,139 @@ fn effects_on_a_scaled_shape_keep_comp_space_blur() {
     assert!(scaled.get(100, 100)[3] > 0.99 && scaled.get(70, 100)[3] > 0.05, "the blur spreads the edge");
     assert!(scaled.get(59, 100)[3] > 0.01, "the comp-space blur reaches past the shape edge");
     assert!(d < 0.05, "scaled blurred shape differs from the native one by {d}");
+}
+
+/// Keys `path` to pass through its value `at` seconds, moving `velocity` px/s.
+fn slide(l: &mut Layer, path: &str, at: f64, velocity: [f64; 3]) {
+    let p = l.props.prop_mut(path).unwrap();
+    let v = p.value.as_vec3();
+    p.keys = [0.0, 2.0].map(|t| Keyframe::new(Tick::from_seconds_f64(t), Value::Vec3([0, 1, 2].map(|i| v[i] + velocity[i] * (t - at))))).to_vec();
+}
+
+/// A 10 px square in "Inner", in "Mid", in "Outer", both precomp layers collapsed, each of the
+/// three layers sliding its own way at 0.5 s. `blur` has the Motion Blur switches of the square,
+/// of Inner's layer and of Mid's. Inner's layer is stretched to half its length, so the square
+/// runs at double speed, and only Outer has a half-frame shutter. `three_d` makes the square and
+/// Inner's layer 3D. Returns the comps, innermost first.
+fn sliding_chain(three_d: bool, blur: [bool; 3]) -> (Project, [ItemId; 3]) {
+    let mut p = project();
+    let mut comp = Comp::new(80, 50, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+    comp.shutter_angle = 45.0;
+    comp.motion_blur_samples = 3;
+    let mut square = solid(&mut p, &comp, [1.0, 1.0, 1.0], (10, 10), [40.0, 25.0, 0.0]);
+    square.switches.three_d = three_d;
+    square.switches.motion_blur = blur[0];
+    slide(&mut square, "transform/position", 1.0, [240.0, 0.0, 0.0]);
+    comp.layers = vec![square].into();
+    let inner = p.add_item("Inner", Label::Sandstone, None, ItemKind::Comp(comp.clone().into()));
+
+    let precomp = |p: &mut Project, item: ItemId, blur: bool| {
+        let mut l = build::layer(p, &comp, "Precomp", LayerSource::Comp { item }, (80, 50), None);
+        l.switches.collapse = true;
+        l.switches.motion_blur = blur;
+        l
+    };
+    let mut l = precomp(&mut p, inner, blur[1]);
+    l.switches.three_d = three_d;
+    l.stretch = 50.0;
+    slide(&mut l, "transform/position", 1.0, [0.0, 150.0, 0.0]);
+    let mut c = comp.clone();
+    c.layers = vec![l].into();
+    let mid = p.add_item("Mid", Label::Sandstone, None, ItemKind::Comp(c.into()));
+
+    let mut l = precomp(&mut p, mid, blur[2]);
+    slide(&mut l, "transform/position", 0.5, [180.0, -300.0, 0.0]);
+    let mut c = comp.clone();
+    c.shutter_angle = 180.0;
+    c.motion_blur_samples = 16;
+    c.layers = vec![l].into();
+    let outer = p.add_item("Outer", Label::Sandstone, None, ItemKind::Comp(c.into()));
+    (p, [inner, mid, outer])
+}
+
+fn halfway((p, comps): &(Project, [ItemId; 3])) -> Image {
+    render_frame(p, comps[2], Tick::from_seconds_f64(0.5), 1.0)
+}
+
+/// Each precomp layer and the nested layer blur by their own switch, in every combination.
+#[test]
+fn collapsed_3d_layers_are_motion_blurred_as_2d_ones() {
+    for i in 0..8 {
+        let blur = [0, 1, 2].map(|b| i >> b & 1 == 1);
+        let (flat, spatial) = (halfway(&sliding_chain(false, blur)), halfway(&sliding_chain(true, blur)));
+        assert!(flat.data.iter().any(|q| q[3] > 0.5), "the square is in the frame");
+        let d = max_diff(&flat, &spatial);
+        assert!(d < 0.02, "square, inner, outer switches {blur:?}: the 3D square differs from the 2D one by {d}");
+    }
+}
+
+/// An Essential Property that places a precomp layer inside a blurred one is in effect at every
+/// sub-sample: it blurs like the same position set in the comp.
+#[test]
+fn an_overridden_precomp_position_holds_over_the_shutter() {
+    use effectcraft_project::essential::{self, EgControl, EgKind, EssentialGraphics};
+
+    let place = Value::Vec3([30.0, 20.0, 0.0]);
+    for three_d in [false, true] {
+        let scene = || sliding_chain(three_d, [true; 3]);
+        let mut set_in_comp = scene();
+        let position = set_in_comp.0.comp_mut(set_in_comp.1[1]).unwrap().layers[0].props.prop_mut("transform/position").unwrap();
+        position.keys.clear();
+        position.value = place.clone();
+
+        let mut overridden = scene();
+        let (p, [_, mid, outer]) = (&mut overridden.0, overridden.1);
+        let c = p.comp_mut(mid).unwrap();
+        let kind = EgKind::Property { layer: c.layers[0].id, prop: c.layers[0].props.prop("transform/position").unwrap().uid, links: vec![] };
+        c.essential = Some(EssentialGraphics { controls: vec![EgControl { id: 1, name: "Place".into(), kind, as_type: None }], ..Default::default() });
+        let mut ids = Ids(&mut p.next_id);
+        let control = ids.prop(&essential::match_id(1), "Place", place.clone());
+        let mut group = ids.group(essential::GROUP, "Essential Properties");
+        group.kind = GroupKind::Essential { overridden: vec![control.uid] };
+        group.children.push(control.into());
+        p.comp_mut(outer).unwrap().layers[0].props.children.push(group.into());
+
+        let set = halfway(&set_in_comp);
+        assert!(set.data.iter().any(|q| q[3] > 0.5), "the square is in the frame");
+        let d = max_diff(&set, &halfway(&overridden));
+        assert!(d < 1e-4, "3D {three_d}: the overridden position differs from the set one by {d}");
+    }
+}
+
+/// A camera that moves blurs a still layer the same whether the layer is in the comp or in a
+/// precomp collapsed into it, by the layer's Motion Blur switch or by the precomp layer's.
+#[test]
+fn a_moving_camera_blurs_a_collapsed_precomps_3d_layers() {
+    let run = |collapsed: bool, layer_blur: bool| {
+        let mut p = project();
+        let mut comp = Comp::new(80, 50, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+        let mut camera = build::layer(&mut p, &comp, "Camera", LayerSource::Camera, (80, 50), None);
+        let mut square = solid(&mut p, &comp, [1.0, 1.0, 1.0], (10, 10), [40.0, 25.0, 0.0]);
+        square.switches.three_d = true;
+        square.switches.motion_blur = layer_blur;
+        for path in ["transform/position", "transform/poi"] {
+            slide(&mut camera, path, 1.0, [600.0, 0.0, 0.0]);
+        }
+        let shown = if collapsed {
+            let mut c = comp.clone();
+            c.layers = vec![square].into();
+            let item = p.add_item("Pre", Label::Sandstone, None, ItemKind::Comp(c.into()));
+            let mut pre = build::layer(&mut p, &comp, "Pre", LayerSource::Comp { item }, (80, 50), None);
+            pre.switches.three_d = true;
+            pre.switches.collapse = true;
+            pre.switches.motion_blur = !layer_blur;
+            pre
+        } else {
+            square
+        };
+        comp.layers = vec![camera, shown].into();
+        let cid = p.add_item("Main", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        render_frame(&p, cid, Tick::from_seconds_f64(1.0), 1.0)
+    };
+    let direct = run(false, true);
+    assert!(max_diff(&direct, &run(false, false)) > 0.1, "the camera's motion blurs a layer of the comp");
+    for layer_blur in [true, false] {
+        let d = max_diff(&direct, &run(true, layer_blur));
+        assert!(d < 1e-4, "layer switch {layer_blur}, precomp layer's {}: differs by {d}", !layer_blur);
+    }
 }

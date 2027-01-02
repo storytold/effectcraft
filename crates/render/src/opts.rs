@@ -1,5 +1,5 @@
 use super::accel::Backend;
-use super::{Comp, EvalCtx, ItemId, Layer, Mat4, Tick, three_d};
+use super::{EvalCtx, Layer, Mat4, three_d};
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -71,10 +71,9 @@ impl Default for RenderOpts {
 /// One collapsed precomp layer a nested comp is drawn through.
 #[derive(Clone, Copy)]
 pub(crate) struct Through<'a> {
-    pub(crate) comp_id: ItemId,
-    pub(crate) comp: &'a Comp,
-    /// The containing comp's time at this frame.
-    pub(crate) time: Tick,
+    /// The containing comp at this frame, with the Essential Properties overrides of the instance
+    /// it is drawn through.
+    pub(crate) ctx: EvalCtx<'a>,
     pub(crate) layer: &'a Layer,
     /// The precomp layer is motion blurred: its own motion blurs the nested layers.
     pub(crate) blur: bool,
