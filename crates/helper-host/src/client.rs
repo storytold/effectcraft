@@ -454,7 +454,8 @@ impl Helper {
         }
         if let Some(err) = stderr {
             // Drained to the end whatever it holds (bytes that aren't UTF-8, endless lines): a
-            // helper blocked on a full stderr pipe would hang its render.
+            // helper blocked on a full stderr pipe would hang its render. Treat diagnostics
+            // from stderr as warnings so they also reach a default-filter CLI session.
             let _ = std::thread::Builder::new().name(format!("helper-err {label}")).spawn(move || {
                 let mut r = BufReader::new(err);
                 let mut buf = vec![];
@@ -462,7 +463,7 @@ impl Helper {
                     buf.clear();
                     match (&mut r).take(MAX_LOG_LINE).read_until(b'\n', &mut buf) {
                         Ok(0) | Err(_) => return,
-                        Ok(_) => log::info!("helper {label}: {}", String::from_utf8_lossy(&buf).trim_end()),
+                        Ok(_) => log::warn!("helper {label}: {}", String::from_utf8_lossy(&buf).trim_end()),
                     }
                 }
             });
