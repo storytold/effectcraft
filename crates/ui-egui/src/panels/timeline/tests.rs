@@ -260,11 +260,46 @@ fn uu_reveals_modified_shape_contents_under_their_groups() {
     press_u(&mut app);
     assert_eq!(labels(&app), ["Shape Layer 1"]);
 
-    // A later single U still lists keyframes as flat rows, even after UU opened their groups.
+    // A later single U lists only the keyframed Size, still under its groups.
     app.session.execute("prop.toggleAnimation", json!({"layer": "#1", "path": size})).unwrap();
     app.last_reveal = Some(("keyframes".into(), -10.0));
     press_u(&mut app);
-    assert_eq!(labels(&app), ["Shape Layer 1", "  Size"]);
+    assert_eq!(labels(&app), ["Shape Layer 1", "  >Contents", "    >Rectangle 1", "      >Rectangle Path 1", "        Size"]);
+}
+
+/// #5143: a shape layer's groups hold properties of the same name, so U, EE and SS each list a
+/// property under its own groups, twirled open.
+#[test]
+fn reveal_shortcuts_show_shape_properties_under_their_groups() {
+    let scales = ["contents/#1/transform/scale", "contents/#2/transform/scale"];
+    for (command, params) in
+        [("anim.reveal", json!({"kind": "keyframes"})), ("timeline.reveal.expressions", json!({})), ("timeline.reveal.selected", json!({}))]
+    {
+        let mut s = effectcraft_engine::Session::default();
+        s.execute("comp.new", json!({"width": 640, "height": 360, "duration": 2})).unwrap();
+        let layer = s.execute("shape.newShape", json!({"kind": "rect", "position": [200, 150], "size": [100, 100]})).unwrap()["layer"].clone();
+        s.execute("shape.newShape", json!({"layer": layer, "kind": "ellipse", "position": [400, 150], "size": [100, 100]})).unwrap();
+        for path in scales {
+            match command {
+                "anim.reveal" => s.execute("prop.toggleAnimation", json!({"layer": layer, "path": path})),
+                "timeline.reveal.expressions" => s.execute("prop.setExpression", json!({"layer": layer, "path": path, "expression": "value"})),
+                _ => s.execute("prop.select", json!({"layer": layer, "path": path, "add": true})),
+            }
+            .unwrap();
+        }
+        let mut app = EffectcraftApp::new(s);
+        assert!(app.ui.timeline.open_groups.is_empty());
+        crate::menus::invoke(&mut app, &egui::Context::default(), command, params).unwrap();
+        let rows = labels(&app);
+        let shown: Vec<&str> = rows.iter().map(|r| r.trim()).filter(|r| *r != "?").collect();
+        let l = app.session.active_comp().unwrap().layers[0].clone();
+        let mut expected = vec![l.name.clone(), ">Contents".into()];
+        for g in l.props.sub("contents").unwrap().groups() {
+            expected.extend([format!(">{}", g.name), ">Transform".into(), "Scale".into()]);
+        }
+        assert_eq!(expected.len(), 8, "two groups");
+        assert_eq!(shown, expected, "{command}");
+    }
 }
 
 #[test]
