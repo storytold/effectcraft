@@ -1025,13 +1025,17 @@ fn render(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Bool(allow)) => *allow,
         Some(other) => return Err(bad("renderQueue.render", format!("allowMissing is true or false, not {other}"))),
     };
-    // Settings ▸ Project ▸ Auto-Save ▸ Save When Starting Render Queue.
+    // Settings ▸ Project ▸ Auto-Save ▸ Save When Starting Render Queue. A save the session
+    // refuses (confined file access with no auto-save folder inside the roots) is reported in
+    // the result: a log line is not seen over MCP.
+    let mut warnings = vec![];
     if s.prefs.auto_save.enabled
         && s.prefs.auto_save.save_on_render_start
         && s.is_dirty()
         && let Err(e) = s.autosave_now()
     {
         log::warn!("{e}");
+        warnings.push(e.to_string());
     }
     let queued: std::collections::HashSet<u64> = s.project.render_queue.iter().filter(|i| i.is_queued()).map(|i| i.id).collect();
     let ids = s.start_render_with(wait, allow_missing).map_err(EngineError::Other)?;
@@ -1047,6 +1051,7 @@ fn render(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     let mut reply = json!({"rendering": s.is_rendering()});
     reply["items"] = Value::Array(items);
+    reply["warnings"] = json!(warnings);
     Ok(reply)
 }
 

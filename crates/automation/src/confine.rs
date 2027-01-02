@@ -635,6 +635,9 @@ impl Confinement {
             if let Some(p) = params.get(*key).filter(|v| !v.is_null()) {
                 let p = p.as_str().ok_or_else(|| Error::BadArgs(format!("`{id}`: `{key}` must be a path")))?;
                 self.check(p, Access::Write)?;
+                // The engine strips trailing separators before it writes, so the path it will use
+                // is checked too: on Unix `<root>/..\` has no `..` component until then.
+                self.check(p.trim_end_matches(['/', '\\']), Access::Write)?;
             }
         }
         // Any other absolute path the command is given.
@@ -652,6 +655,20 @@ impl Confinement {
         // Require a single explicit path so missing, null or array parameters cannot bypass it.
         if id == "help.exportRepro" && params.get("path").and_then(Value::as_str).is_none() {
             return Err(Error::BadArgs("`help.exportRepro`: give `path` inside an automation write root while file access is confined".into()));
+        }
+        // User templates live in the settings store (`templates.saveAs`, `templates.delete`, a
+        // `user/…` id), which no automation root holds, and a template's embedded media is
+        // extracted into a folder it names or, left out, one in the settings store.
+        if matches!(id, "templates.saveAs" | "templates.delete") {
+            return Err(Error::BadArgs(format!(
+                "`{id}` keeps templates in the settings folder, outside the automation roots: it is not available while file access is confined"
+            )));
+        }
+        if id == "templates.create"
+            && (params.get("path").is_some_and(|p| !p.is_null()) || params.get("id").and_then(Value::as_str).is_some_and(|i| i.starts_with("user/")))
+            && params.get("footageDir").and_then(Value::as_str).is_none_or(str::is_empty)
+        {
+            return Err(Error::BadArgs("`templates.create`: give `footageDir` inside an automation write root while file access is confined".into()));
         }
         let mut lookups = vec![];
         // An output the agent did not name is derived from where the project sits: the Default
@@ -2431,8 +2448,23 @@ mod tests {
             for bad in ["t.ectemplate".to_string(), "../elsewhere/t.ectemplate".to_string(), up.clone(), p(&outside, "t.ectemplate")] {
                 assert!(c.check_command(id, &serde_json::json!({key: bad})).is_err(), "{id} {key}={bad}");
             }
-            assert!(c.check_command(id, &serde_json::json!({key: p(&read, "t.ectemplate")})).is_ok(), "{id} in a read root");
+            let mut ok = serde_json::json!({key: p(&read, "t.ectemplate")});
+            if id == "templates.create" {
+                // Its embedded media is extracted somewhere: a folder in a write root.
+                assert!(c.check_command(id, &ok).is_err(), "{id} without a footage folder");
+                ok["footageDir"] = serde_json::json!(p(&write, "media"));
+            }
+            assert!(c.check_command(id, &ok).is_ok(), "{id} in a read root");
         }
+        // User templates live in the settings store, which no root holds.
+        for (id, params) in [
+            ("templates.saveAs", serde_json::json!({"name": "T"})),
+            ("templates.delete", serde_json::json!({"id": "user/T.ectemplate"})),
+            ("templates.create", serde_json::json!({"id": "user/T.ectemplate"})),
+        ] {
+            assert!(c.check_command(id, &params).is_err(), "{id}");
+        }
+        assert!(c.check_command("templates.create", &serde_json::json!({"id": "blank"})).is_ok(), "a built-in template needs no folder");
         // Batched too.
         let steps = serde_json::json!({"steps": [{"command": "essential.templateInfo", "params": {"path": "t.ectemplate"}}]});
         assert!(c.check_command("engine.batch", &steps).is_err());
@@ -2443,9 +2475,14 @@ mod tests {
             }
             assert!(c.check_command(id, &serde_json::json!({"path": p(&write, "cut.xml")})).is_ok());
         }
-        let create = |project: String| serde_json::json!({"path": p(&read, "t.ectemplate"), "projectPath": project});
+        let create = |project: String| serde_json::json!({"path": p(&read, "t.ectemplate"), "projectPath": project, "footageDir": p(&write, "media")});
         assert!(c.check_command("templates.create", &create(p(&read, "new.ecproj"))).is_err(), "templates.create writes projectPath");
         assert!(c.check_command("templates.create", &create(p(&write, "new.ecproj"))).is_ok());
+        // The engine strips trailing separators from `footageDir` before writing: `<root>/..\`
+        // is `<root>/..` by then, so it is refused here.
+        let mut escaped = create(p(&write, "new.ecproj"));
+        escaped["footageDir"] = serde_json::json!(format!("{}/..\\", write.display()));
+        assert!(c.check_command("templates.create", &escaped).is_err(), "a trailing backslash does not escape the write root");
         assert!(c.check_command("file.createProxy", &serde_json::json!({"output": "[compName]_proxy"})).is_ok(), "a template name");
         assert!(c.check_command("file.createProxy", &serde_json::json!({"output": p(&outside, "proxy.mov")})).is_err());
         let _ = std::fs::remove_dir_all(&base);

@@ -358,6 +358,12 @@ impl Session {
         prefs
     }
 
+    /// Whether this session may write auto-saves: not when its files are confined and no folder
+    /// inside the roots was given for them.
+    pub fn autosave_allowed(&self) -> bool {
+        !self.autosave_confined || self.autosave_folder_override.is_some()
+    }
+
     /// Write an auto-save now (whether or not the project is dirty). Returns its path.
     ///
     /// With [`autosave::AutoSaveState::background`] the project is serialised and written on a
@@ -373,6 +379,11 @@ impl Session {
     /// project file is skipped (`Ok(None)`) instead of written, so recovery never overwrites
     /// it. The check runs on the final [`autosave::WritePlan`], only when a write is due.
     fn autosave_write(&mut self, guard_project: bool) -> Result<Option<String>> {
+        if !self.autosave_allowed() {
+            return Err(EngineError::Other(
+                "auto-save is off while file access is confined: start the server with --autosave to keep checkpoints inside the write roots".into(),
+            ));
+        }
         // One write at a time: the previous one must land before its slot rotates.
         self.autosave_wait()?;
         // A snapshot File ▸ Open would refuse is no recovery copy: keep the last good one and

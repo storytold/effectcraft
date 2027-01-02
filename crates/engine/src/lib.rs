@@ -238,6 +238,10 @@ pub struct Session {
     /// Host-owned isolation for all auto-saves (e.g. one MCP session). Independent of settings
     /// and project bookkeeping, so opening/saving a project or changing preferences keeps it.
     pub autosave_folder_override: Option<std::path::PathBuf>,
+    /// The host confines the files this session reads and writes (the automation roots). Its
+    /// auto-saves are written only in [`Session::autosave_folder_override`], which the host
+    /// keeps inside the roots: the folder beside the project, or in the settings, is not.
+    pub autosave_confined: bool,
     /// The viewer snapshot (Take Snapshot / Show Snapshot).
     pub snapshot: Option<viewer::Snapshot>,
     /// The JavaScript scripting engine (set by the host that links `effectcraft-script`):
@@ -511,6 +515,7 @@ impl Default for Session {
             shortcut_table: std::sync::OnceLock::new(),
             autosave: autosave::AutoSaveState::default(),
             autosave_folder_override: None,
+            autosave_confined: false,
             snapshot: None,
             script: None,
             plugin_loader: None,

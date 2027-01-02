@@ -86,8 +86,9 @@ impl McpServer {
         let mut params = call.params.clone();
         params["wait"] = json!(false);
         let start = self.guarded("command_run", &json!({"id": "renderQueue.render", "params": params}));
-        let items = match &start {
-            Ok(Reply::Json(v)) => v["items"].as_array().cloned().unwrap_or_default(),
+        // The start's warnings (a refused Save When Starting Render Queue) belong in the final reply.
+        let (items, warnings) = match &start {
+            Ok(Reply::Json(v)) => (v["items"].as_array().cloned().unwrap_or_default(), v["warnings"].clone()),
             _ => {
                 send(out, &json!({"jsonrpc": "2.0", "id": call.id, "result": result_for(&call, start)}))?;
                 return Ok(true);
@@ -201,7 +202,7 @@ impl McpServer {
             return Ok(open); // MCP: no response for a cancelled request
         }
         let failed = ids.len().saturating_sub(items.len()).saturating_add(items.iter().filter(|item| item["statusLabel"].as_str() != Some("Done")).count());
-        let result = result_for(&call, Ok(Reply::Json(json!({"rendering": false, "items": items, "failed": failed}))));
+        let result = result_for(&call, Ok(Reply::Json(json!({"rendering": false, "items": items, "failed": failed, "warnings": warnings}))));
         send(out, &json!({"jsonrpc": "2.0", "id": call.id, "result": result}))?;
         Ok(open)
     }
