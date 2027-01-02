@@ -1120,6 +1120,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 t.row_alt
             },
         );
+        crate::panels::panel_kit::row_rule(&lp, row.x_range(), row.max.y, t.separator);
         let row_resp = ui.interact(row, row_id(it.id), Sense::click());
         tops.push((it.id, row.min.y - list.min.y + scroll.offset));
         if a11y::take_pending_focus(&ctx, "rq", row_resp.id) {

@@ -1528,6 +1528,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             // Flat rows like After Effects' Project panel (no stripes).
             if selected { t.row_selected } else { t.row },
         );
+        crate::panels::panel_kit::row_rule(&lp, r.x_range(), r.max.y, t.separator);
         // The row's click / drag area goes first, so the twirl, proxy, label and comment widgets
         // on top of it take their own clicks.
         let mut resp = ui.interact(r.intersect(list), row_id(*id), Sense::click_and_drag());

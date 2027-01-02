@@ -67,6 +67,7 @@ mod ui_large_project;
 mod ui_layer_panel_zoom;
 mod ui_layer_source_picker;
 mod ui_light_settings;
+mod ui_list_row_dividers;
 mod ui_live_preview;
 mod ui_locked_color;
 mod ui_marker_cursor;

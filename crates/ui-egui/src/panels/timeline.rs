@@ -3989,21 +3989,21 @@ fn pick_whip_edge_scroll(app: &mut EffectcraftApp, g: &Tl) {
 
 fn layer_row_background(g: &Rw, rc: &RowCtx<'_>) {
     let t = g.tl.t;
-    let rect = g.tl.rect;
-    let graph_x0 = g.tl.graph_x0;
     let lp = g.lp.clone();
     let r = rc.r;
     let left = rc.left;
     let is_sel = rc.is_sel;
     lp.rect_filled(left, 0.0, if is_sel { t.row_selected } else { t.row_alt });
     graph_row(g, r, if is_sel { t.tl_graph_selected } else { t.tl_bg });
-    lp.line_segment([pos2(rect.min.x, r.max.y - 0.5), pos2(graph_x0, r.max.y - 0.5)], Stroke::new(1.0, t.app_bg));
 }
 
+/// A row's fill in the time graph, and the line under the whole row (outline and time graph).
+/// Draw it after the row's outline fill, which would cover the line.
 fn graph_row(g: &Rw, r: Rect, fill: Color32) {
     let x0 = g.tl.graph_x0;
     g.gp.rect_filled(Rect::from_min_max(pos2(x0, r.min.y), r.max), 0.0, fill);
     g.gp.line_segment([pos2(x0, r.max.y - 0.5), pos2(r.max.x, r.max.y - 0.5)], Stroke::new(1.0, g.tl.t.app_bg));
+    g.lp.line_segment([pos2(r.min.x, r.max.y - 0.5), pos2(x0, r.max.y - 0.5)], Stroke::new(1.0, g.tl.t.app_bg));
 }
 
 /// The A/V feature switches (video, audio, solo, lock).
