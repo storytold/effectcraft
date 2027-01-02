@@ -10,7 +10,7 @@ use effectcraft_raster::Px;
 use rayon::prelude::*;
 
 use crate::sim2::{Piece, PiecePlan, PieceTex, rot_axis, sort_far_first};
-use crate::util::{Plane, gauss_plane, hash1, layer_rect, remap, unpremul};
+use crate::util::{Plane, gauss_plane, hash1, layer_rect, remap, remap_area, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, ParamSpec, col, num, p, popup, slider};
 
 pub(crate) fn spec(id: &'static str, name: &'static str, params: Vec<ParamSpec>, render: crate::RenderFn) -> EffectSpec {
@@ -134,7 +134,9 @@ fn iris_wipe(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let rot = ctx.params.f("rotation").to_radians();
     let feather = ctx.params.f("feather") * b.scale;
     let c = b.to_px(ctx.params.v2("center"));
-    let m = if star { n * 2 } else { n };
+    // Iris Points counts the outer and the inner points: 12 draw a star of six, or a hexagon without the
+    // inner radius (After Effects frame).
+    let m = if star { n.max(4) / 2 * 2 } else { (n / 2).max(3) };
     let step = std::f64::consts::TAU / m as f64;
     let verts: Vec<(f64, f64)> = (0..m)
         .map(|i| {
@@ -199,10 +201,14 @@ pub(crate) fn card_wipe_plan(ctx: &EffectCtx, b: &Buf) -> Option<PiecePlan> {
     .any(|id| f(id) != 0.0);
     if done <= 0.0
         && !jitter_on
+        // Cards scaled down leave gaps even before they flip.
+        && pr.get("cardScale").is_none_or(|v| v.as_f64() == 1.0)
         && pr.e("cameraSystem") == 0
         && f("cameraPosition/xRotation") == 0.0
         && f("cameraPosition/yRotation") == 0.0
         && f("cameraPosition/zRotation") == 0.0
+        && pr.get("cameraPosition/cameraZ").is_none_or(|v| v.as_f64() == 2.0)
+        && pr.get("cameraPosition/focalLength").is_none_or(|v| v.as_f64() == 70.0)
     {
         // Nothing has moved: the layer as is (exactly).
         let xy = pr.get("cameraPosition/xyPosition").map(|v| v.as_vec2());
@@ -224,6 +230,8 @@ pub(crate) fn card_wipe_plan(ctx: &EffectCtx, b: &Buf) -> Option<PiecePlan> {
     let (cw, ch) = (w / cols as f64, h / rows as f64);
     let nx = |i: i64| if cols > 1 { i as f64 / (cols - 1) as f64 } else { 0.0 };
     let ny = |j: i64| if rows > 1 { j as f64 / (rows - 1) as f64 } else { 0.0 };
+    // Along a diagonal every card counts the same, whatever its shape.
+    let diagonal = |i: i64, j: i64| (i + j) as f64 / (cols + rows - 2).max(1) as f64;
     // Flip Order "Gradient": cards flip first where the gradient layer (default: this layer) is dark.
     let grad = (order == 8).then(|| match ctx.layer_param("gradientLayer", false) {
         Some(o) => place_layer(ctx, b, &o, 2),
@@ -260,10 +268,10 @@ pub(crate) fn card_wipe_plan(ctx: &EffectCtx, b: &Buf) -> Option<PiecePlan> {
                 1 => 1.0 - nx(i),
                 2 => ny(j),
                 3 => 1.0 - ny(j),
-                4 => (nx(i) + ny(j)) * 0.5,
-                5 => (1.0 - nx(i) + ny(j)) * 0.5,
-                6 => (nx(i) + 1.0 - ny(j)) * 0.5,
-                7 => 1.0 - (nx(i) + ny(j)) * 0.5,
+                4 => diagonal(i, j),
+                5 => diagonal(cols - 1 - i, j),
+                6 => diagonal(i, rows - 1 - j),
+                7 => 1.0 - diagonal(i, j),
                 8 => {
                     let g = grad.as_ref().map(|g| g.get_clamped(ccx as i64, ccy as i64)).unwrap_or([0.0; 4]);
                     let (c, _) = unpremul(g);
@@ -286,7 +294,9 @@ pub(crate) fn card_wipe_plan(ctx: &EffectCtx, b: &Buf) -> Option<PiecePlan> {
                 _ => 1.0,
             };
             let a = p * std::f64::consts::PI * sign;
-            let flip = if around_x { rot_axis([1.0, 0.0, 0.0], a) } else { rot_axis([0.0, 1.0, 0.0], a) };
+            // Positive: a card turning about X tips its top edge away first, one about Y its right edge (After
+            // Effects frames).
+            let flip = if around_x { rot_axis([1.0, 0.0, 0.0], -a) } else { rot_axis([0.0, 1.0, 0.0], -a) };
             let jr = crate::card3d::rot_ordered(
                 (rjx * jit(i, j, 11, rjs)).to_radians(),
                 (rjy * jit(i, j, 12, rjys)).to_radians(),
@@ -295,12 +305,11 @@ pub(crate) fn card_wipe_plan(ctx: &EffectCtx, b: &Buf) -> Option<PiecePlan> {
             );
             let r = crate::card3d::mat_mul(&jr, &flip);
             let pos = [ccx + jx * jit(i, j, 21, js) * cw, ccy + jy * jit(i, j, 22, jys) * ch, jz * jit(i, j, 23, jzs) * cw.max(ch)];
-            // Card Scale: each card is scaled about its centre (gaps below 1, cropped above 1).
+            // Card Scale: each card is scaled about its centre with its picture (gaps below 1, cropped above 1).
             let (sw, sh) = ((cw * 0.5 * card_scale.min(1.0)) as f32, (ch * 0.5 * card_scale.min(1.0)) as f32);
             let (cx, cy) = (ccx as f32, ccy as f32);
             let poly = [[cx - sw, cy - sh], [cx + sw, cy - sh], [cx + sw, cy + sh], [cx - sw, cy + sh]];
-            // Above 1 the card's picture is magnified (cropped to the card).
-            let k = card_scale.max(1.0);
+            let k = card_scale;
             let rs: crate::card3d::M3 = std::array::from_fn(|q| [r[q][0] * k, r[q][1] * k, r[q][2]]);
             let poly = poly.map(|v| [cx + (v[0] - cx) / k as f32, cy + (v[1] - cy) / k as f32]);
             let mut pc = Piece::new(&poly, [cx, cy], &rs, pos, cam)?;
@@ -323,68 +332,69 @@ pub struct GridWipe {
     s: f64,
     co: f64,
     cs: f64,
-    maxd: f64,
+    spread: f64,
+    front: f64,
+    open: f64,
     shape: u32,
     reverse: bool,
-    done: f64,
-    border: f64,
 }
 
 impl GridWipe {
-    /// Construct from buffer geometry; no pixel data is accessed.
+    /// The wipe's geometry for a buffer.
     pub fn new(ctx: &EffectCtx, b: &Buf) -> Self {
         let done = completion(ctx);
-        let c = b.to_px(ctx.params.v2("center"));
+        let c = b.to_px_corner(ctx.params.v2("center"));
         let rot = ctx.params.f("rotation").to_radians();
-        let border = ctx.params.f("border").max(0.0) * b.scale;
+        let border = ctx.params.f("border").clamp(1.0, 1000.0);
         let tiles = ctx.params.f("tiles").round().clamp(1.0, 500.0);
         let shape = ctx.params.e("shape");
         let reverse = ctx.params.b("reverse");
-        let (_, _, w, _) = layer_rect(ctx, b);
+        let (lx, ly, w, h) = layer_rect(ctx, b);
         let cs = (w / tiles).max(1.0);
         let (s, co) = rot.sin_cos();
-        let metric = |dx: f64, dy: f64| match shape {
-            0 => dx.abs(),
-            2 => dx.abs().max(dy.abs()),
-            _ => dx.hypot(dy),
-        };
-        let maxd = max_corner_dist((b.img.width, b.img.height), c, |dx, dy| {
-            let (qx, qy) = (dx * co + dy * s, -dx * s + dy * co);
-            metric(qx, qy)
-        });
-        GridWipe { c, s, co, cs, maxd, shape, reverse, done, border }
+        // How far from the centre the wipe has to travel.
+        let maxd = [(lx, ly), (lx + w, ly), (lx, ly + h), (lx + w, ly + h)]
+            .into_iter()
+            .map(|(x, y)| {
+                let (dx, dy) = (x + 0.5 * b.scale - c.0, y + 0.5 * b.scale - c.1);
+                if shape == 0 { (dy * co - dx * s).abs() } else { dx.hypot(dy) }
+            })
+            .fold(1e-6, f64::max);
+        let spread = border / 100.0 * w;
+        // Reversed, the wipe runs backwards and shows what the forward one hides.
+        let front = if reverse { 1.0 - done } else { done } * (maxd + spread);
+        // The round one opens its tiles from the middle: how far the middle tile is open.
+        let q = front / spread;
+        let v = ((q - 0.1) / 0.8).clamp(0.0, 1.0);
+        let open = (1.016 * v * v * (3.0 - 2.0 * v)).max(if q > 1.05 { 1.0 + 0.3 * (q - 1.05) } else { 0.0 });
+        // At the end nothing is left.
+        let open = if done >= 1.0 && !reverse { 1e9 } else { open };
+        GridWipe { c, s, co, cs, spread, front, open, shape, reverse }
     }
 
-    /// Alpha multiplier at a buffer pixel centre.
+    /// How much of the layer pixel `(x, y)` keeps, 0–1. Fitted on 18 After Effects 2026 frames.
     pub fn coverage(&self, x: u32, y: u32) -> f32 {
-        let Self { c, s, co, cs, maxd, shape, reverse, done, border } = *self;
-        let metric = |dx: f64, dy: f64| match shape {
-            0 => dx.abs(),
-            2 => dx.abs().max(dy.abs()),
-            _ => dx.hypot(dy),
-        };
-        let spread = 0.25;
+        let Self { c, s, co, cs, spread, front, open, shape, reverse } = *self;
         let (dx, dy) = (x as f64 + 0.5 - c.0, y as f64 + 0.5 - c.1);
         let (qx, qy) = (dx * co + dy * s, -dx * s + dy * co);
-        let (cx, cy) = (((qx / cs).floor() + 0.5) * cs, ((qy / cs).floor() + 0.5) * cs);
-        let mut o = (metric(cx, cy) / maxd).clamp(0.0, 1.0);
-        if reverse {
-            o = 1.0 - o;
+        // Share of the tile that is gone at this pixel's distance.
+        let p = match shape {
+            0 => (front - qy.abs()) / spread,
+            2 => (front - qx.abs().max(qy.abs())) / spread,
+            _ if front <= 1e-9 => 0.0,
+            _ => open * (1.0 - (qx * qx + qy * qy) / (front * front)),
         }
-        let p = ((done * (1.0 + spread) - o) / spread).clamp(0.0, 1.0);
-        if p <= 0.0 {
-            return 1.0;
-        }
-        let half = cs * 0.5 * (1.0 - p);
-        let m = (qx - cx).abs().max((qy - cy).abs());
-        let k = if border > 0.0 {
-            ((half - m) / border + 0.5).clamp(0.0, 1.0)
-        } else if m < half {
+        .clamp(0.0, 1.0);
+        let left = if p <= 0.0 {
             1.0
-        } else {
+        } else if p >= 1.0 {
             0.0
+        } else {
+            let (cx, cy) = (((qx / cs).floor() + 0.5) * cs, ((qy / cs).floor() + 0.5) * cs);
+            let m = (qx - cx).abs().max((qy - cy).abs());
+            (1.0 + (cs * 0.5 * (1.0 - p) - m) / 1.5).clamp(0.0, 1.0)
         };
-        k as f32
+        (if reverse { 1.0 - left } else { left }) as f32
     }
 }
 
@@ -401,33 +411,40 @@ fn grid_wipe(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
+/// CC Radial ScaleWipe: the outer radius of the squeezed ring in hole radii.
+pub const SCALE_WIPE_RING: f64 = 1.3069;
+
+/// CC Radial ScaleWipe, at the share `t` of its ring (0 the edge that holds still, 1 the edge that
+/// gives way): how far the source is pulled in, as a share of the ring's giving edge. Fitted on
+/// After Effects 2026 frames of a position ramp; `fx_transition.wgsl` repeats it.
+fn scale_wipe_pull(t: f64, reverse: bool) -> f64 {
+    let r = 1.0 - t;
+    t * t * (1.0 + r * if reverse { -0.4851 + r * 0.0541 } else { 0.5711 + r * 0.0931 })
+}
+
 fn radial_scale_wipe(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let done = completion(ctx);
     if done <= 0.0 {
         return b;
     }
-    let c = b.to_px(ctx.params.v2("center"));
+    let c = b.to_px_corner(ctx.params.v2("center"));
     let reverse = ctx.params.b("reverse");
-    let maxd = max_corner_dist((b.img.width, b.img.height), c, f64::hypot);
-    let hole = done * maxd;
+    let maxd = max_corner_dist((b.img.width, b.img.height), b.to_px(ctx.params.v2("center")), f64::hypot);
+    // A hole that grows from the centre, or (reversed) the picture closing in on it.
+    let near = if reverse { (1.0 - done) * maxd } else { done * maxd };
+    let far = near * SCALE_WIPE_RING;
     let src = b.img.clone();
-    b.img = remap(&src, false, |x, y| {
+    b.img = remap_area(&src, false, 1.0, |x, y| {
         let (dx, dy) = (x - c.0, y - c.1);
         let r = dx.hypot(dy);
-        if reverse {
-            let lim = (1.0 - done) * maxd;
-            if r >= lim || lim <= 1e-9 {
-                return None;
-            }
-            let k = maxd / lim;
-            Some((c.0 + dx * k, c.1 + dy * k))
-        } else {
-            if r <= hole || maxd - hole <= 1e-9 {
-                return None;
-            }
-            let rs = (r - hole) * maxd / (maxd - hole);
-            Some((c.0 + dx / r * rs, c.1 + dy / r * rs))
+        if near <= 1e-9 || (reverse && r >= far) || (!reverse && r <= near) {
+            return if near <= 1e-9 && !reverse { Some((x, y)) } else { None };
         }
+        if (reverse && r <= near) || (!reverse && r >= far) {
+            return Some((x, y));
+        }
+        let rs = if reverse { r - far * scale_wipe_pull((r - near) / (far - near), true) } else { r - near * scale_wipe_pull((far - r) / (far - near), false) };
+        Some((c.0 + dx / r * rs, c.1 + dy / r * rs))
     });
     b
 }
@@ -440,16 +457,42 @@ fn scale_wipe(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let c = b.to_px(ctx.params.v2("center"));
     let a = ctx.params.f("direction").to_radians();
     let dir = (a.sin(), -a.cos());
+    let k = stretch / (ctx.layer_size[0].hypot(ctx.layer_size[1]) * 0.5 * b.scale).max(1.0);
     let src = b.img.clone();
-    b.img = remap(&src, true, |x, y| {
+    b.img = remap(&src, false, |x, y| {
         let u = (x - c.0) * dir.0 + (y - c.1) * dir.1;
         if u <= 0.0 {
             return Some((x, y));
         }
-        let back = u - u / (1.0 + stretch);
+        // The stretch grows with the distance: Stretch 20 squeezes everything past the centre line into
+        // a twentieth of half the diagonal (After Effects frame).
+        let back = u - u / (1.0 + k * u);
         Some((x - dir.0 * back, y - dir.1 * back))
     });
     b
+}
+
+/// How far Light Wipe opens at Completion 100, and how it measures the distance from its centre:
+/// Doors part up and down at Direction 0 and go to the layer's end; Round and Square open to its
+/// corner, the farthest one from the centre wherever it is. Shared with the GPU kernel.
+pub fn light_wipe_reach(ctx: &EffectCtx, shape: u32, (s, co): (f64, f64), scale: f64) -> f64 {
+    let [w, h] = ctx.layer_size;
+    let c = ctx.params.get("center").map_or([w * 0.5, h * 0.5], Value::as_vec2);
+    let far = [[0.0, 0.0], [w, 0.0], [0.0, h], [w, h]].into_iter().map(|p| {
+        let (dx, dy) = (p[0] - c[0], p[1] - c[1]);
+        if shape == 0 { (-dx * s + dy * co).abs() } else { dx.hypot(dy) }
+    });
+    far.fold(0.0, f64::max) * scale
+}
+
+/// CC Light Wipe's edge at `done`: at Completion 100 (not reversed) far past everything, so the
+/// pixel and a half over which the edge lets the picture go is gone too. Shared with the GPU kernel.
+pub fn light_wipe_edge(done: f64, reverse: bool, reach: f64) -> f64 {
+    match (reverse, done >= 1.0) {
+        (true, _) => (1.0 - done) * reach,
+        (false, true) => 1e30,
+        (false, false) => done * reach,
+    }
 }
 
 fn light_wipe(ctx: &EffectCtx, mut b: Buf) -> Buf {
@@ -457,7 +500,7 @@ fn light_wipe(ctx: &EffectCtx, mut b: Buf) -> Buf {
     if done <= 0.0 {
         return b;
     }
-    let c = b.to_px(ctx.params.v2("center"));
+    let c = b.to_px_corner(ctx.params.v2("center"));
     let intensity = ctx.params.f("intensity") as f32 / 100.0;
     let shape = ctx.params.e("shape");
     let a = ctx.params.f("direction").to_radians();
@@ -468,31 +511,45 @@ fn light_wipe(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let metric = move |dx: f64, dy: f64| {
         let (qx, qy) = (dx * co + dy * s, -dx * s + dy * co);
         match shape {
-            0 => qx.abs(),
+            0 => qy.abs(),
             2 => qx.abs().max(qy.abs()),
             _ => qx.hypot(qy),
         }
     };
-    let maxd = max_corner_dist((b.img.width, b.img.height), c, metric);
-    let edge = if reverse { (1.0 - done) * maxd } else { done * maxd };
-    let band = (maxd * 0.06).max(2.0);
+    let maxd = light_wipe_reach(ctx, shape, (s, co), b.scale);
+    let edge = light_wipe_edge(done, reverse, maxd);
     let ramp = (done * 20.0).min(1.0) as f32 * ((1.0 - done) * 20.0).min(1.0) as f32;
+    let src = if from_source { b.img.clone() } else { effectcraft_raster::Image::new(0, 0) };
     b.img.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
             let m = metric(x as f64 + 0.5 - c.0, y as f64 + 0.5 - c.1);
-            let visible = if reverse { m < edge } else { m > edge };
-            if !visible {
-                *px = [0.0; 4];
-                continue;
+            // The light fades with one over the distance, and adds to the layer (After Effects 26.0).
+            // Share of the pixel on the far side of the opening's edge: the picture stays there, or
+            // (reversed) gives way to the light.
+            let far = (1.0 + (m - edge) / 1.5).clamp(0.0, 1.0) as f32;
+            let mut g = (edge / m.max(1e-6)).min(1.0) as f32 * intensity * ramp;
+            if reverse {
+                let keep = 1.0 - far;
+                *px = px.map(|v| v * keep);
+                px[3] += (g * far).min(1.0) * (1.0 - px[3]);
+                g *= far;
+            } else {
+                *px = px.map(|v| v * far);
+                g *= px[3];
             }
-            let g = (-((m - edge) / band).powi(2)).exp() as f32 * intensity * ramp;
             if g <= 0.0 {
                 continue;
             }
-            let (sc, a) = unpremul(*px);
-            let lc = if from_source { sc } else { [color[0], color[1], color[2]] };
+            let light = if from_source {
+                // Color from Source: rays of the colours along the opening's edge.
+                let (qx, qy) = (x as f64 + 0.5 - c.0, y as f64 + 0.5 - c.1);
+                let k = if m > 1e-6 { edge / m } else { 1.0 };
+                src.sample_bilinear_clamped(c.0 + qx * k, c.1 + qy * k)
+            } else {
+                color
+            };
             for i in 0..3 {
-                px[i] += lc[i] * g * a;
+                px[i] += light[i] * g;
             }
         }
     });
@@ -605,7 +662,7 @@ pub fn specs() -> Vec<EffectSpec> {
             vec![
                 cc_done(),
                 p("center", "Center", pt(0.5, 0.5), ParamUi::Point),
-                p("rotation", "Rotation", num(0.0), ParamUi::Angle),
+                p("rotation", "Rotation", num(45.0), ParamUi::Angle),
                 p("border", "Border", num(0.0), slider(0.0, 100.0, 0.0, 20.0, 1)),
                 p("tiles", "Tiles", num(10.0), slider(1.0, 500.0, 1.0, 50.0, 1)),
                 p("shape", "Shape", Value::Enum(1), popup(&["Doors", "Radial", "Rectangular"])),
@@ -625,7 +682,7 @@ pub fn specs() -> Vec<EffectSpec> {
             vec![
                 p("stretch", "Stretch", num(0.0), slider(0.0, 1000.0, 0.0, 50.0, 2)),
                 p("center", "Center", pt(0.5, 0.5), ParamUi::Point),
-                p("direction", "Direction", num(90.0), ParamUi::Angle),
+                p("direction", "Direction", num(45.0), ParamUi::Angle),
             ],
             scale_wipe,
         ),
@@ -779,7 +836,7 @@ mod tests {
     fn scale_wipe_smears_past_the_center_line() {
         let img = ramp(40, 4);
         assert_eq!(run("ec.transition.ccscalewipe", &img, &[]), img);
-        let out = run("ec.transition.ccscalewipe", &img, &[("stretch", num(1000.0))]);
+        let out = run("ec.transition.ccscalewipe", &img, &[("stretch", num(1000.0)), ("direction", num(90.0))]);
         // direction 90° → to the right of centre, everything samples (almost) the centre column.
         assert_eq!(out.get(10, 1), img.get(10, 1));
         let centre = img.get(20, 1)[0];
@@ -868,7 +925,120 @@ mod tests {
         let img = Image::filled(100, 100, [1.0, 1.0, 1.0, 1.0]);
         let out = run("ec.transition.ccgridwipe", &img, &[("completion", num(30.0))]);
         assert_eq!(out.get(50, 50)[3], 0.0, "centre tiles are gone first");
-        assert_eq!(out.get(1, 1)[3], 1.0, "corners last");
+        let left = |x0: i64, y0: i64| (0..12).flat_map(|y| (0..12).map(move |x| (x, y))).map(|(x, y)| out.get(x0 + x, y0 + y)[3]).sum::<f32>() / 144.0;
+        assert!(left(0, 0) > left(44, 44) + 0.5 && left(20, 20) >= left(44, 44), "corners last: {} {} {}", left(0, 0), left(20, 20), left(44, 44));
+    }
+
+    /// The tiles shrink with hard edges; Border only widens the zone they shrink in.
+    #[test]
+    fn grid_wipe_border_keeps_the_tiles_opaque() {
+        let img = Image::filled(400, 400, [1.0, 1.0, 1.0, 1.0]);
+        let out = run("ec.transition.ccgridwipe", &img, &[("completion", num(25.0)), ("border", num(75.0)), ("tiles", num(4.0))]);
+        let soft = out.data.iter().filter(|p| p[3] > 0.05 && p[3] < 0.95).count();
+        let clear = out.data.iter().filter(|p| p[3] <= 0.05).count();
+        assert!(clear > 100 && soft < clear, "{clear} clear, {soft} soft");
+    }
+
+    /// Doors open up and down from the middle row, and light spreads the same way.
+    #[test]
+    fn doors_part_up_and_down() {
+        let img = Image::filled(200, 120, [0.2, 0.2, 0.2, 1.0]);
+        let vals = [("completion", num(30.0)), ("shape", Value::Enum(0)), ("direction", num(0.0)), ("rotation", num(0.0))];
+        for id in ["ec.transition.ccgridwipe", "ec.transition.cclightwipe"] {
+            let vals: Vec<_> = vals.iter().filter(|(k, _)| crate::find(id).unwrap().params.iter().any(|p| p.id == *k)).cloned().collect();
+            let out = run(id, &img, &vals);
+            let row = |y: i64| (0..200).map(|x| out.get(x, y)[3]).sum::<f32>();
+            assert!(row(60) < row(110) && row(60) < row(10), "{id}: {} {} {}", row(10), row(60), row(110));
+            assert!((row(10) - row(109)).abs() < 1.0, "{id}: {} {}", row(10), row(109));
+        }
+    }
+
+    /// Iris Points counts the outer and the inner points, so 12 without the inner radius is a hexagon.
+    #[test]
+    fn iris_wipe_points_count_both_radii() {
+        let img = Image::filled(60, 60, [1.0, 1.0, 1.0, 1.0]);
+        let hole = |points: f64, inner: bool| {
+            let vals = [("outerRadius", num(20.0)), ("points", num(points)), ("useInnerRadius", Value::Bool(inner)), ("innerRadius", num(5.0))];
+            let out = run("ec.transition.iriswipe", &img, &vals);
+            (0..360)
+                .step_by(2)
+                .filter(|a| {
+                    let t = f64::from(*a).to_radians();
+                    out.get((30.0 + 18.6 * t.sin()) as i64, (30.0 - 18.6 * t.cos()) as i64)[3] < 0.5
+                })
+                .count()
+        };
+        assert!(hole(12.0, false) < 150, "a hexagon's sides leave part of the circle covered: {}", hole(12.0, false));
+        assert!(hole(12.0, true) < hole(12.0, false), "the star has the same six points");
+    }
+
+    /// Only a ring round the hole is squeezed; the rest of the layer stays where it is.
+    #[test]
+    fn radial_scale_wipe_leaves_the_layer_past_the_ring() {
+        let img = ramp(100, 100);
+        let out = run("ec.transition.ccradialscalewipe", &img, &[("completion", num(30.0))]);
+        assert_eq!(out.get(50, 50)[3], 0.0);
+        assert_eq!(out.get(96, 50), img.get(96, 50));
+        assert_eq!(out.get(4, 90), img.get(4, 90));
+    }
+
+    /// The stretch grows with the distance from the line: next to it the layer has hardly moved.
+    #[test]
+    fn scale_wipe_stretch_grows_with_the_distance() {
+        let img = ramp(200, 40);
+        let out = run("ec.transition.ccscalewipe", &img, &[("stretch", num(10.0)), ("direction", num(90.0))]);
+        let from = |x: i64| f64::from(out.get(x, 20)[0]) * 200.0;
+        assert!((from(104) - 104.5).abs() < 2.0, "{}", from(104));
+        assert!(from(190) < 114.0, "{}", from(190));
+    }
+
+    /// Color from Source throws the light of the opening's edge outwards over the layer.
+    /// CC Light Wipe clears the whole layer at Completion 100 even with its centre in a corner.
+    #[test]
+    fn light_wipe_reaches_the_far_corner_from_any_centre() {
+        let img = Image::filled(80, 40, [1.0, 1.0, 1.0, 1.0]);
+        for shape in 0..3 {
+            let out = run("ec.transition.cclightwipe", &img, &[("completion", num(100.0)), ("shape", Value::Enum(shape)), ("center", Value::Vec2([4.0, 4.0]))]);
+            assert!(out.get(78, 38)[3] < 0.05, "shape {shape}: {:?}", out.get(78, 38));
+        }
+        // Centred Doors leave no edge row behind.
+        let out = run("ec.transition.cclightwipe", &img, &[("completion", num(100.0)), ("shape", Value::Enum(0))]);
+        assert!(out.data.iter().all(|p| p[3] < 1e-6), "{:?}", out.get(40, 0));
+    }
+
+    /// Card Scale shows before any card flips: at 0 % the cards already have gaps between them.
+    #[test]
+    fn card_wipe_scale_shows_at_zero_completion() {
+        let img = Image::filled(80, 40, [1.0, 0.0, 0.0, 1.0]);
+        let out = run_t(&img, &[("completion", num(0.0)), ("rows", num(1.0)), ("columns", num(4.0)), ("cardScale", num(0.5))], 0.0, None);
+        assert!(out.get(0, 20)[3] < 0.01 && out.get(10, 20)[3] > 0.99, "{:?} {:?}", out.get(0, 20), out.get(10, 20));
+    }
+
+    #[test]
+    fn light_wipe_from_source_adds_the_edge_colours() {
+        let mut img = Image::filled(100, 60, [0.1, 0.1, 0.1, 1.0]);
+        for y in 0..60 {
+            for x in 0..50 {
+                img.set(x, y, [0.5, 0.1, 0.1, 1.0]);
+            }
+        }
+        let vals = [("completion", num(20.0)), ("colorFromSource", Value::Bool(true)), ("intensity", num(100.0))];
+        let out = run("ec.transition.cclightwipe", &img, &vals);
+        let (left, right) = (out.get(5, 30), out.get(94, 30));
+        assert!(left[0] - 0.5 > 2.0 * (left[1] - 0.1), "red rays on the red side: {left:?}");
+        assert!((right[0] - right[1]).abs() < 1e-3 && right[0] > 0.1, "grey ones on the grey side: {right:?}");
+    }
+
+    /// A positive flip about X tips the card's top edge away first, so it looks narrower than the bottom one.
+    #[test]
+    fn card_wipe_x_flip_tips_the_top_away() {
+        let img = Image::filled(80, 80, [1.0, 1.0, 1.0, 1.0]);
+        let vals = [("completion", num(30.0)), ("rows", num(1.0)), ("columns", num(1.0)), ("transitionWidth", num(100.0))];
+        let out = run("ec.transition.cardwipe", &img, &vals);
+        let rows: Vec<f32> = (0..80).map(|y| (0..80).map(|x| out.get(x, y)[3]).sum::<f32>()).collect();
+        let lit: Vec<usize> = (0..80).filter(|y| rows[*y] > 1.0).collect();
+        let (top, bottom) = (lit[1], lit[lit.len() - 2]);
+        assert!(rows[top] < rows[bottom], "row {top}: {}, row {bottom}: {}", rows[top], rows[bottom]);
     }
 
     fn run_t(img: &Image, set: &[(&str, Value)], time: f64, host: Option<&dyn crate::EffectHost>) -> Image {

@@ -187,7 +187,7 @@ fn flt_sweep(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // ---------------------------------------------------------------- CC Light Wipe (transition::light_wipe)
 // u[0] = (shape, colour from source, reverse); f[0] = (cx, cy, sin, cos);
-// f[1] = (edge, band, intensity × ramp); f[2] = colour.
+// f[1] = (edge, falloff, light at the edge, the same for Color from Source); f[2] = colour.
 
 @compute @workgroup_size(16, 16)
 fn flt_wipe(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -203,7 +203,7 @@ fn flt_wipe(@builtin(global_invocation_id) gid: vec3<u32>) {
     var m: f32;
     switch P.u[0].x {
         case 0u: {
-            m = abs(q.x);
+            m = abs(q.y);
         }
         case 2u: {
             m = max(abs(q.x), abs(q.y));
@@ -213,19 +213,26 @@ fn flt_wipe(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     let edge = P.f[1].x;
-    let visible = select(m > edge, m < edge, P.u[0].z != 0u);
-    if (!visible) {
-        textureStore(out, p, vec4<f32>(0.0));
-        return;
+    // Share of the pixel on the far side of the opening's edge.
+    let far = clamp(1.0 + (m - edge) / 1.5, 0.0, 1.0);
+    var g = min(edge / max(m, 1e-6), 1.0) * P.f[1].y;
+    if (P.u[0].z != 0u) {
+        px *= 1.0 - far;
+        g *= far;
+        px.w += min(g, 1.0) * (1.0 - px.w);
+    } else {
+        px *= far;
+        g *= px.w;
     }
-    let z = (m - edge) / P.f[1].y;
-    let g = exp(-(z * z)) * P.f[1].z;
-    if (g > 0.0) {
-        var lc = P.f[2].xyz;
-        if (P.u[0].y != 0u) {
-            lc = flt_unpremul(px);
+    var light = P.f[2].xyz;
+    if (P.u[0].y != 0u) {
+        // Rays of the colours along the opening's edge.
+        var k = 1.0;
+        if (m > 1e-6) {
+            k = edge / m;
         }
-        px = vec4<f32>(px.xyz + lc * g * px.w, px.w);
+        light = sample_bilinear_clamped(src, P.f[0].x + d.x * k, P.f[0].y + d.y * k).xyz;
     }
+    px = vec4<f32>(px.xyz + light * g, px.w);
     textureStore(out, p, px);
 }

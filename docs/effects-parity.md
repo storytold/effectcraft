@@ -64,6 +64,7 @@ the GPU is performance, not parity.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-26 | minor | Transitions compared with After Effects 26.0 renders of a photo and coordinate ramps (CPU and GPU): CC Jaws (Width and Height are per cent of the layer's width, the picture stays), CC Twister (Axis 0 is vertical, slight shading), CC Line Sweep (Slant 0 lays one line at a time), CC Scale Wipe, CC Radial ScaleWipe, CC Light Wipe and CC Grid Wipe (Doors part up and down), Iris Wipe (Iris Points counts both radii) and Card Wipe (flip direction, camera) |
 | 2026-11-17 | minor | Drop Shadow: Softness takes After Effects' recorded valid range, 0..30000 (default and 0..250 slider unchanged). Where the padding budget cuts the margin, the shadow keeps its full blur (σ = Softness / 2) up to the buffer's edge, where it is cut; that case renders on the CPU |
 | 2026-11-17 | minor | Radial Blur: Amount takes After Effects' valid range 0..1000 (slider and default unchanged); Zoom past 200 spreads its samples from the centre outwards instead of sampling the layer mirrored through the centre (CPU and GPU; not yet measured against After Effects past Amount 200) |
 | 2026-11-17 | minor | Gaussian Blur: Blurriness takes After Effects' recorded valid range 0..30000 (was 0..3000; default and 0..50 slider unchanged). Padding stays within the effect pixel budget at the top of the range (CPU and GPU), and Roto Brush analyses 0.24 saved below a Gaussian Blur still match (#3460) |

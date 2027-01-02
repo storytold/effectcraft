@@ -63,7 +63,11 @@ fn geometric_transitions() {
     for shape in 1..4 {
         effect_case("ec.transition.ccjaws", &[("completion", n(20.0)), ("shape", e(shape)), ("direction", n(25.0)), ("width", n(13.0))]);
     }
+    // A cut that lands exactly on whole pixels: both sides must round the travel the same way.
+    effect_case("ec.transition.ccjaws", &[("completion", n(20.0)), ("shape", e(2)), ("height", n(20.0)), ("width", n(50.0)), ("center", pt(35.0, 22.0))]);
     effect_case("ec.transition.cclinesweep", &[("completion", n(40.0))]);
+    // The end of a long sweep (Slant far below 0) still clears every pixel.
+    effect_case("ec.transition.cclinesweep", &[("completion", n(100.0)), ("slant", n(-500.0)), ("thickness", n(1.0))]);
     effect_case(
         "ec.transition.cclinesweep",
         &[("completion", n(50.0)), ("direction", n(35.0)), ("slant", n(-12.0)), ("thickness", n(7.0)), ("flipDirection", on())],

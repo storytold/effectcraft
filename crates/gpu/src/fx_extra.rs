@@ -94,7 +94,7 @@ fn iris_wipe(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let inner = if star { pr.f("innerRadius").max(0.0) * b.scale } else { outer };
     let rot = pr.f("rotation").to_radians();
     let c = b.to_px(pr.v2("center"));
-    let m = if star { n * 2 } else { n };
+    let m = if star { n.max(4) / 2 * 2 } else { (n / 2).max(3) };
     let step = std::f64::consts::TAU / m as f64;
     let verts: Vec<f32> = (0..m)
         .flat_map(|i| {

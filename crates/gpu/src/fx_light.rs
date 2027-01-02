@@ -103,28 +103,18 @@ fn light_wipe(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     if done <= 0.0 {
         return Some(b);
     }
-    let c = b.to_px(pr.v2("center"));
+    let c = b.to_px_corner(pr.v2("center"));
     let shape = pr.e("shape");
     let (s, co) = pr.f("direction").to_radians().sin_cos();
     let reverse = pr.b("reverse");
-    let metric = |dx: f64, dy: f64| {
-        let (qx, qy) = (dx * co + dy * s, -dx * s + dy * co);
-        match shape {
-            0 => qx.abs(),
-            2 => qx.abs().max(qy.abs()),
-            _ => qx.hypot(qy),
-        }
-    };
-    // transition::max_corner_dist.
-    let (w, h) = (b.img.width as f64, b.img.height as f64);
-    let maxd = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].iter().map(|(x, y)| metric(x - c.0, y - c.1)).fold(1e-6, f64::max);
-    let edge = if reverse { (1.0 - done) * maxd } else { done * maxd };
-    let band = (maxd * 0.06).max(2.0);
+    let maxd = effectcraft_effects::light_wipe_reach(ctx, shape, (s, co), b.scale);
+    let edge = effectcraft_effects::light_wipe_edge(done, reverse, maxd);
     let ramp = (done * 20.0).min(1.0) as f32 * ((1.0 - done) * 20.0).min(1.0) as f32;
     let mut p = Params::default();
     p.u[0] = [shape, pr.b("colorFromSource") as u32, reverse as u32, 0];
     p.f[0] = [c.0 as f32, c.1 as f32, s as f32, co as f32];
-    p.f[1] = [edge as f32, band as f32, pr.f("intensity") as f32 / 100.0 * ramp, 0.0];
+    let light = pr.f("intensity") as f32 / 100.0 * ramp;
+    p.f[1] = [edge as f32, light, 0.0, 0.0];
     p.f[2] = rgb(pr.color("color"));
     run(e, "flt_wipe", &p, b, None)
 }

@@ -192,11 +192,12 @@ fn radial_scale_wipe(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     if done <= 0.0 {
         return Some(b);
     }
-    let c = b.to_px(ctx.params.v2("center"));
-    let maxd = effectcraft_effects::max_corner_dist((b.img.width, b.img.height), c, f64::hypot);
+    let c = b.to_px_corner(ctx.params.v2("center"));
+    let maxd = effectcraft_effects::max_corner_dist((b.img.width, b.img.height), b.to_px(ctx.params.v2("center")), f64::hypot);
     let mut p = Params::default();
     p.u[0][0] = ctx.params.b("reverse") as u32;
     p.f[0] = f4([c.0, c.1, maxd, done]);
+    p.f[1] = f4([effectcraft_effects::SCALE_WIPE_RING, 0.0, 0.0, 0.0]);
     run(e, "ftr_radial_scale", &p, b, None, None)
 }
 
@@ -209,7 +210,7 @@ fn scale_wipe(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let a = ctx.params.f("direction").to_radians();
     let mut p = Params::default();
     p.f[0] = f4([c.0, c.1, a.sin(), -a.cos()]);
-    p.f[1][0] = stretch as f32;
+    p.f[1][0] = (stretch / (ctx.layer_size[0].hypot(ctx.layer_size[1]) * 0.5 * b.scale).max(1.0)) as f32;
     run(e, "ftr_scale", &p, b, None, None)
 }
 
@@ -296,43 +297,31 @@ fn jaws(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
     let (cx, cy) = b.to_px(pr.v2("center"));
     let (sn, cs) = pr.f("direction").to_radians().sin_cos();
-    let width = (pr.f("width") * b.scale).max(1.0);
-    let amp = pr.f("height") / 100.0 * width * 0.5;
+    let lw = ctx.layer_size[0] * b.scale;
+    let width = (pr.f("width") / 100.0 * lw * 2.0).max(1.0);
+    let amp = pr.f("height") / 100.0 * lw * 0.5;
     let (bw, bh) = (b.img.width as f64, b.img.height as f64);
     let vmax = [(0.0, 0.0), (bw, 0.0), (0.0, bh), (bw, bh)].iter().map(|&(x, y)| (-(x - cx) * sn + (y - cy) * cs).abs()).fold(0.0, f64::max);
-    let d = c * (vmax + 2.0 * amp + 2.0);
+    let d = c * (vmax + amp + 1.0);
     let mut p = Params::default();
     p.u[0][0] = pr.e("shape");
     p.f[0] = f4([cx, cy, sn, cs]);
-    p.f[1] = f4([width, amp, d, 0.0]);
+    p.f[1] = f4([width, amp, d, 0.5 * b.scale]);
     run(e, "ftr_jaws", &p, b, None, None)
 }
 
 fn line_sweep(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
-    let c = completion(ctx);
-    if c <= 0.0 {
+    if completion(ctx) <= 0.0 {
         return Some(b);
     }
-    let pr = ctx.params;
-    let (sn, cs) = pr.f("direction").to_radians().sin_cos();
-    let thick = (pr.f("thickness") * b.scale).max(1.0);
-    let slant = pr.f("slant") * b.scale;
-    let (w, h) = (b.img.width as f64, b.img.height as f64);
-    let (mut u0, mut u1, mut v0, mut v1) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
-    for (x, y) in [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)] {
-        let (u, v) = (x * cs + y * sn, -x * sn + y * cs);
-        u0 = u0.min(u);
-        u1 = u1.max(u);
-        v0 = v0.min(v);
-        v1 = v1.max(v);
-    }
-    let nstr = ((v1 - v0) / thick).ceil().max(1.0);
-    let total = (u1 - u0) + slant.abs() * nstr + 1.0;
+    let g = effectcraft_effects::LineSweep::new(ctx, b.img.width as f64, b.img.height as f64, b.scale);
     let mut p = Params::default();
-    p.u[0] = [pr.b("flipDirection") as u32, (slant >= 0.0) as u32, 0, 0];
-    p.f[0] = f4([sn, cs, v0, u0]);
-    p.f[1] = f4([thick, slant.abs(), nstr, total]);
-    p.f[2][0] = c as f32;
+    p.f[0] = f4([g.along.0, g.along.1, g.down.0, g.down.1]);
+    p.f[1] = f4([g.end, g.thick, g.lines, g.lag]);
+    // At Completion 100 every line has passed: far beyond the layer, so no rounding of a large
+    // front to f32 can keep a pixel the CPU clears.
+    let front = if completion(ctx) >= 1.0 { f64::from(f32::MAX) } else { g.front };
+    p.f[2] = f4([front, 0.0, 0.0, 0.0]);
     run(e, "ftr_line_sweep", &p, b, None, None)
 }
 
@@ -342,14 +331,15 @@ fn twister(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
         return Some(b);
     }
     let pr = ctx.params;
-    let (cx, cy) = b.to_px(pr.v2("center"));
-    let (sn, cs) = pr.f("axis").to_radians().sin_cos();
-    let half = (b.img.width as f64).hypot(b.img.height as f64) * 0.5;
+    let (cx, cy) = b.to_px_corner(pr.v2("center"));
+    let (sn, cs) = (pr.f("axis").to_radians() - std::f64::consts::FRAC_PI_2).sin_cos();
+    let half = effectcraft_effects::twister_half(ctx, b.scale, (sn, cs));
     let back = fitted(e, ctx, &b, "backside", true, false)?;
     let mut p = Params::default();
     p.u[0] = [back.is_some() as u32, pr.b("shading") as u32, 0, 0];
     p.f[0] = f4([cx, cy, sn, cs]);
-    p.f[1] = f4([half, c, 0.0, 0.0]);
+    let mid = effectcraft_effects::twister_middle((cx, cy), b.to_px_corner([0.5 * ctx.layer_size[0], 0.5 * ctx.layer_size[1]]), (sn, cs));
+    p.f[1] = f4([half, c, mid, 0.0]);
     run(e, "ftr_twister", &p, b, back.as_ref(), None)
 }
 

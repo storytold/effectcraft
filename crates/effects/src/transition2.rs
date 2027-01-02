@@ -9,7 +9,7 @@
 use effectcraft_color::rgb_to_hsl;
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
-use effectcraft_raster::{Image, Px};
+use effectcraft_raster::Image;
 use rayon::prelude::*;
 
 use crate::transition::spec;
@@ -122,7 +122,8 @@ fn image_wipe(ctx: &EffectCtx, mut b: Buf) -> Buf {
 // Serrated Wipe
 
 fn jaws(ctx: &EffectCtx, mut b: Buf) -> Buf {
-    let c = completion(ctx) as f64;
+    // Completion as the GPU kernel reads it (not through f32 first).
+    let c = (ctx.params.f("completion") / 100.0).clamp(0.0, 1.0);
     if c <= 0.0 {
         return b;
     }
@@ -130,89 +131,104 @@ fn jaws(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let (cx, cy) = b.to_px(ctx.params.v2("center"));
     let ang = ctx.params.f("direction").to_radians();
     let (sn, cs) = ang.sin_cos();
-    let width = (ctx.params.f("width") * s).max(1.0);
-    let amp = ctx.params.f("height") / 100.0 * width * 0.5;
+    // Width and Height are per cent of the layer's width: half a tooth's period, and how far the teeth
+    // rise from their valleys (After Effects frame at Width 12.5, Height 29).
+    let lw = ctx.layer_size[0] * s;
+    let width = (ctx.params.f("width") / 100.0 * lw * 2.0).max(1.0);
+    let amp = ctx.params.f("height") / 100.0 * lw * 0.5;
     let shape = ctx.params.e("shape");
     // Far enough at completion 1 that both halves (teeth included) have left the buffer.
     let (bw, bh) = (b.img.width as f64, b.img.height as f64);
     let vmax = [(0.0, 0.0), (bw, 0.0), (0.0, bh), (bw, bh)].iter().map(|&(x, y)| (-(x - cx) * sn + (y - cy) * cs).abs()).fold(0.0, f64::max);
-    let d = c * (vmax + 2.0 * amp + 2.0);
+    let d = c * (vmax + amp + 1.0);
+    // The cut is a hard edge, so it is decided in f32 from the same rounded values as the GPU
+    // kernel (ftr_jaws), step for step: both then cut the same pixels.
+    let (cx, cy, sn, cs) = (cx as f32, cy as f32, sn as f32, cs as f32);
+    let (width, amp, d) = (width as f32, amp as f32, d as f32);
+    // The teeth are cut at the pixels' corners.
+    let half = (0.5 * s) as f32;
     // Tooth profile in [-amp, amp] along the cut.
-    let profile = move |u: f64| -> f64 {
-        let ph = (u / width).rem_euclid(1.0);
+    let profile = move |u: f32| -> f32 {
+        let q = u / width;
+        let ph = q - q.floor();
         match shape {
             0 => amp * (1.0 - 4.0 * (ph - 0.5).abs()),
-            1 => {
-                // RoboJaw: square teeth with sloped flanks.
-                let t = (1.0 - 4.0 * (ph - 0.5).abs()) * 2.0;
-                amp * t.clamp(-1.0, 1.0)
-            }
+            // RoboJaw: square teeth with sloped flanks, a sixth of the period each.
+            1 => amp * ((1.0 - 4.0 * (ph - 0.5).abs()) * 3.0).clamp(-1.0, 1.0),
             2 => {
-                if ph < 0.5 {
+                if ph > 0.0 && ph <= 0.5 {
                     amp
                 } else {
                     -amp
                 }
             }
-            _ => amp * (ph * std::f64::consts::TAU).sin(),
+            _ => amp * (ph * std::f32::consts::TAU).cos(),
         }
     };
-    let src = b.img.clone();
     b.img.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
-            let (dx, dy) = (x as f64 + 0.5 - cx, y as f64 + 0.5 - cy);
+            let (dx, dy) = (x as f32 + 0.5 - half - cx, y as f32 + 0.5 - half - cy);
             // u along the cut, v across it.
             let (u, v) = (dx * cs + dy * sn, -dx * sn + dy * cs);
-            let f = profile(u);
-            let back = |vs: f64| {
-                let (sx, sy) = (u * cs - vs * sn + cx, u * sn + vs * cs + cy);
-                src.sample_bilinear(sx, sy)
-            };
-            *px = if v + d < f {
-                back(v + d)
-            } else if v - d >= f {
-                back(v - d)
-            } else {
-                [0.0; 4]
-            };
+            // The picture stays where it is; the jaws only cut it.
+            if (v - profile(u)).abs() < d {
+                *px = [0.0; 4];
+            }
         }
     });
     b
 }
 
+/// CC Line Sweep's geometry in buffer pixels, shared with the GPU kernel.
+pub struct LineSweep {
+    /// The way the lines are swept (`-cos`, `-sin` of Direction), and the way they follow each other.
+    pub along: (f64, f64),
+    pub down: (f64, f64),
+    /// Where the lines start, and where the last of them ends.
+    pub start: f64,
+    pub end: f64,
+    pub thick: f64,
+    /// How many lines, and how far each lags behind the one before.
+    pub lines: f64,
+    pub lag: f64,
+    /// How far the first line has got.
+    pub front: f64,
+}
+impl LineSweep {
+    /// Lines of Thickness follow one another, each `(1 − Slant)²` of its length behind the one before;
+    /// at Slant 0 they go one at a time, as a page is written. Read off four After Effects 26.0 frames.
+    pub fn new(ctx: &EffectCtx, w: f64, h: f64, scale: f64) -> Self {
+        let (sn, cs) = ctx.params.f("direction").to_radians().sin_cos();
+        // Flip Direction draws the same lines from their other ends.
+        let along = if ctx.params.b("flipDirection") { (cs, sn) } else { (-cs, -sn) };
+        let down = (sn, -cs);
+        let span = |(x, y): (f64, f64)| {
+            let v = [0.0, w * x, h * y, w * x + h * y];
+            (v.into_iter().fold(f64::MAX, f64::min), v.into_iter().fold(f64::MIN, f64::max))
+        };
+        let ((start, stop), (top, end)) = (span(along), span(down));
+        let thick = (ctx.params.f("thickness") * scale).max(1.0);
+        // Lines that fit exactly still have an empty one before them.
+        let lines = ((end - top) / thick + 1e-6).floor() + 1.0;
+        let lag = (stop - start) * (1.0 - ctx.params.f("slant") / 100.0).max(0.0).powi(2);
+        let done = completion(ctx) as f64;
+        // The end takes the last column too.
+        let front = start + done * (stop - start + (lines - 1.0) * lag) + if done >= 1.0 { 1.0 } else { 0.0 };
+        Self { along, down, start, end, thick, lines, lag, front }
+    }
+}
+
 fn line_sweep(ctx: &EffectCtx, mut b: Buf) -> Buf {
-    let c = completion(ctx) as f64;
-    if c <= 0.0 {
+    if completion(ctx) <= 0.0 {
         return b;
     }
-    let s = b.scale;
-    let ang = ctx.params.f("direction").to_radians();
-    let (sn, cs) = ang.sin_cos();
-    let thick = (ctx.params.f("thickness") * s).max(1.0);
-    let slant = ctx.params.f("slant") * s;
-    let flip = ctx.params.b("flipDirection");
-    // Projected extents of the buffer along the sweep (u) and across it (v).
-    let (w, h) = (b.img.width as f64, b.img.height as f64);
-    let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)];
-    let proj = |x: f64, y: f64| (x * cs + y * sn, -x * sn + y * cs);
-    let (mut u0, mut u1, mut v0, mut v1) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
-    for (x, y) in corners {
-        let (u, v) = proj(x, y);
-        u0 = u0.min(u);
-        u1 = u1.max(u);
-        v0 = v0.min(v);
-        v1 = v1.max(v);
-    }
-    let nstr = ((v1 - v0) / thick).ceil().max(1.0);
-    let total = (u1 - u0) + slant.abs() * nstr + 1.0;
+    let g = LineSweep::new(ctx, b.img.width as f64, b.img.height as f64, b.scale);
     b.img.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
-            let (u, v) = proj(x as f64 + 0.5, y as f64 + 0.5);
-            let k = ((v - v0) / thick).floor();
-            let k = if flip { nstr - 1.0 - k } else { k };
-            let stagger = if slant >= 0.0 { k } else { nstr - 1.0 - k };
-            let front = u0 + c * total - slant.abs() * stagger;
-            if u < front {
+            let (x, y) = (x as f64, y as f64 + 0.5);
+            // The lines are laid from the far side, so the first may be a part of one.
+            let k = g.lines - 1.0 - ((g.end - x * g.down.0 - y * g.down.1) / g.thick).floor();
+            if x * g.along.0 + y * g.along.1 < g.front - g.lag * k - 1e-3 {
                 *px = [0.0; 4];
             }
         }
@@ -222,44 +238,67 @@ fn line_sweep(ctx: &EffectCtx, mut b: Buf) -> Buf {
 
 // Twist Wipe
 
+/// Half the layer's length along Twist Wipe's axis (`sin`, `cos`), in buffer pixels.
+pub fn twister_half(ctx: &EffectCtx, scale: f64, (sn, cs): (f64, f64)) -> f64 {
+    ((ctx.layer_size[0] * cs).abs() + (ctx.layer_size[1] * sn).abs()) * 0.5 * scale
+}
+
+/// Where the layer's middle lies along CC Twister's axis, from Center: the twist runs over the whole
+/// layer, Center only moves the line it turns about.
+pub fn twister_middle(center: (f64, f64), middle: (f64, f64), (sn, cs): (f64, f64)) -> f64 {
+    (middle.0 - center.0) * cs + (middle.1 - center.1) * sn
+}
+
+/// CC Twister's Shading at `v` (from the axis, in half twists) where the strip is turned to `k` (the
+/// cosine). One side of the strip takes the light three times as strongly. Fitted on five After
+/// Effects 2026 frames of a grey layer; `fx_transition.wgsl` repeats it.
+fn twister_shade(v: f64, k: f64) -> f64 {
+    (1.0 + v * if v * k < 0.0 { 3.4713 } else { 1.157 } * (1.0 - k.abs())).max(0.0)
+}
+
 fn twister(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let c = completion(ctx) as f64;
     if c <= 0.0 {
         return b;
     }
-    let (cx, cy) = b.to_px(ctx.params.v2("center"));
-    let ang = ctx.params.f("axis").to_radians();
+    let (cx, cy) = b.to_px_corner(ctx.params.v2("center"));
+    // Axis 0 points up, as every After Effects angle; the strip twists half a turn over the layer's
+    // length along it.
+    let ang = ctx.params.f("axis").to_radians() - std::f64::consts::FRAC_PI_2;
     let (sn, cs) = ang.sin_cos();
     let shading = ctx.params.b("shading");
-    let half = (b.img.width as f64).hypot(b.img.height as f64) * 0.5;
+    let half = twister_half(ctx, b.scale, (sn, cs));
+    let mid = twister_middle((cx, cy), b.to_px_corner([0.5 * ctx.layer_size[0], 0.5 * ctx.layer_size[1]]), (sn, cs));
     let src = b.img.clone();
     let back = reveal(ctx, &b, "backside");
+    // u along the twist axis, v across it, and how far the strip has turned there (1 flat, -1 from behind).
+    let turned = |x: f64, y: f64| {
+        let (dx, dy) = (x - cx, y - cy);
+        let (u, v) = (dx * cs + dy * sn, -dx * sn + dy * cs);
+        let s01 = (((u - mid) / half) * 0.5 + 0.5).clamp(0.0, 1.0);
+        (u, v, (std::f64::consts::PI * (c * 2.0 - s01).clamp(0.0, 1.0)).cos())
+    };
+    // The back side shows the layer itself from behind (mirrored across the axis); a Backside layer is mapped so
+    // it reads upright when fully flipped.
+    let at = |x: f64, y: f64| {
+        let (u, v, k) = turned(x, y);
+        let vs = if k < 0.0 && back.is_some() { -v / k } else { v / k };
+        (k.abs() >= 1e-4).then_some((u * cs - vs * sn + cx, u * sn + vs * cs + cy))
+    };
     b.img.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
-            let (dx, dy) = (x as f64 + 0.5 - cx, y as f64 + 0.5 - cy);
-            // u along the twist axis, v across it.
-            let (u, v) = (dx * cs + dy * sn, -dx * sn + dy * cs);
-            let s01 = ((u / half) * 0.5 + 0.5).clamp(0.0, 1.0);
-            let th = std::f64::consts::PI * (c * 2.0 - s01).clamp(0.0, 1.0);
-            let k = th.cos();
-            if k.abs() < 1e-4 {
+            let (x, y) = (x as f64 + 0.5, y as f64 + 0.5);
+            let Some(p) = at(x, y) else {
                 *px = [0.0; 4];
                 continue;
-            }
-            let vs = v / k;
-            let (sx, sy) = (u * cs - vs * sn + cx, u * sn + vs * cs + cy);
-            let mut o: Px = if k > 0.0 {
-                src.sample_bilinear(sx, sy)
-            } else {
-                // Back side: the layer itself is seen from behind (mirrored across the axis); a
-                // Backside layer is mapped so it reads upright when fully flipped.
-                match &back {
-                    Some(bk) => bk.sample_bilinear(u * cs + vs * sn + cx, u * sn - vs * cs + cy),
-                    None => src.sample_bilinear(sx, sy),
-                }
             };
+            let (_, v, k) = turned(x, y);
+            let from = if k < 0.0 { back.as_ref().unwrap_or(&src) } else { &src };
+            let mut o = crate::util::area_sample(from, false, p, crate::util::area_window(x, y, 1.0, at));
             if shading {
-                let l = (0.4 + 0.6 * k.abs()) as f32;
+                // Barely any light is lost: at Completion 50 an After Effects frame with Shading on is as
+                // bright as the layer to within 5 %.
+                let l = twister_shade(v / half, k) as f32;
                 o = [o[0] * l, o[1] * l, o[2] * l, o[3]];
             }
             *px = o;
@@ -489,31 +528,79 @@ mod tests {
         }
     }
 
+    /// The jaws cut the picture where it is; Width and Height are per cent of the layer's width.
+    #[test]
+    fn jaws_cut_without_moving_the_picture() {
+        let img = ramp(200, 100);
+        let vals = [("completion", num(20.0)), ("center", pt(100.0, 50.0)), ("width", num(12.5)), ("height", num(20.0)), ("direction", num(0.0))];
+        let o = run("ec.transition.ccjaws", &vals, img.clone()).img;
+        for (got, want) in o.data.iter().zip(&img.data) {
+            assert!(got == want || *got == [0.0; 4], "{got:?} {want:?}");
+        }
+        // A tooth every quarter of the width, 40 px deep.
+        let top = |x: usize| (0..100).find(|y| o.data[y * 200 + x][3] == 0.0).unwrap();
+        let (lo, hi) = (0..200).map(top).fold((100, 0), |(l, h), y| (l.min(y), h.max(y)));
+        assert!((37..=41).contains(&(hi - lo)), "{lo} {hi}");
+        assert_eq!(top(30), top(80), "a period of 50 px");
+    }
+
+    /// At Slant 0 the lines go one after another: half way through, the first lines are gone, the last are
+    /// whole and one is on its way.
+    #[test]
+    fn line_sweep_slant_zero_lays_one_line_at_a_time() {
+        let img = Image::filled(120, 90, [1.0, 1.0, 1.0, 1.0]);
+        let vals = [("completion", num(50.0)), ("thickness", num(10.0)), ("slant", num(0.0)), ("direction", num(0.0))];
+        let o = run("ec.transition.cclinesweep", &vals, img).img;
+        let gone = |line: usize| (0..120).filter(|x| o.data[(line * 10 + 5) * 120 + x][3] < 0.5).count();
+        let lines: Vec<usize> = (0..9).map(gone).collect();
+        assert_eq!(lines.iter().filter(|n| **n == 0 || **n == 120).count(), 8, "{lines:?}");
+        assert!(lines.contains(&0) && lines.contains(&120), "{lines:?}");
+    }
+
+    /// Shading darkens one edge of a turned strip and brightens the other; its middle keeps the layer's light.
+    #[test]
+    fn twister_shading_runs_across_the_strip() {
+        let img = Image::filled(60, 40, [0.5, 0.5, 0.5, 1.0]);
+        let vals = [("completion", num(50.0)), ("shading", Value::Bool(true)), ("axis", num(0.0)), ("center", pt(30.0, 20.0))];
+        let o = run("ec.transition.cctwister", &vals, img).img;
+        let row: Vec<f32> = (0..60).map(|x| o.data[8 * 60 + x]).filter(|p| p[3] > 0.99).map(|p| p[0]).collect();
+        let (first, last, mid) = (row[0], row[row.len() - 1], row[row.len() / 2]);
+        assert!((mid - 0.5).abs() < 0.02, "{mid}");
+        assert!((first - 0.5) * (last - 0.5) < 0.0 && (first - last).abs() > 0.05, "{first} {last}");
+    }
+
     #[test]
     fn twister_full_shows_mirrored_back() {
         let img = ramp(40, 32);
         let o = run(
             "ec.transition.cctwister",
-            &[("completion", num(100.0)), ("shading", Value::Bool(false)), ("axis", num(0.0)), ("center", pt(20.0, 16.0))],
+            &[("completion", num(100.0)), ("shading", Value::Bool(false)), ("axis", num(90.0)), ("center", pt(20.0, 16.0))],
             img.clone(),
         );
-        // Axis horizontal through the centre: the back is the source flipped vertically.
+        // Axis 90 lies horizontal through the centre: the back is the source flipped vertically.
         for (x, y) in [(5usize, 4usize), (30, 20), (12, 27)] {
             let got = o.img.data[y * 40 + x];
             let want = img.data[(31 - y) * 40 + x];
-            assert!((got[1] - want[1]).abs() < 1e-3 && (got[0] - want[0]).abs() < 1e-3, "{x},{y} {got:?} {want:?}");
+            // The axis runs through the corner of a pixel, as in After Effects.
+            assert!((got[1] - want[1]).abs() < 0.04 && (got[0] - want[0]).abs() < 0.04, "{x},{y} {got:?} {want:?}");
         }
     }
 
+    /// Flip Direction draws the same lines from their other ends.
     #[test]
-    fn line_sweep_flip_reverses_stagger() {
+    fn line_sweep_flip_starts_at_the_other_end() {
         let img = ramp(40, 32);
-        let a = run("ec.transition.cclinesweep", &[("completion", num(40.0))], img.clone());
-        let b = run("ec.transition.cclinesweep", &[("completion", num(40.0)), ("flipDirection", Value::Bool(true))], img.clone());
-        let cleared = |o: &Buf, y: usize| (0..40).filter(|&x| o.img.data[y * 40 + x][3] < 0.01).count();
-        // Unflipped: lower stripes trail; flipped: upper stripes trail.
-        assert!(cleared(&a, 2) > cleared(&a, 30));
-        assert!(cleared(&b, 2) < cleared(&b, 30));
+        let vals = [("completion", num(40.0)), ("direction", num(0.0)), ("thickness", num(8.0)), ("slant", num(50.0))];
+        let a = run("ec.transition.cclinesweep", &vals, img.clone());
+        let flip = [&vals[..], &[("flipDirection", Value::Bool(true))]].concat();
+        let b = run("ec.transition.cclinesweep", &flip, img);
+        let gone = |o: &Buf, x: usize, y: usize| o.img.data[y * 40 + x][3] < 0.01;
+        let cleared = |o: &Buf, y: usize| (0..40).filter(|&x| gone(o, x, y)).count();
+        for y in 0..32 {
+            assert!(cleared(&a, y).abs_diff(cleared(&b, y)) <= 1, "{y}: {} {}", cleared(&a, y), cleared(&b, y));
+        }
+        assert!((0..32).any(|y| cleared(&a, y) > 5 && cleared(&a, y) < 35));
+        assert!((0..32).filter(|&y| (1..39).contains(&cleared(&a, y))).all(|y| gone(&a, 39, y) && !gone(&a, 0, y) && gone(&b, 0, y) && !gone(&b, 39, y)));
     }
 
     #[test]

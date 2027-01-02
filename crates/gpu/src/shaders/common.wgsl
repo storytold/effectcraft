@@ -778,3 +778,28 @@ fn curve_encode(curve: u32, v: f32) -> f32 {
     }
     return select(e, -e, v < 0.0);
 }
+
+// util::area_window: `h` and `v` are how far apart the points for pixels one apart across and down lie.
+fn area_window(h: vec2<f32>, v: vec2<f32>, grow: f32) -> vec2<f32> {
+    return 1.0 + grow * (abs(h - vec2<f32>(1.0, 0.0)) + abs(v - vec2<f32>(0.0, 1.0)));
+}
+
+// util::area_sample: the mean of `t` over a window of `size` pixels around `at` (transparent outside).
+fn area_sample(t: texture_2d<f32>, at: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
+    let half = 0.5 * clamp(size, vec2<f32>(1e-3), vec2<f32>(32.0));
+    let lo = at - half;
+    let hi = at + half;
+    let first = vec2<i32>(floor(lo));
+    let last = vec2<i32>(ceil(hi));
+    var acc = vec4<f32>(0.0);
+    var sum = 0.0;
+    for (var j = first.y; j < last.y; j++) {
+        let ky = min(hi.y, f32(j) + 1.0) - max(lo.y, f32(j));
+        for (var i = first.x; i < last.x; i++) {
+            let k = ky * (min(hi.x, f32(i) + 1.0) - max(lo.x, f32(i)));
+            acc += tex_get(t, i, j) * k;
+            sum += k;
+        }
+    }
+    return acc / max(sum, 1e-12);
+}

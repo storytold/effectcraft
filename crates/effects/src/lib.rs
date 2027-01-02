@@ -121,7 +121,8 @@ pub use generate3::{
 pub use keying::primary as key_primary;
 pub use noise::{GrainLook, MEDIAN_MAX_RADIUS};
 pub use textfx::{BoltPlan, TextLook, TextPass, bolt_plan, glyph_strokes, text_passes};
-pub use transition::{GridWipe, max_corner_dist, place_layer};
+pub use transition::{GridWipe, SCALE_WIPE_RING, light_wipe_edge, light_wipe_reach, max_corner_dist, place_layer};
+pub use transition2::{LineSweep, twister_half, twister_middle};
 pub use vr::eyes as vr_eyes;
 // effectcraft-gpu fx_noise.
 pub use generate::LATTICE_COORDINATE_MAX;
@@ -314,6 +315,11 @@ pub struct Buf {
 impl Buf {
     pub fn to_px(&self, p: [f64; 2]) -> (f64, f64) {
         (p[0] * self.scale + self.offset[0], p[1] * self.scale + self.offset[1])
+    }
+    /// A layer point as After Effects' older warps see it: they count a pixel by its corner, so the
+    /// point sits half a layer pixel further than [`Buf::to_px`] when pixels are read at their centres.
+    pub fn to_px_corner(&self, p: [f64; 2]) -> (f64, f64) {
+        self.to_px([p[0] + 0.5, p[1] + 0.5])
     }
     /// Grow the buffer so it covers a `size`-layer-pixel region starting at its offset (see
     /// [`cover_plan`]): the whole layer rectangle a sized source's buffer already is. Content

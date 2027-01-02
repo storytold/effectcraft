@@ -230,7 +230,37 @@ fn ftr_grid(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // ---------------------------------------------------------------- CC Radial ScaleWipe / CC Scale Wipe (transition.rs)
-// Radial: u[0].x = reverse; f[0] = (cx, cy, max distance, completion).
+// Radial: u[0].x = reverse; f[0] = (cx, cy, max distance, completion); f[1].x = SCALE_WIPE_RING.
+
+// Where the opening's edge, from `near` to `far` out, takes a pixel from (transition::scale_wipe_pull).
+fn ftr_pull(f: vec2<f32>, near: f32, far: f32) -> vec2<f32> {
+    let c = P.f[0].xy;
+    let d = f - c;
+    let r = length(d);
+    if (P.u[0].x != 0u) {
+        if (r > near) {
+            let t = (r - near) / (far - near);
+            return c + d / r * (r - far * t * t * (1.0 + (1.0 - t) * (-0.4851 + (1.0 - t) * 0.0541)));
+        }
+    } else if (r < far) {
+        let t = (far - r) / (far - near);
+        return c + d / r * (r - near * t * t * (1.0 + (1.0 - t) * (0.5711 + (1.0 - t) * 0.0931)));
+    }
+    return f;
+}
+
+// How much further apart than two pixels a step apart the wipe reads them (util::area_window); 0 where one of
+// them is in the opening.
+fn ftr_apart(f: vec2<f32>, half_step: vec2<f32>, near: f32, far: f32) -> vec2<f32> {
+    let a = f + half_step;
+    let b = f - half_step;
+    let ra = length(a - P.f[0].xy);
+    let rb = length(b - P.f[0].xy);
+    if (select(min(ra, rb) <= near, max(ra, rb) >= far, P.u[0].x != 0u)) {
+        return vec2<f32>(0.0);
+    }
+    return abs(ftr_pull(a, near, far) - ftr_pull(b, near, far) - 2.0 * half_step);
+}
 
 @compute @workgroup_size(16, 16)
 fn ftr_radial_scale(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -244,18 +274,18 @@ fn ftr_radial_scale(@builtin(global_invocation_id) gid: vec3<u32>) {
     let d = ftr_centre(p) - c;
     let r = length(d);
     var o = vec4<f32>(0.0);
-    if (P.u[0].x != 0u) {
-        let lim = (1.0 - done) * maxd;
-        if (!(r >= lim || lim <= 1e-9)) {
-            let k = maxd / lim;
-            o = sample_bilinear(src, c.x + d.x * k, c.y + d.y * k);
+    let reverse = P.u[0].x != 0u;
+    let near = select(done, 1.0 - done, reverse) * maxd;
+    let far = near * P.f[1].x;
+    if (near <= 1e-6) {
+        if (!reverse) {
+            o = textureLoad(src, p, 0);
         }
-    } else {
-        let hole = done * maxd;
-        if (!(r <= hole || maxd - hole <= 1e-9)) {
-            let rs = (r - hole) * maxd / (maxd - hole);
-            o = sample_bilinear(src, c.x + d.x / r * rs, c.y + d.y / r * rs);
-        }
+    } else if (select(r > near, r < far, reverse)) {
+        let f = c + d;
+        let h = vec2<f32>(0.5, 0.0);
+        let window = 1.0 + ftr_apart(f, h, near, far) + ftr_apart(f, h.yx, near, far);
+        o = area_sample(src, ftr_pull(f, near, far), window);
     }
     textureStore(out, p, o);
 }
@@ -272,10 +302,10 @@ fn ftr_scale(@builtin(global_invocation_id) gid: vec3<u32>) {
     let u = dot(f - P.f[0].xy, dir);
     var q = f;
     if (u > 0.0) {
-        let back = u - u / (1.0 + P.f[1].x);
+        let back = u - u / (1.0 + P.f[1].x * u);
         q = f - dir * back;
     }
-    textureStore(out, p, sample_bilinear_clamped(src, q.x, q.y));
+    textureStore(out, p, sample_bilinear(src, q.x, q.y));
 }
 
 // ---------------------------------------------------------------- CC Glass Wipe (transition2::glass_wipe)
@@ -338,7 +368,7 @@ fn ftr_jaws(@builtin(global_invocation_id) gid: vec3<u32>) {
     let width = P.f[1].x;
     let amp = P.f[1].y;
     let dd = P.f[1].z;
-    let d = ftr_centre(p) - c;
+    let d = ftr_centre(p) - P.f[1].w - c;
     let u = d.x * cs + d.y * sn;
     let v = -d.x * sn + d.y * cs;
     let ph = fract_euclid(u / width);
@@ -348,34 +378,22 @@ fn ftr_jaws(@builtin(global_invocation_id) gid: vec3<u32>) {
             f = amp * (1.0 - 4.0 * abs(ph - 0.5));
         }
         case 1u: {
-            f = amp * clamp((1.0 - 4.0 * abs(ph - 0.5)) * 2.0, -1.0, 1.0);
+            f = amp * clamp((1.0 - 4.0 * abs(ph - 0.5)) * 3.0, -1.0, 1.0);
         }
         case 2u: {
-            f = select(-amp, amp, ph < 0.5);
+            f = select(-amp, amp, ph > 0.0 && ph <= 0.5);
         }
         default: {
-            f = amp * sin(ph * 6.283185307179586);
+            f = amp * cos(ph * 6.283185307179586);
         }
     }
-    var vs = 0.0;
-    var hit = true;
-    if (v + dd < f) {
-        vs = v + dd;
-    } else if (v - dd >= f) {
-        vs = v - dd;
-    } else {
-        hit = false;
-    }
-    var o = vec4<f32>(0.0);
-    if (hit) {
-        o = sample_bilinear(src, u * cs - vs * sn + c.x, u * sn + vs * cs + c.y);
-    }
-    textureStore(out, p, o);
+    // The picture stays where it is; the jaws only cut it.
+    textureStore(out, p, select(textureLoad(src, p, 0), vec4<f32>(0.0), abs(v - f) < dd));
 }
 
 // ---------------------------------------------------------------- CC Line Sweep (transition2::line_sweep)
-// u[0] = (flip, slant ≥ 0); f[0] = (sin, cos, v0, u0); f[1] = (thickness, |slant|, strips,
-// total travel); f[2].x = completion.
+// f[0] = (the way the lines are swept, the way they follow each other); f[1] = (the last one's end,
+// thickness, lines, lag); f[2].x = how far the first has got.
 
 @compute @workgroup_size(16, 16)
 fn ftr_line_sweep(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -383,24 +401,33 @@ fn ftr_line_sweep(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (!ftr_inside(p)) {
         return;
     }
-    let f = ftr_centre(p);
-    let sn = P.f[0].x;
-    let cs = P.f[0].y;
-    let u = f.x * cs + f.y * sn;
-    let v = -f.x * sn + f.y * cs;
-    let nstr = P.f[1].z;
-    var k = floor((v - P.f[0].z) / P.f[1].x);
-    if (P.u[0].x != 0u) {
-        k = nstr - 1.0 - k;
-    }
-    let stagger = select(nstr - 1.0 - k, k, P.u[0].y != 0u);
-    let front = P.f[0].w + P.f[2].x * P.f[1].w - P.f[1].y * stagger;
-    textureStore(out, p, select(textureLoad(src, p, 0), vec4<f32>(0.0), u < front));
+    let f = vec2<f32>(f32(p.x), f32(p.y) + 0.5);
+    let k = P.f[1].z - 1.0 - floor((P.f[1].x - dot(f, P.f[0].zw)) / P.f[1].y);
+    let gone = dot(f, P.f[0].xy) < P.f[2].x - P.f[1].w * k - 1e-3;
+    textureStore(out, p, select(textureLoad(src, p, 0), vec4<f32>(0.0), gone));
 }
 
 // ---------------------------------------------------------------- CC Twister (transition2::twister)
 // aux = the backside layer (u[0].x = has one); u[0].y = shading; f[0] = (cx, cy, sin, cos);
-// f[1] = (half diagonal, completion).
+// f[1] = (half the layer along the axis, completion, where its middle lies along the axis).
+
+// The way along the axis, the way across it and how far the strip has turned (1 flat, -1 from behind).
+fn ftr_turned(f: vec2<f32>) -> vec3<f32> {
+    let d = f - P.f[0].xy;
+    let sn = P.f[0].z;
+    let cs = P.f[0].w;
+    let u = d.x * cs + d.y * sn;
+    let s01 = clamp(((u - P.f[1].z) / P.f[1].x) * 0.5 + 0.5, 0.0, 1.0);
+    return vec3<f32>(u, -d.x * sn + d.y * cs, cos(3.141592653589793 * clamp(P.f[1].y * 2.0 - s01, 0.0, 1.0)));
+}
+
+fn ftr_untwist(f: vec2<f32>) -> vec2<f32> {
+    let t = ftr_turned(f);
+    let vs = select(1.0, -1.0, t.z < 0.0 && P.u[0].x != 0u) * t.y / t.z;
+    let sn = P.f[0].z;
+    let cs = P.f[0].w;
+    return P.f[0].xy + vec2<f32>(t.x * cs - vs * sn, t.x * sn + vs * cs);
+}
 
 @compute @workgroup_size(16, 16)
 fn ftr_twister(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -408,28 +435,34 @@ fn ftr_twister(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (!ftr_inside(p)) {
         return;
     }
-    let c = P.f[0].xy;
-    let sn = P.f[0].z;
-    let cs = P.f[0].w;
-    let d = ftr_centre(p) - c;
-    let u = d.x * cs + d.y * sn;
-    let v = -d.x * sn + d.y * cs;
-    let s01 = clamp((u / P.f[1].x) * 0.5 + 0.5, 0.0, 1.0);
-    let th = 3.141592653589793 * clamp(P.f[1].y * 2.0 - s01, 0.0, 1.0);
-    let k = cos(th);
+    let f = ftr_centre(p);
+    let t = ftr_turned(f);
+    let v = t.y;
+    let k = t.z;
     if (abs(k) < 1e-4) {
         textureStore(out, p, vec4<f32>(0.0));
         return;
     }
-    let vs = v / k;
+    // util::area_window: next to an edge-on strip there is no neighbour to measure from.
+    let h = vec2<f32>(0.5, 0.0);
+    var across = vec2<f32>(1.0, 0.0);
+    if (min(abs(ftr_turned(f + h).z), abs(ftr_turned(f - h).z)) >= 1e-4) {
+        across = ftr_untwist(f + h) - ftr_untwist(f - h);
+    }
+    var down = vec2<f32>(0.0, 1.0);
+    if (min(abs(ftr_turned(f + h.yx).z), abs(ftr_turned(f - h.yx).z)) >= 1e-4) {
+        down = ftr_untwist(f + h.yx) - ftr_untwist(f - h.yx);
+    }
+    let window = area_window(across, down, 1.0);
     var o: vec4<f32>;
     if (k > 0.0 || P.u[0].x == 0u) {
-        o = sample_bilinear(src, u * cs - vs * sn + c.x, u * sn + vs * cs + c.y);
+        o = area_sample(src, ftr_untwist(f), window);
     } else {
-        o = sample_bilinear(aux, u * cs + vs * sn + c.x, u * sn - vs * cs + c.y);
+        o = area_sample(aux, ftr_untwist(f), window);
     }
     if (P.u[0].y != 0u) {
-        let l = 0.4 + 0.6 * abs(k);
+        let h = v / P.f[1].x;
+        let l = max(1.0 + h * select(1.157, 3.4713, h * k < 0.0) * (1.0 - abs(k)), 0.0);
         o = vec4<f32>(o.xyz * l, o.w);
     }
     textureStore(out, p, o);
