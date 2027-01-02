@@ -12,7 +12,7 @@ impl EffectcraftApp {
     pub fn render_source(&self) -> RenderSource {
         RenderSource {
             project: self.session.project.clone(),
-            footage: self.session.footage.clone(),
+            footage: self.session.footage_while_open(),
             expr: self.session.expr.clone(),
             layer_cache: self.session.layer_cache.clone(),
             gpu: self.gpu.clone(),

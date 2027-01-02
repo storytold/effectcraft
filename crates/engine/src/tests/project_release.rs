@@ -1,12 +1,16 @@
 //! Close, New and Open Project let go of what the closed project decoded (#2042).
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
-use effectcraft_project::{Footage, ItemId, ItemKind, Project};
+use effectcraft_project::{Footage, ItemId, ItemKind, LayerId, Project};
 use effectcraft_time::Tick;
 use serde_json::json;
 
 use crate::render::{FootageSource, Image};
+use crate::roto::{Direction, RotoTask};
 use crate::{Event, Session};
 
 /// A footage source that records the paths it is told to forget.
@@ -83,10 +87,12 @@ fn closing_a_project_releases_its_proxies() {
 struct Caching {
     cached: Mutex<std::collections::HashSet<String>>,
     gate: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    reads: AtomicUsize,
 }
 
 impl FootageSource for Caching {
     fn frame(&self, _: ItemId, footage: &Footage, _: Tick) -> Option<Arc<Image>> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         let gate = self.gate.lock().unwrap().take();
         if let Some((entered, go)) = gate {
             entered.send(()).unwrap();
@@ -158,4 +164,103 @@ fn an_open_projects_thumbnails_still_render() {
     assert_eq!((w, h, px.len()), (8, 8, 8 * 8 * 4));
     assert!(s.thumbnail_job(comp, Tick(0), 16).unwrap()().is_some());
     assert!(src.cached.lock().unwrap().contains("/old.png"));
+}
+
+/// The effects that analyse their layer, and the trackers of a layer and of a mask.
+const ANALYSES: [&str; 5] = ["Tracker", "Mask Tracker", "Warp Stabilizer", "3D Camera Tracker", "Roto Brush & Refine Edge"];
+
+/// An analysis, running, of a layer that shows two stills in a precomp.
+struct Running {
+    s: Session,
+    src: Arc<Caching>,
+    worker: JoinHandle<()>,
+    /// Hears from the first read when it begins; it then waits for `go`.
+    entered: Receiver<()>,
+    go: Sender<()>,
+    /// The keys that a Roto Brush's segmentations are kept under.
+    mattes: Vec<u64>,
+}
+
+impl Running {
+    fn start(analysis: &str) -> Running {
+        let (mut s, src, _, precomp) = old_project();
+        let second = Footage { path: "/second.png".into(), has_video: true, width: 8, height: 8, ..Default::default() };
+        let second = Arc::make_mut(&mut s.project).add_item("second", Default::default(), None, ItemKind::Footage(second));
+        let mut run = |command: &str, args: serde_json::Value| s.execute_checked(command, args).unwrap();
+        run("layer.addItem", json!({"item": second.0}));
+        run("effect.apply", json!({"effect": "Invert"}));
+        run("comp.new", json!({"width": 8, "height": 8, "frameRate": 30, "duration": 1}));
+        let layer = run("layer.addItem", json!({"item": precomp.0}))["layer"].as_u64().unwrap();
+        match analysis {
+            "Tracker" => run("track.motion", json!({"layer": layer})),
+            "Mask Tracker" => run("mask.new", json!({"layer": layer, "vertices": [[1, 1], [7, 1], [7, 7], [1, 7]]})),
+            "Roto Brush & Refine Edge" => run("roto.stroke", json!({"layer": layer, "points": [[4, 4]], "radius": 2})),
+            effect => run("effect.apply", json!({"layers": [layer], "effect": effect})),
+        };
+        let (comp, id) = (s.active_comp_id().unwrap(), LayerId(layer));
+        let effect = s.project.comp(comp).unwrap().layer(id).unwrap().effects().and_then(|fx| fx.groups().last()).map_or(0, |g| g.uid);
+        let mattes: Vec<u64> = s.roto_chain(comp, id, effect).map_or(vec![], |chain| chain.keys.into_values().collect());
+        effectcraft_effects::roto::forget(mattes.iter().copied());
+        s.layer_cache.clear();
+        src.cached.lock().unwrap().clear();
+        let ((begun, entered), (go, wait)) = (channel(), channel());
+        *src.gate.lock().unwrap() = Some((begun, wait));
+        let worker = match analysis {
+            "Tracker" => {
+                s.execute_checked("track.analyze", json!({"direction": "forward"})).unwrap();
+                s.track_job.as_mut().unwrap().worker()
+            }
+            "Mask Tracker" => {
+                s.execute_checked("track.mask", json!({"layer": layer, "direction": "forward"})).unwrap();
+                s.mask_job.as_mut().unwrap().worker()
+            }
+            "Warp Stabilizer" => {
+                s.start_warp(comp, id, effect, false).unwrap();
+                s.warp_job.as_mut().unwrap().worker()
+            }
+            "3D Camera Tracker" => {
+                s.start_camera(comp, id, effect, false).unwrap();
+                s.camera_job.as_mut().unwrap().worker()
+            }
+            _ => {
+                s.start_roto(comp, id, effect, RotoTask::Propagate, Direction::Both, false).unwrap();
+                s.roto_job.as_mut().unwrap().worker()
+            }
+        };
+        Running { s, src, worker, entered, go, mattes }
+    }
+
+    /// Lets the first read end, waits for the analysis, and gives what is kept of what it read and
+    /// made (files, layers, segmentations), and how often it read from here on.
+    fn finish(self) -> ([usize; 3], usize) {
+        self.src.reads.store(0, Ordering::SeqCst);
+        self.go.send(()).unwrap();
+        self.worker.join().unwrap();
+        let mattes = self.mattes.iter().filter(|key| effectcraft_effects::roto::cached(**key, 1.0).is_some()).count();
+        ([self.src.cached.lock().unwrap().len(), self.s.layer_cache.stats().entries, mattes], self.src.reads.load(Ordering::SeqCst))
+    }
+}
+
+#[test]
+fn an_analysis_that_reads_through_close_keeps_nothing_and_reads_no_more() {
+    super::roto::hold_roto_cache_test_lock();
+    for analysis in ANALYSES {
+        for close in [true, false] {
+            let mut running = Running::start(analysis);
+            running.entered.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+            if close {
+                running.s.execute("file.closeProject", json!({})).unwrap();
+            }
+            let has_mattes = !running.mattes.is_empty();
+            let ([files, layers, mattes], reads) = running.finish();
+            if close {
+                assert_eq!(([files, layers, mattes], reads), ([0; 3], 0), "{analysis}: files, layers and segmentations; reads");
+            } else {
+                assert!(
+                    files == 2 && layers > 0 && (mattes > 0) == has_mattes && reads > 0,
+                    "{analysis} with its project open: {files} {layers} {mattes} {reads}"
+                );
+            }
+        }
+    }
 }

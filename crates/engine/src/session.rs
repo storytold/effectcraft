@@ -7,5 +7,6 @@ mod comps;
 mod dispatch;
 mod edit;
 mod render;
+mod while_open;
 
 pub use edit::upgrade_effects;

@@ -443,7 +443,7 @@ fn analyze(s: &mut Session, p: &V) -> Result<V> {
     }
     let work = Work {
         project: s.project.clone(),
-        footage: s.footage.clone(),
+        footage: s.footage_while_open(),
         expr: s.expr.clone(),
         cache: s.layer_cache.clone(),
         comp: cid,

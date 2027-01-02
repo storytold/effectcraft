@@ -1671,10 +1671,14 @@ impl Frames {
         if playing && capacity >= 2.0 { normal.max(2) } else { normal }
     }
 
-    /// Drops every cached frame and purges the remote server, if there is one.
+    /// Drops every cached frame and purges the remote server, if there is one. The queued frames
+    /// of a project that closed go too: nobody will ask for them.
     pub fn clear(&self) {
         if let Some(r) = &self.remote {
             r.purge();
+        }
+        if let (Ok(mut q), Ok(mut inf)) = (self.queue.lock(), self.inflight.lock()) {
+            drop_jobs(&mut q, &mut inf, |j| j.src.footage.called_off(), |_| false);
         }
         if let Ok(mut c) = self.cache.lock() {
             c.series.clear();
@@ -2175,7 +2179,7 @@ impl Frames {
                 q.running_cancels.push(RunningCancel { key: job.key, cancel: Arc::default(), urgent: job.urgent, background: job.background, remote: true });
             }
             started += 1;
-            let (key, urgent, pane) = (job.key, job.urgent, job.pane.is_some());
+            let (key, urgent, pane, footage) = (job.key, job.urgent, job.pane.is_some(), job.src.footage.clone());
             let fw = self.worker();
             let busy = self.remote_busy.clone();
             let t0 = web_time::Instant::now();
@@ -2190,7 +2194,7 @@ impl Frames {
                         *b = b.saturating_sub(1);
                     }
                     match r {
-                        Ok(f) => fw.finish_key(key, urgent, pane, f.into_image(encoding), None, None, t0),
+                        Ok(f) => fw.finish_key(key, urgent, pane, footage.as_ref(), f.into_image(encoding), None, None, t0),
                         Err(e) => {
                             // Not rendered (a stale revision, a lost worker): the viewer asks again.
                             log::debug!("remote frame: {e}");
@@ -2381,7 +2385,7 @@ impl Worker {
         // `files`: the source files the frame was made of (see `render::reads`).
         let (ci, files) = match from_disk {
             Some(hit) => hit,
-            None => match self.render_guarded(&job).filter(|_| !job.cancel.load(Ordering::Relaxed)) {
+            None => match self.render_guarded(&job).filter(|_| !job.footage().called_off()) {
                 Some(rendered) => rendered,
                 // Called off (frames it read may be missing) or failed: not cached, and not
                 // "in progress" forever: the viewer asks for it again.
@@ -2440,17 +2444,19 @@ impl Worker {
     /// Store a finished frame (with the source files it was made of, when known) and release its
     /// job.
     fn finish(&self, job: &Job, img: FrameImage, files: Option<Arc<ReadFiles>>, since: Option<DiskSince>, t0: web_time::Instant) {
-        self.finish_key(job.key, job.urgent, job.pane.is_some(), img, files, since, t0);
+        self.finish_key(job.key, job.urgent, job.pane.is_some(), job.src.footage.as_ref(), img, files, since, t0);
     }
 
     /// Stores a finished frame in the cache with its read files (`pane`: a side pane's frame),
-    /// records the render time for urgent jobs, then releases the job.
+    /// unless its project closed (`footage` is called off), records the render time for urgent
+    /// jobs, then releases the job.
     #[allow(clippy::too_many_arguments)]
     fn finish_key(
         &self,
         key: FrameKey,
         urgent: bool,
         pane: bool,
+        footage: &dyn FootageSource,
         img: FrameImage,
         files: Option<Arc<ReadFiles>>,
         since: Option<DiskSince>,
@@ -2467,8 +2473,10 @@ impl Worker {
             // check to its claim, so a request either claims the frame first or finds it stored.
             let q = self.queue.lock().ok();
             let pane = pane && !q.as_ref().is_some_and(|q| q.claimed.contains(&key));
+            // (asked with the cache locked: `Frames::clear` comes after the call-off)
             if let Ok(mut c) = self.cache.lock()
                 && (!img.is_gpu() || !self.gpu_retired.load(Ordering::Acquire))
+                && !footage.called_off()
             {
                 c.insert_frame(key, img, files, since, Some(t0.elapsed()), pane);
                 published = true;
