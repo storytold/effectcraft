@@ -654,6 +654,38 @@ fn safe_file_name(name: &str) -> String {
     if name.trim_matches(['.', ' ']).is_empty() { "footage".to_string() } else { name }
 }
 
+/// The `media/<item>/<file>` entry names for one footage item's files, in order. Each name is the
+/// file's own name made portable ([`safe_file_name`]: a Unix file may be called `A: take.png`, and
+/// the archive writer refuses that), and two files that would share a name get a number, so a
+/// sequence from two folders stays two entries. Both template writers use this, so the manifest
+/// and the staged paths take the same names.
+pub(crate) fn media_entry_names(item: u64, files: &[String]) -> Vec<String> {
+    // `used` holds every name taken, so a file already called `2-take.png` still collides. `next`
+    // remembers the last number handed out per base name, so a long run of same-named frames
+    // from different folders does not probe every earlier number again.
+    let mut used = std::collections::HashSet::new();
+    let mut next: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    files
+        .iter()
+        .map(|file| {
+            let base = safe_file_name(&base_name(file));
+            let key = same_file_key(&base);
+            let mut name = base.clone();
+            if !used.insert(key.clone()) {
+                let n = next.entry(key).or_insert(1);
+                loop {
+                    *n += 1;
+                    name = format!("{n}-{base}");
+                    if used.insert(same_file_key(&name)) {
+                        break;
+                    }
+                }
+            }
+            format!("media/{item}/{name}")
+        })
+        .collect()
+}
+
 /// What two entry names must differ by to be sure of two files: a filesystem may ignore case, and
 /// Win32 ignores trailing dots and spaces.
 fn same_file_key(name: &str) -> String {
@@ -704,11 +736,10 @@ fn embed_footage(s: &Session, proj: &mut Project, entries: &mut Vec<(String, Vec
             out.skipped.push(json!({"item": id.0, "name": name, "bytes": size, "reason": "over the size limit"}));
             continue;
         }
-        let mut stored = vec![];
-        for (file, bytes) in data {
-            let entry = format!("media/{}/{}", id.0, base_name(&file));
+        let names: Vec<String> = data.iter().map(|(file, _)| file.clone()).collect();
+        let stored = media_entry_names(id.0, &names);
+        for (entry, (_, bytes)) in stored.iter().zip(data) {
             entries.push((entry.clone(), bytes));
-            stored.push(entry);
         }
         f.path = stored[0].clone();
         if !f.sequence.is_empty() {
@@ -909,7 +940,7 @@ fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
         }
         entries.push(("thumb.txt".into(), encode_thumb(w, h, &rgba).into_bytes()));
     }
-    let bytes = effectcraft_lottie::zip::store(&entries);
+    let bytes = effectcraft_lottie::zip::try_store(&entries).map_err(|e| bad(C, format!("the template archive cannot be written: {e}")))?;
     let at = write_user(s, &file, &bytes)?;
     match &warning {
         Some(w) => s.events.push(crate::Event::Toast { message: format!("Saved template “{name}”: {w}"), error: false }),
@@ -1262,6 +1293,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A Unix file may be called `A: take.png`. The archive writer refuses that name, so the entry
+    /// takes a portable one, the manifest and the project agree on it, and the footage comes back
+    /// out with the same bytes. Two files with one base name in a sequence stay two entries.
+    #[cfg(unix)]
+    #[test]
+    fn template_footage_with_a_colon_in_its_name_round_trips() {
+        let root = std::env::temp_dir().join(format!("ec-tpl-colon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (a, b) = (root.join("a"), root.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let colon = a.join("A: take.png");
+        std::fs::write(&colon, vec![3u8; 64]).unwrap();
+        let (one, two) = (a.join("f.png"), b.join("f.png"));
+        std::fs::write(&one, vec![4u8; 32]).unwrap();
+        std::fs::write(&two, vec![5u8; 32]).unwrap();
+        let mut s = Session { config: Some(Arc::new(DirConfig::new(root.join("config")))), ..Default::default() };
+        s.execute("templates.create", json!({"id": "lower-third"})).unwrap();
+        add_footage(&mut s, "Colon", &colon.to_string_lossy(), vec![]);
+        add_footage(&mut s, "Seq", &one.to_string_lossy(), vec![one.to_string_lossy().into_owned(), two.to_string_lossy().into_owned()]);
+        let r = s.execute("templates.saveAs", json!({"name": "Colon"})).unwrap();
+        assert_eq!(r["embedded"], 2, "{r}");
+        let entries = effectcraft_lottie::zip::read_stored(&read_user(&s, "Colon.ectemplate").unwrap());
+        let media: Vec<&str> = entries.iter().map(|(k, _)| k.as_str()).filter(|k| k.starts_with("media/")).collect();
+        assert_eq!(media.len(), 3, "{media:?}");
+        let manifest: Value = serde_json::from_slice(&entries.iter().find(|(k, _)| k == "manifest.json").unwrap().1).unwrap();
+        for m in manifest["media"].as_array().unwrap() {
+            for f in m["files"].as_array().unwrap() {
+                assert!(media.contains(&f.as_str().unwrap()), "{f} is not an archive entry");
+            }
+        }
+        std::fs::remove_file(&colon).unwrap();
+        let proj_path = root.join("work").join("P.ecproj");
+        std::fs::create_dir_all(proj_path.parent().unwrap()).unwrap();
+        s.execute("templates.create", json!({"id": "user/Colon.ectemplate", "projectPath": proj_path.to_string_lossy()})).unwrap();
+        let fp = footage_paths(&s);
+        let got = fp.iter().find(|f| f.0 == "Colon").unwrap();
+        assert_eq!(std::fs::read(&got.1).unwrap(), vec![3u8; 64]);
+        let seq = &fp.iter().find(|f| f.0 == "Seq").unwrap().2;
+        assert_eq!(seq.len(), 2);
+        assert_ne!(seq[0], seq[1]);
+        assert_eq!(std::fs::read(&seq[0]).unwrap(), vec![4u8; 32]);
+        assert_eq!(std::fs::read(&seq[1]).unwrap(), vec![5u8; 32]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The browser: no settings folder; the files go to browser storage quietly
     /// (`Services::store_file`) and the media layer is told about them (`Importer::register`).
     #[test]
@@ -1319,5 +1396,17 @@ mod tests {
         assert_eq!(file_name_for(""), "Template.ectemplate");
         assert!(!file_name_for("...").starts_with('.'));
         assert!(check_name("../x").is_err());
+    }
+
+    /// A long sequence of same-named frames from different folders keeps every entry, and a file
+    /// that already carries a number in its name still cannot be taken twice.
+    #[test]
+    fn same_named_frames_get_distinct_entries() {
+        let mut files: Vec<String> = (0..300).map(|i| format!("/shots/{i}/take.png")).collect();
+        files.insert(1, "/other/2-take.png".to_string());
+        let names = media_entry_names(7, &files);
+        let keys: std::collections::HashSet<String> = names.iter().map(|n| same_file_key(n)).collect();
+        assert_eq!(keys.len(), files.len(), "{names:?}");
+        assert!(names.iter().all(|n| n.starts_with("media/7/")));
     }
 }
