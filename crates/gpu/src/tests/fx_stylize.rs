@@ -109,6 +109,7 @@ fn roughen_edges() {
             ("complexity", n(3.0)),
         ],
     );
+    effect_case("ec.stylize.roughenedges", &[("edgeSharpness", n(0.25)), ("border", n(6.0))]);
     effect_case("ec.stylize.roughenedges", &[("edgeType", e(7)), ("border", n(0.0)), ("scale", n(60.0)), ("evolutionOptions/randomSeed", n(9.0))]);
 }
 
@@ -127,6 +128,9 @@ fn tiles_kaleida_repetile() {
     effect_case("ec.stylize.motiontile", &[("outputWidth", n(60.0)), ("outputHeight", n(300.0)), ("mirrorEdges", on())]);
     effect_case("ec.stylize.cckaleida", &[]);
     effect_case("ec.stylize.cckaleida", &[("mirroring", e(2)), ("rotation", n(20.0)), ("size", n(150.0))]);
+    for kind in 1..10 {
+        effect_case("ec.stylize.cckaleida", &[("mirroring", e(kind)), ("size", n(37.0)), ("center", pt(21.3, 14.6))]);
+    }
     effect_case("ec.stylize.ccrepetile", &[("expandRight", n(10.0)), ("expandUp", n(4.0))]);
     effect_case("ec.stylize.ccrepetile", &[("expandLeft", n(12.0)), ("expandDown", n(9.0)), ("tiling", e(1))]);
     effect_case("ec.stylize.ccrepetile", &[("expandLeft", n(30.0)), ("expandRight", n(30.0)), ("expandUp", n(20.0)), ("tiling", e(4))]);
@@ -292,7 +296,12 @@ fn glow_operations_and_arbitrary_map() {
     effect_case("ec.stylize.glow", &[("glowOperation", e(2)), ("threshold", n(30.0)), ("radius", n(8.0))]);
     effect_case("ec.stylize.glow", &[("glowOperation", e(3)), ("colors", e(1)), ("intensity", n(2.0))]);
     effect_case("ec.stylize.glow", &[("colors", e(2)), ("arbitraryMap", Value::Str("0,0 0.5,0.8 1,1|0,0.2 1,0.6|".into())), ("threshold", n(20.0))]);
-    effect_case("ec.stylize.glow", &[("colors", e(2)), ("arbitraryMap", Value::Str("0,1 1,0||0,0 1,1".into())), ("operation", e(1)), ("glowOperation", e(4))]);
+    effect_case(
+        "ec.stylize.glow",
+        &[("colors", e(2)), ("arbitraryMap", Value::Str("0,1 1,0||0,0 1,1".into())), ("compositeOriginal", e(1)), ("glowOperation", e(4))],
+    );
+    effect_case("ec.stylize.glow", &[("compositeOriginal", e(0)), ("glowOperation", e(3)), ("threshold", n(20.0))]);
+    effect_case("ec.stylize.glow", &[("compositeOriginal", e(2)), ("glowOperation", e(17)), ("threshold", n(20.0))]);
 }
 
 /// Texturize with a texture layer (Tile / Center / Stretch), composited.

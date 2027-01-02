@@ -220,6 +220,11 @@ fn crop_source(ctx: &EffectCtx, b: &Buf) -> Image {
     })
 }
 
+/// A black Screen Colour means none has been picked yet: nothing is keyed.
+pub fn no_screen(screen: [f32; 3]) -> bool {
+    screen.iter().all(|c| *c <= 0.0)
+}
+
 fn key_light(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let pr = ctx.params;
     let view = pr.e("view");
@@ -228,6 +233,9 @@ fn key_light(ctx: &EffectCtx, mut b: Buf) -> Buf {
     }
     let sc = pr.color("screenColour");
     let screen = [sc[0], sc[1], sc[2]];
+    if no_screen(screen) {
+        return b;
+    }
     let (pi, o1, o2) = primary(screen);
     let gain = pr.f("screenGain") as f32 / 100.0;
     let bal = pr.f("screenBalance") as f32 / 100.0;
@@ -564,6 +572,12 @@ mod tests {
         // Deterministic.
         let again = run_fx("ec.keying.keylight", &[("screenColour", green())], plate(), 0.0, EffectEnv::default());
         assert_eq!(out.img.data, again.img.data);
+    }
+
+    #[test]
+    fn a_black_screen_colour_keys_nothing() {
+        let out = run_fx("ec.keying.keylight", &[("screenColour", col(0.0, 0.0, 0.0))], plate(), 0.0, EffectEnv::default());
+        assert_eq!(out.img.data, plate().data);
     }
 
     #[test]

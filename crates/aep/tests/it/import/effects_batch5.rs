@@ -79,7 +79,7 @@ fn glow_defaults_follow_after_effects() {
     assert_eq!(v(&g, "based"), Value::Enum(1), "Color Channels");
     close(&v(&g, "threshold"), 60.0);
     assert_eq!((v(&g, "radius"), v(&g, "intensity")), (s(10.0), s(1.0)));
-    assert_eq!(v(&g, "operation"), Value::Enum(1), "Composite Original: Behind");
+    assert_eq!(v(&g, "compositeOriginal"), Value::Enum(1), "Composite Original: Behind");
     assert_eq!(v(&g, "glowOperation"), Value::Enum(1), "Add");
     assert_eq!((v(&g, "colors"), v(&g, "colorLooping")), (Value::Enum(0), Value::Enum(2)));
     assert_eq!((v(&g, "colorLoops"), v(&g, "colorPhase")), (s(1.0), s(0.0)));
@@ -158,7 +158,7 @@ fn popups_without_item_names_use_after_effects_items() {
     // A popup may come without its `pdnm`; the item count in `pard` still says how many
     // there are. 410 (Invert Channel Red) and 427 (Glow) with every `pdnm` removed.
     for (name, id, want) in
-        [("410-fx-invert-channel-2.aep", "channel", 1), ("427-fx-glow-default.aep", "operation", 1), ("427-fx-glow-default.aep", "glowOperation", 1)]
+        [("410-fx-invert-channel-2.aep", "channel", 1), ("427-fx-glow-default.aep", "compositeOriginal", 1), ("427-fx-glow-default.aep", "glowOperation", 1)]
     {
         let bytes = fixture!(name);
         let mut file = effectcraft_aep::parse(&bytes).expect("parse");

@@ -11,7 +11,7 @@ use effectcraft_raster::Image;
 use rayon::prelude::*;
 
 use super::arap::{self, EdgeTarget, Handles, Sparse};
-use super::{Mesh, Pin, PinKind, bary, depths, mesh_for, nearest, parse, starch_weights};
+use super::{Mesh, Pin, PinKind, bary, depths, mesh_for, nearest, on_transparent, parse, starch_weights};
 use crate::{Buf, EffectCtx, Params};
 
 /// Extra rigid-fit rounds for the Mesh Rotation Refinement parameter.
@@ -227,7 +227,8 @@ pub(super) fn render(ctx: &EffectCtx, buf: Buf) -> Buf {
     }
     // Stable sort: back to front.
     tris.sort_by(|a, b| a.2.total_cmp(&b.2));
-    rasterize(&buf, &tris)
+    let puppet = rasterize(&buf, &tris);
+    on_transparent(ctx, buf, puppet, |buf| rasterize(buf, &tris.iter().map(|(r, _, k)| (*r, *r, *k)).collect::<Vec<_>>()))
 }
 
 /// Texture-map `buf` through triangles (rest px → deformed px), back to front.

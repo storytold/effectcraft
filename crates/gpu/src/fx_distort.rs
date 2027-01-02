@@ -97,8 +97,7 @@ fn wave_warp(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let h = ctx.params.f("height") * b.scale;
     let w = (ctx.params.f("width") * b.scale).max(1.0);
     let dir = ctx.params.f("direction").to_radians();
-    let speed = ctx.params.f("speed");
-    let phase = ctx.params.f("phase").to_radians() + ctx.time * speed * TAU;
+    let phase = effectcraft_effects::wave_phase(ctx);
     // Cardinal directions must not acquire a tiny perpendicular slope: at a square-wave
     // boundary cos(90°)'s rounding residue can flip a whole column on CPU but not GPU.
     let axis = |v: f64| if v.abs() < 4.0 * f64::EPSILON { 0.0 } else { v };
@@ -108,22 +107,13 @@ fn wave_warp(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     }
     let (x0, y0, lw, lh) = util::layer_rect_at(ctx, b.offset, b.scale);
     let rect = [x0 as f32, y0 as f32, lw.max(1.0) as f32, lh.max(1.0) as f32];
-    // The wave phase in cycles, (x·dx + y·dy) / width + phase / 2π, is separable: per column
-    // and per row (fraction, whole cycles) in f64, so the kernel's sum keeps the fraction exact
-    // to f32 (the circle shapes have vertical tangents where a phase error is amplified).
+    // The wave phase in cycles is separable: per column and per row, less whole cycles, in f64, so the
+    // kernel's sum is exact to f32 (the circle shapes have vertical tangents where a phase error is
+    // amplified).
     let (bw, bh) = (b.img.width as usize, b.img.height as usize);
-    let mut data = vec![0.0f32; 2 * (bw + bh)];
-    let split = |v: f64| (v - v.floor(), v.floor());
-    for x in 0..bw {
-        let (f, i) = split((x as f64 + 0.5) * dx / w);
-        data[x] = f as f32;
-        data[bw + x] = i as f32;
-    }
-    for y in 0..bh {
-        let (f, i) = split((y as f64 + 0.5) * dy / w + phase / TAU);
-        data[2 * bw + y] = f as f32;
-        data[2 * bw + bh + y] = i as f32;
-    }
+    let part = |v: f64| v.rem_euclid(1.0) as f32;
+    let cols = (0..bw).map(|x| part((x as f64 + 0.5 - x0) * dx / (2.0 * w)));
+    let data: Vec<f32> = cols.chain((0..bh).map(|y| part((y as f64 + 0.5 - y0) * dy / (2.0 * w) + phase))).collect();
     let mut p = Params::default();
     p.u[0] = [ctx.params.e("waveType"), ctx.params.e("pinning"), ctx.seed ^ 0x3a7e, bw as u32];
     p.f[0] = [dx as f32, dy as f32, h as f32, 0.0];

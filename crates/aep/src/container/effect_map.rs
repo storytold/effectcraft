@@ -510,7 +510,7 @@ pub const EFFECTS: &[EffectMap] = &[
             pm(2, K::FixedSlider, "threshold", Conv::Percent { valid_max: 255.0 }),
             pm(3, K::FixedSlider, "radius", Conv::Plain { valid_max: 1000.0 }),
             pm(4, K::FixedSlider, "intensity", Conv::Plain { valid_max: 255.0 }),
-            pm(5, K::Popup, "operation", Conv::Popup { default: 2, items: GLOW_COMPOSITE }),
+            pm(5, K::Popup, "compositeOriginal", Conv::Popup { default: 2, items: GLOW_COMPOSITE }),
             pm(6, K::Popup, "glowOperation", Conv::Popup { default: 3, items: GLOW_OPERATION }),
             pm(7, K::Popup, "colors", Conv::Popup { default: 1, items: GLOW_COLORS }),
             pm(8, K::Popup, "colorLooping", Conv::Popup { default: 3, items: GLOW_LOOPING }),

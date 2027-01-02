@@ -164,7 +164,7 @@ fn channel_effects() {
         discontinuous_case("ec.channel.arithmetic", &[("operator", e(op)), ("redValue", n(120.0)), ("greenValue", n(60.0)), ("blueValue", n(200.0))]);
     }
     effect_case("ec.channel.arithmetic", &[("operator", e(3)), ("redValue", n(200.0)), ("clip", off())]);
-    for mode in [0, 2, 4, 9, 11] {
+    for mode in [0, 2, 4, 9, 11, 12, 13, 14, 15, 16] {
         effect_case("ec.channel.solidcomposite", &[("blendingMode", e(mode)), ("color", c(0.8, 0.3, 0.2)), ("opacity", n(70.0)), ("sourceOpacity", n(80.0))]);
     }
     effect_case("ec.channel.setmatte", &[("takeMatteFrom", e(4))]);

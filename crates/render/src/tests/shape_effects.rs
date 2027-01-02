@@ -185,7 +185,7 @@ fn shape_effect_keeps_wholly_off_comp_shadow_and_spread() {
             ("direction", Value::Scalar(90.0)),
             ("distance", Value::Scalar(80.0)),
             ("opacity", Value::Scalar(100.0)),
-            ("softness", Value::Scalar(12.0)),
+            ("softness", Value::Scalar(32.0)),
             ("shadowOnly", Value::Bool(true)),
             ("color", Value::Color([0.2, 0.4, 0.8, 1.0])),
         ],

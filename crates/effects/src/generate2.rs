@@ -57,13 +57,28 @@ pub fn pattern_kind(i: u32) -> u32 {
     }
 }
 
-/// Worley distances for point (u, v) in cell units: (F1, F2, hash of the nearest cell).
-/// `tile` repeats the cell layout every (columns, rows) cells.
-fn worley_r(u: f64, v: f64, disperse: f64, evo: f64, seed: u32, tile: Option<(i64, i64)>, reach: i64) -> (f64, f64, f32) {
+/// What Cell Pattern draws from at one place. Distances are squared and in cells.
+struct Cell {
+    /// To the nearest and the second nearest cell point.
+    near: [f64; 2],
+    /// How close the other cells' borders are, all together (Pillow).
+    borders: f64,
+    /// Squared distance to the nearest point, or line between two points that are close (Tubular).
+    tube: f64,
+    /// The cell's random number, and its point.
+    id: f32,
+    at: [f64; 2],
+}
+
+/// Two cell points nearer than this (squared) are joined by a tube.
+const TUBE_REACH: f64 = 1.0;
+
+/// The cell at point (u, v) in cell units. `tile` repeats the cell layout every (columns, rows) cells.
+fn cell_at([u, v]: [f64; 2], pattern: u32, disperse: f64, evo: f64, seed: u32, tile: Option<(i64, i64)>, reach: i64) -> Cell {
     let (cx, cy) = (u.floor() as i64, v.floor() as i64);
-    let mut f1 = f64::INFINITY;
-    let mut f2 = f64::INFINITY;
-    let mut id = 0.0f32;
+    let mut points = [([0.0f64; 2], f64::INFINITY); 25];
+    let mut count = 0;
+    let mut cell = Cell { near: [f64::INFINITY; 2], borders: 0.0, tube: f64::INFINITY, id: 0.0, at: [0.0; 2] };
     for j in -reach..=reach {
         for i in -reach..=reach {
             let (gx, gy) = (cx + i, cy + j);
@@ -76,39 +91,77 @@ fn worley_r(u: f64, v: f64, disperse: f64, evo: f64, seed: u32, tile: Option<(i6
             let h2 = hash1(hx, hy, seed.wrapping_add(1)) as f64;
             let h3 = hash1(hx, hy, seed.wrapping_add(2)) as f64;
             let ang = 2.0 * PI * (h3 + evo);
-            let px = gx as f64 + 0.5 + (h1 - 0.5) * disperse + 0.15 * disperse * ang.cos();
-            let py = gy as f64 + 0.5 + (h2 - 0.5) * disperse + 0.15 * disperse * ang.sin();
-            let d = ((px - u).powi(2) + (py - v).powi(2)).sqrt();
-            if d < f1 {
-                f2 = f1;
-                f1 = d;
-                id = hash1(hx, hy, seed.wrapping_add(3));
-            } else if d < f2 {
-                f2 = d;
+            // Up to half a cell from the middle at Disperse 1, as in After Effects 2027.
+            let px = gx as f64 + 0.5 + (0.7 * (h1 - 0.5) + 0.15 * ang.cos()) * disperse;
+            let py = gy as f64 + 0.5 + (0.7 * (h2 - 0.5) + 0.15 * ang.sin()) * disperse;
+            let d = (px - u).powi(2) + (py - v).powi(2);
+            points[count] = ([px, py], d);
+            count += 1;
+            if d < cell.near[0] {
+                cell.near = [d, cell.near[0]];
+                cell.id = hash1(hx, hy, seed.wrapping_add(3));
+                cell.at = [px, py];
+            } else if d < cell.near[1] {
+                cell.near[1] = d;
             }
         }
     }
-    (f1, f2, id)
+    let points = &points[..count];
+    if pattern == PILLOW {
+        cell.borders = points.iter().map(|(_, d)| (1.0 - (d - cell.near[0])).max(0.0).powi(10)).sum::<f64>() - 1.0;
+    }
+    if pattern == TUBULAR {
+        cell.tube = cell.near[0];
+        for (i, (a, _)) in points.iter().enumerate() {
+            for (b, _) in &points[i + 1..] {
+                let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                let len = dx * dx + dy * dy;
+                if len < TUBE_REACH {
+                    let t = (((u - a[0]) * dx + (v - a[1]) * dy) / len.max(1e-9)).clamp(0.0, 1.0);
+                    cell.tube = cell.tube.min((a[0] + t * dx - u).powi(2) + (a[1] + t * dy - v).powi(2));
+                }
+            }
+        }
+    }
+    cell
 }
 
-fn cell_value(pattern: u32, f1: f64, f2: f64, id: f32) -> f32 {
-    let (f1, f2) = (f1 as f32, f2 as f32);
-    let e = f2 - f1;
+const CRYSTALLIZE: u32 = 4;
+const PILLOW: u32 = 5;
+const TUBULAR: u32 = 8;
+
+/// The grey of a cell before Overflow, at `contrast` (1 = 100 %), measured in After Effects 2027.
+/// Plates have one even shade each. shortcut: Sharpness, which softens their borders by a pixel or
+/// so at low values, is not drawn; add it when a project shows the difference.
+fn cell_value(pattern: u32, c: &Cell, evo: f64, contrast: f32) -> f32 {
+    let k = 0.75 * contrast;
+    let border = (c.near[1] - c.near[0]) as f32;
+    // Evolution moves the shades of Plates and Mixed Crystals up and down.
+    // Two values mixed: middle greys are more common than black and white.
+    let shade = || {
+        let wave = |id: f32| (2.0 * (id + evo as f32).rem_euclid(1.0) - 1.0).abs();
+        let (other, mix) = ((c.id * 57.31).fract(), (c.id * 911.7).fract());
+        wave(c.id) * (1.0 - mix) + wave(other) * mix
+    };
     match pattern {
-        0 => (1.0 - f1 * 1.3).clamp(0.0, 1.0),               // Bubbles
-        1 => id * 0.8 + 0.2 * (1.0 - f1).clamp(0.0, 1.0),    // Crystals
-        2 => (e * 2.0).clamp(0.0, 1.0),                      // Plates
-        3 => id * smoothstep(0.0, 0.06, e),                  // Static Plates
-        4 => id,                                             // Crystallize
-        5 => (1.0 - f1 * f1 * 2.0).clamp(0.0, 1.0),          // Pillow
-        6 => id * (e * 3.0).clamp(0.0, 1.0),                 // Mixed Crystals
-        _ => 1.0 - ((e - 0.15).abs() * 5.0).clamp(0.0, 1.0), // Tubular
+        0 => 1.0 - k * c.near[0] as f32,                       // Bubbles
+        1 => k * border,                                       // Crystals
+        2 => shade(),                                          // Plates
+        3 | CRYSTALLIZE => c.id,                               // Static Plates
+        PILLOW => 1.0 - k * c.borders as f32,                  // Pillow
+        6 => 0.5 + 0.75 * contrast * border * (shade() - 0.5), // Mixed Crystals
+        _ => 1.0 - 2.0 * k * c.tube as f32,                    // Tubular
     }
 }
 
-fn overflow(v: f32, mode: u32) -> f32 {
+/// Overflow. Soft Clamp keeps the grey a pattern starts from (`base`) and flattens the way from there
+/// to black and white.
+fn overflow(v: f32, mode: u32, base: f32) -> f32 {
     match mode {
-        1 => 0.5 + 0.5 * ((v - 0.5) * 2.0).tanh(),
+        1 => {
+            let d = v - base;
+            base + d / (1.0 + d.abs() * if base == 0.5 { 2.0 } else { 1.0 })
+        }
         2 => {
             let t = v.rem_euclid(2.0);
             if t > 1.0 { 2.0 - t } else { t }
@@ -123,10 +176,14 @@ fn cell_pattern(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let invert = ctx.params.b("invert");
     let contrast = ctx.params.f("contrast") as f32 / 100.0;
     let ov = ctx.params.e("overflow");
+    let base = match pattern {
+        0 | PILLOW | TUBULAR => 1.0,
+        6 => 0.5,
+        _ => 0.0,
+    };
     let disperse = ctx.params.f("disperse").clamp(0.0, 1.5);
     let size = (ctx.params.f("size") * b.scale).max(1.0);
     let off = b.to_px(ctx.params.v2("offset"));
-    // Static Plates keep their shades still while the cells move.
     let mut evo = ctx.params.f("evolution") / 360.0;
     // Cycle Evolution loops the evolution every `cycle` revolutions.
     if ctx.params.b("evolutionOptions/cycleEvolution") {
@@ -139,22 +196,28 @@ fn cell_pattern(ctx: &EffectCtx, mut b: Buf) -> Buf {
         .then(|| (ctx.params.f("tilingOptions/cellsHorizontal").round().max(1.0) as i64, ctx.params.f("tilingOptions/cellsVertical").round().max(1.0) as i64));
     let subs: Vec<f64> = if hq { (0..4).map(|k| (k as f64 + 0.5) / 4.0).collect() } else { vec![0.5] };
     let reach = if hq { 2 } else { 1 };
+    // Crystallize fills each cell with the layer's colour at the cell's point.
+    let layer = (pattern == CRYSTALLIZE && b.img.width > 0 && b.img.height > 0).then(|| b.img.clone());
     map_xy(&mut b.img, |x, y, _| {
-        let mut val = 0.0;
+        let mut sum = [0.0f32; 4];
         for sy in &subs {
             for sx in &subs {
                 let u = (x as f64 + sx - off.0) / size;
                 let v = (y as f64 + sy - off.1) / size;
-                let (f1, f2, id) = worley_r(u, v, disperse, evo, seed, tile, reach);
-                val += cell_value(pattern, f1, f2, id);
+                let cell = cell_at([u, v], pattern, disperse, evo, seed, tile, reach);
+                let px = if let Some(l) = &layer {
+                    let at = |c: f64, off: f64, n: u32| (c * size + off).floor().clamp(0.0, f64::from(n - 1)) as i64;
+                    let c = l.get(at(cell.at[0], off.0, l.width), at(cell.at[1], off.1, l.height));
+                    if invert { [c[3] - c[0], c[3] - c[1], c[3] - c[2], c[3]] } else { c }
+                } else {
+                    let v = overflow(cell_value(pattern, &cell, evo, contrast), ov, base);
+                    let v = if invert { 1.0 - v } else { v };
+                    [v, v, v, 1.0]
+                };
+                sum = std::array::from_fn(|i| sum[i] + px[i]);
             }
         }
-        let mut val = val / (subs.len() * subs.len()) as f32;
-        val = overflow((val - 0.5) * contrast + 0.5, ov);
-        if invert {
-            val = 1.0 - val;
-        }
-        [val, val, val, 1.0]
+        sum.map(|s| s / (subs.len() * subs.len()) as f32)
     });
     b
 }

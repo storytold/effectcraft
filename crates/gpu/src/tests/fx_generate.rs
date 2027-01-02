@@ -139,6 +139,9 @@ fn generators() {
             ("evolutionOptions/randomSeed", n(17.0)),
         ],
     );
+    for pattern in [1, 3, 4] {
+        effect_case("ec.generate.cellpattern", &[("cellPattern", e(pattern)), ("size", n(13.0)), ("contrast", n(140.0))]);
+    }
     effect_case("ec.generate.cellpattern", &[("cellPattern", e(5)), ("size", n(16.0)), ("disperse", n(0.6)), ("offset", pt(3.3, -7.1))]);
     effect_case("ec.generate.checkerboard", &[("width", n(9.0))]);
     effect_case(

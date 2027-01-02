@@ -267,6 +267,9 @@ fn key_light(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     }
     let sc = pr.color("screenColour");
     let screen = [sc[0], sc[1], sc[2]];
+    if effectcraft_effects::keylight::no_screen(screen) {
+        return Some(b);
+    }
     let (pi, o1, o2) = effectcraft_effects::keylight::primary(screen);
     let ix = [pi as u32, o1 as u32, o2 as u32];
     let gain = pr.f("screenGain") as f32 / 100.0;

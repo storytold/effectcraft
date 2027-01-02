@@ -176,8 +176,12 @@ fn ftr_under(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // ---------------------------------------------------------------- Block Dissolve (transition::block_dissolve)
-// The kept-block mask (x). u[0] = (sub-samples per axis, seed, column table length);
-// f[0].x = completion; data = block columns (width × n, u32) then block rows (height × n).
+// The kept-block mask (x). u[0] = (_, seed, column table length); f[0].x = completion;
+// data = (block u32, way to the next block f32) per column, then per row.
+
+fn ftr_kept(bx: u32, by: u32) -> f32 {
+    return select(0.0, 1.0, hash_noise(bx, by, P.u[0].y) >= P.f[0].x);
+}
 
 @compute @workgroup_size(16, 16)
 fn ftr_blocks(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -185,18 +189,13 @@ fn ftr_blocks(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (!ftr_inside(p)) {
         return;
     }
-    let n = P.u[0].x;
-    var hits = 0u;
-    for (var j = 0u; j < n; j++) {
-        let by = bitcast<u32>(data[P.u[0].z + u32(p.y) * n + j]);
-        for (var i = 0u; i < n; i++) {
-            let bx = bitcast<u32>(data[u32(p.x) * n + i]);
-            if (hash_noise(bx, by, P.u[0].y) >= P.f[0].x) {
-                hits += 1u;
-            }
-        }
-    }
-    textureStore(out, p, vec4<f32>(f32(hits) / f32(n * n), 0.0, 0.0, 0.0));
+    let i = u32(p.x) * 2u;
+    let j = P.u[0].z + u32(p.y) * 2u;
+    let bx = bitcast<u32>(data[i]);
+    let by = bitcast<u32>(data[j]);
+    let top = mix(ftr_kept(bx, by), ftr_kept(bx + 1u, by), data[i + 1u]);
+    let below = mix(ftr_kept(bx, by + 1u), ftr_kept(bx + 1u, by + 1u), data[i + 1u]);
+    textureStore(out, p, vec4<f32>(mix(top, below, data[j + 1u]), 0.0, 0.0, 0.0));
 }
 
 // ---------------------------------------------------------------- CC Grid Wipe (transition::grid_wipe)

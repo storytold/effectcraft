@@ -52,6 +52,16 @@ pub fn max_corner_dist(size: (u32, u32), c: (f64, f64), metric: impl Fn(f64, f64
     [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].iter().map(|(x, y)| metric(x - c.0, y - c.1)).fold(1e-6, f64::max)
 }
 
+/// Block Dissolve's Feather as the blur's sigma (After Effects 2027).
+pub const BLOCK_FEATHER: f64 = 0.375;
+
+/// Block Dissolve: the block pixel `i` lies in along one axis and, with Soft Edges, how far it is
+/// from that block's centre to the next one's: After Effects 2027 fades straight between centres.
+pub fn block_at(i: usize, offset: f64, size: f64, soft: bool) -> (i64, f32) {
+    let u = (i as f64 + 0.5 - offset) / size - if soft { 0.5 } else { 0.0 };
+    (u.floor() as i64, if soft { (u - u.floor()) as f32 } else { 0.0 })
+}
+
 fn block_dissolve(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let done = completion(ctx) as f32;
     if done <= 0.0 {
@@ -62,25 +72,20 @@ fn block_dissolve(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let feather = ctx.params.f("feather") * b.scale;
     let (ox, oy) = (b.offset[0], b.offset[1]);
     let seed = ctx.seed ^ 0xb10c;
-    // Soft Edges (Best Quality): block edges falling between pixels are anti-aliased (4×4
-    // sub-pixel samples); off, each pixel takes its centre's block.
     let soft = ctx.params.b("softEdges");
-    let subs: Vec<f64> = if soft { (0..4).map(|k| (k as f64 + 0.5) / 4.0).collect() } else { vec![0.5] };
-    let kept = |x: f64, y: f64| {
-        let (bx, by) = (((x - ox) / bw).floor() as i64, ((y - oy) / bh).floor() as i64);
-        hash1(bx as u32, by as u32, seed) >= done
-    };
+    let kept = |bx: i64, by: i64| f32::from(u8::from(hash1(bx as u32, by as u32, seed) >= done));
     let mut mask = Plane::new(b.img.width as usize, b.img.height as usize);
     let w = mask.w;
-    let n = (subs.len() * subs.len()) as f32;
     mask.data.par_chunks_mut(w.max(1)).enumerate().for_each(|(y, row)| {
+        let (by, fy) = block_at(y, oy, bh, soft);
         for (x, m) in row.iter_mut().enumerate() {
-            let hits = subs.iter().flat_map(|sy| subs.iter().map(move |sx| (*sx, *sy))).filter(|(sx, sy)| kept(x as f64 + sx, y as f64 + sy)).count();
-            *m = hits as f32 / n;
+            let (bx, fx) = block_at(x, ox, bw, soft);
+            let at = |by: i64| kept(bx, by) * (1.0 - fx) + kept(bx + 1, by) * fx;
+            *m = at(by) * (1.0 - fy) + at(by + 1) * fy;
         }
     });
     if feather > 0.0 {
-        mask = gauss_plane(&mask, feather * 0.5, feather * 0.5);
+        mask = gauss_plane(&mask, feather * BLOCK_FEATHER, feather * BLOCK_FEATHER);
     }
     b.img.mul_mask(&mask.data);
     b
@@ -734,7 +739,11 @@ mod tests {
     #[test]
     fn block_dissolve_is_binary_per_block() {
         let img = Image::filled(40, 40, [1.0, 1.0, 1.0, 1.0]);
-        let out = run("ec.transition.blockdissolve", &img, &[("completion", num(50.0)), ("blockWidth", num(10.0)), ("blockHeight", num(10.0))]);
+        let out = run(
+            "ec.transition.blockdissolve",
+            &img,
+            &[("completion", num(50.0)), ("blockWidth", num(10.0)), ("blockHeight", num(10.0)), ("softEdges", Value::Bool(false))],
+        );
         for by in 0..4 {
             for bx in 0..4 {
                 let a = out.get(bx * 10, by * 10)[3];
@@ -920,13 +929,19 @@ mod tests {
     }
 
     #[test]
-    fn block_dissolve_soft_edges_antialias_blocks() {
-        let img = Image::filled(40, 4, [1.0, 1.0, 1.0, 1.0]);
-        let v = [("completion", num(50.0)), ("blockWidth", num(2.5)), ("blockHeight", num(4.0))];
-        let frac = |o: &Image| o.data.iter().filter(|p| p[3] > 0.01 && p[3] < 0.99).count();
+    fn block_dissolve_soft_edges_fade_between_block_centres() {
+        let img = Image::filled(110, 11, [1.0, 1.0, 1.0, 1.0]);
+        let v = [("completion", num(50.0)), ("blockWidth", num(11.0)), ("blockHeight", num(11.0))];
         let hard = run("ec.transition.blockdissolve", &img, &[v.as_slice(), &[("softEdges", Value::Bool(false))]].concat());
         let soft = run("ec.transition.blockdissolve", &img, &v);
-        assert_eq!(frac(&hard), 0);
-        assert!(frac(&soft) > 0);
+        let at = |o: &Image, x: i64| o.get(x, 5)[3];
+        for x in (5..99).step_by(11) {
+            let (a, b) = (at(&hard, x), at(&hard, x + 11));
+            for i in 0..11 {
+                let want = a + (b - a) * i as f32 / 11.0;
+                assert!((at(&soft, x + i) - want).abs() < 1e-3, "{x}+{i}: {} for {want}", at(&soft, x + i));
+            }
+        }
+        assert!(hard.data.iter().all(|p| p[3] == 0.0 || p[3] == 1.0));
     }
 }

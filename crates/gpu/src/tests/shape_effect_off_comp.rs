@@ -24,7 +24,7 @@ fn shape_effects_bring_off_comp_pixels_into_view_on_cpu_and_gpu() {
                     ("direction", Value::Scalar(90.0)),
                     ("distance", Value::Scalar(50.0)),
                     ("opacity", Value::Scalar(100.0)),
-                    ("softness", Value::Scalar(8.0)),
+                    ("softness", Value::Scalar(21.0)),
                     ("shadowOnly", Value::Bool(true)),
                 ],
             );

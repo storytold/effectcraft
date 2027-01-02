@@ -1398,6 +1398,16 @@ fn applying_an_old_preset_upgrades_its_effects_and_property_paths() {
     let l = layer(&s, a);
     let hue = l.effects().unwrap().groups().next().unwrap().sub("toleranceGroup").unwrap().get("hue").unwrap().value.clone();
     assert_eq!(hue, KV::Scalar(30.0));
+    // Glow's Composite Original changed its name and the meaning of its values.
+    let glow = apply(&mut s, a, "ec.stylize.glow");
+    let property = |id: &str| json!([{"path": format!("effects/ec.stylize.glow/{id}"), "value": KV::Enum(0), "keys": []}]);
+    for (id, value) in [("operation", 1), ("compositeOriginal", 0)] {
+        let preset = json!({"effectcraftAnimationPreset": 1, "name": "old", "properties": property(id), "effects": []});
+        s.execute("anim.applyPreset", json!({"preset": preset, "layers": [a]})).unwrap();
+        let l = layer(&s, a);
+        let g = l.effects().unwrap().groups().find(|g| g.uid == glow).unwrap();
+        assert_eq!(g.get("compositeOriginal").unwrap().value, KV::Enum(value), "{id}");
+    }
 }
 
 /// Save the selected effects and properties as a preset, then apply it to `target` at `at`.

@@ -145,19 +145,23 @@ fn block_dissolve(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let bw = (pr.f("blockWidth") * b.scale).max(1e-3);
     let bh = (pr.f("blockHeight") * b.scale).max(1e-3);
     let feather = pr.f("feather") * b.scale;
-    let subs: Vec<f64> = if pr.b("softEdges") { (0..4).map(|k| (k as f64 + 0.5) / 4.0).collect() } else { vec![0.5] };
-    // Block indices per column / row sub-sample, as the CPU computes them (f64, then u32).
-    let index =
-        |n: u32, o: f64, size: f64| (0..n).flat_map(|i| subs.iter().map(move |s| (((i as f64 + s - o) / size).floor() as i64) as u32)).collect::<Vec<_>>();
-    let cols = index(b.img.width, b.offset[0], bw);
-    let table: Vec<u8> = cols.iter().chain(&index(b.img.height, b.offset[1], bh)).flat_map(|v| v.to_le_bytes()).collect();
+    let soft = pr.b("softEdges");
+    // The block and the way to the next one per column / row, as the CPU computes them.
+    let at = |n: u32, o: f64, size: f64| {
+        (0..n as usize).flat_map(move |i| {
+            let (block, way) = effectcraft_effects::block_at(i, o, size, soft);
+            [block as u32, way.to_bits()]
+        })
+    };
+    let table: Vec<u8> = at(b.img.width, b.offset[0], bw).chain(at(b.img.height, b.offset[1], bh)).flat_map(u32::to_le_bytes).collect();
     let data = e.bytes(table);
     let mut p = Params::default();
-    p.u[0] = [subs.len() as u32, ctx.seed ^ 0xb10c, cols.len() as u32, 0];
+    p.u[0] = [0, ctx.seed ^ 0xb10c, 2 * b.img.width, 0];
     p.f[0][0] = done;
     let mut mask = kernel(e, "ftr_blocks", &p, &b.img, None, Some(&data));
     if feather > 0.0 {
-        mask = gaussian_blur(e, &mask, feather * 0.5, feather * 0.5, true);
+        let sigma = feather * effectcraft_effects::BLOCK_FEATHER;
+        mask = gaussian_blur(e, &mask, sigma, sigma, true);
     }
     run(e, "ftr_mul", &Params::default(), b, Some(&mask), None)
 }

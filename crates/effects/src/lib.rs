@@ -42,6 +42,8 @@ pub mod keylight;
 mod matte;
 #[cfg(test)]
 mod tests_4368;
+#[cfg(test)]
+mod tests_measured;
 
 mod file_cache;
 pub mod migrate;
@@ -80,6 +82,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 pub use card3d::{CompLight, CompScene};
+pub use channel::solid_fades;
 pub use channel2::cc_composite_mode;
 pub use color_fx::{
     BW_TINT_LUMA, EXPOSURE_LINEAR_GAMMA, HUESAT_CHANNELS, HUESAT_RANGES, LEVELS_CHANNELS, LUMA_601, PHOTO_FILTER_CUSTOM, PHOTO_FILTERS, exposure_settings,
@@ -91,7 +94,7 @@ pub use color2::{
     shadow_highlight_amounts, shadow_highlight_analysis,
 };
 pub use color3::{OffsetCurve, parse_map, tint_offset};
-pub use distort::{transform_grow, transform_matrix_px, transform_shutter};
+pub use distort::{transform_grow, transform_matrix_px, transform_shutter, wave_phase};
 pub use distort2::{MAGNIFY_MODES, bezier_grid, mesh_grid, parse_mesh, turbulent_amount_px};
 pub use distort3::{
     POWER_PIN_SHEET_EPSILON, RESHAPE_POINTS, ReshapeSetup, SmearSetup, cc_smear_pad, power_pin_domain, power_pin_pad, power_pin_partial_padding, reshape_setup,
@@ -103,12 +106,12 @@ use effectcraft_project::build::Ids;
 use effectcraft_project::{GroupKind, ParamUi, PropGroup, Property};
 pub use effectcraft_raster::{AuxChannels, Image};
 pub use misc::{
-    GLOW_GAIN, GLOW_KNEE, INVERT_ALPHA, INVERT_CHANNELS, drop_shadow_pad, glow_ab_t, glow_operation, glow_sigma, linear_wipe_axis, linear_wipe_sigma,
-    radial_wipe_sigma, radial_wipe_wedge, venetian_cover, venetian_origin,
+    GAUSSIAN_GAMMA, GLOW_GAIN, GLOW_KNEE, INVERT_ALPHA, INVERT_CHANNELS, blur_sigma, drop_shadow_pad, drop_shadow_sigma, glow_ab_t, glow_operation, glow_sigma,
+    linear_wipe_axis, linear_wipe_sigma, radial_wipe_sigma, radial_wipe_wedge, venetian_cover, venetian_origin,
 };
 pub use sim::particle_state;
 pub use sim3::{PgBlit, PgPlan, playground_plan, playground_state};
-pub use stylize2::{strobe_on, strobe_seed};
+pub use stylize2::{roughen_cover, roughen_noise_gain, roughen_open, roughen_push, strobe_on, strobe_seed};
 // CPU helpers the GPU kernels share (effectcraft-gpu).
 pub use blur2::{CAMERA_LENS_MAX_RADIUS, camera_lens_plain, camera_lens_radius, camera_lens_spans, radial_fast_pad};
 pub use generate::{cell_size, four_color_jitter, four_color_softening, gen_mode};
@@ -121,13 +124,13 @@ pub use generate3::{
 pub use keying::primary as key_primary;
 pub use noise::{GrainLook, MEDIAN_MAX_RADIUS};
 pub use textfx::{BoltPlan, TextLook, TextPass, bolt_plan, glyph_strokes, text_passes};
-pub use transition::{GridWipe, max_corner_dist, place_layer};
+pub use transition::{BLOCK_FEATHER, GridWipe, block_at, max_corner_dist, place_layer};
 pub use vr::eyes as vr_eyes;
 // effectcraft-gpu fx_noise.
 pub use generate::LATTICE_COORDINATE_MAX;
 pub use keying2::{InnerOuterPlan, inner_outer_plan};
 pub use noise::remove_grain_level;
-pub use noise3::{FractalGpu, NOISE_CELL, OCTAVE_SCALE_MAX, fractal_gpu, noise_offset_px, sub_scaling_ratio};
+pub use noise3::{FractalGpu, fractal_gpu};
 pub use stylize3::{BumpLight, HexTile, block_reveal_passes, block_reveal_size, bump_layer_id};
 pub use textfx::{TextLayer, text_layer};
 pub use time_fx::{PixelMotion, TimewarpPlan, TwStep, pmb_plan, posterized_time, time_frames, timewarp_crop, timewarp_plan};

@@ -449,7 +449,7 @@ fn glow_ab_t(l: f32) -> f32 {
     return pow(max(t, 0.0), log(0.5) / log(m));
 }
 
-// Glow bright pass. u[0].x = A & B colours; u[0].y = based on alpha; f[0].x = threshold;
+// Glow bright pass. u[0].x = A & B colours; u[0].y = based on alpha; u[0].w = 32 bpc; f[0].x = threshold;
 // f[1] = colour A; f[2] = colour B.
 @compute @workgroup_size(16, 16)
 fn glow_bright(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -487,13 +487,15 @@ fn glow_bright(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Original colours, per channel (effects::misc::glow_bright_channel): gain 8.0 is
         // effects::GLOW_GAIN, 0.0611 is effects::GLOW_KNEE (checked by the test
         // glow_constants_match_the_cpu).
-        let c = max(8.0 * (unpremul_rgb(px.xyz, a) - vec3<f32>(thr - 0.0611)), vec3<f32>(0.0));
+        let v = unpremul_rgb(px.xyz, a);
+        let lo = max(thr - 0.0611, 0.0);
+        let c = clamp((v - vec3<f32>(lo)) / (thr - 0.0611 + 1.0 / 8.0 - lo), vec3<f32>(0.0), vec3<f32>(select(1.0, 3.4e38, P.u[0].w != 0u)));
         textureStore(out, p, vec4<f32>(c * a, ga));
     }
 }
 
-// Glow composite: original `src` with the blurred glow `aux`. u[0].x = 0 on top, 1 behind,
-// 2 none (glow only); u[0].y = based on alpha (intensity also scales the glow's alpha);
+// Glow composite: original `src` with the blurred glow `aux`. u[0].x = 0 the original on top,
+// 1 behind (added), 2 none (glow only); u[0].y = based on alpha (intensity also scales the glow's alpha);
 // f[0].x = intensity.
 @compute @workgroup_size(16, 16)
 fn glow_combine(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -510,7 +512,7 @@ fn glow_combine(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     if (P.u[0].x == 2u) {
         o = g;
-    } else if (P.u[0].x == 1u) {
+    } else if (P.u[0].x == 0u) {
         let k = 1.0 - o.w;
         o = o + g * k;
     } else {
@@ -946,73 +948,6 @@ fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
             let c1 = P.f[2].xyz;
             // Keep the source alpha, as the CPU path does (#1063): the ramp fills only the shape.
             px = put(px, c0 + (c1 - c0) * t, px.w, P.f[3].z);
-        }
-        case 10u: {
-            let contrast = P.f[0].x;
-            let brightness = P.f[0].y;
-            let scale = P.f[0].z;
-            let scale_y = P.f[2].w;
-            let infl = P.f[3].x;
-            let fmul = P.f[3].y;
-            let fmax = P.f[3].z;
-            let frac = P.f[0].w;
-            let ox = P.f[1].x;
-            let oy = P.f[1].y;
-            let sr = P.f[1].z;
-            let cr = P.f[1].w;
-            let evo = P.f[2].x;
-            let kind = P.u[0].y;
-            let n_oct = P.u[0].z;
-            let seed = P.u[0].w;
-            let dx = f32(p.x) + 0.5 - ox;
-            let dy = f32(p.y) + 0.5 - oy;
-            let u = (dx * cr + dy * sr) / scale;
-            let v = (-dx * sr + dy * cr) / scale_y;
-            var sum = 0.0;
-            var amp = 1.0;
-            var norm = 0.0;
-            var f = 1.0;
-            for (var o = 0u; o < n_oct; o++) {
-                var w = 1.0;
-                if (o + 1u == n_oct && frac > 0.0) {
-                    w = frac;
-                }
-                var n = soft_linear_noise(scaled_lattice_coordinate(u, f), scaled_lattice_coordinate(v, f), evo + f32(o) * 7.31, seed + o);
-                let s = n * 2.0 - 1.0;
-                if (kind == 1u) {
-                    n = 1.0 - s * s;
-                } else if (kind == 2u) {
-                    n = 1.0 - abs(s);
-                }
-                sum += n * amp * w;
-                norm += amp * w;
-                amp *= infl;
-                // noise3::next_octave: the frequency stays within OCTAVE_SCALE_MAX (#3486).
-                f = clamp(f * fmul, 1.0 / fmax, fmax);
-            }
-            var val = sum / max(norm, 1e-6);
-            val = (val - 0.5) * contrast + 0.5 + brightness;
-            // Overflow: Clip, Soft Clamp, Wrap Back, Allow HDR Results.
-            let ov = P.u[1].y;
-            if (ov == 0u) {
-                val = clamp(val, 0.0, 1.0);
-            } else if (ov == 1u) {
-                val = clamp(0.5 + 0.5 * tanh(2.0 * (val - 0.5)) / tanh(1.0), 0.0, 1.0);
-            } else if (ov == 2u) {
-                let t = val - 2.0 * floor(val / 2.0);
-                val = select(t, 2.0 - t, t > 1.0);
-            }
-            if (P.u[1].x != 0u) {
-                val = 1.0 - val;
-            }
-            let op = P.f[2].z;
-            var fx = vec4<f32>(vec3<f32>(val) * op, op);
-            if (P.u[1].z == 1u) {
-                // Normal: the noise over the layer at Opacity.
-                fx = fx + px * (1.0 - op);
-            }
-            // Inside the layer's alpha (its masks), then Blend With Original.
-            px = px * P.f[2].y + fx * px.w * (1.0 - P.f[2].y);
         }
         default: {}
     }

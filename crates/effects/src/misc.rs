@@ -10,10 +10,17 @@ use crate::keying::spec;
 use crate::util::dims_xy;
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
 
-/// AE's Blurriness is roughly a radius; our Gaussian uses sigma = blurriness / 2.
-fn blur_sigma(blurriness: f64) -> f64 {
-    blurriness.max(0.0) * 0.5
+/// Gaussian Blur's sigma in layer pixels: After Effects 2027 spreads by 0.28 x Blurriness, measured
+/// on a bar and an edge at Blurriness 20, 100 and 540.
+pub fn blur_sigma(blurriness: f64) -> f64 {
+    blurriness.max(0.0) * 0.28
 }
+
+/// Gaussian Blur mixes light, not pixel values: After Effects 2027 decodes the colours with this
+/// gamma, blurs them and encodes the result (measured at 8 bpc without a working space, the same on
+/// CPU and GPU; Fast Box Blur mixes the pixel values). Alpha is blurred as it is. A project that
+/// already works in linear light needs no decoding.
+pub const GAUSSIAN_GAMMA: f32 = 2.4;
 
 fn gaussian(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let s = blur_sigma(ctx.params.f("blurriness")) * b.scale;
@@ -29,12 +36,19 @@ fn gaussian(ctx: &EffectCtx, mut b: Buf) -> Buf {
         b.cover(ctx.layer_size);
     }
     let (sx, sy) = (s * kx, s * ky);
+    let curve = |b: &mut Buf, p: f32| {
+        if !ctx.env.working_linear {
+            b.img.map_straight(|c| c.map(|v| crate::color_fx::mirror_pow(v, p)));
+        }
+    };
+    curve(&mut b, GAUSSIAN_GAMMA);
     // Small sigmas: integer-radius box passes would step (and do nothing below ~0.6 px), so sample the kernel (#1939).
     b.img = if effectcraft_raster::gaussian_is_exact(sx, sy) {
         effectcraft_raster::gaussian_blur_exact(&b.img, sx, sy, repeat || ctx.adjustment)
     } else {
         gaussian_blur(&b.img, sx, sy, repeat || ctx.adjustment)
     };
+    curve(&mut b, 1.0 / GAUSSIAN_GAMMA);
     b
 }
 
@@ -195,9 +209,13 @@ pub fn glow_sigma(radius: f64) -> f64 {
 /// 0.65 / 0.8 / 0.9 / 1, orange and light-blue solids at Threshold 40 / 60 / 80 % and Radius 10
 /// / 30 (36 channel values, exact to the 8-bit capture): the glow is linear in each channel,
 /// its gain is the same at every threshold and radius, and channels below the threshold add
-/// nothing (an orange solid glows red only).
-pub fn glow_bright_channel(v: f32, thr: f32) -> f32 {
-    (GLOW_GAIN * (v - thr + GLOW_KNEE)).max(0.0)
+/// nothing (an orange solid glows red only). After Effects 2027 at Intensity 0.25, where nothing
+/// clips, on greys 0 to 1 at Threshold 0 to 50 %: the ramp stops at full strength (in 8 and 16 bpc
+/// projects; a 32 bpc one keeps going, as in the 2026 renders), and near
+/// Threshold 0 it starts at black and is steeper, so black never glows.
+pub fn glow_bright_channel(v: f32, thr: f32, float_depth: bool) -> f32 {
+    let lo = (thr - GLOW_KNEE).max(0.0);
+    ((v - lo) / (thr - GLOW_KNEE + 1.0 / GLOW_GAIN - lo)).clamp(0.0, if float_depth { f32::MAX } else { 1.0 })
 }
 
 /// [`glow_bright_channel`]'s gain and threshold offset. `kernels.wgsl` repeats both as literals;
@@ -206,7 +224,7 @@ pub const GLOW_GAIN: f32 = 8.0;
 pub const GLOW_KNEE: f32 = 0.0611;
 
 /// Glow Operation options (blend modes the glow is applied with).
-pub const GLOW_OPERATIONS: [&str; 17] = [
+pub const GLOW_OPERATIONS: [&str; 18] = [
     "Normal",
     "Add",
     "Multiply",
@@ -224,12 +242,15 @@ pub const GLOW_OPERATIONS: [&str; 17] = [
     "Saturation",
     "Color",
     "Luminosity",
+    // Came later: a saved operation is its place in the list.
+    "None",
 ];
 
-/// Glow's Glow Operation as a blend mode (Add for projects saved before it existed).
-pub fn glow_operation(ctx: &EffectCtx) -> effectcraft_color::BlendMode {
+/// Glow's Glow Operation as a blend mode (Add for projects saved before it existed), or `None` for the
+/// glow alone.
+pub fn glow_operation(ctx: &EffectCtx) -> Option<effectcraft_color::BlendMode> {
     let name = GLOW_OPERATIONS.get(ctx.params.get("glowOperation").map(|v| v.as_enum()).unwrap_or(1) as usize).copied().unwrap_or("Add");
-    effectcraft_color::BlendMode::ALL.iter().copied().find(|m| m.label() == name).unwrap_or(effectcraft_color::BlendMode::Add)
+    (name != "None").then(|| effectcraft_color::BlendMode::ALL.iter().copied().find(|m| m.label() == name).unwrap_or(effectcraft_color::BlendMode::Add))
 }
 
 /// Glow's Arbitrary Map: red, green and blue curves of the glow brightness, as Curves point
@@ -283,45 +304,54 @@ fn glow(ctx: &EffectCtx, mut b: Buf) -> Buf {
             *px = [px[0] * k, px[1] * k, px[2] * k, ga];
         } else {
             // Original colours: each channel of the straight colour against the threshold.
-            let c = [px[0] / a, px[1] / a, px[2] / a].map(|v| glow_bright_channel(v, thr) * a);
+            let c = [px[0] / a, px[1] / a, px[2] / a].map(|v| glow_bright_channel(v, thr, ctx.env.float_depth) * a);
             *px = [c[0], c[1], c[2], ga];
         }
     });
     let s = glow_sigma(radius);
     let blurred = gaussian_blur(&bright, s * kx, s * ky, false);
-    let mode = ctx.params.e("operation");
+    let mode = ctx.params.e("compositeOriginal");
     b.img.data.par_iter_mut().zip(blurred.data.par_iter()).for_each(|(o, g)| {
         // Intensity scales the glow's colour; with the colour channels its coverage stays.
         let g = [g[0] * intensity, g[1] * intensity, g[2] * intensity, if alpha_based { g[3] * intensity } else { g[3] }];
         match mode {
-            // Behind: the glow shows only where the original is transparent.
-            1 => {
+            // The original on top: the glow shows only where it is transparent.
+            0 => {
                 let k = 1.0 - o[3];
                 for c in 0..4 {
                     o[c] += g[c] * k;
                 }
             }
-            // None: the glow alone.
-            2 => *o = [g[0], g[1], g[2], g[3]],
-            // On Top with another Glow Operation: that blend mode.
-            _ if glow_op != effectcraft_color::BlendMode::Add => *o = effectcraft_color::blend_pixel(glow_op, *o, g, 0.0),
-            // On Top: add (screen-like add on premultiplied colour; alpha grows by the glow's alpha).
-            _ => {
-                for c in 0..3 {
-                    o[c] += g[c];
+            // Behind (After Effects' default) and None, which look the same in After Effects 2027: the
+            // original blended over the glow by Glow Operation, so Normal hides the glow under an opaque
+            // layer and None leaves the glow alone.
+            _ => match glow_op {
+                None => *o = g,
+                // Add (screen-like add on premultiplied colour; alpha grows by the glow's alpha).
+                Some(effectcraft_color::BlendMode::Add) => {
+                    for c in 0..3 {
+                        o[c] += g[c];
+                    }
+                    o[3] = (o[3] + g[3] * (1.0 - o[3])).min(1.0);
                 }
-                o[3] = (o[3] + g[3] * (1.0 - o[3])).min(1.0);
-            }
+                Some(op) => *o = effectcraft_color::blend_pixel(op, g, *o, 0.0),
+            },
         }
         o[3] = o[3].clamp(0.0, 1.0);
     });
     b
 }
 
+/// Drop Shadow's blur: a Gaussian of σ = 3/16 × Softness, fitted to After Effects 2027 at Softness 5
+/// to 200 (a red solid over white; it was Softness / 2).
+pub fn drop_shadow_sigma(softness: f64) -> f64 {
+    softness * 0.1875
+}
+
 /// The margin Drop Shadow asks for around a layer: its Distance and its blur's reach (three
-/// boxes of radius about σ = Softness / 2), both in buffer pixels. Shared with the GPU path.
+/// boxes of radius about σ), both in buffer pixels. Shared with the GPU path.
 pub fn drop_shadow_pad(dist: f64, soft: f64) -> u32 {
-    ((dist + soft * 1.5).ceil() as u32).saturating_add(2)
+    ((dist + 3.0 * drop_shadow_sigma(soft)).ceil() as u32).saturating_add(2)
 }
 
 fn drop_shadow(ctx: &EffectCtx, mut b: Buf) -> Buf {
@@ -330,6 +360,7 @@ fn drop_shadow(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let dir = ctx.params.f("direction").to_radians();
     let dist = ctx.params.f("distance") * b.scale;
     let soft = ctx.params.f("softness") * b.scale;
+    let sigma = drop_shadow_sigma(soft);
     let only = ctx.params.b("shadowOnly");
     let pad = drop_shadow_pad(dist, soft);
     // Whether the buffer holds the whole blur. The pixel budget (#2261) cuts the margin of a
@@ -360,11 +391,11 @@ fn drop_shadow(ctx: &EffectCtx, mut b: Buf) -> Buf {
         let (ix, iy) = (dx.floor(), dy.floor());
         let mut near = Image::new(src.width.saturating_add(1), src.height.saturating_add(1));
         shadow(&mut near, (dx - ix, dy - iy));
-        gaussian_blur_unbounded_at(&near, soft / 2.0, soft / 2.0, [ix as i64, iy as i64], src.width, src.height)
+        gaussian_blur_unbounded_at(&near, sigma, sigma, [ix as i64, iy as i64], src.width, src.height)
     } else {
         let mut sh = Image::new(src.width, src.height);
         shadow(&mut sh, (dx, dy));
-        if soft > 0.0 { gaussian_blur(&sh, soft / 2.0, soft / 2.0, false) } else { sh }
+        if soft > 0.0 { gaussian_blur(&sh, sigma, sigma, false) } else { sh }
     };
     if !only {
         sh.data.par_iter_mut().zip(b.img.data.par_iter()).for_each(|(s, o)| {
@@ -435,12 +466,18 @@ fn invert_color(ch: u32, s: [f32; 3]) -> [f32; 3] {
 fn invert(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let ch = ctx.params.e("channel");
     let blend = 1.0 - ctx.params.f("blend") as f32 / 100.0;
-    b.img.data.par_iter_mut().for_each(|px| {
+    // Premultiplied pixels a wipe cleared have no colour left to invert back in: take the input's.
+    let original = (ch == INVERT_ALPHA)
+        .then(|| ctx.env.host.and_then(|h| h.original()))
+        .flatten()
+        .map(|o| crate::util::fit_buffer(o, b.img.width, b.img.height, b.offset, b.scale));
+    b.img.data.par_iter_mut().enumerate().for_each(|(i, px)| {
         let a = px[3];
         if ch == INVERT_ALPHA {
             let na = 1.0 - a;
-            let k = if a > 0.0 { na / a } else { 0.0 };
-            let inv = [px[0] * k, px[1] * k, px[2] * k, na];
+            let c = original.as_ref().map_or(*px, |o| o.data[i]);
+            let k = if c[3] > 0.0 { na / c[3] } else { 0.0 };
+            let inv = [c[0] * k, c[1] * k, c[2] * k, na];
             for c in 0..4 {
                 px[c] += (inv[c] - px[c]) * blend;
             }
@@ -877,7 +914,7 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("threshold", "Glow Threshold", num(60.0), slider(0.0, 100.0, 0.0, 100.0, 1)),
                 p("radius", "Glow Radius", num(10.0), slider(0.0, 1000.0, 0.0, 100.0, 1)),
                 p("intensity", "Glow Intensity", num(1.0), slider(0.0, 255.0, 0.0, 4.0, 1)),
-                p("operation", "Composite Original", Value::Enum(0), popup(&["On Top", "Behind", "None"])),
+                p("compositeOriginal", "Composite Original", Value::Enum(1), popup(&["On Top", "Behind", "None"])),
                 p("glowOperation", "Glow Operation", Value::Enum(1), popup(&GLOW_OPERATIONS)),
                 p("colors", "Glow Colors", Value::Enum(0), popup(&["Original Colors", "A & B Colors", "Arbitrary Map"])),
                 // Arbitrary Map: "red points | green points | blue points" (Curves format).
@@ -1117,18 +1154,32 @@ mod tests {
         }
     }
 
+    /// The shadow beside a 500 x 400 solid in After Effects 2027, at the edge's middle: how far out
+    /// it falls to 10 %, per Softness.
+    #[test]
+    fn drop_shadow_is_as_soft_as_in_after_effects() {
+        for (softness, want) in [(25.0, 7.0), (50.0, 13.0), (100.0, 24.0), (200.0, 48.0)] {
+            let layer = effectcraft_raster::Image::filled(500, 400, [1.0, 1.0, 1.0, 1.0]);
+            let vals = [("softness", num(softness)), ("opacity", num(100.0)), ("distance", num(0.0)), ("shadowOnly", Value::Bool(true))];
+            let out = run_fx("ec.perspective.dropshadow", &vals, layer, 0.0, EffectEnv::default());
+            let at = |d: u32| out.img.get((out.offset[0] - 1.0) as i64 - i64::from(d), (out.offset[1] + 200.0) as i64)[3];
+            let far = f64::from((0..150).find(|d| at(*d) < 0.1).unwrap());
+            assert!((far / want - 1.0).abs() < 0.15, "softness {softness}: {far} px for {want}");
+        }
+    }
+
     /// #3464: with the margin cut, a Distance that takes the whole layer past the buffer's edge
     /// still leaves the shadow's blur inside it. A 64 × 48 layer moved 3000 px right, Softness
-    /// 8000: at the layer's centre the shadow is the Gaussian's share there (it was 0 when the
+    /// 21333: at the layer's centre the shadow is the Gaussian's share there (it was 0 when the
     /// layer was moved out of the buffer before the blur).
     #[test]
     fn drop_shadow_moved_past_a_cut_margin_keeps_its_blur() {
-        let (w, h, dist, softness) = (64u32, 48u32, 3000.0, 8000.0);
+        let (w, h, dist, softness) = (64u32, 48u32, 3000.0, 21333.0);
         let layer = effectcraft_raster::Image::filled(w, h, [1.0, 1.0, 1.0, 1.0]);
         let vals = [("softness", num(softness)), ("opacity", num(100.0)), ("distance", num(dist)), ("direction", num(90.0)), ("shadowOnly", Value::Bool(true))];
         let out = run_fx("ec.perspective.dropshadow", &vals, layer, 0.0, EffectEnv::default());
         assert!(out.offset[0] + f64::from(w) + dist > f64::from(out.img.width), "the move takes the layer past the buffer");
-        let sigma = softness / 2.0;
+        let sigma = drop_shadow_sigma(softness);
         // The Gaussian's share of a `len`-pixel side, at `d` pixels from its centre.
         let share = |len: u32, d: f64| {
             let sum: f64 = (0..len).map(|i| (-((f64::from(i) + 0.5 - f64::from(len) / 2.0 + d) / sigma).powi(2) / 2.0).exp()).sum();
@@ -1148,7 +1199,7 @@ mod tests {
             let vals = [("softness", num(softness)), ("opacity", num(100.0)), ("distance", num(0.0)), ("shadowOnly", Value::Bool(true))];
             let out = run_fx("ec.perspective.dropshadow", &vals, layer, 0.0, EffectEnv::default());
             assert!(out.img.data.iter().flatten().all(|v| v.is_finite()), "softness {softness}");
-            let sigma = softness / 2.0;
+            let sigma = drop_shadow_sigma(softness);
             let share = |len: u32| {
                 let sum: f64 = (0..len).map(|i| (-((f64::from(i) + 0.5 - f64::from(len) / 2.0) / sigma).powi(2) / 2.0).exp()).sum();
                 sum / (sigma * (2.0 * std::f64::consts::PI).sqrt())
@@ -1160,9 +1211,45 @@ mod tests {
         }
     }
 
+    /// After Effects 2027 at Blurriness 100, horizontal: a black and a white half (repeated edges),
+    /// a white half over transparency (its alpha), and white beside a 20 % grey over transparency.
+    #[test]
+    fn gaussian_blur_mixes_light_as_after_effects_does() {
+        let bars = |bars: &[(u32, u32, f32)]| {
+            let mut img = effectcraft_raster::Image::new(960, 4);
+            for &(from, to, v) in bars {
+                for (x, y) in (from..to).flat_map(|x| (0..4).map(move |y| (x, y))) {
+                    img.set(x, y, [v, v, v, 1.0]);
+                }
+            }
+            img
+        };
+        let blur = |img, repeat, env| {
+            run_fx("ec.blur.gaussian", &[("blurriness", num(100.0)), ("dimensions", Value::Enum(1)), ("repeatEdge", Value::Bool(repeat))], img, 0.0, env)
+        };
+        // Over black, as After Effects showed them, from `x` in steps of `step`.
+        let check = |out: &Buf, x: i64, step: i64, want: &[f32]| {
+            let pad = (out.img.width as i64 - 960) / 2;
+            for (i, w) in want.iter().enumerate() {
+                let at = x + step * i as i64;
+                let got = out.img.get(at + pad, i64::from(out.img.height / 2))[0] * 255.0;
+                assert!((got - w).abs() <= 7.0, "x {at}: {got}, After Effects {w}");
+            }
+        };
+        let edge = || bars(&[(0, 480, 0.0), (480, 960, 1.0)]);
+        check(&blur(edge(), true, EffectEnv::default()), 420, 12, &[43.0, 70.0, 99.0, 131.0, 163.0, 192.0, 216.0, 233.0, 244.0, 251.0, 254.0]);
+        let half = bars(&[(480, 960, 1.0)]);
+        check(&blur(half, false, EffectEnv::default()), 420, 12, &[3.0, 11.0, 26.0, 51.0, 87.0, 129.0, 171.0, 206.0, 230.0, 244.0, 252.0]);
+        let two = bars(&[(240, 480, 1.0), (480, 720, 0.2)]);
+        check(&blur(two, false, EffectEnv::default()), 180, 40, &[3.0, 62.0, 196.0, 252.0, 255.0, 255.0, 254.0, 228.0, 143.0, 61.0]);
+        // A linear working space is light already.
+        let linear = blur(edge(), true, EffectEnv { working_linear: true, ..Default::default() });
+        assert!((linear.img.get(480, 2)[0] - 0.5).abs() < 0.02);
+    }
+
     /// #3460: Blurriness goes up to After Effects' 30000. There the padding stays within the
     /// effect pixel budget, every pixel stays finite, and Repeat Edge Pixels still repeats the
-    /// layer's edges: a layer white on the left and black on the right blurs to an even grey.
+    /// layer's edges: a layer white on the left and black on the right blurs to an even grey (half the light).
     #[test]
     fn gaussian_blur_at_the_highest_blurriness_is_bounded() {
         for repeat in [false, true] {
@@ -1173,7 +1260,7 @@ mod tests {
             if repeat {
                 assert_eq!((w, h), (40, 8));
                 for p in &out.img.data {
-                    assert!(p[..3].iter().all(|v| (v - 0.5).abs() < 0.01) && (p[3] - 1.0).abs() < 1e-4, "{p:?}");
+                    assert!(p[..3].iter().all(|v| (v - 0.5f32.powf(1.0 / GAUSSIAN_GAMMA)).abs() < 0.01) && (p[3] - 1.0).abs() < 1e-4, "{p:?}");
                 }
             }
         }
@@ -1260,7 +1347,7 @@ mod tests {
                 ("threshold", num(60.0)),
                 ("radius", num(radius)),
                 ("intensity", num(intensity)),
-                ("operation", Value::Enum(operation)),
+                ("compositeOriginal", Value::Enum(operation)),
             ];
             let o = run_fx("ec.stylize.glow", &set, grey.clone(), 0.0, EffectEnv::default());
             for &(d, red) in profile {
@@ -1274,7 +1361,36 @@ mod tests {
         }
     }
 
-    /// After Effects 2026, Glow at Threshold 60 %, Radius 10, Intensity 0.25 on 200 × 200
+    /// Greys 0.02 to 0.7 in After Effects 2027 at Radius 10, Intensity 0.25: what the glow adds.
+    #[test]
+    fn glow_never_lifts_black_and_stops_at_full_strength() {
+        for (thr, want) in
+            [(0.0, [0.0, 20.0, 52.0, 64.0, 64.0]), (0.05, [0.0, 11.0, 29.0, 58.0, 64.0]), (0.1, [0.0, 0.0, 7.0, 33.0, 64.0]), (0.5, [0.0, 0.0, 0.0, 0.0, 64.0])]
+        {
+            for (v, w) in [0.0, 5.0, 13.0, 26.0, 179.0].iter().zip(want) {
+                let got = glow_bright_channel(v / 255.0, thr, false) * 0.25 * 255.0;
+                assert!((got - w).abs() < 2.5, "threshold {thr} grey {v}: {got} for {w}");
+            }
+        }
+    }
+
+    /// After Effects 2027 on an opaque layer: Composite Original On Top hides the glow, Behind (its
+    /// default) shows it through Glow Operation, and there Normal hides it too.
+    #[test]
+    fn glow_shows_on_an_opaque_layer_only_with_the_original_behind() {
+        let plain = scene();
+        let run = |set: &[(&str, Value)]| {
+            let set: Vec<_> = set.iter().cloned().chain([("radius", num(8.0))]).collect();
+            let o = run_fx("ec.stylize.glow", &set, plain.clone(), 0.0, EffectEnv::default());
+            let (x, y) = o.to_px([6.5, 12.5]);
+            o.img.get(x.floor() as i64, y.floor() as i64)[0]
+        };
+        assert!(run(&[]) > 0.4, "the default glows");
+        assert!((run(&[("compositeOriginal", Value::Enum(0))]) - 0.3).abs() < 1e-5);
+        assert!((run(&[("glowOperation", Value::Enum(0))]) - 0.3).abs() < 1e-5);
+    }
+
+    /// After Effects 2026 at 32 bpc, Glow at Threshold 60 %, Radius 10, Intensity 0.25 on 200 × 200
     /// solids over red: the glow 1.5 px outside the left edge, premultiplied (the green / blue
     /// channels of the render, where the red background adds nothing), and its alpha 0.353.
     #[test]
@@ -1292,7 +1408,7 @@ mod tests {
         for (c, ch, ae) in cases {
             let img = effectcraft_raster::Image::filled(200, 200, [c[0], c[1], c[2], 1.0]);
             let set = [("threshold", num(60.0)), ("radius", num(10.0)), ("intensity", num(0.25))];
-            let o = run_fx("ec.stylize.glow", &set, img, 0.0, EffectEnv::default());
+            let o = run_fx("ec.stylize.glow", &set, img, 0.0, EffectEnv { float_depth: true, ..Default::default() });
             let (bx, by) = o.to_px([-1.5, 100.0]);
             let p = o.img.get(bx.floor() as i64, by.floor() as i64);
             assert!((p[ch] * 255.0 - ae).abs() <= 2.5, "{c:?} channel {ch}: {} vs AE {ae}", p[ch] * 255.0);
@@ -1300,7 +1416,8 @@ mod tests {
         }
         // Intensity scales the colour linearly: white at Intensity 1 is 3.7 × its alpha.
         let white = effectcraft_raster::Image::filled(200, 200, [1.0, 1.0, 1.0, 1.0]);
-        let o = run_fx("ec.stylize.glow", &[("threshold", num(60.0)), ("radius", num(10.0))], white, 0.0, EffectEnv::default());
+        let o =
+            run_fx("ec.stylize.glow", &[("threshold", num(60.0)), ("radius", num(10.0))], white, 0.0, EffectEnv { float_depth: true, ..Default::default() });
         let (bx, by) = o.to_px([-1.5, 100.0]);
         let p = o.img.get(bx.floor() as i64, by.floor() as i64);
         assert!((p[1] / p[3] - 3.69).abs() < 0.05, "{p:?}");
@@ -1495,11 +1612,13 @@ mod tests {
                 adjustment: false,
                 env: Default::default()
             }),
-            effectcraft_color::BlendMode::Add
+            Some(effectcraft_color::BlendMode::Add)
         );
         // Arbitrary Map: the glow takes the mapped colour (here pure red for every brightness).
-        let red = run(&[("colors", Value::Enum(2)), ("arbitraryMap", Value::Str("0,1 1,1|0,0 1,0|0,0 1,0".into())), ("operation", Value::Enum(2))]);
+        let red = run(&[("colors", Value::Enum(2)), ("arbitraryMap", Value::Str("0,1 1,1|0,0 1,0|0,0 1,0".into())), ("glowOperation", Value::Enum(17))]);
         let p = red.get(6, 12);
         assert!(p[0] > 0.05 && p[1] < 1e-4 && p[2] < 1e-4, "{p:?}");
+        // Composite Original None looks like Behind, as in After Effects 2027.
+        assert_eq!(run(&[("compositeOriginal", Value::Enum(2))]).0.img.data, add.0.img.data);
     }
 }

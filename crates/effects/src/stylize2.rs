@@ -4,7 +4,7 @@
 use effectcraft_color::{luminance, rgb_to_hsl};
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
-use effectcraft_raster::{Image, Px};
+use effectcraft_raster::{Image, Px, gaussian_blur};
 use rayon::prelude::*;
 
 use crate::noise::fbm;
@@ -134,6 +134,40 @@ fn cartoon(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
+/// How much of a blur of `sigma` px falls inside the layer, per column, then per row of a
+/// `size` px buffer: beyond the layer (or a larger buffer) there is nothing. The blur itself
+/// repeats the buffer's edges.
+pub fn roughen_cover(size: [usize; 2], layer: [(f64, f64); 2], sigma: f64) -> Vec<f32> {
+    // Normal distribution (logistic fit, within 1.5e-4).
+    let phi = |z: f64| 1.0 / (1.0 + (-(0.07056 * z * z * z + 1.5976 * z)).exp());
+    let axis = |n: usize, (lo, hi): (f64, f64)| {
+        let (lo, hi) = (lo.min(0.0), hi.max(n as f64));
+        (0..n).map(move |i| if sigma > 0.02 { (phi((i as f64 + 0.5 - lo) / sigma) * phi((hi - i as f64 - 0.5) / sigma)) as f32 } else { 1.0 })
+    };
+    axis(size[0], layer[0]).chain(axis(size[1], layer[1])).collect()
+}
+
+/// Roughen Edges' noise strength for its Complexity: the octaves add up without being averaged
+/// (After Effects 2027 at Complexity 1, 3 and 6).
+pub fn roughen_noise_gain(octaves: f32) -> f32 {
+    0.45 * (0..octaves.ceil() as i32).map(|o| 0.65f32.powi(o) * (octaves - o as f32).min(1.0)).sum::<f32>()
+}
+
+/// How far Roughen Edges' fractal pushes the edge, in pixels per unit of noise: fitted to how
+/// unsteady the edge is in After Effects 2027 at Border 10, 25 and 60.
+pub fn roughen_push(sigma: f64, strength: f32) -> f32 {
+    if sigma > 0.02 { strength * (sigma * 1.6) as f32 } else { 0.0 }
+}
+
+/// Which sides of a buffer (left, top, right, bottom) the layer goes on past.
+pub fn roughen_open(size: [f64; 2], layer: [(f64, f64); 2]) -> [bool; 4] {
+    let [(l, r), (t, b)] = layer;
+    [l < -0.5, t < -0.5, r > size[0] + 0.5, b > size[1] + 0.5]
+}
+
+/// Edge profile, softness and strength of the fractal fitted to After Effects 2027 (Border 8 to
+/// 100, Edge Sharpness 0.25 to 10, Fractal Influence 0 to 1, Complexity 1 and 2). The fractal moves
+/// the edge, out of the shape as well as into it, but never past the layer.
 fn roughen_edges(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let kind = ctx.params.e("edgeType");
     let ec = ctx.params.color("edgeColor");
@@ -156,43 +190,106 @@ fn roughen_edges(ctx: &EffectCtx, mut b: Buf) -> Buf {
         }
         None => (evo, 0.0),
     };
-    // (frequency, influence, sharpness, coloured) per edge type.
-    let (fm, im, sm, colored) = match kind {
-        1 => (1.0, 1.0, 1.0, true),
-        2 => (1.0, 1.0, 3.0, false),
-        3 => (3.0, 1.0, 1.5, false),
-        4 => (1.5, 1.5, 1.0, false),
-        5 => (1.5, 1.5, 1.0, true),
-        6 => (0.6, 1.2, 2.5, false),
-        7 => (0.6, 1.2, 2.5, true),
-        _ => (1.0, 1.0, 1.0, false),
+    let src = b.img.clone();
+    let sigma = border * 0.4;
+    let blurred = if sigma > 0.02 { gaussian_blur(&src, sigma, sigma, true) } else { src.clone() };
+    let (dw, dh) = (src.width as usize, src.height as usize);
+    let (tl, br) = (b.to_px([0.0, 0.0]), b.to_px(ctx.layer_size));
+    let layer = [(tl.0, br.0), (tl.1, br.1)];
+    let cover = roughen_cover([dw, dh], layer, sigma);
+    let (cols, rows) = cover.split_at(dw);
+    let strength = infl * roughen_noise_gain(oct);
+    let push = roughen_push(sigma, strength);
+    let open = roughen_open([dw as f64, dh as f64], layer);
+    let (w, h) = (dw as i64, dh as i64);
+    // The smooth edge before the fractal: 0 outside, a half on the edge, 1 inside.
+    let edge = |x: i64, y: i64| {
+        if (x < 0 && !open[0]) || (y < 0 && !open[1]) || (x >= w && !open[2]) || (y >= h && !open[3]) {
+            return 0.0;
+        }
+        let (x, y) = (x.clamp(0, w - 1) as usize, y.clamp(0, h - 1) as usize);
+        blurred.data[y * dw + x][3] * cols[x] * rows[y]
     };
-    let alpha = Plane::alpha(&b.img);
-    let d = if border > 0.05 { gauss_plane(&alpha, border * 0.5, border * 0.5) } else { alpha };
-    let extra = if kind == 4 || kind == 5 { 1.0 } else { 0.0 };
     let seed = ctx.seed ^ 0x40f1 ^ (ctx.params.f("evolutionOptions/randomSeed").round() as i64 as u32).wrapping_mul(0x9e37_79b9);
     b.img.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
-            if px[3] <= 0.0 {
+            let own = edge(x as i64, y as i64);
+            if px[3] <= 0.0 && own <= 0.0 {
                 continue;
             }
-            let dv = d.get(x, y);
-            let (nx, ny) = ((x as f32 + 0.5 - ox as f32) / (scale * sx) * fm, (y as f32 + 0.5 - oy as f32) / (scale * sy) * fm);
-            let mut n = fbm(nx, ny, evo, seed, oct + extra);
-            if let Some(c) = cycle {
-                n += (fbm(nx, ny, evo - c, seed, oct + extra) - n) * evo_w;
+            let (nx, ny) = ((x as f32 + 0.5 - ox as f32) / (scale * sx), (y as f32 + 0.5 - oy as f32) / (scale * sy));
+            let noise = |seed: u32| {
+                let n = fbm(nx, ny, evo, seed, oct);
+                cycle.map_or(n, |c| n + (fbm(nx, ny, evo - c, seed, oct) - n) * evo_w)
+            };
+            let n = noise(seed);
+            // The octaves add up here too.
+            let deep = 0.5 + (n - 0.5) * roughen_noise_gain(oct) / 0.45;
+            let d = match kind {
+                ROUGHEN_SPIKY => {
+                    // Ridges stand out as spikes, and every octave carries them further, but not past the blurred edge.
+                    let spikes = 0.32 * infl * (0.45 - (2.0 * deep - 1.0).abs()) + (0.075 * (oct - 1.0)).min(0.4) * infl.powi(3);
+                    own + spikes * (15.0 * own).min(1.0)
+                }
+                ROUGHEN_RUSTY | ROUGHEN_RUSTY_COLOR => own,
+                _ => {
+                    let (fx, fy) = (x as f32 + (n - 0.5) * push, y as f32 + (noise(seed ^ 0x2b7e) - 0.5) * push);
+                    let (ix, iy) = (fx.floor(), fy.floor());
+                    let (tx, ty) = (fx - ix, fy - iy);
+                    let (ix, iy) = (ix as i64, iy as i64);
+                    let row = |y: i64| edge(ix, y) * (1.0 - tx) + edge(ix + 1, y) * tx;
+                    row(iy) * (1.0 - ty) + row(iy + 1) * ty
+                }
+            };
+            let (all, picture) = roughen_edge(kind, d, if matches!(kind, ROUGHEN_RUSTY | ROUGHEN_RUSTY_COLOR) { deep } else { n }, px[3], infl, sharp);
+            let mut c = unpremul(*px).0;
+            if matches!(kind, ROUGHEN_PLAIN | ROUGHEN_COLOR | ROUGHEN_SPIKY) {
+                // These fill in where the shape ends: with the colours around it.
+                let near = unpremul(blurred.data[y * dw + x]).0;
+                c = [0, 1, 2].map(|i| px[i] + near[i] * (1.0 - px[3]));
             }
-            let s = dv - 0.5 + (n - 0.5) * infl * im * 0.5;
-            let m = (s * sharp * sm * 4.0 + 0.5).clamp(0.0, 1.0);
-            let (mut c, a) = unpremul(*px);
-            if colored {
-                let band = 1.0 - smoothstep(0.5, 0.9, dv + (n - 0.5) * infl * 0.5);
-                c = lerp3(c, [ec[0], ec[1], ec[2]], band);
-            }
-            *px = premul(c, a * m);
+            *px = [0, 1, 2, 3].map(|i| if i < 3 { c[i] * picture + ec[i] * (all - picture) } else { all });
         }
     });
     b
+}
+
+const ROUGHEN_PLAIN: u32 = 0;
+const ROUGHEN_COLOR: u32 = 1;
+const ROUGHEN_CUT: u32 = 2;
+const ROUGHEN_SPIKY: u32 = 3;
+const ROUGHEN_RUSTY: u32 = 4;
+const ROUGHEN_RUSTY_COLOR: u32 = 5;
+const ROUGHEN_PHOTOCOPY: u32 = 6;
+const ROUGHEN_PHOTOCOPY_COLOR: u32 = 7;
+
+/// What Roughen Edges leaves at a pixel of alpha `a`: the alpha, and how much of it is the picture; the
+/// rest is Edge Color. `d` is the blurred alpha moved by the fractal, `n` the fractal there. Fitted to
+/// After Effects 2027 at Border 10 to 100 and Edge Sharpness 0.25, 0.5, 1 and 3.
+fn roughen_edge(kind: u32, d: f32, n: f32, a: f32, influence: f32, sharp: f32) -> (f32, f32) {
+    let clamp = |v: f32| v.clamp(0.0, 1.0);
+    let past = d * d - 0.25;
+    match kind {
+        ROUGHEN_CUT => {
+            let v = a * clamp(0.5 + past * (2.4 + 6.2 * sharp));
+            (v, v)
+        }
+        // The edge stays; the fractal eats holes behind it.
+        ROUGHEN_RUSTY | ROUGHEN_RUSTY_COLOR => {
+            let hole = (1.0 - d) * clamp((n - 1.3 * (1.0 - influence) - 0.575) / 0.28);
+            let all = a * clamp(1.0 - hole * (0.6 + 2.55 * sharp));
+            (all, if kind == ROUGHEN_RUSTY { all } else { a * clamp(1.0 - hole * (1.4 + 6.2 * sharp)) })
+        }
+        // Only the edge stays.
+        ROUGHEN_PHOTOCOPY | ROUGHEN_PHOTOCOPY_COLOR => {
+            let v = a * clamp((2.02 + 0.47 * sharp) * (1.0 - d + 0.0225 * (1.0 + 3.0 * influence * (n - 0.5))));
+            (if kind == ROUGHEN_PHOTOCOPY { v } else { a }, v)
+        }
+        _ => {
+            let v = 0.25 + past * (1.2 + 5.1 * sharp);
+            (clamp(v), if kind == ROUGHEN_COLOR { clamp(1.2 * (v - 1.0)) } else { clamp(v) })
+        }
+    }
 }
 
 fn scatter(ctx: &EffectCtx, mut b: Buf) -> Buf {
@@ -338,35 +435,68 @@ fn brush_strokes(ctx: &EffectCtx, mut b: Buf) -> Buf {
 
 // Kaleidoscope
 
+/// Mirroring's choices; the last five were added later, so saved projects keep theirs.
+const KALEIDA: [&str; 10] = ["Flower", "Starlish", "Unfold", "Wheel", "Triangles", "Fish Head", "Can Meas", "Flip Flop", "Dia Cross", "Flipper"];
+
 fn kaleida(ctx: &EffectCtx, mut b: Buf) -> Buf {
+    if !ctx.adjustment {
+        b.pad(crate::util::layer_cover_pad(ctx, [b.img.width, b.img.height], b.offset, b.scale));
+    }
     let c = b.to_px(ctx.params.v2("center"));
-    let size = ctx.params.f("size").max(1.0) / 100.0;
+    let (lx, ly, lw, lh) = layer_rect(ctx, &b);
+    // As measured in After Effects 2027: square tiles laid from the layer's centre (Floating Center:
+    // from Center), each showing the picture up and left of Center, turned by Rotation.
+    let tile = (ctx.params.f("size").max(1.0) / 200.0 * lw).max(1e-3);
     let mode = ctx.params.e("mirroring");
-    let rot = ctx.params.f("rotation").to_radians();
-    let n = [6.0, 8.0, 4.0, 12.0, 3.0][mode.min(4) as usize];
-    let seg = std::f64::consts::TAU / n;
-    let mirror = mode != 3;
-    // Floating Center: the pattern follows Center but keeps showing the middle of the layer,
-    // instead of the image around Center.
-    let origin = if ctx.params.b("floatingCenter") {
-        let (lx, ly, lw, lh) = layer_rect(ctx, &b);
-        (lx + lw * 0.5, ly + lh * 0.5)
-    } else {
-        c
+    let (rs, rc) = ctx.params.f("rotation").to_radians().sin_cos();
+    let origin = if ctx.params.b("floatingCenter") { c } else { (lx + lw * 0.5, ly + lh * 0.5) };
+    // Past the layer's edges the picture is mirrored.
+    let fold = |v: f64, size: f64| {
+        let v = v.rem_euclid(2.0 * size);
+        v.min(2.0 * size - v).clamp(0.5, (size - 0.5).max(0.5))
     };
     let src = b.img.clone();
     b.img.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
-            let (dx, dy) = (x as f64 + 0.5 - c.0, y as f64 + 0.5 - c.1);
-            let r = (dx * dx + dy * dy).sqrt() / size;
-            let mut a = (dy.atan2(dx) - rot).rem_euclid(seg);
-            if mirror && a > seg * 0.5 {
-                a = seg - a;
-            }
-            *px = src.sample_bilinear_clamped(origin.0 + r * (a + rot).cos(), origin.1 + r * (a + rot).sin());
+            let (p, q) = kaleida_tile(mode, (x as f64 + 0.5 - origin.0) / tile, (y as f64 + 0.5 - origin.1) / tile);
+            let (sx, sy) = (c.0 - (p * rc - q * rs) * tile, c.1 - (p * rs + q * rc) * tile);
+            *px = src.sample_bilinear(lx + fold(sx - lx, lw), ly + fold(sy - ly, lh));
         }
     });
     b
+}
+
+/// Where in its picture a Kaleidoscope pixel lies, for its position in tiles: `f`, `g` within its
+/// tile, `u`, `v` the same flipped in every other column and row.
+fn kaleida_tile(mode: u32, x: f64, y: f64) -> (f64, f64) {
+    let (f, g) = (x - x.floor(), y - y.floor());
+    let (a, b) = (x.rem_euclid(2.0) >= 1.0, y.rem_euclid(2.0) >= 1.0);
+    let (u, v) = (if a { 1.0 - f } else { f }, if b { 1.0 - g } else { g });
+    let (lo, hi) = (u.min(v), u.max(v));
+    let turned = |turn: bool| if turn { (v, u) } else { (u, v) };
+    match mode {
+        1 => {
+            // Starlish: Flower's eighths folded once more.
+            let eighth = std::f64::consts::FRAC_PI_8;
+            if lo > hi * eighth.tan() { ((hi - lo) * std::f64::consts::FRAC_1_SQRT_2, (hi + lo) * std::f64::consts::FRAC_1_SQRT_2) } else { (lo, hi) }
+        }
+        2 => (u, v),
+        3 => turned(a != b),
+        // Not in After Effects: two halves of a tile, one upside down.
+        4 => {
+            if f + g > 1.0 {
+                (1.0 - f, 1.0 - g)
+            } else {
+                (f, g)
+            }
+        }
+        5 => turned(a),
+        6 => turned(b),
+        7 => (u, g),
+        8 => (if a == b { lo } else { -lo }, hi),
+        9 => (if b { 1.0 - f } else { f }, v),
+        _ => (lo, hi),
+    }
 }
 
 // Edge Tile Repeat
@@ -618,7 +748,7 @@ pub fn specs() -> Vec<EffectSpec> {
                     Value::Enum(0),
                     popup(&["Roughen", "Roughen Color", "Cut", "Spiky", "Rusty", "Rusty Color", "Photocopy", "Photocopy Color"]),
                 ),
-                p("edgeColor", "Edge Color", col(0.55, 0.3, 0.1), ParamUi::Color),
+                p("edgeColor", "Edge Color", col(0.6, 0.2, 0.0), ParamUi::Color),
                 p("border", "Border", num(8.0), slider(0.0, 500.0, 0.0, 100.0, 1)),
                 p("edgeSharpness", "Edge Sharpness", num(1.0), slider(0.0, 10.0, 0.0, 10.0, 2)),
                 p("fractalInfluence", "Fractal Influence", num(1.0), slider(0.0, 1.0, 0.0, 1.0, 2)),
@@ -699,7 +829,7 @@ pub fn specs() -> Vec<EffectSpec> {
             vec![
                 p("center", "Center", pt(0.5, 0.5), ParamUi::Point),
                 p("size", "Size", num(100.0), slider(1.0, 1000.0, 1.0, 400.0, 1)),
-                p("mirroring", "Mirroring", Value::Enum(0), popup(&["Flower", "Starlish", "Unfold", "Wheel", "Triangles"])),
+                p("mirroring", "Mirroring", Value::Enum(0), popup(&KALEIDA)),
                 p("rotation", "Rotation", num(0.0), ParamUi::Angle),
                 p("floatingCenter", "Floating Center", Value::Bool(false), ParamUi::Checkbox),
             ],
@@ -988,7 +1118,7 @@ mod tests {
     }
 
     #[test]
-    fn roughen_only_removes_alpha() {
+    fn roughen_moves_the_edge_and_leaves_the_inside_alone() {
         let mut img = Image::new(32, 32);
         for y in 8..24 {
             for x in 8..24 {
@@ -996,9 +1126,87 @@ mod tests {
             }
         }
         let out = run_at("ec.stylize.roughenedges", &[], img.clone(), 0.0);
-        assert!(out.img.data.iter().zip(img.data.iter()).all(|(o, i)| o[3] <= i[3] + 1e-6));
         assert!(out.img.data.iter().zip(img.data.iter()).any(|(o, i)| o[3] < i[3] - 0.1));
         assert!((out.img.get(16, 16)[3] - 1.0).abs() < 1e-6);
+        // Soft edges too leave the inside alone, for every shape of the fractal.
+        let soft = |seed: f64| {
+            run_at(
+                "ec.stylize.roughenedges",
+                &[("edgeSharpness", num(0.1)), ("border", num(4.0)), ("evolutionOptions/randomSeed", num(seed))],
+                img.clone(),
+                0.0,
+            )
+        };
+        assert!((0..8).all(|s| (soft(f64::from(s)).img.get(16, 16)[3] - 1.0).abs() < 1e-3));
+    }
+
+    /// A layer cropped 100 px from the left, in After Effects 2027 at Scale 200, Complexity 2: the
+    /// alpha 0.5, 3.5 and 6.5 px inside the edge without the fractal, and how unsteady the edge is with it.
+    #[test]
+    fn roughen_edge_is_as_steep_and_unsteady_as_in_after_effects() {
+        let mut img = Image::filled(500, 800, [1.0; 4]);
+        for y in 0..800 {
+            for x in 0..100 {
+                img.set(x, y, [0.0; 4]);
+            }
+        }
+        for (border, sharp, profile, spread) in [(25.0, 0.25, [0.29, 0.61, 0.99], 1.7), (25.0, 1.0, [0.37, 1.0, 1.0], 2.0), (60.0, 1.0, [0.31, 0.63, 1.0], 4.7)]
+        {
+            let run = |influence: f64| {
+                let vals = [
+                    ("border", num(border)),
+                    ("edgeSharpness", num(sharp)),
+                    ("fractalInfluence", num(influence)),
+                    ("scale", num(200.0)),
+                    ("complexity", num(2.0)),
+                ];
+                run_at("ec.stylize.roughenedges", &vals, img.clone(), 0.0).img
+            };
+            let smooth = run(0.0);
+            for (x, want) in [100, 103, 106].into_iter().zip(profile) {
+                let got = smooth.get(x, 400)[3];
+                assert!((got - want).abs() < 0.08, "border {border} sharpness {sharp} at {x}: {got} for {want}");
+            }
+            let rough = run(1.0);
+            let out = (0..800).flat_map(|y| (80..100).map(move |x| (x, y))).map(|(x, y)| rough.get(x, y)).filter(|p| p[3] > 0.05).collect::<Vec<_>>();
+            assert!(!out.is_empty() && out.iter().all(|p| (p[0] / p[3] - 1.0).abs() < 1e-3), "out of the shape, in its colour");
+            let at: Vec<f64> = (200..600).map(|y| (0..500).find(|x| rough.get(*x, y)[3] > 0.5).unwrap() as f64 - 100.0).collect();
+            let mean = at.iter().sum::<f64>() / 400.0;
+            let sd = (at.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / 400.0).sqrt();
+            assert!((sd / spread - 1.0).abs() < 0.3 && at.iter().any(|v| *v < 0.0), "border {border} sharpness {sharp}: mean {mean}, spread {sd} for {spread}");
+        }
+    }
+
+    /// After Effects 2027 at Border 40: Rusty without the fractal changes nothing, Photocopy keeps the edge
+    /// and leaves 6 % inside, and the Color types fill what the picture lost.
+    #[test]
+    fn roughen_edge_types() {
+        let mut img = Image::new(400, 300);
+        for (i, px) in img.data.iter_mut().enumerate() {
+            if i % 400 >= 100 {
+                *px = [1.0; 4];
+            }
+        }
+        let at = |kind: u32| {
+            let set = [
+                ("edgeType", Value::Enum(kind)),
+                ("edgeColor", Value::Color([0.0, 1.0, 0.0, 1.0])),
+                ("border", num(40.0)),
+                ("edgeSharpness", num(1.0)),
+                ("fractalInfluence", num(0.0)),
+            ];
+            let out = run_at("ec.stylize.roughenedges", &set, img.clone(), 0.0).img;
+            [110, 118, 250].map(|x| out.get(x, 150))
+        };
+        for kind in [ROUGHEN_RUSTY, ROUGHEN_RUSTY_COLOR] {
+            assert_eq!(at(kind), [[1.0; 4]; 3], "Edge Type {kind}");
+        }
+        for (p, want) in at(ROUGHEN_PHOTOCOPY).into_iter().zip([0.7, 0.36, 0.06]) {
+            assert!((p[3] - want).abs() < 0.03 && (p[0] - p[3]).abs() < 1e-3, "{p:?} for {want}");
+        }
+        for (p, want) in at(ROUGHEN_PHOTOCOPY_COLOR).into_iter().zip([0.7, 0.36, 0.06]) {
+            assert!((p[0] - want).abs() < 0.03 && p[1] > 0.999 && p[3] > 0.999, "{p:?} for {want}");
+        }
     }
 
     #[test]
@@ -1130,11 +1338,12 @@ mod tests {
             v.extend_from_slice(extra);
             v
         };
-        // None: the glow alone (the core is the glow's own brightness, not the original's 1.0 + glow).
         let on_top = run_at("ec.stylize.glow", &vals(&[]), img.clone(), 0.0);
-        let none = run_at("ec.stylize.glow", &vals(&[("operation", Value::Enum(2))]), img.clone(), 0.0);
+        let none = run_at("ec.stylize.glow", &vals(&[("compositeOriginal", Value::Enum(2))]), img.clone(), 0.0);
         let (ox, oy) = (on_top.offset[0] as i64, on_top.offset[1] as i64);
-        assert!(none.img.get(ox + 15, oy + 15)[0] < on_top.img.get(ox + 15, oy + 15)[0]);
+        // None is drawn as Behind, as in After Effects 2027.
+        let behind = run_at("ec.stylize.glow", &vals(&[("compositeOriginal", Value::Enum(1))]), img.clone(), 0.0);
+        assert_eq!(none.img.data, behind.img.data);
         // Horizontal only: glow spreads sideways but not up.
         let h = run_at("ec.stylize.glow", &vals(&[("glowDimensions", Value::Enum(1))]), img.clone(), 0.0);
         assert!(h.img.get(ox + 21, oy + 15)[3] > 0.05);

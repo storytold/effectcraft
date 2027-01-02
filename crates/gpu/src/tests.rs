@@ -1268,7 +1268,7 @@ fn gpu_effects_match_cpu() {
     effect_case("ec.blur.fastbox", &[("radius", n(4.0)), ("dimensions", Value::Enum(2)), ("repeatEdge", Value::Bool(true))]);
     effect_case("ec.blur.directional", &[("direction", n(30.0)), ("length", n(12.0))]);
     effect_case("ec.stylize.glow", &[("threshold", n(40.0)), ("radius", n(14.0)), ("intensity", n(1.5))]);
-    effect_case("ec.stylize.glow", &[("colors", Value::Enum(1)), ("operation", Value::Enum(1)), ("colorA", c(1.0, 0.8, 0.1))]);
+    effect_case("ec.stylize.glow", &[("colors", Value::Enum(1)), ("compositeOriginal", Value::Enum(1)), ("colorA", c(1.0, 0.8, 0.1))]);
     effect_case(
         "ec.stylize.glow",
         &[
@@ -1280,7 +1280,7 @@ fn gpu_effects_match_cpu() {
             ("glowDimensions", Value::Enum(1)),
         ],
     );
-    effect_case("ec.stylize.glow", &[("based", Value::Enum(0)), ("operation", Value::Enum(2)), ("threshold", n(20.0))]);
+    effect_case("ec.stylize.glow", &[("based", Value::Enum(0)), ("compositeOriginal", Value::Enum(2)), ("threshold", n(20.0))]);
     effect_case("ec.color.levels", &[("inBlack", n(0.1)), ("inWhite", n(0.8)), ("gamma", n(1.6)), ("outBlack", n(0.05))]);
     effect_case("ec.color.levels", &[("inWhite", n(0.5)), ("noClip", Value::Bool(true))]);
     effect_case("ec.color.levels", &[("inBlack", n(0.2)), ("inWhite", n(0.6)), ("clipToOutputBlack", Value::Enum(0))]);
@@ -1891,7 +1891,7 @@ fn effect_kernels_build_on_first_use() {
 fn glow_constants_match_the_cpu() {
     use effectcraft_effects::{GLOW_GAIN, GLOW_KNEE};
     let kernels = include_str!("shaders/kernels.wgsl");
-    let want = format!("max({GLOW_GAIN:?} * (unpremul_rgb(px.xyz, a) - vec3<f32>(thr - {GLOW_KNEE:?})), vec3<f32>(0.0))");
+    let want = format!("(v - vec3<f32>(lo)) / (thr - {GLOW_KNEE:?} + 1.0 / {GLOW_GAIN:?} - lo)");
     assert!(kernels.contains(&want), "Glow's bright pass in kernels.wgsl is not `{want}`");
 }
 

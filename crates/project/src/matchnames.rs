@@ -604,6 +604,7 @@ pub fn node(chain: &[&Node]) -> String {
         "masks" if chain.len() == 2 => "ADBE Mask Atom".into(),
         "masks" if chain.len() == 3 => find(MASK, id).map(str::to_string).unwrap_or_else(own),
         "effects" if chain.len() == 2 => effect(id),
+        "effects" if chain.len() == 3 && pid == "ec.distort.puppet" && id == "onTransparent" => "ADBE FreePin3 On Transparent".into(),
         "effects" if chain.len() == 3 => {
             let fx = parent.and_then(Node::as_group);
             match fx {

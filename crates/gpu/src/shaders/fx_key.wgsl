@@ -549,7 +549,15 @@ fn fxk_point(@builtin(global_invocation_id) gid: vec3<u32>) {
             o = vec4<f32>(vec3<f32>(r[0], r[1], r[2]) * px.w, px.w);
         }
         case 14u: {
-            var b = blend_pixel(u0.y, f0, px * P.f[1].x, 0.5);
+            let top = px * P.f[1].x;
+            var b = blend_pixel(u0.y, f0, top, 0.5);
+            if (u0.z != 0u) {
+                // channel::solid_composite: both colours faded by their opacity, then blended.
+                let white = select(0.0, 1.0, u0.z == 2u);
+                let c1 = blend_pixel(u0.y, vec4<f32>(f0.xyz + white * (1.0 - f0.w), 1.0), vec4<f32>(top.xyz + white * (1.0 - top.w), 1.0), 0.5).xyz;
+                let c2 = c1 - white * (1.0 - b.w);
+                b = vec4<f32>(select(min(c2, vec3<f32>(b.w)), c2, u0.z == 3u), b.w);
+            }
             b.w = clamp(b.w, 0.0, 1.0);
             o = vec4<f32>(max(b.xyz, vec3<f32>(0.0)), b.w);
         }

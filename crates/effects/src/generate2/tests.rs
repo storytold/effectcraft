@@ -28,6 +28,57 @@ fn cell_pattern_is_deterministic_and_seeded() {
     assert!(a.img.data.iter().all(|p| p[3] == 1.0 && (0.0..=1.0).contains(&p[0])));
 }
 
+/// Undispersed cells of 80 px, against After Effects 2027's greys (0 to 255) from a cell's edge to its middle.
+#[test]
+fn cell_patterns_shade_as_in_after_effects() {
+    let grey = |pattern: u32, contrast: f64, x: i64| {
+        let set = [
+            ("cellPattern", Value::Enum(pattern)),
+            ("contrast", num(contrast)),
+            ("size", num(80.0)),
+            ("disperse", num(0.0)),
+            ("offset", Value::Vec2([0.0, 0.0])),
+        ];
+        f64::from(run("ec.generate.cellpattern", &set, Image::new(80, 80)).img.get(x, 40)[0]) * 255.0
+    };
+    for (pattern, contrast, want) in [
+        (0, 100.0, [217.0, 232.0, 244.0]),
+        (0, 300.0, [139.0, 185.0, 220.0]),
+        (1, 100.0, [19.0, 57.0, 95.0]),
+        (1, 200.0, [38.0, 114.0, 191.0]),
+        (5, 100.0, [188.0, 250.0, 255.0]),
+        (11, 100.0, [179.0, 209.0, 233.0]),
+    ] {
+        for (x, want) in [4, 12, 20].into_iter().zip(want) {
+            let got = grey(pattern, contrast, x);
+            assert!((got - want).abs() < 10.0, "pattern {pattern} contrast {contrast} at {x}: {got:.0} for {want}");
+        }
+    }
+}
+
+/// Plates are flat whatever the Contrast; Crystallize takes the layer's own colours.
+/// Soft Clamp in After Effects 2027, against the same cells with Clip: Pillow, Crystals and Mixed Crystals.
+#[test]
+fn soft_clamp_starts_from_the_patterns_own_grey() {
+    for (clip, base, soft) in [(0.51, 1.0, 0.671), (0.51, 0.0, 0.337), (0.99, 0.5, 0.746), (0.35, 0.5, 0.385)] {
+        assert!((overflow(clip, 1, base) - soft).abs() < 0.003, "{clip} from {base}: {}", overflow(clip, 1, base));
+    }
+}
+
+#[test]
+fn plates_are_flat_and_crystallize_keeps_the_layers_colours() {
+    let set = |pattern: u32| [("cellPattern", Value::Enum(pattern)), ("contrast", num(1200.0)), ("size", num(20.0))];
+    let plates = run("ec.generate.cellpattern", &set(2), Image::new(60, 60)).img;
+    let mut shades: Vec<u32> = plates.data.iter().map(|p| (p[0] * 1000.0) as u32).collect();
+    shades.sort_unstable();
+    shades.dedup();
+    assert!((6..=20).contains(&shades.len()) && shades.iter().any(|s| (100..900).contains(s)), "{shades:?}");
+    for pattern in [4, 9] {
+        let red = run("ec.generate.cellpattern", &set(pattern), Image::filled(60, 60, [0.5, 0.0, 0.0, 0.5])).img;
+        assert!(red.data.iter().all(|p| (p[0] - 0.5).abs() < 1e-4 && p[1] == 0.0 && (p[3] - 0.5).abs() < 1e-4), "pattern {pattern}");
+    }
+}
+
 #[test]
 fn ellipse_ring_coverage() {
     let o = run("ec.generate.ellipse", &[("width", num(40.0)), ("height", num(40.0)), ("thickness", num(6.0))], Image::new(64, 64));
@@ -297,7 +348,7 @@ fn cell_pattern_hq_variants_antialias() {
         v.dedup();
         v.len()
     };
-    let (std, hq) = (r(4), r(9));
+    let (std, hq) = (r(2), r(7));
     assert_ne!(std, hq);
     assert!(distinct(&hq) > distinct(&std) * 2, "{} vs {}", distinct(&hq), distinct(&std));
 }

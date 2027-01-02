@@ -453,3 +453,16 @@ fn socket_edge_cases() {
     assert_eq!(o.result, json!(0), "{:?}", o.error);
     assert!(t.elapsed().as_secs_f64() < 5.0);
 }
+
+#[test]
+fn puppet_on_transparent_has_its_after_effects_name() {
+    let mut s = session();
+    s.execute("comp.new", json!({"name": "C", "width": 200, "height": 100, "duration": 2, "frameRate": 30})).unwrap();
+    s.execute("layer.newSolid", json!({"width": 100, "height": 60, "color": [0, 0, 1]})).unwrap();
+    let code = "var c = app.project.activeItem, fx = c.layer(1).property('ADBE Effect Parade').addProperty('ADBE FreePin3');
+var t = fx.property('ADBE FreePin3 On Transparent'); t.setValue(false);
+[t.name, t.value, t.matchName].join('|')";
+    let o = run_code(&mut s, code, "t.jsx");
+    assert!(o.error.is_none(), "{:?}", o.error);
+    assert_eq!(o.result, json!("On Transparent|0|ADBE FreePin3 On Transparent"));
+}
