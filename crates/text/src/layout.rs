@@ -570,7 +570,7 @@ fn shape_item(chars: &[(usize, char, char)], rtl: bool, face: FaceId, size: f32,
         .collect()
 }
 
-/// Tsume, tracking, manual and optical kerning on one shaped item (logical order).
+/// Tsume, tracking, manual and optical kerning on one shaped item.
 fn space_item(glyphs: &mut [ShapedGlyph], style: &TextStyle, text: &str, para_start: bool) {
     let side = |g: &ShapedGlyph| -> Option<(f32, f32)> {
         let (x0, x1) = ink_x(g.face, g.id)?;
@@ -591,16 +591,22 @@ fn space_item(glyphs: &mut [ShapedGlyph], style: &TextStyle, text: &str, para_st
         }
     }
     if style.optical && glyphs.len() > 1 {
-        // Pull every pair's ink gap halfway toward the item's median gap.
+        // Pull every non-cursively-joined pair's ink gap halfway toward the item's median gap.
         let sides: Vec<Option<(f32, f32)>> = glyphs.iter().map(|g| if is_space(g) { None } else { side(g) }).collect();
-        let gaps: Vec<Option<f32>> = (1..glyphs.len()).map(|i| Some(sides[i - 1]?.1 + sides[i]?.0)).collect();
+        let gaps: Vec<Option<f32>> = (1..glyphs.len())
+            .map(|i| {
+                if glyphs[i].cluster == glyphs[i - 1].cluster || crate::cursive::are_str_clusters_joined(text, glyphs[i - 1].cluster, glyphs[i].cluster) {
+                    None
+                } else {
+                    Some(sides[i - 1]?.1 + sides[i]?.0)
+                }
+            })
+            .collect();
         let mut sorted: Vec<f32> = gaps.iter().flatten().copied().collect();
         sorted.sort_by(f32::total_cmp);
         if let Some(&median) = sorted.get(sorted.len() / 2) {
             for (i, gap) in gaps.iter().enumerate() {
-                if let Some(gap) = gap
-                    && glyphs[i + 1].cluster != glyphs[i].cluster
-                {
+                if let Some(gap) = gap {
                     glyphs[i + 1].pre += (median - gap) * 0.5;
                 }
             }
@@ -618,7 +624,8 @@ fn space_item(glyphs: &mut [ShapedGlyph], style: &TextStyle, text: &str, para_st
     let tracking = style.tracking_step();
     for k in 0..glyphs.len() {
         if k + 1 == glyphs.len() || glyphs[k + 1].cluster != glyphs[k].cluster {
-            glyphs[k].tracking = Some(tracking);
+            let joined = k + 1 < glyphs.len() && crate::cursive::are_str_clusters_joined(text, glyphs[k].cluster, glyphs[k + 1].cluster);
+            glyphs[k].tracking = Some(if joined { 0.0 } else { tracking });
         }
     }
 }
