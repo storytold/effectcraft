@@ -539,7 +539,7 @@ const PARAM_NUMBERS: &[(&str, &str, usize)] = &[
 /// Whether `n` is the hidden Source choice (Source / Masks / Effects & Masks) that sits beside a
 /// layer parameter of `g`. After Effects keeps that choice inside the layer parameter, so there
 /// it is not a parameter and takes no number.
-fn is_layer_source(g: &PropGroup, n: &Node) -> bool {
+pub fn is_layer_source(g: &PropGroup, n: &Node) -> bool {
     let Node::Prop(p) = n else { return false };
     p.ui == ParamUi::Hidden && p.match_id.strip_suffix("Source").is_some_and(|id| g.props().any(|l| l.ui == ParamUi::Layer && l.match_id == id))
 }
@@ -574,7 +574,7 @@ pub fn number_of(g: &PropGroup, uid: u64) -> Option<usize> {
 }
 
 /// The `-NNNN` number of the param `id` at 0-based `pos` among `fx`'s `params`.
-fn param_number(fx: &str, params: &[&Node], id: &str, pos: usize) -> usize {
+pub fn param_number(fx: &str, params: &[&Node], id: &str, pos: usize) -> usize {
     let listed = |p: &str| PARAM_NUMBERS.iter().find(|(f, q, _)| *f == fx && *q == p).map(|(_, _, n)| *n);
     if let Some(n) = listed(id) {
         return n;
