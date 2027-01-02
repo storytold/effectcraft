@@ -1083,6 +1083,37 @@ fn timeline_wave_units_stay_visible_and_select_cycles() {
     assert_eq!(units.value.as_enum(), 1, "the menu selects Cycles");
 }
 
+/// #5940: like Wave Units, the Taper Length Units dropdown must fit between its name and the
+/// property pick whip, and stay selectable.
+#[test]
+fn timeline_taper_units_stay_visible_and_select_percent() {
+    use effectcraft_engine::project::LayerId;
+
+    let mut h = harness(1400.0);
+    let app = h.state_mut();
+    let shape = app.session.execute("layer.newShape", json!({"kind": "rect", "stroke": "#ffffff", "strokeWidth": 5})).unwrap();
+    let layer = LayerId(shape["layer"].as_u64().unwrap());
+    let path = "contents/group/contents/stroke/taper/units";
+    let units = app.session.active_comp().unwrap().layer(layer).unwrap().props.prop(path).unwrap();
+    assert_eq!(units.value.as_enum(), 0, "Taper starts in Pixels");
+    let uid = units.uid;
+    app.ui.timeline.search = "Length Units".into();
+    h.run_steps(4);
+
+    let name = rect(&h, &format!("timeline.prop.{uid}.name"));
+    let value = rect(&h, &format!("timeline.prop.{uid}.value"));
+    let whip = rect(&h, &format!("timeline.prop.{uid}.propertyPickWhip"));
+    let outline = rect(&h, "timeline.header");
+    assert!(outline.min.x <= name.min.x && name.width() > 0.0 && name.max.x <= value.min.x, "{outline:?} {name:?} {value:?}");
+    assert!(value.max.x <= whip.min.x && whip.max.x <= outline.max.x, "{value:?} {whip:?} {outline:?}");
+
+    click(&mut h, value.center());
+    let percent = h.get_by_label("Percent").rect().center();
+    click(&mut h, percent);
+    let units = h.state().session.active_comp().unwrap().layer(layer).unwrap().props.prop(path).unwrap();
+    assert_eq!(units.value.as_enum(), 1, "the menu selects Percent");
+}
+
 /// An animated Wave dropdown cannot move left through the key navigator. Widening the
 /// column before the keys should not shorten the name while the dropdown stays after the whip.
 #[test]

@@ -5460,12 +5460,13 @@ fn fit_prop_name(p: &egui::Painter, name: &str, mark: &str, width: f32) -> (Stri
     (format!("…{mark}"), true)
 }
 
-/// Let the Wave Units label elide if its usual name space would push the dropdown past the pick whip.
+/// Let the Wave and Taper Units labels elide if their usual name space would push the dropdown past
+/// the pick whip.
 fn prop_value_x(cw: &Cols, rc: &RowCtx<'_>, prop: &Property, navigator: Option<Rect>) -> f32 {
     let column = cw.value_x + PROPERTY_VALUE_GAP;
     let name_x = rc.indent + PROPERTY_NAME_OFFSET;
     let preferred = column.max(name_x + 120.0);
-    if cw.vis.parent && !prop.static_only && prop.match_id == "units" && rc.layer.props.parent_of(prop.uid).is_some_and(|g| g.match_id == "wave") {
+    if cw.vis.parent && !prop.static_only && prop.match_id == "units" && rc.layer.props.parent_of(prop.uid).is_some_and(|g| matches!(g.match_id.as_str(), "wave" | "taper")) {
         let whip_left = cw.parent + PROPERTY_WHIP_CENTER - PROPERTY_WHIP_SIZE / 2.0;
         let mut compact = column.max(name_x + PROPERTY_NAME_MIN_WIDTH + PROPERTY_NAME_VALUE_GAP);
         // The editor must also clear the key navigator. Keep the full name if moving
