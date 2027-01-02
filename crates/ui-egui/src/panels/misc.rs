@@ -452,7 +452,8 @@ fn audio_levels(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, 
         let y = top + 12.0 + d as f32 * 20.0;
         p.text(pos2(lx, y), Align2::LEFT_CENTER, k, Tokens::ui(12.0), t.text_dim);
         let spec = widgets::HotSpec { speed: 1.0, range: (-1e9, 1e9), decimals: 1, suffix: " dB" };
-        let (r, nv, done) = widgets::hot_number_at(ui, pos2(lx + field_x, y - 9.0), egui::Id::unique(("audio-level", uid, d)), v, &spec, &vt);
+        let number = widgets::HotValue { shown: v, edited: raw[d] };
+        let (r, nv, done) = widgets::hot_number_at(ui, pos2(lx + field_x, y - 9.0), egui::Id::unique(("audio-level", uid, d)), number, &spec, &vt);
         released |= done;
         app.auto.add(if d == 0 { "audio.levelLeft" } else { "audio.levelRight" }, r, &format!("{v:.1} dB"));
         if let Some(nv) = nv {
@@ -461,29 +462,14 @@ fn audio_levels(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, 
             let value = if linked {
                 // The other channel follows by each layer's own change, keeping its balance.
                 params["follow"] = json!([usize::from(d == 0)]);
-                widgets::shifted(&values, d, nv)
+                widgets::shifted(&raw, d, nv)
             } else {
-                let mut value = values.to_vec();
+                let mut value = raw.to_vec();
                 if let Some(slot) = value.get_mut(d) {
                     *slot = nv;
                 }
                 value
             };
-            // The fields show the value after the expression; `prop.set` writes (and a scrub takes
-            // its change from) the keyframed value under it. So each channel is that value moved
-            // by the change the edit makes to what is shown (every selected layer then moves by
-            // it), except a typed channel, which is set as typed. A linked channel then follows by
-            // the typed channel's change to that value, as on the other selected layers.
-            let value: Vec<f64> = value
-                .iter()
-                .zip(values.iter().zip(raw))
-                .enumerate()
-                .map(|(e, (n, (shown, r)))| match (e == d, scrub) {
-                    (true, false) => *n,
-                    (false, false) if linked => r + (nv - raw[d]),
-                    _ => r + (n - shown),
-                })
-                .collect();
             params["value"] = json!(value);
             actions.push(params);
         }
