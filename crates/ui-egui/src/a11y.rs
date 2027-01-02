@@ -224,6 +224,18 @@ pub(crate) fn readout(ui: &egui::Ui, id: Id, rect: egui::Rect, label: &str) {
     static_node(ui, id, rect, Role::Label, label, None);
 }
 
+/// A status that appears on its own (a frame is rendering): a polite live region, so assistive
+/// technology announces `label` when it appears without moving the focus, and not again on every
+/// frame the same text is set.
+pub(crate) fn live_status(ui: &egui::Ui, id: Id, rect: egui::Rect, label: &str) {
+    let r = ui.interact(rect, id, egui::Sense::hover());
+    node(&r, |n| {
+        n.set_role(Role::Label);
+        n.set_label(label);
+        n.set_live(egui::accesskit::Live::Polite);
+    });
+}
+
 /// A picture with no text of its own (a colour swatch, a scope, a waveform): `label` says what it
 /// shows in a few words.
 pub(crate) fn graphic(ui: &egui::Ui, id: Id, rect: egui::Rect, label: &str) {
