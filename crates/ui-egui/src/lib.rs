@@ -665,9 +665,9 @@ pub(crate) struct ForwardedInput {
     /// next pass of the shortcuts to read after that pass's own events.
     pub(crate) clips: Vec<egui::Event>,
     pub(crate) files: Vec<egui::DroppedFileHandle>,
-    /// Files handed over by a floating window whose panel under the pointer was the Timeline. The
-    /// paths lose the window they came from, so this keeps the one thing the import still needs
-    /// (#2661); each drop clears it.
+    /// This input batch includes a native window's files. The root pointer cannot target them.
+    pub(crate) has_window_drop: bool,
+    /// Whether the floating window handed over a drop on the Timeline (#2661).
     pub(crate) dropped_on_timeline: bool,
 }
 

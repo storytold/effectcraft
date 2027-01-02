@@ -55,6 +55,7 @@ fn video_preview_last_position(ctx: &egui::Context, opening: bool, seen: Option<
 /// layout to use the current viewer rectangle for drops that also add layers.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn dropped_files(app: &mut EffectcraftApp, ui: &egui::Ui, bounds: Rect) {
+    use crate::dock::WorkspaceExt as _;
     use egui::{Align2, Stroke, StrokeKind, vec2};
 
     let ctx = ui.ctx().clone();
@@ -102,7 +103,29 @@ pub fn dropped_files(app: &mut EffectcraftApp, ui: &egui::Ui, bounds: Rect) {
         l.ends_with(".ecproj") || l.ends_with(".ecprojx")
     });
 
-    if proj.len() > 1 {
+    // Only a drop on the Project panel merges projects (#4000). Native floating windows
+    // have their own pointer coordinates, and keyboard focus is not a drop target.
+    let import_projects = !proj.is_empty()
+        && !app.ui.start_screen
+        && !app.forwarded.has_window_drop
+        && app.ui.dock.is_docked(crate::dock::PanelKind::Project)
+        && ctx.input(|i| i.pointer.hover_pos()).is_some_and(|pos| {
+            app.dock_rects
+                .iter()
+                .rev()
+                .find(|(panel, rect)| rect.contains(pos) && (ctx.embed_viewports() || !app.in_panel_window(*panel)))
+                .is_some_and(|(panel, _)| *panel == crate::dock::PanelKind::Project)
+        });
+
+    // Import selects the new folder. Do not change the target of a pending command
+    // (for example Delete Project Items), even through another file in the same drop.
+    if import_projects && app.floats_blocked(&ctx) {
+        let skipped = proj.len() + rest.len() + skipped;
+        app.ui.status = crate::i18n::tr_args("Skipped {} more file(s) while a dialog is open; import them again after it", &[&skipped]);
+        return;
+    }
+
+    if !import_projects && proj.len() > 1 {
         errors.push(crate::i18n::tr_args("Only one project can be opened per drop; skipped {} more", &[&proj.len().saturating_sub(1)]));
     }
     // While the After Effects losses prompt waits, opening a project would replace it (and the
@@ -117,15 +140,19 @@ pub fn dropped_files(app: &mut EffectcraftApp, ui: &egui::Ui, bounds: Rect) {
     // After Effects projects import as projects (File ▸ Import ▸ Adobe After Effects Project…),
     // each into a folder named after its file, opening its first composition.
     let (aep, mut rest): (Vec<String>, Vec<String>) = rest.into_iter().partition(|p| effectcraft_engine::commands::is_aep_path(p));
-    // A project in the drop changes the active composition: the other files go to the Project
-    // panel only, not into a composition.
+    // When a project is dropped, keep the other files out of the composition.
     let has_project = !proj.is_empty() || !aep.is_empty();
 
-    // Opened first, so the other files land in the project it opens. While it waits on Save
-    // changes? the rest of the drop is skipped with a note: it would land in the project about
-    // to be replaced.
+    // Handle projects first so the other files land in the right project. Only opening
+    // can wait on Save changes? and cause the rest of the drop to be skipped.
     let mut waiting = false;
-    if let Some(p) = proj.first() {
+    if import_projects {
+        for p in &proj {
+            if let Err(e) = crate::menus::invoke(app, &ctx, "file.importProject", json!({"path": p})) {
+                errors.push(crate::i18n::tr_args("Cannot import dropped files: {}", &[&format!("{p}: {e}")]));
+            }
+        }
+    } else if let Some(p) = proj.first() {
         match crate::menus::invoke(app, &ctx, "file.open", json!({"path": p})) {
             Ok(r) => waiting = crate::menus::waits_on_dialog(&r),
             Err(e) => errors.push(crate::i18n::tr_args("Cannot open dropped project {}: {}", &[&p, &e])),

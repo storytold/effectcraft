@@ -696,6 +696,69 @@ fn illustrator_import_offers_and_applies_retain_layer_sizes() {
     assert!(f.layer.as_ref().unwrap().layer_size);
 }
 
+#[test]
+fn a_project_dropped_on_the_project_panel_merges_into_the_open_project() {
+    use effectcraft_engine::project::ItemKind;
+
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("A.ecproj");
+    let b = dir.path().join("B.ecproj");
+    let mut source = Session::default();
+    source.execute("comp.new", json!({"name": "Intro", "width": 320, "height": 180, "frameRate": 30, "duration": 2})).unwrap();
+    source.execute("file.saveAs", json!({"path": b})).unwrap();
+    drop(source);
+
+    for (target, home) in [("panel.Project", false), ("viewer.area", false), ("panel.Project", true)] {
+        let (mut h, _) = harness();
+        h.state_mut().session.execute("file.saveAs", json!({"path": a})).unwrap();
+        let active = h.state().session.active_comp_id();
+        h.event(Event::PointerMoved(rect(&h, target).center()));
+        h.step();
+        h.state_mut().ui.start_screen = home;
+        h.input_mut().dropped_files.push(Arc::new(Dropped(b.clone())));
+        h.run_steps(2);
+
+        let s = &h.state().session;
+        if home || target == "viewer.area" {
+            assert_eq!(s.path.as_deref(), b.to_str(), "outside the Project panel the drop still opens B");
+            continue;
+        }
+        assert_eq!(s.path.as_deref(), a.to_str());
+        assert_eq!(s.active_comp_id(), active);
+        let intro = s.project.items.values().find(|item| item.name == "Intro").expect("imported composition");
+        assert!(matches!(intro.kind, ItemKind::Comp(_)));
+        let folder = s.project.item(intro.parent.expect("inside the imported folder")).unwrap();
+        assert!(matches!(folder.kind, ItemKind::Folder));
+        assert_eq!(folder.name, "B.ecproj");
+        assert_eq!(s.state.project_selection, [folder.id]);
+    }
+
+    // A pending deletion resolves its target from the selection when the user confirms.
+    let (mut h, clip) = harness();
+    h.state_mut().session.execute("layer.addItem", json!({"item": clip})).unwrap();
+    h.state_mut().session.state.project_selection = vec![effectcraft_engine::project::ItemId(clip)];
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "project.delete", json!({})).unwrap();
+    assert_eq!(h.state().dialog, Some(effectcraft_ui_egui::Dialog::DeleteItems));
+    assert_project_drop_blocked(&mut h, b);
+}
+
+fn assert_project_drop_blocked(h: &mut Harness<'_, EffectcraftApp>, file: std::path::PathBuf) {
+    let dialog = h.state().dialog;
+    let selection = h.state().session.state.project_selection.clone();
+    let count = h.state().session.project.items.len();
+    h.event(Event::PointerMoved(rect(h, "panel.Project").center()));
+    h.step();
+    h.input_mut().dropped_files.push(Arc::new(Dropped(file)));
+    h.run_steps(2);
+    assert_eq!(h.state().dialog, dialog);
+    assert_eq!(h.state().session.state.project_selection, selection);
+    assert_eq!(h.state().session.project.items.len(), count);
+    if dialog == Some(effectcraft_ui_egui::Dialog::DeleteItems) {
+        assert!(h.state_mut().dialog_state_mut().delete_items.command.is_some());
+    }
+}
+
 /// An After Effects project, written by File ▸ Export ▸ Adobe After Effects Project… to a folder of its
 /// own: composition "Intro" with a solid.
 fn aep_file(tag: &str) -> std::path::PathBuf {
@@ -806,6 +869,11 @@ fn a_dropped_after_effects_project_with_losses_asks_first() {
     assert!(!named(&h, "Synthetic.aep") && !named(&h, "Intro.aep"), "no project imported before the answer");
     step_until(&mut h, |h| ["Layers.PSD", "still.png"].iter().all(|n| footage_items(h).iter().any(|(f, _)| f == n)));
     assert_eq!(h.state().dialog, Some(effectcraft_ui_egui::Dialog::AepLosses), "the footage did not replace the prompt");
+
+    let project = intro.with_file_name("Blocked.ecproj");
+    h.state_mut().session.execute("file.saveAs", json!({"path": project})).unwrap();
+    assert_project_drop_blocked(&mut h, project);
+    assert_eq!(h.state_mut().dialog_state_mut().aep_losses.queue, [intro.to_string_lossy().to_string()]);
 
     click_id(&mut h, "dialog.aepLosses.cancel");
     h.run_steps(2);
