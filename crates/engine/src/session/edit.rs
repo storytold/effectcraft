@@ -133,6 +133,11 @@ impl Session {
         }
     }
 
+    /// The open project's own revision: 1 when it is new or just opened, higher after every change.
+    pub fn project_revision(&self) -> u64 {
+        self.revision.saturating_sub(self.project_opened_revision).saturating_add(1)
+    }
+
     pub fn bump(&mut self) {
         self.revision += 1;
         // A Cryptomatte probe is keyed by the revision: an older one never answers again.
@@ -405,6 +410,7 @@ impl Session {
         // (file.open records the file it read, as with the stamp)
         self.project_document = None;
         self.bump();
+        self.project_opened_revision = self.revision;
         self.mark_saved();
         // (channel selection can't be animated, as in After Effects: a document that animated it
         // keeps its first value; said once, not as an error)

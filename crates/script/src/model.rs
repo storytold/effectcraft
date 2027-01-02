@@ -7,7 +7,7 @@ use effectcraft_engine::color::Label;
 use effectcraft_engine::commands::key_comp_time;
 use effectcraft_keyframe::{Interp, Kerning, TextDoc, Value as KV};
 use effectcraft_project::ae_order::{self, AeChild};
-use effectcraft_project::{Comp, GroupKind, ItemId, ItemKind, Layer, LayerId, LayerSource, Node, ParamUi, PropGroup};
+use effectcraft_project::{ColorEngine, ColorSpace, Comp, GroupKind, ItemId, ItemKind, Layer, LayerId, LayerSource, Node, ParamUi, PropGroup};
 use effectcraft_render::EvalCtx;
 use effectcraft_time::Tick;
 use serde_json::{Value as J, json};
@@ -82,6 +82,12 @@ fn collection_index(a: &J, len: usize) -> Option<usize> {
     usize::try_from(u(a, "index")?).ok()?.checked_sub(1).filter(|&i| i < len)
 }
 
+/// The working spaces a project can use with `engine`, named as `workingSpace` reads and sets them:
+/// the OCIO built-in config has only the scene-linear ones.
+fn working_spaces(engine: ColorEngine) -> Vec<String> {
+    ColorSpace::WORKING.iter().filter(|c| engine != ColorEngine::Ocio || c.is_linear()).map(|c| format!("{c:?}")).collect()
+}
+
 fn project(s: &Session) -> J {
     let p = &s.project;
     let items: Vec<u64> = p.items.keys().map(|k| k.0).collect();
@@ -100,7 +106,8 @@ fn project(s: &Session) -> J {
         "timeDisplayFrames": p.settings.time_display == effectcraft_project::TimeDisplayStyle::Frames,
         "displayStartFrame": p.settings.frame_start,
         "renderQueue": p.render_queue.len(),
-        "revision": s.revision,
+        "revision": s.project_revision(),
+        "colorProfiles": working_spaces(p.settings.color_engine),
     })
 }
 
