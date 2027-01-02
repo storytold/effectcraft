@@ -251,6 +251,38 @@ pub enum ItemUpdate {
 }
 
 impl ItemUpdate {
+    fn id(&self) -> u64 {
+        match self {
+            Self::Started { id, .. } | Self::Output { id, .. } | Self::Finished { id, .. } => *id,
+        }
+    }
+
+    /// Put what happened on the queue item it happened to. Output outcomes are kept as whole
+    /// lists ([`JobShared::record_outputs`]).
+    fn apply(&self, item: &mut RenderQueueItem) {
+        match self {
+            Self::Started { unix, .. } => {
+                item.status = RenderStatus::Rendering;
+                item.started = Some(*unix);
+                item.render_time = None;
+                item.last_timing = None;
+            }
+            Self::Output { .. } => {}
+            Self::Finished { status, seconds, output, timing, .. } => {
+                item.status = status.clone();
+                // A rendered item is done: untick Render so the next Render does not take it again.
+                if matches!(status, RenderStatus::Done) {
+                    item.render = false;
+                }
+                item.render_time = Some(*seconds);
+                if output.is_some() {
+                    item.last_output = output.clone();
+                }
+                item.last_timing = timing.clone();
+            }
+        }
+    }
+
     fn outcome(&self) -> Option<LastRenderItem> {
         match self {
             Self::Finished { id, status, seconds, .. } => Some(LastRenderItem { id: *id, status: status.clone(), seconds: *seconds }),
@@ -523,6 +555,20 @@ impl Drop for RenderJob {
             self.cancel();
         }
     }
+}
+
+/// No render owns `item` any more: the outputs it shows as active end as `state`.
+pub(crate) fn end_active_outputs(item: &mut RenderQueueItem, state: &OutputState) {
+    for output in &mut item.last_outputs {
+        if matches!(output.state, OutputState::Rendering | OutputState::Paused) {
+            output.state = state.clone();
+        }
+    }
+}
+
+/// Whether the two were set to render the same thing to the same places.
+pub(crate) fn same_setup(a: &RenderQueueItem, b: &RenderQueueItem) -> bool {
+    a.comp == b.comp && a.settings == b.settings && a.output == b.output && a.extra_outputs == b.extra_outputs
 }
 
 /// A single dispatch, numbered before flattening modules into segments.
@@ -1244,7 +1290,8 @@ impl Session {
             None
         };
         if !problems.is_empty() {
-            self.edit_without_undo(|p| {
+            let ended = self.edit_without_undo(|p| {
+                let mut ended = vec![];
                 for (id, st) in problems {
                     if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == id) {
                         i.last_outputs.clear();
@@ -1252,9 +1299,15 @@ impl Session {
                         i.render_time = None;
                         i.last_timing = None;
                         i.status = st;
+                        ended.push(i.clone());
                     }
                 }
+                ended
             });
+            // A refusal is the item's latest outcome: an earlier Done is no longer put back.
+            for item in ended {
+                self.keep_render_result(item);
+            }
             self.bump();
         }
         if let Some(first) = refused.first() {
@@ -1363,9 +1416,29 @@ impl Session {
                 }
             }
         });
+        // With the plan written and before the first update is applied.
+        self.record_run_items(ids);
         if !self.poll_render() {
             self.bump();
         }
+    }
+
+    /// Note the queue items `ids` of a new run as they are now, before its updates are applied.
+    fn record_run_items(&mut self, ids: &[u64]) {
+        let ids: std::collections::HashSet<u64> = ids.iter().copied().collect();
+        self.render_pending.clear();
+        // The first item with an id is the one the run's updates go to (`queue_positions`).
+        for item in self.project.render_queue.iter().filter(|i| ids.contains(&i.id)) {
+            self.render_pending.entry(item.id).or_insert_with(|| item.clone());
+        }
+    }
+
+    /// Keep `item` as the latest outcome of its render, for undo and redo.
+    fn keep_render_result(&mut self, item: RenderQueueItem) {
+        let end = self.history.boundary();
+        let results = self.render_results.entry(item.id).or_default();
+        results.retain(|(_, r)| !same_setup(r, &item));
+        results.push((end, item));
     }
 
     /// Stop the running render (the current item becomes "User Stopped").
@@ -1432,6 +1505,29 @@ impl Session {
             if let Some(last) = updates.iter().rev().find_map(ItemUpdate::outcome) {
                 self.last_render_item = Some(last);
             }
+            // When each finished item's render started. The item itself may not say: an undo
+            // during the render puts back a copy from before it.
+            let mut starts = std::collections::HashMap::new();
+            for (id, list) in &outputs {
+                if let Some(item) = self.render_pending.get_mut(id) {
+                    item.last_outputs = list.clone();
+                }
+            }
+            for u in &updates {
+                let Some(item) = self.render_pending.get_mut(&u.id()) else { continue };
+                u.apply(item);
+                if !matches!(u, ItemUpdate::Finished { .. }) {
+                    continue;
+                }
+                let Some(item) = self.render_pending.remove(&u.id()) else { continue };
+                if let Some(started) = item.started {
+                    starts.insert(item.id, started);
+                }
+                // A render that never started does not replace an earlier result.
+                if item.started.is_some() || !self.render_results.contains_key(&item.id) {
+                    self.keep_render_result(item);
+                }
+            }
             self.edit_without_undo(|p| {
                 // The live queue may have moved since the worker started. Avoid
                 // rebuilding an index on every poll for just one or two updates.
@@ -1444,31 +1540,15 @@ impl Session {
                         None => p.render_queue.iter_mut().find(|i| i.id == *id),
                     };
                     let Some(i) = item else { continue };
-                    match u {
-                        ItemUpdate::Started { unix, .. } => {
-                            i.status = RenderStatus::Rendering;
-                            i.started = Some(*unix);
-                            i.render_time = None;
-                            i.last_timing = None;
-                        }
-                        ItemUpdate::Output { .. } => {}
-                        ItemUpdate::Finished { id, status, seconds, output, timing } => {
-                            i.status = status.clone();
-                            // A rendered item is done: untick Render so the next Render does not take it again.
-                            if matches!(status, RenderStatus::Done) {
-                                i.render = false;
-                            }
-                            i.render_time = Some(*seconds);
-                            if output.is_some() {
-                                i.last_output = output.clone();
-                            }
-                            i.last_timing = timing.clone();
-                            if let (RenderStatus::Done, Some(o)) = (status, output)
-                                && !i.post_render.is_none()
-                            {
-                                post.push((*id, o.clone()));
-                            }
-                        }
+                    u.apply(i);
+                    let ItemUpdate::Finished { id, status, output, .. } = u else { continue };
+                    if let Some(started) = starts.get(id) {
+                        i.started = Some(*started);
+                    }
+                    if let (RenderStatus::Done, Some(o)) = (status, output)
+                        && !i.post_render.is_none()
+                    {
+                        post.push((*id, o.clone()));
                     }
                 }
                 // The project's copy may have been replaced by undo or redo meanwhile: write
@@ -1487,6 +1567,7 @@ impl Session {
         }
         let mut completed = None;
         if finished && let Some(mut job) = self.render_job.take() {
+            self.render_pending.clear();
             if let Some(t) = job.thread.take() {
                 let _ = t.join();
             }
