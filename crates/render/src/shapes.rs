@@ -262,11 +262,18 @@ fn collect(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Vec<B
 
 /// The Repeater copy each path slot belongs to, for Wiggle Transform: `of` maps a slot a Repeater
 /// made to its copy's id (slots no Repeater made are copy 0). Ids are unique across the layer's
-/// groups, so copies made in a nested group stay apart in the groups around it.
-#[derive(Default)]
+/// groups, so copies made in a nested group stay apart in the groups around it. `remaining` is
+/// what is left of the layer's Repeater budget (`MAX_REPEATED`), shared by all its Repeaters.
 struct Copies {
     of: HashMap<usize, usize>,
     next: usize,
+    remaining: usize,
+}
+
+impl Default for Copies {
+    fn default() -> Self {
+        Copies { of: HashMap::new(), next: 0, remaining: MAX_REPEATED }
+    }
 }
 
 fn collect_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Vec<BezPath>, copy_ids: &mut Copies) -> (Vec<Draw>, Vec<usize>) {
@@ -481,7 +488,6 @@ fn collect_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Ve
             "repeater" => {
                 let copies = ctx.f(layer, g, "copies", 3.0).max(0.0);
                 let offset = ctx.f(layer, g, "offset", 0.0);
-                let n = copies.ceil() as usize;
                 let Some(tr) = g.sub("transform") else { continue };
                 let anchor = ctx.v2(layer, tr, "anchor", [0.0; 2]);
                 let pos = ctx.v2(layer, tr, "position", [100.0, 0.0]);
@@ -499,6 +505,23 @@ fn collect_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Ve
                 let base_draws = std::mem::take(&mut draws);
                 let base_live = std::mem::take(&mut live);
                 let base_slots = used_slots(&base_live, &base_draws);
+                // Copies share one budget for the whole layer with what is under them (a Repeater
+                // above another repeats all its copies). One copy costs its paths plus the path
+                // references of each draw (a draw with none costs one). As many copies as fit in
+                // what is left are made; when not even one fits, the content stays as it is.
+                let per = base_slots.len().saturating_add(base_draws.iter().fold(0usize, |a, d| a.saturating_add(d.slots.len().max(1)))).max(1);
+                let fit = repeater_copies(per, copy_ids.remaining);
+                let wanted = copies.ceil() as usize;
+                if wanted > fit {
+                    log::warn!("shape repeater: {copies} copies of {per} paths and draws are too many; {fit} are made");
+                }
+                let n = wanted.min(fit);
+                if wanted > 0 && n == 0 {
+                    draws = base_draws;
+                    live = base_live;
+                    continue;
+                }
+                copy_ids.remaining = copy_ids.remaining.saturating_sub(n.saturating_mul(per));
                 // Each copy gets its own transformed slots, so operators below the repeater act on
                 // the repeated geometry (copy order: original first).
                 let mut copy_maps: Vec<std::collections::HashMap<usize, usize>> = Vec::with_capacity(n);
@@ -532,7 +555,7 @@ fn collect_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Ve
                     // 2026, case 709: 3 copies, End Opacity 40 give 100 %, 80 %, 60 %).
                     let t = if copies > 0.0 { (i as f64 / copies) as f32 } else { 0.0 };
                     let opk = so + (eo - so) * t;
-                    let partial = if i + 1 == n && copies.fract() > 0.0 { copies.fract() as f32 } else { 1.0 };
+                    let partial = if i + 1 == wanted && copies.fract() > 0.0 { copies.fract() as f32 } else { 1.0 };
                     for d in &base_draws {
                         let mut d = d.clone();
                         d.slots = d.slots.iter().map(|s| copy_maps[i][s]).collect();
@@ -852,6 +875,15 @@ pub fn stroke_region(paths: &[BezPath], style: &StrokeStyle) -> Option<BezPath> 
     let o = effectcraft_path::stroke_outline(paths, style, 1.0)?;
     let r = effectcraft_path::boolean::normalize(&o, FillRule::NonZero);
     (!r.elements().is_empty()).then_some(r)
+}
+
+/// Most path copies and draw path references the Repeaters of one shape layer make in all (what is
+/// under a Repeater counts for each of its copies).
+const MAX_REPEATED: usize = 1 << 21;
+
+/// Number of complete copies costing `per` each that fit in the `remaining` budget.
+fn repeater_copies(per: usize, remaining: usize) -> usize {
+    remaining / per.max(1)
 }
 
 /// The same painted source bounds used by `render_in`, including stroke/AA padding,

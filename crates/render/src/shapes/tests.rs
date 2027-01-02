@@ -949,3 +949,109 @@ fn rect_per_corner_roundness_rounds_the_named_corners() {
     let uni = render(false, [0.0; 4], 25.0);
     assert!((coverage(&per) - coverage(&uni)).abs() < 5.0, "{} vs {}", coverage(&per), coverage(&uni));
 }
+
+#[test]
+fn a_repeater_shares_its_budget_with_what_it_repeats() {
+    use super::{MAX_REPEATED, repeater_copies};
+    assert_eq!(repeater_copies(MAX_REPEATED, MAX_REPEATED), 1, "a copy that fits exactly is kept");
+    assert_eq!(repeater_copies(MAX_REPEATED + 1, MAX_REPEATED), 0, "one oversized copy would exceed the budget");
+    assert_eq!(repeater_copies(usize::MAX, MAX_REPEATED), 0);
+    assert_eq!(repeater_copies(1, 0), 0, "nothing is left of a spent budget");
+    assert!(repeater_copies(1, MAX_REPEATED) > 100_000, "ordinary repeaters are far below the budget");
+    let (a, b) = (repeater_copies(1000, MAX_REPEATED), repeater_copies(2000, MAX_REPEATED));
+    assert!(b < a && a * 1000 <= MAX_REPEATED, "{a} {b}");
+}
+
+/// What `collect_in` makes of the comp's only shape layer with `budget` left for its Repeaters:
+/// the draws, the live slots and the arena.
+fn collected(p: &Project, cid: ItemId, budget: Option<usize>) -> (Vec<super::Draw>, Vec<usize>, Vec<kurbo::BezPath>) {
+    let comp = p.comp(cid).unwrap();
+    let ctx = crate::eval::EvalCtx::new(p, cid, comp, Tick::ZERO);
+    let layer = &comp.layers[0];
+    let contents = layer.props.sub("contents").unwrap();
+    let mut arena = Vec::new();
+    let (draws, live) = match budget {
+        None => super::collect(&ctx, layer, contents, &mut arena),
+        Some(remaining) => super::collect_in(&ctx, layer, contents, &mut arena, &mut super::Copies { remaining, ..Default::default() }),
+    };
+    (draws, live, arena)
+}
+
+/// Paths a Repeater made plus the path references of the draws it made (a draw without any counts
+/// one), given the `made_from` paths and draws that were there before it.
+fn repeated_cost(draws: &[super::Draw], arena: &[kurbo::BezPath], made_from: usize) -> usize {
+    (arena.len() - made_from) + draws.iter().map(|d| d.slots.len().max(1)).sum::<usize>()
+}
+
+#[test]
+fn an_ordinary_repeater_is_not_limited() {
+    let (p, cid) =
+        shape_comp(|ids| vec![build::shape_rect(ids, [10.0, 10.0], [0.0; 2], 0.0), build::shape_fill(ids, RED), build::shape_repeater(ids, 3.0, [20.0, 0.0])]);
+    let (draws, live, arena) = collected(&p, cid, None);
+    assert_eq!((draws.len(), live.len(), arena.len()), (3, 3, 4), "one draw, one live path and one path per copy");
+}
+
+#[test]
+fn a_repeater_with_endless_copies_stays_within_the_budget() {
+    const BUDGET: usize = 1000;
+    // Three paths under one fill: a copy costs 3 paths + 3 references.
+    let (p, cid) = shape_comp(|ids| {
+        let mut items: Vec<_> = (0..3).map(|i| build::shape_rect(ids, [10.0, 10.0], [i as f64 * 5.0, 0.0], 0.0)).collect();
+        items.extend([build::shape_fill(ids, RED), build::shape_repeater(ids, f64::INFINITY, [20.0, 0.0])]);
+        items
+    });
+    let (draws, live, arena) = collected(&p, cid, Some(BUDGET));
+    let cost = repeated_cost(&draws, &arena, 3);
+    assert!(cost <= BUDGET && cost + 6 > BUDGET, "the copies that fit are made: {cost}");
+    assert_eq!(draws.len(), live.len() / 3, "every copy keeps its fill");
+}
+
+#[test]
+fn a_repeater_counts_the_paths_each_paint_covers() {
+    const BUDGET: usize = 1000;
+    // 20 paths and 20 fills, each fill covering all 20 paths: a copy costs 20 paths and 400
+    // references (420), so two copies fit; counting only paths or draws would allow 50.
+    let (p, cid) = shape_comp(|ids| {
+        let mut items = Vec::new();
+        for _ in 0..20 {
+            items.push(build::shape_rect(ids, [10.0, 10.0], [0.0; 2], 0.0));
+        }
+        for _ in 0..20 {
+            items.push(build::shape_fill(ids, RED));
+        }
+        items.push(build::shape_repeater(ids, 1.0e9, [1.0, 0.0]));
+        items
+    });
+    let (draws, _, arena) = collected(&p, cid, Some(BUDGET));
+    let refs: usize = draws.iter().map(|d| d.slots.len()).sum();
+    assert!(refs > 0 && repeated_cost(&draws, &arena, 20) <= BUDGET, "{refs} references, {} paths", arena.len());
+}
+
+#[test]
+fn sibling_groups_share_one_repeater_budget() {
+    const BUDGET: usize = 100;
+    let (p, cid) = shape_comp(|ids| {
+        (0..10)
+            .map(|_| {
+                let items = vec![build::shape_rect(ids, [10.0, 10.0], [0.0; 2], 0.0), build::shape_repeater(ids, f64::INFINITY, [20.0, 0.0])];
+                build::shape_group(ids, "Group", items)
+            })
+            .collect()
+    });
+    let (_, live, arena) = collected(&p, cid, Some(BUDGET));
+    assert!(arena.len() <= 10 + BUDGET, "{} paths", arena.len());
+    assert!(live.len() >= 10, "a group left without budget keeps its path: {}", live.len());
+}
+
+#[test]
+fn chained_repeaters_share_one_repeater_budget() {
+    const BUDGET: usize = 100;
+    let (p, cid) = shape_comp(|ids| {
+        let mut items = vec![build::shape_rect(ids, [10.0, 10.0], [0.0; 2], 0.0), build::shape_fill(ids, RED)];
+        items.extend((0..5).map(|_| build::shape_repeater(ids, f64::INFINITY, [20.0, 0.0])));
+        items
+    });
+    let (draws, live, arena) = collected(&p, cid, Some(BUDGET));
+    assert!(repeated_cost(&draws, &arena, 1) <= BUDGET, "{} paths", arena.len());
+    assert!(!draws.is_empty() && !live.is_empty(), "a Repeater without budget left keeps what is under it");
+}
