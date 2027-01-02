@@ -448,13 +448,14 @@ impl Comp {
         // footage, the project or its precomp's source, or its layer's `index` (a layer added or
         // removed above shifts it). Its parent and the layers it picks in an effect are read
         // through `referenced_layers` below.
-        // ponytail: text heuristic; misses another layer reached through a variable from a call
-        // without those words. Upgrade: record reads in the expression host.
+        // Names can also be worked out at run time ([`reads_by_computed_name`]).
+        // ponytail: text heuristic; an expression written to hide what it reads can still get
+        // past it. Upgrade: record reads in the expression host.
         fn reads_outside(g: &PropGroup) -> bool {
             g.children.iter().any(|c| match c {
                 Node::Prop(p) => p.expr.as_ref().is_some_and(|e| {
                     let t = e.text.to_lowercase().replace("thislayer", "");
-                    ["comp", "layer", "footage", "project", "source", "index"].iter().any(|w| t.contains(w))
+                    ["comp", "layer", "footage", "project", "source", "index"].iter().any(|w| t.contains(w)) || reads_by_computed_name(&e.text)
                 }),
                 Node::Group(g) => reads_outside(g),
             })
@@ -606,4 +607,107 @@ impl Comp {
         }
         std::borrow::Cow::Owned(c)
     }
+}
+
+/// Whether `text` can reach a layer or comp by a name its words don't show: `eval` and the
+/// `Function` constructor, reflection, escaped names, a computed member (`a[b]`, `a?.["x" + y]`,
+/// `{[k]: v}`), or `thisLayer` / `this` handed on whole (aliased, passed or called).
+fn reads_by_computed_name(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    ["eval", "reflect", "object.", "constructor", "globalthis", "\\u", "\\x"].iter().any(|w| lower.contains(w))
+        || text.contains("Function(")
+        || has_computed_member(text)
+        || hands_on_whole(text)
+}
+
+/// Whether `thisLayer`, `this` or `thisProperty` appears without a `.member` after it.
+fn hands_on_whole(text: &str) -> bool {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    ["thisLayer", "thisProperty", "this"].iter().any(|name| {
+        text.match_indices(name).any(|(at, _)| {
+            let (before, rest) = text.split_at(at);
+            let after = rest.get(name.len()..).unwrap_or("");
+            let whole_word = !before.ends_with(is_word) && !after.starts_with(is_word);
+            let after = after.trim_start();
+            whole_word && !(after.starts_with('.') || after.starts_with("?.") && !after.starts_with("?.[") && !after.starts_with("?.("))
+        })
+    })
+}
+
+/// Whether `text` reads a member by a name it works out, as opposed to an array literal or a
+/// numbered element (`value[0]`). One pass: expressions can be long, and this runs on each edit.
+fn has_computed_member(text: &str) -> bool {
+    /// Words an array literal can follow. After any other word, `[` reads a member.
+    const BEFORE_VALUE: [&str; 13] = ["return", "else", "do", "in", "of", "typeof", "case", "void", "delete", "instanceof", "throw", "await", "yield"];
+    struct Bracket {
+        member: bool,
+        /// Opens where a pattern's key can be: `{[k]: v} = thisLayer`.
+        key: bool,
+        numbered: bool,
+    }
+    let mut brackets: Vec<Bracket> = vec![];
+    // For each open parenthesis, whether it holds the condition of `if`, `for`, `while` or `with`.
+    let mut parens: Vec<bool> = vec![];
+    // What came last, spaces aside: the two characters, the word they end (if any), whether they
+    // close a condition, and whether they close a possible key.
+    let (mut last, mut last_but_one) = (' ', ' ');
+    let mut word = "";
+    let (mut condition, mut key_closed) = (false, false);
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        if c.is_whitespace() {
+            continue;
+        }
+        if c == ':' && key_closed {
+            return true;
+        }
+        key_closed = false;
+        let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+        if is_word(c) {
+            let mut end = at + c.len_utf8();
+            let mut tail = c;
+            while let Some((i, c)) = chars.next_if(|(_, c)| is_word(*c)) {
+                end = i + c.len_utf8();
+                tail = c;
+            }
+            // (`a.return` is a member, not the keyword)
+            let member = last == '.';
+            word = text.get(at..end).filter(|_| !member).unwrap_or("_");
+            if let Some(b) = brackets.last_mut() {
+                b.numbered &= word.chars().all(|c| c.is_ascii_digit());
+            }
+            (last_but_one, last, condition) = (last, tail, false);
+            continue;
+        }
+        if c != ']'
+            && let Some(b) = brackets.last_mut()
+        {
+            b.numbered = false;
+        }
+        let mut closes_condition = false;
+        match c {
+            '(' => parens.push(["if", "for", "while", "with"].contains(&word)),
+            ')' => closes_condition = parens.pop().unwrap_or(false),
+            '[' => brackets.push(Bracket {
+                member: (last == ')' && !condition)
+                    || last == ']'
+                    || (last_but_one == '?' && last == '.')
+                    || !(word.is_empty() || BEFORE_VALUE.contains(&word)),
+                key: last == '{' || last == ',',
+                numbered: true,
+            }),
+            ']' => {
+                if let Some(b) = brackets.pop().filter(|b| !b.numbered) {
+                    if b.member {
+                        return true;
+                    }
+                    key_closed = b.key;
+                }
+            }
+            _ => {}
+        }
+        (last_but_one, last, word, condition) = (last, c, "", closes_condition);
+    }
+    // An unclosed bracket: what it reads is anyone's guess.
+    brackets.iter().any(|b| b.member)
 }

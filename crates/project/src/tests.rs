@@ -959,6 +959,72 @@ fn dirty_spans_follow_nested_edits_through_shared_layers() {
     assert_eq!(q.dirty_spans(&p, id, &p.heard_layers(), false), Some(vec![(cut + offset - fd, end)]));
 }
 
+/// #5767: an expression that computes the names it reads can show any nested edit, also outside
+/// the precomp layer's span.
+#[test]
+fn dirty_spans_reach_expressions_that_compute_layer_names() {
+    let (mut p, inner) = project_with_layer();
+    let mut outer = p.comp(inner).unwrap().clone();
+    outer.shutter_angle = 0.0;
+    outer.shutter_phase = 0.0;
+    let split = Tick::from_seconds_f64(3.0);
+    let end = outer.layers[0].out_point;
+    let mut reader = outer.layers[0].clone();
+    reader.id = crate::LayerId(p.alloc());
+    reader.in_point = split;
+    outer.layers[0].id = crate::LayerId(p.alloc());
+    outer.layers[0].source = LayerSource::Comp { item: inner };
+    outer.layers[0].out_point = split;
+    outer.layers.push(reader);
+    let id = p.add_item("Outer", effectcraft_color::Label::None, None, ItemKind::Comp(outer.into()));
+    let dirty = |expression: &str| {
+        let mut p = p.clone();
+        let reader = &mut p.comp_mut(id).unwrap().layers[1];
+        reader.props.prop_mut("transform/position").unwrap().expr = Some(crate::Expression { text: expression.into(), enabled: true });
+        let mut q = p.clone();
+        let c = q.comp_mut(inner).unwrap();
+        c.layers[0].out_point = Tick::from_seconds_f64(2.0);
+        q.dirty_spans(&p, id, &p.heard_layers(), false).unwrap()
+    };
+    let reaches_reader = |expression: &str| dirty(expression).iter().any(|&(s, e)| s <= split && e >= end);
+    assert!(reaches_reader(r#"var c = thisLayer["containing" + "Comp"]; value"#));
+    assert!(reaches_reader(r#"var k = "x"; this[k]"#));
+    for unusual in [
+        r#"eval("value")"#,
+        r#"thisLayer?.[k]"#,
+        r#"var {[k]: v} = a; v"#,
+        r#"var t = thisLayer; value"#,
+        r#"Reflect.get(a, k)"#,
+        r#"Object.values(a)"#,
+        r#"thisLayer("con" + "tainingComp")"#,
+        r#"this.constructor"#,
+        r#"Function("return 1")()"#,
+        r#"thisProperty.propertyGroup(1); f(this)"#,
+        r#"a.\u0063ontainingThing"#,
+    ] {
+        assert!(reaches_reader(unusual), "{unusual}");
+    }
+    for member in ["f()[k]", "if (a) b[k]", "(a || b)[k]", "a[0][k]", "a.of[k]", "[a[k]]", "`${a[k]}`"] {
+        assert!(reaches_reader(member), "{member}");
+    }
+    // Numbered elements, array literals and plain members read nothing else.
+    let plain = [
+        "[value[0], value[1]]",
+        "wiggle(2, 10)",
+        "thisLayer.transform.opacity; value",
+        "this.value",
+        "return_[0]; value",
+        "function f() { return [time, 0] } f()",
+        "if (time < 1) [0, 0]; else [100, 100]",
+        "for (var i = 0; i < (2); i++) [i, i]",
+        "Math.max(...[time, 2])",
+        "time > 1 ? [time, 0] : [0, time]",
+    ];
+    for plain in plain {
+        assert!(!reaches_reader(plain), "{plain}");
+    }
+}
+
 #[test]
 fn match_paths_count_only_matching_siblings_at_each_level() {
     use crate::{PropGroup, Property};
