@@ -181,6 +181,12 @@ pub fn box_radii(sigma: f64, n: usize) -> Vec<usize> {
     (0..n as i64).map(|i| (((if i < m { wl } else { wu }) - 1) / 2).max(0) as usize).collect()
 }
 
+/// True for a sigma so small that [`gaussian_blur`]'s boxes are all one pixel wide: it returns the
+/// image as it is (#3812).
+pub fn boxes_are_identity(sigma: f64) -> bool {
+    box_radii(sigma, 3).iter().all(|&r| r == 0)
+}
+
 /// Separable box blur with given radii, `iterations` passes.
 pub fn box_blur(img: &Image, rx: usize, ry: usize, iterations: usize, repeat: bool) -> Image {
     let n = iterations.max(1);
