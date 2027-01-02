@@ -1,5 +1,6 @@
 use super::*;
 use crate::dock::{Floating, Layout, Node, StackEntry, WorkspaceExt as _};
+use crate::panels::{project, timeline};
 use craft_behavior::dock::Action;
 use craft_behavior::dock::SplitSize;
 use craft_behavior::flow::Axis;
@@ -341,6 +342,89 @@ fn timeline_outline_width_survives_restart_and_can_reset_to_automatic() {
         assert_eq!(restored.timeline.outline_width, width);
         assert!(!reloaded.has_changes(&restored));
     }
+}
+
+#[test]
+fn panel_columns_survive_restart_and_can_reset_to_the_defaults() {
+    let config = MemoryConfig::default();
+    let mut ui = UiState::default();
+    let mut store = WorkspaceStore::load(Some(&config), &mut ui);
+
+    timeline::set_column(&mut ui.timeline, "comment", true).unwrap();
+    timeline::set_column(&mut ui.timeline, "label", false).unwrap();
+    timeline::set_column(&mut ui.timeline, "modes", true).unwrap();
+    timeline::set_column_width(&mut ui.timeline, "comment", Some(210.0)).unwrap();
+    timeline::move_column(&mut ui.timeline, "parent", Some("name")).unwrap();
+    project::set_column(&mut ui.project_columns, "comment", true);
+    project::move_column(&mut ui.project_columns, "comment", Some("type")).unwrap();
+    project::set_column_width(&mut ui, "type", Some(130.0)).unwrap();
+    ui.project_sort = "label".into();
+    ui.project_sort_desc = true;
+    ui.project_name_w = Some(280.0);
+
+    for (expected, in_file) in [(ui, true), (UiState::default(), false)] {
+        assert!(store.save(Some(&config), &expected).unwrap());
+        assert_eq!(config.read(FILE).unwrap().contains("panel_columns"), in_file, "the file holds only what differs from the defaults");
+        let mut restored = UiState::default();
+        let reloaded = WorkspaceStore::load(Some(&config), &mut restored);
+        assert_eq!(reloaded.error, None);
+        assert_eq!(restored.timeline.columns, expected.timeline.columns);
+        assert_eq!(restored.timeline.show_modes, expected.timeline.show_modes);
+        assert_eq!(restored.timeline.column_widths, expected.timeline.column_widths);
+        assert_eq!(restored.timeline.column_order, expected.timeline.column_order);
+        assert_eq!(restored.project_columns, expected.project_columns);
+        assert_eq!((restored.project_sort.as_str(), restored.project_sort_desc), (expected.project_sort.as_str(), expected.project_sort_desc));
+        assert_eq!(restored.project_name_w, expected.project_name_w);
+        assert_eq!(restored.project_col_widths, expected.project_col_widths);
+        assert!(!reloaded.has_changes(&restored));
+    }
+}
+
+/// A newer version's file, or one edited by hand: what this version can't use falls back, and
+/// the layout and the values it knows apply.
+#[test]
+fn unknown_columns_and_unusable_widths_do_not_cost_the_layout() {
+    let config = MemoryConfig::default();
+    let layout = UiState { dock: minimal(), ..Default::default() };
+    let mut file = serde_json::to_value(Snapshot::capture(&layout)).unwrap();
+    // 1e39 is a JSON number beyond an f32: it reads as infinity.
+    file["panel_columns"] = serde_json::json!({
+        "timeline_columns": ["num", "name", "hologram", 7],
+        "timeline_show_modes": "yes",
+        "timeline_column_widths": {"comment": 1e39, "in": 1e9, "out": -5.0, "hologram": 80.0, "duration": 90.0, "stretch": "wide", "parent": null},
+        "timeline_column_order": ["hologram", "parent", {}, "parent", "num"],
+        "project_columns": ["comment", "hologram", "comment", null, "type"],
+        "project_sort": "hologram",
+        "project_sort_desc": true,
+        "project_name_width": 1e39,
+        "project_column_widths": {"type": 1e39, "size": 1e9, "hologram": 80.0, "fps": 90.0, "comment": [80.0]},
+    });
+    config.write(FILE, &file.to_string()).unwrap();
+    let mut ui = UiState::default();
+    let store = WorkspaceStore::load(Some(&config), &mut ui);
+    assert_eq!(store.error, None);
+    assert_eq!(ui.dock, layout.dock);
+
+    let tl = &ui.timeline;
+    assert_eq!(tl.columns.iter().collect::<Vec<_>>(), ["num"]);
+    assert!(!tl.show_modes);
+    assert_eq!(tl.column_order, ["parent", "num"]);
+    assert_eq!(tl.column_widths.keys().collect::<Vec<_>>(), ["duration", "in", "out"]);
+    assert_eq!(tl.column_widths["duration"], 90.0);
+    assert!(tl.column_widths["in"] < 1e9 && tl.column_widths["out"] > 0.0, "clamped to what a drag allows");
+    assert_eq!(ui.project_columns, ["comment", "type"]);
+    assert_eq!(ui.project_col_widths.keys().collect::<Vec<_>>(), ["fps", "size"]);
+    assert_eq!(ui.project_col_widths["fps"], 90.0);
+    assert!(ui.project_col_widths["size"] < 1e9, "clamped to what a drag allows");
+    assert_eq!((ui.project_sort.as_str(), ui.project_sort_desc), ("name", false));
+    assert_eq!(ui.project_name_w, None);
+    assert!(!store.has_changes(&ui), "opening the file doesn't rewrite it");
+
+    file["panel_columns"] = "hologram".into();
+    config.write(FILE, &file.to_string()).unwrap();
+    let mut ui = UiState::default();
+    assert_eq!(WorkspaceStore::load(Some(&config), &mut ui).error, None);
+    assert_eq!((&ui.dock, &ui.timeline.columns), (&layout.dock, &default_tl_columns()));
 }
 
 #[test]

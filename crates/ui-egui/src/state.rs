@@ -633,7 +633,7 @@ impl Default for TimelineState {
     }
 }
 
-fn default_project_sort() -> String {
+pub fn default_project_sort() -> String {
     "name".into()
 }
 
