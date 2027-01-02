@@ -795,6 +795,7 @@ pub struct GpuContext {
     upload_staging: crate::upload::Staging,
     upload_budget: std::sync::atomic::AtomicUsize,
     upload_full_warned: std::sync::atomic::AtomicBool,
+    too_large_warned: std::sync::atomic::AtomicBool,
     pool: Arc<Mutex<Pool>>,
     /// CPU ↔ GPU traffic (diagnostics: `bench --gpu`).
     pub(crate) transfers: Transfers,
@@ -1141,6 +1142,7 @@ impl GpuContext {
             upload_staging: Default::default(),
             upload_budget: std::sync::atomic::AtomicUsize::new(memcap.upload_budget()),
             upload_full_warned: Default::default(),
+            too_large_warned: Default::default(),
             pool,
             staging: Default::default(),
             transfers: Default::default(),
@@ -1541,6 +1543,7 @@ impl GpuContext {
         let required_limits = wgpu::Limits {
             max_texture_dimension_2d: limits.max_texture_dimension_2d.min(16384),
             max_buffer_size: limits.max_buffer_size,
+            max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
             ..wgpu::Limits::default()
         };
         let (device, queue) = adapter.request_device(&device_descriptor(required_limits)).await.map_err(|e| match by_name {
@@ -1695,6 +1698,7 @@ impl GpuContext {
             upload_staging: Default::default(),
             upload_budget: std::sync::atomic::AtomicUsize::new(self.upload_budget()),
             upload_full_warned: Default::default(),
+            too_large_warned: Default::default(),
             pool: self.pool.clone(),
             staging: Default::default(),
             transfers: Default::default(),
@@ -1731,6 +1735,39 @@ impl GpuContext {
 
     pub(crate) fn fits(&self, w: u32, h: u32) -> bool {
         w > 0 && h > 0 && w <= self.max_dim && h <= self.max_dim
+    }
+
+    /// Whether a kernel can read a storage buffer of `size` bytes. Binding a larger one is an error that
+    /// ends GPU rendering for the session (#5375).
+    fn binds(&self, size: u64) -> bool {
+        let limits = self.device.limits();
+        let limit = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
+        if size > limit {
+            self.warn_too_large(size, limit);
+        }
+        size <= limit
+    }
+
+    /// Say why a render is slow: the CPU draws layers that need a storage buffer of `size` bytes when the
+    /// device can bind `limit`. Once per device, not for every frame.
+    pub(crate) fn warn_too_large(&self, size: u64, limit: u64) {
+        if !self.too_large_warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            log::warn!(
+                target: "effectcraft_gpu",
+                "gpu {}: layers that need a buffer over this device's limit of {} MiB render on the CPU ({} MiB here)",
+                self.name,
+                limit >> 20,
+                size.div_ceil(1 << 20)
+            );
+        }
+    }
+
+    /// The bytes of a row, and of all rows, that [`Enc::image_rows`] makes of a `w` × `h` image. `None` when
+    /// the device can't bind a buffer of that size.
+    pub(crate) fn image_rows_size(&self, w: u32, h: u32) -> Option<(u32, u64)> {
+        let row = (w * 16).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let size = u64::from(row) * u64::from(h);
+        self.binds(size).then_some((row, size))
     }
 
     /// A new (zeroed) texture of its own (not pooled).
@@ -2060,7 +2097,8 @@ pub(crate) struct Enc<'g> {
     enc: Option<(wgpu::CommandEncoder, u64)>,
     last_submit: Option<wgpu::SubmissionIndex>,
     pending: usize,
-    /// A dispatch named a kernel the device doesn't have (see [`Enc::take_missing`]).
+    /// A dispatch named a kernel the device doesn't have, or an image didn't fit in a buffer
+    /// (see [`Enc::take_missing`]).
     missing: bool,
     /// A speculative effect must decline instead of downloading pixels that a
     /// fallback may need to download again.
@@ -2130,7 +2168,8 @@ impl<'g> Enc<'g> {
     }
 
     /// Whether a dispatch since the last call named a kernel the device doesn't have (one
-    /// that failed to build): its output is wrong, and the effect must render on the CPU.
+    /// that failed to build), or lacks an image too large for [`Enc::image_rows`]: its output is
+    /// wrong, and the effect must render on the CPU.
     pub(crate) fn take_missing(&mut self) -> bool {
         std::mem::take(&mut self.missing)
     }
@@ -2535,19 +2574,34 @@ impl<'g> Enc<'g> {
         None
     }
 
-    /// A data buffer for kernels that read tables (curves).
-    pub fn data(&self, v: &[f32]) -> wgpu::Buffer {
-        self.g.buffer_init(Some("data"), &float_bytes(v), wgpu::BufferUsages::STORAGE)
+    /// A data buffer for kernels that read tables (curves). A table larger than the device can bind
+    /// counts as missing, as in [`Enc::image_rows`]; the compositor uses [`Enc::try_data`].
+    pub fn data(&mut self, v: &[f32]) -> wgpu::Buffer {
+        self.try_data(v).unwrap_or_else(|| {
+            self.missing = true;
+            self.g.dummy_buf.clone()
+        })
+    }
+
+    /// [`Enc::data`], or `None` for more than the device can bind.
+    pub(crate) fn try_data(&self, v: &[f32]) -> Option<wgpu::Buffer> {
+        let bytes = float_bytes(v);
+        self.g.binds(bytes.len() as u64).then(|| self.g.buffer_init(Some("data"), &bytes, wgpu::BufferUsages::STORAGE))
     }
 
     /// Copy an image into a storage buffer (RGBA f32 rows) for kernels that read a third image
-    /// through `data`: (buffer, row length in pixels).
+    /// through `data`: (buffer, row length in pixels). An image too large for that
+    /// ([`GpuContext::image_rows_size`]) counts as missing: effects then render on the CPU
+    /// ([`Enc::take_missing`]), and the compositor asks before it gets here.
     pub fn image_rows(&mut self, img: &GpuImage) -> (wgpu::Buffer, u32) {
+        let Some((row, size)) = self.g.image_rows_size(img.width, img.height) else {
+            self.missing = true;
+            return (self.g.dummy_buf.clone(), 1);
+        };
         self.uses(img);
-        let row = (img.width * 16).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let buf = self.g.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("image rows"),
-            size: row as u64 * img.height as u64,
+            size,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -2562,12 +2616,21 @@ impl<'g> Enc<'g> {
         (buf, row / 16)
     }
 
-    /// A read-only storage buffer holding `bytes` (padded to 16 bytes).
-    pub fn bytes(&self, mut bytes: Vec<u8>) -> wgpu::Buffer {
+    /// A read-only storage buffer holding `bytes` (padded to 16 bytes). More than the device can bind
+    /// count as missing, as in [`Enc::image_rows`]; the compositor uses [`Enc::try_bytes`].
+    pub fn bytes(&mut self, bytes: Vec<u8>) -> wgpu::Buffer {
+        self.try_bytes(bytes).unwrap_or_else(|| {
+            self.missing = true;
+            self.g.dummy_buf.clone()
+        })
+    }
+
+    /// [`Enc::bytes`], or `None` for more than the device can bind.
+    pub(crate) fn try_bytes(&self, mut bytes: Vec<u8>) -> Option<wgpu::Buffer> {
         while bytes.len() < 16 || !bytes.len().is_multiple_of(4) {
             bytes.push(0);
         }
-        self.g.buffer_init(Some("data"), &bytes, wgpu::BufferUsages::STORAGE)
+        self.g.binds(bytes.len() as u64).then(|| self.g.buffer_init(Some("data"), &bytes, wgpu::BufferUsages::STORAGE))
     }
 
     /// Convert to the viewer's premultiplied RGBA8 texture (egui-wgpu's native texture format),

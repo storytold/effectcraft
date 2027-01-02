@@ -333,7 +333,12 @@ fn raster_into(e: &mut Enc, s: &Scene) -> Option<(wgpu::Texture, wgpu::Texture)>
     for (out, count) in checked_counts.iter_mut().zip(counts) {
         *out = u64::try_from(count).ok()?;
     }
-    let expected_sizes = packed_bytes(checked_counts, limits.max_uniform_buffer_binding_size, limits.max_storage_buffer_binding_size, limits.max_buffer_size)?;
+    let (storage_limit, buffer_limit) = (limits.max_storage_buffer_binding_size, limits.max_buffer_size);
+    let Some(expected_sizes) = packed_bytes(checked_counts, limits.max_uniform_buffer_binding_size, storage_limit, buffer_limit) else {
+        let needed = packed_bytes(checked_counts, u64::MAX, u64::MAX, u64::MAX)?.into_iter().max()?;
+        g.warn_too_large(needed, storage_limit.min(buffer_limit));
+        return None;
+    };
     let bufs = pack(s);
     if bufs.iter().zip(expected_sizes).any(|(bytes, expected)| bytes.len() as u64 != expected) {
         return None;
@@ -952,21 +957,21 @@ pub(crate) fn sky(e: &mut Enc, sky: &effectcraft_render::three_d::SkyDraw, canva
 }
 
 /// Wireframe-quality layer outlines: `canvas` with `pixels` set to opaque white
-/// ([`effectcraft_render::Renderer::wireframe_pixels`]).
-pub(crate) fn wireframe(e: &mut Enc, canvas: &GpuImage, pixels: &[(u32, u32)]) -> GpuImage {
+/// ([`effectcraft_render::Renderer::wireframe_pixels`]). `None` = draw them on the CPU.
+pub(crate) fn wireframe(e: &mut Enc, canvas: &GpuImage, pixels: &[(u32, u32)]) -> Option<GpuImage> {
     e.uses(canvas);
     let out = e.image(canvas.width, canvas.height);
     e.copy_into(canvas, &out, 0, 0);
     if pixels.is_empty() {
-        return out;
+        return Some(out);
     }
     let table: Vec<u8> = pixels.iter().flat_map(|&(x, y)| [x as f32, y as f32, 0.0, 0.0]).flat_map(f32::to_le_bytes).collect();
-    let table = e.bytes(table);
+    let table = e.try_bytes(table)?;
     let ov = out.texture.create_view(&Default::default());
     let b = Binds { bufs: [None, None, None, Some(&table), None, None, None], out: Some(&ov), ..Default::default() };
     let n = pixels.len() as u32;
     dispatch(e, "wire", [n, 0, 0, 0], [0.0; 4], b, (n.div_ceil(64), 1));
-    out
+    Some(out)
 }
 
 #[cfg(test)]

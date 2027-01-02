@@ -265,7 +265,10 @@ fn draw_layer_on(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas
     }
     if r.quality(layer) == Quality::Wireframe {
         // The layer's bounds as a one-pixel outline (the CPU's pixels).
-        *canvas = crate::adv3d::wireframe(e, canvas, &r.wireframe_pixels(ctx, layer, (canvas.width, canvas.height)));
+        match crate::adv3d::wireframe(e, canvas, &r.wireframe_pixels(ctx, layer, (canvas.width, canvas.height))) {
+            Some(img) => *canvas = img,
+            None => return on_cpu(e, canvas, |img| r.draw_layer_cpu(ctx, layer, img)),
+        }
         return Some(());
     }
     let opacity = r.layer_opacity(ctx, layer);
@@ -310,6 +313,10 @@ fn draw_layer_on(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas
     // (a Dissolve body averaged first, then dissolved once) as on the CPU.
     let bl = styles::blending(ctx, layer);
     let (w, h) = (canvas.width, canvas.height);
+    if st.passes.iter().any(|(_, m)| matches!(m.coverage, styles::PassCoverage::BodyGap)) && e.g.image_rows_size(w, h).is_none() {
+        // (`ops::blend_beside` reads the backdrop's rows)
+        return on_cpu(e, canvas, |img| r.draw_layer_cpu(ctx, layer, img));
+    }
     let pl = r.styled_placement(ctx, layer, &st);
     let mut passes = Vec::with_capacity(st.passes.len());
     for ((b, m), at) in st.passes.iter().zip(pl.passes) {
@@ -531,6 +538,10 @@ fn draw_adjustment(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canv
     let opacity = r.layer_opacity(ctx, layer);
     let Some(foot) = r.adjustment_footprint(ctx, layer) else { return Some(()) };
     let (w, h) = (canvas.width, canvas.height);
+    if layer.blend_mode == BlendMode::Normal {
+        // (`ops::adjust_mix` reads the matte's rows)
+        e.g.image_rows_size(w, h)?;
+    }
     let matte = place(e, r, ctx, layer, &foot, &e.zeros(w, h), BlendMode::Normal, 1.0, None)?;
     let matte = track_matte(e, r, ctx, layer, matte, None)?;
     let pipe = r.pipe();
