@@ -354,15 +354,19 @@ impl Session {
     /// Write new results into the project and move the CTI to the last analysed frame; drop the
     /// job once it finished. Frontends call this every frame while tracking.
     pub fn poll_track(&mut self) -> bool {
-        let Some(job) = &self.track_job else { return false };
+        let Some(job) = self.track_job.take() else { return false };
+        let comp = job.comp;
         let (frames, finished) = job.take_new();
         let changed = !frames.is_empty();
         if changed {
-            write_frames(Arc::make_mut(&mut self.project), job, &frames);
-            if self.state.active_comp == Some(job.comp)
+            self.edit_without_undo(|p| write_frames(p, &job, &frames));
+        }
+        self.track_job = Some(job);
+        if changed {
+            if self.state.active_comp == Some(comp)
                 && let Some(last) = frames.last()
             {
-                self.state.times.insert(job.comp, last.comp_time);
+                self.state.times.insert(comp, last.comp_time);
             }
             self.bump();
         }
