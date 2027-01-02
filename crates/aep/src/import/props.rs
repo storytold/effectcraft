@@ -39,6 +39,8 @@ pub(crate) enum Kind {
     EffectPopup(u32),
     /// An effect checkbox: stored 1.0 when on.
     EffectBool,
+    /// An effect mask path reference: 0 = None, 1+ = 1-based mask index.
+    EffectMask,
     /// Time Remapping: source seconds, as stored (319, 354).
     TimeRemap,
     /// A one-component value used as stored (shape sizes in pixels, percentages, degrees).
@@ -65,11 +67,16 @@ impl Kind {
         }
     }
 
+    /// Whether a property is discrete (checkbox, popup, mask index) and always holds between keys.
+    fn is_discrete(self) -> bool {
+        matches!(self, Kind::EffectBool | Kind::EffectPopup(_) | Kind::EffectMask)
+    }
+
     /// Whether a bezier ease of this kind can be imported. The ease of effect colours is only
-    /// sampled as speed 0 / influence 0 (598, handled in [`import_keys`]); popups and checkboxes
-    /// have no ease.
+    /// sampled as speed 0 / influence 0 (598, handled in [`import_keys`]); discrete parameters
+    /// (popups, checkboxes, masks) have no ease.
     fn ease_decoded(self) -> bool {
-        !matches!(self, Kind::EffectColor | Kind::EffectPopup(_) | Kind::EffectBool)
+        !matches!(self, Kind::EffectColor | Kind::EffectPopup(_) | Kind::EffectBool | Kind::EffectMask)
     }
 
     /// The value as the project stores it; `None` when a needed component is missing or not a
@@ -98,6 +105,7 @@ impl Kind {
                 Value::Enum(i as u32 - 1)
             }
             Kind::EffectBool => Value::Bool(g(0)? != 0.0),
+            Kind::EffectMask => Value::Scalar(g(0).filter(|v| *v >= 0.0)?.round()),
             Kind::TimeRemap | Kind::Number => Value::Scalar(g(0)?),
             Kind::Vec2 => Value::Vec2([g(0)?, g(1)?]),
             Kind::Vec3Percent => Value::Vec3([g(0)?, g(1)?, g(2).unwrap_or(100.0)]),
@@ -380,10 +388,14 @@ fn key_eases(key: &AepKey<'_>, kind: Kind) -> Option<(Vec<Ease>, Vec<Ease>)> {
     }
 }
 
-/// Keyframes of `node` into `prop`. Leaves `prop` untouched when no key is readable.
+/// Keyframes of `node` into `prop`. Leaves `prop` untouched when no key is readable and reports
+/// an unreadable keyframe list.
 pub(crate) fn import_keys(node: &AepProp<'_, '_>, kind: Kind, layer_name: &str, name: &str, tm: &TimeMap, prop: &mut EcProp, col: &mut Collector) {
     let what = format!("{layer_name}: {name}");
-    let Some(list) = node.keys() else { return };
+    let Some(list) = node.keys() else {
+        col.lose_with(LossCategory::DamagedData, || format!("{what}: keyframe list is unreadable"));
+        return;
+    };
     let scale = node.time_scale().filter(|s| *s != 0).unwrap_or(tm.timescale);
     let mut keys: Vec<Keyframe> = Vec::new();
     for rec in list.keyframes() {
@@ -396,8 +408,13 @@ pub(crate) fn import_keys(node: &AepProp<'_, '_>, kind: Kind, layer_name: &str, 
             continue;
         };
         let mut key = Keyframe::new(tm.units(i64::from(units), scale), value);
-        key.in_interp = interp(rec.interpolation_in(), col, &what);
-        key.out_interp = interp(rec.interpolation_out(), col, &what);
+        if kind.is_discrete() {
+            key.in_interp = Interp::Hold;
+            key.out_interp = Interp::Hold;
+        } else {
+            key.in_interp = interp(rec.interpolation_in(), col, &what);
+            key.out_interp = interp(rec.interpolation_out(), col, &what);
+        }
         if let Some(spatial) = rec.spatial() {
             // The switch is 1 for automatic spatial tangents (EffectCraft computes them) and 0
             // once the tangents were set by hand.

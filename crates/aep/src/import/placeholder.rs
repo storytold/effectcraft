@@ -115,7 +115,7 @@ pub(crate) fn placeholder(
         col.placeholder_cost = cost;
         let mut prop = Property::new(ids.alloc(), &param_id(p), p.name.trim(), default).with_ui(ui);
         prop.spatial = p.kind == ParamKind::Point;
-        prop.hold_only = matches!(p.kind, ParamKind::Checkbox | ParamKind::Popup | ParamKind::Layer);
+        prop.hold_only = matches!(p.kind, ParamKind::Checkbox | ParamKind::Popup | ParamKind::Layer | ParamKind::Path);
         match kind {
             Some(kind) => {
                 fill(p, &mut prop, kind, cx, (&here, &label), col);
@@ -142,6 +142,7 @@ fn shape(p: &EffectParam<'_, '_>, size: (u32, u32)) -> Option<(Option<Kind>, Par
         ParamKind::Color => (Kind::EffectColor, ParamUi::Color, Value::Color([0.0, 0.0, 0.0, 1.0])),
         ParamKind::Point => (Kind::EffectPoint(f64::from(size.0), f64::from(size.1)), ParamUi::Point, Value::Vec2([0.0, 0.0])),
         ParamKind::Layer => return Some((None, ParamUi::Layer, Value::Layer(None))),
+        ParamKind::Path => (Kind::EffectMask, ParamUi::Mask, Value::Scalar(0.0)),
         ParamKind::Popup => {
             // The file's items, separators (`(-`) included: After Effects counts them.
             let options: Vec<String> = match &p.items {
@@ -199,11 +200,6 @@ fn fill(p: &EffectParam<'_, '_>, prop: &mut Property, kind: Kind, cx: &LayerCtx<
     }
     if p.is_animated() {
         let Some(stored) = p.stored() else { return };
-        if kind == Kind::EffectBool {
-            // Keys on a checkbox are not sampled by the corpus.
-            col.lose(LossCategory::Effects, format!("{here}: the keyframes of parameter {label} are not kept (not decoded)"));
-            return;
-        }
         let before = prop.keys.len();
         import_keys(&stored, kind, cx.layer, &p.match_name, cx.tm, prop, col);
         if prop.keys.len() == before {
@@ -213,6 +209,13 @@ fn fill(p: &EffectParam<'_, '_>, prop: &mut Property, kind: Kind, cx: &LayerCtx<
     }
     let value = match (p.stored(), p.recorded_value()) {
         (Some(_), Some(v)) => v,
+        (Some(stored), None) if p.kind == ParamKind::Path => match stored.static_value().and_then(|v| v.first().copied()) {
+            Some(v) => ParamValue::Number(v),
+            None => {
+                col.lose(LossCategory::DamagedData, format!("{here}: parameter {label} holds an unreadable value"));
+                return;
+            }
+        },
         (Some(_), None) => {
             col.lose(LossCategory::DamagedData, format!("{here}: parameter {label} holds an unreadable value"));
             return;

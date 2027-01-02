@@ -7,6 +7,7 @@ mod aepx;
 mod ai_mask;
 mod blend_modes;
 mod bounds;
+mod bridge;
 mod cameras;
 mod cases;
 mod color_lut;

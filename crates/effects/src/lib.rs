@@ -1072,7 +1072,7 @@ pub fn instantiate(spec: &EffectSpec, ids: &mut Ids, instance_name: &str, layer_
         if matches!(ps.ui, ParamUi::Point) {
             pr.spatial = true;
         }
-        if matches!(ps.ui, ParamUi::Checkbox | ParamUi::Popup { .. } | ParamUi::Layer) {
+        if matches!(ps.ui, ParamUi::Checkbox | ParamUi::Popup { .. } | ParamUi::Layer | ParamUi::Mask) {
             pr.hold_only = true;
         }
         // (the channels an effect reads: not animatable, as in After Effects)

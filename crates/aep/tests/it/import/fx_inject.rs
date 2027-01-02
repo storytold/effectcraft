@@ -51,6 +51,7 @@ fn kind_code(k: ParamKind) -> u8 {
         ParamKind::NoData => 9,
         ParamKind::FloatSlider => 10,
         ParamKind::ArbitraryData => 11,
+        ParamKind::Path => 12,
         ParamKind::GroupStart => 13,
         ParamKind::GroupEnd => 14,
         ParamKind::Button => 15,

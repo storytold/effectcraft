@@ -49,9 +49,10 @@ pub(crate) fn import_puppet<'f, 'a>(
     target: &mut PropGroup,
     col: &mut Collector,
 ) {
-    let shown = fx.display_name().unwrap_or_else(|| fx.match_name().to_string());
+    let spec = effectcraft_effects::find(effectcraft_effects::puppet::ID);
+    let shown = crate::import::effects::effect_display_name(fx, spec);
     let here = format!("{}: '{}' effect '{shown}' ({MATCH_NAME})", cx.comp, cx.layer);
-    let Some(spec) = effectcraft_effects::find(effectcraft_effects::puppet::ID) else {
+    let Some(spec) = spec else {
         col.lose(LossCategory::Effects, format!("{}: '{}' has the effect '{shown}' ({MATCH_NAME})", cx.comp, cx.layer));
         return;
     };

@@ -55,6 +55,47 @@ pub fn mix_comp(project: &Project, footage: &dyn FootageSource, expr: Option<&dy
     out
 }
 
+/// Mixes `frames` stereo sample frames of a precomposition layer's audio from comp time `start`
+/// at `rate` Hz (for audio-driven effects such as Audio Spectrum and Audio Waveform).
+///
+/// Matches [`crate::fx_host::FxHost::audio`]'s footage behavior: ignores the layer's mute switch
+/// and `[in_point, out_point)` trimming so a muted precomp layer can still drive an effect, while
+/// respecting `layer_time` (start offset, time stretch, and reverse). Returns `None` for non-comp
+/// layers, invalid rates/speeds, or cyclic/self-referencing compositions.
+pub(crate) fn mix_comp_layer(ctx: &EvalCtx<'_>, footage: &dyn FootageSource, layer: &Layer, start: Tick, frames: usize, rate: u32) -> Option<Vec<f32>> {
+    if rate == 0 || frames == 0 {
+        return None;
+    }
+    let LayerSource::Comp { item } = &layer.source else { return None };
+    if *item == ctx.comp_id || ctx.project.comp_contains(*item, ctx.comp_id) {
+        return None;
+    }
+    let speed = 100.0 / layer.effective_stretch();
+    let aspeed = speed.abs();
+    if aspeed.is_nan() || aspeed > MAX_SPEED * (1.0 + 1e-9) {
+        return None;
+    }
+    let backwards = speed < 0.0;
+    let env = MixEnv { project: ctx.project, footage, expr: ctx.expr, comp_id: ctx.comp_id, comp: ctx.comp, rate, depth: 0 };
+    let i0 = start.to_units_floor(i64::from(rate));
+    let piece = (((MAX_READ - 4) as f64 / aspeed) as usize).clamp(1, frames);
+    let mut out = vec![0.0f32; frames * 2];
+    let mut p0 = 0usize;
+    while p0 < frames {
+        let p1 = p0.saturating_add(piece).min(frames);
+        let origin = sample_tick(i0.saturating_add((if backwards { p1 } else { p0 }) as i64), rate);
+        let run = env.source_run(layer, layer.layer_time(origin), p1 - p0, aspeed)?;
+        for (i, f) in run.as_chunks::<2>().0.iter().take(p1 - p0).enumerate() {
+            let k = if backwards { (p1 - 1).saturating_sub(i) } else { p0 + i };
+            if let Some(o) = out.get_mut(k * 2..k * 2 + 2) {
+                o.copy_from_slice(f);
+            }
+        }
+        p0 = p1;
+    }
+    Some(out)
+}
+
 /// Whether the comp has anything audible (footage with audio, a sound generator, or a precomp
 /// that has).
 pub fn comp_has_audio(project: &Project, comp: ItemId) -> bool {
@@ -919,5 +960,112 @@ mod tests {
         }
         let (worst, _) = stretch_error(-100.0, 48_000);
         assert!(worst < 1e-5, "stretch -100%: error {worst}");
+    }
+
+    #[test]
+    fn mix_comp_layer_reads_nested_and_muted_precomps_and_rejects_cycles() {
+        let mut p = Project::default();
+        let f = Footage {
+            path: "tone.wav".into(),
+            kind: FootageKind::Audio,
+            has_audio: true,
+            frame_rate: FrameRate::new(25, 1),
+            duration: Tick::from_seconds_f64(10.0),
+            ..Default::default()
+        };
+        let fid = p.add_item("tone.wav", effectcraft_color::Label::SeaFoam, None, ItemKind::Footage(f));
+        let base = Comp::new(64, 64, FrameRate::new(25, 1), Tick::from_seconds_f64(4.0));
+
+        // Inner comp holds audio footage starting at 0 s.
+        let tone_layer = build::layer(&mut p, &base, "tone", LayerSource::Footage { item: fid }, (0, 0), None);
+        let mut inner = base.clone();
+        inner.layers = vec![tone_layer].into();
+        let inner_id = p.add_item("Inner", effectcraft_color::Label::Sandstone, None, ItemKind::Comp(inner.into()));
+
+        // Middle comp wraps inner comp (tests 2-level nesting).
+        let mid_pre = build::layer(&mut p, &base, "inner_pre", LayerSource::Comp { item: inner_id }, (64, 64), None);
+        let mut mid = base.clone();
+        mid.layers = vec![mid_pre].into();
+        let mid_id = p.add_item("Mid", effectcraft_color::Label::Sandstone, None, ItemKind::Comp(mid.into()));
+
+        // Outer comp has a muted precomp layer shifted by +0.5 s.
+        let mut outer_pre = build::layer(&mut p, &base, "mid_pre", LayerSource::Comp { item: mid_id }, (64, 64), None);
+        outer_pre.switches.audio = false;
+        outer_pre.start_time = Tick::from_seconds_f64(0.5);
+        let mut outer = base.clone();
+        outer.layers = vec![outer_pre.clone()].into();
+        let outer_id = p.add_item("Outer", effectcraft_color::Label::Sandstone, None, ItemKind::Comp(outer.clone().into()));
+
+        let rate = 8000u32;
+        let ctx = EvalCtx::new(&p, outer_id, &outer, Tick::from_seconds_f64(1.0));
+        // At comp time 1.0 s with start_time 0.5 s, layer time is 0.5 s inside Mid -> Inner -> Tone.
+        let got = mix_comp_layer(&ctx, &Dc, &outer_pre, Tick::from_seconds_f64(1.0), 400, rate).expect("precomp audio");
+        assert_eq!(got.len(), 800);
+        assert!((got[0] - 0.25).abs() < 1e-6 && (got[1] + 0.25).abs() < 1e-6, "got {:?}", &got[..2]);
+        // Before the shifted precomp starts (comp time 0.2 s -> inner time -0.3 s), Dc returns silence.
+        let before = mix_comp_layer(&ctx, &Dc, &outer_pre, Tick::from_seconds_f64(0.2), 200, rate).expect("precomp audio before start");
+        assert!(before.iter().all(|s| *s == 0.0), "expected silence before shifted precomp start");
+
+        // Self-reference and cycle return None without recursing.
+        let self_layer = build::layer(&mut p, &base, "self", LayerSource::Comp { item: outer_id }, (64, 64), None);
+        {
+            let ctx = EvalCtx::new(&p, outer_id, &outer, Tick::from_seconds_f64(1.0));
+            assert!(mix_comp_layer(&ctx, &Dc, &self_layer, Tick::ZERO, 100, rate).is_none());
+        }
+
+        let mut cyc_a = base.clone();
+        let cyc_a_id = p.add_item("CycA", effectcraft_color::Label::Sandstone, None, ItemKind::Comp(cyc_a.clone().into()));
+        let mut cyc_b = base.clone();
+        cyc_b.layers = vec![build::layer(&mut p, &base, "to_a", LayerSource::Comp { item: cyc_a_id }, (64, 64), None)].into();
+        let cyc_b_id = p.add_item("CycB", effectcraft_color::Label::Sandstone, None, ItemKind::Comp(cyc_b.into()));
+        let cyc_layer = build::layer(&mut p, &base, "to_b", LayerSource::Comp { item: cyc_b_id }, (64, 64), None);
+        cyc_a.layers = vec![cyc_layer.clone()].into();
+        p.item_mut(cyc_a_id).unwrap().kind = ItemKind::Comp(cyc_a.clone().into());
+        let cyc_ctx = EvalCtx::new(&p, cyc_a_id, &cyc_a, Tick::ZERO);
+        assert!(mix_comp_layer(&cyc_ctx, &Dc, &cyc_layer, Tick::ZERO, 100, rate).is_none());
+    }
+
+    #[test]
+    fn audio_spectrum_renders_from_precomp_audio() {
+        let mut p = Project::default();
+        let f = Footage {
+            path: "tone.wav".into(),
+            kind: FootageKind::Audio,
+            has_audio: true,
+            frame_rate: FrameRate::new(25, 1),
+            duration: Tick::from_seconds_f64(5.0),
+            ..Default::default()
+        };
+        let fid = p.add_item("tone.wav", effectcraft_color::Label::SeaFoam, None, ItemKind::Footage(f));
+        let base = Comp::new(128, 64, FrameRate::new(25, 1), Tick::from_seconds_f64(2.0));
+        let tone_layer = build::layer(&mut p, &base, "tone", LayerSource::Footage { item: fid }, (0, 0), None);
+        let mut inner = base.clone();
+        inner.layers = vec![tone_layer].into();
+        let inner_id = p.add_item("AudioComp", effectcraft_color::Label::Sandstone, None, ItemKind::Comp(inner.into()));
+
+        let mut outer = base.clone();
+        let pre = build::layer(&mut p, &base, "pre", LayerSource::Comp { item: inner_id }, (128, 64), None);
+        let pre_id = pre.id;
+        let solid_id = p.add_item(
+            "S",
+            effectcraft_color::Label::Red,
+            None,
+            ItemKind::Solid(effectcraft_project::Solid { color: [0.0, 0.0, 0.0], width: 128, height: 64, pixel_aspect: 1.0 }),
+        );
+        let mut spec_layer = build::layer(&mut p, &base, "spec", LayerSource::Solid { item: solid_id }, (128, 64), None);
+        let spec = effectcraft_effects::find("ec.generate.audiospectrum").expect("audio spectrum effect");
+        let mut ids = build::Ids(&mut p.next_id);
+        let mut fx = effectcraft_effects::instantiate(spec, &mut ids, spec.name, [128.0, 64.0]);
+        fx.prop_mut("audioLayer").expect("audioLayer").value = effectcraft_keyframe::Value::Layer(Some(pre_id.0));
+        fx.prop_mut("maximumHeight").expect("maximumHeight").value = effectcraft_keyframe::Value::Scalar(200.0);
+        fx.prop_mut("thickness").expect("thickness").value = effectcraft_keyframe::Value::Scalar(4.0);
+        spec_layer.props.sub_mut("effects").expect("effects").children.push(Node::Group(fx));
+        outer.layers = vec![spec_layer, pre].into();
+        let outer_id = p.add_item("Outer", effectcraft_color::Label::Sandstone, None, ItemKind::Comp(outer.clone().into()));
+
+        let t = Tick::from_seconds_f64(0.5);
+        let with_audio = crate::Renderer::new(&p, &Tone, crate::RenderOpts::default()).comp_frame(outer_id, t);
+        let with_silence = crate::Renderer::new(&p, &crate::NoFootage, crate::RenderOpts::default()).comp_frame(outer_id, t);
+        assert_ne!(with_audio.data, with_silence.data, "Audio Spectrum should respond to precomp audio");
     }
 }

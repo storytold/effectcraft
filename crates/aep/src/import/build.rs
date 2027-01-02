@@ -26,7 +26,7 @@ use crate::import::props::{AnchorUnit, import_transform};
 use crate::import::report::{Collector, ImportReport, LossCategory};
 use crate::import::shapes::import_shapes;
 use crate::import::styles::import_layer_styles;
-use crate::import::text::{import_source_text_expression, report_text_extras, text_doc};
+use crate::import::text::{import_source_text_expression, import_source_text_keys, report_text_extras, text_doc};
 use crate::import::text_anim::import_animation;
 use crate::import::time::{TimeMap, frame_rate};
 
@@ -220,7 +220,7 @@ fn new_comp(h: &CompHeader, duration_scale: u32, renderer: Option<AepRenderer>, 
 /// Adds one footage item to the project under the given parent.
 /// Unreadable footage is recorded as a loss, solids and null placeholders are handled separately, and file and sequence footage is linked to its files.
 fn import_footage(project: &mut Project, cx: &mut Ctx<'_>, item: &AepItem<'_, '_>, name: String, label: Label, parent: ItemId, null_only: &HashSet<u32>) {
-    let Some(f) = item.footage() else {
+    let Some(f) = item.footage().or_else(|| fallback_footage(item)) else {
         cx.col.lose_with(LossCategory::DamagedData, || format!("footage '{name}': data unreadable, not imported"));
         return;
     };
@@ -348,6 +348,164 @@ fn import_footage(project: &mut Project, cx: &mut Ctx<'_>, item: &AepItem<'_, '_
     cx.col.imported.footage += 1;
     if let Some(i) = aep_id {
         cx.sources.insert(i, Source { item: id, name, kind: SourceKind::Footage, width: f.width, height: f.height });
+    }
+}
+
+/// Fallback decoder for footage items where `craft-aep`'s `Item::footage()` returns `None` (for
+/// example CS6 files omitting `opti` or using an older alias header). Still requires `LIST Pin `
+/// and a readable `sspc` width/height so genuinely corrupt items continue to be rejected.
+fn fallback_footage(item: &AepItem<'_, '_>) -> Option<crate::Footage> {
+    if item.kind()? != AepKind::Footage {
+        return None;
+    }
+    let pin = item.chunk().child_list(b"Pin ")?;
+    let sspc = pin.child(b"sspc")?.bytes()?;
+    let width = read_be_u32(sspc, 30)?;
+    let height = read_be_u32(sspc, 34)?;
+    let file_type = read_cstr(sspc, 22, 4).unwrap_or_default();
+    let opti = pin.child(b"opti").and_then(crate::container::Node::bytes);
+    let is_solid = opti.is_some_and(|o| o.get(..4) == Some(&b"Soli"[..])) || file_type == "Soli";
+    // Solids require readable ARGB color data in `opti`; keep missing-`opti` recovery for
+    // non-solid footage only so corrupt solids are still reported as damaged.
+    if is_solid {
+        return None;
+    }
+    let (path, is_sequence) = fallback_alias(pin);
+    let name = opti.and_then(|o| read_cstr(o, 58, 256)).filter(|n| !n.is_empty());
+    let duration = read_be_u32(sspc, 38).zip(read_be_u32(sspc, 42)).map(|(num, den)| Rational { num: i64::from(num), den: i64::from(den) });
+    Some(crate::Footage {
+        file_type,
+        width,
+        height,
+        name,
+        is_solid: false,
+        solid_argb: None,
+        path,
+        duration,
+        native_frame_rate: read_be_u32(sspc, 56).unwrap_or(0),
+        bits_per_pixel: read_be_u32(sspc, 60).unwrap_or(0),
+        file_size: read_be_u32(sspc, 208).unwrap_or(0),
+        audio_sample_rate: read_be_f64(sspc, 160).filter(|r| r.is_finite() && *r > 0.0),
+        is_sequence,
+        psd_layer: None,
+    })
+}
+
+fn fallback_alias(pin: crate::container::Node<'_, '_>) -> (Option<String>, bool) {
+    if let Some(als2) = pin.child_list(b"Als2") {
+        let alias = als2.child(b"alas").and_then(crate::container::Node::bytes);
+        let path = alias.and_then(|json| fallback_json_string(json, "fullpath"));
+        let is_seq = alias.is_some_and(|json| fallback_json_bool(json, "target_is_folder"));
+        return (path, is_seq);
+    }
+    let Some(alias) = pin.child_list(b"Alas").and_then(|als| als.child(b"alas")).and_then(crate::container::Node::bytes) else {
+        return (None, false);
+    };
+    const OLD_HEADER: [u8; 4] = [0x01, 0x00, 0x00, 0x0d];
+    const OLD_SEQ: [u8; 4] = [0xff, 0xff, 0xff, 0xfe];
+    if !alias.starts_with(&OLD_HEADER) {
+        return (None, false);
+    }
+    let is_seq = alias.get(4..8) == Some(&OLD_SEQ[..]);
+    let path = read_le_u16(alias, 12).and_then(|len| {
+        let end = 14usize.checked_add(usize::from(len))?;
+        let raw = alias.get(14..end)?.strip_suffix(&[0])?;
+        if raw.contains(&0) || raw.is_empty() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(raw).into_owned();
+        let rest = s.strip_prefix('\\').unwrap_or(&s);
+        let is_drive = matches!(rest.as_bytes(), [d, b':', ..] if d.is_ascii_alphabetic());
+        Some(if is_drive { rest.to_string() } else { s })
+    });
+    (path, is_seq)
+}
+
+fn read_be_u32(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(b.get(at..at.checked_add(4)?)?.try_into().ok()?))
+}
+
+fn read_le_u16(b: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(b.get(at..at.checked_add(2)?)?.try_into().ok()?))
+}
+
+fn read_be_f64(b: &[u8], at: usize) -> Option<f64> {
+    Some(f64::from_be_bytes(b.get(at..at.checked_add(8)?)?.try_into().ok()?))
+}
+
+fn read_cstr(b: &[u8], at: usize, max: usize) -> Option<String> {
+    let slice = b.get(at..at.checked_add(max)?.min(b.len()))?;
+    let end = slice.iter().position(|c| *c == 0).unwrap_or(slice.len());
+    Some(String::from_utf8_lossy(slice.get(..end)?).into_owned())
+}
+
+fn fallback_json_bool(json: &[u8], key: &str) -> bool {
+    let needle = format!("\"{key}\":true");
+    json.windows(needle.len()).any(|w| w == needle.as_bytes())
+}
+
+fn fallback_json_string(json: &[u8], key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let mut from = 0usize;
+    loop {
+        let rel = json.get(from..)?.windows(needle.len()).position(|w| w == needle.as_bytes())?;
+        let mut i = from.checked_add(rel)?.checked_add(needle.len())?;
+        while json.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i = i.saturating_add(1);
+        }
+        if json.get(i) == Some(&b':') {
+            i = i.saturating_add(1);
+            while json.get(i).is_some_and(u8::is_ascii_whitespace) {
+                i = i.saturating_add(1);
+            }
+            if json.get(i) == Some(&b'"') {
+                return decode_json_str(json, i.saturating_add(1));
+            }
+        }
+        from = from.checked_add(rel)?.saturating_add(1);
+    }
+}
+
+fn parse_hex4(json: &[u8], at: usize) -> Option<u32> {
+    let hex = json.get(at..at.checked_add(4)?)?;
+    u32::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
+}
+
+fn decode_json_str(json: &[u8], mut i: usize) -> Option<String> {
+    let mut out = Vec::new();
+    loop {
+        let c = *json.get(i)?;
+        i = i.saturating_add(1);
+        match c {
+            b'"' => return Some(String::from_utf8_lossy(&out).into_owned()),
+            b'\\' => {
+                let e = *json.get(i)?;
+                i = i.saturating_add(1);
+                match e {
+                    b'n' => out.push(b'\n'),
+                    b't' => out.push(b'\t'),
+                    b'r' => out.push(b'\r'),
+                    b'b' => out.push(8),
+                    b'f' => out.push(12),
+                    b'u' => {
+                        let mut code = parse_hex4(json, i)?;
+                        i = i.saturating_add(4);
+                        if (0xd800..0xdc00).contains(&code)
+                            && json.get(i..i.saturating_add(2)) == Some(b"\\u")
+                            && let Some(lo) = parse_hex4(json, i.saturating_add(2)).filter(|lo| (0xdc00..0xe000).contains(lo))
+                        {
+                            code = 0x10000 + ((code - 0xd800) << 10) + (lo - 0xdc00);
+                            i = i.saturating_add(6);
+                        }
+                        let ch = char::from_u32(code).unwrap_or('\u{fffd}');
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
+                    other => out.push(other),
+                }
+            }
+            other => out.push(other),
+        }
     }
 }
 
@@ -739,8 +897,9 @@ fn import_text_layer(l: &mut Layer, layer: &AepLayer<'_, '_>, what: &str, tm: &T
         }
         None => cx.col.lose_with(LossCategory::DamagedData, || format!("{what}: the text document is unreadable, the layer is imported with empty text")),
     }
+    let keys_handled = import_source_text_keys(layer, l.props.prop_mut("text/sourceText"), what, tm, cx.options.has_font, &mut cx.col);
     import_source_text_expression(layer, l.props.prop_mut("text/sourceText"), what, &mut cx.col);
-    report_text_extras(layer, what, &mut cx.col);
+    report_text_extras(layer, what, keys_handled, &mut cx.col);
     if let Some(PropNode::Group(text)) = layer.properties().and_then(|p| p.get("ADBE Text Properties"))
         && let Some(target) = l.props.group_mut("text")
     {
@@ -1413,5 +1572,13 @@ mod tests {
         assert_eq!(parent_cycles(&links).len(), 200_000);
         let open: HashMap<LayerId, LayerId> = (0..n - 1).map(|i| (LayerId(i), LayerId(i + 1))).collect();
         assert!(parent_cycles(&open).is_empty());
+    }
+
+    #[test]
+    fn fallback_json_string_decodes_unicode_surrogates_and_backslashes() {
+        let json = br#"{"fullpath":"C:\\dir\\f\u00e9_\uD83D\uDE00.png"}"#;
+        assert_eq!(fallback_json_string(json, "fullpath").as_deref(), Some("C:\\dir\\f\u{00e9}_\u{1F600}.png"));
+        let simple = br#"{"fullpath":"f\u00e9.png"}"#;
+        assert_eq!(fallback_json_string(simple, "fullpath").as_deref(), Some("fé.png"));
     }
 }
