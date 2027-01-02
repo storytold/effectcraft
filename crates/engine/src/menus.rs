@@ -328,6 +328,10 @@ pub fn checked(s: &Session, command: &str, params: &Value) -> Option<bool> {
     if command == "help.enableLogging" {
         return Some(crate::logging::is_enabled());
     }
+    // The Tools bar's Snapping is shown with or without a composition.
+    if command == "view.snapping" {
+        return Some(s.state.snapping);
+    }
     let comp = s.active_comp()?;
     let layer = s.state.selected_layers.first().and_then(|l| comp.layer(*l));
     let pstr = |k: &str| params.get(k).and_then(Value::as_str);
@@ -391,7 +395,6 @@ pub fn checked(s: &Session, command: &str, params: &Value) -> Option<bool> {
         "view.layout" => Some(params.get("views").and_then(Value::as_u64) == Some(s.state.view_layout.max(1) as u64)),
         "view.shareViewOptions" => Some(s.state.share_view_options),
         "view.extendedViewer" => Some(s.prefs.three_d.extended_viewer),
-        "view.snapping" => Some(s.state.snapping),
         "view.displayColorManagement" => Some(s.state.viewer.display_color_management),
         "view.customRgb" => Some(s.state.viewer.simulation.profile == crate::viewer::SimProfile::MyCustom),
         "view.simulateOutput" => {

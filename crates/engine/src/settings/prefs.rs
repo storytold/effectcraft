@@ -88,6 +88,8 @@ pub struct Prefs {
     pub preview: crate::preview::PreviewSettings,
     /// View ▸ Simulate Output ▸ My Custom RGB.
     pub custom_rgb: crate::viewer::CustomRgb,
+    /// Tools bar ▸ Snapping (View ▸ Snapping), as the user last set it.
+    pub snapping: bool,
     /// Composition Settings presets the user saved, in the order saved.
     #[serde(deserialize_with = "lenient_comp_presets")]
     pub comp_presets: Vec<CompPreset>,
@@ -128,6 +130,7 @@ impl Default for Prefs {
             effects_favorites: vec![],
             preview: crate::preview::PreviewSettings::default(),
             custom_rgb: crate::viewer::CustomRgb::default(),
+            snapping: false,
             comp_presets: vec![],
             extra: Extra::new(),
         }

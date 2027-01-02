@@ -27,6 +27,7 @@ impl Session {
     /// Settings changed: apply what the engine owns (cache budgets) and tell frontends.
     pub fn prefs_changed(&mut self) {
         self.prefs.normalize();
+        self.state.snapping = self.prefs.snapping;
         self.apply_cache_budgets();
         self.configure_disk_cache();
         self.footage.set_conform_folder(self.conformed_audio_folder());
@@ -279,6 +280,17 @@ impl Session {
         if let Some(c) = &self.config
             && let Err(e) = c.write(PREFS_FILE, &self.prefs.to_json())
         {
+            log::warn!("saving settings: {e}");
+        }
+    }
+
+    /// Write Snapping alone into the saved settings: a control client can turn it on or off while
+    /// the Settings dialog holds edits in `prefs` that are not confirmed yet.
+    pub(crate) fn save_snapping(&self) {
+        let Some(c) = &self.config else { return };
+        let mut saved = c.read(PREFS_FILE).map_or_else(Prefs::default, |t| Prefs::from_json(&t));
+        saved.snapping = self.prefs.snapping;
+        if let Err(e) = c.write(PREFS_FILE, &saved.to_json()) {
             log::warn!("saving settings: {e}");
         }
     }

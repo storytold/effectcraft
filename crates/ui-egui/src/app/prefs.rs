@@ -59,6 +59,15 @@ impl EffectcraftApp {
         result
     }
 
+    /// Cancel in the Settings dialog: the settings from when it opened. Snapping stays as it is
+    /// now, since the dialog doesn't edit it and a control client may have changed it meanwhile.
+    pub(crate) fn cancel_settings(&mut self) {
+        let Some(mut before) = self.dialog_state.prefs_snapshot.take() else { return };
+        before.snapping = self.session.prefs.snapping;
+        self.session.prefs = before;
+        self.session.prefs_changed();
+    }
+
     /// Write `key` into the settings document in the config store. `confirmed` (the settings the
     /// Settings dialog opened with) stands in for a document that is missing.
     fn save_saved_pref(&self, key: &str, value: serde_json::Value, confirmed: &effectcraft_engine::prefs::Prefs) {

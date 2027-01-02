@@ -1338,10 +1338,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         }
     }
     if cancel {
-        if let Some(p) = app.dialog_state.prefs_snapshot.take() {
-            app.session.prefs = p;
-            app.session.prefs_changed();
-        }
+        app.cancel_settings();
         app.dialog = None;
     } else if ok {
         app.dialog_state.prefs_snapshot = None;

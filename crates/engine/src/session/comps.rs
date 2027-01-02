@@ -151,6 +151,8 @@ impl Session {
     /// dropped: a comp made later with such an id starts at the default views.
     pub fn restore_editor_state(&mut self, mut state: crate::EditorState) {
         state.views3d.retain(|id, _| self.project.comp(*id).is_some());
+        // Snapping is a setting: the remembered choice wins over the one kept with the state.
+        state.snapping = self.prefs.snapping;
         self.state = state;
         self.state.bind_views3d(&self.project);
     }
