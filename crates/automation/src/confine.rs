@@ -1008,6 +1008,46 @@ impl ConfinedServices {
     fn inside(&self, path: &str) -> bool {
         self.confinement.check(path, Access::Read).is_ok()
     }
+
+    /// A LUT or OCIO file an effect names, inside the read roots. Under a grant with a pinned
+    /// directory it opens through that directory, as picture recovery does. A grant that could
+    /// not be pinned (a root that is a file, or a folder this system will not open for listing)
+    /// still allows its ordinary reads, so the file opens by its resolved path there.
+    #[cfg(any(unix, windows))]
+    pub fn open_effect_file(&self, path: &str) -> std::io::Result<std::fs::File> {
+        use std::io::ErrorKind;
+        let resolved = self.confinement.check(path, Access::Read).map_err(|_| ErrorKind::PermissionDenied)?;
+        let file = if self.confinement.directories.iter().any(|(root, _)| resolved.starts_with(root)) {
+            let (dir, relative) = self.recovery_dir(&resolved)?;
+            open_in(&dir, relative)?
+        } else {
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+            }
+            options.open(resolved)?
+        };
+        if !file.metadata()?.is_file() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        Ok(file)
+    }
+}
+
+/// Open `relative` for reading through the pinned directory `dir`, without waiting on a pipe.
+#[cfg(any(unix, windows))]
+fn open_in(dir: &cap_std::fs::Dir, relative: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    Ok(dir.open_with(relative, &options)?.into_std())
 }
 
 impl Services for ConfinedServices {
@@ -1018,14 +1058,7 @@ impl Services for ConfinedServices {
         // Refuse the read without exposing its list of granted folders.
         let resolved = self.confinement.check(path, Access::Read).map_err(|_| ErrorKind::PermissionDenied)?;
         let (dir, relative) = self.recovery_dir(&resolved)?;
-        let mut options = cap_std::fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use cap_std::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
-        }
-        let file = dir.open_with(relative, &options)?.into_std();
+        let file = open_in(&dir, relative)?;
         if !file.metadata()?.is_file() {
             return Err(ErrorKind::InvalidInput.into());
         }
@@ -1783,5 +1816,29 @@ mod tests {
         assert!(grant.check(&path.to_string_lossy(), Access::Read).is_ok());
         let services = ConfinedServices::new(Arc::new(effectcraft_engine::FsServices), grant);
         assert!(services.open_picture_file(&path.to_string_lossy()).is_err());
+    }
+
+    /// An effect's LUT under a root that is a file still opens through the read gate, by its
+    /// resolved path; one outside the roots does not. Under a pinned folder it opens through
+    /// that directory, and a folder is not a file.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn effect_files_open_under_a_root_that_is_a_file() {
+        use std::io::Read;
+        let tmp = tempfile::tempdir().unwrap();
+        let lut = tmp.path().join("look.cube");
+        let other = tmp.path().join("other.cube");
+        std::fs::write(&lut, b"LUT_3D_SIZE 2").unwrap();
+        std::fs::write(&other, b"LUT_3D_SIZE 2").unwrap();
+        std::fs::create_dir(tmp.path().join("luts")).unwrap();
+        let grant = Confinement::new(std::slice::from_ref(&lut), &[]).unwrap();
+        let services = ConfinedServices::new(Arc::new(effectcraft_engine::FsServices), grant);
+        let mut contents = String::new();
+        services.open_effect_file(&lut.to_string_lossy()).unwrap().read_to_string(&mut contents).unwrap();
+        assert_eq!(contents, "LUT_3D_SIZE 2");
+        assert!(services.open_effect_file(&other.to_string_lossy()).is_err());
+        let pinned = ConfinedServices::new(Arc::new(effectcraft_engine::FsServices), Confinement::new(&[tmp.path().to_owned()], &[]).unwrap());
+        assert!(pinned.open_effect_file(&lut.to_string_lossy()).is_ok());
+        assert!(pinned.open_effect_file(&tmp.path().join("luts").to_string_lossy()).is_err());
     }
 }

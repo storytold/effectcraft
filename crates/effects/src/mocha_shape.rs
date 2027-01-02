@@ -100,14 +100,14 @@ pub fn parse_shapes(text: &str) -> Option<Vec<MochaShape>> {
 /// Largest shape file read from a path; anything bigger is ignored.
 const MAX_SHAPE_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Reads a shape file only if it is a regular file (not a directory, FIFO or device) of at most `limit` bytes.
+/// Reads a shape file only if it is a regular file (not a directory, FIFO or device) of at most `limit` bytes,
+/// and only if the host's read gate allows the path (a confined session's read roots).
 /// The type is checked before opening, because opening a FIFO blocks until a writer appears.
 fn read_capped(path: &str, limit: u64) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > limit {
+    let file = crate::file_cache::open_regular(path).ok()?;
+    if file.metadata().ok()?.len() > limit {
         return None;
     }
-    let file = std::fs::File::open(path).ok()?;
     let mut text = String::new();
     file.take(limit + 1).read_to_string(&mut text).ok()?;
     if text.len() as u64 > limit {
@@ -116,7 +116,9 @@ fn read_capped(path: &str, limit: u64) -> Option<String> {
     Some(text)
 }
 
-type ShapeCache = Mutex<HashMap<String, Option<Arc<Vec<MochaShape>>>>>;
+/// The parsed shapes by source, with the read-gate epoch they were read under: a result read
+/// (or refused) before the host changed its gate is not kept.
+type ShapeCache = Mutex<(u64, HashMap<String, Option<Arc<Vec<MochaShape>>>>)>;
 
 fn load(src: &str) -> Option<Arc<Vec<MochaShape>>> {
     let s = src.trim();
@@ -124,17 +126,26 @@ fn load(src: &str) -> Option<Arc<Vec<MochaShape>>> {
         return None;
     }
     static CACHE: OnceLock<ShapeCache> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(v) = cache.lock().ok().and_then(|c| c.get(src).cloned()) {
+    let cache = CACHE.get_or_init(|| Mutex::new((0, HashMap::new())));
+    let epoch = crate::file_cache::gate_epoch();
+    if let Some(v) = cache.lock().ok().and_then(|mut c| {
+        if c.0 != epoch {
+            *c = (epoch, HashMap::new());
+        }
+        c.1.get(src).cloned()
+    }) {
         return v;
     }
     let parsed =
         if s.starts_with('{') || s.starts_with('[') { parse_shapes(s) } else { read_capped(s, MAX_SHAPE_BYTES).and_then(|t| parse_shapes(&t)) }.map(Arc::new);
     if let Ok(mut c) = cache.lock() {
-        if c.len() > 64 {
-            c.clear();
+        // (a gate installed while this file was read: the result may predate it, so it is not kept)
+        if c.0 == epoch && epoch == crate::file_cache::gate_epoch() {
+            if c.1.len() > 64 {
+                c.1.clear();
+            }
+            c.1.insert(src.to_string(), parsed.clone());
         }
-        c.insert(src.to_string(), parsed.clone());
     }
     parsed
 }
@@ -232,6 +243,31 @@ mod tests {
         assert!(read_capped(path, 10).is_none());
         assert!(read_capped(dir.to_str().unwrap(), MAX_SHAPE_BYTES).is_none());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A host's read gate decides whether a shape file is opened, including one already loaded
+    /// before the gate was installed; lifting the gate reads it again.
+    #[test]
+    fn shape_file_follows_the_read_gate() {
+        let _serial = crate::file_cache::serial_lut_test();
+        let dir = std::env::temp_dir().join(format!("ec_mocha_gate_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (shut, open) = (dir.join("gated-shape-by-test.json"), dir.join("open-shape.json"));
+        std::fs::write(&shut, DATA).unwrap();
+        std::fs::write(&open, DATA).unwrap();
+        let (shut, open) = (shut.to_string_lossy().into_owned(), open.to_string_lossy().into_owned());
+        assert!(load(&shut).is_some(), "without a gate, any file");
+        crate::set_read_gate(Some(Arc::new(|p: &str| {
+            if p.contains("gated-shape-by-test") { Err(std::io::ErrorKind::PermissionDenied.into()) } else { std::fs::File::open(p) }
+        })));
+        let (refused, refused_read, allowed) = (load(&shut), read_capped(&shut, MAX_SHAPE_BYTES), load(&open));
+        crate::set_read_gate(None);
+        let lifted = load(&shut);
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(refused.is_none(), "a refused file shows no shapes, though it was loaded before");
+        assert!(refused_read.is_none());
+        assert!(allowed.is_some());
+        assert!(lifted.is_some(), "a refusal is not kept once the gate is lifted");
     }
 
     #[test]

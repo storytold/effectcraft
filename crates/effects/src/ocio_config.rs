@@ -885,7 +885,7 @@ fn resolve(src: &str, dir: &Path, search: &[String]) -> Option<PathBuf> {
     }
     // (a candidate not there is noted: the config is read again once it appears)
     let found = |c: PathBuf| {
-        let there = c.exists();
+        let there = file_cache::file_stamp(&c.to_string_lossy()).is_some();
         if !there {
             file_cache::note_missing(&c.to_string_lossy());
         }
