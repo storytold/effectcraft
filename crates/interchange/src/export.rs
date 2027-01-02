@@ -139,7 +139,9 @@ fn unsupported_clip(project: &Project, comp: &Comp, l: &Layer, format: TimelineF
         LayerSource::Shape => Some("shape layer"),
         LayerSource::Model { .. } | LayerSource::Primitive { .. } => Some("3D model layer"),
         LayerSource::Solid { item } => match project.item(*item).map(|i| &i.kind) {
-            Some(ItemKind::Solid(s)) if s.width != comp.width || s.height != comp.height => Some("solid smaller or larger than the frame"),
+            Some(ItemKind::Solid(s)) if s.width != comp.width || s.height != comp.height || (s.pixel_aspect - comp.pixel_aspect).abs() > 1e-6 => {
+                Some("solid smaller or larger than the frame")
+            }
             Some(ItemKind::Solid(_)) if format != TimelineFormat::Fcp7Xml => Some("solid (the format has no colour mattes)"),
             _ => None,
         },
@@ -770,11 +772,12 @@ impl Exporter<'_> {
         id
     }
 
-    fn prerendered_item(&mut self, name: &str, r: &Prerendered) -> fp::ItemId {
+    fn prerendered_item(&mut self, name: &str, r: &Prerendered, comp: &Comp) -> fp::ItemId {
         if let Some(id) = self.media.get(&r.path) {
             return *id;
         }
-        let info = media_info(name, MediaKind::Movie, r.duration, Some((r.width, r.height, r.frame_rate, 1.0, "Apple ProRes 4444".into(), true)), false);
+        let info =
+            media_info(name, MediaKind::Movie, r.duration, Some((r.width, r.height, r.frame_rate, comp.pixel_aspect, "Apple ProRes 4444".into(), true)), false);
         let clip = media_clip(fp::MediaRef::File { path: r.path.clone() }, info);
         let bin = match self.bins.get(&ItemId(u64::MAX)) {
             Some(b) => Some(*b),
@@ -790,7 +793,7 @@ impl Exporter<'_> {
     }
 
     fn solid_item(&mut self, item: ItemId, color: [f32; 3], comp: &Comp) -> fp::ItemId {
-        let key = format!("solid:{}:{}x{}", item.0, comp.width, comp.height);
+        let key = format!("solid:{}:{}x{}:{}", item.0, comp.width, comp.height, comp.pixel_aspect);
         if let Some(id) = self.media.get(&key) {
             return *id;
         }
@@ -800,7 +803,7 @@ impl Exporter<'_> {
             &name,
             MediaKind::Synthetic,
             Tick::from_seconds_f64(3600.0),
-            Some((comp.width, comp.height, comp.frame_rate, 1.0, String::new(), false)),
+            Some((comp.width, comp.height, comp.frame_rate, comp.pixel_aspect, String::new(), false)),
             false,
         );
         let clip = media_clip(fp::MediaRef::Generator(Generator::ColorMatte { color: [color[0], color[1], color[2], 1.0] }), info);
@@ -869,7 +872,7 @@ impl Exporter<'_> {
                 Plan::AudioOnly => None,
                 Plan::Render(why) => match self.pre.get(&(cid, l.id)).cloned() {
                     Some(r) => {
-                        let item = self.prerendered_item(&format!("{} (pre-rendered)", l.name), &r);
+                        let item = self.prerendered_item(&format!("{} (pre-rendered)", l.name), &r, &comp);
                         self.track_item(item, &l.name, fp::TrackKind::Video, &tm, rate).map(|mut ti| {
                             ti.source_in = filmcraft_time::Tick::ZERO;
                             ti.speed = 1.0;
