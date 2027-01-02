@@ -41,6 +41,7 @@ impl FootageView {
             parent: None,
             kind: ItemKind::Footage(f.clone()),
             proxy: None,
+            swatch: None,
         };
         project.items.insert(item, footage);
         // Ids that depend only on the footage's, so the view's key changes only with what it shows.
