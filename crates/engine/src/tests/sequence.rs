@@ -245,6 +245,33 @@ fn replace_footage_keeps_a_still_a_still() {
     assert_eq!((name.as_str(), f.kind, f.sequence.len()), ("shot_[0001-0005].png", FootageKind::Sequence, 4));
 }
 
+#[test]
+fn replace_footage_keeps_compositions_and_folders() {
+    let dir = folder(&["plate.png"]);
+    let mut s = session();
+    let comp = s.execute("comp.new", json!({"name": "Main"})).unwrap()["comp"].clone();
+    s.execute("layer.newSolid", json!({})).unwrap();
+    let find = |s: &Session, is: fn(&ItemKind) -> bool| s.project.items.values().find(|i| is(&i.kind)).map(|i| i.id.0).unwrap();
+    let solids = find(&s, |k| matches!(k, ItemKind::Folder));
+    let before = s.project.clone();
+    for item in [&comp, &json!(solids)] {
+        for (cmd, mut p) in [
+            ("file.replaceFootage", json!({"path": at(&dir, "plate.png")})),
+            ("file.replaceWithPlaceholder", json!({"width": 20, "height": 10})),
+            ("file.replaceWithSolid", json!({"width": 20, "height": 10})),
+        ] {
+            p["item"] = item.clone();
+            let error = s.execute(cmd, p).unwrap_err().to_string();
+            assert!(error.contains("not footage or a solid"), "{cmd}: {error}");
+        }
+    }
+    assert_eq!(s.project, before);
+    // A solid can be replaced, by its id too.
+    let solid = find(&s, |k| matches!(k, ItemKind::Solid(_)));
+    s.execute("file.replaceFootage", json!({"item": solid, "path": at(&dir, "plate.png")})).unwrap();
+    assert_eq!(footage(&s, &json!(solid)).0, "plate.png");
+}
+
 /// `sequence: true` keeps a one-frame sequence only for a numbered file whose run collapsed to it;
 /// a file with no frame number was never part of a run and stays a still.
 #[test]
