@@ -726,6 +726,7 @@ function __absentGroup(layer, info) {
     canAddProperty: function () { return false; },
     addProperty: function (n) { throw __err("Can not add \"" + n + "\" to \"" + info.name + "\""); },
     toString: function () { return "[object PropertyGroup]"; },
+    __info: function () { return layer.__info(); },
   };
   // Callable like any group: `layer.property(7)(1)` is `.property(1)`, null.
   var f = function (k) { return g.property(k); };
@@ -1135,6 +1136,7 @@ MarkerProperty.prototype = {
     return o;
   },
   __list: function () { return __get("markers", this.__p()); },
+  __info: function () { return this.__list(); },
   get name() { return "Marker"; },
   get matchName() { return "ADBE Marker"; },
   get propertyValueType() { return PropertyValueType.MARKER; },
@@ -1870,6 +1872,15 @@ FolderItem.prototype.constructor = FolderItem;
   };
 })();
 
+// Whether `o` is an object that is still there: a deleted layer, item, property or render queue
+// item is not.
+// Assigned, not declared, so a script can still have a `const` of that name.
+__ecGlobal.isValid = function (o) {
+  if (o === undefined || o === null) return false;
+  if (typeof o.__info !== "function") return true;
+  try { return !!o.__info(); } catch (e) { return false; }
+};
+
 // ------------------------------------------------------------------ render queue
 
 function OutputModule(rq, n) {
@@ -1878,7 +1889,11 @@ function OutputModule(rq, n) {
 }
 OutputModule.prototype = {
   constructor: OutputModule,
-  __info: function () { return this.__rq.__info(); },
+  __info: function () {
+    var i = this.__rq.__info();
+    if (this.__n > i.outputModules) throw __err("the output module no longer exists");
+    return i;
+  },
   get name() { var i = this.__info(); return this.__n === 1 ? i.outputModuleSummary : i.extraOutputs[this.__n - 2].summary; },
   get file() {
     var i = this.__info();
