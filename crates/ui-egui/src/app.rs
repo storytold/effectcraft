@@ -216,7 +216,6 @@ impl eframe::App for EffectcraftApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         self.before_input(ctx);
         raw_input.events.append(&mut self.forwarded.events);
-        raw_input.dropped_files.append(&mut self.forwarded.files);
         let injected = self.synthetic_in_flight || !self.synthetic.is_empty();
         // Only a pass that can draw may receive synthetic input: `Context::run_ui` applies
         // everything the hook feeds to its input state, so a pass that cannot draw (fonts still

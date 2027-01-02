@@ -70,12 +70,13 @@ pub fn dropped_files(app: &mut EffectcraftApp, ui: &egui::Ui, bounds: Rect) {
         app.auto.add("file.dropTarget", hint, &label);
     }
 
+    let handed = std::mem::take(&mut app.forwarded.files);
     let (paths, skipped) = ctx.input(|i| {
         let mut paths = Vec::new();
         let mut skipped = 0;
-        for file in &i.raw.dropped_files {
-            if file.path().is_absolute() {
-                paths.push(file.path().to_string_lossy().into_owned());
+        for path in i.raw.dropped_files.iter().map(|file| file.path()).chain(handed.iter().map(|path| path.as_path())) {
+            if path.is_absolute() {
+                paths.push(path.to_string_lossy().into_owned());
             } else {
                 skipped += 1;
             }

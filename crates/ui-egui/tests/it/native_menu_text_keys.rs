@@ -1,7 +1,7 @@
 //! The macOS menu bar takes the Edit menu's key equivalents before any window sees them: while a
 //! text field has the keyboard, in a docked panel or a floating panel's own OS window, they edit
 //! the field and leave the project alone, and the items stay enabled. The keys a floating panel's
-//! window hands to the main window.
+//! window hands to the main window, and the files dropped on either.
 
 use effectcraft_engine::Session;
 use effectcraft_ui_egui::EffectcraftApp;
@@ -76,6 +76,7 @@ fn click(h: &mut Harness<'_, EffectcraftApp>, at: Pos2, window: Option<&Host>) {
 struct Windows {
     window: Option<ViewportId>,
     events: HashMap<ViewportId, Vec<Event>>,
+    files: Vec<egui::DroppedFileHandle>,
 }
 
 type Host = Rc<RefCell<Windows>>;
@@ -93,10 +94,10 @@ fn native_windows(h: &mut Harness<'_, EffectcraftApp>) -> Host {
         let id = viewport.ids.this;
         let size = viewport.builder.inner_size.unwrap_or(vec2(400.0, 300.0));
         let time = ctx.input(|i| i.time);
-        let events = {
+        let (events, dropped_files) = {
             let mut host = shared.borrow_mut();
             host.window = Some(id);
-            host.events.remove(&id).unwrap_or_default()
+            (host.events.remove(&id).unwrap_or_default(), std::mem::take(&mut host.files))
         };
         let viewports = [(ViewportId::ROOT, false), (id, true)]
             .into_iter()
@@ -107,6 +108,7 @@ fn native_windows(h: &mut Harness<'_, EffectcraftApp>) -> Host {
             viewports,
             screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, size)),
             events,
+            dropped_files,
             focused: true,
             time: Some(time),
             ..Default::default()
@@ -232,4 +234,62 @@ fn a_panel_window_hands_over_only_the_keys_no_widget_has() {
     h.run_steps(3);
     assert_ne!(native_menu::text_field_window(&h.ctx), host.borrow().window, "Tab moved on from the field");
     assert_eq!(handed(&mut h, &typed), Vec::new(), "another widget has the keyboard");
+}
+
+#[derive(Debug)]
+struct Dropped(std::path::PathBuf);
+
+impl egui::DroppedFile for Dropped {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        Err("not read".into())
+    }
+}
+
+struct Stills;
+
+impl effectcraft_engine::Importer for Stills {
+    fn probe(&self, path: &str) -> Result<effectcraft_engine::project::Footage, String> {
+        Ok(effectcraft_engine::project::Footage { path: path.into(), width: 64, height: 32, has_video: true, ..Default::default() })
+    }
+}
+
+/// #5598: with a panel in an OS window of its own, a file dropped on the main window or on that
+/// window is imported once.
+#[test]
+fn a_file_dropped_beside_a_panel_window_imports_once() {
+    for on_panel_window in [false, true] {
+        let mut app = app();
+        app.session.importer = Some(std::sync::Arc::new(Stills));
+        menus::invoke(&mut app, &egui::Context::default(), "window.panelWindow", json!({"panel": "Project", "window": true})).unwrap();
+        let mut h =
+            Harness::builder().with_size(vec2(1600.0, 1000.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| app);
+        let host = native_windows(&mut h);
+        let at = Event::PointerMoved(pos2(200.0, 150.0));
+        let file: egui::DroppedFileHandle = std::sync::Arc::new(Dropped(std::env::temp_dir().join("dropped.png")));
+        if on_panel_window {
+            to_window(&host, at);
+            h.step();
+            host.borrow_mut().files.push(file);
+        } else {
+            h.input_mut().events.push(at);
+            h.step();
+            h.input_mut().dropped_files.push(file);
+        }
+        let imported = |h: &Harness<'_, EffectcraftApp>| h.state().session.project.items.values().filter(|item| item.name == "dropped.png").count();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while imported(&h) == 0 {
+            assert!(std::time::Instant::now() < deadline, "nothing imported (on the panel window: {on_panel_window})");
+            h.step();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        // Frames in which a second import would start and finish.
+        for _ in 0..30 {
+            h.step();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(imported(&h), 1, "on the panel window: {on_panel_window}");
+    }
 }
