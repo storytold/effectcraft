@@ -542,9 +542,10 @@ fn gen_fourcolor(@builtin(global_invocation_id) gid: vec3<u32>) {
         c += vec3<f32>(n);
     }
     let o = textureLoad(src, p, 0);
-    // None keeps the layer's alpha, as the CPU path does (#1381).
-    let op = gen_alpha(P.f[8].z, o.w, P.u[0].x);
-    textureStore(out, p, gen_blend(o, vec4<f32>(c * op, op), P.u[0].x));
+    // Every mode keeps the layer's alpha, as the CPU path does (#1381, #3687).
+    let op = P.f[8].z;
+    let u = gen_unpremul(o);
+    textureStore(out, p, gen_blend(vec4<f32>(u.xyz, 1.0), vec4<f32>(c * op, op), P.u[0].x) * u.w);
 }
 
 // ---------------------------------------------------------------- Noise / Add Grain

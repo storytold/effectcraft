@@ -7,6 +7,7 @@ use effectcraft_raster::Px;
 use rayon::prelude::*;
 
 use crate::keying::spec;
+use crate::util::{premul, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
 
 /// Checkerboard / Grid "Size From" options.
@@ -115,7 +116,8 @@ pub(crate) fn gen_blend(o: Px, g: Px, mode: u32) -> Px {
 /// scaled by the layer's alpha `layer_a`, so the pattern stays inside the layer's shape and its
 /// masks, which are applied before effects (#1381, #3121). The other modes composite onto the
 /// layer as After Effects' blending modes do and keep `a`; their alpha outside the layer is not
-/// verified against After Effects. Mirrored by `gen_alpha` in `fx_generate.wgsl`.
+/// verified against After Effects. 4-Color Gradient keeps the layer's alpha in every mode and doesn't
+/// use this. Mirrored by `gen_alpha` in `fx_generate.wgsl`.
 #[inline]
 pub(crate) fn gen_alpha(a: f32, layer_a: f32, keep_alpha: bool) -> f32 {
     if keep_alpha { a * layer_a } else { a }
@@ -143,7 +145,6 @@ fn four_color(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let jitter = four_color_jitter(ctx.params.f("jitter"));
     let op = ctx.params.f("opacity") as f32 / 100.0;
     let mode = ctx.params.e("blendingMode");
-    let keep_alpha = gen_mode(mode).is_none();
     let seed = ctx.seed;
     b.img.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
@@ -163,10 +164,11 @@ fn four_color(ctx: &EffectCtx, mut b: Buf) -> Buf {
                 let n = (effectcraft_raster::hash_noise(x as u32, y as u32, seed) - 0.5) * jitter * (8.0 / 255.0);
                 c = c.map(|v| v + n);
             }
-            // None keeps the layer's alpha (#1381), as the Gradient Ramp does: the gradient fills
-            // a shape or text, not its bounding box.
-            let a = gen_alpha(op, px[3], keep_alpha);
-            *px = gen_blend(*px, [c[0] * a, c[1] * a, c[2] * a, a], mode);
+            // Every mode keeps the layer's alpha (#1381, #3687), as the Gradient Ramp does: blended
+            // with the layer's straight colour, then put back under its alpha, so the gradient
+            // fills a shape or text, not its bounding box, and soft edges don't thicken.
+            let ([r, g, bl], layer_a) = unpremul(*px);
+            *px = gen_blend([r, g, bl, 1.0], premul(c, op), mode).map(|v| v * layer_a);
         }
     });
     b
@@ -607,6 +609,27 @@ mod generator_tests {
                 assert!(out[..3].iter().all(|&c| c <= out[3] + 1e-6), "opacity {op}: premultiplied colour above alpha");
             }
             assert!(o.img.data.iter().any(|p| p[1] > 0.1), "opacity {op}: the gradient replaces the layer's colour");
+        }
+    }
+
+    #[test]
+    fn four_color_stays_inside_the_layer_alpha_in_every_blending_mode() {
+        // #3687: Screen on black text painted the text's whole box. Every pixel is what the same
+        // colour gives in an opaque layer, under the layer's own alpha.
+        let grey = Image::filled(40, 24, [0.2, 0.2, 0.2, 1.0]);
+        let mut soft = grey.clone();
+        for (i, p) in soft.data.iter_mut().enumerate() {
+            let a = [0.0, 0.5, 1.0][i % 40 / 14];
+            *p = p.map(|c| c * a);
+        }
+        for mode in 0..GEN_BLEND_MODES.len() as u32 {
+            let vals = [("opacity", num(60.0)), ("blendingMode", Value::Enum(mode))];
+            let run = |img: &Image| run_fx("ec.generate.fourcolor", &vals, img.clone(), 0.0, EffectEnv::default()).img;
+            let (opaque, out) = (run(&grey), run(&soft));
+            for ((src, full), out) in soft.data.iter().zip(&opaque.data).zip(&out.data) {
+                let want = full.map(|v| v * src[3]);
+                assert!(want.iter().zip(out).all(|(w, o)| (w - o).abs() < 1e-5), "{}: alpha {}: {out:?}, not {want:?}", GEN_BLEND_MODES[mode as usize], src[3]);
+            }
         }
     }
 
