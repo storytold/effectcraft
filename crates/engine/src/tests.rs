@@ -79,6 +79,7 @@ mod styles;
 mod swatches;
 mod tail;
 mod text;
+mod text_animator_clipboard;
 mod text_edit;
 mod text_presets;
 mod three_d;
