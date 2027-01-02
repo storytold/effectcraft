@@ -193,7 +193,7 @@ impl EffectcraftApp {
 
     /// The parts of a viewer frame's key the project does not hold (the Roto Brush model in use,
     /// LUT files changed on disk, purged caches): every frame key the viewers ask for carries them.
-    fn key_stamps(&self) -> u64 {
+    pub(crate) fn key_stamps(&self) -> u64 {
         self.roto_model_stamp() ^ self.lut_stamp() ^ self.purge_stamp()
     }
 
