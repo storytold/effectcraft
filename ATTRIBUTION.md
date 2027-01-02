@@ -205,3 +205,7 @@ Every desktop build uses [Storytold’s CPAL 0.18.2 fork](https://github.com/sto
 ## JPEG encoding
 
 FilmCraft's still reader, which EffectCraft builds in, uses craft-libs' `craft-image-codecs`, which builds in [jpeg-encoder 0.7.1](https://crates.io/crates/jpeg-encoder/0.7.1) ((MIT OR Apache-2.0) AND IJG), unmodified. Its IJG-derived parts are based in part on the work of the Independent JPEG Group; the licence texts are in `NOTICE`.
+
+## Polish interface catalog
+
+`crates/ui-egui/src/i18n/ui.rs` (173 new Polish UI entries: 5 initial and 168 follow-up) contains original clean-room wording by @wojko6 with OpenAI ChatGPT assistance, based on EffectCraft's own English strings and source call sites. No other product's localization was consulted or copied. @wojko6 personally reviewed the Polish wording as a native Polish speaker. Maintainer review and full application testing are pending. MIT OR Apache-2.0.
