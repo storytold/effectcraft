@@ -280,6 +280,9 @@ fn plan_doc(doc: &TextDoc, what: &str, col: &mut Collector) -> TextPlan {
             px(p.space_before, "space before"),
             px(p.space_after, "space after"),
         ];
+        if p.kashida != effectcraft_keyframe::Kashida::None {
+            col.lose(LossCategory::TextLayers, format!("{what}: kashida justification is not written"));
+        }
         let po = ParaOut { justify: j, indents, hanging: p.hanging_punctuation, every_line: p.composer == Composer::EveryLine, direction: i64::from(rtl) };
         paras.push((len, po));
     }

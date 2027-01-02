@@ -18,9 +18,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use harfrust::{Direction, Feature, Tag, UnicodeBuffer};
 use unicode_bidi::{BidiClass, BidiInfo, Level, ParagraphBidiInfo};
 
-use effectcraft_keyframe::{OpenType, text_doc::paragraph_ranges};
+use effectcraft_keyframe::{Kashida, OpenType, text_doc::paragraph_ranges};
 
 use crate::fonts::{self, FaceId, Resolved, VMetrics};
+use crate::kashida::{KashidaCandidate, KashidaInsert, pair_priority, plan_line_kashidas, tatweel_metrics};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Caps {
@@ -175,6 +176,8 @@ pub struct ParagraphStyle {
     pub every_line: bool,
     /// Roman hanging punctuation.
     pub hanging: bool,
+    /// Arabic kashida (tatweel elongation) justification strength.
+    pub kashida: Kashida,
 }
 
 impl Default for ParagraphStyle {
@@ -192,6 +195,7 @@ impl Default for ParagraphStyle {
             space_after: 0.0,
             every_line: false,
             hanging: false,
+            kashida: Kashida::None,
         }
     }
 }
@@ -226,7 +230,7 @@ impl Hash for ParagraphStyle {
             hf(h, v);
         }
         self.width.map(f32::to_bits).hash(h);
-        (self.rtl, self.every_line, self.hanging).hash(h);
+        (self.rtl, self.every_line, self.hanging, self.kashida).hash(h);
     }
 }
 
@@ -253,6 +257,9 @@ pub struct Glyph {
     /// The space the layout puts before the glyph (kerning): the glyph before it has its
     /// advance taken to this glyph's origin, so the advance includes this space.
     pub space_before: f32,
+    /// Synthetic glyph inserted by layout (such as a kashida tatweel) rather than shaped directly
+    /// from the source text; renderers skip character substitution and extra animator tracking on it.
+    pub inserted: bool,
 }
 
 /// One laid-out line.
@@ -1081,18 +1088,28 @@ impl<'a> Para<'a> {
         let content = self.content_w(r.start..ce, tail.map_or(0.0, |(_, step)| step));
         // justification
         let mut space_extra = 0.0;
+        let mut kashidas: HashMap<usize, KashidaInsert> = HashMap::new();
+        let mut kashida_total = 0.0f32;
         if align == Align::Justify
             && let Some(maxw) = avail
         {
+            let slack = (maxw - (content - hang.0 - hang.1)).max(0.0);
             let spaces = self.text[r.start..ce].chars().filter(|c| *c == ' ').count();
+            if self.para.kashida != Kashida::None && slack > 0.5 {
+                let cands = self.kashida_candidates(&visual, ce);
+                let (plan, added) = plan_line_kashidas(self.para.kashida, slack, spaces, &cands);
+                kashidas = plan;
+                kashida_total = added;
+            }
+            let rem = (slack - kashida_total).max(0.0);
             if spaces > 0 {
-                space_extra = ((maxw - (content - hang.0 - hang.1)) / spaces as f32).max(0.0);
+                space_extra = rem / spaces as f32;
             }
         }
-        let placed = self.place_glyphs(&visual, space_extra, ce, tail.map(|(cluster, _)| cluster), self.base_rtl);
+        let placed = self.place_glyphs(&visual, space_extra, ce, tail.map(|(cluster, _)| cluster), &kashidas);
         let (carets, cells) = self.carets(&r, &placed.extents, placed.pen);
         let (asc, desc, adv, first) = self.line_metrics(&r, &placed.glyphs);
-        let content_w = if space_extra > 0.0 { avail.map_or(content, |a| a + hang.0 + hang.1) } else { content };
+        let content_w = if space_extra > 0.0 { avail.map_or(content + kashida_total, |a| a + hang.0 + hang.1) } else { content + kashida_total };
         ParaLine {
             range: self.base + r.start..self.base + r.end,
             glyphs: placed.glyphs,
@@ -1152,10 +1169,88 @@ impl<'a> Para<'a> {
         })
     }
 
-    /// `lead_ws`: the line's trailing white space lies at its visual start (a right-to-left line).
-    fn place_glyphs(&self, visual: &VisualLine, space_extra: f32, ce: usize, visual_tail: Option<usize>, lead_ws: bool) -> Placed {
+    fn kashida_candidates(&self, visual: &VisualLine, ce: usize) -> Vec<KashidaCandidate> {
+        let mut out = Vec::new();
+        for run in &visual.runs {
+            if !visual.rtl(run) {
+                continue;
+            }
+            let content = run.start..run.end.min(ce);
+            if content.is_empty() {
+                continue;
+            }
+            let items = self.items_in(&content);
+            for item in items.iter().rev() {
+                let gs: Vec<&ShapedGlyph> = item.glyphs_in(&content).collect();
+                for w in gs.windows(2) {
+                    let (left, right) = (w[0], w[1]);
+                    if left.cluster == right.cluster || left.face != right.face || left.run != right.run {
+                        continue;
+                    }
+                    let Some((word_start, priority)) = pair_priority(self.text, right.cluster, left.cluster) else { continue };
+                    let st = &self.runs[left.run].1;
+                    let Some((gid, tatweel_adv)) = tatweel_metrics(left.face, left.size, st.h_scale, self.variation_ids[left.run]) else { continue };
+                    out.push(KashidaCandidate {
+                        left_cluster: left.cluster,
+                        right_cluster: right.cluster,
+                        word_start,
+                        priority,
+                        gid,
+                        tatweel_adv,
+                        font_size: left.size,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    fn emit_kashida(
+        &self,
+        ins: KashidaInsert,
+        template: &ShapedGlyph,
+        pen: &mut f32,
+        glyphs: &mut Vec<Glyph>,
+        extents: &mut HashMap<usize, (f32, f32, bool)>,
+        underline: &mut Option<(f32, f32)>,
+    ) {
+        let st = &self.runs[template.run].1;
+        let x0 = *pen;
+        let count = (ins.width / ins.tatweel_adv).ceil().max(1.0) as usize;
+        let step = ins.width / count as f32;
+        let h_scale = st.h_scale * (step / ins.tatweel_adv);
+        for _ in 0..count {
+            glyphs.push(Glyph {
+                face: template.face,
+                id: ins.gid,
+                x: *pen,
+                y: -template.rise,
+                size: template.size,
+                cluster: self.base + ins.right_cluster,
+                synth_bold: self.primaries[template.run].synth_bold || st.faux_bold,
+                synth_italic: self.primaries[template.run].synth_italic || st.faux_italic,
+                h_scale,
+                v_scale: st.v_scale,
+                run: template.run,
+                variations: self.variation_ids[template.run],
+                space_before: 0.0,
+                inserted: true,
+            });
+            *pen += step;
+        }
+        if st.underline {
+            let u = underline.get_or_insert((x0, *pen));
+            u.0 = u.0.min(x0);
+            u.1 = u.1.max(*pen);
+        }
+        let e = extents.entry(ins.right_cluster).or_insert((x0, *pen, true));
+        e.0 = e.0.min(x0);
+        e.1 = e.1.max(*pen);
+    }
+
+    fn place_glyphs(&self, visual: &VisualLine, space_extra: f32, ce: usize, visual_tail: Option<usize>, kashidas: &HashMap<usize, KashidaInsert>) -> Placed {
         let mut pen = 0.0f32;
-        let mut leading = lead_ws;
+        let mut leading = self.base_rtl;
         let mut glyphs: Vec<Glyph> = Vec::new();
         let mut extents: HashMap<usize, (f32, f32, bool)> = HashMap::new();
         let mut underline: Option<(f32, f32)> = None;
@@ -1164,7 +1259,8 @@ impl<'a> Para<'a> {
             let items = self.items_in(run);
             for k in 0..items.len() {
                 let item = &items[if rtl { items.len() - 1 - k } else { k }];
-                for g in item.glyphs_in(run) {
+                let item_glyphs: Vec<&ShapedGlyph> = item.glyphs_in(run).collect();
+                for (gi, g) in item_glyphs.iter().copied().enumerate() {
                     let st = &self.runs[g.run].1;
                     if leading && g.cluster < ce {
                         // The content starts after those spaces, so it is measured from its own start,
@@ -1198,6 +1294,7 @@ impl<'a> Para<'a> {
                         run: g.run,
                         variations: self.variation_ids[g.run],
                         space_before: g.pre,
+                        inserted: false,
                     });
                     let tracking = if visual_tail == Some(g.cluster) { 0.0 } else { g.tracking.unwrap_or_default() };
                     pen += g.adv + tracking;
@@ -1212,6 +1309,10 @@ impl<'a> Para<'a> {
                     let e = extents.entry(g.cluster).or_insert((x0, pen, item.rtl));
                     e.0 = e.0.min(x0);
                     e.1 = e.1.max(pen);
+                    let cluster_end = item_glyphs.get(gi + 1).is_none_or(|n| n.cluster != g.cluster);
+                    if cluster_end && let Some(&ins) = kashidas.get(&g.cluster) {
+                        self.emit_kashida(ins, g, &mut pen, &mut glyphs, &mut extents, &mut underline);
+                    }
                 }
             }
         }

@@ -168,6 +168,41 @@ pub enum Direction {
     Rtl,
 }
 
+/// Arabic kashida (tatweel elongation) justification strength.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Kashida {
+    #[default]
+    None,
+    Short,
+    Medium,
+    Long,
+}
+
+impl Kashida {
+    pub fn is_none(&self) -> bool {
+        *self == Kashida::None
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Kashida::None => "none",
+            Kashida::Short => "short",
+            Kashida::Medium => "medium",
+            Kashida::Long => "long",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Kashida> {
+        Some(match s.to_ascii_lowercase().as_str() {
+            "none" | "off" => Kashida::None,
+            "short" => Kashida::Short,
+            "medium" | "med" => Kashida::Medium,
+            "long" => Kashida::Long,
+            _ => return None,
+        })
+    }
+}
+
 /// Line-breaking composer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Composer {
@@ -404,6 +439,9 @@ pub struct ParaStyle {
     pub composer: Composer,
     /// Roman hanging punctuation: punctuation at the edges of paragraph text hangs outside the box.
     pub hanging_punctuation: bool,
+    /// Arabic kashida (tatweel elongation) justification strength.
+    #[serde(default, skip_serializing_if = "Kashida::is_none")]
+    pub kashida: Kashida,
 }
 
 impl Default for ParaStyle {
@@ -467,6 +505,9 @@ pub struct TextDoc {
     #[serde(default = "single_line")]
     pub composer: Composer,
     pub hanging_punctuation: bool,
+    /// Arabic kashida (tatweel elongation) justification strength.
+    #[serde(default, skip_serializing_if = "Kashida::is_none")]
+    pub kashida: Kashida,
     /// Vertical type (columns right to left, characters upright).
     pub vertical: bool,
     /// Character style runs covering the text (empty = the whole text uses the base style).
@@ -519,6 +560,7 @@ impl Default for TextDoc {
             direction: Direction::Ltr,
             composer: Composer::EveryLine,
             hanging_punctuation: false,
+            kashida: Kashida::None,
             vertical: false,
             runs: Vec::new(),
             paragraphs: Vec::new(),
@@ -642,6 +684,7 @@ impl TextDoc {
             direction: self.direction,
             composer: self.composer,
             hanging_punctuation: self.hanging_punctuation,
+            kashida: self.kashida,
         }
     }
 
@@ -655,6 +698,7 @@ impl TextDoc {
         self.direction = p.direction;
         self.composer = p.composer;
         self.hanging_punctuation = p.hanging_punctuation;
+        self.kashida = p.kashida;
     }
 
     /// Whether every character shares one style.
@@ -1208,6 +1252,9 @@ pub fn apply_para_attr(p: &mut ParaStyle, key: &str, v: &J) -> Result<bool, Stri
             }
         }
         "hangingPunctuation" => p.hanging_punctuation = flag(key, v)?,
+        "kashida" => {
+            p.kashida = v.as_str().and_then(Kashida::parse).ok_or_else(|| "kashida: expected none|short|medium|long".to_string())?;
+        }
         _ => return Ok(false),
     }
     Ok(true)
@@ -1242,6 +1289,7 @@ pub fn para_style_json(p: &ParaStyle) -> J {
         "direction": if p.direction == Direction::Rtl { "rtl" } else { "ltr" },
         "composer": if p.composer == Composer::EveryLine { "everyLine" } else { "singleLine" },
         "hangingPunctuation": p.hanging_punctuation,
+        "kashida": p.kashida.key(),
     })
 }
 
@@ -1528,6 +1576,8 @@ mod tests {
         assert!(d.set_attr("size", &J::from(20), Some(0..2)).unwrap());
         assert!(d.set_attr("kerning", &J::from("optical"), None).unwrap());
         assert!(d.set_attr("justify", &J::from("justifyAll"), Some(5..5)).unwrap());
+        assert!(d.set_attr("kashida", &J::from("medium"), Some(5..5)).unwrap());
+        assert!(d.set_attr("kashida", &J::from("invalid"), None).is_err());
         assert!(d.set_attr("superscript", &J::from(true), Some(2..3)).unwrap());
         assert!(!d.set_attr("nope", &J::from(1), None).unwrap());
         assert!(d.set_attr("size", &J::from("big"), None).is_err());
@@ -1535,6 +1585,8 @@ mod tests {
         assert_eq!(d.style_at(2).baseline, BaselineOption::Superscript);
         assert_eq!(d.style_at(6).kerning, Kerning::Optical);
         assert_eq!(d.para(1).justify, Justify::JustifyAll);
+        assert_eq!(d.para(1).kashida, Kashida::Medium);
+        assert_eq!(d.para(0).kashida, Kashida::None);
         assert_eq!(d.para(0).justify, Justify::Left);
         let j = char_style_json(&d.style_at(0));
         let mut s = CharStyle::default();

@@ -929,7 +929,8 @@ fn geom_and_placement(ctx: &EvalCtx, layer: &Layer, outlines: Outlines) -> Optio
     let blend = effectcraft_project::build::INTER_CHAR_BLEND_MODES.get(blend_idx).and_then(|n| BlendMode::from_name(n)).unwrap_or_default();
 
     // Character substitutions (Character Offset / Value). Adjust Kerning re-lays out the text.
-    let mut subs: Vec<Option<char>> = lay.glyphs.iter().zip(&xfs).map(|(g, x)| substitute(g.ch, x)).collect();
+    // Synthetic layout glyphs (such as kashida tatweels) keep their own outline.
+    let mut subs: Vec<Option<char>> = lay.glyphs.iter().zip(&xfs).map(|(g, x)| if g.inserted { None } else { substitute(g.ch, x) }).collect();
     let relayout = subs.iter().zip(&xfs).any(|(s, x)| s.is_some() && x.char_align == 3);
     let (lay, xfs) = if relayout {
         let mut chars: Vec<char> = doc.text.chars().collect();
@@ -993,10 +994,16 @@ fn geom_and_placement(ctx: &EvalCtx, layer: &Layer, outlines: Outlines) -> Optio
             let x = &xfs[gi];
             // An animator's Tracking Amount is in pixels, whatever the font size (After Effects
             // 2026: Amount 30 adds 30 px between selected characters at 80 px and at 40 px), unlike
-            // the Character panel's tracking in 1/1000 em.
-            pen += x.track_before;
+            // the Character panel's tracking in 1/1000 em. Synthetic kashida tatweels do not add
+            // extra tracking gaps of their own.
+            if !lay.glyphs[gi].inserted {
+                pen += x.track_before;
+            }
             shift[gi] = pen;
-            pen += x.track_after + vadv[gi] + gaps.closing[gi];
+            if !lay.glyphs[gi].inserted {
+                pen += x.track_after;
+            }
+            pen += vadv[gi] + gaps.closing[gi];
             if x.line_anchor_k > la_k {
                 la = x.line_anchor;
                 la_k = x.line_anchor_k;

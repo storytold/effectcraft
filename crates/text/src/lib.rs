@@ -10,6 +10,7 @@
 #[cfg(all(unix, not(target_os = "macos"), not(target_arch = "wasm32")))]
 mod font_dirs;
 pub mod fonts;
+mod kashida;
 pub mod layout;
 pub mod path_text;
 pub mod selectors;
@@ -126,6 +127,8 @@ pub struct CharGlyph {
     pub outline_xf: Affine,
     /// The character's variable font axis values (its style's Variable Font Axes).
     pub variations: Vec<(String, f32)>,
+    /// Synthetic glyph inserted by layout (such as a kashida tatweel).
+    pub inserted: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -214,6 +217,7 @@ pub fn paragraph_style(p: &ParaStyle, width: Option<f32>) -> ParagraphStyle {
         space_after: p.space_after as f32,
         every_line: p.composer == Composer::EveryLine,
         hanging: p.hanging_punctuation,
+        kashida: p.kashida,
     }
 }
 
@@ -383,6 +387,7 @@ pub fn layout_doc(doc: &TextDoc) -> TextLayout {
                 gid: g.id,
                 outline_xf,
                 variations: variable::coords(g.variations).to_vec(),
+                inserted: g.inserted,
             });
         }
     }
