@@ -173,12 +173,12 @@ fn settings_menu(it: &RenderQueueItem, templates: &RenderTemplates) -> Vec<(Stri
     for t in templates.render_settings_list() {
         v.push((mark(s.name == t.name, &t.name), json!({"template": t.name})));
     }
-    v.push(("   Make Template…".into(), json!({"form": "makeRenderTemplate"})));
+    v.push((format!("   {}", tr("Make Template…")), json!({"form": "makeRenderTemplate"})));
     v.push(("-".into(), Value::Null));
-    v.push((mark(s.quality == RenderQuality::Best, "Quality: Best"), json!({"quality": "best"})));
-    v.push((mark(s.quality == RenderQuality::Draft, "Quality: Draft"), json!({"quality": "draft"})));
+    v.push((mark(s.quality == RenderQuality::Best, tr("Quality: Best")), json!({"quality": "best"})));
+    v.push((mark(s.quality == RenderQuality::Draft, tr("Quality: Draft")), json!({"quality": "draft"})));
     for (l, k) in [("Full", "full"), ("Half", "half"), ("Third", "third"), ("Quarter", "quarter")] {
-        v.push((mark(s.resolution_label() == l, &format!("Resolution: {l}")), json!({"resolution": k})));
+        v.push((mark(s.resolution_label() == l, &tr_args("Resolution: {}", &[&tr(l)])), json!({"resolution": k})));
     }
     v.push(("-".into(), Value::Null));
     for (u, k) in effectcraft_engine::project::render_queue::ProxyUse::ALL.iter().zip(["current", "all", "comp", "none"]) {
@@ -212,18 +212,18 @@ fn settings_menu(it: &RenderQueueItem, templates: &RenderTemplates) -> Vec<(Stri
         }
     }
     v.push(("-".into(), Value::Null));
-    v.push((mark(s.time_span == TimeSpan::WorkArea, "Time Span: Work Area Only"), json!({"timeSpan": "workArea"})));
-    v.push((mark(s.time_span == TimeSpan::LengthOfComp, "Time Span: Length of Comp"), json!({"timeSpan": "comp"})));
-    v.push((mark(matches!(s.time_span, TimeSpan::Custom { .. }), "Time Span: Custom…"), json!({"form": "timeSpan"})));
-    v.push((mark(s.frame_rate.is_none(), "Frame Rate: Use comp's frame rate"), json!({"frameRate": null})));
+    v.push((mark(s.time_span == TimeSpan::WorkArea, tr("Time Span: Work Area Only")), json!({"timeSpan": "workArea"})));
+    v.push((mark(s.time_span == TimeSpan::LengthOfComp, tr("Time Span: Length of Comp")), json!({"timeSpan": "comp"})));
+    v.push((mark(matches!(s.time_span, TimeSpan::Custom { .. }), tr("Time Span: Custom…")), json!({"form": "timeSpan"})));
+    v.push((mark(s.frame_rate.is_none(), tr("Frame Rate: Use comp's frame rate")), json!({"frameRate": null})));
     for fps in [12.0, 15.0, 23.976, 24.0, 25.0, 29.97, 30.0, 50.0, 60.0] {
         let on = s.frame_rate.is_some_and(|r| (r.as_f64() - fps).abs() < 0.01);
-        v.push((mark(on, &format!("Frame Rate: {fps}")), json!({"frameRate": fps})));
+        v.push((mark(on, &tr_args("Frame Rate: {}", &[&fps])), json!({"frameRate": fps})));
     }
-    v.push(("   Frame Rate: Custom…".into(), json!({"form": "frameRate"})));
+    v.push((format!("   {}", tr("Frame Rate: Custom…")), json!({"form": "frameRate"})));
     v.push(("-".into(), Value::Null));
-    v.push((mark(s.skip_existing, "Skip Existing Files"), json!({"skipExisting": !s.skip_existing})));
-    v.push((mark(s.storage_overflow, "Use Storage Overflow"), json!({"storageOverflow": !s.storage_overflow})));
+    v.push((mark(s.skip_existing, tr("Skip Existing Files")), json!({"skipExisting": !s.skip_existing})));
+    v.push((mark(s.storage_overflow, tr("Use Storage Overflow")), json!({"storageOverflow": !s.storage_overflow})));
     v
 }
 
@@ -236,7 +236,7 @@ fn output_menu(it: &RenderQueueItem, available: &[OutputFormat], templates: &Ren
             v.push((mark(o.name == t.name, &t.name), json!({"template": t.name})));
         }
     }
-    v.push(("   Make Template…".into(), json!({"form": "makeOutputTemplate"})));
+    v.push((format!("   {}", tr("Make Template…")), json!({"form": "makeOutputTemplate"})));
     v.push(("-".into(), Value::Null));
     for f in OutputFormat::ALL {
         if available.contains(&f) {
@@ -244,16 +244,16 @@ fn output_menu(it: &RenderQueueItem, available: &[OutputFormat], templates: &Ren
         }
     }
     v.push(("-".into(), Value::Null));
-    v.push((mark(o.channels == Channels::Rgb, "Channels: RGB"), json!({"channels": "rgb"})));
+    v.push((mark(o.channels == Channels::Rgb, tr("Channels: RGB")), json!({"channels": "rgb"})));
     if o.supports_alpha() {
-        v.push((mark(o.channels == Channels::Rgba, "Channels: RGB + Alpha"), json!({"channels": "rgba"})));
+        v.push((mark(o.channels == Channels::Rgba, tr("Channels: RGB + Alpha")), json!({"channels": "rgba"})));
     }
     if !o.format.is_audio_only() {
-        v.push((mark(o.channels == Channels::Alpha, "Channels: Alpha"), json!({"channels": "alpha"})));
+        v.push((mark(o.channels == Channels::Alpha, tr("Channels: Alpha")), json!({"channels": "alpha"})));
     }
     if o.channels == Channels::Rgba {
-        v.push((mark(o.alpha_mode == AlphaMode::Straight, "Color: Straight (Unmatted)"), json!({"color": "straight"})));
-        v.push((mark(o.alpha_mode == AlphaMode::Premultiplied, "Color: Premultiplied (Matted)"), json!({"color": "premultiplied"})));
+        v.push((mark(o.alpha_mode == AlphaMode::Straight, tr("Color: Straight (Unmatted)")), json!({"color": "straight"})));
+        v.push((mark(o.alpha_mode == AlphaMode::Premultiplied, tr("Color: Premultiplied (Matted)")), json!({"color": "premultiplied"})));
     }
     match o.format {
         OutputFormat::ProRes => {
@@ -274,7 +274,7 @@ fn output_menu(it: &RenderQueueItem, available: &[OutputFormat], templates: &Ren
             }
             v.push(("-".into(), Value::Null));
             for kbps in [2_000, 5_000, 10_000, 15_000, 20_000, 40_000] {
-                v.push((mark(o.bitrate_kbps == kbps, &format!("Bitrate: {} Mbps", kbps / 1000)), json!({"bitrate": kbps})));
+                v.push((mark(o.bitrate_kbps == kbps, &tr_args("Bitrate: {} Mbps", &[&(kbps / 1000)])), json!({"bitrate": kbps})));
             }
             v.push((mark(o.keyframe_interval > 0, tr("Key Frame Interval…")), json!({"form": "keyframes"})));
         }
@@ -289,10 +289,10 @@ fn output_menu(it: &RenderQueueItem, available: &[OutputFormat], templates: &Ren
             } else {
                 v.push(("-".into(), Value::Null));
                 for q in [60u8, 80, 90, 100] {
-                    v.push((mark(o.quality == q && !o.webm_bitrate, &format!("Quality: {q}")), json!({"quality": q, "webmBitrate": false})));
+                    v.push((mark(o.quality == q && !o.webm_bitrate, &tr_args("Quality: {}", &[&q])), json!({"quality": q, "webmBitrate": false})));
                 }
-                v.push((mark(o.webm_bitrate, &format!("Target Bitrate ({} kbps)…", o.bitrate_kbps)), json!({"form": "bitrate"})));
-                v.push((mark(o.keyframe_interval > 0, "Key Frame Interval…"), json!({"form": "keyframes"})));
+                v.push((mark(o.webm_bitrate, &tr_args("Target Bitrate ({} kbps)…", &[&o.bitrate_kbps])), json!({"form": "bitrate"})));
+                v.push((mark(o.keyframe_interval > 0, tr("Key Frame Interval…")), json!({"form": "keyframes"})));
             }
             v.push(("-".into(), Value::Null));
             for kbps in [24u32, 32, 64, 96, 128, 192, 256] {
@@ -305,32 +305,33 @@ fn output_menu(it: &RenderQueueItem, available: &[OutputFormat], templates: &Ren
         OutputFormat::JpegSequence => {
             v.push(("-".into(), Value::Null));
             for q in [60u8, 80, 90, 100] {
-                v.push((mark(o.quality == q, &format!("Quality: {q}")), json!({"quality": q})));
+                v.push((mark(o.quality == q, &tr_args("Quality: {}", &[&q])), json!({"quality": q})));
             }
         }
         OutputFormat::Gif => {
             v.push(("-".into(), Value::Null));
-            v.push((mark(o.gif_loop, "Loop Forever"), json!({"loop": !o.gif_loop})));
+            v.push((mark(o.gif_loop, tr("Loop Forever")), json!({"loop": !o.gif_loop})));
         }
         _ => {}
     }
     if !o.format.is_audio_only() {
         v.push(("-".into(), Value::Null));
-        v.push((mark(!o.crop.enabled, "Crop: Off"), json!({"crop": false})));
-        v.push((mark(o.crop.enabled && o.crop.use_roi, "Crop: Use Region of Interest"), json!({"crop": {"useRoi": true}})));
-        v.push((mark(o.crop.enabled && !o.crop.use_roi, "Crop: Edges…"), json!({"form": "crop"})));
-        v.push((mark(!o.resize.enabled, "Resize: Off"), json!({"resize": false})));
+        v.push((mark(!o.crop.enabled, tr("Crop: Off")), json!({"crop": false})));
+        v.push((mark(o.crop.enabled && o.crop.use_roi, tr("Crop: Use Region of Interest")), json!({"crop": {"useRoi": true}})));
+        v.push((mark(o.crop.enabled && !o.crop.use_roi, tr("Crop: Edges…")), json!({"form": "crop"})));
+        v.push((mark(!o.resize.enabled, tr("Resize: Off")), json!({"resize": false})));
         for (n, w, h) in RESIZE_PRESETS {
             let on = o.resize.enabled && o.resize.width == w && o.resize.height == h && !o.resize.lock_aspect;
-            v.push((mark(on, &format!("Resize to: {n} ({w}×{h})")), json!({"resize": {"preset": n}})));
+            v.push((mark(on, &tr_args("Resize to: {} ({}×{})", &[&n, &w, &h])), json!({"resize": {"preset": n}})));
         }
-        v.push((mark(o.resize.enabled, "Resize to: Custom…"), json!({"form": "resize"})));
+        v.push((mark(o.resize.enabled, tr("Resize to: Custom…")), json!({"form": "resize"})));
         v.push((
-            mark(o.resize.lock_aspect, "Resize: Lock Aspect Ratio"),
+            mark(o.resize.lock_aspect, tr("Resize: Lock Aspect Ratio")),
             json!({"resize": {"enabled": o.resize.enabled, "lockAspect": !o.resize.lock_aspect}}),
         ));
         for (q, k) in [(ResizeQuality::Low, "low"), (ResizeQuality::High, "high")] {
-            v.push((mark(o.resize.quality == q, &format!("Resize Quality: {q:?}")), json!({"resize": {"enabled": o.resize.enabled, "quality": k}})));
+            let name = if q == ResizeQuality::Low { "Low" } else { "High" };
+            v.push((mark(o.resize.quality == q, &tr_args("Resize Quality: {}", &[&tr(name)])), json!({"resize": {"enabled": o.resize.enabled, "quality": k}})));
         }
     }
     v.push(("-".into(), Value::Null));
@@ -366,11 +367,11 @@ fn audio_menu(o: &effectcraft_engine::project::render_queue::OutputModule, v: &m
         }
         if o.format != OutputFormat::WebM {
             for sr in [44_100u32, 48_000, 96_000] {
-                v.push((mark(o.audio_sample_rate == sr, &format!("Sample Rate: {:.1} kHz", sr as f64 / 1000.0)), json!({"sampleRate": sr})));
+                v.push((mark(o.audio_sample_rate == sr, &tr_args("Sample Rate: {} kHz", &[&format!("{:.1}", sr as f64 / 1000.0)])), json!({"sampleRate": sr})));
             }
         }
-        v.push((mark(o.audio_channels == 1, "Audio Channels: Mono"), json!({"audioChannels": "mono"})));
-        v.push((mark(o.audio_channels != 1, "Audio Channels: Stereo"), json!({"audioChannels": "stereo"})));
+        v.push((mark(o.audio_channels == 1, tr("Audio Channels: Mono")), json!({"audioChannels": "mono"})));
+        v.push((mark(o.audio_channels != 1, tr("Audio Channels: Stereo")), json!({"audioChannels": "stereo"})));
         if matches!(o.format, OutputFormat::ProRes | OutputFormat::Uncompressed | OutputFormat::Wav | OutputFormat::Aiff) {
             for f in [AudioFormat::S16, AudioFormat::S24, AudioFormat::F32] {
                 v.push((mark(o.audio_format == f, &tr_args("Sample Format: {}", &[&(f.label())])), json!({"audioFormat": f.label()})));
@@ -408,12 +409,12 @@ fn codec_menu(o: &effectcraft_engine::project::render_queue::OutputModule, v: &m
         v.push((mark(c.profile == p, &tr_args("Profile: {}", &[&(p.label())])), json!({"profile": format!("{p:?}").to_ascii_lowercase()})));
     }
     v.push(("-".into(), Value::Null));
-    v.push((mark(c.level.is_none(), "Level: Auto"), json!({"level": "auto"})));
+    v.push((mark(c.level.is_none(), tr("Level: Auto")), json!({"level": "auto"})));
     // The common HEVC / AV1 levels (every level is reachable over the control channel).
     for l in [30u8, 31, 40, 41, 50, 51, 52] {
         debug_assert!(VideoCodecOptions::HEVC_LEVELS.contains(&l) && VideoCodecOptions::AV1_LEVELS.contains(&l));
         let name = format!("{}.{}", l / 10, l % 10);
-        v.push((mark(c.level == Some(l), &format!("Level: {name}")), json!({"level": name})));
+        v.push((mark(c.level == Some(l), &tr_args("Level: {}", &[&name])), json!({"level": name})));
     }
     v.push(("-".into(), Value::Null));
     for r in [RateControlMode::Bitrate, RateControlMode::Quality] {
@@ -421,25 +422,25 @@ fn codec_menu(o: &effectcraft_engine::project::render_queue::OutputModule, v: &m
     }
     if c.rate_control == RateControlMode::Bitrate {
         for kbps in [1_000u32, 2_000, 5_000, 10_000, 20_000, 40_000] {
-            let l = if kbps < 2_000 { format!("Bitrate: {kbps} kbps") } else { format!("Bitrate: {} Mbps", kbps / 1000) };
+            let l = if kbps < 2_000 { tr_args("Bitrate: {} kbps", &[&kbps]) } else { tr_args("Bitrate: {} Mbps", &[&(kbps / 1000)]) };
             v.push((mark(o.bitrate_kbps == kbps, &l), json!({"bitrate": kbps})));
         }
-        v.push((mark(false, "Bitrate: Custom…"), json!({"form": "codecBitrate"})));
+        v.push((mark(false, tr("Bitrate: Custom…")), json!({"form": "codecBitrate"})));
     } else {
         for q in [40u8, 60, 70, 80, 90, 100] {
-            v.push((mark(c.quality == q, &format!("Quality: {q}")), json!({"quality": q})));
+            v.push((mark(c.quality == q, &tr_args("Quality: {}", &[&q])), json!({"quality": q})));
         }
     }
     v.push(("-".into(), Value::Null));
     for k in [0u32, 1, 30, 60, 120, 250] {
         let l = match k {
-            0 => "Key Frames: Auto (2 s)".to_string(),
-            1 => "Key Frames: Every Frame (all intra)".to_string(),
-            k => format!("Key Frames: Every {k} Frames"),
+            0 => tr("Key Frames: Auto (2 s)").to_string(),
+            1 => tr("Key Frames: Every Frame (all intra)").to_string(),
+            k => tr_args("Key Frames: Every {} Frames", &[&k]),
         };
         v.push((mark(o.keyframe_interval == k, &l), json!({"keyframeInterval": k})));
     }
-    v.push((mark(false, "Key Frame Interval…"), json!({"form": "keyframes"})));
+    v.push((mark(false, tr("Key Frame Interval…")), json!({"form": "keyframes"})));
 }
 
 /// Open the form behind a `{"form": …}` menu entry.
@@ -537,7 +538,7 @@ fn output_to_menu(it: &RenderQueueItem) -> Vec<(String, Value)> {
         })
         .collect();
     v.push(("-".into(), Value::Null));
-    v.push(("Choose File…".into(), json!({"choose": true})));
+    v.push((tr("Choose File…").into(), json!({"choose": true})));
     v
 }
 
@@ -686,15 +687,15 @@ fn current_render_strip(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::P
         p.rect_filled(fill, 3.0, t.accent);
     }
     let bar_text = match (&progress, &cur_name) {
-        (Some(pr), Some(n)) if rendering => format!("Rendering “{n}”   {} / {} frames", pr.done, pr.total),
+        (Some(pr), Some(n)) if rendering => tr_args("Rendering “{}”   {} / {} frames", &[n, &pr.done, &pr.total]),
         _ => {
             let n = queue.iter().filter(|i| i.is_queued()).count();
             if available.is_empty() {
-                "Export is not available in this build".to_string()
+                tr("Export is not available in this build").to_string()
             } else if n == 0 {
-                "Composition ▸ Add to Render Queue (Ctrl/⌘ M) to queue a render".to_string()
+                tr("Composition ▸ Add to Render Queue (Ctrl/⌘ M) to queue a render").to_string()
             } else {
-                format!("{n} item(s) queued")
+                tr_args("{} item(s) queued", &[&n])
             }
         }
     };
@@ -710,10 +711,10 @@ fn footer(p: &egui::Painter, rect: Rect, rq: &RqView, t: &Tokens) {
     p.rect_filled(foot, 0.0, t.tl_ruler_bg);
     p.line_segment([foot.left_top(), foot.right_top()], Stroke::new(1.0, t.separator));
     let msg = match &progress {
-        Some(pr) if rendering => format!("Message: Rendering {} of {}", (pr.items_done + 1).min(pr.items_total), pr.items_total),
+        Some(pr) if rendering => tr_args("Message: Rendering {} of {}", &[&(pr.items_done + 1).min(pr.items_total), &pr.items_total]),
         _ => {
             let done = queue.iter().filter(|i| i.status == RenderStatus::Done).count();
-            format!("Message: {done} of {} done", queue.len())
+            tr_args("Message: {} of {} done", &[&done, &queue.len()])
         }
     };
     p.text(pos2(foot.min.x + 12.0, foot.center().y), Align2::LEFT_CENTER, msg, Tokens::ui(11.0), t.text_dim);
@@ -764,12 +765,12 @@ fn log_dropdown(app: &mut EffectcraftApp, ui: &mut egui::Ui, row: &ItemRow, it: 
     let ld = Rect::from_min_size(pos2(r.max.x - 190.0, r.min.y + 3.0), vec2(150.0, ROW_H - 6.0));
     lp.text(pos2(ld.min.x - 6.0, r.center().y), Align2::RIGHT_CENTER, tr("Log:"), Tokens::ui(11.5), t.text_dim);
     let lid = egui::Id::unique(("rq-log", it.id));
-    let log_resp = widgets::dropdown(ui, ld, it.log.label(), &t, lid);
-    a11y::combo_box(&log_resp, tr("Log:").trim_end_matches(':'), it.log.label(), !rendering);
+    let log_resp = widgets::dropdown(ui, ld, tr(it.log.label()), &t, lid);
+    a11y::combo_box(&log_resp, tr("Log:").trim_end_matches(':'), tr(it.log.label()), !rendering);
     if log_resp.clicked() && !rendering {
         widgets::open_popup(ui, lid);
     }
-    let llabels: Vec<String> = RenderLog::ALL.iter().map(|l| mark(it.log == *l, l.label())).collect();
+    let llabels: Vec<String> = RenderLog::ALL.iter().map(|l| mark(it.log == *l, tr(l.label()))).collect();
     if let Some(i) = widgets::popup_menu(ui, lid, ld.left_bottom(), &llabels, None) {
         if widgets::by_keyboard(ui) {
             log_resp.request_focus();
@@ -817,7 +818,7 @@ fn output_to(
     a11y::combo_box(
         &out_resp,
         tr("Output To:").trim_end_matches(':'),
-        &app.session.resolve_output(it).unwrap_or_else(|| "Not yet specified".into()),
+        &app.session.resolve_output(it).unwrap_or_else(|| tr("Not yet specified").into()),
         !rendering,
     );
     if out_resp.clicked() && !rendering {
@@ -853,7 +854,7 @@ fn output_to(
             *editing = Some((it.id, buf));
         }
     } else {
-        let shown = app.session.resolve_output(it).unwrap_or_else(|| "Not yet specified".into());
+        let shown = app.session.resolve_output(it).unwrap_or_else(|| tr("Not yet specified").into());
         let resp = ui.interact(path_rect, egui::Id::unique(("rq-path", it.id)), Sense::click());
         a11y::button(&resp, &tr_args("Output file: {}", &[&shown]), !rendering);
         let col = if resp.hovered() { t.accent_hover } else { t.hot_text };
@@ -873,7 +874,7 @@ fn output_to(
             (true, false) => "Click to choose where to save; Alt-click to edit the template",
             _ => "Click to edit",
         };
-        resp.on_hover_text(tr_args("Template: {}\n{}", &[&it.output.output, &how]));
+        resp.on_hover_text(tr_args("Template: {}\n{}", &[&it.output.output, &tr(how)]));
         app.auto.add(&aid("outputPath"), path_rect, &shown);
     }
 }
@@ -1078,7 +1079,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let cx_label = cx_render + 48.0;
     let cx_num = cx_label + 20.0;
     let cx_name = cx_num + 28.0;
-    let w_time = 92.0;
+    let w_time = (p.layout_no_wrap(tr("Render Time").to_string(), Tokens::ui(11.0), t.text_dim).size().x + 8.0).max(92.0);
     let w_started = 156.0;
     let w_status = 112.0;
     let cx_time = (list.max.x - w_time).max(cx_name + 120.0);
@@ -1086,7 +1087,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let cx_status = cx_started - w_status;
     let hy = head.center().y;
     for (x, l) in [(cx_render, "Render"), (cx_num, "#"), (cx_name, "Comp Name"), (cx_status, "Status"), (cx_started, "Started"), (cx_time, "Render Time")] {
-        p.text(pos2(x + 2.0, hy), Align2::LEFT_CENTER, l, Tokens::ui(11.0), t.text_dim);
+        p.text(pos2(x + 2.0, hy), Align2::LEFT_CENTER, tr(l), Tokens::ui(11.0), t.text_dim);
     }
     for x in [cx_render, cx_label, cx_num, cx_name, cx_status, cx_started, cx_time] {
         p.line_segment([pos2(x - 3.0, head.min.y + 4.0), pos2(x - 3.0, head.max.y - 4.0)], Stroke::new(1.0, t.separator));
@@ -1175,7 +1176,10 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             continue;
         }
         // Expanded: Render Settings / Output Module + Output To.
-        let ix = cx_name;
+        // Both dropdowns start past the longer label.
+        let label_x = cx_num - 6.0;
+        let label_w = |label: &str| lp.layout_no_wrap(tr(label).to_string(), Tokens::ui(11.5), t.text_dim).size().x;
+        let dd_x = (cx_name + 70.0).max(label_x + label_w("Render Settings:").max(label_w("Output Module:")) + 8.0);
         for sub in 0..2 {
             let r = Rect::from_min_size(pos2(list.min.x, y), vec2(list.width(), ROW_H));
             y += ROW_H;
@@ -1186,12 +1190,12 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             } else {
                 ("Output Module:", it.output.summary(), "outputModule", output_menu(it, &available, templates))
             };
-            lp.text(pos2(cx_num - 6.0, r.center().y), Align2::LEFT_CENTER, label, Tokens::ui(11.5), t.text_dim);
-            let dd = Rect::from_min_size(pos2(ix + 70.0, r.min.y + 3.0), vec2(220.0, ROW_H - 6.0));
+            lp.text(pos2(label_x, r.center().y), Align2::LEFT_CENTER, tr(label), Tokens::ui(11.5), t.text_dim);
+            let dd = Rect::from_min_size(pos2(dd_x, r.min.y + 3.0), vec2(220.0, ROW_H - 6.0));
             let did = egui::Id::unique(("rq-dd", it.id, sub));
             let shown: String = if summary.chars().count() > 31 { summary.chars().take(30).chain(std::iter::once('…')).collect() } else { summary.clone() };
             let dd_resp = widgets::dropdown(ui, dd, &shown, &t, did);
-            a11y::combo_box(&dd_resp, label.trim_end_matches(':'), &summary, !rendering);
+            a11y::combo_box(&dd_resp, tr(label).trim_end_matches(':'), &summary, !rendering);
             if dd_resp.clicked() && !rendering {
                 widgets::open_popup(ui, did);
             }

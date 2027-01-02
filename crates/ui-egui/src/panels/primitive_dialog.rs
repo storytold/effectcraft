@@ -51,7 +51,7 @@ pub fn dialog(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     // A project opened or another comp made active since (by a script or the control channel):
     // the primitive would land somewhere the dialog was not opened for.
     if target(app) != d.target {
-        app.ui.status = "New 3D Primitive closed: the composition changed".into();
+        app.ui.status = tr("New 3D Primitive closed: the composition changed").into();
         app.dialog = None;
         return;
     }

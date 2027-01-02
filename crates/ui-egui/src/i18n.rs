@@ -473,6 +473,7 @@ pub(crate) fn effect_category(children: &[MenuNode], source: &str) -> Option<Str
 const ASSIGN_SHORTCUT: &[(&str, &str, &str)] = &[
     ("pl", "Przypisz skrót do obszaru roboczego „{name}”", "Przypisz skrót do widoku 3D „{name}”"),
     ("cs", "Přiřadit zkratku pracovnímu prostoru „{name}“", "Přiřadit zkratku 3D zobrazení „{name}“"),
+    ("ru", "Назначить сочетание клавиш рабочей среде «{name}»", "Назначить сочетание клавиш 3D-виду «{name}»"),
     ("uk", "Призначити скорочення для робочого простору «{name}»", "Призначити скорочення для вигляду 3D «{name}»"),
     ("ja", "ワークスペース「{name}」にショートカットを割り当て", "「{name}」にショートカットを割り当て"),
     ("zh-hans", "为工作区“{name}”指定快捷键", "为 3D 视图“{name}”指定快捷键"),
@@ -5400,7 +5401,7 @@ const RUSSIAN: &[(&str, &str, &str)] = &[
     ("material.reset", "Reset Material", "Сбросить материал"),
     ("material.duplicateAssign", "Duplicate and Assign Material", "Дублировать и назначить материал"),
     ("layer.autoTrace", "Auto-trace...", "Автотрассировка..."),
-    ("layer.precompose", "Pre-compose...", "Преокомпоновать..."),
+    ("layer.precompose", "Pre-compose...", "Прекомпоновать..."),
     ("layer.sceneEditDetection", "Scene Edit Detection...", "Определение монтажных склеек..."),
     ("", "Effect", "Эффект"),
     ("window.panel", "Effect Controls", "Управление эффектами"),

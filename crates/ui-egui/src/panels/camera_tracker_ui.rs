@@ -331,7 +331,7 @@ pub fn viewer_hook(
         for (label, kind) in
             [("Create Multiple Text Layers and Camera", "text"), ("Create Multiple Solids and Camera", "solid"), ("Create Multiple Nulls and Camera", "null")]
         {
-            if ui.add_enabled_control(many, crate::controls::Action::new(label)).clicked() {
+            if ui.add_enabled_control(many, crate::controls::Action::new(tr(label))).clicked() {
                 pick = Some(("camera.createFromSolve", with(Some(kind), true)));
             }
         }
@@ -446,11 +446,11 @@ pub fn editor(
         _ => match &solve {
             Some(sv) => tr_args("Method Used: {}    Average Error: {} pixels", &[&(sv.method_used.label()), &format!("{:.2}", sv.average_error)]),
             None if ct::tracks(&params).is_some() && app.session.camera_pending.iter().any(|(_, l, u)| *l == layer.id && *u == g.uid) => {
-                "Waiting to solve".into()
+                tr("Waiting to solve").into()
             }
-            None if ct::tracks(&params).is_some() => "Unable to solve camera: try another Solve Method or Shot Type".into(),
-            None if app.session.camera_pending.iter().any(|(_, l, u)| *l == layer.id && *u == g.uid) => "Waiting to analyze".into(),
-            None => "Not analyzed: click Analyze".into(),
+            None if ct::tracks(&params).is_some() => tr("Unable to solve camera: try another Solve Method or Shot Type").into(),
+            None if app.session.camera_pending.iter().any(|(_, l, u)| *l == layer.id && *u == g.uid) => tr("Waiting to analyze").into(),
+            None => tr("Not analyzed: click Analyze").into(),
         },
     };
     p.text(pos2(r.min.x + 24.0, r.min.y + 38.0), Align2::LEFT_CENTER, &status, Tokens::ui(11.5), t.text_dim);

@@ -174,7 +174,7 @@ impl Diagnostics {
                     if self.worker.is_none() {
                         match Worker::new() {
                             Ok(worker) => self.worker = Some(worker),
-                            Err(e) => self.failure = Some(format!("Could not start expression diagnostics: {e}")),
+                            Err(e) => self.failure = Some(crate::i18n::tr_args("Could not start expression diagnostics: {}", &[&e])),
                         }
                     }
                     if let Some(worker) = &self.worker {

@@ -646,12 +646,12 @@ fn models_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, acts: &mut
                         acts.push(Act::Run(format!("{prefix}.model.select"), json!({"id": id})));
                     }
                     let state = match (active, installed, selected) {
-                        (true, _, _) => "In use".to_string(),
-                        _ if classic => "Built in".to_string(),
-                        (false, true, true) if busy.is_some() => "Loading…".to_string(),
-                        (false, true, _) => "Installed".to_string(),
-                        (false, false, true) => format!("Not installed: {user} uses the classic engine"),
-                        _ => "Not installed".to_string(),
+                        (true, _, _) => tr("In use").to_string(),
+                        _ if classic => tr("Built in").to_string(),
+                        (false, true, true) if busy.is_some() => tr("Loading…").to_string(),
+                        (false, true, _) => tr("Installed").to_string(),
+                        (false, false, true) => tr_args("Not installed: {} uses the classic engine", &[&tr(user)]),
+                        _ => tr("Not installed").to_string(),
                     };
                     ui.caption(RichText::new(state).color(if active { t.accent } else { t.text_dim }));
                 });
@@ -669,7 +669,7 @@ fn models_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, acts: &mut
                     }
                     for (label, key) in [("Project page", "homepage"), ("Licence", "licenceUrl")] {
                         if let Some(url) = m[key].as_str() {
-                            let r = Link::new(label).show(ui).response;
+                            let r = Link::new(tr(label)).show(ui).response;
                             if r.clicked() {
                                 ui.ctx().open_url(egui::OpenUrl::new_tab(url));
                             }
@@ -1006,15 +1006,19 @@ fn browser_storage_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, a
     let backend = match info["backend"].as_str().unwrap_or("") {
         "opfs" => "Origin Private File System",
         "indexeddb" => "IndexedDB",
-        "memory" => "Memory only: nothing is kept after a reload",
-        "" => "Unknown",
+        "memory" => tr("Memory only: nothing is kept after a reload"),
+        "" => tr("Unknown"),
         other => other,
     };
     let r = ui.caption(tr_args("Stored in: {}", &[&backend]));
     reg(app, "settings.storage.backend", &r, backend);
     let (usage, quota) = (u(&info["usage"]), u(&info["quota"]));
     let frac = if quota > 0 { usage as f32 / quota as f32 } else { 0.0 };
-    let text = if quota > 0 { format!("{} of {} used ({:.1} %)", human_bytes(usage), human_bytes(quota), frac * 100.0) } else { "Usage unknown".into() };
+    let text = if quota > 0 {
+        tr_args("{} of {} used ({} %)", &[&human_bytes(usage), &human_bytes(quota), &format!("{:.1}", frac * 100.0)])
+    } else {
+        tr("Usage unknown").into()
+    };
     let r = ui
         .horizontal(|ui| {
             let (_, rect) = ui.allocate_space(vec2(220., 8.));
@@ -1040,13 +1044,14 @@ fn browser_storage_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, a
             u(&d["misses"])
         )
     } else {
-        "Disk cache: off".into()
+        tr("Disk cache: off").into()
     };
     let r = ui.caption(RichText::new(&dc).color(t.text_dim));
     reg(app, "settings.storage.diskCache", &r, &dc);
     ui.horizontal(|ui| {
         let persisted = info["persisted"].as_bool().unwrap_or(false);
-        let state = if persisted { "Persistent storage: granted" } else { "Persistent storage: not granted (the browser may clear it when space runs low)" };
+        let state =
+            if persisted { tr("Persistent storage: granted") } else { tr("Persistent storage: not granted (the browser may clear it when space runs low)") };
         ui.caption(state);
         if !persisted {
             let r = ui.action(tr("Request Persistent Storage"));
@@ -1060,7 +1065,7 @@ fn browser_storage_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, a
         for (what, label) in
             [("diskCache", "Clear Disk Cache"), ("media", "Clear Imported Media"), ("autoSaves", "Clear Auto-Saves"), ("projects", "Clear Saved Projects")]
         {
-            let r = ui.action(label);
+            let r = ui.action(tr(label));
             reg(app, &format!("settings.storage.clear.{what}"), &r, label);
             if r.clicked() {
                 acts.push(Act::Run("storage.clear".into(), json!({"what": what})));

@@ -1295,7 +1295,7 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                     *value = path;
                 }
             }
-            None => app.ui.status = "no file dialog available: type the path".into(),
+            None => app.ui.status = crate::i18n::tr("no file dialog available: type the path").into(),
         }
     }
     if let Some(i) = browse
@@ -1304,7 +1304,7 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         match app.hooks.save_dialog(value) {
             Some(Some(path)) => *value = path,
             Some(None) => {}
-            None => app.ui.status = "no file dialog available: type the path".into(),
+            None => app.ui.status = crate::i18n::tr("no file dialog available: type the path").into(),
         }
     }
     ok |= keys.accept;

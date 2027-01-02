@@ -3174,7 +3174,7 @@ fn header_search_and_switches(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &T
         if r.min.x < search_x + search_width + 6.0 {
             break;
         }
-        let resp = widgets::icon_button(ui, r, icon, on, &t, egui::Id::unique(("tl-sw", id))).on_hover_text(tip);
+        let resp = widgets::icon_button(ui, r, icon, on, &t, egui::Id::unique(("tl-sw", id))).on_hover_text(tr(tip));
         app.auto.add(&format!("timeline.switch.{id}"), r, tip);
         if resp.clicked() {
             match id {
@@ -4720,6 +4720,8 @@ fn group_background(app: &mut EffectcraftApp, g: &Rw, rc: &RowCtx<'_>) -> (Strin
         _ => None,
     }) {
         Some(effect) => (crate::i18n::effects::group(effect, name), effectcraft_engine::effects::find(effect).is_none()),
+        // The cached rows keep the English name, so a language change shows at once.
+        None if *uid == GEOM_BIT | layer.id.0 => (tr(name).to_string(), false),
         None => (name.clone(), false),
     };
     // Selected groups (an effect, a mask, a shape group…) highlight like selected
@@ -6204,7 +6206,7 @@ fn key_drag_follow(app: &mut EffectcraftApp, g: &mut Rw) {
                     None => format!("{}   {:+} f", super::timecode(&app.session, &comp, at), kd.applied),
                 };
                 drag_tip(&ctx, &t, ptr, note);
-                app.ui.status = format!("Keyframe at {}", super::timecode(&app.session, &comp, at));
+                app.ui.status = tr_args("Keyframe at {}", &[&super::timecode(&app.session, &comp, at)]);
             }
             None => {
                 ctx.data_mut(|d| d.remove::<KeyDrag>(key_drag_id()));
@@ -6733,7 +6735,7 @@ fn dash_buttons(
         [("+", "shape.dashes.add", "Add a Dash or Gap"), ("\u{2212}", "shape.dashes.remove", "Remove a Dash or Gap")].into_iter().enumerate()
     {
         let r = Rect::from_center_size(pos2(x + 12.0 + i as f32 * 20.0, cy), vec2(16.0, 16.0));
-        let resp = ui.interact(r, egui::Id::unique(("tl-dash", uid, i)), Sense::click()).on_hover_text(tip);
+        let resp = ui.interact(r, egui::Id::unique(("tl-dash", uid, i)), Sense::click()).on_hover_text(tr(tip));
         p.rect_stroke(r.shrink(1.0), 2.0, Stroke::new(1.0, t.separator), StrokeKind::Inside);
         p.text(r.center(), Align2::CENTER_CENTER, sym, Tokens::ui(12.0), if resp.hovered() { t.text } else { t.text_dim });
         app.auto.add(&format!("timeline.group.{uid}.{}", if i == 0 { "addDash" } else { "removeDash" }), r, tip);

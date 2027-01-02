@@ -238,7 +238,7 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
         "renderQueue.notify" => {
             // Render finished with Notify on: a toast, the dock/taskbar attention request, and the
             // host's system sound (the desktop app handles `renderQueue.notify`).
-            let msg = p.get("message").and_then(Value::as_str).unwrap_or("Render finished").to_string();
+            let msg = p.get("message").and_then(Value::as_str).unwrap_or(crate::i18n::tr("Render finished")).to_string();
             app.toast = Some((msg, now));
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
             if let Some(f) = app.hooks.app_action.as_ref() {
@@ -371,7 +371,7 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
         "window.panel" => {
             let name = p.get("panel").and_then(Value::as_str).unwrap_or_default();
             if name.eq_ignore_ascii_case("tools") {
-                app.ui.status = "The Tools panel is the toolbar in the header".into();
+                app.ui.status = crate::i18n::tr("The Tools panel is the toolbar in the header").into();
                 return Ok(Value::Null);
             }
             let panel = PanelKind::from_name(name).ok_or_else(|| format!("unknown panel `{name}`"))?;

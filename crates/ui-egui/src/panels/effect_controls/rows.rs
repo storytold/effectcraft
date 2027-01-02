@@ -60,12 +60,12 @@ pub(crate) fn toggle_pick(app: &mut EffectcraftApp, kind: &str, layer: &Layer, p
         app.ui.fx_pick = Some(pick);
         app.ui.text_color_pick = None;
         app.ui.status = if kind == "point" {
-            format!("Click in the Composition panel to set {}", prop.name)
+            crate::i18n::tr_args("Click in the Composition panel to set {}", &[&prop.name])
         } else if kind == crate::panels::crypto_pick::KIND {
             let keys = crate::panels::crypto_pick::remove_keys(egui::os::OperatingSystem::from_target_os());
             crate::i18n::tr_args("Click IDs in the Composition panel: Shift adds, {} removes, Esc ends", &[&keys])
         } else {
-            format!("Click in the Composition panel to sample {}", prop.name)
+            crate::i18n::tr_args("Click in the Composition panel to sample {}", &[&prop.name])
         };
     }
 }
@@ -532,7 +532,7 @@ fn value_file(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: &
                     actions.push(("prop.set".into(), json!({"layer": layer.id.0, "prop": uid, "value": path})));
                 }
             }
-            None => app.ui.status = "no file dialog available: set the path with prop.set".into(),
+            None => app.ui.status = crate::i18n::tr("no file dialog available: set the path with prop.set").into(),
         }
     }
     app.auto.add(&format!("effectControls.prop.{uid}.choose"), br, &prop.name);

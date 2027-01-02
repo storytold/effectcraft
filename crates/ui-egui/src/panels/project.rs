@@ -1108,7 +1108,7 @@ fn footer(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, foot: 
                 "newComp" => crate::panels::dialogs::open_new_comp(app),
                 "newFolder" => actions.push(("project.newFolder".into(), json!({}))),
                 _ if footage => actions.push(("file.interpretFootage".into(), json!({}))),
-                _ => app.ui.status = "Interpret Footage: select a footage item".into(),
+                _ => app.ui.status = crate::i18n::tr("Interpret Footage: select a footage item").into(),
             }
         }
         // Items dropped on Create a new Composition: New Comp from Selection with them (After
@@ -1382,11 +1382,9 @@ fn proxy_indicator(
         } else {
             lp.rect_stroke(pr, 1.0, Stroke::new(1.0, t.text), egui::StrokeKind::Inside);
         }
-        let presp = ui.interact(pr.expand(2.0).intersect(list), egui::Id::unique(("pproxy", it.id.0)), Sense::click()).on_hover_text(format!(
-            "Proxy: {} ({})",
-            px.footage.path,
-            if px.enabled { "in use" } else { "off" }
-        ));
+        let presp = ui
+            .interact(pr.expand(2.0).intersect(list), egui::Id::unique(("pproxy", it.id.0)), Sense::click())
+            .on_hover_text(crate::i18n::tr_args(if px.enabled { "Proxy: {} (in use)" } else { "Proxy: {} (off)" }, &[&px.footage.path]));
         app.auto.add(&format!("project.item.{}.proxy", it.id.0), pr, if px.enabled { "Proxy in use" } else { "Proxy off" });
         presp.widget_info(|| {
             let name = crate::i18n::tr_args(if px.enabled { "Proxy of {}: in use" } else { "Proxy of {}: off" }, &[&it.name]);
@@ -1639,7 +1637,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         for (key, label, command) in
             [("newComp", "New Composition…", "comp.new"), ("newFolder", "New Folder", "project.newFolder"), ("import", "Import File…", "file.import")]
         {
-            let response = ui.action(label);
+            let response = ui.action(crate::i18n::context_item(command, &json!({}), label));
             app.auto.add(&format!("project.context.{key}"), response.rect, label);
             if response.clicked() {
                 actions.push((command.into(), json!({})));

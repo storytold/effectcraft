@@ -9,7 +9,7 @@
 //! is dropped. Every change is an engine command, so it is undoable and agent-drivable.
 
 use crate::controls::EditorUi as _;
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_args};
 use craft_ui::{
     choice::{Radio, RadioGroup},
     contract::{Bind, Props, ShowContainer},
@@ -323,7 +323,7 @@ fn marker(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, comp: 
     let id = egui::Id::unique(("marker", r.layer, r.index));
     let resp = ui.interact(hit, id, Sense::click_and_drag());
     app.auto.add(&r.auto_id(), hit, if m.comment.is_empty() { "marker" } else { &m.comment });
-    let tip = if m.comment.is_empty() { "Marker".to_string() } else { m.comment.clone() };
+    let tip = if m.comment.is_empty() { tr("Marker").to_string() } else { m.comment.clone() };
     let resp = resp.on_hover_text(tip);
     let mods = ui.input(|i| i.modifiers);
     let hot = resp.hovered() || resp.dragged();
@@ -379,7 +379,7 @@ fn marker(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, comp: 
     }
     crate::widgets::context_menu(&resp, |ui| {
         let run = |ui: &mut egui::Ui, label: &str, cmd: &str, params: Value, app: &mut EffectcraftApp| {
-            if ui.action(label).clicked() {
+            if ui.action(tr(label)).clicked() {
                 if cmd == "dialog" {
                     let _ = open_dialog(app, r);
                 } else if let Err(e) = app.session.execute(cmd, params) {
@@ -600,7 +600,7 @@ fn nested_markers(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter
             p.text(pos2(x + 7.0, y0 + h / 2.0), Align2::LEFT_CENTER, m.comment.lines().next().unwrap_or_default(), Tokens::ui(10.0), t.text_dim);
         }
         let hit = Rect::from_min_max(pos2(x - 5.0, y0 - 1.0), pos2(x + 5.0, r.max.y - 3.0));
-        let tip = if m.comment.is_empty() { format!("Marker in {name}") } else { format!("{} (marker in {name})", m.comment) };
+        let tip = if m.comment.is_empty() { tr_args("Marker in {}", &[&name]) } else { tr_args("{} (marker in {})", &[&m.comment, &name]) };
         let resp = ui.interact(hit, egui::Id::unique(("nested-marker", layer.id.0, i)), Sense::click()).on_hover_text(&tip);
         app.auto.add(&format!("timeline.layer.{}.nestedMarker.{i}", layer.id.0), hit, &tip);
         if resp.double_clicked() {

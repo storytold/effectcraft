@@ -36,7 +36,7 @@ fn errors(app: &mut EffectcraftApp, ctx: &egui::Context, cid: ItemId) -> Cache {
     c.errors = app.expression_diagnostics.errors(&app.session, ctx, cid, interacting);
     if let Some(error) = app.expression_diagnostics.take_failure() {
         log::warn!("{error}");
-        app.ui.status = error;
+        app.ui.status = crate::i18n::tr(&error).to_string();
     }
     c.current = c.current.min(c.errors.len().saturating_sub(1));
     ctx.data_mut(|d| d.insert_temp(cache_id(cid), c.clone()));

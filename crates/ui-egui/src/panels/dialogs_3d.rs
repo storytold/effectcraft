@@ -340,9 +340,9 @@ pub fn light(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             }
             if falls_off(d.kind) {
                 ui.caption(tr("Falloff"));
-                crate::controls::Picker::new("light-falloff").selected_text(FALLOFFS[d.falloff.min(2)]).show_ui(ui, |ui| {
+                crate::controls::Picker::new("light-falloff").selected_text(tr(FALLOFFS[d.falloff.min(2)])).show_ui(ui, |ui| {
                     for (i, f) in FALLOFFS.iter().enumerate() {
-                        ui.choose(&mut d.falloff, i, *f);
+                        ui.choose(&mut d.falloff, i, tr(f));
                     }
                 });
                 ui.end_row();

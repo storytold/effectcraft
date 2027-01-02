@@ -397,7 +397,7 @@ pub(crate) fn panel_menu_area(app: &mut EffectcraftApp, ui: &mut egui::Ui) {
                             ("Enable Motion Blur", "motionBlur"),
                             ("Draft 3D", "draft3d"),
                         ] {
-                            if ui.action(label).clicked() {
+                            if ui.action(tr(label)).clicked() {
                                 let _ = app.session.execute("comp.setSwitch", serde_json::json!({"switch": id}));
                                 close = true;
                             }

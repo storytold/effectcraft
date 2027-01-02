@@ -129,9 +129,9 @@ impl ShapeTarget {
     /// What the drag will make and where, named the way the ghost captions it.
     fn label(self, layer_name: &str) -> String {
         match self {
-            ShapeTarget::Mask => format!("Mask on “{layer_name}”"),
-            ShapeTarget::IntoLayer => format!("Into “{layer_name}”"),
-            ShapeTarget::NewLayer => "New shape layer".to_string(),
+            ShapeTarget::Mask => crate::i18n::tr_args("Mask on “{}”", &[&layer_name]),
+            ShapeTarget::IntoLayer => crate::i18n::tr_args("Into “{}”", &[&layer_name]),
+            ShapeTarget::NewLayer => crate::i18n::tr("New shape layer").to_string(),
         }
     }
 }
