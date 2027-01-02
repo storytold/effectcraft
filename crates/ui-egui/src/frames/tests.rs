@@ -4830,3 +4830,64 @@ fn preview_pool_threads_have_room_for_a_deep_frame() {
     let sum = pool.install(|| recurse(std::hint::black_box(768)));
     assert!(sum > 0, "the deep frame finished");
 }
+
+#[test]
+fn a_preview_canvas_past_the_budget_is_refused_at_full_but_not_at_a_lower_resolution() {
+    use effectcraft_engine::project::{Renderer, build};
+    use effectcraft_engine::time::FrameRate;
+    let mut comp = Comp::new(30000, 30000, FrameRate::new(25, 1), Tick::from_seconds_f64(1.0));
+    let large = Some([0., 0., 30000., 30000.]);
+    let small = Some([0., 0., 120., 60.]);
+    let outside = Some([-10., -10., 120., 60.]);
+    assert!(preview_canvas_too_large(&comp, 1., None));
+    assert!(!preview_canvas_too_large(&comp, 0.25, None));
+    assert!(!preview_canvas_too_large(&comp, 1., small));
+    assert!(preview_canvas_too_large(&comp, 1., large));
+    assert!(preview_canvas_too_large(&comp, 1., Some([0., 0., 0., 0.])));
+    assert!(preview_canvas_too_large(&comp, 1., Some([0., 0., 1e20, 1e20])));
+    let camera = build::layer(&mut Project::default(), &comp, "Camera", LayerSource::Camera, (8, 8), None);
+    comp.layers.push(camera);
+    assert!(preview_canvas_too_large(&comp, 1., small));
+    assert!(!preview_canvas_too_large(&comp, 1., outside));
+    comp.renderer = Renderer::Advanced3D;
+    assert!(preview_canvas_too_large(&comp, 1., outside));
+    assert!(!preview_canvas_too_large(&comp, 0.25, small));
+}
+
+#[test]
+fn oversized_remote_preview_finishes_without_a_worker_slot() {
+    use effectcraft_engine::time::FrameRate;
+    let mut src = idle_source();
+    let comp = Comp::new(30000, 30000, FrameRate::new(25, 1), Tick::from_seconds_f64(1.0));
+    let id = Arc::make_mut(&mut src.project).add_item("Large", effectcraft_engine::color::Label::None, None, ItemKind::Comp(comp.into()));
+    let k = FrameKey { comp: id.0, ..key(1, 0, 0) };
+    let holding = Arc::new(Holding::default());
+    let mut frames = Frames::default();
+    frames.set_remote(Some(holding.clone()));
+    frames.request_urgent(&src, k, id, Tick::ZERO, RenderOpts { scale: 1., ..Default::default() });
+    assert_eq!(frames.dispatch_remote(), 0);
+    assert!(holding.jobs.lock().unwrap().is_empty());
+    assert_eq!(frames.remote_busy(), 0);
+    assert_eq!(frames.inflight(), 0);
+    assert!(frames.is_cached(&k));
+}
+
+#[test]
+fn oversized_local_preview_is_not_written_to_the_disk_cache() {
+    use effectcraft_engine::time::FrameRate;
+    let dir = tempfile::tempdir().unwrap();
+    let disk = DiskCache::open(dir.path(), 1 << 30).unwrap();
+    let mut src = RenderSource { disk: Some(disk.clone()), ..idle_source() };
+    let comp = Comp::new(30000, 30000, FrameRate::new(25, 1), Tick::from_seconds_f64(1.0));
+    let id = Arc::make_mut(&mut src.project).add_item("Large", effectcraft_engine::color::Label::None, None, ItemKind::Comp(comp.into()));
+    let k = FrameKey { comp: id.0, ..key(1, 0, 0) };
+    let mut frames = Frames::default();
+    // A remote renderer that never takes the job leaves it queued for the local worker.
+    frames.set_remote(Some(Arc::new(Idle)));
+    frames.request_urgent(&src, k, id, Tick::ZERO, RenderOpts { scale: 1., ..Default::default() });
+    assert!(frames.worker().run_next(None), "the queued frame is rendered here");
+    disk.flush();
+    assert!(frames.is_cached(&k), "the placeholder is shown");
+    assert_eq!(disk.stats().entries, 0, "a refused preview is not stored on disk");
+    assert!(frames.cache.lock().unwrap().map.get(&k).unwrap().files.is_none(), "and names no files for `persist_missing`");
+}

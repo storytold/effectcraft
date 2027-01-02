@@ -919,6 +919,27 @@ struct DiskCarry {
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_DISK_SERIES: usize = 8;
 
+/// The most bytes (16 a pixel) one viewer frame's canvas may take. Exports are not held to it.
+const MAX_PREVIEW_CANVAS_BYTES: u64 = if cfg!(target_arch = "wasm32") { 1 << 30 } else { 8 << 30 };
+
+/// Match the CPU compositor's scaled canvas, including the full-frame
+/// fallback for a 3D crop. Test pixels before multiplying by the pixel size.
+fn preview_canvas_too_large(comp: &Comp, scale: f64, roi: Option<[f64; 4]>) -> bool {
+    use effectcraft_engine::render::{frame_size, roi_inside};
+    let exceeds = |w: u32, h: u32| u64::from(w) * u64::from(h) > MAX_PREVIEW_CANVAS_BYTES / 16;
+    if let Some(r) = roi.filter(|r| r[2] > 0.0 && r[3] > 0.0) {
+        let scaled = |side: f64| ((side * scale).round() as u32).max(1);
+        if exceeds(scaled(r[2]), scaled(r[3])) {
+            return true;
+        }
+        if !comp.has_3d() || (!roi_inside(r, comp.width, comp.height) && comp.renderer != effectcraft_engine::project::Renderer::Advanced3D) {
+            return false;
+        }
+    }
+    let (w, h) = frame_size(comp.width, comp.height, scale);
+    exceeds(w, h)
+}
+
 /// Threads per lane (see [`Queue::lanes`]). A frame's passes are memory-bound and stop scaling
 /// at about 4 threads, so a core per lane (12 frames at once, each on one thread) and 4 cores
 /// per lane cache frames at the same rate (within 3 %, widths 1–4 measured on 12 cores); but the
@@ -2150,6 +2171,11 @@ impl Frames {
                 }
                 job
             };
+            // Neither the local GPU shortcut nor the remote worker calls render_job.
+            if let Some(image) = job.oversized_preview() {
+                w.finish(&job, image, None, None, web_time::Instant::now());
+                continue;
+            }
             // The GPU compositor here keeps the frame on the GPU, but runs layer effects on the
             // CPU (this thread can't wait for readbacks): frames with effects go to workers
             // that render them on their own GPU. A side pane's frame always goes to the workers:
@@ -2370,8 +2396,15 @@ impl Worker {
         let t0 = web_time::Instant::now();
         // (the drop generation before the frame reads anything: File ▸ Reload Footage meanwhile
         // makes what it read from a reloaded file stale)
-        let disk =
-            job.src.disk.as_ref().map(|dc| (dc.clone(), frame_disk_key(content_keys, &job.src.project, &job.key, opts_hash(&job.opts)), dc.drop_generation()));
+        // (a refused preview is a display-only placeholder: it neither reads nor writes the disk
+        // cache, and is published without a file list, so `persist_missing` skips it too)
+        let refused = job.preview_too_large();
+        let disk = job
+            .src
+            .disk
+            .as_ref()
+            .filter(|_| !refused)
+            .map(|dc| (dc.clone(), frame_disk_key(content_keys, &job.src.project, &job.key, opts_hash(&job.opts)), dc.drop_generation()));
         let from_disk = disk.as_ref().and_then(|(dc, k, _)| self.disk_frame(dc, *k, &job));
         let disk_hit = from_disk.is_some();
         if disk_hit {
@@ -2403,7 +2436,7 @@ impl Worker {
         // Publish the shared frame and wake the viewer before optional RGBA conversion
         // and compression. Persistence still runs on this worker, using the same snapshot.
         let since = disk.as_ref().map(|(dc, _, since)| DiskSince::of(dc, *since));
-        self.finish(&job, ci.clone(), Some(files.clone()), since, t0);
+        self.finish(&job, ci.clone(), (!refused).then(|| files.clone()), since, t0);
         let took_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
         // The GPU's part is done; storing it on disk is the CPU's.
         drop(slot);
@@ -2620,6 +2653,9 @@ impl Worker {
     /// Render a frame; `gpu: false` keeps it off the GPU compositor. The source files it reads
     /// are noted in `files` (a GPU attempt that falls back to the CPU notes both renders').
     fn render_job(&self, job: &Job, gpu: bool, files: &ReadLog) -> FrameImage {
+        if let Some(image) = job.oversized_preview() {
+            return image;
+        }
         let footage = job.footage();
         let mut r = Renderer::new(&job.src.project, &footage, job.opts);
         r.expr = job.src.expr.as_deref();
@@ -2748,6 +2784,27 @@ struct Job {
 }
 
 impl Job {
+    /// Whether this viewer frame's canvas is past [`MAX_PREVIEW_CANVAS_BYTES`].
+    fn preview_too_large(&self) -> bool {
+        self.src.project.comp(self.comp).is_some_and(|comp| preview_canvas_too_large(comp, self.opts.scale, self.opts.roi))
+    }
+
+    /// Publish the same small placeholder on every viewer route. Export
+    /// jobs run outside this queue and retain their existing limits.
+    fn oversized_preview(&self) -> Option<FrameImage> {
+        if !self.preview_too_large() {
+            return None;
+        }
+        let comp = self.src.project.comp(self.comp)?;
+        log::error!(
+            "the preview of {} x {} px at scale {} needs more memory than a preview may take; lower the resolution",
+            comp.width,
+            comp.height,
+            self.opts.scale
+        );
+        Some(cpu_frame(&effectcraft_engine::render::Image::new(1, 1), &self.src.project, &self.opts))
+    }
+
     /// The footage this job's render reads, called off with the job.
     fn footage(&self) -> CancellableFootage<'_> {
         CancellableFootage { inner: self.src.footage.as_ref(), cancel: self.cancel.clone(), pictured: None }
