@@ -71,6 +71,7 @@ jobs:
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
+      os: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && '["artcraft-k8s-main"]' || '["ubuntu-24.04"]' }}
       # The `lint (<os>)` leg runs the checks that build no tests (`cargo xtask ci --lint`: fmt, clippy,
       # pdf-deps, lock-patches, layers, assets, wasm); on pull requests only for the crates the change can
       # affect (docs/testing.md, "Affected-only CI"); merge-train cars (`integration-*`) run the full lint.
