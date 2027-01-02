@@ -52,6 +52,22 @@ pub struct PointSpec {
     pub search_size: [f64; 2],
 }
 
+impl PointSpec {
+    /// The regions analysis works with: sizes kept to [`MAX_REGION_SIDE`] and the search offset
+    /// to ±[`MAX_REGION_SIDE`], a non-finite value as 0. The centre is kept as it is.
+    pub fn bounded(self) -> PointSpec {
+        let side = |v: f64| if v.is_finite() { v.clamp(0.0, MAX_REGION_SIDE) } else { 0.0 };
+        let offset = |v: f64| if v.is_finite() { v.clamp(-MAX_REGION_SIDE, MAX_REGION_SIDE) } else { 0.0 };
+        PointSpec { feature_size: self.feature_size.map(side), search_size: self.search_size.map(side), search_offset: self.search_offset.map(offset), ..self }
+    }
+
+    /// Whether analysis uses these regions as they are ([`PointSpec::bounded`] leaves them unchanged).
+    pub fn is_bounded(&self) -> bool {
+        let b = self.bounded();
+        b.feature_size == self.feature_size && b.search_size == self.search_size && b.search_offset == self.search_offset
+    }
+}
+
 /// A frame to track in: layer pixels map to image pixels by adding `offset`.
 #[derive(Clone, Copy)]
 pub struct Frame<'a> {
@@ -341,6 +357,9 @@ const SMALL_MOTION: f64 = 1.0;
 /// Lowest coarse NCC score of the best match for which the fine stage may search only ±1.
 const RELIABLE_SCORE: f64 = 0.8;
 
+/// Largest feature or search region side (layer pixels) a track point works with.
+pub const MAX_REGION_SIDE: f64 = 4096.0;
+
 /// Per-point tracking state.
 #[derive(Clone, Debug)]
 struct PointState {
@@ -381,6 +400,9 @@ impl PointState {
     }
 
     fn new(spec: PointSpec, frame: &Frame, opts: &TrackOptions) -> PointState {
+        // Regions come from saved projects and commands: each frame's crop and correlation
+        // search grow with them, so they are kept to a side a real feature never exceeds.
+        let spec = spec.bounded();
         let c = [spec.center[0] + frame.offset[0], spec.center[1] + frame.offset[1]];
         let mut st = PointState { spec, center: c, shape: [1.0, 0.0], velocity: [0.0; 2], templates: vec![], levels: 0 };
         let range = st.range();
