@@ -124,17 +124,36 @@ fn encode_case(case: &Case) -> (Vec<u8>, Vec<Vec<u8>>) {
     (case.asc.as_ref().map_or(asc, |a| a.to_bytes().expect("ASC")), units)
 }
 
-fn mp4(asc: Vec<u8>, channels: u32, units: &[Vec<u8>]) -> Vec<u8> {
-    mp4_after(None, asc, channels, units)
+/// The audio track before the one that plays.
+#[derive(Clone)]
+enum Before {
+    None,
+    /// AAC with this configuration and channel count, and no frames.
+    Empty(Vec<u8>, u32),
+    /// Nothing decodes it.
+    Dts,
 }
 
-/// As [`mp4`], after an audio track with the configuration and channel count `empty` and no
-/// samples, if any.
-fn mp4_after(empty: Option<(Vec<u8>, u32)>, asc: Vec<u8>, channels: u32, units: &[Vec<u8>]) -> Vec<u8> {
-    use craft_media::isobmff::{Brand, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
+fn mp4(asc: Vec<u8>, channels: u32, units: &[Vec<u8>]) -> Vec<u8> {
+    mp4_after(Before::None, asc, channels, units)
+}
+
+fn mp4_after(before: Before, asc: Vec<u8>, channels: u32, units: &[Vec<u8>]) -> Vec<u8> {
+    use craft_media::isobmff::{Brand, CodecConfig, FourCc, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
     let mut w = Mp4Writer::new(Cursor::new(Vec::new()), WriterOptions::new(Brand::Mp4)).expect("writer");
-    if let Some((asc, channels)) = empty {
-        w.add_track(TrackConfig::new(SampleEntry::aac(asc, channels, RATE), RATE)).expect("empty track");
+    match before {
+        Before::None => {}
+        Before::Empty(asc, channels) => {
+            w.add_track(TrackConfig::new(SampleEntry::aac(asc, channels, RATE), RATE)).expect("empty track");
+        }
+        Before::Dts => {
+            let fourcc = FourCc(*b"dtsc");
+            // data reference 1, version 0, stereo, 16 bits, 48 kHz in 16.16
+            let raw = [0, 0, 0, 1, 0, 0, 0, 0, 0x0002_0010, 0, RATE << 16].map(u32::to_be_bytes);
+            let entry = SampleEntry::audio(fourcc, CodecConfig::Unknown { fourcc, raw: raw.concat()[8..].to_vec() }, 2, f64::from(RATE), 16);
+            let t = w.add_track(TrackConfig::new(entry, RATE)).expect("DTS track");
+            w.write_sample(t, WriteSample { data: &[0x40; 64], duration: 512, composition_offset: 0, is_sync: true }).expect("sample");
+        }
     }
     let t = w.add_track(TrackConfig::new(SampleEntry::aac(asc, channels, RATE), RATE)).expect("track");
     for u in units {
@@ -144,22 +163,29 @@ fn mp4_after(empty: Option<(Vec<u8>, u32)>, asc: Vec<u8>, channels: u32, units: 
 }
 
 fn mkv(asc: Vec<u8>, channels: u32, units: &[Vec<u8>]) -> Vec<u8> {
-    mkv_after(None, asc, channels, units)
+    mkv_after(Before::None, asc, channels, units)
 }
 
-/// As [`mkv`], after an audio track with the configuration and channel count `empty` and no
-/// frames, if any.
-fn mkv_after(empty: Option<(Vec<u8>, u32)>, asc: Vec<u8>, channels: u32, units: &[Vec<u8>]) -> Vec<u8> {
+fn mkv_after(before: Before, asc: Vec<u8>, channels: u32, units: &[Vec<u8>]) -> Vec<u8> {
     use craft_media::matroska::{MkvWriter, MuxOptions, TrackKind, TrackSpec};
-    let track = |asc: Vec<u8>, channels: u32| {
-        let mut t = TrackSpec::new(TrackKind::Audio, "A_AAC");
+    let track = |codec: &str, asc: Vec<u8>, channels: u32| {
+        let mut t = TrackSpec::new(TrackKind::Audio, codec);
         t.codec_private = asc;
         t.audio = Some((f64::from(RATE), u64::from(channels), None));
         t
     };
-    let tracks: Vec<TrackSpec> = empty.into_iter().map(|(asc, n)| track(asc, n)).chain([track(asc, channels)]).collect();
+    let dts = matches!(before, Before::Dts);
+    let first = match before {
+        Before::None => None,
+        Before::Empty(asc, n) => Some(track("A_AAC", asc, n)),
+        Before::Dts => Some(track("A_DTS", vec![], 2)),
+    };
+    let tracks: Vec<TrackSpec> = first.into_iter().chain([track("A_AAC", asc, channels)]).collect();
     let played = tracks.len() - 1;
     let mut w = MkvWriter::new(Cursor::new(Vec::new()), tracks, MuxOptions::default()).expect("writer");
+    if dts {
+        w.write_frame(0, 0, true, &[0x40; 64], None).expect("DTS frame");
+    }
     let frame_ns = 1_000_000_000 * 1024 / i64::from(RATE);
     for (i, u) in units.iter().enumerate() {
         w.write_frame(played, i as i64 * frame_ns, true, u, Some(frame_ns as u64)).expect("frame");
@@ -257,20 +283,41 @@ fn adts_aac_layouts_mix_by_speaker() {
     }
 }
 
+/// The named case mixes by its own configuration in an MP4 and a Matroska file with `before` in
+/// front of it.
+fn mixes_after(before: &Before, name: &str) {
+    let case = cases().into_iter().find(|c| c.name == name).expect("case");
+    let n = case.content.len() as u32;
+    let (asc, units) = encode_case(&case);
+    let files = [("mp4", mp4_after(before.clone(), asc.clone(), n, &units)), ("mkv", mkv_after(before.clone(), asc, n, &units))];
+    for (container, bytes) in files {
+        let label = format!("{name}-after-{}.{container}", if matches!(before, Before::Dts) { "dts" } else { "empty" });
+        check(&label, case.content, &mix(&MediaPool::new(), &probe(write(&label, &bytes)).expect("probe")));
+    }
+}
+
 /// Audio plays from the first track FilmCraft can play, so an audio track with no samples before
 /// it lends it no configuration. Each case decodes in another order than the empty track's
 /// configuration would (FilmCraft reorders 12 to WAVE / SMPTE but not 7, and 11 but not a PCE).
 #[test]
 fn an_empty_audio_track_lends_its_configuration_to_no_other() {
     for (name, empty) in [("config12", 7), ("pce61-centre-first", 11)] {
-        let case = cases().into_iter().find(|c| c.name == name).expect("case");
-        let n = case.content.len() as u32;
-        let empty = Some((AudioSpecificConfig::lc(3, empty).to_bytes().expect("ASC"), n));
-        let (asc, units) = encode_case(&case);
-        let p = write(&format!("{name}-after-empty.mp4"), &mp4_after(empty.clone(), asc.clone(), n, &units));
-        check(&format!("{name} MP4"), case.content, &mix(&MediaPool::new(), &probe(&p).expect("probe")));
-        let p = write(&format!("{name}-after-empty.mkv"), &mkv_after(empty, asc, n, &units));
-        check(&format!("{name} Matroska"), case.content, &mix(&MediaPool::new(), &probe(&p).expect("probe")));
+        mixes_after(
+            &Before::Empty(
+                AudioSpecificConfig::lc(3, empty).to_bytes().expect("ASC"),
+                cases().iter().find(|c| c.name == name).expect("case").content.len() as u32,
+            ),
+            name,
+        );
+    }
+}
+
+/// The AAC after a track that nothing decodes plays (#5424), and its channels go where its own
+/// configuration says. By their count alone, those of each case would go elsewhere.
+#[test]
+fn aac_after_a_track_that_nothing_decodes_mixes_by_its_configuration() {
+    for name in ["config12", "pce61-centre-first"] {
+        mixes_after(&Before::Dts, name);
     }
 }
 

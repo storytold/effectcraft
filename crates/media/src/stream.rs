@@ -69,6 +69,33 @@ impl MediaSource {
             MediaSource::Film(s) => s.info().audio().map(|a| (a.sample_rate, a.channels, a.codec.clone())),
         }
     }
+
+    /// For the user, that nothing decodes the sound of this file, which plays silent. (The shared
+    /// route leaves a file with sound it has no decoder for to FilmCraft's reader.)
+    pub(crate) fn silent_sound(&self) -> Option<String> {
+        let MediaSource::Film(s) = self else { return None };
+        let info = s.info();
+        let codec = codec_name(info.audio()?);
+        undecodable(&**s, 0).then(|| format!("{}: its sound{codec} can't be played, so it stays silent", info.name))
+    }
+}
+
+/// Whether nothing decodes sound track `track` of `source`. A reader looks for a decoder at the
+/// first packet it reads. At the end of the file that is the last one. At the start there is none
+/// yet if the sound starts late.
+fn undecodable(source: &dyn filmcraft_media::MediaSource, track: usize) -> bool {
+    let info = source.info();
+    let rate = info.audio_streams.get(track).map_or(0, |t| t.sample_rate);
+    let end = (info.duration.seconds() * f64::from(rate)) as i64;
+    matches!(source.audio_stream(track, end, 1, rate), Err(filmcraft_media::MediaError::Unsupported(_)))
+}
+
+/// The codec of `track` in brackets, or nothing when it isn't known.
+fn codec_name(track: &filmcraft_media::AudioStreamInfo) -> String {
+    match track.codec.trim_end_matches(" (unsupported)") {
+        "unknown" => String::new(),
+        codec => format!(" ({codec})"),
+    }
 }
 
 /// A source the shared route opened, or FilmCraft's reader of the same file (`film`) when the
@@ -94,7 +121,7 @@ fn preferring_film_for_vorbis(craft: craft_media_source::SharedSource, film: imp
 /// FilmCraft keeps unsupported tracks as placeholders when it has no playable track of
 /// that kind. Only strip those placeholders on the MPEG fallback path.
 fn film_fallback(source: filmcraft_media::SharedSource, note: Option<crate::craft_source::MpegOmission>) -> Result<MediaSource> {
-    let Some(note) = note else { return Ok(MediaSource::Film(source)) };
+    let Some(note) = note else { return Ok(MediaSource::Film(with_sound_that_plays(source))) };
     let mut info = source.info().clone();
     if info.video.as_ref().is_some_and(|v| v.codec.ends_with(" (unsupported)")) {
         info.video = None;
@@ -112,15 +139,33 @@ fn film_fallback(source: filmcraft_media::SharedSource, note: Option<crate::craf
     if &info == source.info() {
         return Ok(MediaSource::Film(source));
     }
-    Ok(MediaSource::Film(Arc::new(MpegFallback { source, info })))
+    Ok(MediaSource::Film(Arc::new(PlayedTracks { source, info, first_sound: 0 })))
 }
 
-struct MpegFallback {
+/// `source` without the sound tracks before the first one that can be decoded: footage plays the
+/// first track, and would be silent (#5424).
+fn with_sound_that_plays(source: filmcraft_media::SharedSource) -> filmcraft_media::SharedSource {
+    let tracks = source.info().audio_streams.len();
+    if tracks < 2 || !undecodable(&*source, 0) {
+        return source;
+    }
+    let Some(played) = (1..tracks).find(|track| !undecodable(&*source, *track)) else { return source };
+    let mut info = source.info().clone();
+    let [first, other] = [0, played].map(|track| info.audio_streams.get(track).map(codec_name).unwrap_or_default());
+    crate::probe::note_left_out(format!("{}: its first sound track{first} can't be played, so sound track {}{other} plays instead", info.name, played + 1));
+    info.audio_streams.drain(..played);
+    Arc::new(PlayedTracks { source, info, first_sound: played })
+}
+
+/// A source without the tracks that can't be played.
+struct PlayedTracks {
     source: filmcraft_media::SharedSource,
     info: filmcraft_media::MediaInfo,
+    /// The first sound track of `info` in `source`.
+    first_sound: usize,
 }
 
-impl filmcraft_media::MediaSource for MpegFallback {
+impl filmcraft_media::MediaSource for PlayedTracks {
     fn info(&self) -> &filmcraft_media::MediaInfo {
         &self.info
     }
@@ -130,11 +175,11 @@ impl filmcraft_media::MediaSource for MpegFallback {
     }
 
     fn audio(&self, start: i64, frames: usize, rate: u32) -> filmcraft_media::Result<filmcraft_frame::AudioBuffer> {
-        self.source.audio(start, frames, rate)
+        self.audio_stream(0, start, frames, rate)
     }
 
     fn audio_stream(&self, stream: usize, start: i64, frames: usize, rate: u32) -> filmcraft_media::Result<filmcraft_frame::AudioBuffer> {
-        self.source.audio_stream(stream, start, frames, rate)
+        self.source.audio_stream(self.first_sound.saturating_add(stream), start, frames, rate)
     }
 }
 
