@@ -361,6 +361,53 @@ fn animated_levels_ramp_within_a_block() {
     }
 }
 
+/// Tone's keys act at once, not at the next block, and a sweep glides: from 100 to 300 Hz in 1 s
+/// is 200 cycles, whatever the block size.
+#[test]
+fn tone_follows_its_keys() {
+    let mut vals: Vec<(&str, Value)> = vec![("frequency1", Value::Scalar(100.0))];
+    for k in ["frequency2", "frequency3", "frequency4", "frequency5"] {
+        vals.push((k, Value::Scalar(0.0)));
+    }
+    let (mut p, cid) = comp_with(Some("ec.audio.tone"), &vals, true);
+    key(&mut p, cid, true, "frequency1", Value::Scalar(100.0), Value::Scalar(300.0));
+    let left_of = |p: &Project, cid: ItemId, block: usize| -> Vec<f32> {
+        let blocks = (0..SR as usize / block).flat_map(|k| mix(p, &Signal(ramp), cid, (k * block) as f64 / SR as f64, block));
+        blocks.step_by(2).collect()
+    };
+    let left = |p: &Project, block: usize| left_of(p, cid, block);
+    let cycles = |s: &[f32]| s.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+    let one = left(&p, SR as usize);
+    assert!((198..=201).contains(&cycles(&one)), "{} cycles", cycles(&one));
+    assert!(one.windows(2).all(|w| (w[1] - w[0]).abs() < 0.3 * one.iter().fold(0.0f32, |a, b| a.max(b.abs()))), "a jump in the sweep");
+    let worst = one.iter().zip(left(&p, 320)).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(worst < 1e-3, "block size changes the sweep by {worst}");
+    // A layer that starts later than it shows (Time-Reverse Layer) runs on a negative clock: two
+    // equal keys still sound like no keys, and a sweep still glides.
+    p.comp_mut(cid).unwrap().layers[0].start_time = Tick::from_seconds_f64(1.5);
+    let early = left(&p, SR as usize);
+    assert!(early.windows(2).all(|w| (w[1] - w[0]).abs() < 0.3 * early.iter().fold(0.0f32, |a, b| a.max(b.abs()))), "a jump before the start");
+    let worst = early.iter().zip(left(&p, 320)).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(worst < 1e-3, "block size changes the early sweep by {worst}");
+    let (mut still, sc) = comp_with(Some("ec.audio.tone"), &vals, true);
+    still.comp_mut(sc).unwrap().layers[0].start_time = Tick::from_seconds_f64(1.5);
+    let plain = left_of(&still, sc, SR as usize);
+    key(&mut still, sc, true, "frequency1", Value::Scalar(100.0), Value::Scalar(100.0));
+    let worst = plain.iter().zip(left_of(&still, sc, SR as usize)).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(worst < 1e-3, "equal keys change the tone by {worst}");
+    p.comp_mut(cid).unwrap().layers[0].start_time = Tick::ZERO;
+    // A Hold key: 100 Hz up to its time, then silence.
+    let g = p.comp_mut(cid).unwrap().layers[0].props.sub_mut("effects").unwrap().children[0].as_group_mut().unwrap();
+    let mut off = Keyframe::new(Tick::from_seconds_f64(0.5), Value::Scalar(0.0));
+    off.out_interp = effectcraft_keyframe::Interp::Hold;
+    let mut on = Keyframe::new(Tick::ZERO, Value::Scalar(100.0));
+    on.out_interp = effectcraft_keyframe::Interp::Hold;
+    g.get_mut("frequency1").unwrap().keys = vec![on, off];
+    let hold = left(&p, SR as usize);
+    let half = SR as usize / 2;
+    assert!((49..=51).contains(&cycles(&hold[..half])) && hold[half + 100..].iter().all(|v| *v == 0.0));
+}
+
 #[test]
 fn tone_makes_a_solid_audible_until_its_out_point() {
     let mut vals: Vec<(&str, Value)> = vec![("frequency1", Value::Scalar(500.0))];

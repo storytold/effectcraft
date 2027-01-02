@@ -1071,7 +1071,8 @@ impl Session {
 
     /// The ids of the enabled effects that the next Render would run through and that nothing
     /// provides: a project made with a plug-in or external helper that is not loaded here. The
-    /// render leaves such an effect out without an error. Looks at the queued items'
+    /// render leaves such an effect out without an error (a `Pseudo/` one, a rig's controls, draws
+    /// nothing in After Effects either and is not named). Looks at the queued items'
     /// compositions and the compositions nested in them, with each item's sampled times and
     /// Render Settings (Effects, Solo Switches, Guide Layers, Proxy Use) applied: a layer the
     /// renderer does not draw takes no part, unless a drawn layer reads it as its track matte or
@@ -1177,7 +1178,11 @@ impl Session {
                     continue;
                 }
                 missing.extend(layer.effects().into_iter().flat_map(|fx| fx.groups()).filter_map(|g| match &g.kind {
-                    effectcraft_project::GroupKind::Effect { effect } if g.enabled && crate::effects::find(effect).is_none() => Some(effect.clone()),
+                    effectcraft_project::GroupKind::Effect { effect }
+                        if g.enabled && !effect.starts_with("Pseudo/") && crate::effects::find(effect).is_none() =>
+                    {
+                        Some(effect.clone())
+                    }
                     _ => None,
                 }));
             }

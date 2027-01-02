@@ -1820,6 +1820,14 @@ fn queued_comp_with_missing_effect() -> (Session, effectcraft_project::ItemId, e
 fn the_queue_names_the_missing_effects_its_render_would_leave_out() {
     let (mut s, inner, _outer, a, fx, _) = queued_comp_with_missing_effect();
     assert_eq!(s.queued_missing_effects(), ["vendor.helper.gone"]);
+    // A rig's controls (an After Effects pseudo effect) draw nothing, so nothing is left out.
+    let rename = |s: &mut Session, id: &str| {
+        std::sync::Arc::make_mut(&mut s.project).comp_mut(inner).unwrap().layer_mut(LayerId(a)).unwrap().props.find_group_mut(fx).unwrap().kind =
+            effectcraft_project::GroupKind::Effect { effect: id.into() };
+    };
+    rename(&mut s, "Pseudo/Rig");
+    assert!(s.queued_missing_effects().is_empty());
+    rename(&mut s, "vendor.helper.gone");
     // Turned off, it is not run, so nothing is left out.
     s.execute("effect.toggle", json!({"layer": a, "comp": inner.0, "effect": fx, "value": false})).unwrap();
     assert!(s.queued_missing_effects().is_empty());

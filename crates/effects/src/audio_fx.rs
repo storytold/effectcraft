@@ -206,7 +206,7 @@ pub fn reverses(id: &str) -> bool {
 /// Does each output sample depend only on the input sample at the same time (no state), so the
 /// mixer may run the effect in short pieces with parameters animated between them?
 pub fn per_sample(id: &str) -> bool {
-    matches!(id, "ec.audio.stereomixer" | "ec.audio.backwards")
+    matches!(id, "ec.audio.stereomixer" | "ec.audio.backwards" | "ec.audio.tone")
 }
 
 /// Seconds of input history the effect needs before a block to reach the state it would have
@@ -294,7 +294,7 @@ pub fn process(id: &str, params: &Params, buf: &mut [f32], rate: u32, start: f64
         "ec.audio.modulator" => modulator(params, buf, sr, start),
         "ec.audio.reverb" => reverb(params, buf, sr),
         "ec.audio.stereomixer" => stereo_mixer(params, buf),
-        "ec.audio.tone" => tone(params, buf, sr, start),
+        "ec.audio.tone" => tone(params, buf, sr, start, [0.0; 5]),
         _ => {}
     }
 }
@@ -723,16 +723,18 @@ fn stereo_mixer(params: &Params, buf: &mut [f32]) {
     }
 }
 
-fn tone(params: &Params, buf: &mut [f32], sr: f64, start: f64) {
+/// Tone. `ahead`: per frequency, the cycles it is ahead of `frequency * time`, which is what a
+/// frequency that has been changing adds up to.
+pub fn tone(params: &Params, buf: &mut [f32], sr: f64, start: f64, ahead: [f64; 5]) {
     let kind = params.e("waveformOptions");
     let level = (params.f("level") / 100.0) as f32;
-    let freqs: Vec<f64> = (1..=5).map(|i| params.f(&format!("frequency{i}"))).filter(|f| *f > 0.0).collect();
+    let freqs: Vec<(f64, f64)> = (1..=5).map(|i| params.f(&format!("frequency{i}"))).zip(ahead).filter(|(f, _)| *f > 0.0).collect();
     let n = buf.len() / 2;
     for i in 0..n {
         let t = start + i as f64 / sr;
         let mut v = 0.0f64;
-        for f in &freqs {
-            let ph = (f * t).rem_euclid(1.0);
+        for (f, ahead) in &freqs {
+            let ph = (f * t + ahead).rem_euclid(1.0);
             v += match kind {
                 1 => lfo(1, ph - 0.25),
                 2 => 2.0 * ph - 1.0,
