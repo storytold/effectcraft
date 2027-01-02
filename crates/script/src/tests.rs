@@ -2594,3 +2594,59 @@ fn script_collection_queries_follow_mutations_and_report_bounds() {
         ])
     );
 }
+
+#[test]
+fn margins_read_back_as_four_sides() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var w = new Window("palette", "M"); w.margins = 10;
+        var g = w.add("group"); g.margins = [1, 2, 3, 4];
+        var p = w.add("panel"); p.margins.left = 7;
+        [w.margins[0], w.margins.right, g.margins[2], g.margins.bottom, String(g.margins), p.margins[0]]
+        "#,
+    );
+    assert_eq!(o.result, json!([10, 10, 3, 4, "1,2,3,4", 7]));
+}
+
+#[test]
+fn panel_typed_tabs_lay_out() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var w = new Window("palette", "T");
+        var g = w.add("group{mainTabs: Panel{type:'tabbedpanel', a: Panel{type:'tab', text:'A', b: Button{text:'x'}}, c: Panel{type:'tab', text:'C'}}}");
+        w.layout.layout(true);
+        [g.mainTabs.type, g.mainTabs.a.type, g.mainTabs.children.length, g.mainTabs.a.b.text]
+        "#,
+    );
+    assert_eq!(o.result, json!(["tabbedpanel", "tab", 2, "x"]));
+}
+
+#[test]
+fn image_size_from_its_header() {
+    let mut s = session();
+    // A 3x2 PNG header and a 5x4 JPEG start-of-frame, as embedded binary strings.
+    let o = ok(
+        &mut s,
+        r#"
+        var png = "\u0089PNG\r\n\u001a\n\u0000\u0000\u0000\rIHDR\u0000\u0000\u0000\u0003\u0000\u0000\u0000\u0002\b\u0006\u0000\u0000\u0000";
+        var jpg = "\u00ff\u00d8\u00ff\u00e0\u0000\u0004ab\u00ff\u00c0\u0000\u0011\b\u0000\u0004\u0000\u0005\u0003";
+        var w = new Window("palette", "I"), im = w.add("image", undefined, ScriptUI.newImage(png));
+        [String(ScriptUI.newImage(png).size), String(ScriptUI.newImage(jpg).size), im.image.size.width, String(ScriptUI.newImage("SystemWarningIcon").size)]
+        "#,
+    );
+    assert_eq!(o.result, json!(["3,2", "5,4", 3, "0,0"]));
+}
+
+#[test]
+fn control_text_is_always_a_string() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"var w = new Window("dialog", "G"), e = w.add("edittext"), b = w.add("button", undefined, 7); e.text = 1; w.text = 4; [e.text, b.text, w.text, typeof e.text]"#,
+    );
+    assert_eq!(o.result, json!(["1", "7", "4", "string"]));
+}
