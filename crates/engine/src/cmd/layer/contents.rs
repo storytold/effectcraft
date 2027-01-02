@@ -1,4 +1,4 @@
-use super::create::{apply_text_params, text_range_p};
+use super::create::{TextStrokeOrder, apply_text_params, text_range_p};
 use super::{
     EngineError, GroupKind, Ids, ItemId, KV, LayerId, LayerSource, MaskMode, Node, Project, PropGroup, Result, Session, TextDoc, Value, b_p, bad, build, json,
     layer_mut, layer_p, layers_or, merge_p, str_p,
@@ -258,6 +258,7 @@ fn set_text_layers(s: &Session, p: &Value) -> Result<(ItemId, Vec<LayerId>)> {
 /// after the new text (#3233). Replies `null`.
 /// With no layer to change it does nothing: the panels stay quiet over a locked selection.
 pub(super) fn set_text(s: &mut Session, p: &Value) -> Result<Value> {
+    let order = TextStrokeOrder::parse("layer.setText", p)?;
     let (cid, lids) = set_text_layers(s, p)?;
     if lids.is_empty() {
         return Ok(Value::Null);
@@ -301,10 +302,16 @@ pub(super) fn set_text(s: &mut Session, p: &Value) -> Result<Value> {
                 _ => TextDoc::default(),
             };
             let before = effectcraft_project::text_layer_name(&doc.text);
-            apply_text_params("layer.setText", p, &mut doc, range.clone())?;
-            pr.set_value_at(lt, KV::Text(Box::new(doc.clone())));
-            // Text layers are named after their text until renamed (#3233).
+            let edited = apply_text_params("layer.setText", p, &mut doc, range.clone(), order)?;
             let after = effectcraft_project::text_layer_name(&doc.text);
+            // Choosing only an all-glyph order must not add a Source Text key at the CTI.
+            if edited || order.is_none() {
+                pr.set_value_at(lt, KV::Text(Box::new(doc)));
+            }
+            if let Some(order) = order {
+                order.apply_to_layer("layer.setText", l, lt)?;
+            }
+            // Text layers are named after their text until renamed (#3233).
             if str_p(p, "text").is_some() && !after.is_empty() && l.name_follows_text(&before) {
                 l.name = after;
                 l.name_follows_text = Some(true);
