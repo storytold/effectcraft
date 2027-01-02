@@ -156,15 +156,27 @@ fn apply(s: &mut Session, cid: ItemId, lid: LayerId, mode: Mode, cuts: &[Tick]) 
     if mode == Mode::SplitPrecompose {
         let base = s.project.comp(cid).and_then(|c| c.layer(lid)).map(|l| l.name.clone()).unwrap_or_default();
         out.clear();
-        for (k, id) in pieces.iter().enumerate() {
+        // As in `engine.batch`: no trimming until the steps are folded, or more pieces than
+        // `general.undoLevels` would trim away `snap`, the state the fold looks for.
+        s.history.batch_depth += 1;
+        let done = pieces.iter().enumerate().try_for_each(|(k, id)| -> Result<()> {
             let r = s.execute(
                 "layer.precompose",
                 json!({"comp": cid.0, "layers": [id.0], "mode": "move", "adjustDuration": true, "name": format!("{base} Scene {}", k + 1)}),
             )?;
             let new = r.get("layer").and_then(Value::as_u64).map(LayerId).unwrap_or(*id);
             out.push(new);
+            Ok(())
+        });
+        s.history.batch_depth = s.history.batch_depth.saturating_sub(1);
+        if done.is_ok() {
+            s.collapse_undo("Scene Edit Detection", &snap);
         }
-        s.collapse_undo("Scene Edit Detection", &snap);
+        if s.history.batch_depth == 0 {
+            let levels = s.prefs.general.undo_levels.max(1) as usize;
+            s.history.trim(levels, &s.project);
+        }
+        done?;
     }
     Ok(json!({"cuts": secs, "layers": out.iter().map(|l| l.0).collect::<Vec<_>>()}))
 }

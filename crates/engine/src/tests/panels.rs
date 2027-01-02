@@ -564,6 +564,21 @@ fn scene_edit_detection_finds_cuts() {
     assert_eq!(s.project.comp(cid).unwrap().layers.len(), 1);
 }
 
+/// Split and Precompose is one undo step even when it makes more pieces than
+/// `general.undoLevels`.
+#[test]
+fn scene_edit_precompose_past_the_undo_levels_is_one_step() {
+    let (mut s, cid, _, _) = setup(80, 48, 1.0, shot_frame);
+    s.prefs.general.undo_levels = 2;
+    s.execute("layer.sceneEditDetection", json!({"mode": "splitPrecompose", "wait": true})).unwrap();
+    assert_eq!(s.project.comp(cid).unwrap().layers.len(), 3);
+    assert_eq!(s.history.undo.len(), 2);
+    assert_eq!(s.history.undo.last().unwrap().0, "Scene Edit Detection");
+    assert_eq!(s.history.batch_depth, 0);
+    assert!(s.undo());
+    assert_eq!(s.project.comp(cid).unwrap().layers.len(), 1);
+}
+
 // ---------------------------------------------------------------- Auto-trace
 
 fn disc_frame(f: u32) -> Image {

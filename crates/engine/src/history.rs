@@ -36,7 +36,8 @@ pub struct History {
     pub merge_key: Option<String>,
     /// Alternative futures kept when a new step was made after undoing.
     pub branches: Vec<Branch>,
-    /// Open `engine.batch` calls. While a batch runs its steps record without trimming: the
+    /// Open `engine.batch` calls, and commands that fold several commands into one step the same
+    /// way (Scene Edit Detection). While a batch runs its steps record without trimming: the
     /// state before the batch is the anchor the batch folds its steps onto, and the undo limit
     /// must not trim it away first (a batch larger than the limit would otherwise stay separate
     /// steps). The batch trims once, when it closes.
