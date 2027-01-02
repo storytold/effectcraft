@@ -621,11 +621,11 @@ fn strict_sink_budget_fails_a_module_that_would_hold_more_and_delivers_nothing()
         files.sort_unstable();
         files
     };
-    for format in [OutputFormat::PngSequence, OutputFormat::Gif, OutputFormat::H264, OutputFormat::Wav, OutputFormat::Aiff] {
-        let pcm = matches!(format, OutputFormat::Wav | OutputFormat::Aiff);
-        let settings = custom(0.0, if pcm { 1.5 } else { 0.12 });
+    for format in [OutputFormat::PngSequence, OutputFormat::Gif, OutputFormat::H264, OutputFormat::Wav, OutputFormat::Aiff, OutputFormat::Mp3] {
+        let sound = format.is_audio_only();
+        let settings = custom(0.0, if sound { 1.5 } else { 0.12 });
         let mut output = OutputModule::for_format(format);
-        if pcm {
+        if sound {
             // Two mix blocks and an odd byte count: include the final pad in the size check.
             (output.audio_format, output.audio_channels, output.audio_sample_rate) = (AudioFormat::S24, 1, 22_050);
         }
@@ -652,8 +652,8 @@ fn strict_sink_budget_fails_a_module_that_would_hold_more_and_delivers_nothing()
             mixed = p.done;
             true
         });
-        if pcm {
-            assert_eq!(mixed, 0, "{format:?}: the known PCM size exceeds the budget before mixing starts");
+        if sound {
+            assert_eq!(mixed, 0, "{format:?}: the known size exceeds the budget before mixing starts");
         }
         let Err(e) = result else { panic!("{format:?}: a module over the budget succeeded") };
         assert!(e.to_string().contains("output module needs more than"), "{format:?}: {e}");
@@ -671,11 +671,11 @@ fn strict_sink_budget_fails_a_module_that_would_hold_more_and_delivers_nothing()
 }
 
 #[test]
-fn wav_and_aiff_keep_previous_audio_on_cancel_and_match_the_sink_on_success() {
+fn sound_files_keep_previous_audio_on_cancel_and_match_the_sink_on_success() {
     let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
     let settings = custom(0.0, 1.5);
     let dir = tempfile::tempdir().unwrap();
-    for (format, name) in [(OutputFormat::Wav, "clip.wav"), (OutputFormat::Aiff, "clip.aif")] {
+    for (format, name) in [(OutputFormat::Wav, "clip.wav"), (OutputFormat::Aiff, "clip.aif"), (OutputFormat::Mp3, "clip.mp3")] {
         let mut output = OutputModule::for_format(format);
         (output.audio_format, output.audio_channels, output.audio_sample_rate) = (AudioFormat::S24, 1, 22_050);
         let path = dir.path().join(name);

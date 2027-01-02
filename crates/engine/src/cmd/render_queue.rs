@@ -11,8 +11,9 @@ use std::collections::HashMap;
 
 use effectcraft_project::render_queue::{
     AAC_KBPS_PER_CHANNEL, AlphaMode, AudioFormat, AudioOutput, Channels, ColorDepth, CurrentOrOff, DEFAULT_SEQUENCE_TEMPLATE, DEFAULT_TEMPLATE, EffectsMode,
-    ExrBitDepth, ExrCompression, FieldRender, OPUS_RATE, OutputFormat, OutputModule, PostRenderAction, ProResProfile, Pulldown, RESIZE_PRESETS, RenderLog,
-    RenderQuality, RenderQueueItem, RenderSettings, RenderStatus, ResizeQuality, SwitchOverride, TimeSpan, post_render_parse, without_project_extension,
+    ExrBitDepth, ExrCompression, FieldRender, MP3_BITRATES, MP3_SAMPLE_RATES, OPUS_RATE, OutputFormat, OutputModule, PostRenderAction, ProResProfile, Pulldown,
+    RESIZE_PRESETS, RenderLog, RenderQuality, RenderQueueItem, RenderSettings, RenderStatus, ResizeQuality, SwitchOverride, TimeSpan, post_render_parse,
+    without_project_extension,
 };
 use effectcraft_project::render_templates::{RenderTemplates, TemplateKind, TemplateSlot};
 use effectcraft_time::Tick;
@@ -265,7 +266,7 @@ fn apply_om_template(om: &mut OutputModule, t: &OutputModule) {
 const EXR_COMPRESSIONS: &str = "none|rle|zips|zip|piz|pxr24|b44|b44a|dwaa|dwab";
 
 /// The `format` parameter's values.
-const FORMATS: &str = "format: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff";
+const FORMATS: &str = "format: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff|mp3";
 
 /// `channels` (refusing RGBA where the format has no alpha) and `color`/`alphaMode`.
 fn apply_channels_and_alpha(om: &mut OutputModule, p: &Value, cmd: &str) -> Result<()> {
@@ -413,12 +414,18 @@ fn apply_still_depth(om: &mut OutputModule, p: &Value, cmd: &str) -> Result<()> 
     Ok(())
 }
 
+/// `32|40|48`: the values an error lists.
+fn one_of(values: &[u32]) -> String {
+    values.iter().map(u32::to_string).collect::<Vec<_>>().join("|")
+}
+
 /// Apply Output Module parameters (`template` first). `roi`: the viewer's region of interest
 /// (captured by `crop.useRoi`).
 ///
 /// `skips` is `Some` when the same parameters go to several items: an audio option the resolved
-/// format cannot use (`sampleRate` on WebM, `opusApplication` / `audioBitrate` off WebM) is then
-/// left unapplied and recorded there instead of failing, and the caller decides.
+/// format cannot use (a `sampleRate` WebM or MP3 can't store, `opusApplication` off WebM,
+/// `audioBitrate` off WebM and MP3) is then left unapplied and recorded there instead of failing,
+/// and the caller decides.
 fn apply_output(
     om: &mut OutputModule,
     templates: &RenderTemplates,
@@ -525,9 +532,10 @@ fn apply_output(
     if let Some(r) = uint_fit::<u32>(p, "sampleRate")? {
         if om.format == OutputFormat::WebM && r != OPUS_RATE {
             refuse_audio(&mut skips, "sampleRate", bad(cmd, format!("WebM Opus requires sampleRate {OPUS_RATE} Hz")))?;
-        }
-        // WebM reports OPUS_RATE already; keep the saved PCM preference.
-        if om.format != OutputFormat::WebM {
+        } else if om.format == OutputFormat::Mp3 && !MP3_SAMPLE_RATES.contains(&r) {
+            refuse_audio(&mut skips, "sampleRate", bad(cmd, format!("MP3 requires sampleRate {} Hz", one_of(&MP3_SAMPLE_RATES))))?;
+        } else if om.format != OutputFormat::WebM {
+            // WebM reports OPUS_RATE already; keep the saved PCM preference.
             om.audio_sample_rate = r.clamp(8_000, 192_000);
         }
     }
@@ -548,13 +556,27 @@ fn apply_output(
         }
     }
     if let Some(value) = p.get("audioBitrate").filter(|v| !v.is_null()) {
-        if om.format != OutputFormat::WebM {
-            let e = bad(cmd, format!("audioBitrate is for WebM Opus only. MP4 uses a fixed AAC target of {AAC_KBPS_PER_CHANNEL} kbps per channel."));
-            refuse_audio(&mut skips, "audioBitrate", e)?;
-        } else {
-            let kbps = value.as_f64().ok_or_else(|| bad(cmd, "audioBitrate must be a number in kbps"))?;
-            om.opus_bitrate_kbps = kbps.clamp(6.0, 510.0) as u32;
-            any = true;
+        let kbps = || value.as_f64().ok_or_else(|| bad(cmd, "audioBitrate must be a number in kbps"));
+        match om.format {
+            OutputFormat::WebM => {
+                om.opus_bitrate_kbps = kbps()?.clamp(6.0, 510.0) as u32;
+                any = true;
+            }
+            OutputFormat::Mp3 => {
+                let kbps = kbps()?;
+                match MP3_BITRATES.into_iter().find(|b| f64::from(*b) == kbps) {
+                    Some(kbps) => {
+                        om.mp3_bitrate_kbps = kbps;
+                        any = true;
+                    }
+                    None => refuse_audio(&mut skips, "audioBitrate", bad(cmd, format!("MP3 requires audioBitrate {} kbps", one_of(&MP3_BITRATES))))?,
+                }
+            }
+            _ => {
+                let e =
+                    bad(cmd, format!("audioBitrate is for WebM Opus and MP3 only. MP4 uses a fixed AAC target of {AAC_KBPS_PER_CHANNEL} kbps per channel."));
+                refuse_audio(&mut skips, "audioBitrate", e)?;
+            }
         }
     }
     // The output extension may have selected a different format above.
@@ -661,7 +683,7 @@ fn requeue(it: &mut RenderQueueItem) {
 /// Keep the saved PCM preference for switching back.
 fn report_audio(om: &OutputModule, module: &mut Value) {
     match om.format {
-        OutputFormat::WebM => module["audio_sample_rate"] = json!(OPUS_RATE),
+        OutputFormat::WebM | OutputFormat::Mp3 => module["audio_sample_rate"] = json!(om.written_sample_rate()),
         OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1 => module["aac_target_kbps"] = json!(om.aac_target_kbps()),
         _ => {}
     }
@@ -1152,6 +1174,8 @@ fn formats(s: &mut Session, _: &Value) -> Result<Value> {
         "webmCodecs": ["vp9", "av1"],
         "aacKbpsPerChannel": AAC_KBPS_PER_CHANNEL,
         "opusSampleRate": OPUS_RATE,
+        "mp3Bitrates": MP3_BITRATES,
+        "mp3SampleRates": MP3_SAMPLE_RATES,
         "webmBitDepths": {"vp9": [8], "av1": OutputFormat::Av1.bit_depths()},
         "opusApplications": ["audio", "voice"],
     }))
@@ -1463,7 +1487,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Render Queue",
             ["Composition"],
             ["Cmd+M", "Cmd+Shift+/"],
-            "{comp?: id|name, comps?: [id|name, …] (one item each, one undo step), template?: Render Settings template, format?: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff, output?: path|template, log?: errorsOnly|plusSettings|plusPerFrameInfo, quality?: best|draft|1-100 (jpeg, webm), resolution?: full|half|third|quarter|scale, proxyUse?, effects?, solo?, guideLayers?, colorDepth?, frameBlending?, fieldRender?, pulldown?, motionBlur?, timeSpan?: workArea|comp|custom, start?: s, end?: s, duration?: s, frameRate?: fps|null, skipExisting?: bool, storageOverflow?: bool, channels?: rgb|rgba|alpha, color?, bitrate?: kbps, h264Preset?: speed|balanced|quality, webmBitrate?, keyframeInterval?, proresProfile?, exrCompression?, stillBitDepth?, exrBitDepth?, profile?, level?, rateControl?, webmCodec?, audioBitrate?: WebM Opus kbps, opusApplication?, crop?, resize?, audio?: auto|on|off, sampleRate?: Hz (WebM fixed at 48000), audioChannels?, audioFormat?, loop?: bool (values as in setRenderSettings / setOutputModule)}",
+            "{comp?: id|name, comps?: [id|name, …] (one item each, one undo step), template?: Render Settings template, format?: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff|mp3, output?: path|template, log?: errorsOnly|plusSettings|plusPerFrameInfo, quality?: best|draft|1-100 (jpeg, webm), resolution?: full|half|third|quarter|scale, proxyUse?, effects?, solo?, guideLayers?, colorDepth?, frameBlending?, fieldRender?, pulldown?, motionBlur?, timeSpan?: workArea|comp|custom, start?: s, end?: s, duration?: s, frameRate?: fps|null, skipExisting?: bool, storageOverflow?: bool, channels?: rgb|rgba|alpha, color?, bitrate?: kbps, h264Preset?: speed|balanced|quality, webmBitrate?, keyframeInterval?, proresProfile?, exrCompression?, stillBitDepth?, exrBitDepth?, profile?, level?, rateControl?, webmCodec?, audioBitrate?: WebM Opus or MP3 kbps, opusApplication?, crop?, resize?, audio?: auto|on|off, sampleRate?: Hz (WebM fixed at 48000; MP3 32000|44100|48000), audioChannels?, audioFormat?, loop?: bool (values as in setRenderSettings / setOutputModule)}",
             can_add,
             add
         ),
@@ -1491,7 +1515,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Output Module Settings...",
             [],
             None,
-            "{item?|index?|items?: [id, …], module?: n (1 = first), template?: name, format?: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff, channels?: rgb|rgba|alpha, color?: straight|premultiplied, quality?: 1-100, bitrate?: kbps, h264Preset?: speed|balanced|quality, webmBitrate?: bool, keyframeInterval?: frames (0 = auto), proresProfile?: proxy|lt|standard|hq|4444|4444xq, exrCompression?: none|rle|zips|zip|piz|pxr24|b44|b44a|dwaa|dwab (OpenEXR, scan lines; default zip; lossy: pxr24 on float, b44/b44a on half, dwaa/dwab), stillBitDepth?: 8|16 (PNG or TIFF, default 8), exrBitDepth?: half|float (OpenEXR; default float), profile?: main|main10 (HEVC/AV1), level?: auto|4.1, rateControl?: bitrate|quality, webmCodec?: vp9|av1, audioBitrate?: WebM Opus kbps, opusApplication?: audio|voice, crop?: bool|{useRoi?, roi?, top?, left?, bottom?, right?}, cropTop?, cropLeft?, cropBottom?, cropRight?, resize?: bool|{preset?, width?, height?, lockAspect?, quality?: low|high}, resizeWidth?, resizeHeight?, postRenderAction?: none|import|importAndReplace|setProxy, audio?: auto|on|off, sampleRate?: Hz (WebM fixed at 48000), audioChannels?: mono|stereo, audioFormat?: 16|24|32, loop?: bool, output?}",
+            "{item?|index?|items?: [id, …], module?: n (1 = first), template?: name, format?: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff|mp3, channels?: rgb|rgba|alpha, color?: straight|premultiplied, quality?: 1-100, bitrate?: kbps, h264Preset?: speed|balanced|quality, webmBitrate?: bool, keyframeInterval?: frames (0 = auto), proresProfile?: proxy|lt|standard|hq|4444|4444xq, exrCompression?: none|rle|zips|zip|piz|pxr24|b44|b44a|dwaa|dwab (OpenEXR, scan lines; default zip; lossy: pxr24 on float, b44/b44a on half, dwaa/dwab), stillBitDepth?: 8|16 (PNG or TIFF, default 8), exrBitDepth?: half|float (OpenEXR; default float), profile?: main|main10 (HEVC/AV1), level?: auto|4.1, rateControl?: bitrate|quality, webmCodec?: vp9|av1, audioBitrate?: WebM Opus or MP3 kbps, opusApplication?: audio|voice, crop?: bool|{useRoi?, roi?, top?, left?, bottom?, right?}, cropTop?, cropLeft?, cropBottom?, cropRight?, resize?: bool|{preset?, width?, height?, lockAspect?, quality?: low|high}, resizeWidth?, resizeHeight?, postRenderAction?: none|import|importAndReplace|setProxy, audio?: auto|on|off, sampleRate?: Hz (WebM fixed at 48000; MP3 32000|44100|48000), audioChannels?: mono|stereo, audioFormat?: 16|24|32, loop?: bool, output?}",
             has_items,
             set_output_module
         ),

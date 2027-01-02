@@ -516,7 +516,7 @@ fn render_errors_name_the_cli_command_and_keep_the_format_choices() {
     let (code, result) = run_json(&args);
     assert_eq!(code, 1);
     let message = result["error"].as_str().unwrap();
-    assert_eq!(message, "render: invalid parameters: format: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff");
+    assert_eq!(message, "render: invalid parameters: format: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff|mp3");
     let plain = bin().env_remove("EFFECTCRAFT_HELPERS").args(args).output().unwrap();
     assert_eq!(plain.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&plain.stderr);

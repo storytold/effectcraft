@@ -395,7 +395,7 @@ fn audio_step<W: Write + std::io::Seek>(job: &Cx, mux: &mut Mp4Writer<W>, track:
     })
 }
 
-fn deinterleave(buf: &[f32], channels: usize) -> Vec<Vec<f32>> {
+pub(crate) fn deinterleave(buf: &[f32], channels: usize) -> Vec<Vec<f32>> {
     (0..channels).map(|c| buf.chunks_exact(channels).map(|p| p[c]).collect()).collect()
 }
 

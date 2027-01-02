@@ -591,6 +591,8 @@ pub enum OutputFormat {
     Wav,
     /// Audio only: AIFF (integer PCM) or AIFF-C (float).
     Aiff,
+    /// Audio only: MP3 at a constant bitrate.
+    Mp3,
     /// HEVC (H.265) video (+ AAC audio) in MP4 (`hvc1`).
     Hevc,
     /// AV1 video (+ AAC audio) in MP4 (`av01`). WebM with AV1: [`OutputFormat::WebM`] with
@@ -602,7 +604,7 @@ pub enum OutputFormat {
 }
 
 impl OutputFormat {
-    pub const ALL: [OutputFormat; 14] = [
+    pub const ALL: [OutputFormat; 15] = [
         OutputFormat::H264,
         OutputFormat::Hevc,
         OutputFormat::Av1,
@@ -617,6 +619,7 @@ impl OutputFormat {
         OutputFormat::Gif,
         OutputFormat::Wav,
         OutputFormat::Aiff,
+        OutputFormat::Mp3,
     ];
 
     /// Stored colour depths across this format's codecs, or sample widths for audio-only files.
@@ -629,6 +632,8 @@ impl OutputFormat {
             ProRes => &[10, 12],
             ExrSequence => &[16, 32],
             Wav | Aiff => &[16, 24, 32],
+            // MP3 stores no sample width: players decode it to 16 bits.
+            Mp3 => &[16],
             H264 | Uncompressed | JpegSequence | TargaSequence | Gif => &[8],
         }
     }
@@ -646,6 +651,7 @@ impl OutputFormat {
             OutputFormat::WebM => "WebM (VP9 + Opus)",
             OutputFormat::Wav => "WAV",
             OutputFormat::Aiff => "AIFF",
+            OutputFormat::Mp3 => "MP3",
             OutputFormat::Hevc => "HEVC (H.265)",
             OutputFormat::Av1 => "AV1",
             OutputFormat::Uncompressed => "QuickTime (Uncompressed)",
@@ -664,6 +670,7 @@ impl OutputFormat {
             OutputFormat::WebM => "webm",
             OutputFormat::Wav => "wav",
             OutputFormat::Aiff => "aif",
+            OutputFormat::Mp3 => "mp3",
             OutputFormat::Hevc | OutputFormat::Av1 => "mp4",
         }
     }
@@ -678,10 +685,10 @@ impl OutputFormat {
     }
     /// Audio-only outputs (no video is rendered).
     pub fn is_audio_only(self) -> bool {
-        matches!(self, OutputFormat::Wav | OutputFormat::Aiff)
+        matches!(self, OutputFormat::Wav | OutputFormat::Aiff | OutputFormat::Mp3)
     }
     pub fn supports_alpha(self) -> bool {
-        !matches!(self, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::JpegSequence | OutputFormat::Wav | OutputFormat::Aiff)
+        !matches!(self, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::JpegSequence) && !self.is_audio_only()
     }
     pub fn supports_audio(self) -> bool {
         self.is_movie() || self.is_audio_only()
@@ -711,6 +718,7 @@ impl OutputFormat {
             "webm" | "vp9" | "webmvp9opus" => OutputFormat::WebM,
             "wav" | "wave" => OutputFormat::Wav,
             "aif" | "aiff" | "aifc" => OutputFormat::Aiff,
+            "mp3" => OutputFormat::Mp3,
             _ => return None,
         })
     }
@@ -803,6 +811,12 @@ pub const OPUS_RATE: u32 = 48_000;
 
 /// Fixed target for MP4's AAC encoder, in kilobits per second per channel.
 pub const AAC_KBPS_PER_CHANNEL: u32 = 160;
+
+/// The bitrates (kbit/s) MP3 has at every rate of [`MP3_SAMPLE_RATES`].
+pub const MP3_BITRATES: [u32; 14] = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+
+/// The sample rates MP3 output is written at.
+pub const MP3_SAMPLE_RATES: [u32; 3] = [32_000, 44_100, 48_000];
 
 /// Output Module ▸ Audio Output.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1335,6 +1349,8 @@ pub struct OutputModule {
     /// WebM Opus audio bitrate (stereo total), kbit/s.
     pub opus_bitrate_kbps: u32,
     pub opus_application: OpusApplication,
+    /// MP3 bitrate (all channels together), kbit/s: one of [`MP3_BITRATES`].
+    pub mp3_bitrate_kbps: u32,
     /// Legacy field. No writer embeds a project link, even for older projects that saved it as on.
     #[serde(skip_deserializing)]
     pub include_project_link: bool,
@@ -1377,6 +1393,7 @@ impl Default for OutputModule {
             webm_codec: WebmVideoCodec::Vp9,
             opus_bitrate_kbps: 192,
             opus_application: OpusApplication::Audio,
+            mp3_bitrate_kbps: 192,
             include_project_link: false,
         }
     }
@@ -1386,6 +1403,21 @@ impl OutputModule {
     /// Total AAC target for the mono or stereo track written to MP4.
     pub fn aac_target_kbps(&self) -> u32 {
         AAC_KBPS_PER_CHANNEL * if self.audio_channels == 1 { 1 } else { 2 }
+    }
+
+    /// The sample rate the file is written at. WebM and MP3 can't store every rate, so a rate
+    /// kept from another format may not be the one written.
+    pub fn written_sample_rate(&self) -> u32 {
+        match self.format {
+            OutputFormat::WebM => OPUS_RATE,
+            OutputFormat::Mp3 => MP3_SAMPLE_RATES.into_iter().find(|r| *r >= self.audio_sample_rate).unwrap_or(48_000),
+            _ => self.audio_sample_rate.clamp(8_000, 192_000),
+        }
+    }
+
+    /// The bitrate an MP3 is written at: the highest of [`MP3_BITRATES`] not above the setting.
+    pub fn written_mp3_kbps(&self) -> u32 {
+        MP3_BITRATES.into_iter().rev().find(|b| *b <= self.mp3_bitrate_kbps).unwrap_or(MP3_BITRATES[0])
     }
 
     /// Only the 4444 profiles can store RGB + Alpha. Keep an explicit XQ selection.
@@ -1489,17 +1521,12 @@ impl OutputModule {
             let codec = match self.format {
                 OutputFormat::WebM => format!("Opus {} kbps", self.opus_bitrate_kbps.clamp(6, 510)),
                 OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1 => format!("AAC target {} kbps (fixed)", self.aac_target_kbps()),
+                OutputFormat::Mp3 => format!("MP3 {} kbps", self.written_mp3_kbps()),
                 _ => self.audio_format.label().to_string(),
             };
             v.push((
                 "Audio Output",
-                format!(
-                    "{:?} · {} Hz · {} · {}",
-                    self.audio,
-                    if self.format == OutputFormat::WebM { OPUS_RATE } else { self.audio_sample_rate },
-                    if self.audio_channels == 1 { "Mono" } else { "Stereo" },
-                    codec
-                ),
+                format!("{:?} · {} Hz · {} · {}", self.audio, self.written_sample_rate(), if self.audio_channels == 1 { "Mono" } else { "Stereo" }, codec),
             ));
         }
         v.push(("Include Project Link", "Unsupported".into()));
@@ -1582,6 +1609,7 @@ impl OutputModule {
             OutputFormat::WebM if self.webm_codec == WebmVideoCodec::Av1 => {
                 format!("WebM (AV1 + Opus {} kbps) · {}", self.opus_bitrate_kbps, self.codec_summary())
             }
+            OutputFormat::Mp3 => format!("MP3 · {} kbps", self.written_mp3_kbps()),
             f => format!("{} · {ch}", f.label()),
         }
     }
@@ -1889,7 +1917,7 @@ pub fn payload_bytes_per_frame(om: &OutputModule, w: u32, h: u32, fps: f64, with
             (18 + w as u64 * h as u64 * bpp) as f64
         }
         OutputFormat::Gif => w as f64 * h as f64 * 0.5,
-        OutputFormat::Wav | OutputFormat::Aiff => 0.0,
+        OutputFormat::Wav | OutputFormat::Aiff | OutputFormat::Mp3 => 0.0,
         _ => w as f64 * h as f64 * 3.0,
     };
     if !(om.format.is_audio_only() || with_audio && om.format.is_movie()) {
@@ -1898,6 +1926,7 @@ pub fn payload_bytes_per_frame(om: &OutputModule, w: u32, h: u32, fps: f64, with
     let audio = match om.format {
         OutputFormat::WebM => per_frame(om.opus_bitrate_kbps.clamp(6, 510)),
         OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1 => per_frame(om.aac_target_kbps()),
+        OutputFormat::Mp3 => per_frame(om.written_mp3_kbps()),
         _ => {
             let channels = if om.audio_channels == 1 { 1.0 } else { 2.0 };
             let bytes = match om.audio_format {
@@ -1905,7 +1934,7 @@ pub fn payload_bytes_per_frame(om: &OutputModule, w: u32, h: u32, fps: f64, with
                 AudioFormat::S24 => 3.0,
                 AudioFormat::F32 => 4.0,
             };
-            f64::from(om.audio_sample_rate.clamp(8_000, 192_000)) * channels * bytes / fps
+            f64::from(om.written_sample_rate()) * channels * bytes / fps
         }
     };
     video + audio
