@@ -1,6 +1,6 @@
 use super::{
     EngineError, Ids, ItemId, ItemKind, Justify, KV, Label, Layer, LayerId, LayerSource, Project, Result, Session, Solid, TextDoc, Tick, Value, b_p, bad,
-    build, comp_id, f_p, item_p, json, limits, str_p, uint_p, whole_u64,
+    build, comp_id, f_p, int_p, item_p, json, limits, str_p, uint_p, whole_u64,
 };
 
 pub(crate) fn color_p(p: &Value, k: &str) -> Option<[f32; 3]> {
@@ -361,6 +361,9 @@ pub(super) fn add_item(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("layer.addItem", "in must be before out"));
     }
     let anchor = anchor_param(p, "layer.addItem")?;
+    let fr = comp.frame_rate;
+    // Where the parameter doc says `time`, the check for unknown parameters takes `frame` too.
+    let time = f_p(p, "time").map(Tick::from_seconds_f64).or(int_p(p, "frame")?.map(|f| fr.tick_of(f)));
     let (src, size, dur) = match &it.kind {
         ItemKind::Comp(c) => (LayerSource::Comp { item }, (c.width, c.height), Some(c.duration)),
         ItemKind::Footage(f) if f.kind == effectcraft_project::FootageKind::Still => {
@@ -381,7 +384,7 @@ pub(super) fn add_item(s: &mut Session, p: &Value) -> Result<Value> {
             }
             return crate::cmd::model3d::new_model(
                 s,
-                &serde_json::json!({"comp": cid.0, "item": item.0, "time": f_p(p, "time"), "index": p.get("index"), "position": p.get("position")}),
+                &serde_json::json!({"comp": cid.0, "item": item.0, "time": time.map(|t| t.seconds()), "index": p.get("index"), "position": p.get("position")}),
             );
         }
         ItemKind::Footage(f) => (LayerSource::Footage { item }, (f.width, f.height), Some(f.looped_duration())),
@@ -390,10 +393,9 @@ pub(super) fn add_item(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let index = index_p(p, "layer.addItem")?;
     let position = position_p(p, "layer.addItem")?;
-    let fr = comp.frame_rate;
     // Settings ▸ General ▸ Create Layers at Composition Start Time (off: at the current time).
     let default_start = if s.prefs.general.create_layers_at_comp_start || s.active_comp_id() != Some(cid) { Tick::ZERO } else { s.time() };
-    let start = fr.snap_nearest(f_p(p, "time").map(Tick::from_seconds_f64).unwrap_or(default_start));
+    let start = fr.snap_nearest(time.unwrap_or(default_start));
     let id = s.edit("Add Footage to Comp", None, |proj, st| {
         let mut l = build::layer(proj, &comp, &it.name, src, size, dur);
         l.start_time = start;
