@@ -197,6 +197,12 @@ pub trait FootageSource: Send + Sync {
     fn problem(&self, _footage: &Footage) -> Option<String> {
         None
     }
+    /// The I/O error the last failed frame read of `footage` ended on (a network drive that dropped
+    /// out, say), handed over once: `None` again until another read fails. Unlike a
+    /// [`Self::problem`] it says nothing of the file: the same read can succeed a moment later.
+    fn take_read_error(&self, _footage: &Footage) -> Option<String> {
+        None
+    }
     /// A failure relevant to this layer's draw. An ordinary frame can be a
     /// fallback for failed continuous rasterization, so the two can disagree.
     fn render_problem(&self, footage: &Footage, _usage: RenderRead) -> Option<String> {
@@ -349,6 +355,9 @@ impl FootageSource for CancellableFootage<'_> {
     }
     fn problem(&self, footage: &Footage) -> Option<String> {
         self.inner.problem(footage)
+    }
+    fn take_read_error(&self, footage: &Footage) -> Option<String> {
+        self.inner.take_read_error(footage)
     }
     fn render_problem(&self, footage: &Footage, usage: RenderRead) -> Option<String> {
         self.inner.render_problem(footage, usage)
