@@ -878,12 +878,22 @@ fn snap_targets(comp: &Comp, rows: &[Row], edited: &[u64], moving: bool) -> Vec<
         }
     }
     for r in rows {
-        if let RowKind::Prop { uid } = r.kind
-            && !skip(r.layer, true)
+        if !skip(r.layer, true)
             && let Some(l) = comp.layer(r.layer)
-            && let Some(p) = l.props.find(uid)
         {
-            v.extend(p.keys.iter().map(|k| l.comp_time(k.time).seconds()));
+            match r.kind {
+                RowKind::Prop { uid } => {
+                    if let Some(p) = l.props.find(uid) {
+                        v.extend(p.keys.iter().map(|k| l.comp_time(k.time).seconds()));
+                    }
+                }
+                RowKind::Group { uid, open: false, .. } => {
+                    if let Some(group) = l.props.find_group(uid) {
+                        v.extend(collect_group_summary_keys_in_range(l, group, None).into_iter().map(|sk| l.comp_time(sk.time).seconds()));
+                    }
+                }
+                _ => {}
+            }
         }
     }
     v
@@ -2823,6 +2833,7 @@ fn group_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCt
     group_popups(app, ui, g, rc);
     group_mask_mode(ui, g, rc);
     group_row_click(app, ui, g, rc, &shown, missing, name_right);
+    group_summary_keys(app, ui, g, rc, &shown);
 }
 
 /// Expose the existing reset actions without taking over the group's selection or rename target.
@@ -5741,9 +5752,119 @@ fn key_drag_begin(app: &mut EffectcraftApp, g: &Rw, kh: &KeyHit<'_>) {
     }
 }
 
-/// The size of a keyframe glyph and the radius of a roving key's dot.
+/// The size of a keyframe glyph, the radius of a roving key's dot and the radius of a collapsed
+/// group row's summary keyframe dot.
 const KEY_GLYPH_SIZE: f32 = 11.0;
 const ROVING_KEY_RADIUS: f32 = 2.5;
+const SUMMARY_KEY_RADIUS: f32 = 3.0;
+
+/// Keyframes of a collapsed group's descendants grouped at one layer time.
+struct SummaryKey {
+    time: Tick,
+    props: Vec<u64>,
+    all_muted: bool,
+}
+
+fn summary_key_glyph_rect(center: Pos2) -> Rect {
+    Rect::from_center_size(center, Vec2::splat(SUMMARY_KEY_RADIUS * 2.0))
+}
+
+/// Collect descendant keyframes of `group`, grouped by layer time and sorted chronologically.
+/// When `tm` is `Some((tm, left, right))`, only keys projected within `[left, right]` are included.
+fn collect_group_summary_keys_in_range(layer: &Layer, group: &PropGroup, tm: Option<(&TMap, f32, f32)>) -> Vec<SummaryKey> {
+    use std::collections::BTreeMap;
+
+    fn walk(layer: &Layer, group: &PropGroup, tm: Option<(&TMap, f32, f32)>, out: &mut BTreeMap<Tick, (Vec<u64>, bool)>) {
+        for child in &group.children {
+            match child {
+                Node::Group(sg) => walk(layer, sg, tm, out),
+                Node::Prop(p) if !p.keys.is_empty() => {
+                    let slice = match tm {
+                        Some((tm, left, right)) => projected_range(&p.keys, |k| tm.x(layer.comp_time(k.time).seconds()), left, right),
+                        None => &p.keys,
+                    };
+                    for k in slice {
+                        let entry = out.entry(k.time).or_insert_with(|| (Vec::new(), true));
+                        if !entry.0.contains(&p.uid) {
+                            entry.0.push(p.uid);
+                        }
+                        entry.1 &= k.muted;
+                    }
+                }
+                Node::Prop(_) => {}
+            }
+        }
+    }
+
+    let mut by_time = BTreeMap::new();
+    walk(layer, group, tm, &mut by_time);
+    by_time.into_iter().map(|(time, (props, all_muted))| SummaryKey { time, props, all_muted }).collect()
+}
+
+/// Summary keyframe dots on a collapsed group row (effect, Transform, mask, shape group, style).
+fn group_summary_keys(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>, shown: &str) {
+    if g.graph_on {
+        return;
+    }
+    let RowKind::Group { uid, open: false, .. } = &rc.row.kind else { return };
+    let Some(group) = rc.layer.props.find_group(*uid) else { return };
+    let tm = g.tl.tm;
+    let keys = collect_group_summary_keys_in_range(rc.layer, group, Some((&tm, g.tl.graph_x0 - 8.0, g.tl.rect.max.x + 8.0)));
+    if keys.is_empty() {
+        return;
+    }
+    ui.set_clip_rect(g.right_clip);
+    let t = g.tl.t;
+    let fr = g.tl.fr;
+    let label = format!("{shown} key");
+    let locked = rc.layer.switches.locked;
+    let ctx = g.tl.ctx.clone();
+    let comp = g.tl.comp.clone();
+    for sk in keys {
+        let ct = rc.layer.comp_time(sk.time);
+        let x = tm.x(ct.seconds());
+        let c = pos2(x, rc.cy);
+        let all_selected = sk.props.iter().all(|&p| g.sel_keys.contains(&effectcraft_engine::KeyRef { layer: rc.layer.id, prop: p, time: sk.time }));
+        let any_selected = sk.props.iter().any(|&p| g.sel_keys.contains(&effectcraft_engine::KeyRef { layer: rc.layer.id, prop: p, time: sk.time }));
+        let mut fill = if all_selected { t.keyframe_selected } else { t.keyframe };
+        if sk.all_muted {
+            fill = fill.gamma_multiply(0.35);
+        }
+        g.gp.circle_filled(c, SUMMARY_KEY_RADIUS, fill);
+        if any_selected && !all_selected {
+            g.gp.circle_stroke(c, SUMMARY_KEY_RADIUS + 0.75, Stroke::new(1.5, t.keyframe_selected));
+        }
+        let kr = Rect::from_center_size(c, vec2(10.0, 14.0));
+        let resp = ui.interact(kr, egui::Id::unique(("gkey", uid, sk.time.0)), Sense::click_and_drag());
+        crate::a11y::button(&resp, &label, !locked);
+        app.auto.add_fmt(format_args!("timeline.groupKey.{uid}.{}", fr.frame_at(ct)), kr, &label);
+        app.auto.add_fmt(format_args!("timeline.groupKeyAt.{uid}.{}", sk.time.0), kr, &label);
+        if resp.clicked() || resp.drag_started() {
+            let mods = ui.input(|i| i.modifiers);
+            let keys_json: Vec<serde_json::Value> = sk.props.iter().map(|&p| json!({"layer": rc.layer.id.0, "prop": p, "time": sk.time.seconds()})).collect();
+            if resp.clicked() && mods.shift {
+                g.tl.actions.push(("keys.select".into(), json!({"keys": keys_json, "toggle": true, "selectProperties": true})));
+            } else if (resp.clicked() || resp.drag_started()) && !all_selected {
+                g.tl.actions.push(("keys.select".into(), json!({"keys": keys_json, "add": mods.shift, "selectProperties": true})));
+            }
+            if resp.drag_started() && !locked {
+                if mods.alt
+                    && !mods.command
+                    && let Some(active_comp) = app.session.active_comp_arc()
+                {
+                    super::graph_tools::alt_scale_begin(app, &ctx, &active_comp, ct.seconds());
+                }
+                if !super::graph_tools::alt_scale_active(&ctx)
+                    && let Some(p) = ctx.input(|i| i.pointer.press_origin())
+                {
+                    let quick =
+                        (mods.command && mods.alt && all_selected).then(|| quick_offset_layers(&comp, g.sel_keys.keys.iter().map(|k| k.layer))).flatten();
+                    ctx.data_mut(|d| d.insert_temp(key_drag_id(), KeyDrag { origin_x: p.x, anchor: ct.seconds(), applied: 0, quick }));
+                }
+            }
+        }
+    }
+}
 
 /// The rect a key's marker covers on screen (its hit rect is larger).
 fn key_glyph_rect(k: &effectcraft_engine::keyframe::Keyframe, center: Pos2) -> Rect {
@@ -6226,17 +6347,34 @@ fn keys_in_box(comp: &Comp, rows: &[Row], tm: &TMap, top: f32, rh: f32, br: Rect
         if cy > br.max.y + KEY_GLYPH_SIZE {
             break;
         }
-        if let RowKind::Prop { uid } = row.kind
-            && cy >= br.min.y - KEY_GLYPH_SIZE
-            && let Some(l) = comp.layer(row.layer)
-            && let Some(pr) = l.props.find(uid)
-        {
-            for k in projected_range(&pr.keys, |k| tm.x(l.comp_time(k.time).seconds()), br.min.x - KEY_GLYPH_SIZE, br.max.x + KEY_GLYPH_SIZE) {
-                let x = tm.x(l.comp_time(k.time).seconds());
-                if key_glyph_rect(k, pos2(x, cy)).intersects(br) {
-                    keys.push(effectcraft_engine::KeyRef { layer: l.id, prop: uid, time: k.time });
+        match row.kind {
+            RowKind::Prop { uid } if cy >= br.min.y - KEY_GLYPH_SIZE => {
+                if let Some(l) = comp.layer(row.layer)
+                    && let Some(pr) = l.props.find(uid)
+                {
+                    for k in projected_range(&pr.keys, |k| tm.x(l.comp_time(k.time).seconds()), br.min.x - KEY_GLYPH_SIZE, br.max.x + KEY_GLYPH_SIZE) {
+                        let x = tm.x(l.comp_time(k.time).seconds());
+                        if key_glyph_rect(k, pos2(x, cy)).intersects(br) {
+                            keys.push(effectcraft_engine::KeyRef { layer: l.id, prop: uid, time: k.time });
+                        }
+                    }
                 }
             }
+            RowKind::Group { uid, open: false, .. } if cy >= br.min.y - SUMMARY_KEY_RADIUS => {
+                if let Some(l) = comp.layer(row.layer)
+                    && let Some(group) = l.props.find_group(uid)
+                {
+                    for sk in collect_group_summary_keys_in_range(l, group, Some((tm, br.min.x - SUMMARY_KEY_RADIUS, br.max.x + SUMMARY_KEY_RADIUS))) {
+                        let x = tm.x(l.comp_time(sk.time).seconds());
+                        if summary_key_glyph_rect(pos2(x, cy)).intersects(br) {
+                            for prop in sk.props {
+                                keys.push(effectcraft_engine::KeyRef { layer: l.id, prop, time: sk.time });
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
     keys
