@@ -123,6 +123,19 @@ pub async fn comp_frame_noting_gpu_loss(r: &Renderer<'_>, comp: ItemId, t: Tick)
     img
 }
 
+/// [`comp_frame_noting_gpu_loss`], where a frame that ran out of device memory on an
+/// accelerator that still works is an `Err` ([`Renderer::try_comp_frame`]). Frames that render in
+/// passes are not attempts: they never are.
+pub async fn try_comp_frame(r: &Renderer<'_>, comp: ItemId, t: Tick) -> Result<(Image, bool), String> {
+    match r.accel {
+        Some(a) if a.miss_gate().is_none() => {
+            let _end = FrameEnd(a);
+            r.try_comp_frame(comp, t)
+        }
+        _ => Ok(comp_frame_noting_gpu_loss(r, comp, t).await),
+    }
+}
+
 /// Drive `f` to completion on this thread. For futures that only wait on deferred readbacks,
 /// whose [`Accelerator::settle`] blocks natively: they never stay pending there.
 pub fn block_on<F: Future>(f: F) -> F::Output {

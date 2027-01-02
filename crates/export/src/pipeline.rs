@@ -21,6 +21,9 @@ use crate::{Job, RenderQuality, out};
 pub(crate) const GPU_INFLIGHT_DEFAULT: usize = 1;
 /// The most GPU frames Auto renders at once (#3335: four and more measured no faster).
 pub const GPU_INFLIGHT_MAX: usize = 3;
+/// Frames in a row that may fail on the GPU even on their own before the job stops asking it:
+/// each costs two attempts on top of its CPU render.
+const GPU_FAILURES_MAX: u32 = 3;
 /// Overrides Settings ▸ Memory & CPU ▸ GPU Frames Rendered at Once: a whole number of frames,
 /// at least 1.
 pub(crate) const GPU_INFLIGHT_ENV: &str = "EFFECTCRAFT_GPU_INFLIGHT";
@@ -201,6 +204,7 @@ pub(crate) fn map_frames<I: Send, T: Send>(
 /// turns false (the GPU stopped for good, so every frame falls back to the CPU), the remaining
 /// frames render under the CPU cap alone, in parallel when there is none, instead of one chunk
 /// of the GPU cap at a time. A CPU cap also bounds each window ([`Inflight::window`]).
+#[cfg(test)]
 pub(crate) fn map_frames_while<I: Send, T: Send>(
     ks: Vec<u64>,
     caps: Inflight,
@@ -208,23 +212,58 @@ pub(crate) fn map_frames_while<I: Send, T: Send>(
     render: impl Fn(u64) -> I + Sync + Send,
     encode: impl Fn(u64, I) -> T + Sync + Send,
 ) -> Vec<T> {
+    map_frames_retrying(ks, caps, (gpu_live, || None), |k| Some(render(k)), || {}, &render, encode)
+}
+
+/// [`map_frames_while`] for a `render` that gives `None` when a frame failed on a GPU that still
+/// works (it ran out of memory). Once the frames beside it are done, `recover` runs and `redo`
+/// renders each frame of that chunk again, one at a time: the others may have used what the
+/// failed one cached. The GPU cap is one frame from there on. When the GPU stops during the
+/// batch and `caps` has no CPU cap, `cpu_cap` gives the one the rest renders under.
+fn map_frames_retrying<I: Send, T: Send>(
+    ks: Vec<u64>,
+    mut caps: Inflight,
+    (gpu_live, cpu_cap): (impl Fn() -> bool, impl Fn() -> Option<usize>),
+    render: impl Fn(u64) -> Option<I> + Sync + Send,
+    recover: impl Fn(),
+    redo: impl Fn(u64) -> I + Sync + Send,
+    encode: impl Fn(u64, I) -> T + Sync + Send,
+) -> Vec<T> {
     use rayon::prelude::*;
-    if caps.renders(gpu_live()).is_none() {
-        return ks.into_par_iter().map(|k| encode(k, render(k))).collect();
+    // Frames with no GPU cap render on the CPU, which doesn't fail.
+    let uncapped = |k| encode(k, render(k).unwrap_or_else(|| redo(k)));
+    // How many frames render at once now. The caps were read while the GPU rendered.
+    let renders = |caps: &mut Inflight| {
+        let live = gpu_live();
+        if !live && caps.gpu.is_some() && caps.cpu.is_none() {
+            caps.cpu = cpu_cap();
+        }
+        caps.renders(live)
+    };
+    if renders(&mut caps).is_none() {
+        return ks.into_par_iter().map(uncapped).collect();
     }
     let mut out = Vec::with_capacity(ks.len());
     let mut rest = &ks[..];
     while !rest.is_empty() {
-        let Some(n) = caps.renders(gpu_live()) else {
-            out.par_extend(rest.par_iter().map(|&k| encode(k, render(k))));
+        let Some(n) = renders(&mut caps) else {
+            out.par_extend(rest.par_iter().map(|&k| uncapped(k)));
             break;
         };
         let (win, tail) = rest.split_at(caps.window(n).min(rest.len()));
         let mut imgs = Vec::with_capacity(win.len());
         let mut i = 0;
         while i < win.len() {
-            let end = caps.renders(gpu_live()).map_or(win.len(), |n| (i + n).min(win.len()));
-            imgs.par_extend(win[i..end].par_iter().map(|&k| render(k)));
+            let end = renders(&mut caps).map_or(win.len(), |n| (i + n).min(win.len()));
+            let chunk: Vec<Option<I>> = win[i..end].par_iter().map(|&k| render(k)).collect();
+            if chunk.iter().all(Option::is_some) {
+                imgs.extend(chunk.into_iter().flatten());
+            } else {
+                drop(chunk);
+                recover();
+                imgs.extend(win[i..end].iter().map(|&k| redo(k)));
+                caps.gpu = caps.gpu.map(|_| 1);
+            }
             i = end;
         }
         out.par_extend(win.par_iter().copied().zip(imgs.into_par_iter()).map(|(k, img)| encode(k, img)));
@@ -324,8 +363,10 @@ pub(crate) struct Cx<'a> {
     /// A frame has rendered on the GPU compositor: its memory can be measured.
     gpu_rendered: std::sync::atomic::AtomicBool,
     /// Frames asked of the GPU compositor that ended with the GPU unavailable: they fell back
-    /// to the CPU after the job started.
-    gpu_fallback_frames: std::sync::atomic::AtomicU64,
+    /// to the CPU after the job started. By frame: one that renders again counts once.
+    gpu_fallback_frames: Mutex<std::collections::HashSet<u64>>,
+    /// Frames in a row that failed on the GPU even on their own ([`GPU_FAILURES_MAX`]).
+    gpu_failures: std::sync::atomic::AtomicU32,
     /// Auto's CPU frames in flight once settled ([`Cx::auto_cpu_frames`]; `Some(None)`: not
     /// capped).
     cpu_frames: Mutex<Option<Option<usize>>>,
@@ -375,6 +416,22 @@ impl Phases {
     /// The stage's busy time, or `None` when the format never timed it.
     fn measured(&self, stage: Stage) -> Option<f64> {
         (self.used.load(std::sync::atomic::Ordering::Relaxed) & (1 << stage as u8) != 0).then(|| self.seconds(stage))
+    }
+}
+
+/// How a job renders one frame on either compositor.
+trait FrameRender<I>: Sync {
+    /// `Err`: the frame failed on a GPU that still works.
+    fn gpu(&self, k: u64) -> Result<I, String>;
+    fn cpu(&self, k: u64) -> I;
+}
+
+impl<I, G: Fn(u64) -> Result<I, String> + Sync, C: Fn(u64) -> I + Sync> FrameRender<I> for (G, C) {
+    fn gpu(&self, k: u64) -> Result<I, String> {
+        self.0(k)
+    }
+    fn cpu(&self, k: u64) -> I {
+        self.1(k)
     }
 }
 
@@ -481,6 +538,7 @@ impl<'a> Cx<'a> {
             gpu_frames: Mutex::new(None),
             gpu_rendered: Default::default(),
             gpu_fallback_frames: Default::default(),
+            gpu_failures: Default::default(),
             cpu_frames: Mutex::new(None),
             free: Default::default(),
             frame_times,
@@ -527,7 +585,7 @@ impl<'a> Cx<'a> {
             frames,
             frames_per_second: if wall > 0.0 { frames as f64 / wall } else { 0.0 },
             renderer: self.choice().map_or_else(|| "none was needed".to_string(), |c| self.describe(&c)),
-            gpu_fallback_frames: self.gpu_fallback_frames.load(std::sync::atomic::Ordering::Relaxed),
+            gpu_fallback_frames: self.gpu_fallback_frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len() as u64,
             encoder: describe_encoder(self.job.output),
         }
     }
@@ -679,10 +737,74 @@ impl<'a> Cx<'a> {
         r
     }
 
-    /// A frame at `t`, and whether the CPU rendered it because the GPU was lost meanwhile.
-    async fn render_at(&self, t: Tick, on: crate::JobRenderer) -> (Image, bool) {
+    /// A frame at `t`, and whether the CPU rendered it because the GPU was lost meanwhile. `Err`:
+    /// it failed on a GPU that still works ([`effectcraft_render::Accelerator::attempt`]).
+    async fn render_at(&self, t: Tick, on: crate::JobRenderer) -> Result<(Image, bool), String> {
         // With deferred GPU readbacks (a browser worker) the frame renders in passes.
-        effectcraft_render::passes::comp_frame_noting_gpu_loss(&self.renderer_on(on), self.job.comp, t).await
+        effectcraft_render::passes::try_comp_frame(&self.renderer_on(on), self.job.comp, t).await
+    }
+
+    /// Whether the job still asks the GPU for frames: it has not stopped for good, nor failed
+    /// [`GPU_FAILURES_MAX`] frames in a row.
+    fn gpu_live(&self) -> bool {
+        self.gpu_failures.load(std::sync::atomic::Ordering::Relaxed) < GPU_FAILURES_MAX && self.job.accel.is_none_or(|a| a.available())
+    }
+
+    /// The first attempt at frame `k` on `on`; `None` when it failed on a GPU that still works.
+    fn first_try<I>(&self, k: u64, on: crate::JobRenderer, render: &impl FrameRender<I>) -> Option<I> {
+        if on == crate::JobRenderer::Cpu {
+            return Some(render.cpu(k));
+        }
+        if self.gpu_failures.load(std::sync::atomic::Ordering::Relaxed) >= GPU_FAILURES_MAX {
+            self.note_gpu_fallback(k);
+            return Some(render.cpu(k));
+        }
+        render
+            .gpu(k)
+            .inspect(|_| self.gpu_failures.store(0, std::sync::atomic::Ordering::Relaxed))
+            .inspect_err(
+                |e| log::warn!(target: "effectcraft_export", "{}: frame {k} failed on the GPU, trying it again on its own: {e}", self.job.options.label),
+            )
+            .ok()
+    }
+
+    /// After a failed attempt, with no frame in flight: drop what the failed frame may have
+    /// cached, free the GPU's memory, and render one GPU frame at a time from here on.
+    fn recover_gpu(&self) {
+        self.caches.of(crate::JobRenderer::Gpu).clear();
+        if let Some(a) = self.job.accel {
+            a.reclaim();
+        }
+        *self.gpu_frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((1, "a frame failed on the GPU".into()));
+    }
+
+    /// Frame `k` on its own after [`Cx::recover_gpu`]: once more on the GPU, then on the CPU.
+    fn second_try<I>(&self, k: u64, render: &impl FrameRender<I>) -> I {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.gpu_failures.load(Relaxed) < GPU_FAILURES_MAX {
+            match render.gpu(k) {
+                Ok(img) => {
+                    self.gpu_failures.store(0, Relaxed);
+                    return img;
+                }
+                Err(e) => {
+                    self.recover_gpu();
+                    let last = self.gpu_failures.fetch_add(1, Relaxed) + 1 >= GPU_FAILURES_MAX;
+                    let rest = if last { ", and so do the frames after it" } else { "" };
+                    log::warn!(target: "effectcraft_export", "{}: frame {k} failed on the GPU on its own too, the CPU renders it{rest}: {e}", self.job.options.label);
+                }
+            }
+        }
+        self.note_gpu_fallback(k);
+        render.cpu(k)
+    }
+
+    /// Count frame `k` of a job that chose the GPU as rendered on the CPU instead (a probe that
+    /// picks the CPU drops its GPU frames).
+    fn note_gpu_fallback(&self, k: u64) {
+        if self.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Gpu) {
+            self.gpu_fallback_frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(k);
+        }
     }
 
     /// Whether frames render in passes (an accelerator with deferred readbacks).
@@ -707,7 +829,7 @@ impl<'a> Cx<'a> {
             }
             out
         } else {
-            self.render_frames(ks, |k, on| self.frame_on(comp, k, on), f)
+            self.render_frames(ks, &(|k| self.try_frame(comp, k), |k| self.frame_on_cpu(comp, k)), f)
         };
         self.phases.add(Stage::Render, t);
         out
@@ -716,24 +838,18 @@ impl<'a> Cx<'a> {
     /// `render` then `encode` over the frames `ks` on the job's compositor, results in `ks`
     /// order. The first call of a job that still has to choose its compositor measures both on
     /// its first frames ([`Cx::probe`]) and keeps the faster one's.
-    fn render_frames<I: Send, T: Send>(
-        &self,
-        ks: Vec<u64>,
-        render: impl Fn(u64, crate::JobRenderer) -> I + Sync + Send,
-        encode: impl Fn(u64, I) -> T + Sync + Send,
-    ) -> Vec<T> {
+    fn render_frames<I: Send, T: Send>(&self, ks: Vec<u64>, render: &impl FrameRender<I>, encode: impl Fn(u64, I) -> T + Sync + Send) -> Vec<T> {
         use rayon::prelude::*;
-        let probed = self.probe(&ks, &render);
+        let probed = self.probe(&ks, render);
         // The GPU cap is for the GPU's memory: once it has stopped for good, frames render on the
         // CPU, in parallel or under the CPU cap (#1615), which holds throughout.
-        let gpu_live = || self.job.accel.is_none_or(|a| a.available());
         let on = self.backend();
         if probed.is_empty() {
-            return map_frames_while(ks, self.inflight(), gpu_live, |k| render(k, on), encode);
+            return self.map_frames(ks, self.inflight(), on, render, encode);
         }
         let rest: Vec<u64> = ks.iter().copied().filter(|k| !probed.iter().any(|(p, _)| p == k)).collect();
         let mut done: Vec<(u64, T)> = probed.into_par_iter().map(|(k, i)| (k, encode(k, i))).collect();
-        done.extend(rest.iter().copied().zip(map_frames_while(rest.clone(), self.inflight(), gpu_live, |k| render(k, on), &encode)));
+        done.extend(rest.iter().copied().zip(self.map_frames(rest.clone(), self.inflight(), on, render, &encode)));
         // Back in `ks` order.
         let mut out = Vec::with_capacity(ks.len());
         for k in &ks {
@@ -742,6 +858,27 @@ impl<'a> Cx<'a> {
             }
         }
         out
+    }
+
+    /// The frames `ks` on compositor `on` under `caps` ([`map_frames_retrying`]).
+    fn map_frames<I: Send, T: Send>(
+        &self,
+        ks: Vec<u64>,
+        caps: Inflight,
+        on: crate::JobRenderer,
+        render: &impl FrameRender<I>,
+        encode: impl Fn(u64, I) -> T + Sync + Send,
+    ) -> Vec<T> {
+        let gpu_live = || on == crate::JobRenderer::Cpu || self.gpu_live();
+        map_frames_retrying(
+            ks,
+            caps,
+            (gpu_live, || self.cpu_cap()),
+            |k| self.first_try(k, on, render),
+            || self.recover_gpu(),
+            |k| self.second_try(k, render),
+            encode,
+        )
     }
 
     /// Choose the job's compositor by timing both on the first frames of `ks` (#3335), as the
@@ -753,10 +890,16 @@ impl<'a> Cx<'a> {
     /// faster. Returns
     /// the frames the faster one rendered (the slower one's are rendered again); empty when
     /// the choice was made already or is made without measuring (a short job).
-    fn probe<I: Send>(&self, ks: &[u64], render: &(impl Fn(u64, crate::JobRenderer) -> I + Sync + Send)) -> Vec<(u64, I)> {
+    fn probe<I: Send>(&self, ks: &[u64], render: &impl FrameRender<I>) -> Vec<(u64, I)> {
         if self.choice().is_some() {
             return vec![];
         }
+        let one = |k: u64, on: crate::JobRenderer| {
+            self.first_try(k, on, render).unwrap_or_else(|| {
+                self.recover_gpu();
+                self.second_try(k, render)
+            })
+        };
         let total = self.comp().map_or(0, |c| self.job.settings.frame_count(c));
         if total < PROBE_MIN_JOB {
             self.decide(Choice { renderer: crate::JobRenderer::Gpu, gpu_ms: None, cpu_ms: None, why: "the project's renderer (too few frames to measure)" });
@@ -783,10 +926,10 @@ impl<'a> Cx<'a> {
             let logged = || self.frame_times.as_ref().map_or(0, |ft| ft.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len());
             let log0 = logged();
             let measure = |on: crate::JobRenderer| {
-                drop(render(first, on));
+                drop(one(first, on));
                 let t0 = Instant::now();
                 for &k in &timed {
-                    drop(render(k, on));
+                    drop(one(k, on));
                 }
                 t0.elapsed().as_secs_f64() * 1e3 / timed.len().max(1) as f64
             };
@@ -796,7 +939,7 @@ impl<'a> Cx<'a> {
                 let mut v = ft.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 v.truncate(log0);
             }
-            let gpu_ms = self.job.accel.is_some_and(|a| a.available()).then_some(gpu_ms);
+            let gpu_ms = self.gpu_live().then_some(gpu_ms);
             let renderer = pick_renderer(gpu_ms, Some(cpu_ms));
             self.decide(Choice { renderer, gpu_ms, cpu_ms: Some(cpu_ms), why: "measured on the first frame (memory-limited window)" });
             return vec![];
@@ -807,7 +950,7 @@ impl<'a> Cx<'a> {
         let logged = || self.frame_times.as_ref().map_or(0, |ft| ft.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len());
         let cpu_cap = self.inflight().cpu;
         let timed = |on: crate::JobRenderer, frames: &[u64]| {
-            let warm = render(first, on);
+            let warm = one(first, on);
             // The GPU's frames in flight settle with its warm-up frame (Auto measures it).
             // The CPU's frames are held to what the job would render at once on it, from the
             // GPU frames just measured (#1615): uncapped, they could exhaust RAM here already.
@@ -816,8 +959,7 @@ impl<'a> Cx<'a> {
                 crate::JobRenderer::Cpu => Inflight { gpu: None, cpu: cpu_cap.or_else(|| self.auto_cpu_frames()) },
             };
             let t0 = Instant::now();
-            let gpu_live = || on == crate::JobRenderer::Cpu || self.job.accel.is_some_and(|a| a.available());
-            let items = map_frames_while(frames.to_vec(), caps, gpu_live, |k| render(k, on), |k, i| (k, i));
+            let items = self.map_frames(frames.to_vec(), caps, on, render, |k, i| (k, i));
             let ms = t0.elapsed().as_secs_f64() * 1e3 / frames.len().max(1) as f64;
             (std::iter::once((first, warm)).chain(items).collect::<Vec<_>>(), ms)
         };
@@ -826,7 +968,7 @@ impl<'a> Cx<'a> {
         let log1 = logged();
         let (cpu, cpu_ms) = timed(crate::JobRenderer::Cpu, cpu_ks);
         // A GPU that stopped meanwhile rendered its frames on the CPU: it is no choice.
-        let gpu_ms = self.job.accel.is_some_and(|a| a.available()).then_some(gpu_ms);
+        let gpu_ms = self.gpu_live().then_some(gpu_ms);
         let renderer = pick_renderer(gpu_ms, Some(cpu_ms));
         // The per-frame log keeps the kept frames' times only.
         if let Some(ft) = &self.frame_times {
@@ -917,7 +1059,7 @@ impl<'a> Cx<'a> {
         if let Some(n) = cpu_inflight(std::env::var(CPU_INFLIGHT_ENV).ok().as_deref()) {
             return Some(n);
         }
-        let on_cpu = self.backend() == crate::JobRenderer::Cpu || self.job.accel.is_some_and(|a| !a.available());
+        let on_cpu = self.backend() == crate::JobRenderer::Cpu || !self.gpu_live();
         if on_cpu { self.auto_cpu_frames() } else { None }
     }
 
@@ -960,8 +1102,18 @@ impl<'a> Cx<'a> {
     }
 
     /// [`Cx::frame`] on compositor `on`.
+    #[cfg(test)]
     fn frame_on(&self, comp: &Comp, i: u64, on: crate::JobRenderer) -> Image {
         effectcraft_render::passes::block_on(self.frame_async_on(comp, i, on))
+    }
+
+    /// [`Cx::frame`] on the GPU. `Err`: it failed on a GPU that still works.
+    fn try_frame(&self, comp: &Comp, i: u64) -> Result<Image, String> {
+        effectcraft_render::passes::block_on(self.sample_frame(comp, i, crate::JobRenderer::Gpu, async |t| self.render_at(t, crate::JobRenderer::Gpu).await))
+    }
+
+    fn frame_on_cpu(&self, comp: &Comp, i: u64) -> Image {
+        effectcraft_render::passes::block_on(self.frame_async_on(comp, i, crate::JobRenderer::Cpu))
     }
 
     /// [`Cx::frame`] as a future (deferred readbacks: the frame renders in passes).
@@ -970,16 +1122,27 @@ impl<'a> Cx<'a> {
     }
 
     async fn frame_async_on(&self, comp: &Comp, i: u64, on: crate::JobRenderer) -> Image {
+        let r = self.renderer_on(on);
+        let render = async |t| Ok::<_, std::convert::Infallible>(effectcraft_render::passes::comp_frame_noting_gpu_loss(&r, self.job.comp, t).await);
+        match self.sample_frame(comp, i, on, render).await {
+            Ok(img) => img,
+            Err(never) => match never {},
+        }
+    }
+
+    /// Output frame `i` from the comp frames `render` gives on compositor `on` (with whether the
+    /// GPU was lost).
+    async fn sample_frame<E>(&self, comp: &Comp, i: u64, on: crate::JobRenderer, render: impl AsyncFn(Tick) -> Result<(Image, bool), E>) -> Result<Image, E> {
         let t0 = Instant::now();
         let gpu = on == crate::JobRenderer::Gpu && self.job.accel.is_some();
         let (img, lost) = match self.job.settings.sample(comp, i) {
-            FrameSample::Progressive(t) => self.render_at(t, on).await,
+            FrameSample::Progressive(t) => render(t).await?,
             FrameSample::Fields { first, second, upper_first } => {
-                let (a, lost) = self.render_at(first, on).await;
+                let (a, lost) = render(first).await?;
                 if second == first {
                     (a, lost)
                 } else {
-                    let (b, lost_b) = self.render_at(second, on).await;
+                    let (b, lost_b) = render(second).await?;
                     (interleave(a, &b, upper_first), lost || lost_b)
                 }
             }
@@ -988,46 +1151,48 @@ impl<'a> Cx<'a> {
             self.gpu_rendered.store(true, std::sync::atomic::Ordering::Relaxed);
         }
 
-        // Counted as the frame was rendered; a probe that picks the CPU drops its GPU frames
-        let chose_gpu = self.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Gpu);
-        if lost && chose_gpu {
-            self.gpu_fallback_frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Counted as the frame was rendered.
+        if lost {
+            self.note_gpu_fallback(i);
         }
         let img = self.crop_resize(img);
         if let Some(ft) = &self.frame_times {
             ft.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((i, t0.elapsed().as_secs_f64()));
         }
-        img
+        Ok(img)
     }
 
     /// Output frame `i` as the H.264 export's 4:2:0 planes at `w`×`h`, rendered and converted
     /// by the accelerator ([`effectcraft_render::Accelerator::comp_frame_yuv420`]). Only for
     /// frames that need nothing done after the render (progressive, at the project's depth, no
-    /// crop or resize, rendered at exactly `w`×`h`). `None`: render it with [`Cx::frame`].
-    fn yuv420_frame(&self, comp: &Comp, i: u64, w: u32, h: u32, on: crate::JobRenderer) -> Option<Vec<u8>> {
+    /// crop or resize, rendered at exactly `w`×`h`). `Ok(None)`: render it with [`Cx::frame`];
+    /// `Err`: it failed on a GPU that still works.
+    fn yuv420_frame(&self, comp: &Comp, i: u64, w: u32, h: u32) -> Result<Option<Vec<u8>>, String> {
         if self.deferred() {
-            return None;
+            return Ok(None);
         }
-        let FrameSample::Progressive(t) = self.job.settings.sample(comp, i) else { return None };
+        let FrameSample::Progressive(t) = self.job.settings.sample(comp, i) else { return Ok(None) };
         // Above 8 bpc the colour is dithered on its way to 8 bits (`Cx::pixels`), which the
         // accelerator's conversion doesn't do: those frames render as usual so H.264 doesn't
         // band (#2022). The project's depth already includes Render Settings ▸ Color Depth.
         if self.project.settings.bit_depth != BitDepth::Bpc8 {
-            return None;
+            return Ok(None);
         }
         let om = self.job.output;
         let scale = self.job.settings.effective_scale(comp);
         let size = |n: u32| ((n as f64 * scale).round() as u32).max(1);
         if om.resize.enabled || (size(comp.width), size(comp.height)) != (w, h) || om.crop.edges(w, h, scale) != (0, 0, 0, 0) {
-            return None;
+            return Ok(None);
         }
         let t0 = Instant::now();
-        let r = self.renderer_on(on);
-        let a = r.active_accel()?;
-        let planes = a.comp_frame_yuv420(&r, self.job.comp, t, comp.background)?;
+        let r = self.renderer_on(crate::JobRenderer::Gpu);
+        let Some(a) = r.active_accel() else { return Ok(None) };
+        let mut planes = None;
+        a.attempt(&mut || planes = a.comp_frame_yuv420(&r, self.job.comp, t, comp.background))?;
+        let Some(planes) = planes else { return Ok(None) };
         let (cw, ch) = (w.div_ceil(2) as usize, h.div_ceil(2) as usize);
         if planes.len() != w as usize * h as usize + 2 * cw * ch {
-            return None;
+            return Ok(None);
         }
         // A frame rendered off `passes::comp_frame` ends here; on a `None` the fallback renders and ends it.
         a.frame_end();
@@ -1035,7 +1200,7 @@ impl<'a> Cx<'a> {
         if let Some(ft) = &self.frame_times {
             ft.lock().unwrap_or_else(|e| e.into_inner()).push((i, t0.elapsed().as_secs_f64()));
         }
-        Some(planes)
+        Ok(Some(planes))
     }
 
     /// Output frames `ks` for the H.264 encoder: the accelerator's planes
@@ -1056,10 +1221,15 @@ impl<'a> Cx<'a> {
         let t = Instant::now();
         let out = self.render_frames(
             ks,
-            |k, on| match self.yuv420_frame(comp, k, w, h, on) {
-                Some(p) => planes(p),
-                None => fallback(k, self.frame_on(comp, k, on)),
-            },
+            &(
+                |k| {
+                    Ok(match self.yuv420_frame(comp, k, w, h)? {
+                        Some(p) => planes(p),
+                        None => fallback(k, self.try_frame(comp, k)?),
+                    })
+                },
+                |k| fallback(k, self.frame_on_cpu(comp, k)),
+            ),
             |_, frame| frame,
         );
         self.phases.add(Stage::Render, t);
@@ -1347,7 +1517,10 @@ impl<'a> Cx<'a> {
         }
         if let (RenderLog::PlusPerFrameInfo, Some(ft), Some(c)) = (level, &self.frame_times, comp) {
             let mut v = ft.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+            // A frame tried again after another beside it failed is listed once, with its last time.
+            v.reverse();
             v.sort_by_key(|(i, _)| *i);
+            v.dedup_by_key(|(i, _)| *i);
             s.push_str("\nFrames:\n");
             let f0 = self.job.settings.first_frame(c);
             for (i, secs) in v {
@@ -2091,12 +2264,12 @@ mod tests {
                     options: crate::JobOptions { renderer: Some(&shared), ..Default::default() },
                 };
                 let cx = Cx::new(&job);
-                let empty = cx.render_frames(Vec::new(), |_, on| on, |_, on| on);
+                let empty = cx.render_frames(Vec::new(), &(|_| Ok(crate::JobRenderer::Gpu), |_| crate::JobRenderer::Cpu), |_, on| on);
                 assert!(empty.is_empty());
                 assert_eq!(cx.choice(), None, "skipped batches do not choose");
                 // A memory-limited window still measures, before any pixels are emitted. Which
                 // compositor wins is timing; every frame must follow the one chosen.
-                let first = cx.render_frames((0..n).collect(), |_, on| on, |_, on| on);
+                let first = cx.render_frames((0..n).collect(), &(|_| Ok(crate::JobRenderer::Gpu), |_| crate::JobRenderer::Cpu), |_, on| on);
                 assert_eq!(first.len(), n as usize);
                 let chosen = first[0];
                 if stopped {
@@ -2105,7 +2278,7 @@ mod tests {
                 assert!(first.iter().all(|on| *on == chosen), "{first:?}");
                 let backend = if chosen == crate::JobRenderer::Cpu { Backend::Cpu } else { Backend::Gpu };
                 assert_eq!(*shared.lock().unwrap(), Some(backend), "settled before any pixels are emitted");
-                let later = cx.render_frames((n..12).collect(), |_, on| on, |_, on| on);
+                let later = cx.render_frames((n..12).collect(), &(|_| Ok(crate::JobRenderer::Gpu), |_| crate::JobRenderer::Cpu), |_, on| on);
                 assert!(later.iter().all(|on| *on == chosen), "{later:?}");
                 assert_eq!(Cx::new(&job).backend(), chosen, "the next output module follows");
             }
@@ -2538,6 +2711,95 @@ mod tests {
         assert_eq!(out, (0..40).collect::<Vec<_>>());
         let max = max.load(Ordering::SeqCst);
         assert!((2..=4).contains(&max), "{max} frames in flight after the GPU stopped");
+    }
+
+    #[test]
+    fn a_cpu_cap_known_once_the_gpu_stops_holds_for_the_rest_of_the_batch() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
+        let (live, now, max) = (AtomicBool::new(true), AtomicUsize::new(0), AtomicUsize::new(0));
+        let out = pool.install(|| {
+            map_frames_retrying(
+                (0..40).collect(),
+                Inflight { gpu: Some(1), cpu: None },
+                (|| live.load(Ordering::SeqCst), || Some(2)),
+                // Frame 1 fails, and its second attempt is the last the GPU gets.
+                |k| (k != 1).then(|| track(&now, &max, k)),
+                || {},
+                |k| {
+                    live.store(false, Ordering::SeqCst);
+                    k
+                },
+                |_, k| k,
+            )
+        });
+        assert_eq!(out, (0..40).collect::<Vec<_>>());
+        assert!(max.load(Ordering::SeqCst) <= 2, "{max:?} frames in flight after the GPU stopped");
+    }
+
+    /// Runs `f` with a job of 25 frames that renders on the GPU, two frames at once.
+    fn on_two_gpu_frames(f: impl FnOnce(&Cx) + Send) {
+        use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
+        let (settings, output) = (RenderSettings::default(), OutputModule::for_format(OutputFormat::PngSequence));
+        let mut p = Project::default();
+        p.settings.gpu_acceleration = true;
+        let comp = Comp::new(16, 8, effectcraft_time::FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let cid = p.add_item("Comp", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(comp.into()));
+        let shared = Mutex::new(Some(Backend::Gpu));
+        let job = Job {
+            project: &p,
+            footage: &effectcraft_render::NoFootage,
+            expr: None,
+            accel: Some(&NoAccel),
+            comp: cid,
+            settings: &settings,
+            output: &output,
+            path: "/g/f_[#####].png",
+            sink: None,
+            nested_switches: true,
+            options: crate::JobOptions { renderer: Some(&shared), gpu_frames: Some(2), ..Default::default() },
+        };
+        rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap().install(|| f(&Cx::new(&job)));
+    }
+
+    /// The frames that rendered on the CPU when the GPU always fails those in `failing`.
+    fn on_cpu(cx: &Cx, failing: &[u64]) -> Vec<u64> {
+        let gpu = |k: u64| if failing.contains(&k) { Err("out of memory".to_string()) } else { Ok(false) };
+        let cpu = cx.render_frames((0..12).collect(), &(gpu, |_| true), |k, cpu| (k, cpu));
+        cpu.into_iter().filter_map(|(k, cpu)| cpu.then_some(k)).collect()
+    }
+
+    #[test]
+    fn only_failures_in_a_row_stop_the_gpu() {
+        if overridden(&[RENDERER_ENV]) {
+            return;
+        }
+        on_two_gpu_frames(|cx| {
+            assert_eq!(on_cpu(cx, &[0, 2, 4, 6]), [0, 2, 4, 6], "the frames between them rendered");
+            assert_eq!(cx.timing(1.0, 12).gpu_fallback_frames, 4);
+        });
+        on_two_gpu_frames(|cx| assert_eq!(on_cpu(cx, &[2, 3, 4]), (2..12).collect::<Vec<_>>(), "three in a row"));
+    }
+
+    /// A frame that fell back to the CPU beside a failed one renders again with it.
+    #[test]
+    fn a_fallback_frame_that_renders_again_counts_once() {
+        if overridden(&[RENDERER_ENV, GPU_INFLIGHT_ENV]) {
+            return;
+        }
+        on_two_gpu_frames(|cx| {
+            let fallbacks = AtomicUsize::new(0);
+            let gpu = |k: u64| {
+                if k == 0 {
+                    return Err("out of memory".to_string());
+                }
+                fallbacks.fetch_add(1, Ordering::SeqCst);
+                cx.note_gpu_fallback(k);
+                Ok(())
+            };
+            cx.render_frames(vec![0, 1], &(gpu, |_| ()), |_, ()| ());
+            assert_eq!(fallbacks.load(Ordering::SeqCst), 2, "frame 1 rendered twice");
+            assert_eq!(cx.timing(1.0, 2).gpu_fallback_frames, 2);
+        });
     }
 
     #[test]

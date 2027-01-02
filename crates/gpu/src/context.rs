@@ -1217,8 +1217,8 @@ impl GpuContext {
 
     /// Waits on `submission_index` up to `timeout` in [`Self::POLL_SLICE`] increments so wgpu
     /// frees resources dropped before that submission without holding `poll_lock` for seconds at a
-    /// time. A timeout simply moves on without retiring the context or its readbacks; any other
-    /// poll error retires the readbacks through the failure path.
+    /// time. A timeout, or a submission the device rejected (see [`Self::wait_mapped`]), simply
+    /// moves on without retiring the context or its readbacks.
     fn poll_wait(&self, submission_index: wgpu::SubmissionIndex, timeout: std::time::Duration) {
         if self.readbacks.check().is_err() {
             return;
@@ -1240,12 +1240,7 @@ impl GpuContext {
             let done = match res {
                 Ok(_) => true,
                 Err(wgpu::PollError::Timeout) => false,
-                Err(e) => {
-                    let error = format!("GPU poll wait: {e}");
-                    self.readbacks.retire(error.clone());
-                    log::error!("{error}");
-                    true
-                }
+                Err(wgpu::PollError::WrongSubmissionIndex(..)) => true,
             };
             if done || remaining <= slice {
                 break;
@@ -1403,6 +1398,8 @@ impl GpuContext {
     /// [`Self::POLL_SLICE`] slices so lock contention never consumes the readback deadline or
     /// holds the mutex across the whole timeout. While another thread holds `poll_lock` it is
     /// polling the device, which delivers this mapping too: wait for it instead of queueing.
+    /// A `submission` the device rejected fails this readback alone: the rejection itself was
+    /// reported to the frame's error scope, or to the device's handler, which retires the context.
     #[cfg(not(target_arch = "wasm32"))]
     fn wait_mapped(
         &self,
@@ -1452,6 +1449,7 @@ impl GpuContext {
             match poll_res {
                 Ok(_) => {}
                 Err(wgpu::PollError::Timeout) if remaining > slice => {}
+                Err(e @ wgpu::PollError::WrongSubmissionIndex(..)) => return Err(format!("GPU readback poll: {e}")),
                 Err(e) => {
                     let error = format!("GPU readback poll: {e}");
                     self.readbacks.retire(error.clone());
@@ -2046,6 +2044,17 @@ impl GpuContext {
         }
         if let Ok(mut c) = self.particle_states.lock() {
             c.clear();
+        }
+    }
+}
+
+impl GpuContext {
+    /// [`Self::discard_kept`], then wait for the work submitted so far, so the device frees what
+    /// that work still used. Call it with no frame in flight.
+    pub(crate) fn reclaim(&self) {
+        self.discard_kept();
+        if let Ok(index) = self.readbacks.run_device(|| self.queue.submit([])) {
+            self.poll_wait(index, crate::readback::TIMEOUT);
         }
     }
 }

@@ -116,6 +116,19 @@ pub trait Accelerator: Send + Sync {
     fn frame_memory(&self) -> Option<FrameMemory> {
         None
     }
+    /// Run `f`, one attempt at rendering a frame on the device, so that running out of device
+    /// memory fails this attempt instead of stopping the accelerator. `Err` (with why): the
+    /// device rejected some of the work, so what `f` produced, cached buffers included, is not
+    /// to be used; the accelerator still works, and the frame can be tried again after
+    /// [`Self::reclaim`]. An accelerator that has stopped runs `f` and returns `Ok`: `f` sees
+    /// that for itself ([`Self::available`]).
+    fn attempt(&self, f: &mut dyn FnMut()) -> Result<(), String> {
+        f();
+        Ok(())
+    }
+    /// After a failed [`Self::attempt`], with no other frame in flight: free the device memory
+    /// kept for reuse, and wait for what the frames before still held.
+    fn reclaim(&self) {}
     /// Whether the accelerator can still render frames. `false` once it has stopped for good
     /// (its device was lost or retired): every frame it is asked for falls back to the CPU, so
     /// callers that limit frames in flight for it can stop doing so.

@@ -394,6 +394,28 @@ impl Accelerator for Gpu {
         self.ctx.check_health().is_ok()
     }
 
+    fn attempt(&self, f: &mut dyn FnMut()) -> Result<(), String> {
+        let mut ran = false;
+        let result = self.within_memory(|| {
+            ran = true;
+            f();
+        });
+        match result {
+            // A validation error can come from a texture another frame could not allocate.
+            Err(FrameError::Memory(e) | FrameError::Validation(e)) => Err(e),
+            Ok(()) | Err(FrameError::Retired(_)) => {
+                if !ran {
+                    f();
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn reclaim(&self) {
+        self.ctx.reclaim();
+    }
+
     fn comp_frame(&self, r: &Renderer, comp: ItemId, t: Tick) -> Option<Image> {
         let img = self.render(r, comp, t);
         if img.is_none() {
