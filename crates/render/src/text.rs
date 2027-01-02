@@ -931,7 +931,7 @@ fn geom_and_placement(ctx: &EvalCtx, layer: &Layer, outlines: Outlines) -> Optio
     // Character substitutions (Character Offset / Value). Adjust Kerning re-lays out the text.
     let mut subs: Vec<Option<char>> = lay.glyphs.iter().zip(&xfs).map(|(g, x)| substitute(g.ch, x)).collect();
     let relayout = subs.iter().zip(&xfs).any(|(s, x)| s.is_some() && x.char_align == 3);
-    let (lay, xfs) = if relayout {
+    let (lay, xfs, layout_chars) = if relayout {
         let mut chars: Vec<char> = doc.text.chars().collect();
         for (g, s) in lay.glyphs.iter().zip(&subs) {
             if let (Some(c), Some(slot)) = (s, chars.get_mut(g.char_index)) {
@@ -939,15 +939,15 @@ fn geom_and_placement(ctx: &EvalCtx, layer: &Layer, outlines: Outlines) -> Optio
             }
         }
         // Same character count: the style runs still line up.
-        let d2 = TextDoc { text: chars.into_iter().collect(), ..doc.clone() };
+        let d2 = TextDoc { text: chars.iter().collect(), ..doc.clone() };
         let l2 = layout_doc(&d2);
         note_fonts(ctx, &l2);
         let by_char: std::collections::HashMap<usize, CharXf> = lay.glyphs.iter().zip(&xfs).map(|(g, x)| (g.char_index, *x)).collect();
         let x2: Vec<CharXf> = l2.glyphs.iter().map(|g| by_char.get(&g.char_index).copied().unwrap_or_default()).collect();
         subs = vec![None; l2.glyphs.len()];
-        (l2, x2)
+        (l2, x2, chars)
     } else {
-        (lay, xfs)
+        (lay, xfs, doc.text.chars().collect())
     };
 
     // Variable Font Axes: the advance at the animated design-space position (later characters
@@ -983,6 +983,9 @@ fn geom_and_placement(ctx: &EvalCtx, layer: &Layer, outlines: Outlines) -> Optio
     let forced_loop = path_fit.is_some_and(|fit| fit.spans_loop());
     let gaps = loop_gaps(&lay, forced_loop);
     let mut shift = vec![0.0f64; n];
+    let joined_pair = |a: usize, b: usize| {
+        subs[a].is_none() && subs[b].is_none() && effectcraft_text::cursive::are_chars_joined(&layout_chars, lay.glyphs[a].char_index, lay.glyphs[b].char_index)
+    };
     for span in line_spans(&lay.glyphs) {
         let (li_start, li_end) = (span.start, span.end);
         let line = lay.glyphs[li_start].line_index;
@@ -993,10 +996,18 @@ fn geom_and_placement(ctx: &EvalCtx, layer: &Layer, outlines: Outlines) -> Optio
             let x = &xfs[gi];
             // An animator's Tracking Amount is in pixels, whatever the font size (After Effects
             // 2026: Amount 30 adds 30 px between selected characters at 80 px and at 40 px), unlike
-            // the Character panel's tracking in 1/1000 em.
-            pen += x.track_before;
+            // the Character panel's tracking in 1/1000 em. Never split same-cluster glyphs or
+            // cursively joined letters (such as Arabic).
+            let joined_prev = gi > li_start && joined_pair(gi - 1, gi);
+            let joined_next = gi + 1 < li_end && joined_pair(gi, gi + 1);
+            if !joined_prev {
+                pen += x.track_before;
+            }
             shift[gi] = pen;
-            pen += x.track_after + vadv[gi] + gaps.closing[gi];
+            if !joined_next {
+                pen += x.track_after;
+            }
+            pen += vadv[gi] + gaps.closing[gi];
             if x.line_anchor_k > la_k {
                 la = x.line_anchor;
                 la_k = x.line_anchor_k;
