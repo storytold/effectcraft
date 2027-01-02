@@ -403,10 +403,11 @@ impl Session {
         let changed = !frames.is_empty();
         if changed {
             write_frames(Arc::make_mut(&mut self.project), job, &frames);
-            if self.state.active_comp == Some(job.comp)
+            let comp = job.comp;
+            if self.state.active_comp == Some(comp)
                 && let Some(last) = frames.last()
             {
-                self.state.times.insert(job.comp, last.1);
+                self.set_time_of(comp, last.1);
             }
             self.bump();
         }
@@ -456,6 +457,22 @@ mod tests {
         let l = s.active_comp().unwrap().layer(clip).unwrap();
         let keys = l.props.find_group(mask).unwrap().get("path").unwrap().keys.len();
         assert_eq!(keys, 2, "the frame added as the job finished was dropped");
+    }
+
+    /// The composition can get shorter while the analysis runs.
+    #[test]
+    fn a_mask_track_past_the_end_leaves_the_current_time_inside() {
+        use crate::tests::track::{H, W, frame_time, setup};
+        let (mut s, clip, _) = setup(|_| effectcraft_raster::Image::new(W, H));
+        let mask = s.execute("mask.new", serde_json::json!({"layer": clip.0, "vertices": [[10, 10], [200, 10], [200, 150]], "closed": true})).unwrap()["mask"]
+            .as_u64()
+            .unwrap();
+        let job = MaskTrackJob::new(s.active_comp_id().unwrap(), clip, MaskInfo { mask, direction: Direction::Forward });
+        lock(&job.shared.out).push((frame_time(20), frame_time(20), ShapePath::ellipse([50.0, 40.0], 40.0, 20.0), None));
+        s.mask_job = Some(job);
+        s.execute("comp.settings", serde_json::json!({"duration": 0.2})).unwrap();
+        assert!(s.poll_mask_track());
+        assert_eq!(s.time(), s.active_comp().unwrap().last_frame_time());
     }
 
     #[test]

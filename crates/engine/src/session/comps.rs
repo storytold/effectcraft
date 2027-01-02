@@ -115,6 +115,7 @@ impl Session {
     /// another comp has its id (`EditorState::bind_views3d`).
     pub fn sanitize_state(&mut self) {
         let p = self.project.clone();
+        self.keep_times_inside();
         self.state.bind_views3d(&p);
         self.state.open_comps.retain(|c| p.comp(*c).is_some());
         self.state.comp_selections.retain(|cid, sel| {
@@ -186,6 +187,16 @@ impl Session {
     pub fn set_time(&mut self, t: Tick) {
         if let Some(c) = self.state.active_comp {
             self.set_time_of(c, t);
+        }
+    }
+
+    /// Move a current time after the end of its composition to the last frame: an edit, an undo or
+    /// a redo can have made the composition shorter.
+    pub(crate) fn keep_times_inside(&mut self) {
+        for (id, t) in &mut self.state.times {
+            if let Some(comp) = self.project.comp(*id) {
+                *t = (*t).min(comp.last_frame_time());
+            }
         }
     }
 

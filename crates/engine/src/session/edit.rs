@@ -116,6 +116,7 @@ impl Session {
         st.release_views3d(&self.history, &p);
         self.project = Arc::new(p);
         self.state = st;
+        self.keep_times_inside();
         self.bump();
         Ok(())
     }
