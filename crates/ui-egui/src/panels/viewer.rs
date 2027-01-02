@@ -23,6 +23,9 @@ use crate::state::Tool;
 use crate::theme::Tokens;
 use crate::{EffectcraftApp, widgets};
 
+/// Centre of the rotation cursor's 16 × 16 point glyph.
+const ROTATION_CURSOR_HOTSPOT: egui::Vec2 = vec2(8.0, 8.0);
+
 /// A 3D view's name in the interface's language: the View menu's row for its `view.3d.*` command,
 /// else the panel catalog, else the English source. The menu's rows carry After Effects' words —
 /// フロントビュー rather than フロント — so the viewer's dropdown and the comp's view label read
@@ -1275,7 +1278,7 @@ fn phase_hover(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
             // Painted only inside the window: a drag can leave it, or wrap at a monitor edge, and
             // the system pointer then has to stay visible.
             _ if turning && !picking && ctx.content_rect().contains(hp) => {
-                tools::paint_cursor(&ctx, hp, Tool::Rotate.icon(), vec2(8.0, 8.0));
+                tools::paint_cursor(&ctx, hp, Tool::Rotate.icon(), ROTATION_CURSOR_HOTSPOT);
                 egui::CursorIcon::None
             }
             Tool::Hand => egui::CursorIcon::Grab,
