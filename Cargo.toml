@@ -151,6 +151,7 @@ craft-ui = { version = "0.1.0", git = "https://github.com/storytold/craft-libs",
 craft-behavior = { git = "https://github.com/storytold/craft-libs", rev = "cdc0c31a0585ae0f2d9fe5b9409499134720c44f" }
 craft-host = { git = "https://github.com/storytold/craft-libs", rev = "cdc0c31a0585ae0f2d9fe5b9409499134720c44f" }
 craft-keymap = { git = "https://github.com/storytold/craft-libs", rev = "cdc0c31a0585ae0f2d9fe5b9409499134720c44f" }
+craft-menu = { git = "https://github.com/storytold/craft-libs", rev = "cdc0c31a0585ae0f2d9fe5b9409499134720c44f" }
 craft-theme = { git = "https://github.com/storytold/craft-libs", rev = "cdc0c31a0585ae0f2d9fe5b9409499134720c44f" }
 craft-window = { git = "https://github.com/storytold/craft-libs", rev = "cdc0c31a0585ae0f2d9fe5b9409499134720c44f" }
 # Agents in the open window through the ArtCraft Launcher's switch: the link host and the Agents

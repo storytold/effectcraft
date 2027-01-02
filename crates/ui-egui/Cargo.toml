@@ -16,6 +16,7 @@ craft-ui = { workspace = true }
 craft-behavior = { workspace = true }
 craft-host = { workspace = true }
 craft-keymap = { workspace = true, features = ["egui"] }
+craft-menu = { workspace = true }
 craft-theme = { workspace = true }
 craft-window = { workspace = true }
 effectcraft-time = { workspace = true }

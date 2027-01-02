@@ -1,6 +1,6 @@
-//! The native (macOS) menu bar as a plain, serializable spec. The desktop app turns it into an
-//! `NSMenu` with `muda` (`apps/effectcraft/src/native_menu.rs`); everything that decides *what*
-//! the menu contains lives here, so it is tested without creating real menus and builds for the
+//! The native (macOS) menu bar as a plain, serializable spec. The shared `craft-menu`
+//! driver consumes this application model; everything that decides *what* the menu contains
+//! lives here, so it is tested without creating real menus and builds for the
 //! web (where the in-window menu bar is used).
 //!
 //! The spec mirrors the engine's After Effects menu tree ([`effectcraft_engine::menus`]):
@@ -10,8 +10,8 @@
 //! predefined items, and a Services submenu is added as on every Mac app.
 //!
 //! Item ids are positional (`m.3.0.2`), stable while the menu's structure stays the same; the
-//! app rebuilds the native menu when [`NativeMenu::structure`] changes and otherwise only pushes
-//! label / enabled / checked updates, and only when [`state_key`] changes.
+//! shared driver diffs the converted command tree when [`state_key`] changes. The existing
+//! positional spec remains available for the menu-model and automation tests.
 
 use std::hash::{Hash, Hasher};
 
@@ -20,6 +20,9 @@ use serde_json::{Value, json};
 
 use crate::EffectcraftApp;
 use effectcraft_engine::menus::{MenuNode, menu_bar};
+
+mod shared;
+pub use shared::{SharedMenu, activate_shared};
 
 /// What macOS performs itself (no command dispatch).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -382,6 +385,9 @@ pub fn state_key(app: &EffectcraftApp) -> u64 {
     s.revision.hash(&mut h);
     s.prefs_revision.hash(&mut h);
     s.path.hash(&mut h);
+    // Enabled states and edit routing depend on the active panel and viewer text editor.
+    app.ui.focused.hash(&mut h);
+    s.state.text_edit.is_some().hash(&mut h);
     s.active_comp_id().map(|c| c.0).hash(&mut h);
     for l in &s.state.selected_layers {
         l.0.hash(&mut h);
@@ -544,6 +550,11 @@ pub fn activate(app: &mut EffectcraftApp, ctx: &egui::Context, menu: &NativeMenu
         ctx.request_repaint();
         return Ok(Value::Null);
     }
+    run_menu_command(app, ctx, command, params)
+}
+
+/// A chosen application command (not a key equivalent, which the shared driver returns to egui).
+fn run_menu_command(app: &mut EffectcraftApp, ctx: &egui::Context, command: String, params: Value) -> Result<Value, String> {
     // The menu bar takes the Edit menu's key equivalents before any window sees them: while a
     // text field has the keyboard, in the main window or a floating panel's own window, the
     // field gets the key and the project command does not run.
