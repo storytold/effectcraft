@@ -265,12 +265,34 @@ fn node_resp(path: String, n: &Node, index: usize) -> Resp {
     ])
 }
 
-/// A top-level slot the layer has no node for, as group data: `@marker` (the markers, built by the
-/// prelude) or `@absent` (an empty group, as After Effects shows an unused slot).
-fn slot_resp(path: &str, s: &ae_order::AeSlot, index: usize) -> Resp {
+const INACTIVE_TIME_REMAP_PATH: &str = "@inactive-time-remap";
+
+/// The Time Remap slot if the layer supports Time Remap and it is off.
+fn inactive_time_remap(layer: &Layer) -> Option<&'static ae_order::AeSlot> {
+    match ae_order::ae_child(layer, 2)? {
+        AeChild::Absent(slot) if slot.match_id == "timeRemap" => Some(slot),
+        _ => None,
+    }
+}
+
+/// Use the canonical slot name for Time Remap in both its enabled and disabled states.
+fn prop_match_name<'a>(layer: &Layer, prop: &'a Property) -> &'a str {
+    let name = prop.match_id.as_str();
+    if name == "timeRemap"
+        && let Some(slot) = ae_order::ae_slots(&layer.source).and_then(|slots| slots.get(1))
+        && slot.match_id == name
+        && layer.props.get(slot.match_id).is_some_and(|p| p.uid == prop.uid)
+    {
+        return slot.match_name;
+    }
+    name
+}
+
+/// Child data for a top-level slot with no node in the layer's property tree.
+fn slot_resp(path: &str, s: &ae_order::AeSlot, index: usize, is_group: bool) -> Resp {
     Resp::List(vec![
         Resp::Str(path.into()),
-        Resp::Bool(true),
+        Resp::Bool(is_group),
         Resp::Str(s.name.into()),
         Resp::Str(s.match_name.into()),
         Resp::Num(0.0),
@@ -364,12 +386,43 @@ impl<'a> Resolver<'a> {
     }
 
     pub fn resolve(&self, req: &Req) -> Resp {
-        self.try_resolve(req).unwrap_or(Resp::Null)
+        self.inactive_time_remap_response(req).or_else(|| self.try_resolve(req)).unwrap_or(Resp::Null)
+    }
+
+    /// A disabled Time Remap behaves like a number property even without a node or keys.
+    fn inactive_time_remap_response(&self, req: &Req) -> Option<Resp> {
+        let (comp, layer, path, metadata) = match req {
+            Req::PropInfo { comp, layer, path } => (*comp, *layer, path, true),
+            Req::Value { comp, layer, path, .. } => (*comp, *layer, path, false),
+            _ => return None,
+        };
+        if path != INACTIVE_TIME_REMAP_PATH {
+            return None;
+        }
+        let slot = inactive_time_remap(self.layer(comp, layer)?)?;
+        if !metadata {
+            return Some(Resp::Num(0.0));
+        }
+        Some(Resp::List(vec![
+            Resp::Str(slot.name.into()),
+            Resp::Num(0.0), // A disabled slot has no property UID.
+            Resp::Str("number".into()),
+            Resp::Num(1.0),
+            Resp::List(Vec::new()),
+            Resp::List(Vec::new()),
+            Resp::Bool(false),
+            Resp::Num(2.0),
+            Resp::Str(slot.match_name.into()),
+        ]))
     }
 
     /// Resolve an ancestor from its UID path while preserving child indexing.
     fn ancestor(&self, comp: u64, layer: u64, path: &str, up: i64) -> Option<Resp> {
         let l = self.layer(comp, layer)?;
+        if path == INACTIVE_TIME_REMAP_PATH {
+            inactive_time_remap(l)?;
+            return (up == 1).then(|| Resp::Str("layer".into()));
+        }
         // The node's full `@uid/@uid/…` path from the layer: its ancestors are its prefixes.
         let uid = match self.prop(comp, layer, path) {
             Some((_, p)) => p.uid,
@@ -410,8 +463,9 @@ impl<'a> Resolver<'a> {
         {
             return Some(match ae_order::ae_child(l, i)? {
                 AeChild::Node(n) => node_resp(format!("@{}", n.uid()), n, i),
-                AeChild::Marker => slot_resp("@marker", &ae_order::MARKER, 1),
-                AeChild::Absent(s) => slot_resp("@absent", s, i),
+                AeChild::Marker => slot_resp("@marker", &ae_order::MARKER, 1, true),
+                AeChild::Absent(s) if s.match_id == "timeRemap" => slot_resp(INACTIVE_TIME_REMAP_PATH, s, i, false),
+                AeChild::Absent(s) => slot_resp("@absent", s, i, true),
             });
         }
         let g = if group.is_empty() { &l.props } else { l.props.group(group)? };
@@ -505,7 +559,7 @@ impl<'a> Resolver<'a> {
                     Resp::List(values),
                     Resp::Bool(p.has_expression()),
                     Resp::Num(index.unwrap_or(1) as f64),
-                    Resp::Str(p.match_id.clone()),
+                    Resp::Str(prop_match_name(l, p).into()),
                 ])
             }
             Req::Value { comp, layer, path, t, pre } => {
