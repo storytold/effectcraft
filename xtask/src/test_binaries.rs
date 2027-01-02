@@ -7,7 +7,11 @@ use serde_json::Value;
 
 /// Test targets allowed besides `tests/it/main.rs`: (package, target name, why it cannot be a
 /// module of `it`). Keep this the only place exceptions are listed, each with its reason.
-const EXCEPTIONS: &[(&str, &str, &str)] = &[];
+const EXCEPTIONS: &[(&str, &str, &str)] = &[(
+    "effectcraft-ui-egui",
+    "viewer_helper",
+    "The viewer test executable also serves the helper protocol on stdin/stdout. Libtest rejects --effectcraft-helper and writes its own output.",
+)];
 
 /// A test target of a workspace package: its package, its name and its source path relative to
 /// the package directory, with `/` separators.
