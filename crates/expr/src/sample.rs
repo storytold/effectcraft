@@ -5,7 +5,8 @@
 //! `postEffect = true`, the bare source otherwise. Points and radii use layer space. Post-effect
 //! shape queries map to the placed composition pixels. Buffers
 //! are cached per thread for the frame, so many expressions sampling the same layer at the same
-//! time render it once. The source files a sampled render reads are kept with its buffer and
+//! time render it once; a changed copy of the project (a template instance with other values)
+//! renders its own. The source files a sampled render reads are kept with its buffer and
 //! noted in the evaluating render's log ([`EvalCtx::reads`]) on every use, so a frame whose
 //! expressions sample footage lists that footage too (#3184).
 
@@ -31,7 +32,8 @@ struct Sampled {
     mapping: Mat3,
 }
 
-type Key = (usize, u64, u64, u64, bool, u64);
+/// Project value ([`effectcraft_project::ProjectIdentity`]), comp, layer, time, post-effects and the layer's definition.
+type Key = (u64, u64, u64, u64, bool, u64);
 
 thread_local! {
     /// The sampled buffers and the source files each was made of.
@@ -41,7 +43,7 @@ thread_local! {
 }
 
 /// Run `f` with no sampled buffers from before, and forget those it makes: for a project that may
-/// be taken back, whose address the one that is put in its place can get.
+/// be taken back in place, which keeps its identity and so its cache keys.
 pub fn apart<T>(f: impl FnOnce() -> T) -> T {
     let kept = CACHE.take();
     let out = f();
@@ -76,7 +78,7 @@ fn render(ctx: EvalCtx, comp: ItemId, layer: &Layer, post: bool, t: f64) -> Opti
     if depth >= MAX_DEPTH {
         return None;
     }
-    let key: Key = (ctx.project as *const _ as usize, comp.0, layer.id.0, t.to_bits(), post, fingerprint(ctx, comp, layer, post));
+    let key: Key = (ctx.project.identity.number(), comp.0, layer.id.0, t.to_bits(), post, fingerprint(ctx, comp, layer, post));
     let note = |files: &ReadFiles| {
         if let Some(log) = ctx.reads {
             log.note_all(files);

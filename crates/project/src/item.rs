@@ -130,6 +130,7 @@ impl Default for Project {
             swatches: Default::default(),
             instance_ids: Default::default(),
             comp_ids: Default::default(),
+            identity: Default::default(),
         }
     }
 }

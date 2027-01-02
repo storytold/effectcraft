@@ -856,6 +856,18 @@ fn creation_metadata_stays_out_of_debug_cache_keys() {
     assert_eq!(format!("{plain:?}"), format!("{tagged:?}"));
 }
 
+/// A copy has an identity of its own, which is no part of its content: it equals, prints and saves
+/// as its original.
+#[test]
+fn a_copied_project_has_its_own_identity_outside_its_content() {
+    let (p, _) = project_with_layer();
+    let copy = p.clone();
+    assert_ne!(copy.identity.number(), p.identity.number());
+    assert_eq!(copy, p);
+    assert_eq!(format!("{copy:?}"), format!("{p:?}"));
+    assert_eq!(copy.to_file_json().unwrap(), p.to_file_json().unwrap());
+}
+
 #[test]
 fn dirty_spans_match_layers_across_stack_edits() {
     let (mut p, id) = project_with_layer();

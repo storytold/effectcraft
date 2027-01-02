@@ -85,6 +85,46 @@ pub struct Project {
     /// is opened starts with new ones.
     #[serde(skip)]
     pub comp_ids: CompIds,
+    /// Which value this is ([`ProjectIdentity`]). Not saved: every value has its own.
+    #[serde(skip)]
+    pub identity: ProjectIdentity,
+}
+
+/// The identity of one [`Project`] value, for caches that outlive a render: no two values made in
+/// this process have the same number, whereas the address of a dropped project is given out again.
+/// A new, loaded or cloned project takes a number of its own; a value changed in place keeps it. It
+/// is no part of the content: it always compares equal, prints the same and is not saved.
+pub struct ProjectIdentity(u64);
+
+impl ProjectIdentity {
+    pub fn number(&self) -> u64 {
+        self.0
+    }
+}
+
+impl Default for ProjectIdentity {
+    fn default() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        ProjectIdentity(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl Clone for ProjectIdentity {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for ProjectIdentity {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for ProjectIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProjectIdentity")
+    }
 }
 
 #[cfg(test)]
