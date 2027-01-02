@@ -94,10 +94,10 @@ pub use color3::{OffsetCurve, parse_map, tint_offset};
 pub use distort::{transform_grow, transform_matrix_px, transform_shutter};
 pub use distort2::{MAGNIFY_MODES, bezier_grid, mesh_grid, parse_mesh, turbulent_amount_px};
 pub use distort3::{
-    POWER_PIN_SHEET_EPSILON, RESHAPE_POINTS, ReshapeSetup, SmearSetup, cc_smear_pad, power_pin_domain, power_pin_pad, power_pin_partial_padding, reshape_setup,
-    smear_setup, warp_inverse_map,
+    POWER_PIN_SHEET_EPSILON, RESHAPE_POINTS, ReshapeSetup, SmearSetup, bender_reference, cc_smear_pad, power_pin_domain, power_pin_pad,
+    power_pin_partial_padding, reshape_setup, slant_shape, smear_setup, warp_inverse_map,
 };
-pub use distort4::liquify_mesh;
+pub use distort4::{flo_motion_pull, liquify_mesh};
 use effectcraft_keyframe::Value;
 use effectcraft_project::build::Ids;
 use effectcraft_project::{GroupKind, ParamUi, PropGroup, Property};
@@ -314,6 +314,11 @@ pub struct Buf {
 impl Buf {
     pub fn to_px(&self, p: [f64; 2]) -> (f64, f64) {
         (p[0] * self.scale + self.offset[0], p[1] * self.scale + self.offset[1])
+    }
+    /// A layer point as After Effects' older warps see it: they count a pixel by its corner, so the
+    /// point sits half a layer pixel further than [`Buf::to_px`] when pixels are read at their centres.
+    pub fn to_px_corner(&self, p: [f64; 2]) -> (f64, f64) {
+        self.to_px([p[0] + 0.5, p[1] + 0.5])
     }
     /// Grow the buffer so it covers a `size`-layer-pixel region starting at its offset (see
     /// [`cover_plan`]): the whole layer rectangle a sized source's buffer already is. Content

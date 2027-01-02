@@ -274,6 +274,12 @@ fn fxs_mesh_at(x: f32, y: f32) -> vec2<f32> {
     return top + (bot - top) * ty;
 }
 
+// Where CC Slant takes a pixel from (kind 4 of fxs_warp).
+fn fxs_slant(q: vec2<f32>) -> vec2<f32> {
+    let fl = P.f[0].xy;
+    return vec2<f32>(q.x - (fl.y - q.y) * P.f[0].w, fl.y + (q.y - fl.y) * P.f[0].z);
+}
+
 @compute @workgroup_size(16, 16)
 fn fxs_warp(@builtin(global_invocation_id) gid: vec3<u32>) {
     let p = vec2<i32>(gid.xy);
@@ -300,8 +306,9 @@ fn fxs_warp(@builtin(global_invocation_id) gid: vec3<u32>) {
             let dy = y - c.y;
             let d = sqrt(dx * dx + dy * dy);
             if (d < r && d != 0.0) {
-                let nd = d / r;
-                let k = (asin_p(nd) / FXS_HALF_PI) / nd;
+                // distort::swell.
+                let t = d * d / (r * r);
+                let k = 1.0 - (1.0 - t) * (0.36288 + t * (0.10514 + t * (0.01148 + t * (0.03031 - t * 0.01174))));
                 s = vec2<f32>(c.x + dx * k, c.y + dy * k);
             }
         }
@@ -329,8 +336,11 @@ fn fxs_warp(@builtin(global_invocation_id) gid: vec3<u32>) {
             s = vec2<f32>(x + (pp.x - x) * amt, y + (pp.y - y) * amt);
         }
         case 4u: {
-            let fl = P.f[0].xy;
-            s = vec2<f32>(fl.x + (x - fl.x - (fl.y - y) * P.f[0].w) / P.f[1].x, fl.y + (y - fl.y) * P.f[0].z);
+            // The CC effects average the picture over what the pixel covers.
+            let across = fxs_slant(q + vec2<f32>(0.5, 0.0)) - fxs_slant(q - vec2<f32>(0.5, 0.0));
+            let down = fxs_slant(q + vec2<f32>(0.0, 0.5)) - fxs_slant(q - vec2<f32>(0.0, 0.5));
+            textureStore(out, p, area_sample(src, fxs_slant(q), area_window(across, down, 2.0)));
+            return;
         }
         case 5u: {
             let fr = P.f[0].xy;
@@ -352,23 +362,20 @@ fn fxs_warp(@builtin(global_invocation_id) gid: vec3<u32>) {
             let nx = -uy;
             let ny = ux;
             let len = P.f[1].x;
-            let reach = P.f[1].w;
-            let rx = x - a.x;
-            let ry = y - a.y;
+            // The push is taken at the pixel's corner (distort3::split_push).
+            let rx = x - P.f[1].w - a.x;
+            let ry = y - P.f[1].w - a.y;
             let t = (rx * ux + ry * uy) / len;
             let sd = rx * nx + ry * ny;
-            if (t >= 0.0 && t <= 1.0) {
-                let amt = select(P.f[1].z, P.f[1].y, sd >= 0.0);
-                let g = amt * reach * sin(FXS_PI * t);
-                let ad = abs(sd);
-                if (ad < g) {
-                    textureStore(out, p, vec4<f32>(0.0));
-                    return;
-                }
-                let push = g * max(1.0 - (ad - g) / reach, 0.0);
-                let ns = select(-1.0, 1.0, sd >= 0.0) * (ad - push);
-                s = vec2<f32>(x + nx * (ns - sd), y + ny * (ns - sd));
+            let g = clamp(1.0 - abs(2.0 * t - 1.0), 0.0, 1.0);
+            let h = clamp(1.0 - abs(sd) / len, 0.0, 1.0);
+            let push = select(P.f[1].z, P.f[1].y, sd >= 0.0) * 0.5 * len * g * g * (3.0 - 2.0 * g) * h * h * (3.0 - 2.0 * h);
+            if (push > 0.0 && abs(sd) < push) {
+                textureStore(out, p, vec4<f32>(0.0));
+                return;
             }
+            let k = select(1.0, -1.0, sd >= 0.0) * push;
+            s = vec2<f32>(x + nx * k, y + ny * k);
         }
         case 7u: {
             let c = P.f[0].xy;
@@ -539,19 +546,25 @@ fn fxs_warp(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // ---------------------------------------------------------------- CC Flo Motion (distort4::flo_motion)
 
-// One knot's pull at layer point q: f[k] = (knot x, knot y, amount, _).
+// How far out one knot takes the layer point q (distort4::flo_motion_source): f[k] = (knot x, knot y, pull, _).
 fn fxs_flo_knot(q: vec2<f32>, k: vec4<f32>) -> vec2<f32> {
-    if (k.z == 0.0) {
-        return q;
-    }
     let d = q - k.xy;
-    let r = sqrt(d.x * d.x + d.y * d.y) / P.f[2].y;
-    let w = powz(1.0 - min(r, 1.0), P.f[2].x);
-    let s = max(1.0 - clamp(k.z, -4.0, 0.95) * w, 0.02);
-    return k.xy + d * s;
+    return d * (k.z / (1.0 + dot(d, d) * P.f[2].x));
 }
 
-// u[0] = (supersampling, tile edges); f[0], f[1] = knots; f[2] = (falloff, radius, layer w,
+// The layer mirrored past its edges (Tile Edges).
+fn fxs_flo_fold(v: f32, w: f32) -> f32 {
+    let l = max(w - 1.0, 1e-6);
+    let u = v - 0.5;
+    let m = u - floor(u / (2.0 * l)) * 2.0 * l;
+    return select(2.0 * l - m, m, m < l) + 0.5;
+}
+
+fn fxs_flo_at(q: vec2<f32>) -> vec2<f32> {
+    return q + fxs_flo_knot(q, P.f[0]) + fxs_flo_knot(q, P.f[1]);
+}
+
+// u[0] = (supersampling, tile edges); f[0], f[1] = knots; f[2] = (1 / core², _, layer w,
 // layer h); f[3] = (scale, buffer offset x, y)
 @compute @workgroup_size(16, 16)
 fn fxs_flomotion(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -570,12 +583,14 @@ fn fxs_flomotion(@builtin(global_invocation_id) gid: vec3<u32>) {
             let px = f32(p.x) + (f32(sx) + 0.5) / f32(ss);
             let py = f32(p.y) + (f32(sy) + 0.5) / f32(ss);
             var q = vec2<f32>((px - off.x) / scale, (py - off.y) / scale);
-            q = fxs_flo_knot(q, P.f[0]);
-            q = fxs_flo_knot(q, P.f[1]);
+            let h = vec2<f32>(0.5 / scale, 0.0);
+            let across = (fxs_flo_at(q + h) - fxs_flo_at(q - h)) * scale;
+            let down = (fxs_flo_at(q + h.yx) - fxs_flo_at(q - h.yx)) * scale;
+            q = fxs_flo_at(q);
             if (P.u[0].y != 0u) {
-                q = vec2<f32>(q.x - floor(q.x / lw) * lw, q.y - floor(q.y / lh) * lh);
+                q = vec2<f32>(fxs_flo_fold(q.x, lw), fxs_flo_fold(q.y, lh));
             }
-            acc += sample_bilinear(src, q.x * scale + off.x, q.y * scale + off.y);
+            acc += area_sample_edge(src, q * scale + off, area_window(across, down, 1.0), P.u[0].y != 0u);
         }
     }
     textureStore(out, p, acc / f32(ss * ss));

@@ -66,6 +66,10 @@ impl GBuf {
     pub fn to_px(&self, p: [f64; 2]) -> (f64, f64) {
         (p[0] * self.scale + self.offset[0], p[1] * self.scale + self.offset[1])
     }
+    /// [`effectcraft_effects::Buf::to_px_corner`].
+    pub fn to_px_corner(&self, p: [f64; 2]) -> (f64, f64) {
+        self.to_px([p[0] + 0.5, p[1] + 0.5])
+    }
 
     /// Buf::pad_sides: grow by transparent pixels (left, top, right, bottom).
     pub fn pad_sides(&mut self, e: &mut Enc, sides: [u32; 4]) -> Option<()> {

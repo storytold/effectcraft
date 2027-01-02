@@ -202,14 +202,16 @@ fn warp(e: &mut Enc, mode: u32, f: impl FnOnce(&mut Params), b: GBuf, data: Opti
 }
 
 fn mirror(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
-    let c = b.to_px(ctx.params.v2("center"));
+    // distort::mirror_center.
+    let c = ctx.params.v2("center");
+    let c = b.to_px([c[0] + 0.5, c[1] + 0.5]);
     let a = ctx.params.f("angle").to_radians();
     warp(e, 1, |p| p.f[0] = [c.0 as f32, c.1 as f32, a.cos() as f32, a.sin() as f32], b, None)
 }
 
 fn spherize(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let r = (ctx.params.f("radius") * b.scale).max(1.0);
-    let c = b.to_px(ctx.params.v2("center"));
+    let c = b.to_px_corner(ctx.params.v2("center"));
     warp(e, 2, |p| p.f[0] = [c.0 as f32, c.1 as f32, r as f32, 0.0], b, None)
 }
 
@@ -242,21 +244,18 @@ fn cc_slant(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     if k == 0.0 && (height - 1.0).abs() < 1e-12 {
         return Some(b);
     }
-    let stretch = ctx.params.b("stretching");
-    let xs = if stretch { 1.0 / (1.0 + k * k).sqrt() } else { 1.0 };
-    let hinv = if height.abs() < 1e-6 { 1e6 } else { 1.0 / height };
+    let (height, hinv, shear) = effectcraft_effects::slant_shape(k, height, ctx.params.b("stretching"));
     if !ctx.adjustment {
         let lean = (k * ctx.layer_size[1] * b.scale * height.max(1.0)).abs();
         let grow = ((height - 1.0).max(0.0) * ctx.layer_size[1] * b.scale).max(lean);
         b.pad(e, grow.ceil().min(4096.0) as u32)?;
     }
-    let fl = b.to_px(ctx.params.v2("floor"));
+    let fl = b.to_px_corner(ctx.params.v2("floor"));
     warp(
         e,
         4,
         |p| {
-            p.f[0] = [fl.0 as f32, fl.1 as f32, hinv as f32, k as f32];
-            p.f[1][0] = xs as f32;
+            p.f[0] = [fl.0 as f32, fl.1 as f32, hinv as f32, shear as f32];
         },
         b,
         None,
@@ -305,12 +304,13 @@ fn cc_split(e: &mut Enc, ctx: &EffectCtx, b: GBuf, s1: f64, s2: f64) -> Option<G
         return Some(b);
     }
     let (ux, uy) = (dx / len, dy / len);
+    let scale = b.scale;
     warp(
         e,
         6,
         |p| {
             p.f[0] = [a.0 as f32, a.1 as f32, ux as f32, uy as f32];
-            p.f[1] = [len as f32, s1 as f32, s2 as f32, (len * 0.5) as f32];
+            p.f[1] = [len as f32, s1 as f32, s2 as f32, (0.5 * scale) as f32];
         },
         b,
         None,
@@ -536,15 +536,15 @@ fn flo_motion(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
         1 => 2,
         _ => 3,
     };
-    let falloff = ctx.params.f("falloff").max(0.01);
     let (lw, lh) = (ctx.layer_size[0].max(1.0), ctx.layer_size[1].max(1.0));
-    let radius = (lw * lw + lh * lh).sqrt() * 0.5;
+    let (pull, core) = effectcraft_effects::flo_motion_pull(ctx.params.f("falloff"), [lw, lh]);
     let mut p = Params::default();
     p.u[0] = [ss, ctx.params.b("tileEdges") as u32, 0, 0];
     for (i, (k, a)) in knots.iter().enumerate() {
-        p.f[i] = [k[0] as f32, k[1] as f32, *a as f32, 0.0];
+        // Over the core, so that neither runs past what a f32 holds.
+        p.f[i] = [k[0] as f32, k[1] as f32, (pull * *a / core) as f32, 0.0];
     }
-    p.f[2] = [falloff as f32, radius as f32, lw as f32, lh as f32];
+    p.f[2] = [(1.0 / core) as f32, 0.0, lw as f32, lh as f32];
     p.f[3] = [b.scale as f32, b.offset[0] as f32, b.offset[1] as f32, 0.0];
     run_no_aux(e, "fxs_flomotion", &p, b, None)
 }

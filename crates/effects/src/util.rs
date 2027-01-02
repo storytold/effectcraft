@@ -463,6 +463,54 @@ pub fn remap(src: &Image, clamp: bool, f: impl Fn(f64, f64) -> Option<(f64, f64)
     out
 }
 
+/// The window the CC effects of After Effects 26.0 read around `f(x, y)` for one pixel: a pixel, wider by `grow`
+/// times what the neighbouring pixels move apart (read off a zone plate slanted, bent and smeared).
+pub fn area_window(x: f64, y: f64, grow: f64, f: impl Fn(f64, f64) -> Option<(f64, f64)>) -> (f64, f64) {
+    let apart = |dx: f64, dy: f64| match (f(x + dx * 0.5, y + dy * 0.5), f(x - dx * 0.5, y - dy * 0.5)) {
+        (Some(a), Some(b)) => ((a.0 - b.0 - dx).abs(), (a.1 - b.1 - dy).abs()),
+        _ => (0.0, 0.0),
+    };
+    let (a, b) = (apart(1.0, 0.0), apart(0.0, 1.0));
+    (1.0 + grow * (a.0 + b.0), 1.0 + grow * (a.1 + b.1))
+}
+
+/// The mean of `img` over a window of `size` pixels around `at` (exact at its edges; at most 32 wide).
+pub fn area_sample(img: &Image, clamp: bool, at: (f64, f64), size: (f64, f64)) -> Px {
+    let (hw, hh) = (size.0.clamp(1e-3, 32.0) * 0.5, size.1.clamp(1e-3, 32.0) * 0.5);
+    let (x0, x1, y0, y1) = (at.0 - hw, at.0 + hw, at.1 - hh, at.1 + hh);
+    let (mut acc, mut sum) = ([0.0f32; 4], 0.0f32);
+    // Weights as shares of the footprint, so the sum stays within the values (no overflow on huge
+    // HDR values whose mean is finite).
+    let area = (x1 - x0) * (y1 - y0);
+    for j in y0.floor() as i64..y1.ceil() as i64 {
+        let ky = (y1.min(j as f64 + 1.0) - y0.max(j as f64)) / area;
+        for i in x0.floor() as i64..x1.ceil() as i64 {
+            let k = (ky * (x1.min(i as f64 + 1.0) - x0.max(i as f64))) as f32;
+            let p = if clamp { img.get_clamped(i, j) } else { img.get(i, j) };
+            for c in 0..4 {
+                acc[c] += p[c] * k;
+            }
+            sum += k;
+        }
+    }
+    let k = 1.0 / sum.max(1e-12);
+    acc.map(|v| v * k)
+}
+
+/// [`remap`] as the CC effects sample their pictures: see [`area_window`].
+pub fn remap_area(src: &Image, clamp: bool, grow: f64, f: impl Fn(f64, f64) -> Option<(f64, f64)> + Sync) -> Image {
+    let mut out = Image::new(src.width, src.height);
+    out.rows_mut().for_each(|(y, row)| {
+        for (x, px) in row.iter_mut().enumerate() {
+            let (cx, cy) = (x as f64 + 0.5, y as f64 + 0.5);
+            if let Some(at) = f(cx, cy) {
+                *px = area_sample(src, clamp, at, area_window(cx, cy, grow, &f));
+            }
+        }
+    });
+    out
+}
+
 /// [`remap`] with an optional Best Quality antialiasing pass: when `high`, every output pixel
 /// averages a 2x2 grid of sub-pixel samples (premultiplied), which smooths the jagged edges of
 /// steep warps. A pixel the warp leaves in place at its centre (a pinned edge, or outside the
@@ -1051,6 +1099,14 @@ pub(crate) fn s<'a>(params: &'a Params, id: &str) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wide footprint over huge HDR values gives their mean, not infinity.
+    #[test]
+    fn area_sample_keeps_huge_values_finite() {
+        let img = Image::filled(8, 8, [1e38, 1e38, 1e38, 1.0]);
+        let p = area_sample(&img, true, (4.0, 4.0), (3.0, 3.0));
+        assert!(p.iter().all(|v| v.is_finite()) && (p[0] / 1e38 - 1.0).abs() < 1e-5, "{p:?}");
+    }
 
     #[test]
     fn sim_cache_is_seek_consistent() {
