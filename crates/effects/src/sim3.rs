@@ -128,6 +128,14 @@ impl MapImg {
         let (c, a) = unpremul(self.img.sample_bilinear_clamped(x as f64 * self.k[0] + self.o[0], y as f64 * self.k[1] + self.o[1]));
         [c[0], c[1], c[2], a]
     }
+    /// The picture and where it lies: a shape can move within its layer without a changed pixel.
+    fn key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        image_key(&self.img).hash(&mut h);
+        [self.k, self.o].map(|v| v.map(f64::to_bits)).hash(&mut h);
+        h.finish()
+    }
 }
 
 /// Particle properties a Property Mapper channel can drive, in After Effects' order.
@@ -851,22 +859,24 @@ pub fn playground_plan(ctx: &EffectCtx, b: &Buf) -> PgPlan {
         }
     } else {
         None
-    };
+    }
+    .map(|lp| MapImg::from(ctx, lp));
     let ex_r = pr.f("layerExploder/radiusOfNewParticles").max(0.5) as f32;
     let ex_disp = pr.f("layerExploder/velocityDispersion") as f32;
 
     let mut key = pg_key(ctx);
-    for m in [&pg.persistent, &pg.ephemeral].into_iter().flatten() {
-        key ^= image_key(&m.map.img).rotate_left(7);
-    }
-    // Each slot rotates by its own amount: one map in two slots must not cancel out.
-    for (slot, a) in [&pg.pex_affects, &pg.grav_affects, &pg.repel_affects, &pg.repeller, &pg.wall_affects].into_iter().enumerate() {
-        if let Some(s) = &a.selection {
-            key ^= image_key(&s.img).rotate_left(11 + 5 * slot as u32);
+    // Every map the simulation reads, each slot rotated by its own amount: a map in two slots must
+    // not cancel out, and one that moves to another slot counts as a change.
+    let mappers = [&pg.persistent, &pg.ephemeral].map(Option::as_ref);
+    let affects = [&pg.pex_affects, &pg.grav_affects, &pg.repel_affects, &pg.repeller, &pg.wall_affects].map(Some);
+    let selections = affects.into_iter().chain(mappers.map(|m| m.map(|m| &m.affects))).map(|a| a?.selection.as_ref());
+    for (slot, map) in selections.chain(mappers.map(|m| m.map(|m| &m.map))).enumerate() {
+        if let Some(map) = map {
+            key ^= map.key().rotate_left(11 + 5 * slot as u32);
         }
     }
     if let Some(e) = &exploder {
-        key ^= image_key(&e.buf.img).rotate_left(13);
+        key ^= e.key().rotate_left(13);
     }
     if let Some(w) = &pg.wall {
         key ^= w.iter().fold(0u64, |a, p| a.rotate_left(5) ^ p[0].to_bits() ^ p[1].to_bits().rotate_left(17));
@@ -901,8 +911,7 @@ pub fn playground_plan(ctx: &EffectCtx, b: &Buf) -> PgPlan {
                 }
             }
         }
-        if let Some(e) = &exploder {
-            let m = MapImg::from(ctx, e.clone());
+        if let Some(m) = &exploder {
             let step = (ex_r * 2.0).max(1.0);
             let mut y = step * 0.5;
             while y < lh {

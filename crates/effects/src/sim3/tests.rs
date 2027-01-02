@@ -448,6 +448,60 @@ fn layer_map_shows_the_map_layer_at_its_time_offset() {
     assert!((abs.get(40, 30)[0] - 0.75).abs() < 1e-3, "absolute: 3 s");
 }
 
+/// Layer 1 is white. Layers 2 and 3 have these pictures, moved this far to the left, or are missing.
+struct MapLayers([Option<(Image, f64)>; 2]);
+
+impl crate::EffectHost for MapLayers {
+    fn layer(&self, id: u64, _: bool) -> Option<crate::LayerPixels> {
+        let (img, x) = if id == 1 { (Image::filled(4, 4, [1.0; 4]), 0.0) } else { self.0[id as usize - 2].clone()? };
+        Some(crate::LayerPixels { buf: Buf { img, offset: [x, 0.0], scale: 1.0 }, size: [4.0, 4.0] })
+    }
+    fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
+        None
+    }
+}
+
+/// Whether the maps in these slots send a particle from x = 20 to x = 60, as white ones do.
+fn is_sent_away(slots: &[(&'static str, u64)], layers: [Option<(Image, f64)>; 2]) -> bool {
+    let mut vals = vec![
+        ("cannonEnabled", Value::Bool(false)),
+        ("grid/gridPosition", Value::Vec2([20.0, 30.0])),
+        ("grid/particlesAcross", num(1.0)),
+        ("grid/particlesDown", num(1.0)),
+        ("gravity/gravityForce", num(0.0)),
+        ("persistentPropertyMapper/mapRedTo", Value::Enum(12)),
+        ("persistentPropertyMapper/redMin", num(20.0)),
+        ("persistentPropertyMapper/redMax", num(60.0)),
+    ];
+    vals.extend(slots.iter().map(|&(slot, id)| (slot, Value::Layer(Some(id)))));
+    let env = EffectEnv { host: Some(&MapLayers(layers)), ..Default::default() };
+    let o = run_fx("ec.sim.particleplayground", &vals, Image::new(80, 60), 0.5, env).img;
+    let [stays, goes] = [20, 60].map(|x| o.get(x, 30)[3] > 0.5);
+    assert_ne!(stays, goes, "{slots:?}: one particle");
+    goes
+}
+
+#[test]
+fn a_map_that_changes_or_moves_restarts_the_simulation_whichever_slots_it_is_in() {
+    let (persistent, ephemeral) = ("persistentPropertyMapper/useLayerAsMap", "ephemeralPropertyMapper/useLayerAsMap");
+    let [black, white] = [0.0, 1.0].map(|v| Image::filled(4, 4, [v, v, v, 1.0]));
+    // The particle lies over the black half until the picture has moved by its width.
+    let halves = crate::util::gen_image(4, 4, |x, _| if x < 2 { [0.0, 0.0, 0.0, 1.0] } else { [1.0; 4] });
+    for slots in [vec![(persistent, 2)], vec![(persistent, 2), (ephemeral, 2)], vec![(persistent, 1), ("persistentPropertyMapper/affects/selectionMap", 2)]] {
+        let sent = |img: &Image, x: f64| is_sent_away(&slots, [Some((img.clone(), x)), None]);
+        assert!(!sent(&black, 0.0) && sent(&white, 0.0), "{slots:?}: another picture");
+        assert!(!sent(&halves, 0.0) && sent(&halves, 2.0), "{slots:?}: the same picture elsewhere");
+    }
+}
+
+#[test]
+fn a_map_that_leaves_one_slot_for_another_restarts_the_simulation() {
+    let slots = [("persistentPropertyMapper/useLayerAsMap", 1), ("persistentPropertyMapper/affects/selectionMap", 2), ("gravity/affects/selectionMap", 3)];
+    let black = || Some((Image::filled(4, 4, [0.0, 0.0, 0.0, 1.0]), 0.0));
+    assert!(!is_sent_away(&slots, [black(), None]), "the mapper leaves the particle out");
+    assert!(is_sent_away(&slots, [None, black()]), "only gravity does");
+}
+
 #[test]
 fn cc_hair_grows_from_opaque_pixels() {
     let mut img = Image::new(60, 60);
