@@ -160,6 +160,49 @@ fn page_curl_corner_drag_lands_the_corner_on_the_point_for_any_radius() {
     }
 }
 
+/// #4331: a new Page Curl peels its bottom-right corner toward Fold Position, as CC Page Turn
+/// does: moving the point diagonally turns the fold line to face it, so the corner lands on the
+/// point wherever it is dragged.
+#[test]
+fn page_curl_fold_turns_to_follow_fold_position_by_default() {
+    let page = opaque(48, 40, |x, y| if x >= 44 && y >= 36 { [1.0, 0.0, 0.0] } else { [0.0, 0.0, 1.0] });
+    for target in [(30.0, 25.0), (40.0, 12.0), (14.0, 34.0), (24.0, 20.0)] {
+        let out = fx("ec.distort.ccpageturn", &[("foldPosition", Value::Vec2([target.0, target.1]))], page.clone());
+        let (mut sx, mut sy, mut sw) = (0.0, 0.0, 0.0);
+        for y in 0..out.height {
+            for x in 0..out.width {
+                let p = out.get(x as i64, y as i64);
+                let w = (p[0] - p[2] - 0.3).max(0.0) as f64;
+                sx += w * (x as f64 + 0.5);
+                sy += w * (y as f64 + 0.5);
+                sw += w;
+            }
+        }
+        assert!(sw > 0.0, "{target:?}: the corner is not visible");
+        let (cx, cy) = (sx / sw, sy / sw);
+        assert!((cx - target.0).hypot(cy - target.1) < 4.0, "{target:?}: corner at ({cx:.1}, {cy:.1})");
+    }
+}
+
+/// #4331: the fold line is perpendicular to the drag from the corner to Fold Position, so its
+/// angle changes as the point moves diagonally.
+#[test]
+fn page_curl_fold_direction_faces_the_drag() {
+    let s = crate::find("ec.distort.ccpageturn").unwrap_or_else(|| panic!("no Page Curl"));
+    let ls = [48.0, 40.0];
+    for target in [[30.0, 25.0], [40.0, 12.0], [14.0, 34.0], [47.0, 0.0]] {
+        let mut params = Params { values: s.params.iter().map(|p| (p.id.to_string(), crate::default_value(p, ls))).collect() };
+        params.values.insert("foldPosition".into(), Value::Vec2(target));
+        let ctx = EffectCtx { params: &params, time: 0.0, layer_size: ls, seed: 0, adjustment: false, env: Default::default() };
+        let buf = Buf { img: Image::new(0, 0), offset: [0.0, 0.0], scale: 1.0 };
+        let Some((_, phi)) = crate::page_curl_fold(&ctx, &buf) else { panic!("{target:?}: flat") };
+        let (nx, ny) = (-phi.sin(), phi.cos());
+        let (vx, vy) = (48.0 - target[0], 40.0 - target[1]);
+        let len = vx.hypot(vy);
+        assert!((nx - vx / len).abs() < 1e-9 && (ny - vy / len).abs() < 1e-9, "{target:?}: fold normal ({nx}, {ny})");
+    }
+}
+
 /// Page Curl with the dragged corner still on its corner: the page is flat, so Render > Back
 /// Page shows nothing and the other render modes show the page unchanged.
 #[test]

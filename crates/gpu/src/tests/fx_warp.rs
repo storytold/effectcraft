@@ -63,6 +63,7 @@ fn page_turn_shading_is_continuous_at_the_fold() {
             let sample = |d: f64| {
                 let mut params = effectcraft_effects::Params { values: spec.params.iter().map(|p| (p.id.to_owned(), p.default.clone())).collect() };
                 for (key, value) in [
+                    ("controls", e(0)),
                     ("foldPosition", pt(32.5 - d * normal[0], 32.5 - d * normal[1])),
                     ("foldDirection", n(direction)),
                     ("foldRadius", n(8.0)),
@@ -104,13 +105,28 @@ fn bend_it_and_page_turn() {
     effect_case("ec.distort.ccbendit", &[("bend", n(-120.0)), ("start", pt(10.0, 30.0)), ("end", pt(55.0, 8.0)), ("renderPrestart", e(1))]);
     // A slight bend: a large arc radius.
     effect_case("ec.distort.ccbendit", &[("bend", n(0.05)), ("start", pt(5.0, 22.0)), ("end", pt(60.0, 22.0))]);
-    effect_case("ec.distort.ccpageturn", &[]);
-    effect_case("ec.distort.ccpageturn", &[("foldRadius", n(4.0)), ("foldDirection", n(30.0)), ("foldPosition", pt(40.0, 20.0))]);
+    // Classic UI: Fold Position and Fold Direction as set.
+    effect_case("ec.distort.ccpageturn", &[("controls", e(0))]);
+    effect_case("ec.distort.ccpageturn", &[("controls", e(0)), ("foldRadius", n(4.0)), ("foldDirection", n(30.0)), ("foldPosition", pt(40.0, 20.0))]);
     effect_case(
         "ec.distort.ccpageturn",
-        &[("render", e(2)), ("backPageOpacity", n(40.0)), ("paperColor", c(0.9, 0.85, 0.7)), ("lightDirection", n(120.0)), ("foldPosition", pt(30.0, 25.0))],
+        &[
+            ("controls", e(0)),
+            ("render", e(2)),
+            ("backPageOpacity", n(40.0)),
+            ("paperColor", c(0.9, 0.85, 0.7)),
+            ("lightDirection", n(120.0)),
+            ("foldPosition", pt(30.0, 25.0)),
+        ],
     );
-    effect_case("ec.distort.ccpageturn", &[("render", e(1)), ("foldPosition", pt(50.0, 10.0))]);
+    effect_case("ec.distort.ccpageturn", &[("controls", e(0)), ("render", e(1)), ("foldPosition", pt(50.0, 10.0))]);
+    // #4331: the corner modes (Bottom Right Corner is the default) turn the fold to face Fold
+    // Position.
+    effect_case("ec.distort.ccpageturn", &[]);
+    effect_case("ec.distort.ccpageturn", &[("foldPosition", pt(30.0, 12.0)), ("foldRadius", n(6.0))]);
+    effect_case("ec.distort.ccpageturn", &[("controls", e(1)), ("foldPosition", pt(40.0, 30.0)), ("render", e(1))]);
+    effect_case("ec.distort.ccpageturn", &[("controls", e(2)), ("foldPosition", pt(20.0, 25.0)), ("render", e(2))]);
+    effect_case("ec.distort.ccpageturn", &[("controls", e(3)), ("foldPosition", pt(45.0, 8.0))]);
 }
 
 #[test]
