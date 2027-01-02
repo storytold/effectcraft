@@ -282,7 +282,12 @@ Commands (CLI, MCP, control channel):
 - `memory.reduceCacheWhenLow`: the budget halves while the system is low on memory (less than
   10 % of the RAM, or less than 1 GB, available; checked every 30 s by the desktop app, on a
   background thread). It stays halved until twice that much is available again, so freeing the
-  caches doesn't end the episode at once, and the toast saying so shows once per episode
+  caches doesn't end the episode at once, and the toast saying so shows once per episode. On
+  Linux the desktop app also reads the available RAM together with the process's memory (at most
+  every 250 ms while the caches fill, from its first check 30 s after the start): once less than
+  that 10 % (or 1 GB) is available the caches give way by what is missing, however far
+  EffectCraft is under its own limits, but keep 192 MB together; below half of it also the
+  preview frames that would play next. Other systems only have the 30 s check
 - `video.enableOutput`, `video.device`, `video.outputDuringPlayback`, `video.mirrorOnMonitor`,
   `video.disableWhenBackground`: Video Preview, a second window (or full screen on the display
   it is on) showing the composition frame, Mercury Transmit-style

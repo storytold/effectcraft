@@ -166,6 +166,21 @@ pub fn process_memory() -> Option<u64> {
     }
 }
 
+/// What the system has left now, for the memory accountant's balances (several a second, on
+/// whichever thread fills a cache): it keeps the low threshold available, and the caches the
+/// smallest budget. Only where reading it is a small file read: elsewhere it starts a program
+/// (`None`).
+pub fn system_room() -> Option<effectcraft_render::memory::SystemRoom> {
+    #[cfg(target_os = "linux")]
+    {
+        memory().map(|m| effectcraft_render::memory::SystemRoom { available: m.available, keep: m.low_threshold(), floor: crate::prefs::MIN_MEMORY_BUDGET })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// Total and available physical memory, when the system reports them.
 pub fn memory() -> Option<SysMemory> {
     #[cfg(target_os = "linux")]
