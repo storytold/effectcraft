@@ -346,8 +346,9 @@ pub(crate) fn export_items(ex: &mut Ex, contents: &PropGroup, label: &str) -> Ve
             }),
             "repeater" => {
                 let (copies, offset) = (o.put("copies", &anim::num), o.put("offset", &anim::num));
-                // Lottie: 1 = Above, 2 = Below; EffectCraft: 0 = Below, 1 = Above.
-                let composite = Some(if o.e("composite") == 1 { 1 } else { 2 });
+                // Lottie players draw the original in front for 1 (Below) and the last copy in front
+                // for 2 (Above); EffectCraft: 0 = Below, 1 = Above.
+                let composite = Some(if o.e("composite") == 1 { 2 } else { 1 });
                 let transform = g.sub("transform").map(|t| repeater_transform(shape_transform(o.ex, t, &lbl)));
                 ShapeKind::Repeater(Repeater { copies, offset, composite, transform })
             }
@@ -681,7 +682,7 @@ pub(crate) fn import_items(im: &mut Im, ids: &mut Ids, items: &mut dyn Iterator<
                 let mut g = build::shape_repeater(ids, 3.0, [100.0, 0.0]);
                 set(im, &mut g, "copies", r.copies.as_ref(), &anim::to_scalar);
                 set(im, &mut g, "offset", r.offset.as_ref(), &anim::to_scalar);
-                set_enum(&mut g, "composite", if int(r.composite, x, "m") == Some(1) { 1 } else { 0 });
+                set_enum(&mut g, "composite", if int(r.composite, x, "m") == Some(1) { 0 } else { 1 });
                 if let (Some(tr), Some(t)) = (r.transform.as_ref(), g.sub_mut("transform")) {
                     import_shape_transform(im, &repeater_tr_get(tr), t);
                 }
