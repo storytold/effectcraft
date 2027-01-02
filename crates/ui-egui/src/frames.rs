@@ -1758,6 +1758,14 @@ impl Frames {
         }
     }
 
+    /// The frames that the viewers on screen other than the active one wait for: the active comp's
+    /// idle caching doesn't go ahead of them (see [`Queue::best`]).
+    pub fn set_passive_waits(&self, keys: Vec<FrameKey>) {
+        if let Ok(mut q) = self.queue.lock() {
+            q.passive_waits = keys;
+        }
+    }
+
     /// Settings ▸ Previews ▸ Only Cache Active Composition: turning it on drops and calls off the
     /// non-urgent frames of the other comps that are queued or rendering locally now.
     pub fn set_only_cache_active_comp(&self, enabled: bool) {
@@ -2782,6 +2790,8 @@ struct Queue {
     seq: u64,
     /// The composition whose frames render first (see [`Frames::focus_comp`]).
     active_comp: Option<u64>,
+    /// See [`Frames::set_passive_waits`].
+    passive_waits: Vec<FrameKey>,
     /// Settings ▸ Previews ▸ Only Cache Active Composition: the other comps' queued non-urgent
     /// frames are dropped and their running non-urgent local frames called off.
     only_cache_active_comp: bool,
@@ -2830,6 +2840,7 @@ impl Default for Queue {
             running_cancels: Vec::new(),
             seq: 0,
             active_comp: None,
+            passive_waits: Vec::new(),
             only_cache_active_comp: true,
             playhead: None,
             lanes: 0,
@@ -2978,9 +2989,9 @@ impl Queue {
     /// The job that matters most: urgent first (newest), then, while a preview plays, every frame
     /// ahead of the playhead on its series by distance (nearest first, background caching from
     /// before the preview included), then the active comp's frames (an inactive tab must not hold
-    /// them up, #4185), then prefetch before Cache Frames When Idle, then request order. In
-    /// request order alone, frames asked for again after an eviction (the ones right ahead of the
-    /// playhead) waited behind every frame further ahead (#595).
+    /// them up, #4185) and those the other viewers wait for, then prefetch before Cache Frames When
+    /// Idle, then request order. In request order alone, frames asked for again after an eviction
+    /// (the ones right ahead of the playhead) waited behind every frame further ahead (#595).
     fn best(&self) -> Option<usize> {
         self.best_of(|_| true)
     }
@@ -2999,7 +3010,7 @@ impl Queue {
                     j.urgent,
                     near.is_some(),
                     near.map_or(0, |d| -d),
-                    active == Some(j.key.comp),
+                    active == Some(j.key.comp) || self.passive_waits.contains(&j.key),
                     !j.background,
                     if j.urgent { j.seq as i64 } else { -(j.seq as i64) },
                 )

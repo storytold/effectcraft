@@ -100,6 +100,7 @@ impl EffectcraftApp {
             error_toasts: Default::default(),
             viewer_tex: None,
             passive_tex: std::collections::HashMap::new(),
+            passive_waits: vec![],
             viewer_native: None,
             video_native: None,
             viewer_shown: None,
