@@ -415,11 +415,11 @@ const MAGNIFY_MODE_NAMES: [&str; 18] = [
 
 // grid rasteriser
 
-type Pt = (f64, f64);
+pub(crate) type Pt = (f64, f64);
 
 /// Warp `src` into a `w`×`h` image: grid point `i` (row-major, (nx+1)×(ny+1)) at `dest[i]` shows
 /// the source at `srcp[i]`. Uncovered pixels are transparent.
-fn grid_warp(src: &Image, w: u32, h: u32, nx: usize, ny: usize, dest: &[Pt], srcp: &[Pt]) -> Image {
+pub(crate) fn grid_warp(src: &Image, w: u32, h: u32, nx: usize, ny: usize, dest: &[Pt], srcp: &[Pt]) -> Image {
     let idx = |i: usize, j: usize| j * (nx + 1) + i;
     let mut tris: Vec<[usize; 3]> = Vec::with_capacity(nx * ny * 2);
     for j in 0..ny {
@@ -525,7 +525,7 @@ fn mesh_warp(ctx: &EffectCtx, mut b: Buf) -> Buf {
 
 // Bezier Warp
 
-fn bez(p0: [f64; 2], p1: [f64; 2], p2: [f64; 2], p3: [f64; 2], t: f64) -> [f64; 2] {
+pub(crate) fn bez(p0: [f64; 2], p1: [f64; 2], p2: [f64; 2], p3: [f64; 2], t: f64) -> [f64; 2] {
     let u = 1.0 - t;
     let (a, bb, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
     [p0[0] * a + p1[0] * bb + p2[0] * c + p3[0] * d, p0[1] * a + p1[1] * bb + p2[1] * c + p3[1] * d]

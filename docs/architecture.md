@@ -468,9 +468,7 @@ combine them on the GPU; Time Displacement's per-pixel times and Timewarp's moti
 (`time_fx::timewarp_plan`) are computed on the CPU. Numbers and Timecode rasterise their glyph
 coverage on the CPU (`textfx::text_layer`) and composite it on the GPU. Other layers an effect
 reads (gradients, reveals, environments) are fitted on the CPU (`util::fit_layer`) and uploaded.
-Where f32 cannot follow the CPU's f64, the CPU solves the part that needs it and the GPU uses
-the result: Warp's Fisheye and Twist past 50 % or with a distortion (a Newton inverse that
-wanders chaotically near the crease) sample the CPU's inverse map (`warp_inverse_map`). Settings
+Warp's grid is laid out on the CPU (`warp_grid`) and its triangles are drawn on the GPU. Settings
 a kernel cannot match still render on the CPU (`effects::catalog::gpu_supported`: Cell
 Pattern's HQ variants, Turbulent Displace's locked pinning and the controls in
 `CPU_ONLY_CONTROLS`). Tests render

@@ -30,7 +30,7 @@ fn warp_styles() {
     effect_case("ec.distort.warp", &[("warpStyle", e(4)), ("bend", n(80.0)), ("verticalDistortion", n(-35.0))]);
     effect_case("ec.distort.warp", &[("warpStyle", e(11)), ("bend", n(-50.0))]);
     effect_case("ec.distort.warp", &[("warpStyle", e(14)), ("bend", n(-35.0))]);
-    // Strong Fisheye / Twist bends and either with a distortion: the CPU's f64 inverse map.
+    // Bends that fold the picture over itself, and a distortion on top of one.
     for (style, bend) in [(11, 90.0), (11, -100.0), (14, 75.0), (14, -100.0)] {
         effect_case("ec.distort.warp", &[("warpStyle", e(style)), ("bend", n(bend))]);
     }

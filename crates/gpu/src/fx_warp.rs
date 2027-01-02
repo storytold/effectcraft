@@ -2,14 +2,11 @@
 //! `fxw_`): Warp, Bezier Warp, CC Bend It, CC Page Turn, Smear, Reshape, Color Emboss and
 //! Cartoon, with the CPU effects' exact steps.
 //!
-//! Scalar set-up runs on the CPU in f64 exactly as the CPU effect does it (Bezier Warp's grid,
-//! Smear's moved outline, Reshape's outline correspondence, Bend It's arc geometry) and goes to
-//! the kernels as parameters or tables; the kernels do the per-pixel work in f32. Warp inverts
-//! its forward map per pixel with the CPU's Newton iterations, relative to the warp centre so
-//! f32 keeps sub-pixel precision (strong Fisheye / Twist bends, where the iterations are chaotic
-//! near the fold, sample the CPU's f64 inverse map, `effects::warp_inverse_map`); Bend It's arc
-//! distance is evaluated in a cancellation-free form so large radii (small bends) keep their
-//! precision too.
+//! Scalar set-up runs on the CPU in f64 exactly as the CPU effect does it (Warp's and Bezier
+//! Warp's grids, Smear's moved outline, Reshape's outline correspondence, Bend It's arc geometry)
+//! and goes to the kernels as parameters or tables; the kernels do the per-pixel work in f32.
+//! Bend It's arc distance is evaluated in a cancellation-free form so large radii (small bends)
+//! keep their precision.
 
 use effectcraft_effects::{Buf, EffectCtx, Image};
 
@@ -17,20 +14,8 @@ use crate::context::{Enc, Params};
 use crate::effects::{GBuf, f4, gaussian_blur, kernel};
 
 /// Compute entry points in `fx_warp.wgsl`.
-pub(crate) const KERNELS: &[&str] = &[
-    "fxw_warp",
-    "fxw_remap",
-    "fxw_bendit",
-    "fxw_pageturn",
-    "fxw_smear",
-    "fxw_reshape",
-    "fxw_coloremboss",
-    "fxw_luma",
-    "fxw_keep_alpha",
-    "fxw_shock",
-    "fxw_edges",
-    "fxw_cartoon",
-];
+pub(crate) const KERNELS: &[&str] =
+    &["fxw_bendit", "fxw_pageturn", "fxw_smear", "fxw_reshape", "fxw_coloremboss", "fxw_luma", "fxw_keep_alpha", "fxw_shock", "fxw_edges", "fxw_cartoon"];
 
 /// Effect ids implemented here.
 pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::WARP;
@@ -63,36 +48,9 @@ fn points(v: &mut Vec<f32>, pts: &[[f64; 2]]) {
 // Warp (distort3::warp)
 
 fn warp(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
-    let k = ctx.params.f("bend") / 100.0;
-    let hd = ctx.params.f("horizontalDistortion") / 100.0;
-    let vd = ctx.params.f("verticalDistortion") / 100.0;
-    if k == 0.0 && hd == 0.0 && vd == 0.0 {
-        return Some(b);
-    }
-    let style = ctx.params.e("warpStyle");
-    let vertical = ctx.params.e("warpAxis") == 1;
-    let (hx, hy) = (ctx.layer_size[0] * b.scale * 0.5, ctx.layer_size[1] * b.scale * 0.5);
-    if !ctx.adjustment {
-        let pad = ((k.abs() + hd.abs() + vd.abs()) * 0.6 * hx.max(hy)).ceil().min(4096.0);
-        b.pad(e, pad as u32 + 1)?;
-    }
-    // Fisheye / Twist (a crease at the unit circle) bent past 50 % or with Horizontal /
-    // Vertical Distortion: Newton's inverse wanders chaotically before converging near the
-    // fold, so f32 would land on other pixels than the CPU's f64. The inverse map is solved on
-    // the CPU (the CPU effect's own solver) and sampled here.
-    if matches!(style, 11 | 14) && (k.abs() > 0.5 || hd != 0.0 || vd != 0.0) {
-        let geo = Buf { img: Image::new(0, 0), offset: b.offset, scale: b.scale };
-        let map = e.g.upload_image(&effectcraft_effects::warp_inverse_map(ctx, &geo, b.img.width, b.img.height))?;
-        b.img = kernel(e, "fxw_remap", &Params::default(), &b.img, Some(&map), None);
-        return Some(b);
-    }
-    let c = b.to_px([ctx.layer_size[0] * 0.5, ctx.layer_size[1] * 0.5]);
-    let mut p = Params::default();
-    p.u[0] = [0, style.min(14), vertical as u32, 0];
-    p.f[0] = f4([c.0, c.1, hx.max(1e-6), hy.max(1e-6)]);
-    p.f[1] = f4([k, hd, vd, 0.0]);
-    b.img = kernel(e, "fxw_warp", &p, &b.img, None, None);
-    Some(b)
+    let Some(g) = effectcraft_effects::warp_grid(ctx, b.offset, b.scale, [b.img.width, b.img.height]) else { return Some(b) };
+    b.pad_sides(e, g.sides)?;
+    crate::fx_distort::grid_warp(e, b, g.n, g.n, &g.dest, &g.srcp)
 }
 
 // Bezier Warp (distort2::bezier_warp)

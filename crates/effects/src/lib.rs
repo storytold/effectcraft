@@ -95,7 +95,7 @@ pub use distort::{transform_grow, transform_matrix_px, transform_shutter};
 pub use distort2::{MAGNIFY_MODES, bezier_grid, mesh_grid, parse_mesh, turbulent_amount_px};
 pub use distort3::{
     POWER_PIN_SHEET_EPSILON, RESHAPE_POINTS, ReshapeSetup, SmearSetup, cc_smear_pad, power_pin_domain, power_pin_pad, power_pin_partial_padding, reshape_setup,
-    smear_setup, warp_inverse_map,
+    smear_setup, warp_grid,
 };
 pub use distort4::liquify_mesh;
 use effectcraft_keyframe::Value;
