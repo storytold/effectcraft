@@ -614,6 +614,10 @@ pub struct Views3D {
     /// ([`Views3D::DEFAULT_PANES`]). The active position shows `current` instead.
     #[serde(default)]
     pub panes: Vec<View3D>,
+    /// Views locked against the viewer's camera tools (`view.lock`); a view not listed, or
+    /// listed as false, is unlocked.
+    #[serde(default)]
+    pub locks: BTreeMap<View3D, bool>,
     /// Camera layers picked by name in a 3D View menu, by layout position: a position whose view
     /// is Active Camera looks through its camera layer instead of the comp's topmost active
     /// camera. Positions not present use the active camera.
@@ -648,6 +652,7 @@ impl Default for Views3D {
             last: View3D::default(),
             cams: BTreeMap::new(),
             panes: Vec::new(),
+            locks: BTreeMap::new(),
             active: Self::home(),
             cameras: BTreeMap::new(),
         }
@@ -717,6 +722,20 @@ impl Views3D {
             0 | 1 => vec![self.active()],
             2 => vec![0, Self::HOME],
             _ => vec![0, 1, 2, 3],
+        }
+    }
+    /// View `v` is locked: the viewer's camera tools leave it (and, for the Active Camera view,
+    /// the camera layer) where it is.
+    pub fn is_locked(&self, v: View3D) -> bool {
+        self.locks.get(&v).copied().unwrap_or(false)
+    }
+    /// Lock or unlock view `v`. Unlocking removes it from [`Views3D::locks`], so a view that was
+    /// locked and unlocked again leaves the state as it was.
+    pub fn set_locked(&mut self, v: View3D, on: bool) {
+        if on {
+            self.locks.insert(v, true);
+        } else {
+            self.locks.remove(&v);
         }
     }
     pub fn cam(&self, v: View3D, w: f64, h: f64) -> ViewCam {
