@@ -933,7 +933,14 @@ impl<'a> Renderer<'a> {
 
     /// Multiply `img` (comp-sized) by the layer's track matte, if it has one; `matte_img` as in
     /// [`Self::composite_iso_with`]. Return the bounds safe to use for the final blend.
-    fn apply_track_matte(&self, ctx: &EvalCtx, layer: &Layer, img: &mut Image, matte_img: Option<Image>, mut bounds: Option<[u32; 4]>) -> Option<[u32; 4]> {
+    pub(crate) fn apply_track_matte(
+        &self,
+        ctx: &EvalCtx,
+        layer: &Layer,
+        img: &mut Image,
+        matte_img: Option<Image>,
+        mut bounds: Option<[u32; 4]>,
+    ) -> Option<[u32; 4]> {
         let matte = layer.track_matte.and_then(|tm| ctx.comp.layer(tm.layer).filter(|m| m.id != layer.id).map(|m| (m, tm.kind)));
         if let Some((m, kind)) = matte {
             let mimg = match matte_img {
