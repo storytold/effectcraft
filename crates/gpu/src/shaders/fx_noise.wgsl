@@ -223,13 +223,22 @@ fn fxn_unsharp(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (p.x < 0) {
         return;
     }
-    var o = textureLoad(src, p, 0);
+    let o = textureLoad(src, p, 0);
     let bl = textureLoad(aux, p, 0);
+    if (!(o.w > 1e-6 && bl.w > 1e-6 && o.w <= 0x1.fffffep+127f && bl.w <= 0x1.fffffep+127f)) {
+        textureStore(out, p, o);
+        return;
+    }
+    // Match the CPU: a change in coverage alone is not colour contrast.
+    let coverage = o.w / bl.w;
     var ch = array<f32, 3>(o.x, o.y, o.z);
     for (var c = 0; c < 3; c++) {
-        let d = ch[c] - bl[c];
+        let d = ch[c] - bl[c] * coverage;
         if (abs(d) * 255.0 >= P.f[0].y) {
-            ch[c] = max(ch[c] + d * P.f[0].x, 0.0);
+            let sharpened = max(ch[c] + d * P.f[0].x, 0.0);
+            if (sharpened <= 0x1.fffffep+127f) {
+                ch[c] = sharpened;
+            }
         }
     }
     textureStore(out, p, vec4<f32>(ch[0], ch[1], ch[2], o.w));
