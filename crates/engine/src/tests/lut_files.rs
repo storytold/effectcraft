@@ -141,6 +141,38 @@ fn a_lut_file_created_deleted_or_repaired_renders_again() {
     assert_all(colours(&s, comps), 0.0);
 }
 
+/// #3579: a LUT file that couldn't be opened applies once its permissions are put right, which changes neither its
+/// size nor its modification time. Until then the cached layers stay.
+#[cfg(unix)]
+#[test]
+fn a_lut_file_with_new_permissions_renders_again() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let lut = dir.path().join("locked.cube");
+    write(&lut, BLACK, 1_000);
+    let mode = |mode: u32| std::fs::set_permissions(&lut, std::fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o000);
+    if std::fs::File::open(&lut).is_ok() {
+        return; // (this process reads every file whatever its permissions)
+    }
+    let mut s = session(None);
+    let comps = shot(&mut s, "Apply Color LUT", &[("lut", json!(lut.to_string_lossy()))]);
+    assert_all(colours(&s, comps), GREY);
+    let misses = s.layer_cache.stats().misses;
+    assert_all(colours(&s, comps), GREY);
+    assert_eq!(s.layer_cache.stats().misses, misses, "it still can't be opened");
+    let generation = effectcraft_effects::lut_generation();
+    mode(0o644);
+    assert_all(colours(&s, comps), 0.0);
+    assert!(effectcraft_effects::lut_generation() > generation, "the viewer's frames made before are dropped");
+    // Another file in its place that can't be opened: the picture without it isn't kept for that file.
+    write(&lut, WHITE, 2_000);
+    mode(0o000);
+    assert_all(colours(&s, comps), GREY);
+    mode(0o644);
+    assert_all(colours(&s, comps), 1.0);
+}
+
 #[test]
 fn lumetri_follows_its_input_lut_file() {
     let dir = tempfile::tempdir().unwrap();
