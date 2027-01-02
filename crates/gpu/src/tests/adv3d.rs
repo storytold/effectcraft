@@ -200,7 +200,7 @@ fn normal_mapped_quad(back: bool) -> Scene {
     s.view = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
     s.materials = vec![adv::Material { base: [0.8, 0.6, 0.4, 1.0], double_sided: true, tex_normal: 0, ..adv::Material::default() }];
     s.textures = vec![adv::TexInfo { offset: 0, width: 1, height: 1, wrap_u: 0, wrap_v: 0 }];
-    s.texels = vec![[0.8, 0.5, 0.9, 1.0]];
+    s.texels = vec![vec![[0.8, 0.5, 0.9, 1.0]].into()];
     for (x, y) in [(0.0, 0.0), (32.0, 0.0), (32.0, 32.0), (0.0, 32.0)] {
         s.vertices.push(adv::Vertex { pos: [x, y, 100.0], normal: [0.0, 0.0, -1.0], uv: [0.0; 2], tangent: [1.0, 0.0, 0.0, 1.0], material: 0 });
     }

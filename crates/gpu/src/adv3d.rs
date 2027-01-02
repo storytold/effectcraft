@@ -181,8 +181,8 @@ fn f32s(v: impl IntoIterator<Item = f32>) -> Vec<u8> {
     b
 }
 
-/// Pack the scene's arrays as the shader's storage buffers.
-fn pack(s: &Scene) -> [Cow<'_, [u8]>; 7] {
+/// Pack the scene's arrays as the shader's storage buffers, with `texels` in the textures' place.
+fn pack<'s>(s: &'s Scene, texels: Cow<'s, [u8]>) -> [Cow<'s, [u8]>; 7] {
     let mut globals: Vec<f32> = vec![];
     // Column-major clip matrix.
     for c in 0..4 {
@@ -251,7 +251,6 @@ fn pack(s: &Scene) -> [Cow<'_, [u8]>; 7] {
     while tex.len() < 16 {
         tex.push(0);
     }
-    let texels = float_bytes(s.texels.as_flattened());
     let lights = s.lights.iter().flat_map(|l| {
         [
             l.pos[0],
@@ -301,6 +300,51 @@ fn half_to_f32(h: u16) -> f32 {
     }
 }
 
+/// The textures' pixels among [`pack`]'s buffers.
+const TEXELS: usize = 3;
+
+/// The scene's texels as one array (`TexInfo::offset` indexes it), padded like [`f32s`].
+fn texel_bytes(s: &Scene) -> Cow<'_, [u8]> {
+    match &s.texels[..] {
+        [one] => float_bytes(one.as_flattened()),
+        all => f32s(all.iter().flat_map(|t| t.as_flattened()).copied()).into(),
+    }
+}
+
+/// Texel buffers on the device, each with the textures it holds ([`effectcraft_render::three_d::adv::Texels::id`]),
+/// the latest last.
+pub(crate) type TexelBuffers = std::sync::Mutex<Vec<(Vec<u64>, wgpu::Buffer)>>;
+
+/// Texel buffers kept: a run whose layers take both the 3D and the 2D compositing path draws
+/// two different sets of textures in turn.
+const KEPT_TEXELS: usize = 2;
+
+/// The device's copy of the scene's texels. Every motion-blur sub-sample and most frames draw
+/// the same textures, which are by far the largest upload of a scene: they are sent once.
+fn texel_buffer(g: &GpuContext, s: &Scene, size: u64) -> wgpu::Buffer {
+    let ids: Vec<u64> = s.texels.iter().map(|t| t.id()).collect();
+    let mut kept = g.adv3d_texels.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(i) = kept.iter().position(|(k, _)| *k == ids) {
+        let hit = kept.remove(i);
+        let buffer = hit.1.clone();
+        kept.push(hit);
+        return buffer;
+    }
+    while kept.len() >= KEPT_TEXELS {
+        kept.remove(0);
+    }
+    let buffer = storage_buf(g, size, "adv3d texels");
+    let mut at = 0;
+    for t in s.texels.iter().filter(|t| !t.is_empty()) {
+        // Every texel is 16 bytes, so each texture is at least as long as `float_bytes` pads to.
+        let bytes = float_bytes(t.as_flattened());
+        g.queue.write_buffer(&buffer, at, &bytes);
+        at += bytes.len() as u64;
+    }
+    kept.push((ids, buffer.clone()));
+    buffer
+}
+
 /// The vertex buffer and the deferred key must use the same packed layout.
 fn vertex_bytes(vertices: &[Vertex]) -> Vec<u8> {
     let mut v = Vec::with_capacity(vertices.len() * VERTEX_SIZE as usize);
@@ -328,14 +372,14 @@ fn raster_into(e: &mut Enc, s: &Scene) -> Option<(wgpu::Texture, wgpu::Texture)>
     if s.opaque_count > n {
         return None;
     }
-    let counts = [s.materials.len(), s.textures.len(), s.texels.len(), s.lights.len(), s.shadows.len(), s.shadow_texels.len()];
+    let counts = [s.materials.len(), s.textures.len(), s.texels.iter().map(|t| t.len()).sum(), s.lights.len(), s.shadows.len(), s.shadow_texels.len()];
     let mut checked_counts = [0; 6];
     for (out, count) in checked_counts.iter_mut().zip(counts) {
         *out = u64::try_from(count).ok()?;
     }
     let expected_sizes = packed_bytes(checked_counts, limits.max_uniform_buffer_binding_size, limits.max_storage_buffer_binding_size, limits.max_buffer_size)?;
-    let bufs = pack(s);
-    if bufs.iter().zip(expected_sizes).any(|(bytes, expected)| bytes.len() as u64 != expected) {
+    let bufs = pack(s, Cow::Borrowed(&[]));
+    if bufs.iter().zip(expected_sizes).enumerate().any(|(i, (bytes, expected))| i != TEXELS && bytes.len() as u64 != expected) {
         return None;
     }
     let p = pipes(g);
@@ -346,7 +390,10 @@ fn raster_into(e: &mut Enc, s: &Scene) -> Option<(wgpu::Texture, wgpu::Texture)>
     let ib: Vec<u8> = s.indices.iter().flat_map(|i| i.to_le_bytes()).collect();
     let ibuf = g.buffer_init(Some("adv3d indices"), &ib, wgpu::BufferUsages::INDEX);
     let ub = g.buffer_init(Some("adv3d globals"), &bufs[0], wgpu::BufferUsages::UNIFORM);
-    let sbs: Vec<wgpu::Buffer> = bufs[1..].iter().map(|b| g.buffer_init(Some("adv3d data"), b, wgpu::BufferUsages::STORAGE)).collect();
+    // The texels (binding 3) are kept on the device between scenes.
+    let sbs: Vec<wgpu::Buffer> = (1..bufs.len())
+        .map(|i| if i == TEXELS { texel_buffer(g, s, expected_sizes[i]) } else { g.buffer_init(Some("adv3d data"), &bufs[i], wgpu::BufferUsages::STORAGE) })
+        .collect();
     let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() }];
     for (i, b) in sbs.iter().enumerate() {
         entries.push(wgpu::BindGroupEntry { binding: i as u32 + 1, resource: b.as_entire_binding() });
@@ -477,7 +524,7 @@ fn key_scene(k: &mut crate::deferred::Key, s: &Scene) {
     k.u64(s.height as u64);
     k.u64(s.ssaa as u64);
     k.u64(s.opaque_count as u64);
-    for b in pack(s) {
+    for b in pack(s, texel_bytes(s)) {
         k.u64(b.len() as u64);
         k.bytes(&b);
     }
@@ -1082,13 +1129,13 @@ mod capability_tests {
     #[test]
     fn texture_and_shadow_bindings_match_deferred_bytes() {
         let pixel = [-0.0, f32::INFINITY, f32::from_bits(0x7fc01234), 1.0];
-        let scene = Scene { texels: vec![pixel, [0.25; 4]], shadow_texels: pixel.to_vec(), ..Scene::default() };
-        let packed = pack(&scene);
-        assert_eq!(packed[3], f32s(scene.texels.iter().flatten().copied()));
+        let scene = Scene { texels: vec![vec![pixel, [0.25; 4]].into()], shadow_texels: pixel.to_vec(), ..Scene::default() };
+        let packed = pack(&scene, texel_bytes(&scene));
+        assert_eq!(packed[3], f32s(scene.texels[0].iter().flatten().copied()));
         assert_eq!(packed[6], f32s(scene.shadow_texels.iter().copied()));
         #[cfg(target_endian = "little")]
         {
-            assert_eq!(packed[3].as_ptr(), scene.texels.as_ptr().cast());
+            assert_eq!(packed[3].as_ptr(), scene.texels[0].as_ptr().cast());
             assert_eq!(packed[6].as_ptr(), scene.shadow_texels.as_ptr().cast());
         }
     }
@@ -1099,7 +1146,7 @@ mod capability_tests {
         let scene = Scene {
             materials: vec![Material::default()],
             textures: vec![TexInfo { offset: 0, width: 1, height: 1, wrap_u: 0, wrap_v: 0 }],
-            texels: vec![[0.0; 4]],
+            texels: vec![vec![[0.0; 4]].into()],
             lights: vec![Light {
                 kind: 0,
                 pos: [0.0; 3],
@@ -1119,7 +1166,7 @@ mod capability_tests {
             ..Scene::default()
         };
         for (scene, counts) in [(Scene::default(), [0; 6]), (scene, [1; 6])] {
-            let actual = pack(&scene).map(|bytes| bytes.len() as u64);
+            let actual = pack(&scene, texel_bytes(&scene)).map(|bytes| bytes.len() as u64);
             assert_eq!(Some(actual), packed_bytes(counts, 176, 176, 176));
         }
     }

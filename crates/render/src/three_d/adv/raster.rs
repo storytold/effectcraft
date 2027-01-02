@@ -341,7 +341,7 @@ fn shadow_raster(s: &Scene, m: &ShadowMap, casters: &[usize]) -> Vec<f32> {
     for &t in casters {
         let ids = [s.indices[3 * t] as usize, s.indices[3 * t + 1] as usize, s.indices[3 * t + 2] as usize];
         let mat = &s.materials[s.vertices[ids[0]].material as usize];
-        let alpha_tex = (mat.alpha_mode != 0 && mat.tex_base >= 0).then(|| &s.textures[mat.tex_base as usize]);
+        let alpha_tex = (mat.alpha_mode != 0 && mat.tex_base >= 0).then(|| (&s.textures[mat.tex_base as usize], &s.texels[mat.tex_base as usize]));
         // Light space, clipped against the near plane (perspective).
         let q: Vec<([f32; 3], [f32; 2])> = ids
             .iter()
@@ -415,8 +415,8 @@ fn shadow_raster(s: &Scene, m: &ShadowMap, casters: &[usize]) -> Vec<f32> {
                     if z >= *px {
                         continue;
                     }
-                    if let Some(t) = alpha_tex
-                        && sample(t, &s.texels, uv[0], uv[1])[3] * mat.base[3] * mat.opacity < 0.5
+                    if let Some((t, pixels)) = alpha_tex
+                        && sample(t, pixels, uv[0], uv[1])[3] * mat.base[3] * mat.opacity < 0.5
                     {
                         continue;
                     }
