@@ -1080,8 +1080,13 @@ struct TraceContext<'a> {
     ref_images: &'a [Option<Image>],
     w: usize,
     h: usize,
-    max: usize,
 }
+
+/// The most frames one trace follows a point from its own frame. Every hole pixel starts a
+/// forward and a backward trace, and one that finds no visible frame runs to the limit, so an
+/// unbounded reach made a fill quadratic in the length of the sequence. A visible frame farther
+/// than this (ten seconds at 24 fps, both ways) leaves the pixel to the synthesis stage instead.
+const MAX_TRACE_FRAMES: usize = 240;
 
 /// Starting frame, point, and direction for a flow trace.
 struct TraceStart {
@@ -1097,7 +1102,7 @@ fn trace(context: &TraceContext<'_>, start: TraceStart) -> Option<([f32; 4], usi
     let (w, h) = (context.w as f64, context.h as f64);
     let (mut px, mut py) = (start.x, start.y);
     let mut k = start.frame as i64;
-    for d in 1..=context.max {
+    for d in 1..=MAX_TRACE_FRAMES {
         let v = if start.step > 0 {
             if k as usize + 1 >= n {
                 return None;
@@ -1396,6 +1401,7 @@ pub fn fill_sequence_with(
             is_ref[k] = true;
         }
     }
+    let reference_ids: Vec<_> = (0..n).filter(|&i| is_ref[i]).collect();
     let prop_dir = input.frames.scratch_dir();
     let error_cell = input.frames.error_cell();
     // 1. Flows between membrane-filled neighbours, completed inside the holes. The
@@ -1415,7 +1421,7 @@ pub fn fill_sequence_with(
         }
     };
     let known = |k: usize, x: i64, y: i64| !holes[k].get(y as usize * w + x as usize);
-    let trace_context = TraceContext { fwd: &fwd, bwd: &bwd, known: &known, frames: &input.frames, ref_images: &ref_images, w, h, max: n };
+    let trace_context = TraceContext { fwd: &fwd, bwd: &bwd, known: &known, frames: &input.frames, ref_images: &ref_images, w, h };
     let ring_r = 2usize;
     let propagated_left: Vec<HoleMask> = (0..n)
         .into_par_iter()
@@ -1468,6 +1474,19 @@ pub fn fill_sequence_with(
                             img.data[*i][c] += o.lighting * diff[*i][c];
                         }
                     }
+                }
+            }
+            // No spatial synthesis can start without at least one known pixel.
+            // For a fully masked frame, seed from the nearest complete reference
+            // without extending the per-pixel flow search. Without a reference the
+            // frame goes to synthesis as it is, as before.
+            if left.iter().all(|&missing| missing) {
+                let at = reference_ids.partition_point(|&i| i < t);
+                let previous = at.checked_sub(1).and_then(|i| reference_ids.get(i));
+                let nearest = previous.into_iter().chain(reference_ids.get(at)).min_by_key(|&&i| i.abs_diff(t));
+                if let Some(reference) = nearest.and_then(|&i| ref_images[i].as_ref()) {
+                    img.clone_from(reference);
+                    left.fill(false);
                 }
             }
             if let Err(e) = store.put(t, img) {
@@ -1607,6 +1626,49 @@ fn opaque_fill(mut img: Image, hole: &[bool]) -> Image {
 mod tests {
     use super::*;
     use crate::hash_noise;
+
+    /// A trace gives up after `max` frames, so a long sequence with nothing visible costs a
+    /// bounded number of steps per pixel.
+    #[test]
+    fn a_trace_stops_at_its_frame_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let n = MAX_TRACE_FRAMES * 3;
+        let flow = Flow { width: 4, height: 4, block: 4, cols: 1, rows: 1, v: vec![[0.0; 2]] };
+        let flows = vec![flow; n];
+        let frames = Frames::Memory(vec![Image::new(4, 4); n]);
+        let asked = AtomicUsize::new(0);
+        let known = |_: usize, _: i64, _: i64| {
+            asked.fetch_add(1, Ordering::Relaxed);
+            false
+        };
+        let refs: Vec<Option<Image>> = vec![None; n];
+        let cx = TraceContext { fwd: &flows, bwd: &flows, known: &known, frames: &frames, ref_images: &refs, w: 4, h: 4 };
+        assert!(trace(&cx, TraceStart { frame: 0, x: 2.0, y: 2.0, step: 1 }).is_none());
+        assert_eq!(asked.load(Ordering::Relaxed), MAX_TRACE_FRAMES, "the first support pixel is unknown in every frame");
+    }
+
+    #[test]
+    fn a_fully_masked_frame_can_use_a_distant_reference() {
+        let n = MAX_TRACE_FRAMES + 2;
+        let mut reference = Image::new(4, 4);
+        reference.data.fill([0.5, 0.25, 0.0, 1.0]);
+        let input = FillInput {
+            frames: Frames::Memory(vec![Image::new(4, 4); n]),
+            holes: vec![HoleMask::from_vec(&[true; 16]); n],
+            references: vec![(n - 1, reference.clone())],
+        };
+        let out = fill_sequence(&input, &FillOpts::default(), &mut |_, _| true).expect("reference");
+        assert_eq!(out[0].data, reference.data);
+    }
+
+    #[test]
+    fn a_fully_masked_sequence_without_references_keeps_its_frame_size() {
+        let n = 3;
+        let input = FillInput { frames: Frames::Memory(vec![Image::new(4, 4); n]), holes: vec![HoleMask::from_vec(&[true; 16]); n], references: vec![] };
+        let out = fill_sequence(&input, &FillOpts::default(), &mut |_, _| true).expect("the fill finishes");
+        assert_eq!(out.len(), n);
+        assert!(out.iter().all(|img| (img.width, img.height) == (4, 4)));
+    }
 
     /// A textured background (periodic stripes + blocky noise), shifted by `dx`.
     fn background(w: u32, h: u32, dx: f32) -> Image {
