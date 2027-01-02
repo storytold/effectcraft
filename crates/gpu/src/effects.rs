@@ -388,7 +388,14 @@ fn gaussian(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let (kx, ky) = dims_xy(ctx.params.e("dimensions"));
     let repeat = ctx.params.b("repeatEdge");
     if !repeat && !ctx.adjustment {
-        b.pad(e, (s * 3.0).ceil() as u32)?;
+        let pad = (s * 3.0).ceil() as u32;
+        let (w, h) = (b.img.width, b.img.height);
+        let capped = effectcraft_effects::pad_within_budget(w, h, pad) < pad || pad > effectcraft_raster::MAX_PADDED_SIDE.saturating_sub(w.max(h)) / 2;
+        if capped && !effectcraft_raster::gaussian_is_exact(s * kx, s * ky) {
+            // Only the CPU can retain intermediate contributions outside the margin.
+            return None;
+        }
+        b.pad(e, pad)?;
     } else if repeat && !ctx.adjustment {
         // The edge it repeats is the layer's, not the painted content's (#1205).
         b.cover(e, ctx.layer_size)?;

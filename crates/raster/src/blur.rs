@@ -257,15 +257,35 @@ fn unbounded_radii(sigma: f64) -> Option<Vec<i64>> {
 
 /// Transparent-edged box passes of radii `r` (up to three, none zero) over `line`, as if it
 /// went on with zeros, moved by `shift`: `out[x]` is the blurred line at `x − shift`.
-///
+fn boxes_unbounded(line: &[Px], r: &[i64], shift: i64, out: &mut [Px]) {
+    // A distant HDR pixel can swamp the third prefix sum of a long line.
+    // Restart each output block with the entire support of all passes on
+    // both sides. Blocks at least as wide as the reach keep the work linear.
+    let reach: i64 = r.iter().sum();
+    let block = (2 * reach).max(32) as usize;
+    if line.len() <= block || r.is_empty() {
+        return boxes_window(line, r, shift, out);
+    }
+    let n = line.len() as i64;
+    for (i, chunk) in out.chunks_mut(block).enumerate() {
+        let first = ((i * block) as i64).saturating_sub(shift);
+        let lo = first.saturating_sub(reach).clamp(0, n);
+        let hi = first.saturating_add(chunk.len() as i64 + reach).clamp(0, n);
+        if lo == hi {
+            chunk.fill([0.0; 4]);
+        } else {
+            boxes_window(&line[lo as usize..hi as usize], r, lo - first, chunk);
+        }
+    }
+}
+
 /// One box is a difference of prefix sums, `(S(x + r) − S(x − r − 1)) / (2r + 1)`, so `k` boxes
 /// are `2^k` signed terms of the `k`-th prefix sum `Sk` (`S0` is the line). Before the line
 /// every `Sk` is 0; past it, `j = m − n + 1` steps on with `T` the line's total, they are
 /// polynomials: `S0(m) = 0`, `S1(m) = T`, `S2(m) = S2(n − 1) + j·T`,
 /// `S3(m) = S3(n − 1) + j·S2(n − 1) + T·j(j + 1)/2`. The sums are `f64`. `Sk` grows like `n^k`,
-/// so the cancelling terms leave a rounding error near `ε·n^k / (2r + 1)^k` of the values:
-/// under 1e-8 for any line a blur too wide for its buffer runs on.
-fn boxes_unbounded(line: &[Px], r: &[i64], shift: i64, out: &mut [Px]) {
+/// so the cancelling terms leave a rounding error near `ε·n^k / (2r + 1)^k` of the values.
+fn boxes_window(line: &[Px], r: &[i64], shift: i64, out: &mut [Px]) {
     let (n, k) = (line.len(), r.len());
     let Ok(n_i) = i64::try_from(n) else { return };
     if n == 0 || k > 3 {
@@ -784,6 +804,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn unbounded_gaussian_keeps_distant_hdr_out_of_local_sums() {
+        let mut img = Image::filled(4, 30000, [1.0; 4]);
+        img.data[..4].fill([1e10, 1e8, 1.0, 1.0]);
+        let out = gaussian_blur_unbounded(&img, 0.0, 3.0);
+        for y in [31, 32, 33, 29990] {
+            assert_eq!(out.get(0, y), [1.0; 4], "row {y}");
+        }
+    }
+
     /// #3464: a window the blur doesn't reach stays exactly transparent, however far the move
     /// (far past the line, the cancelling polynomials left a rounding residue of about 5).
     #[test]
@@ -825,6 +855,7 @@ mod tests {
             img
         };
         let cases = [
+            (pattern(129, 97), 3.0, 5.0, 1e-4),
             (pattern(23, 17), 4.0f64, 0.0f64, 1e-4),
             (pattern(23, 17), 0.0, 6.0, 1e-4),
             (pattern(23, 17), 7.5, 3.2, 1e-4),
