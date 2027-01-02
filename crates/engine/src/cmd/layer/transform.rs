@@ -91,7 +91,7 @@ pub(super) fn transform_op(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(Value::Null);
     }
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
-    let t = s.time();
+    let t = s.time_of(cid);
     // A shape or text layer has no source item, so source_size is (0, 0): the fit ops size it by
     // its painted bounds at the current time instead, and anchor at the bounds' centre — content
     // bounds live in layer space, where a shape is centred on the origin and text sits above its
@@ -193,7 +193,7 @@ pub(super) fn layer_settings(s: &mut Session, p: &Value) -> Result<Value> {
     // other layers keep theirs.
     let follow_text = str_p(p, "name").is_some_and(|n| n.trim().is_empty());
     let affect_all = p.get("affectAll").and_then(Value::as_bool).unwrap_or(true);
-    let t = s.time();
+    let t = s.time_of(cid);
     let solid = s.edit("Layer Settings", None, |proj, _| {
         let src = layer_mut(proj, cid, lid)?.source.clone();
         if let Some(n) = &name {

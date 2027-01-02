@@ -369,7 +369,7 @@ fn convert_to_bezier(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(LABEL, why));
         }
     }
-    let t = s.time();
+    let t = s.time_of(cid);
     let n = shapes.len();
     // Read the geometry before editing, with the same expression-aware context the renderer
     // uses: an expression-driven corner radius, size or position must convert to what is on
@@ -468,21 +468,19 @@ fn has_one_vertex(s: &Session) -> std::result::Result<(), String> {
 
 fn set_first_vertex(s: &mut Session, p: &Value) -> Result<Value> {
     let mask = uint_p(p, "mask")?;
-    let v = match (p.get("layer"), p.get("mask"), uint_p(p, "index")?) {
+    let (cid, v) = match (p.get("layer"), p.get("mask"), uint_p(p, "index")?) {
         (Some(_), Some(_), Some(i)) => {
-            let (_, lid) = layer_p(s, p, "path.setFirstVertex")?;
+            let (cid, lid) = layer_p(s, p, "path.setFirstVertex")?;
             let mask = mask.ok_or_else(|| bad("path.setFirstVertex", "`mask` is the mask uid"))?;
-            VertexRef { layer: lid, mask, index: fit::<usize>(i, "index")? }
+            (cid, VertexRef { layer: lid, mask, index: fit::<usize>(i, "index")? })
         }
-        _ => *s
-            .state
-            .selected_vertices
-            .first()
-            .filter(|_| s.state.selected_vertices.len() == 1)
-            .ok_or_else(|| bad("path.setFirstVertex", "select one mask vertex"))?,
+        _ => {
+            let v = s.state.selected_vertices.first().filter(|_| s.state.selected_vertices.len() == 1);
+            let v = *v.ok_or_else(|| bad("path.setFirstVertex", "select one mask vertex"))?;
+            (s.active_comp_id().ok_or(EngineError::NoComp)?, v)
+        }
     };
-    let cid = s.active_comp_id().ok_or(EngineError::NoComp)?;
-    let t = s.time();
+    let t = s.time_of(cid);
     s.edit("Set First Vertex", None, |proj, st| {
         let l = layer_mut(proj, cid, v.layer)?;
         let lt = l.layer_time(t);
@@ -507,7 +505,9 @@ fn set_first_vertex(s: &mut Session, p: &Value) -> Result<Value> {
                 sp.out_tangents.rotate_left(k.min(n));
             }
         });
-        st.selected_vertices = vec![VertexRef { index: 0, ..v }];
+        // The corners have other numbers now. The new first one is selected, in the composition it's in.
+        let selected = if st.active_comp == Some(cid) { &mut st.selected_vertices } else { &mut st.comp_selections.entry(cid).or_default().vertices };
+        *selected = vec![VertexRef { index: 0, ..v }];
         Ok(())
     })?;
     Ok(json!({"first": v.index}))
@@ -535,7 +535,7 @@ fn free_transform(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let (cid, targets) = masks_for(s, p)?;
     let selected: Vec<VertexRef> = s.state.selected_vertices.clone();
-    let t = s.time();
+    let t = s.time_of(cid);
     let (c, sn) = (rot.cos(), rot.sin());
     let lin = |v: [f64; 2]| {
         let x = v[0] * scale[0];

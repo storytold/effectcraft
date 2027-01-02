@@ -184,7 +184,7 @@ fn set_transform(s: &mut Session, p: &Value) -> Result<Value> {
     let prop = str_p(p, "prop").ok_or_else(|| bad("layer.setTransform", "missing `prop`"))?;
     let m = transform_member(prop).ok_or_else(|| bad("layer.setTransform", "prop: anchor|position|scale|orientation|rotation|opacity"))?;
     let v = p.get("value").ok_or_else(|| bad("layer.setTransform", "missing `value`"))?.clone();
-    let t = s.time();
+    let t = s.time_of(cid);
     let label = match m {
         "anchor" => "Anchor Point",
         "position" => "Position",
@@ -341,7 +341,7 @@ fn quick_set_anchor(s: &mut Session, p: &Value) -> Result<Value> {
 /// expression-driven or that auto-orient along their path (Center Anchor Point also those facing
 /// the camera in 3D, and both those with an expression on Anchor Point or Position).
 fn move_anchor(s: &mut Session, cid: ItemId, ids: &[LayerId], label: &str, strict: bool, target: impl Fn([f64; 4]) -> [f64; 2]) -> Result<Value> {
-    let t = s.time();
+    let t = s.time_of(cid);
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let ctx = effectcraft_render::EvalCtx::new(&s.project, cid, comp, t);
     let mut plans = vec![];
@@ -1035,7 +1035,7 @@ fn mask_lock_others(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn add_marker(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
-    let t = time_p(s, p, s.project.comp(cid))?;
+    let t = time_p(s, p, cid)?;
     let comment = str_p(p, "comment").unwrap_or_default().to_string();
     if ids.is_empty() {
         s.edit("Add Marker", None, |proj, _| {

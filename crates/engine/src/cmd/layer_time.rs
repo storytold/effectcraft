@@ -29,7 +29,7 @@ fn time_stretch(s: &mut Session, p: &Value) -> Result<Value> {
     if to.as_deref().is_some_and(|t| t != "in" && t != "out") {
         return Err(bad("layer.timeStretch", "to: in|out"));
     }
-    let cti = s.time();
+    let cti = s.time_of(cid);
     let comp_rate = s.project.comp(cid).ok_or(EngineError::NoComp)?.frame_rate;
     let fd = comp_rate.frame_duration();
     s.edit(if reverse { "Time-Reverse Layer" } else { "Time Stretch" }, None, |proj, _| {
@@ -185,7 +185,7 @@ pub(crate) fn disable_time_remap(s: &mut Session, layers: &[LayerId]) -> Result<
 /// Freeze Frame: time remapping holding the current source frame for the whole layer.
 fn freeze(s: &mut Session, p: &Value, last: bool) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
-    let cti = s.time();
+    let cti = s.time_of(cid);
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let (fd, cdur) = (comp.frame_duration(), comp.duration);
     if !comp.layers.iter().filter(|l| ids.contains(&l.id)).any(remappable) {

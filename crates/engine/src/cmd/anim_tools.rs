@@ -338,7 +338,7 @@ fn sketch(s: &mut Session, p: &Value) -> Result<Value> {
     // Capture speed: 100 % plays back at the recorded speed; 200 % plays back twice as slow.
     let speed = f_p(p, "captureSpeed").unwrap_or(100.0).max(1.0) / 100.0;
     let smoothing = f_p(p, "smoothing").unwrap_or(1.0).max(0.0);
-    let start = p.get("start").and_then(Value::as_f64).map(Tick::from_seconds_f64).unwrap_or_else(|| s.time());
+    let start = p.get("start").and_then(Value::as_f64).map(Tick::from_seconds_f64).unwrap_or_else(|| s.time_of(cid));
     let f0 = fr.frame_at(start);
     let t_rec0 = rec[0].0;
     let span = (rec.last().map(|r| r.0).unwrap_or(0.0) - t_rec0) * speed;

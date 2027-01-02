@@ -244,7 +244,7 @@ pub(crate) fn parent_fixes(s: &Session, cid: ItemId, ids: &[LayerId], parent: Op
         project: &s.project,
         comp_id: cid,
         comp,
-        time: s.time(),
+        time: s.time_of(cid),
         expr: s.expr.as_deref(),
         footage: Some(s.footage.as_ref()),
         property_overrides: &[],

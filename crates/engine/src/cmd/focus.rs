@@ -87,7 +87,7 @@ fn set_to_layer(s: &mut Session, p: &Value) -> Result<Value> {
     if d <= 0.0 {
         return Err(bad(c, "the layer is behind the camera"));
     }
-    let t = s.time();
+    let t = s.time_of(cid);
     s.edit("Set Focus Distance to Layer", None, |proj, _| {
         let l = layer_mut(proj, cid, cam)?;
         let lt = l.layer_time(t);

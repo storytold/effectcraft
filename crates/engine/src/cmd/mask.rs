@@ -121,7 +121,7 @@ fn sync_keys(pr: &mut effectcraft_project::Property, lt: effectcraft_time::Tick,
 fn edit_path_counted<T>(s: &mut Session, p: &Value, label: &str, f: impl FnOnce(&mut ShapePath) -> Result<(T, Option<CountOp>)>) -> Result<(Uid, T)> {
     let (cid, lid) = layer_p(s, p, label)?;
     let key = p.get("mask").cloned().ok_or_else(|| bad(label, "missing `mask` (uid, @uid, index or name)"))?;
-    let t = s.time();
+    let t = s.time_of(cid);
     let preserve = s.prefs.general.preserve_constant_vertex_count;
     s.edit(label, merge_p(p), |proj, _| {
         let l = layer_mut(proj, cid, lid)?;
@@ -241,7 +241,7 @@ fn set_roundness(s: &mut Session, p: &Value) -> Result<Value> {
     let radius = radius.ok_or_else(|| bad(c, "need `roundness`: a corner radius in pixels, 0 or more"))?;
     let (cid, lid) = layer_p(s, p, c)?;
     let key = p.get("mask").cloned().ok_or_else(|| bad(c, "missing `mask` (uid, @uid, index or name)"))?;
-    let t = s.time();
+    let t = s.time_of(cid);
     s.edit(c, merge_p(p), |proj, _| {
         let l = layer_mut(proj, cid, lid)?;
         let lt = l.layer_time(t);
@@ -719,7 +719,7 @@ fn feather_list(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "mask.featherPoint.list";
     let (cid, lid) = layer_p(s, p, c)?;
     let key = p.get("mask").cloned().ok_or_else(|| bad(c, "missing `mask`"))?;
-    let t = s.time();
+    let t = s.time_of(cid);
     let mut props = s.project.comp(cid).and_then(|cc| cc.layer(lid)).ok_or(EngineError::NoComp)?.props.clone();
     let lt = s.project.comp(cid).and_then(|cc| cc.layer(lid)).map(|l| l.layer_time(t)).unwrap_or(t);
     let g = path_group(&mut props, &key).ok_or_else(|| bad(c, format!("no such mask {key}")))?;

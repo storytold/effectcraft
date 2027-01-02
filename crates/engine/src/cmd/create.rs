@@ -66,7 +66,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     if lids.is_empty() {
         return Err(bad("layer.create", "select a layer first"));
     }
-    let time = s.time();
+    let time = s.time_of(cid);
     let mut created = vec![];
     let mut skipped = vec![];
     // All the selected models in one edit: one undo (or redo) removes (or restores) every

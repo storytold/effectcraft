@@ -100,7 +100,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         let (fa, fb) = (fr.frame_at(fr.snap_nearest(a)), fr.frame_at(b - Tick(1)));
         (fa..=fb).map(|f| fr.tick_of(f)).collect()
     } else {
-        vec![s.time()]
+        vec![s.time_of(cid)]
     };
     if times.is_empty() {
         return Err(bad(c, "the work area doesn't overlap the layer"));

@@ -139,7 +139,7 @@ fn drop_3d_values(l: &mut Layer) {
 pub(super) fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, lid) = layer_p(s, p, "layer.rename")?;
     let name = str_p(p, "name").ok_or_else(|| bad("layer.rename", "missing `name`"))?.to_string();
-    let t = s.time();
+    let t = s.time_of(cid);
     s.edit("Rename Layer", None, |proj, _| {
         set_layer_name(layer_mut(proj, cid, lid)?, &name, t);
         Ok(())

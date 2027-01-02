@@ -531,7 +531,7 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
     // starts from the paint of the animator bound so far, so the user's cursor colour carries over.
     let prior_paint = prior_cursor_paint(layer, cursor_bindings.as_ref());
     let preserve_disabled_source_expr = source_expr.as_ref().is_some_and(|expr| !expr.enabled);
-    let now = s.time();
+    let now = s.time_of(cid);
     let uids = s.edit(&format!("Apply Text Preset {name}"), None, |proj, _| {
         let mut next = proj.next_id;
         let mut ids = Ids(&mut next);
@@ -685,7 +685,7 @@ fn font_axes(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "text.animatorFontAxes";
     let (cid, lid) = layer_p(s, p, C)?;
     let layer = s.project.comp(cid).and_then(|c| c.layer(lid)).cloned().ok_or_else(|| bad(C, "no layer"))?;
-    let Some(KV::Text(doc)) = layer.props.prop("text/sourceText").map(|pr| pr.value_at(layer.layer_time(s.time()))) else {
+    let Some(KV::Text(doc)) = layer.props.prop("text/sourceText").map(|pr| pr.value_at(layer.layer_time(s.time_of(cid)))) else {
         return Err(bad(C, "not a text layer"));
     };
     let face = effectcraft_text::layout_doc(&doc).glyphs.first().map(|g| g.face).unwrap_or_else(|| effectcraft_text::resolve(&doc.font, &doc.style).face);

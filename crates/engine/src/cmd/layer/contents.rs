@@ -267,7 +267,7 @@ pub(super) fn set_text(s: &mut Session, p: &Value) -> Result<Value> {
         s.prefs.push_recent_font(f);
         s.save_prefs();
     }
-    let t = s.time();
+    let t = s.time_of(cid);
     let range = text_range_p(p);
     // Character attributes with only a caret (no selected text) set the insertion style.
     if let Some(r) = range.clone().filter(|r| r.is_empty() && str_p(p, "text").is_none())
