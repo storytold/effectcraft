@@ -77,6 +77,27 @@ fn carriage_return_source_text_has_multiline_script_bounds() {
     assert_eq!(result.result[3], result.result[4]);
 }
 
+/// A shape too wide for one raster is drawn at a lower scale; its rectangle stays in layer pixels.
+#[test]
+fn source_rect_of_a_very_wide_shape_is_in_layer_pixels() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("Wide", 200, 200, 1, 2, 30);
+        var sh = c.layers.addShape();
+        var grp = sh.property("ADBE Root Vectors Group").addProperty("ADBE Vector Group");
+        var rect = grp.property("ADBE Vectors Group").addProperty("ADBE Vector Shape - Rect");
+        grp.property("ADBE Vectors Group").addProperty("ADBE Vector Graphic - Fill");
+        rect.property("ADBE Vector Rect Size").setValue([18000, 30]);
+        var r = sh.sourceRectAtTime(0, false);
+        [r.left, r.width, r.height]
+        "#,
+    );
+    let r = [0, 1, 2].map(|i| o.result[i].as_f64().unwrap());
+    assert!((r[0] + 9000.0).abs() < 6.0 && (r[1] - 18000.0).abs() < 12.0 && (r[2] - 30.0).abs() < 8.0, "{r:?}");
+}
+
 #[test]
 fn builds_a_comp_end_to_end() {
     let mut s = session();

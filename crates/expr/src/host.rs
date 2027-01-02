@@ -555,8 +555,9 @@ impl<'a> Resolver<'a> {
                         if buf.img.width <= 4 {
                             [0.0; 4]
                         } else {
-                            // `render` pads its buffer by 2 px on each side.
-                            [2.0 - buf.offset[1], 2.0 - buf.offset[0], buf.img.width as f64 - 4.0, buf.img.height as f64 - 4.0]
+                            // `render` pads its buffer by 2 px on each side, and draws very large
+                            // content at a lower scale.
+                            [2.0 - buf.offset[1], 2.0 - buf.offset[0], buf.img.width as f64 - 4.0, buf.img.height as f64 - 4.0].map(|v| v / buf.scale)
                         }
                     }
                     _ => {

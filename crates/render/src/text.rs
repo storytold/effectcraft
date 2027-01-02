@@ -1367,6 +1367,26 @@ fn draw_glyphs(geom: &TextGeom, img: &mut Image, to_px: &Mat3, s: f64, only: Opt
 /// Buffer pixels kept around a clip (see [`raster_window`]).
 const CLIP_PAD: f64 = 24.0;
 
+/// The longest side of a layer's raster, in pixels.
+const MAX_RASTER_SIDE: u32 = 16384;
+
+/// Scale `s`, lowered when the window of `b` (see [`raster_window`]) would be longer than
+/// [`MAX_RASTER_SIDE`] in either direction: the whole content is then drawn at a lower
+/// resolution instead of being cut off.
+pub(crate) fn fit_scale(b: kurbo::Rect, s: f64, clip: Option<kurbo::Rect>) -> f64 {
+    let max = f64::from(MAX_RASTER_SIDE);
+    if window_edges(b, s, clip).is_none_or(|([x0, y0, x1, y1], _)| x1 - x0 <= max && y1 - y0 <= max) {
+        return s;
+    }
+    // Room for the padding and the whole-pixel rounding of the window.
+    let (b, pad) = match clip {
+        Some(c) => (b.intersect(c), 2.0 * CLIP_PAD),
+        None => (b, 0.0),
+    };
+    let room = f64::from(MAX_RASTER_SIDE) - pad - 8.0;
+    s.min(room / b.width()).min(room / b.height())
+}
+
 /// The buffer for content bounds `b` (layer space) at scale `s`: (width, height, layer → buffer
 /// offset), two pixels of padding around it. With `clip`, only the pixels of that grid inside
 /// `clip`, padded by [`CLIP_PAD`]: a whole-pixel window of the whole buffer's grid. Its pixels are
@@ -1375,6 +1395,15 @@ const CLIP_PAD: f64 = 24.0;
 /// a dozen rows in from that edge — inside the padding, out of the frame. `None` when `clip`
 /// misses the content.
 pub(crate) fn raster_window(b: kurbo::Rect, s: f64, clip: Option<kurbo::Rect>) -> Option<(u32, u32, [f64; 2])> {
+    let ([x0, y0, x1, y1], full) = window_edges(b, s, clip)?;
+    let w = ((x1 - x0) as u32).clamp(1, MAX_RASTER_SIDE);
+    let h = ((y1 - y0) as u32).clamp(1, MAX_RASTER_SIDE);
+    Some((w, h, [full[0] - x0, full[1] - y0]))
+}
+
+/// The window of [`raster_window`] before the side limit: its edges `[x0, y0, x1, y1]` in the
+/// whole buffer's pixels, and the whole buffer's layer → buffer offset.
+fn window_edges(b: kurbo::Rect, s: f64, clip: Option<kurbo::Rect>) -> Option<([f64; 4], [f64; 2])> {
     let (full_w, full_h) = ((b.width() * s).ceil() + 4.0, (b.height() * s).ceil() + 4.0);
     let full = [-b.x0 * s + 2.0, -b.y0 * s + 2.0];
     let (x0, y0, x1, y1) = match clip {
@@ -1388,12 +1417,7 @@ pub(crate) fn raster_window(b: kurbo::Rect, s: f64, clip: Option<kurbo::Rect>) -
             (c.y1 * s + full[1] + CLIP_PAD).ceil().min(full_h),
         ),
     };
-    if !(x1 > x0 && y1 > y0) {
-        return None;
-    }
-    let w = ((x1 - x0) as u32).clamp(1, 16384);
-    let h = ((y1 - y0) as u32).clamp(1, 16384);
-    Some((w, h, [full[0] - x0, full[1] - y0]))
+    (x1 > x0 && y1 > y0).then_some(([x0, y0, x1, y1], full))
 }
 
 /// Render a text layer into a layer-space buffer at scale `s`.
@@ -1417,6 +1441,7 @@ pub fn render_in(ctx: &EvalCtx, layer: &Layer, s: f64, clip: Option<kurbo::Rect>
     }
     let Some(b) = bounds else { return empty() };
     let b = b.intersect(kurbo::Rect::new(-20000.0, -20000.0, 20000.0, 20000.0));
+    let s = fit_scale(b, s, clip);
     let Some((w, h, offset)) = raster_window(b, s, clip) else { return empty() };
     let mut img = Image::new(w, h);
     let base = Mat3::translate(vec2(offset[0], offset[1])) * Mat3::scale(vec2(s, s));

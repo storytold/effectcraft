@@ -1746,6 +1746,22 @@ fn source_rect_at_time() {
     assert!((s[0] + 31.0).abs() < 2.0 && (s[1] + 16.0).abs() < 2.0 && (s[2] - 62.0).abs() < 3.0, "{s:?}");
 }
 
+/// A shape too wide for one raster is drawn at a lower scale; its rectangle stays in layer pixels.
+#[test]
+fn source_rect_of_a_very_wide_shape_is_in_layer_pixels() {
+    let mut f = fx();
+    let g = group_push(&mut f.p, |ids| {
+        let rect = build::shape_rect(ids, [18000.0, 30.0], [0.0, 0.0], 0.0);
+        let fill = build::shape_fill(ids, [1.0, 0.0, 0.0, 1.0]);
+        build::shape_group(ids, "Wide", vec![rect, fill])
+    });
+    let shape = f.shape;
+    let layer = f.p.comp_mut(f.cid).unwrap().layer_mut(shape).unwrap();
+    layer.props.sub_mut("contents").unwrap().children = vec![g.into()];
+    let r = f.ev(shape, POS, "var r = sourceRectAtTime(); [r.left, r.width, r.height]", 0.0).unwrap().as_vec3();
+    assert!((r[0] + 9000.0).abs() < 6.0 && (r[1] - 18000.0).abs() < 12.0 && (r[2] - 30.0).abs() < 8.0, "{r:?}");
+}
+
 #[test]
 fn source_dimensions_follow_media_replacement() {
     let mut p = Project::default();

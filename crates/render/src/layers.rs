@@ -333,9 +333,11 @@ impl<'a> Renderer<'a> {
         let at = |ctx: &EvalCtx| {
             let contents = layer.props.sub("contents")?;
             let scale = self.raster_scale(ctx, layer);
-            let window = super::shapes::raster_bounds(ctx, layer, contents)
-                .map(|bounds| bounds.intersect(kurbo::Rect::new(-20000.0, -20000.0, 20000.0, 20000.0)))
-                .and_then(|bounds| super::text::raster_window(bounds, scale, self.raster_clip(ctx, layer)));
+            let bounds =
+                super::shapes::raster_bounds(ctx, layer, contents).map(|bounds| bounds.intersect(kurbo::Rect::new(-20000.0, -20000.0, 20000.0, 20000.0)));
+            let clip = self.raster_clip(ctx, layer);
+            let scale = bounds.map_or(scale, |bounds| super::text::fit_scale(bounds, scale, clip));
+            let window = bounds.and_then(|bounds| super::text::raster_window(bounds, scale, clip));
             let (width, height, offset) = window.unwrap_or((1, 1, [0.0; 2]));
             Some(SourceWindow { size: [width, height], offset, scale })
         };
