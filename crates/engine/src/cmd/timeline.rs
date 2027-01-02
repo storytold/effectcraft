@@ -194,6 +194,7 @@ fn prerender(
         renderer: None,
         object_matte_warning: None,
         gpu_frames: None,
+        render_threads: None,
         cache_budget: Some(cx.cache_budget),
     };
     #[cfg(not(target_arch = "wasm32"))]

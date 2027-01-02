@@ -101,3 +101,78 @@ fn clicking_the_output_file_name_opens_the_save_dialog() {
     assert_eq!(asked.borrow().len(), 1, "Alt-click does not open the dialog");
     assert_eq!(editing(&h).map(|(item, _)| item), Some(id), "the template editor is open");
 }
+
+/// The Render Queue panel with the demo comp rendering (by a stand-in exporter that stays in its
+/// export until the returned sender is dropped), so the times are shown, in a window `width`
+/// points wide.
+fn rendering_queue(width: f32, language: &str) -> (Harness<'static, EffectcraftApp>, std::sync::mpsc::Sender<()>) {
+    use effectcraft_engine::project::render_queue::OutputFormat;
+    use effectcraft_engine::render_queue::{ExportJob, ExportResult, Exporter};
+    struct Held(std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
+    impl Exporter for Held {
+        fn formats(&self) -> Vec<OutputFormat> {
+            OutputFormat::ALL.to_vec()
+        }
+        fn export(&self, job: &ExportJob, _: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String> {
+            // (an error once the sender is gone: the export is let go)
+            let _ = self.0.lock().unwrap().recv();
+            Ok(ExportResult { path: job.path.to_string(), ..Default::default() })
+        }
+    }
+    let (release, held) = std::sync::mpsc::channel();
+    let mut s = Session::default();
+    s.execute("file.openDemoProject", json!({})).unwrap();
+    s.exporter = Some(std::sync::Arc::new(Held(std::sync::Mutex::new(held))));
+    s.execute("renderQueue.add", json!({"output": std::env::temp_dir().join("rq-strip.mp4")})).unwrap();
+    s.execute("renderQueue.render", json!({"wait": false})).unwrap();
+    s.prefs.general.language = language.into();
+    let mut app = Some(EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(width, 800.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| app.take().expect("app"));
+    h.state_mut().show_panel(PanelKind::RenderQueue);
+    h.run_steps(4);
+    (h, release)
+}
+
+/// The drawn texts holding `part`: the whole string, where it is and what it is clipped to.
+fn drawn(h: &Harness<'_, EffectcraftApp>, part: &str) -> Vec<(String, egui::Rect, egui::Rect)> {
+    let text = |c: &egui::epaint::ClippedShape| match &c.shape {
+        egui::Shape::Text(t) if t.galley.text().contains(part) => Some((t.galley.text().to_string(), t.visual_bounding_rect(), c.clip_rect)),
+        _ => None,
+    };
+    h.output().shapes.iter().filter_map(text).collect()
+}
+
+fn threads_drop_down(h: &Harness<'_, EffectcraftApp>) -> egui::Rect {
+    let r = h.state().auto.find("renderQueue.threads").expect("the Render Threads drop-down").rect;
+    egui::Rect::from_min_size(pos2(r[0], r[1]), egui::vec2(r[2], r[3]))
+}
+
+#[test]
+fn the_render_threads_label_follows_a_long_translated_title() {
+    let (h, _rendering) = rendering_queue(1600.0, "pl");
+    let title = drawn(&h, "Bieżące renderowanie");
+    let label = drawn(&h, effectcraft_ui_egui::i18n::tr("Render Threads:"));
+    assert_eq!((title.len(), label.len()), (1, 1), "{title:?} {label:?}");
+    assert!(label[0].1.min.x >= title[0].1.max.x, "the label is drawn over the title: {title:?} {label:?}");
+}
+
+#[test]
+fn a_narrow_render_queue_leaves_out_whole_times_beside_the_render_threads_drop_down() {
+    let (mut both, mut fewer) = (false, false);
+    for width in (600..=2800).step_by(100) {
+        let (h, _rendering) = rendering_queue(width as f32, "en");
+        let dd = threads_drop_down(&h);
+        let times = drawn(&h, "Est. Remain");
+        for (text, at, clip) in &times {
+            assert!(at.min.x >= dd.max.x, "{width}: {text:?} at {at:?} runs into the drop-down {dd:?}");
+            assert!(clip.expand(1.0).contains_rect(*at), "{width}: {text:?} at {at:?} is cut by {clip:?}");
+        }
+        let whole = times.iter().any(|t| t.0.contains("Elapsed"));
+        both |= whole;
+        fewer |= !whole;
+    }
+    assert!(both && fewer, "the widths tried cover a panel with both times and one without room: {both} {fewer}");
+}

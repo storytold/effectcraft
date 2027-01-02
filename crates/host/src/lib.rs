@@ -140,6 +140,7 @@ impl FileExporter {
                     renderer: job.renderer,
                     object_matte_warning: job.object_matte_warning,
                     gpu_frames: job.gpu_frames,
+                    render_threads: job.render_threads,
                     free_memory: Some(&free_memory),
                     recent_free_memory: Some(&recent_free_memory),
                     cache_budget: job.cache_budget,
