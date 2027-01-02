@@ -478,6 +478,32 @@ fn clip_start(ctx: &EvalCtx, layer: &Layer, prop: &Property, lt: Tick) -> Tick {
     start
 }
 
+/// How a model layer plays its animation at the context time.
+#[derive(Clone, Copy, Debug)]
+pub struct ModelClock {
+    /// The clip the layer plays (Geometry Options ▸ Animation; `None`: the rest pose).
+    pub clip: Option<usize>,
+    /// Seconds played, with Animation Speed applied.
+    elapsed: f64,
+    looping: bool,
+}
+
+impl ModelClock {
+    pub fn of(ctx: &EvalCtx, layer: &Layer) -> ModelClock {
+        let geo = layer.props.sub("geometryOptions");
+        let clip = (geo.map_or(0, |g| ctx.e(layer, g, "animation")) as usize).checked_sub(1);
+        let speed = geo.map_or(100.0, |g| ctx.f(layer, g, "animationSpeed", 100.0)) / 100.0;
+        let lt = layer.layer_time(ctx.time);
+        let start = geo.and_then(|g| g.get("animation")).map_or(Tick::ZERO, |p| clip_start(ctx, layer, p, lt));
+        let looping = geo.is_none_or(|g| ctx.b(layer, g, "loopAnimation"));
+        ModelClock { clip, elapsed: (lt - start).seconds() * speed, looping }
+    }
+    /// The time in a clip that lasts `duration` seconds, and how many times it has started over.
+    pub fn time_in(&self, duration: f64) -> (f64, i64) {
+        if self.looping && duration > 0.0 { (self.elapsed.rem_euclid(duration), (self.elapsed / duration).floor() as i64) } else { (self.elapsed, 0) }
+    }
+}
+
 /// Adds a model layer to the Advanced 3D scene with its material options, opacity and world transform.
 fn model_layer(r: &Renderer, ctx: &EvalCtx, layer: &Layer, b: &mut Builder) {
     let lin = b.s.linear_io;
@@ -497,19 +523,9 @@ fn model_layer(r: &Renderer, ctx: &EvalCtx, layer: &Layer, b: &mut Builder) {
             let ItemKind::Footage(f) = &it.kind else { return };
             let Some(m) = r.read(|| r.footage.model(*item, f)) else { return };
             let unit = geo.map_or(1.0, |g| ctx.f(layer, g, "unitScale", 1.0));
-            let clip = geo.map_or(0, |g| ctx.e(layer, g, "animation")) as usize;
-            let clip = clip.checked_sub(1).filter(|c| *c < m.animations.len());
-            let speed = geo.map_or(100.0, |g| ctx.f(layer, g, "animationSpeed", 100.0)) / 100.0;
-            let lt = layer.layer_time(ctx.time);
-            let start = geo.and_then(|g| g.get("animation")).map_or(Tick::ZERO, |p| clip_start(ctx, layer, p, lt));
-            let mut t = (lt - start).seconds() * speed;
-            if let Some(c) = clip {
-                let d = m.animations[c].duration();
-                let looping = geo.is_none_or(|g| ctx.b(layer, g, "loopAnimation"));
-                if looping && d > 0.0 {
-                    t = t.rem_euclid(d);
-                }
-            }
+            let clock = ModelClock::of(ctx, layer);
+            let clip = clock.clip.filter(|c| *c < m.animations.len());
+            let t = clip.map_or(0.0, |c| clock.time_in(m.animations[c].duration()).0);
             (m, unit, clip, t)
         }
         _ => return,

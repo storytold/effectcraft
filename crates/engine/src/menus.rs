@@ -1017,6 +1017,7 @@ Layer
     Nulls Following Path Points | layer.create {"op":"nullsFollowing"}
     Null Tracing Along Path | layer.create {"op":"nullTracing"}
     Create 3D Layer Instance | layer.create {"op":"instance3d"}
+    Create Nulls from 3D Model | layer.nullsFromModel
   ---
   Camera
     Create Camera from 3D View | camera.fromView

@@ -23,6 +23,7 @@
 pub mod extrude;
 pub mod fbx;
 pub mod gltf;
+pub mod motion;
 pub mod obj;
 pub mod prim;
 mod scene;
@@ -588,16 +589,6 @@ pub struct ModelLight {
     pub range: Option<f64>,
 }
 
-/// A camera or light placed in model space by [`Model::placed`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Placed {
-    /// Index into [`Model::cameras`] or [`Model::lights`].
-    pub index: usize,
-    pub node: usize,
-    /// Node → model space.
-    pub world: Mat4,
-}
-
 /// One mesh placed in model space by [`Model::instances`].
 #[derive(Clone, Debug)]
 pub struct Instance<'m> {
@@ -688,31 +679,6 @@ impl Model {
             stack.extend(n.children.iter().rev());
         }
         out
-    }
-
-    /// The scene's cameras (`lights = false`) or lights (`true`) placed at animation `clip`
-    /// time `t`, in node order.
-    pub fn placed(&self, lights: bool, clip: Option<usize>, t: f64) -> Vec<Placed> {
-        let world = self.world_pose(&self.local_pose(clip, t));
-        let mut reach = vec![false; self.nodes.len()];
-        let mut stack: Vec<usize> = self.roots.clone();
-        while let Some(i) = stack.pop() {
-            if i >= self.nodes.len() || reach[i] {
-                continue;
-            }
-            reach[i] = true;
-            stack.extend(self.nodes[i].children.iter().copied());
-        }
-        let count = if lights { self.lights.len() } else { self.cameras.len() };
-        self.nodes
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| reach[*i])
-            .filter_map(|(i, n)| {
-                let index = if lights { n.light } else { n.camera }?;
-                (index < count).then_some(Placed { index, node: i, world: world[i] })
-            })
-            .collect()
     }
 
     /// Model-space bounds of the rest pose (None for an empty model).

@@ -76,7 +76,7 @@ trips and renders, checked by tests, not against After Effects), **partial** (na
 
 | Format | After Effects 26 | Read | Notes |
 |---|---|---|---|
-| glTF / GLB | R | yes (meshes, PBR, skins, animations) | good |
+| glTF / GLB | R | yes (meshes, PBR, skins, animations; its cameras, lights and moving objects become camera, light and null layers with their movement as keyframes, #2883; a lens or brightness that changes is not read) | good |
 | OBJ / MTL | R | yes | good |
 | FBX | R (`usdFbx`) | yes (7.x binary and ASCII: meshes with normals, UVs and per-polygon materials, the Model hierarchy with pivots and pre/post rotation, Lambert/Phong materials with embedded or relative textures, axes turned to Y-up; no animation, skinning, cameras or lights; 6.x rejected) | partial |
 | USD / USDZ | R (`usd_plugins`) | none | gap 13 |

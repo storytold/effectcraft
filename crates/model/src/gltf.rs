@@ -13,7 +13,9 @@ pub use craft_mesh::gltf::{split_glb, uri_decode};
 /// Parse a `.gltf` (JSON) or `.glb` file; `resolve(uri)` reads external buffers and images.
 pub fn parse(bytes: &[u8], resolve: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Model> {
     let mut buffers = |uri: &str| resolve(uri);
-    let scene = craft_mesh::gltf::read(bytes, &limits(), &mut buffers).map_err(error)?;
+    let mut scene = craft_mesh::gltf::read(bytes, &limits(), &mut buffers).map_err(error)?;
+    // It reads the lights, but names them among what it leaves out of a file that requires them.
+    scene.warnings.retain(|w| !w.contains("KHR_lights_punctual"));
     to_model(scene, MissingNormals::Flat, &|im| {
         let uri = im.uri.as_deref()?;
         match uri.strip_prefix("data:") {
