@@ -243,6 +243,11 @@ fn low_memory_budgets_hold_until_the_system_recovers() {
     assert!(!at(2 << 30).still_low(false));
     assert!(at(2 << 30).still_low(true), "not recovered yet");
     assert!(!at(4 << 30).still_low(true));
+    // 1.5 GB can never have twice the 1 GB threshold available: it still recovers.
+    let small = |available: u64| SysMemory { total: 3 << 29, available };
+    assert!(small(1 << 29).still_low(false));
+    assert!(small(1 << 30).still_low(true), "not recovered yet");
+    assert!(!small(5 << 28).still_low(true));
     let mut s = Session::default();
     assert!(!s.memory_budget().reduced, "no reading: nothing reduced");
     s.sys_memory = Some(at(2 << 30));
