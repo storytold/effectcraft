@@ -447,7 +447,8 @@ Socket.prototype = {
   },
   toString: function () { return "[object Socket]"; }
 };
-var system = { callSystem: function () { throw __err("scripts can't run system commands"); } };
+// Runs only while Allow Scripts to Write Files and Access Network is on, as in After Effects.
+var system = { callSystem: function (cmd) { return __system(String(cmd)); } };
 
 // ------------------------------------------------------------------ helpers
 

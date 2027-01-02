@@ -511,3 +511,26 @@ fn file_dialog_filters_name_their_extensions() {
     assert!(filter_any("Audio:*.mp3,All files:*.*") && filter_any("Any|*"));
     assert!(!filter_any("*.jsx") && !filter_any(""));
 }
+
+#[test]
+fn call_system_follows_the_file_access_pref() {
+    let mut s = session();
+    let o = run_code(&mut s, "system.callSystem('echo hi')", "t.jsx");
+    assert!(o.error.as_ref().is_some_and(|e| e.message.contains("Allow Scripts to Write Files")), "{:?}", o.error);
+    s.execute("prefs.set", json!({"key": "scripting.allowScriptsWriteFiles", "value": true})).unwrap();
+    let o = run_code(&mut s, "system.callSystem('echo hi').replace(/\\s+$/, '')", "t.jsx");
+    assert_eq!(o.result, json!("hi"), "{:?}", o.error);
+    // Letters outside ASCII come back, and quoted parts, `&` and `!` reach the shell as written.
+    let o = run_code(&mut s, "system.callSystem('echo caf\\u00e9 \\u65e5!').replace(/\\s+$/, '')", "t.jsx");
+    assert_eq!(o.result, json!("caf\u{e9} \u{65e5}!"), "{:?}", o.error);
+    #[cfg(windows)]
+    {
+        let dir = std::env::temp_dir().join(format!("ec call {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("say it.cmd"), "@echo [%1]\r\n").unwrap();
+        let command = format!("\"{}\" \"a & b\" & echo c", dir.join("say it.cmd").display());
+        let o = run_code(&mut s, &format!("system.callSystem({}).split(/\\s*\\r\\n/).join('|')", json!(command)), "t.jsx");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(o.result, json!("[\"a & b\"]|c|"), "{:?}", o.error);
+    }
+}
