@@ -9,8 +9,8 @@
 //! effect's layer (selected, so the viewer's press acts on it) a click picks and a drag moves nothing;
 //! elsewhere the viewer keeps its clicks (selecting and moving layers). Esc has nothing to end.
 //! "Over the layer" is its bounding quad, as the viewer's own hit test (not its alpha), less the
-//! viewer's handles on it ([`super::viewer::grabs_at`]: bounding-box handles, mask vertices,
-//! motion-path keys, guides), which keep scaling, reshaping and moving. A press in the very pass
+//! viewer's handles on it ([`super::viewer::grabs_at`]: bounding-box handles, mask vertices and
+//! outlines, motion-path keys, guides), which keep scaling, reshaping and moving. A press in the very pass
 //! the pointer leaves the layer is passed on to the viewer as a click; one in the pass it arrives
 //! on the layer (a touch, a pen without hover) is claimed from the viewer and picks. While the effect is
 //! selected (or the eyedropper armed), a double-click on the layer picks (one step: the second

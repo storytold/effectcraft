@@ -1,8 +1,8 @@
 use super::geometry::{cam_state, l2c, parent_inverse, project_segment};
-use super::gesture::{Gesture, pen_id};
+use super::gesture::{Gesture, HANDLE, pen_id};
 use super::pen::PenAction;
 use super::{
-    CameraState, Color32, EffectcraftApp, EvalCtx, Layer, LayerId, Mat3, Pos2, Rect, Stroke, Tool, VertexHit, ViewerMap, gv2, json, ov, three_d, vec2, vt,
+    CameraState, Color32, Comp, EffectcraftApp, EvalCtx, Layer, LayerId, Mat3, Pos2, Rect, Stroke, Tool, VertexHit, ViewerMap, gv2, json, ov, three_d, vec2, vt,
 };
 
 /// The position change per comp pixel of drag (x, y) that moves a layer by `dir` when the
@@ -20,6 +20,29 @@ pub(super) fn axis_at(hits: &[(LayerId, [Pos2; 2], [f64; 3], [f64; 3])], p: Pos2
         p.distance(a + ab * t)
     };
     hits.iter().filter(|h| dist(h.1) < 6.0).min_by(|a, b| dist(a.1).total_cmp(&dist(b.1))).copied()
+}
+
+/// The paths of `comp`'s unlocked layers: a locked layer can be selected, but its outlines are no
+/// target.
+pub(super) fn outline_paths<'a>(comp: &'a Comp, paths: &'a [ov::PathInfo]) -> impl Iterator<Item = &'a ov::PathInfo> + Clone {
+    paths.iter().filter(|p| comp.layer(p.layer).is_some_and(|l| !l.switches.locked))
+}
+
+/// The mask outline a press at `p` takes, with the comp point of it nearest `p`: none where a gizmo arrow (`axes`) or
+/// a box handle (`handles`) is drawn over it, as those take the press. Locked masks
+/// and the masks of locked layers of `comp` have none to take.
+pub(super) fn outline_at<'a>(
+    paths: &'a [ov::PathInfo],
+    comp: &'a Comp,
+    map: &ViewerMap,
+    axes: &[(LayerId, [Pos2; 2], [f64; 3], [f64; 3])],
+    mut handles: impl Iterator<Item = Pos2>,
+    p: Pos2,
+) -> Option<(&'a ov::PathInfo, [f64; 2])> {
+    if axis_at(axes, p).is_some() || handles.any(|h| h.distance(p) < HANDLE + 2.0) {
+        return None;
+    }
+    ov::mask_edge_at(outline_paths(comp, paths), map, p, 6.0)
 }
 
 /// One arrow of a 3D layer's axis gizmo.
