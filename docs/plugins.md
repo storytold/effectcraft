@@ -108,7 +108,7 @@ its containers (capture, target, bubble; `stopPropagation()`), with a MouseEvent
 keys. Agents use a panel like a user: `scriptui.list`, `scriptui.get` (its controls),
 `scriptui.click`, `scriptui.set`, `scriptui.mouse` and `scriptui.close`; every control has the automation id
 `scriptui.<window>.<control id or name>`. The bundled sample `Layer Tools.jsx`
-(`crates/engine/scripts/ScriptUI Panels/`) and the Ease Presets extension below are longer
+(`crates/engine/scripts/ScriptUI Panels/`) and the bundled extensions below are longer
 examples.
 
 ## Bundled extensions
@@ -149,6 +149,25 @@ It uses only After Effects' documented scripting API (`comp.selectedProperties`,
 `Property.selectedKeys`, `keyInTemporalEase` / `keyOutTemporalEase`, `setTemporalEaseAtKey` with
 `KeyframeEase`, `setInterpolationTypeAtKey`, `app.settings`, ScriptUI), so it is also a worked
 example of a keyframe tool.
+
+### Focus Preview (`extensions/scriptui-panels/Focus Preview.jsx`)
+
+Open **Window ▸ Focus Preview.jsx** and select one or more 2D layers. **Focus on selection**
+sets the viewer's region of interest around their transformed source bounds at the playhead.
+Set **Padding (px)** to leave room for effects such as shadows. The region stays put as layers
+move. Click again to update it, or choose **Show whole frame** to clear it. The composition
+keeps its dimensions. An unsupported selection, such as a 3D layer, leaves the current region alone.
+
+For a less detailed preview, **960 px max** and **1920 px max** choose the finest whole
+downsampling factor that fits the composition's long edge. For example, 3840 × 2160 becomes
+960 × 540 with the smaller limit. **Auto** follows the zoom level and can be faster when zoomed
+out. **Full** shows the original resolution. Changing the resolution marks the project
+modified and saves the setting with the composition, without adding an undo step. Clearing the
+region leaves resolution alone.
+
+Automation can open `window.scriptPanel` with `{"name":"Focus Preview.jsx"}`, set `padding`
+with `scriptui.set`, then use `scriptui.click` with `focus`, `clear`, `small`, `large`, `auto` or
+`full`. Pass the window id returned when opening the panel.
 
 ## Effect plug-ins
 

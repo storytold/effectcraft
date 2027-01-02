@@ -110,3 +110,55 @@ fn a_panel_in_a_subfolder_opens_and_opens_again_at_the_next_launch() {
     assert!(panel_window(&s, "Motion Kit/Animate.jsx").is_some());
     assert_eq!(remembered(&store), json!({"open": ["Motion Kit/Animate.jsx"]}));
 }
+
+#[test]
+fn focus_preview_encloses_transformed_layers_and_preserves_the_region_on_bad_input() {
+    let mut s = session(&Arc::new(MemoryConfig::default()));
+    super::ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("Focus", 600, 400, 1, 1, 24);
+        c.openInViewer();
+        var a = c.layers.addSolid([0,0,1], "Left", 80, 40, 1);
+        a.anchorPoint.setValue([0,0]);
+        a.position.setValue([30,170.25]);
+        a.rotation.setValue(30);
+        a.scale.setValue([-150,50]);
+        var b = c.layers.addSolid([1,0,0], "Right", 40, 20, 1);
+        b.position.setValue([520.5,210.25]);
+        a.selected = true; b.selected = true;
+        "#,
+    );
+    s.mark_saved();
+    let steps = s.history.undo.len();
+    s.execute("window.scriptPanel", json!({"name": "Focus Preview.jsx"})).unwrap();
+    s.execute("scriptui.set", json!({"widget": "padding", "value": "5"})).unwrap();
+    s.execute("scriptui.click", json!({"widget": "focus"})).unwrap();
+    // The rotated left layer reaches above the other one and past the frame. Round
+    // outward at the right and bottom edges of the second layer, then add padding.
+    let region = s.state.region_of_interest.unwrap();
+    assert_eq!(region, [0.0, 105.0, 546.0, 121.0]);
+    s.execute("scriptui.set", json!({"widget": "padding", "value": "-2"})).unwrap();
+    s.execute("scriptui.click", json!({"widget": "focus"})).unwrap();
+    assert_eq!(s.state.region_of_interest, Some(region));
+    s.execute("scriptui.click", json!({"widget": "clear"})).unwrap();
+    assert!(s.state.region_of_interest.is_none());
+    assert_eq!(s.history.undo.len(), steps);
+    assert!(!s.is_dirty(), "the preview region belongs to the viewer");
+}
+
+#[test]
+fn focus_preview_uses_the_finest_divisor_that_fits_the_long_edge() {
+    let mut s = session(&Arc::new(MemoryConfig::default()));
+    s.execute("comp.new", json!({"name": "Portrait", "width": 2161, "height": 3841, "frameRate": 30, "duration": 1})).unwrap();
+    s.execute("window.scriptPanel", json!({"name": "Focus Preview.jsx"})).unwrap();
+    for (widget, limit) in [("small", 960), ("large", 1920)] {
+        s.execute("scriptui.click", json!({"widget": widget})).unwrap();
+        let comp = s.active_comp().unwrap();
+        let factor = comp.resolution.factor().unwrap();
+        let height = |n: u8| effectcraft_render::frame_size(comp.width, comp.height, 1.0 / f64::from(n)).1;
+        assert!(height(factor) <= limit && height(factor - 1) > limit);
+    }
+    s.execute("scriptui.click", json!({"widget": "auto"})).unwrap();
+    assert!(s.active_comp().unwrap().resolution.is_auto());
+}
