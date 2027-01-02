@@ -623,14 +623,21 @@ fn orientation(w: &Widget) -> &str {
     }
 }
 
+/// Room at the top of a tabbed panel for its tab headers.
+const TAB_HEADERS_H: f64 = 24.0;
+
 fn margins(w: &Widget) -> [f64; 4] {
-    w.margins.unwrap_or(match w.kind {
+    let mut m = w.margins.unwrap_or(match w.kind {
         WidgetKind::Window => [15.0; 4],
         WidgetKind::Panel => [10.0, 15.0, 10.0, 10.0],
-        WidgetKind::TabbedPanel => [0.0, 24.0, 0.0, 0.0],
         WidgetKind::Tab => [10.0; 4],
         _ => [0.0; 4],
-    })
+    });
+    // On top of the script's own margins: scripts always send some, 0 by default (#5151).
+    if w.kind == WidgetKind::TabbedPanel {
+        m[1] += TAB_HEADERS_H;
+    }
+    m
 }
 
 fn spacing(w: &Widget) -> f64 {
